@@ -77,7 +77,10 @@ fn invariant_outranks_an_error_in_next_whichever_worker_found_them() {
         for _ in 0..4 {
             let (ok, stdout, stderr) = run("trace_samelevel", &mode, &[]);
             assert!(!ok, "{name}");
-            assert_eq!(error(&stderr).as_deref(), Some("invariant violated: Inv"), "{name}: {stderr}");
+            // the error in Next is an encoding overflow, which the run reports beside the
+            // invariant, as a successor a wider layout holds might fail an invariant TLC checks
+            // first; `warpspec check` settles it so, and the trace is the invariant's
+            assert_eq!(error(&stderr).as_deref(), Some("invariant violated: Inv, encoding overflow"), "{name}: {stderr}");
             let t = trace(&stdout);
             assert_eq!(t["violation"], serde_json::json!({"kind": "invariant", "name": "Inv"}), "{name}");
             assert_eq!(t["trace"].as_array().map(Vec::len), Some(62), "{name}");
@@ -87,19 +90,26 @@ fn invariant_outranks_an_error_in_next_whichever_worker_found_them() {
 
 #[test]
 fn error_in_next_prints_its_trace() {
+    // Div divides by zero at x = 2, which TLC reports as an error evaluating Div after Inc
+    // twice (results/tlc/regress/trace_overflow-w1.log). The search stops on it as on any
+    // overflow, and the trace tells the error apart and names the action
     for (name, mode) in modes("trace_overflow") {
         let (ok, stdout, stderr) = run("trace_overflow", &mode, &[]);
         assert!(!ok, "{name}");
         assert_eq!(error(&stderr).as_deref(), Some("encoding overflow"), "{name}: {stderr}");
-        assert!(stderr.contains("Error: Encoding overflow computing a successor of state 3 with action Div.\nError: The behavior up to this point is:\n"), "{name}: {stderr}");
+        assert!(stderr.contains("Error: Evaluating action Div failed computing a successor of state 3.\nError: The behavior up to this point is:\n"), "{name}: {stderr}");
         let t = trace(&stdout);
-        assert_eq!(t["violation"], serde_json::json!({"kind": "encoding overflow", "name": "Div"}), "{name}");
+        // site 0: an error TLC raises too, which no wider layout lifts
+        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": "Div", "site": 0}), "{name}");
         let xs: Vec<i64> = t["trace"].as_array().unwrap().iter().map(|s| s["vars"]["x"].as_i64().unwrap()).collect();
         assert_eq!(xs, [0, 1, 2], "{name}");
 
+        // without the trace the run still tells the error from an overflow, but names no action
         let (ok, stdout, _) = run("trace_overflow", &mode, &["--no-trace"]);
         assert!(!ok, "{name}");
-        assert!(trace(&stdout).is_null(), "{name}: {stdout}");
+        let t = trace(&stdout);
+        assert!(t["trace"].is_null(), "{name}: {stdout}");
+        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": null, "site": 0}), "{name}: {stdout}");
     }
 }
 
