@@ -12,7 +12,7 @@ mod harness;
 
 use serde_json::Value;
 
-use harness::{json, repo, run, target};
+use harness::{json, repo, run, target, tier0};
 
 /// The published schema
 fn schema() -> Value {
@@ -45,7 +45,38 @@ fn validator() -> jsonschema::Validator {
 /// Runs `warpspec check ARGS --json`, checks its exit code and result, and validates the
 /// report
 fn check(v: &jsonschema::Validator, args: &[&str], exit: i32, result: &str) -> Value {
-    let out = run(&[&["check"], args, &["--json"]].concat());
+    validated(
+        v,
+        args,
+        exit,
+        result,
+        run(&[&["check"], args, &["--json"]].concat()),
+    )
+}
+
+/// [`check`] with tier 0 on, as a user's check runs
+fn check_tier0(
+    v: &jsonschema::Validator,
+    args: &[&str],
+    env: &[(&str, &str)],
+    exit: i32,
+    result: &str,
+) -> Value {
+    let out = tier0(&[&["check"], args, &["--json", "--no-cache"]].concat())
+        .envs(env.iter().copied())
+        .output()
+        .expect("run warpspec");
+    validated(v, args, exit, result, out)
+}
+
+/// The report `out` printed, after its exit code, result and schema are checked
+fn validated(
+    v: &jsonschema::Validator,
+    args: &[&str],
+    exit: i32,
+    result: &str,
+    out: std::process::Output,
+) -> Value {
     let report = json(&out);
     assert_eq!(out.status.code(), Some(exit), "{args:?}: {report:#}");
     assert_eq!(report["result"], result, "{args:?}: {report:#}");
@@ -438,4 +469,44 @@ fn the_schema_requires_what_every_report_carries() {
         !v.is_valid(&report),
         "a report without timings passed the schema"
     );
+}
+
+/// The tier-0 interpreter's reports keep the contract: `cpu_backend` `interp` and the `tier0`
+/// object, with its `reason` when the compiled model took over
+#[test]
+fn tier0_reports_match_the_schema() {
+    let v = validator();
+    let inv = "cli/tests/specs/InvariantsInOrder.tla";
+    let only = ["--cpu", "--cpu-backend", "interp"];
+
+    let pass = check_tier0(
+        &v,
+        &[&["skills/warpspec/examples/Lock.tla"][..], &only].concat(),
+        &[],
+        0,
+        "ok",
+    );
+    assert_eq!(pass["cpu_backend"], "interp", "{pass:#}");
+    assert_eq!(pass["tier0"]["outcome"], "checked", "{pass:#}");
+
+    let violated = check_tier0(
+        &v,
+        &[&[inv, "cli/tests/specs/InvariantsInOrder.cfg"][..], &only].concat(),
+        &[],
+        12,
+        "violation",
+    );
+    assert_eq!(violated["cpu_backend"], "interp", "{violated:#}");
+    assert!(violated["trace"].as_array().is_some_and(|t| !t.is_empty()));
+
+    // past its limit of one state the compiled model takes over, and tier 0 says why
+    let promoted = check_tier0(
+        &v,
+        &["skills/warpspec/examples/Lock.tla", "--cpu"],
+        &[("WARPSPEC_TIER0_MAX_STATES", "1")],
+        0,
+        "ok",
+    );
+    assert_eq!(promoted["tier0"]["outcome"], "promoted", "{promoted:#}");
+    assert!(promoted["tier0"]["reason"].is_string(), "{promoted:#}");
 }

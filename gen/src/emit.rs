@@ -1863,6 +1863,7 @@ pub(crate) fn cv_tla(c: &CV) -> String {
         Sym::Diff(a, b) => format!("({} \\ {})", cv_tla(a), cv_tla(b)),
         Sym::Perms(b) => format!("Permutations({})", cv_tla(b)),
         Sym::Any => "Any".into(),
+        Sym::Interval(lo, hi) => format!("{lo}..{hi}"),
     }
 }
 

@@ -9,7 +9,8 @@
 //! the code cache ([`code_cache`]) when an earlier check compiled it. It runs the liveness
 //! pass the PROPERTIES need, over atoms lowered from the generated model's `live` module. A
 //! model the JIT cannot lower or compile (constructs or liveness atoms the lowering refuses)
-//! falls back to that rustc runner
+//! goes to the tier-0 interpreter under `auto`; only `--cpu-backend rustc` builds the rustc
+//! runner
 
 pub mod code_cache;
 pub mod inproc;

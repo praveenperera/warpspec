@@ -97,6 +97,13 @@ struct Args {
     /// check (`warpspec conform`) can match any state Init allows
     #[arg(long)]
     all_init: bool,
+    /// Walk Next's conjuncts as an action after every variable is assigned, as TLC does
+    /// under -nowarning, rather than evaluate them as a Boolean, as it does by default
+    #[arg(long)]
+    walk_assigned: bool,
+    /// TLC's -maxSetSize bound on constructed enumerated sets (default 1,000,000)
+    #[arg(long, default_value_t = cv::DEFAULT_MAX_SET_SIZE, value_name = "N")]
+    max_set_size: u64,
     /// Also lower the model to MSL for the Metal backend: writes this .metal file and its
     /// metadata beside it as .json, unless the lowering refuses the model, which
     /// --gpu-eligibility then says why
@@ -312,6 +319,52 @@ impl std::error::Error for Rejected {}
 /// TLC's words for a numeral outside its 32-bit integers
 pub const TOO_BIG: &str = "TLC can't handle a number this big";
 
+/// The first LET definition without parameters, in `m` or a module nested in it, whose value
+/// writes a TLC register. TLC evaluates such a definition once per LET when it reads the LET as
+/// an expression, and again at each use when it walks the LET as an action; the staged model
+/// evaluates it once per LET everywhere, and an ASSUME's at each use
+fn let_register_write<'m>(m: &'m Module, defs: &HashMap<String, &Def>) -> Option<&'m str> {
+    fn writes(a: &Ast, defs: &HashMap<String, &Def>, seen: &mut HashSet<String>) -> bool {
+        if let Ast::Apply(n, args) = a
+            && n.strip_prefix(stage::STANDARD).unwrap_or(n) == "TLCSet"
+            && !matches!(args.first(), Some(Ast::Str(_)))
+        {
+            return true;
+        }
+        let called = match a {
+            Ast::Ident(n) | Ast::Apply(n, _) if seen.insert(n.clone()) => defs.get(n.as_str()),
+            _ => None,
+        };
+        called.is_some_and(|d| writes(&d.body, defs, seen))
+            || warpspec_syntax::lower::children(a)
+                .into_iter()
+                .any(|c| writes(c, defs, seen))
+    }
+    fn walk<'m>(a: &'m Ast, defs: &HashMap<String, &Def>) -> Option<&'m str> {
+        if let Ast::Let(ds, _) = a
+            && let Some(d) = ds
+                .iter()
+                .find(|d| d.params.is_empty() && writes(&d.body, defs, &mut HashSet::new()))
+        {
+            return Some(&d.name);
+        }
+        warpspec_syntax::lower::children(a)
+            .into_iter()
+            .find_map(|c| walk(c, defs))
+    }
+    m.defs
+        .iter()
+        .map(|d| &d.body)
+        .chain(m.assumes.iter().map(|a| &a.expr))
+        .chain(
+            m.instances
+                .iter()
+                .flat_map(|i| i.subs.iter().map(|(_, e)| e)),
+        )
+        .find_map(|a| walk(a, defs))
+        .or_else(|| m.inner.iter().find_map(|m| let_register_write(m, defs)))
+}
+
 /// `--tlc-ints`: the first numeral of `m`, or of a module nested in it, outside TLC's 32-bit
 /// integers; a numeral is never negative, as `-` is an operator
 fn too_big(m: &Module) -> Option<i64> {
@@ -388,6 +441,12 @@ struct Uses {
     identity: Vec<(String, String)>,
     /// the LOCAL scoping of each loaded module, instantiated ones included
     locals: HashMap<String, Locals>,
+    /// the names each loaded module sees: its own definitions and constants, and those the
+    /// modules it extends do not hide
+    visible: HashMap<String, HashSet<String>>,
+    /// the definitions a module other than the root keeps LOCAL and the root does not see,
+    /// which the cfg cannot name
+    cfg_hidden: HashSet<String>,
     /// every constant and variable a loaded module declares, instantiated ones included
     declared: HashSet<String>,
     /// the definitions of the `STANDARD` modules the spec loads, which are evaluated natively
@@ -893,6 +952,7 @@ fn load(
         );
     }
     uses.locals.insert(m.name.clone(), locals);
+    uses.visible.insert(m.name.clone(), visible);
     uses.declared
         .extend(m.constants.iter().chain(&m.variables).cloned());
     out.push(m);
@@ -1339,7 +1399,7 @@ fn check_identity(modules: &[Module], identity: &[(String, String)]) -> Result<(
 
 /// Checks that the spec defines every operator the cfg names, as TLC does while it reads the
 /// cfg, before it evaluates any ASSUME
-fn check_cfg_names(g: &Gen, cfg: &cfg::Base) -> Result<()> {
+fn check_cfg_names(g: &Gen, cfg: &cfg::Base, hidden: &HashSet<String>) -> Result<()> {
     let mut named: Vec<(&str, &String)> = Vec::new();
     for (what, ns) in [
         ("SPECIFICATION", cfg.spec.as_slice()),
@@ -1354,7 +1414,11 @@ fn check_cfg_names(g: &Gen, cfg: &cfg::Base) -> Result<()> {
     ] {
         named.extend(ns.iter().map(|n| (what, n)));
     }
-    match named.into_iter().find(|(_, n)| g.cfg_def(n).is_none()) {
+    // another module's LOCAL definition is no definition the cfg sees
+    match named
+        .into_iter()
+        .find(|(_, n)| hidden.contains(n.as_str()) || g.cfg_def(n).is_none())
+    {
         Some((what, n)) => Err(config_error(format!(
             "the {what} {n} named in the cfg is not defined in the spec"
         ))),
@@ -1419,31 +1483,35 @@ fn startup_constant<'a>(g: &Gen<'a>, levels: &HashMap<String, Level>, r: &str) -
         .then_some(&d.body)
 }
 
-/// Whether the cfg's INVARIANT or PROPERTY `n` is a constant-level definition, which TLC
-/// evaluates once at startup rather than on states
+/// Whether the cfg's INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT `n` is a
+/// constant-level definition, which TLC evaluates once at startup rather than on states
 fn constant_check<'a>(
     g: &Gen<'a>,
     levels: &HashMap<String, Level>,
     constants: &HashSet<&str>,
     n: &str,
 ) -> Option<&'a Ast> {
-    if constants.contains(n) {
+    // a `<-` substitution (whether for a declared constant or a definition) is checked per
+    // state rather than rejected at startup
+    if constants.contains(n) || g.subst.contains_key(n) {
         return None;
     }
-    startup_constant(g, levels, g.subst.get(n).map_or(n, String::as_str))
+    startup_constant(g, levels, n)
 }
 
-/// Refuses a constant-level INVARIANT or PROPERTY whose value is not TRUE, as TLC does once,
-/// at startup, before it computes any state ("The invariant of Inv is equal to FALSE")
+/// Refuses a constant-level INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT whose value
+/// is FALSE, as TLC does once at startup before computing any state
 fn check_constant_checks(
     g: &Gen,
     cfg: &cfg::Base,
     levels: &HashMap<String, Level>,
     constants: &HashSet<&str>,
 ) -> Result<()> {
-    for (what, names) in [
-        ("invariant", &cfg.invariants),
-        ("property", &cfg.properties),
+    for (what, names, init_stage) in [
+        ("invariant", &cfg.invariants, true),
+        ("property", &cfg.properties, true),
+        ("constraint", &cfg.constraints, true),
+        ("action constraint", &cfg.action_constraints, false),
     ] {
         for n in names {
             // TLC checks at startup only a definition the cfg names; a constant replaced by
@@ -1453,12 +1521,13 @@ fn check_constant_checks(
             };
             match startup_value(g, body) {
                 // a value that is no Boolean fails TLC's evaluation of the check instead,
-                // which the initial states' check reports as TLC does
+                // which the state or transition check reports as TLC does
                 Startup::Value(c) if c == CV::Bool(false) => {
                     return Err(config_error(format!("The {what} of {n} is equal to {c}")));
                 }
-                // TLC raises the error evaluating it at startup, before any successor
-                Startup::Error(m) => {
+                // TLC raises a constant invariant/property/constraint error during Init; an
+                // action constraint is only evaluated on transitions, so leave it for Next
+                Startup::Error(m) if init_stage => {
                     return Err(Rejected::Init(format!(
                         "{INIT_EVAL_ERROR}: evaluating the {what} {n} raises TLC's error{m}"
                     ))
@@ -1477,7 +1546,7 @@ fn check_constant_checks(
 /// the generator cannot evaluate, such as one calling an operator TLC implements in Java that
 /// the generator does not reproduce, refuses the model as unsupported, since a search that ran
 /// without it could pass where TLC fails
-fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
+fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module], cfg: &cfg::Base) -> Result<()> {
     // TLC computes its constant definitions before the ASSUMEs, so what they print, draw
     // and write comes first; one it cannot compute is computed at its use instead
     g.builtins.set_startup(true);
@@ -1485,6 +1554,7 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
         let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
     }
     g.builtins.set_startup(false);
+    check_constant_cfg(g, cfg)?;
     for m in modules {
         for a in &m.assumes {
             let at = format!("{} of module {}", a.range, m.name);
@@ -1740,6 +1810,46 @@ fn check_constants(
             format!("the cfg substitutes {y}, which is not defined, for {x}")
         }));
     }
+    // TLC refuses a replacement that takes another number of arguments than what it
+    // replaces, whether or not the spec applies it; a standard operator's is left to it
+    let arity = |n: &str| {
+        defs.get(n).map(|d| d.params.len()).or_else(|| {
+            modules
+                .iter()
+                .find(|m| m.constants.iter().any(|c| c == n))
+                .map(|m| m.constant_arity.get(n).copied().unwrap_or(0))
+        })
+    };
+    if let Some((x, y)) = cfg
+        .substitutions
+        .iter()
+        .find(|(x, y)| matches!((arity(x), arity(y)), (Some(a), Some(b)) if a != b))
+    {
+        return Err(config_error(format!(
+            "The configuration file substitutes for {x} with {y} of different number of arguments."
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a cfg constant holding a set TLC cannot sort, such as `{1_x, 2_x}`: TLC normalizes
+/// every cfg value before it evaluates anything, so it stops there, used or not, while the
+/// search would go on from values TLC never reaches
+fn refuse_unsortable_cfg_sets(g: &Gen, cfg: &cfg::Base) -> Result<()> {
+    fn stops(c: &CV, ord: &stage::TlcOrder) -> bool {
+        match c {
+            CV::Set(xs) => xs.iter().any(|x| stops(x, ord)) || stage::sort_stops(xs, ord),
+            CV::Tup(xs) => xs.iter().any(|x| stops(x, ord)),
+            _ => false,
+        }
+    }
+    for (n, v) in &cfg.constants {
+        if stops(&cfg_cv(v), &g.order) {
+            bail!(
+                "the cfg's value of {n}, {v}, holds a set TLC cannot sort, which stops TLC at startup"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1764,6 +1874,9 @@ pub struct Report {
     pub io: const_eval::Io,
     /// Next's actions in the order TLC's coverage lists them, those no slot takes among them
     pub actions: Vec<String>,
+    /// Whether a CONSTRAINT or ACTION_CONSTRAINT may raise TLC's error on a successor, which
+    /// the runner reports as Next's
+    pub constraint_raises: bool,
 }
 
 /// One unrolled action instance
@@ -1953,28 +2066,58 @@ type BoundAtom = ((String, Vec<Step>), Measure, Option<i64>, Option<i64>);
 
 impl<'a> Gen<'a> {
     /// Whether `a` is a conjunction of `[]P` with each P a state predicate, collecting the Ps
-    fn boxed_state_preds(&self, a: &'a Ast, out: &mut Vec<&'a Ast>) -> bool {
+    /// with the names TLC reports them by; `inner` is the innermost definition holding `a`,
+    /// and `depth` how many conjunctions and names deep `a` is, past which a recursive
+    /// definition is left to the liveness split, which refuses it
+    fn boxed_state_preds(
+        &self,
+        inner: &str,
+        a: &'a Ast,
+        out: &mut Vec<(String, &'a Ast)>,
+        depth: u32,
+    ) -> bool {
+        if depth > 64 {
+            return false;
+        }
         match a {
-            Ast::And(xs) => xs.iter().all(|x| self.boxed_state_preds(x, out)),
+            Ast::And(xs) => xs
+                .iter()
+                .all(|x| self.boxed_state_preds(inner, x, out, depth + 1)),
             Ast::Temporal("[]", xs) if xs.len() == 1 => {
-                // [][]P is []P, which TLC checks as an invariant too, also through a name
-                // such as `Q == []P` in `[]Q`
-                let x = self.unfold(&xs[0]);
-                if matches!(x, Ast::Temporal("[]", _)) {
-                    return self.boxed_state_preds(x, out);
-                }
+                // TLC checks `[][]P`, also through a name such as `Q == []P` in `[]Q`,
+                // through its tableau as it expands each state, which the liveness split
+                // refuses
+                let (_, x) = self.unfold_named(inner, &xs[0]);
                 if self.temporal(x) || !self.is_primeless(&xs[0], &None) {
                     return false;
                 }
-                out.push(&xs[0]);
+                out.push((liveness::always_name(inner, &xs[0]).to_string(), &xs[0]));
                 true
             }
             Ast::Ident(_) => {
-                let x = self.unfold(a);
-                !std::ptr::eq(x, a) && self.boxed_state_preds(x, out)
+                let (def, x) = self.unfold_named(inner, a);
+                !std::ptr::eq(x, a) && self.boxed_state_preds(&def, x, out, depth + 1)
             }
             _ => false,
         }
+    }
+
+    /// [`Self::unfold`], with the name of the last definition it unfolded, else `name`
+    fn unfold_named(&self, name: &str, a: &'a Ast) -> (String, &'a Ast) {
+        let (mut name, mut a) = (name.to_string(), a);
+        for _ in 0..64 {
+            match a {
+                Ast::Ident(n) if !self.vars.contains(n) => {
+                    let n = self.subst.get(n).map_or(n.as_str(), String::as_str);
+                    match self.defs.get(n) {
+                        Some(d) if d.params.is_empty() => (name, a) = (n.to_string(), &d.body),
+                        _ => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+        (name, a)
     }
 
     /// `a` with the name of an operator without parameters replaced by its definition, or by
@@ -2015,6 +2158,52 @@ impl<'a> Gen<'a> {
                 .any(|c| go(g, c, seen))
         }
         go(self, a, &mut HashSet::new())
+    }
+
+    /// The members of a SYMMETRY set with fewer than two, which TLC warns of and checks
+    /// without symmetry, or `None` when it has two or more; `Permutations(S)` is listed only
+    /// for S of at most one element
+    fn sym_few(&self, env: &Env<'a>, a: &'a Ast) -> std::result::Result<Option<Vec<CV>>, String> {
+        let listed = |a: &'a Ast| -> std::result::Result<Option<Vec<CV>>, String> {
+            match self.ev(&mut Cx::default(), env, a)? {
+                V::C(s) => {
+                    let xs = s.elems()?;
+                    Ok((xs.len() < 2).then_some(xs))
+                }
+                v => Err(format!("not a constant set of permutations: {v:?}")),
+            }
+        };
+        match a {
+            Ast::Bin("\\cup", l, r) => {
+                let (Some(l), Some(r)) = (self.sym_few(env, l)?, self.sym_few(env, r)?) else {
+                    return Ok(None);
+                };
+                let mut all = l;
+                all.extend(
+                    r.into_iter()
+                        .filter(|x| !all.contains(x))
+                        .collect::<Vec<_>>(),
+                );
+                Ok((all.len() < 2).then_some(all))
+            }
+            Ast::Apply(p, args) if p == "Permutations" && args.len() == 1 => {
+                match self.ev(&mut Cx::default(), env, &args[0])? {
+                    V::C(s) if s.elems()?.len() >= 2 => Ok(None),
+                    V::C(_) => listed(a),
+                    v => Err(format!("Permutations of a non-constant set {v:?}")),
+                }
+            }
+            Ast::Ident(n)
+                if stage::lookup(env, n).is_none()
+                    && self
+                        .defs
+                        .get(n.as_str())
+                        .is_some_and(|d| d.params.is_empty()) =>
+            {
+                self.sym_few(env, &self.defs[n.as_str()].body)
+            }
+            _ => listed(a),
+        }
     }
 
     /// Generators of a SYMMETRY set: `Permutations(S)` gives the adjacent transpositions of
@@ -2390,6 +2579,15 @@ fn front(args: &Args) -> Result<Front> {
     } = parsed.lower()?;
     load(&sources, &name, &mut modules, &mut uses, &mut skipped)?;
     check_identity(&modules, &uses.identity)?;
+    let root_sees = uses.visible.get(&name).cloned().unwrap_or_default();
+    uses.cfg_hidden = uses
+        .locals
+        .iter()
+        .filter(|(m, _)| **m != name)
+        .flat_map(|(_, l)| l.hidden())
+        .filter(|n| !root_sees.contains(*n))
+        .cloned()
+        .collect();
     let cdot = modules
         .iter()
         .flat_map(|m| &m.defs)
@@ -2447,18 +2645,28 @@ fn front(args: &Args) -> Result<Front> {
         }
         cfg::scope_value(&mut modules, &uses.instance_params, s).map_err(|e| eyre!(e))?;
     }
-    // a PROPERTY or INVARIANT naming a declared constant the cfg gives a value, rather than
-    // a definition: TLC checks it once, at startup, ignoring one equal to TRUE and refusing
-    // any other value. A `<-` for the constant wins over its value, and the name is then
-    // checked on every state like a definition; a value for a name the spec does not declare
-    // leaves the name undefined
-    for (what, names) in [
-        ("property", &mut cfg.properties),
-        ("invariant", &mut cfg.invariants),
+    // an INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT naming a declared constant or a
+    // definition the cfg gives a value, which outranks the definition: TLC checks it once at
+    // startup (constraints only after confirming an initial predicate exists), ignoring TRUE
+    // and refusing any other value. A `<-` for the name wins over its value, and the name is
+    // then checked per state/step like a definition; a value for a name the spec neither
+    // declares nor defines leaves the name undefined
+    let has_init = cfg.spec.is_some() || cfg.init.is_some();
+    for (what, names, active) in [
+        ("invariant", &mut cfg.invariants, true),
+        ("property", &mut cfg.properties, true),
+        ("constraint", &mut cfg.constraints, has_init),
+        ("action constraint", &mut cfg.action_constraints, has_init),
     ] {
+        if !active {
+            continue;
+        }
         let mut refused = None;
         names.retain(|n| {
-            let declared = modules.iter().any(|m| m.constants.iter().any(|c| c == n));
+            let declared = modules
+                .iter()
+                .any(|m| m.constants.iter().any(|c| c == n) || m.defs.iter().any(|d| d.name == *n))
+                && !uses.cfg_hidden.contains(n);
             if !declared || cfg.substitutions.iter().any(|(x, _)| x == n) {
                 return true;
             }
@@ -2545,6 +2753,7 @@ fn builtins_config(
             })
             .collect(),
         models: cfg_models(cfg, scoped),
+        max_set_size: args.max_set_size.max(1),
         effects: if args.no_effects {
             const_eval::Effects::Withhold
         } else {
@@ -2679,6 +2888,8 @@ fn new_gen<'a>(
         subst_cycle: Default::default(),
         actions: Default::default(),
         dead_actions: Default::default(),
+        forked_sets: Default::default(),
+        constraint_raises: Default::default(),
         quiet_sets: Default::default(),
         cont: Default::default(),
         cdot,
@@ -2691,6 +2902,7 @@ fn new_gen<'a>(
         sparse: Default::default(),
         startup: Vec::new(),
         tlc_ints: false,
+        walk_assigned: false,
     }
 }
 
@@ -2730,6 +2942,7 @@ fn compile_staged(
         tables,
     } = front(args)?;
     let named = checked_names(&cfg);
+    let cfg_hidden = std::mem::take(&mut uses.cfg_hidden);
     let mut g = new_gen(
         &modules,
         &mut uses,
@@ -2743,10 +2956,18 @@ fn compile_staged(
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     g.tlc_ints = args.tlc_ints;
+    g.walk_assigned = args.walk_assigned;
     if args.member_loops {
         g.action_unroll = stage::WITNESS_ELEMS;
     }
     check_constants(&modules, &g.defs, &cfg)?;
+    if let Some(n) = modules.iter().find_map(|m| let_register_write(m, &g.defs)) {
+        bail!(
+            "the LET definition {n} writes a TLC register with TLCSet, which TLC evaluates once \
+             per LET read as an expression but at each use in a LET walked as an action; \
+             only tier 0 follows that"
+        );
+    }
     let e = |s: String| eyre!(s);
     // TLC refuses the conflict while it reads the cfg, before it evaluates any ASSUME
     if cfg.spec.is_some() && (cfg.init.is_some() || cfg.next.is_some()) {
@@ -2754,7 +2975,8 @@ fn compile_staged(
             "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other",
         ));
     }
-    check_cfg_names(&g, &cfg)?;
+    check_cfg_names(&g, &cfg, &cfg_hidden)?;
+    refuse_unsortable_cfg_sets(&g, &cfg)?;
     // the cfg names the root module's scope: its constants and those of the modules it
     // extends, not those only a named instance declares
     let root_constants: HashSet<&str> = modules
@@ -2772,8 +2994,11 @@ fn compile_staged(
         .collect();
     // what the constants print and write from here on stands should the round fail
     let io = const_eval::KeepIo::new(&g.builtins);
-    check_assumes(&g, &modules)?;
+    check_assumes(&g, &modules, &cfg)?;
     check_substitutes(&g, &cfg.substitutions, &root_constants)?;
+    if let Some(s) = &cfg.spec {
+        refuse_spec_constants(&g, &levels, &root_constants, s)?;
+    }
     check_constant_checks(&g, &cfg, &levels, &root_constants)?;
     // TLC's registers keep what the ASSUMEs set, so Init and the search start from them
     for (i, v) in g.builtins.int_registers() {
@@ -2863,24 +3088,38 @@ fn compile_staged(
     let mut notes = Vec::new();
     let mut prop_invs: Vec<(String, &Ast, Env)> = Vec::new();
     let mut unchecked = Vec::new();
-    let mut live = liveness::Live {
-        fair_src,
-        ..Default::default()
-    };
+    let mut live = liveness::Live::with_fairness(fair_src);
     for n in &cfg.properties {
         let d = g.cfg_def(n).ok_or_else(|| undefined("PROPERTY", n))?;
         let mut ps = Vec::new();
-        if d.params.is_empty() && g.boxed_state_preds(&d.body, &mut ps) {
+        if d.params.is_empty() && g.boxed_state_preds(n, &d.body, &mut ps, 0) {
             notes.push(format!(
                 "PROPERTY {n} is []P with P a state predicate, checked as an invariant"
             ));
-            prop_invs.extend(ps.into_iter().map(|p| (n.clone(), p, None)));
+            prop_invs.extend(ps.into_iter().map(|(by, p)| (by, p, None)));
         } else if args.skip_liveness {
+            // the []P conjuncts stay checked as invariants, as TLC checks them; the rest
+            // needs the liveness pass. A formula whose conjuncts cannot be told apart is
+            // refused, since dropping it could drop a []P that fails
+            if !d.params.is_empty() {
+                bail!("PROPERTY {n} takes parameters");
+            }
+            let mut scratch = liveness::Live::default();
+            scratch
+                .safety_property(&g, n, &d.body, &None)
+                .map_err(|m| eyre!("{m}"))?;
+            if !scratch.invs.is_empty() {
+                notes.push(format!(
+                    "PROPERTY {n} has a []P conjunct with P a state predicate, checked as an invariant"
+                ));
+                prop_invs.extend(scratch.invs);
+            }
             unchecked.push(n.clone());
         } else {
             if !d.params.is_empty() {
                 bail!("PROPERTY {n} takes parameters");
             }
+            let before = live.invs.len();
             live.property(&g, n, &d.body, &None).map_err(|m| {
                 let m = if m.starts_with("PROPERTY ") {
                     m
@@ -2889,13 +3128,15 @@ fn compile_staged(
                 };
                 eyre!("{m} (--skip-liveness checks safety only)")
             })?;
+            for _ in before..live.invs.len() {
+                notes.push(format!(
+                    "PROPERTY {n} has a []P conjunct with P a state predicate, checked as an invariant"
+                ));
+            }
+            // TLC checks each PROPERTY's invariants in the cfg's order, so a later boxed-only
+            // PROPERTY's come after these
+            prop_invs.extend(live.invs.drain(before..));
         }
-    }
-    for (n, p, env) in std::mem::take(&mut live.invs) {
-        notes.push(format!(
-            "PROPERTY {n} has a []P conjunct with P a state predicate, checked as an invariant"
-        ));
-        prop_invs.push((n, p, env));
     }
     if !unchecked.is_empty() {
         notes.push(format!(
@@ -3191,22 +3432,35 @@ fn compile_staged(
                 .defs
                 .get(n.as_str())
                 .ok_or_else(|| undefined("SYMMETRY", n))?;
-            let mut gens = Vec::new();
-            g.sym_gens(&None, &d.body, &mut gens)
+            let few = g
+                .sym_few(&None, &d.body)
                 .map_err(|m| eyre!("SYMMETRY {n}: {m}"))?;
-            let c = sym::canon(g.layout.as_ref().unwrap(), &gens).map_err(e)?;
-            notes.push(match c.walk {
-                sym::Walk::Whole { order } => format!(
-                    "SYMMETRY {n}: fingerprints the least of each state's {order} images"
-                ),
-                sym::Walk::Factored { .. } => format!(
-                    "SYMMETRY {n}: fingerprints the least of each state's {} images, found factor by factor over {} images, as its symmetry sets meet in no variable",
-                    c.walk.order(),
-                    c.walk.images()
-                ),
-            });
-            sym_gens = gens;
-            Some(c.src)
+            if few.is_some() {
+                // TLC warns that the set "contains less than two elements" and checks
+                // every state, though its one member may be a permutation other than
+                // the identity
+                notes.push(format!(
+                    "SYMMETRY {n}: the set has fewer than two elements, so TLC checks without symmetry"
+                ));
+                None
+            } else {
+                let mut gens = Vec::new();
+                g.sym_gens(&None, &d.body, &mut gens)
+                    .map_err(|m| eyre!("SYMMETRY {n}: {m}"))?;
+                let c = sym::canon(g.layout.as_ref().unwrap(), &gens).map_err(e)?;
+                notes.push(match c.walk {
+                    sym::Walk::Whole { order } => format!(
+                        "SYMMETRY {n}: fingerprints the least of each state's {order} images"
+                    ),
+                    sym::Walk::Factored { .. } => format!(
+                        "SYMMETRY {n}: fingerprints the least of each state's {} images, found factor by factor over {} images, as its symmetry sets meet in no variable",
+                        c.walk.order(),
+                        c.walk.images()
+                    ),
+                });
+                sym_gens = gens;
+                Some(c.src)
+            }
         }
     };
 
@@ -3254,9 +3508,6 @@ fn compile_staged(
     // TLC checks each initial state's CONSTRAINT and invariants as Init finds it, so they read
     // the registers as Init's effects up to that state and the checks before it left them
     g.rt.restart();
-    // whether some initial state was not packed into `init`: pruned, dropped for its view,
-    // or past the one whose view stops the run
-    let mut unpacked = false;
     // the Init branch that raises TLC's error after the states before it
     let mut cut = None;
     'brs: for (i, b) in init_brs.iter().enumerate() {
@@ -3341,7 +3592,6 @@ fn compile_staged(
             // but TLC still checks the invariants and the PROPERTIES' initial-state conjuncts
             // on it, so the first that fails is recorded for the run to report
             if !ok {
-                unpacked = true;
                 // whether the check fails on the state: Some(true) where evaluating it raises
                 // TLC's error, which a value that is no Boolean is too
                 let mut fails = |what: &str, env: &Env, p: &Ast| -> Result<Option<bool>> {
@@ -3422,7 +3672,6 @@ fn compile_staged(
                         g.pack_const(&vc.lay, &v, &mut vw)
                             .map_err(|m| eyre!("VIEW {n} of an initial state: {m}"))?;
                         if !init_views.insert(vw) {
-                            unpacked = true;
                             continue;
                         }
                     }
@@ -3432,7 +3681,6 @@ fn compile_staged(
                             "VIEW {n}: evaluating it on an initial state fails ({m}), so the run stops there, as TLC does"
                         ));
                         init_error = Some(InitStop::View);
-                        unpacked = true;
                         break 'brs;
                     }
                     Err(m) => bail!("VIEW {n} of an initial state: {m}"),
@@ -3506,6 +3754,7 @@ fn compile_staged(
     g.actions.borrow_mut().clear();
     g.dead_actions.borrow_mut().clear();
     g.note_action(&cx);
+    let reads_before_next = g.rt.reads();
     let brs = g.enumerate(next_ast, &None, cx).map_err(e)?;
     // no family loop level may span multiple slots, as each slot walks its loop in full before
     // the next slot runs
@@ -3707,6 +3956,16 @@ fn compile_staged(
                 );
             }
         }
+        if let Some(at) = &ac_from
+            && raises(
+                constraint
+                    .iter()
+                    .flat_map(|c| &c.checks)
+                    .chain(&b.checks[*at..]),
+            )
+        {
+            g.constraint_raises.set(true);
+        }
         // the CONSTRAINT staged on the packed successor may prune whatever the slot builds
         let prunable = rt_checks
             || constraint.as_ref().is_some_and(|c| c.holds != "true")
@@ -3784,6 +4043,9 @@ fn compile_staged(
             }
             r => r,
         };
+        if raises(&cx.checks) {
+            g.constraint_raises.set(true);
+        }
         // a check raised while evaluating the constraint stops the run, as TLC's error
         // would, rather than pruning the successor
         let ovf: Vec<(String, stage::Kind)> = cx
@@ -3813,6 +4075,9 @@ fn compile_staged(
     let mut invariant_effects = Vec::new();
     let reads_before_invariants = g.rt.reads();
     let sets_before_invariants = g.rt.sets();
+    // what Next and the checks of its successors read, which run as `successors` builds each
+    // successor, before the runner checks any successor's invariants
+    let next_reads = reads_before_invariants > reads_before_next;
     for (n, body, env) in inv_list {
         // the checks this invariant raises are its own, so a failed one names it; a value an
         // earlier invariant cached keeps that one's checks, which run first anyway
@@ -3865,6 +4130,19 @@ fn compile_staged(
             "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates \
              those checks on each initial state before it finds the next, which is not \
              supported"
+        );
+    }
+    // TLC checks each successor's invariants before it evaluates the next branch of Next,
+    // where the runner checks them once it has built the state's successors, and a slot that
+    // folds a primeless fork runs every branch's write before its one successor: a register
+    // one writes and the other reads would see another value
+    let inv_reads = g.rt.reads() > reads_before_invariants;
+    let inv_sets = g.rt.sets() > sets_before_invariants;
+    if (g.forked_sets.get() && inv_reads) || (inv_sets && next_reads) {
+        bail!(
+            "an invariant reads a register that a fork of Next writes, or writes one that Next \
+             reads: TLC checks each successor's invariants before it evaluates the next branch \
+             of Next, which is not supported"
         );
     }
     // the run checks the initial states' invariants after it has replayed all of Init's
@@ -3968,26 +4246,11 @@ fn compile_staged(
         ));
     }
 
-    // TLC counts the distinct initial states as generated (ModelChecker.java sets the count
-    // to its fingerprint set's size after Init), while Init's branches can repeat a state, as
-    // the disjuncts of a P => Q that both hold do
-    // the states packed into `init` are those distinct states, as their encoding keeps
-    // distinct values apart, unless some were not packed
-    let init_generated = if unpacked {
-        init_brs
-            .iter()
-            .flat_map(Cx::init_states)
-            .map(|a| {
-                lay.vars
-                    .iter()
-                    .map(|(n, _)| format!("{:?}", a.get(n)))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<BTreeSet<_>>()
-            .len()
-    } else {
-        init.len()
-    };
+    // TLC counts every state Init gives as generated, a repeat too, as two disjuncts that
+    // assign the same values give; `enumerate` already folds what TLC evaluates as a Boolean
+    // once every variable is assigned, so each state a live branch stands for is one TLC
+    // generates
+    let init_generated: usize = init_brs.iter().map(Cx::init_count).sum();
     let pruned_slots = slots.iter().filter(|s| s.pruned.is_some()).count();
     if pruned_slots > 0 {
         notes.push(format!(
@@ -4100,6 +4363,7 @@ fn compile_staged(
     };
     notes.extend(g.builtins.take_notes());
     let report = Report {
+        constraint_raises: g.constraint_raises.get(),
         spec: args.spec.display().to_string(),
         cfg: args.cfg.display().to_string(),
         notes,
@@ -4122,6 +4386,56 @@ fn compile_staged(
             .collect(),
     };
     Ok((model, report))
+}
+
+/// Refuses a CONSTRAINT or ACTION_CONSTRAINT that may raise an error on a successor, whose
+/// checks are `checks`: TLC traces the successor it was evaluating and exits by the error's
+/// Java class (255 for `\div` by 0, 75 for a value outside a domain, 14 for Assert), where
+/// the compiled run reports an error computing a successor of its predecessor
+/// Refuses a SPECIFICATION that conjoins a constant TLC may not read as TRUE: TLC reads each
+/// such conjunct by its value as it reads the cfg, between the INVARIANTs' and the
+/// PROPERTYs' values, and stops on one that is FALSE ("The spec is trivially false"), which
+/// the compiled model would read as an initial predicate with no state
+fn refuse_spec_constants(
+    g: &Gen,
+    levels: &HashMap<String, Level>,
+    constants: &HashSet<&str>,
+    spec: &str,
+) -> Result<()> {
+    let r = g.subst.get(spec).map_or(spec, String::as_str);
+    // a SPECIFICATION that is itself constant is refused with its value as Init is read
+    if startup_constant(g, levels, r).is_some() {
+        return Ok(());
+    }
+    // a SPECIFICATION the generator cannot split is refused where Init and Next are read
+    let Ok(inits) = g.spec_inits(spec) else {
+        return Ok(());
+    };
+    for a in inits {
+        let constant = match a {
+            Ast::Bool(b) => !b,
+            Ast::Ident(n) if g.vars.iter().all(|v| v != n) => {
+                constants.contains(n.as_str())
+                    || startup_constant(g, levels, g.subst.get(n).map_or(n, String::as_str))
+                        .is_some()
+            }
+            _ => false,
+        };
+        if constant && !matches!(startup_value(g, a), Startup::Value(CV::Bool(true))) {
+            bail!(
+                "a SPECIFICATION that conjoins a constant which may not be TRUE is not \
+                 supported: TLC reads it by its value as it reads the cfg"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether any of `checks` raises TLC's error where it fails, which in a CONSTRAINT or
+/// ACTION_CONSTRAINT stops the runner as Next's error would, though TLC traces the successor
+/// it evaluated and exits by the kind of error
+fn raises<'c>(checks: impl IntoIterator<Item = &'c (String, stage::Kind)>) -> bool {
+    checks.into_iter().any(|(_, k)| k.raises())
 }
 
 /// The residual CONSTRAINT conjuncts on the successor branch `b` builds, staged over the values
@@ -5408,6 +5722,9 @@ fn run(args: &Args) -> Result<()> {
     for a in &report.actions {
         eprintln!("action: {a}");
     }
+    if report.constraint_raises {
+        eprintln!("constraint-raises");
+    }
     Ok(())
 }
 
@@ -5963,6 +6280,55 @@ fn check_substitutes(g: &Gen, subs: &[(String, String)], constants: &HashSet<&st
     Ok(())
 }
 
+/// TLC's refusals of a constant INIT, NEXT or FALSE INVARIANT (and, when no SPECIFICATION can
+/// fail before them, FALSE CONSTRAINT or ACTION_CONSTRAINT), which it makes as it reads the
+/// cfg, after the constant definitions and before the ASSUMEs
+fn check_constant_cfg(g: &Gen, cfg: &cfg::Base) -> Result<()> {
+    let constant = |n: &str| !above_constant(g, &Ast::Ident(n.to_string()), &mut HashSet::new());
+    let check_false = |what: &str, names: &[String]| -> Result<()> {
+        for n in names {
+            if g.subst.contains_key(n.as_str())
+                || !g.defs.get(n.as_str()).is_some_and(|d| d.params.is_empty())
+                || !constant(n)
+            {
+                continue;
+            }
+            // TLC checks the value it computed at startup, and one that fails to compute stays
+            // a predicate checked per state
+            let mut cx = Cx::default();
+            // a value that is no Boolean is TLC's evaluation error on the first state instead
+            if let Ok(V::C(CV::Bool(false))) = g.ev(&mut cx, &None, &Ast::Ident(n.to_string()))
+                && cx.checks.is_empty()
+            {
+                return Err(config_error(format!("The {what} of {n} is equal to FALSE")));
+            }
+        }
+        Ok(())
+    };
+    check_false("invariant", &cfg.invariants)?;
+    // without variables both always are, which TLC refuses all the same
+    if cfg.spec.is_none() {
+        for (what, n) in [
+            ("initial predicate", &cfg.init),
+            ("next state action", &cfg.next),
+        ] {
+            if let Some(n) = n
+                && g.defs.get(n.as_str()).is_some_and(|d| d.params.is_empty())
+                && constant(n)
+            {
+                return Err(config_error(format!(
+                    "The {what} {n} cannot be a constant."
+                )));
+            }
+        }
+        if cfg.init.is_some() {
+            check_false("constraint", &cfg.constraints)?;
+            check_false("action constraint", &cfg.action_constraints)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether `a` is above SANY's constant level, through the definitions it names: it reads a
 /// variable, or primes, `UNCHANGED`, `[A]_v`, `\cdot`, `ENABLED` or a temporal operator raise
 /// it. TLC evaluates a constant-level definition once at startup and leaves the others be
@@ -6220,7 +6586,8 @@ mod tests {
     }
 
     /// Init's overlapping disjuncts give each initial state once, in the order first reached,
-    /// so a simulation picks each as often as any other
+    /// so a simulation picks each as often as any other, and count the repeat generated, as
+    /// TLC does
     #[test]
     fn init_keeps_each_state_once() {
         let dir = std::env::temp_dir().join(format!("tla-gpu-gen-initdup-{}", std::process::id()));
@@ -6245,7 +6612,7 @@ mod tests {
         )
         .expect("InitDup generates");
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!((model.init.len(), model.init_generated), (3, 3));
+        assert_eq!((model.init.len(), model.init_generated), (3, 4));
         assert_eq!(
             model
                 .init
@@ -8039,12 +8406,13 @@ mod tests {
                 cfg.replace("{p1, p2}", "{a_1, a_2}"),
                 None,
             ),
-            // TLC types a model value by its first character whatever that is
+            // TLC types a model value by its first character whatever that is, so it cannot
+            // sort {1_x, 2_x} and stops on the cfg's value before it evaluates anything
             (
                 "vardigit",
                 main("", "m # (CHOOSE p \\in P : TRUE)"),
                 cfg.replace("{p1, p2}", "{1_x, 2_x}"),
-                None,
+                Some("holds a set TLC cannot sort"),
             ),
             // TLC: tests "val" \in Nat, its error, before it reaches the names x and z
             (

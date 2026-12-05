@@ -36,7 +36,7 @@ mod fair;
 pub mod generated;
 mod lamport;
 mod liveness;
-mod memory;
+pub mod memory;
 pub mod progress;
 pub mod rt;
 mod simulate;

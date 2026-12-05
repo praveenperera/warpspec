@@ -107,14 +107,10 @@ const CASES: &[Case] = &[
             message: "The second argument of ^ should be a natural number, but instead it is:\n-1",
         }),
     ),
-    // in the second action of a composition, an ACTION_CONSTRAINT and a branch the level picks
+    // in the second action of a composition and a branch the level picks (in an
+    // ACTION_CONSTRAINT, see `an_overflow_in_an_action_constraint_stops_the_check`)
     case(
         "Cdot",
-        255,
-        overflow("2147483647+1", "Overflow when computing 2147483647+1"),
-    ),
-    case(
-        "Constr",
         255,
         overflow("2147483647+1", "Overflow when computing 2147483647+1"),
     ),
@@ -257,7 +253,7 @@ fn check_reports_tlcs_errors_on_the_rustc_runner() {
 #[test]
 fn no_trace_keeps_the_verdict() {
     // the failing state tells TLC's error, so leaving the trace out changes nothing else
-    for name in ["Add", "InvLater", "Constr"] {
+    for name in ["Add", "InvLater"] {
         let c = CASES.iter().find(|c| c.cfg == name).unwrap();
         let out = check(c, "jit", &["--no-trace"]);
         assert_check(c, "jit --no-trace", &out);
@@ -366,6 +362,35 @@ fn a_narrower_room_keeps_the_helpers_its_wide_sequences_call() {
             "{backend}: {v}"
         );
     }
+}
+
+/// TLC overflows in the ACTION_CONSTRAINT `x' + 1 > 0` on the successor x = 2147483647 and
+/// traces it (exit 255, 2 states), where the runner reports Next's error at the state before:
+/// a compiled check stops rather than answer with that trace, and tier 0, which cannot tell
+/// TLC's exit code for an error in a constraint, refuses it too
+#[test]
+fn an_overflow_in_an_action_constraint_stops_the_check() {
+    let constr = Case {
+        spec: "Overflow",
+        cfg: "Constr",
+        exit: 1,
+        error: None,
+    };
+    for extra in [&[][..], &["--no-trace"]] {
+        let v = json(&check(&constr, "jit", extra));
+        assert_eq!(v["exit_code"], 1, "{extra:?}: {v}");
+        assert_eq!(v["error"]["kind"], "generation", "{extra:?}: {v}");
+        let message = v["error"]["message"].as_str().expect("a message");
+        assert!(
+            message.contains("CONSTRAINT or ACTION_CONSTRAINT may have raised"),
+            "{message}"
+        );
+        assert!(v["trace"].is_null(), "{extra:?}: {v}");
+    }
+    let out = warpspec_tlc(&constr, false);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(!text.contains("The behavior up to this point"), "{text}");
 }
 
 /// `warpspec tlc` on case `c`, with `-tool` when `tool`

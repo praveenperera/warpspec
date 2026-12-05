@@ -31,13 +31,21 @@
     "cfg": { "type": ["string", "null"] },
     "backend": { "enum": ["cpu", "gpu", "metal", null] },
     "cpu_backend": {
-      "enum": ["jit", "c", "rustc", null],
-      "description": "What compiled the model a CPU check ran"
+      "enum": ["jit", "interp", "c", "rustc", null],
+      "description": "What ran a CPU check: a compiled model, or the tier-0 interpreter (interp)"
     },
     "threads": { "type": ["integer", "null"], "minimum": 1 },
     "device": { "type": ["string", "null"], "description": "The GPU a GPU check ran on" },
     "stats": {
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/stats" }]
+    },
+    "stopped_bfs": {
+      "description": "The totals TLC closes with after a failure stopped a breadth-first search, counted at the failure as TLC counts them: the failing successor generated and distinct but not queued, the rest of the level queued. Only tier 0 counts these; null after a pass, for a compiled search (see `compiled_bfs`), and for an initial state that violates an invariant or property, after which TLC prints no totals",
+      "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/stopped_bfs" }]
+    },
+    "compiled_bfs": {
+      "description": "A compiled search's own counts after a failure stopped it, as the failing level started or as its property check kept them. These are not TLC's closing totals, which count part of the failing level too; null after a pass and when tier 0 checked the spec (see `stopped_bfs`)",
+      "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/stopped_bfs" }]
     },
     "simulation": {
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/simulation" }]
@@ -100,6 +108,19 @@
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/checkpoint" }]
     },
     "runner_log": { "type": "array", "items": { "type": "string" } },
+    "tier0": {
+      "type": "object",
+      "description": "What the tier-0 interpreter did in this check; absent when it did not run",
+      "required": ["outcome", "seconds"],
+      "properties": {
+        "outcome": {
+          "enum": ["checked", "promoted", "declined", "fallback", "refused"],
+          "description": "checked: its verdict is the report's; promoted: it passed its limit and the compiled model took over; declined: it does not evaluate the spec, or met an error the compiled model reports; fallback: the generator refused the spec and the interpreter checked it; refused: neither could"
+        },
+        "reason": { "type": "string", "description": "Why it was not checked" },
+        "seconds": { "$ref": "#/$defs/seconds" }
+      }
+    },
     "runner": {
       "type": ["object", "null"],
       "description": "The runner's own JSON summary, for debugging; its shape is not part of this contract"
@@ -249,6 +270,10 @@
         "generated": { "$ref": "#/$defs/count", "description": "TLC's states generated" },
         "depth": { "$ref": "#/$defs/count" },
         "init": { "$ref": "#/$defs/count" },
+        "init_generated": {
+          "$ref": "#/$defs/count",
+          "description": "Every state Init generated, repeats and pruned ones included, when the search counted them apart from the distinct ones"
+        },
         "widest_level": { "$ref": "#/$defs/count" },
         "seconds": { "$ref": "#/$defs/seconds" },
         "distinct_per_s": { "$ref": "#/$defs/rate" },
@@ -262,6 +287,21 @@
             "deadlock": { "type": "boolean" }
           }
         }
+      }
+    },
+    "stopped_bfs": {
+      "type": "object",
+      "required": ["depth", "generated", "distinct", "queue", "init"],
+      "properties": {
+        "depth": { "$ref": "#/$defs/count" },
+        "generated": { "$ref": "#/$defs/count" },
+        "distinct": { "$ref": "#/$defs/count" },
+        "queue": { "$ref": "#/$defs/count" },
+        "init": {
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/count" }],
+          "description": "Distinct initial states, null when the search stopped computing them"
+        },
+        "init_generated": { "$ref": "#/$defs/count" }
       }
     },
     "simulation": {

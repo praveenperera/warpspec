@@ -85,8 +85,8 @@ fn trace_settings_leave_the_failure_as_it_is() {
 }
 
 /// A false Assert keeps its kind wherever TLC evaluates it: on a step to a successor the
-/// CONSTRAINT prunes, before a later Append past a sequence's capacity, and in a CONSTRAINT or
-/// ACTION_CONSTRAINT, as TLC 2026.12.01 exits 14 for each
+/// CONSTRAINT prunes and before a later Append past a sequence's capacity, as TLC 2026.12.01
+/// exits 14 for each (in a CONSTRAINT, see `an_error_a_constraint_may_raise_is_tier_0s`)
 #[test]
 fn an_assert_is_one_wherever_tlc_evaluates_it() {
     let tlc = |f: &str| format!("cli/tests/specs/tlc/{f}");
@@ -105,22 +105,8 @@ fn an_assert_is_one_wherever_tlc_evaluates_it() {
             &["--simulate", "--seed", "1"],
             "action_property_assert",
         ),
-        // in a CONSTRAINT that runs TLC's operators as the CPU explores
-        ("RuntimeAssert.tla", None, &[], "assert"),
         ("CutOrder.tla", None, &[], "assert"),
         ("CutOrder.tla", None, &["--int-bits", "32"], "assert"),
-        (
-            "ConstraintAssert.tla",
-            Some("ConstraintAssertState.cfg"),
-            &[],
-            "assert",
-        ),
-        (
-            "ConstraintAssert.tla",
-            Some("ConstraintAssertStep.cfg"),
-            &[],
-            "assert",
-        ),
     ] {
         for backend in ["jit", "rustc"] {
             let spec = tlc(spec);
@@ -134,6 +120,60 @@ fn an_assert_is_one_wherever_tlc_evaluates_it() {
             assert_eq!(out.status.code(), Some(14), "{args:?}: {v}");
             assert_eq!(v["error"]["kind"], kind, "{args:?}: {v}");
         }
+    }
+}
+
+/// The runner reports an error a CONSTRAINT or ACTION_CONSTRAINT raises as Next's, with the
+/// trace up to the state before, where TLC traces the successor it evaluated, and it cannot tell
+/// that error from Next's own: a compiled check of a model whose constraint may raise stops on
+/// either, and the default backend checks it on tier 0, which gives TLC's exit 14 and trace
+#[test]
+fn an_error_a_constraint_may_raise_is_tier_0s() {
+    let tlc = |f: &str| format!("cli/tests/specs/tlc/{f}");
+    // (spec, cfg, TLC's trace of x)
+    let cases: [(&str, Option<&str>, &[i64]); 4] = [
+        // an Assert in a CONSTRAINT that runs TLC's operators as the CPU explores
+        ("RuntimeAssert.tla", None, &[0, 1]),
+        (
+            "ConstraintAssert.tla",
+            Some("ConstraintAssertState.cfg"),
+            &[0, 1, 2],
+        ),
+        (
+            "ConstraintAssert.tla",
+            Some("ConstraintAssertStep.cfg"),
+            &[0, 1, 2],
+        ),
+        // Next's own Assert, beside a CONSTRAINT that could divide by zero but never does
+        ("NextAssertBesideConstraint.tla", None, &[0, 1]),
+    ];
+    for (spec, cfg, trace) in cases {
+        let spec = tlc(spec);
+        let cfg = cfg.map(tlc);
+        let mut args = vec!["check", &spec];
+        args.extend(cfg.as_deref());
+        args.extend(["--cpu", "--json"]);
+        for backend in ["jit", "rustc"] {
+            let args = [&args[..], &["--cpu-backend", backend]].concat();
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {v}");
+            assert_eq!(v["error"]["kind"], "generation", "{args:?}: {v}");
+            let message = v["error"]["message"].as_str().expect("a message");
+            assert!(
+                message.contains("CONSTRAINT or ACTION_CONSTRAINT may"),
+                "{message}"
+            );
+            assert!(v["trace"].is_null(), "{args:?}: {v}");
+        }
+        let out = harness::tier0(&[&args[..], &["--no-cache"]].concat())
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(14), "{args:?}: {v}");
+        assert_eq!(v["error"]["kind"], "assert", "{args:?}: {v}");
+        assert_eq!(v["tier0"]["outcome"], "fallback", "{args:?}: {v}");
+        assert_eq!(xs(&v), trace, "{args:?}: {v}");
     }
 }
 

@@ -44,6 +44,8 @@ pub struct Config {
     pub models: BTreeSet<String>,
     /// Whether this run may write files and start processes
     pub effects: Effects,
+    /// TLC's `-maxSetSize` bound on the sets it builds or lists (`TLCGlobals.setBound`)
+    pub max_set_size: u64,
 }
 
 /// Whether a generator run may change what lies outside the spec
@@ -67,6 +69,7 @@ impl Default for Config {
             env: Vec::new(),
             models: BTreeSet::new(),
             effects: Effects::Perform,
+            max_set_size: crate::cv::DEFAULT_MAX_SET_SIZE,
         }
     }
 }
@@ -466,7 +469,89 @@ impl Builtins {
         }
     }
 
-    /// `v` as TLC's `ToString` and `PrintT` write it, in TLC's order
+    /// TLC's `-maxSetSize`
+    pub fn max_set_size(&self) -> u64 {
+        self.config.max_set_size
+    }
+
+    /// The most members TLC's `ValueVec` holds before it checks `-maxSetSize`: it starts at
+    /// capacity 10 and checks the bound only when it grows, so it holds
+    /// `max(10, max_set_size)` members before failing with `(>max_set_size)`
+    pub fn value_vec_bound(&self) -> u64 {
+        self.config.max_set_size.max(10)
+    }
+
+    /// Refuses `op` (`TLCEval` or `ToString`) on `v` when it lists a set of more members than
+    /// TLC's `ValueVec` bound: TLC fails listing such a set it holds described, as it holds
+    /// `S \X T` or `[S -> T]`, and lists none it holds as members, as it holds `{1, 2}`,
+    /// which the generator's constant values do not tell apart. `nested` says whether `op`
+    /// lists the sets inside `v` too, as `ToString` does writing them
+    pub fn within_listing_bound(&self, v: &CV, op: &str, nested: bool) -> R<()> {
+        let bound = u128::from(self.value_vec_bound());
+        let refuse = |n: Option<u128>| {
+            let n = n.map_or_else(|| "too many".to_string(), |n| n.to_string());
+            Err(format!(
+                "{op} of a set of {n} members, past -maxSetSize {}, which TLC lists or not \
+                 depending on how it built the set",
+                self.max_set_size()
+            ))
+        };
+        match v {
+            CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => Ok(()),
+            CV::Set(xs) => {
+                if xs.len() as u128 > bound {
+                    return refuse(Some(xs.len() as u128));
+                }
+                if nested {
+                    xs.iter()
+                        .try_for_each(|x| self.within_listing_bound(x, op, nested))?;
+                }
+                Ok(())
+            }
+            CV::Tup(xs) if nested => xs
+                .iter()
+                .try_for_each(|x| self.within_listing_bound(x, op, nested)),
+            CV::Rec(fs) if nested => fs
+                .iter()
+                .try_for_each(|(_, x)| self.within_listing_bound(x, op, nested)),
+            CV::Fun(kv) if nested => kv.iter().try_for_each(|(k, x)| {
+                self.within_listing_bound(k, op, nested)?;
+                self.within_listing_bound(x, op, nested)
+            }),
+            CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => Ok(()),
+            CV::Sym(sym) => match &**sym {
+                // TLC never lists these, and lists an interval or `SUBSET S` with no
+                // `ValueVec` (`IntervalValue` and `SubsetValue` size their lists exactly)
+                Sym::Nat | Sym::Int | Sym::Str | Sym::Any | Sym::Interval(..) => Ok(()),
+                Sym::Seq(e) | Sym::Subset(e) if nested => self.within_listing_bound(e, op, nested),
+                Sym::Seq(_) | Sym::Subset(_) => Ok(()),
+                Sym::Product(_)
+                | Sym::FuncSet(..)
+                | Sym::RecSet(_)
+                | Sym::Cup(_)
+                | Sym::Diff(..)
+                | Sym::Perms(_) => match v.count() {
+                    Some(n) if n <= bound => Ok(()),
+                    // an infinite set is TLC's error however TLC built it, which `op`
+                    // raises itself
+                    None if !v.finite()? => Ok(()),
+                    n => refuse(n),
+                },
+            },
+        }
+    }
+
+    /// `v` as TLC's `ToString` writes it, in TLC's order: TLC lists a set it holds described
+    /// before it writes it, failing where counting or listing the set fails
+    /// (`ToString(Nat \cup {0})`), where [`Builtins::tlc_string`] writes it as an expression.
+    /// A set past `-maxSetSize`, which TLC may fail to list, is refused
+    pub fn tlc_string_strict(&self, v: &CV) -> R<String> {
+        self.within_listing_bound(v, "ToString", true)?;
+        check_strict_string(v)?;
+        Ok(self.tlc_string(v))
+    }
+
+    /// `v` as TLC's `PrintT` writes it, in TLC's order
     pub fn tlc_string(&self, v: &CV) -> String {
         let java = self.java_records.borrow();
         to_tlc_string_in(
@@ -833,14 +918,15 @@ impl Builtins {
 
     fn tlc_op(&self, op: &str, args: &[CV]) -> Option<R<CV>> {
         Some(match (op, args) {
-            ("ToString", [v]) => {
-                let s = self.tlc_string(v);
+            ("ToString", [v]) => self.tlc_string_strict(v).map(|s| {
                 if self.evaluates_once() {
                     self.order.intern(&s);
                 }
-                Ok(CV::Str(s))
-            }
-            ("TLCEval", [v]) => Ok(v.clone()),
+                CV::Str(s)
+            }),
+            ("TLCEval", [v]) => self
+                .within_listing_bound(v, "TLCEval", false)
+                .map(|()| v.clone()),
             ("Permutations", [s]) => permutations(s),
             ("RandomElement", [s]) => self.random_element(s),
             ("TLCGet", [k]) => self.tlc_get(k),
@@ -970,6 +1056,11 @@ impl Builtins {
                     }
                     Ok(CV::fun(domain.into_iter().zip(xs).collect()))
                 }
+                Sym::Interval(lo, hi) if hi >= lo => {
+                    let span = (*hi as i128 - *lo as i128 + 1) as u64;
+                    Ok(CV::Int(*lo + self.below(span) as i64))
+                }
+                Sym::Interval(..) => Err(eval_error("RandomElement of the empty set".into())),
                 _ => Err(eval_error(format!("RandomElement of the infinite set {s}"))),
             },
             _ => Err(eval_error(format!("RandomElement of a non-set {s}"))),
@@ -2929,7 +3020,127 @@ pub fn sort_seq(xs: Vec<CV>, mut less: impl FnMut(&CV, &CV) -> R<bool>) -> R<CV>
     Ok(CV::Tup(out))
 }
 
-/// `v` as TLC's `ToString` and `PrintT` write it
+/// TLC's `enumBound`: TLC lists a set of functions, records or tuples it writes when it has
+/// fewer members than this, and writes it as an expression otherwise
+const TLC_ENUM_BOUND: u64 = 2000;
+
+/// TLC lists `SUBSET S` it writes when `S` has fewer members than this, and writes it as
+/// `SUBSET S` otherwise
+const TLC_LISTED_SUBSET_BASE: usize = 7;
+
+/// Raises the errors TLC's `ToString` raises writing `v`, and refuses a set TLC would write as
+/// an expression, which [`write_tlc`] lists: TLC lists a set it holds described only when it
+/// is small, and fails where counting or listing it fails
+fn check_strict_string(v: &CV) -> R<()> {
+    let members = |v: &CV| v.elems()?.iter().try_for_each(check_strict_string);
+    let as_written = || {
+        Err(
+            "ToString of a large set of functions, records, tuples or subsets, which TLC writes as an expression the generator does not reproduce"
+                .to_string(),
+        )
+    };
+    let sym = match v {
+        CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => return Ok(()),
+        // the generator lists SUBSET S for a small S, which TLC writes as SUBSET S from 7
+        // members on
+        CV::Set(_)
+            if v.powerset_base()
+                .is_some_and(|b| b.len() >= TLC_LISTED_SUBSET_BASE) =>
+        {
+            return as_written();
+        }
+        CV::Tup(xs) | CV::Set(xs) => return xs.iter().try_for_each(check_strict_string),
+        CV::Rec(fs) => return fs.iter().try_for_each(|(_, x)| check_strict_string(x)),
+        CV::Fun(kv) => {
+            return kv.iter().try_for_each(|(k, x)| {
+                check_strict_string(k)?;
+                check_strict_string(x)
+            });
+        }
+        CV::Sym(sym) => sym,
+    };
+    let product_len = |parts: &mut dyn Iterator<Item = &CV>| -> R<u64> {
+        let mut n = 1u64;
+        for s in parts {
+            let k = s.tlc_size()?;
+            if k == 0 {
+                return Ok(0);
+            }
+            if n <= i32::MAX as u64 {
+                n *= k;
+            }
+        }
+        Ok(n)
+    };
+    match &**sym {
+        // TLC's AnySet.toString writes "ANY" without enumerating, like Nat, Int and STRING
+        Sym::Nat | Sym::Int | Sym::Str | Sym::Any | Sym::Interval(..) => Ok(()),
+        Sym::Seq(e) => check_strict_string(e),
+        // TLC lists a union or difference to write it, which fails on an infinite side
+        Sym::Cup(xs) => {
+            for x in xs {
+                if !x.finite()? {
+                    return Err(eval_error(format!(
+                        "Attempted to enumerate {v}, which TLC cannot list, to compute ToString"
+                    )));
+                }
+            }
+            members(v)
+        }
+        Sym::Diff(..) => Err(eval_error(format!(
+            "Attempted to enumerate {v}, which TLC cannot list, to compute ToString"
+        ))),
+        Sym::Perms(_) => members(v),
+        Sym::Subset(b) => {
+            if b.tlc_size()? < TLC_LISTED_SUBSET_BASE as u64 {
+                members(v)
+            } else {
+                as_written()
+            }
+        }
+        Sym::FuncSet(d, c) => {
+            // TLC's count, which stops multiplying past 32 bits rather than failing
+            let n = if d.tlc_is_empty()? {
+                1
+            } else {
+                let (dn, cn) = (d.tlc_size()?, c.tlc_size()?);
+                if cn <= 1 {
+                    cn
+                } else {
+                    let mut n = 1u64;
+                    for _ in 0..dn {
+                        if n > i32::MAX as u64 {
+                            break;
+                        }
+                        n *= cn;
+                    }
+                    n
+                }
+            };
+            if n < TLC_ENUM_BOUND {
+                members(v)
+            } else {
+                as_written()
+            }
+        }
+        Sym::RecSet(fs) => {
+            if product_len(&mut fs.iter().map(|(_, s)| s))? < TLC_ENUM_BOUND {
+                members(v)
+            } else {
+                as_written()
+            }
+        }
+        Sym::Product(ss) => {
+            if product_len(&mut ss.iter())? < TLC_ENUM_BOUND {
+                members(v)
+            } else {
+                as_written()
+            }
+        }
+    }
+}
+
+/// `v` as TLC's `PrintT` writes it
 pub fn to_tlc_string(v: &CV) -> String {
     to_tlc_string_in(v, None)
 }
@@ -3109,6 +3320,10 @@ fn write_sym(o: &mut String, s: &Sym, ord: Option<&Printer>) {
             o.push_str("Permutations(");
             write_tlc(o, b, ord);
             o.push(')');
+        }
+        Sym::Interval(lo, hi) if hi < lo => o.push_str("{}"),
+        Sym::Interval(lo, hi) => {
+            let _ = write!(o, "{lo}..{hi}");
         }
     }
 }
@@ -3612,5 +3827,74 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    /// TLCEval and ToString refuse a set past -maxSetSize, which TLC fails to list where it
+    /// holds it described, and walk an interval, which TLC lists with no `ValueVec`
+    #[test]
+    fn tlc_eval_and_to_string_refuse_sets_past_the_configured_bound() {
+        let b = Builtins::new(
+            Config {
+                max_set_size: 11,
+                ..Config::default()
+            },
+            TlcOrder::default(),
+        );
+        let ints = |n: i64| CV::set((1..=n).map(CV::Int).collect());
+        let product = CV::Sym(Box::new(Sym::Product(vec![ints(4), ints(4)])));
+        let interval = CV::Sym(Box::new(Sym::Interval(1, 12)));
+        for v in [ints(11), interval.clone(), CV::Tup(vec![ints(12)])] {
+            assert_eq!(
+                b.tlc("TLCEval", std::slice::from_ref(&v)),
+                Some(Ok(v.clone()))
+            );
+        }
+        for v in [ints(12), product.clone()] {
+            let Some(Err(e)) = b.tlc("TLCEval", std::slice::from_ref(&v)) else {
+                panic!("TLCEval({v}) is refused");
+            };
+            assert!(!e.starts_with(EVAL_ERROR), "{e}");
+            assert!(e.contains("past -maxSetSize 11"), "{e}");
+        }
+        // ToString writes the sets inside a value too
+        assert_eq!(
+            b.tlc("ToString", &[interval]),
+            Some(Ok(CV::Str("1..12".into())))
+        );
+        let Some(Err(e)) = b.tlc("ToString", &[CV::Tup(vec![ints(12)])]) else {
+            panic!("ToString(<<1..12 listed>>) is refused");
+        };
+        assert!(!e.starts_with(EVAL_ERROR), "{e}");
+        // the default bound lists them
+        let b = Builtins::new(Config::default(), TlcOrder::default());
+        assert_eq!(b.tlc("TLCEval", &[ints(12)]), Some(Ok(ints(12))));
+    }
+
+    /// An interval past -maxSetSize is walked by `\subseteq` as TLC walks it, and listing it
+    /// is a refusal, never TLC's evaluation error
+    #[test]
+    fn an_interval_past_the_bound_is_walked_and_never_a_false_error() {
+        let iv = |lo, hi| CV::Sym(Box::new(Sym::Interval(lo, hi)));
+        let nat = CV::Sym(Box::new(Sym::Nat));
+        let strings = CV::Sym(Box::new(Sym::Str));
+        assert_eq!(iv(1, 1_000_001).subseteq(&nat), Ok(true));
+        assert_eq!(iv(-1, 12).subseteq(&nat), Ok(false));
+        assert_eq!(iv(1, 12).subseteq(&iv(0, 12)), Ok(true));
+        assert_eq!(iv(1, 12).subseteq(&iv(2, 12)), Ok(false));
+        let cup = CV::cup(nat.clone(), strings.clone()).unwrap();
+        assert_eq!(iv(0, 2_147_483_647).subseteq(&cup), Ok(true));
+        // walked member by member where the first operand does not hold them all
+        let listed = CV::set((0..=20).map(CV::Int).collect());
+        assert_eq!(iv(1, 12).subseteq(&listed), Ok(true));
+        assert_eq!(iv(1, 22).subseteq(&listed), Ok(false));
+        // STRING first raises TLC's error testing an integer against it
+        let first_str = CV::Sym(Box::new(Sym::Cup(vec![strings, nat])));
+        assert!(
+            iv(0, 12)
+                .subseteq(&first_str)
+                .is_err_and(|e| e.starts_with(EVAL_ERROR))
+        );
+        let listing = iv(1, 12).elems().unwrap_err();
+        assert!(!listing.starts_with(EVAL_ERROR), "{listing}");
     }
 }

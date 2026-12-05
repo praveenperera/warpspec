@@ -333,6 +333,12 @@ impl Ty {
                     lo_e: Edge::Encoding,
                     hi_e: Edge::Encoding,
                 },
+                Sym::Interval(lo, hi) => Ty::Int {
+                    lo: Some(*lo),
+                    hi: Some(*hi),
+                    lo_e: Edge::Encoding,
+                    hi_e: Edge::Encoding,
+                },
                 Sym::Str => return Err("STRING has no finite encoding".into()),
                 Sym::Seq(e) => Ty::Seq {
                     elem: Box::new(Ty::of_set(e)?),

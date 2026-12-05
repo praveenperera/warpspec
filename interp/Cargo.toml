@@ -1,0 +1,16 @@
+[package]
+name = "warpspec-interp"
+description = "A dynamic, in-process TLA+ model checker: warpspec's Tier-0 interpreter for tiny and uncompilable specs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# the front end: SANY's checks, the lowered expression tree and TLC's cfg
+warpspec-syntax = { workspace = true }
+# the modules TLC builds in, as the generator bundles them
+warpspec-modules = { workspace = true }
+# counterexample traces as the runner's JSON
+serde_json = { version = "1", features = ["preserve_order"] }

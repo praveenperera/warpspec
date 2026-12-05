@@ -312,8 +312,8 @@ jobs:
 
       # the archived binaries check the skill's example and a violating spec from a
       # directory outside the checkout, so a release never ships a warpspec that can't
-      # find its generator, and its default CPU check runs on the Cranelift JIT rather than
-      # falling back to rustc
+      # find its generator; the default CPU check runs on the tier-0 interpreter and
+      # --cpu-backend jit on the Cranelift JIT, neither falling back to rustc
       - name: Check specs with the archived binaries
         shell: bash
         run: |
@@ -327,14 +327,18 @@ jobs:
             cli/tests/specs/Jugs.tla cli/tests/specs/Jugs.cfg "$work/"
           cd "$work"
           "$bin" --version
-          "$bin" check Lock.tla --cpu --json --cache-dir "$RUNNER_TEMP/cache" > lock.json
-          cat lock.json
-          jq -e '.result == "ok" and .stats.distinct == 20 and .stats.generated == 49 and .stats.depth == 5 and .cpu_backend == "jit"' lock.json
-          status=0
-          "$bin" check Jugs.tla --cpu --json --cache-dir "$RUNNER_TEMP/cache" > jugs.json || status=$?
-          cat jugs.json
-          test "$status" = 12
-          jq -e '.violation.property == "NotSolved"' jugs.json
+          for backend in interp jit; do
+            args=(--cpu --json --cache-dir "$RUNNER_TEMP/cache")
+            if [ "$backend" = jit ]; then args+=(--cpu-backend jit); fi
+            "$bin" check Lock.tla "${args[@]}" > "lock-$backend.json"
+            cat "lock-$backend.json"
+            jq -e --arg b "$backend" '.result == "ok" and .stats.distinct == 20 and .stats.generated == 49 and .stats.depth == 5 and .cpu_backend == $b' "lock-$backend.json"
+            status=0
+            "$bin" check Jugs.tla "${args[@]}" > "jugs-$backend.json" || status=$?
+            cat "jugs-$backend.json"
+            test "$status" = 12
+            jq -e --arg b "$backend" '.violation.property == "NotSolved" and .cpu_backend == $b' "jugs-$backend.json"
+          done
 
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:

@@ -159,14 +159,42 @@ fn adapter_gives_tlc_verdicts() {
     assert_eq!(refused.exit_code(), adapter::EXIT_REFUSED);
     assert!(!refused.render().contains("states found"));
 
-    // TLC passes with 1 distinct state; warpspec's encoding stop, past the widest sequence
-    // no widening reaches, is no TLC failure
+    // TLC passes with 2 generated and 1 distinct state, through a sequence past the widest
+    // carrier any widening reaches, so the tier-0 interpreter checks it in its place
     let encoding = check("specs", "Encoding");
-    assert!(
-        matches!(encoding, Outcome::EncodingStop { .. }),
-        "{encoding:?}"
+    assert_eq!(
+        encoding,
+        Outcome::Passed {
+            generated: 2,
+            distinct: 1
+        }
     );
-    assert_eq!(encoding.exit_code(), adapter::EXIT_ENCODING);
+    // with tier 0 off the compiled model's encoding stop is filed as one, never as TLC's
+    // failure
+    let scratch = tempfile::tempdir().unwrap();
+    let module = scratch.path().join("Encoding.tla");
+    std::fs::copy(fixtures().join("specs/Encoding.tla"), &module).unwrap();
+    std::fs::copy(
+        fixtures().join("specs/Encoding.cfg"),
+        module.with_extension("cfg"),
+    )
+    .unwrap();
+    let opts = AdapterOpts {
+        warpspec: WarpspecBin::resolve(warpspec()).unwrap(),
+        cache_dir: xtask::util::cache_dir().unwrap().join("fuzz-test-cache"),
+        timeout: Duration::from_secs(300),
+        archive: None,
+    };
+    let out = adapter::warpspec_command(&opts, &module, &module.with_extension("cfg"))
+        .env("WARPSPEC_TIER0", "off")
+        .output()
+        .unwrap();
+    let stopped = Outcome::from_report(&String::from_utf8_lossy(&out.stdout), out.status.code());
+    assert!(
+        matches!(stopped, Outcome::EncodingStop { .. }),
+        "{stopped:?}"
+    );
+    assert_eq!(stopped.exit_code(), adapter::EXIT_ENCODING);
 
     // TLC finds Inv violated in the initial state; warpspec once tightened x's range to Inv's
     // bound and stopped on Init's own value, which the adapter files as an encoding stop

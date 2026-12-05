@@ -1,0 +1,986 @@
+//! Tier 0: checking a spec in process with the `warpspec-interp` interpreter, with no
+//! generator and no compiler
+//!
+//! A cold check (no cached generation for its inputs, or `--no-cache`) on the CPU or the
+//! default backend runs the interpreter first, up to a limit on distinct states and time;
+//! past it, or on a spec the interpreter does not evaluate, the check goes on to the compiled
+//! pipeline as before. `--cpu-backend interp` runs only the interpreter, with no state or time
+//! limit. When the generator refuses a spec for its shape, or its search overflows the
+//! encoding and no wider layout settles it, the interpreter checks it with no state or time
+//! limit, and the refusal or overflow stands only when the interpreter cannot check it
+//! either. Every run stops short of the memory the process may hold
+//!
+//! The interpreter reports what the compiled pipeline would: a pass, a violated invariant or
+//! a deadlock, with the same counts and trace. A cold check hands an evaluation error to the
+//! compiled pipeline, whose reporting of it is TLC's, and which must then report an error
+//! TLC exits with the same code for; a check nothing else can run reports it from the
+//! interpreter. A standard-module exception computing a successor, such as `\div` by 0 (TLC's
+//! exit 255), is one no compiled runner tells from another error (exit 75): a cold check
+//! reports the interpreter's verdict for it, and a compiled check that ends in an error
+//! computing a successor asks the interpreter, within the cold check's default state limit,
+//! which error TLC raises
+
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::backend::BackendChoice;
+use crate::cache::Cache;
+use crate::check::{CheckOptions, Inputs};
+use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
+use crate::generator::{self, AfterCheck, Ints, Lowering};
+use crate::outcome::{
+    BfsTotals, EvalError, InitTotals, Raised, SearchStats, Stats, Stop, StopKind, StoppedBfs,
+    Verdict,
+};
+use crate::report::Draft;
+use crate::runtime;
+
+/// The variable that turns tier 0 off (`off`, `0` or `false`), cold checks and the fallback
+/// after a refusal alike
+pub const ENV: &str = "WARPSPEC_TIER0";
+/// The most distinct states a cold check keeps before it hands the spec to the compiled
+/// pipeline
+pub const ENV_MAX_STATES: &str = "WARPSPEC_TIER0_MAX_STATES";
+/// The most milliseconds a cold check searches before it hands the spec on
+pub const ENV_MAX_MS: &str = "WARPSPEC_TIER0_MAX_MS";
+
+/// The cold check's default limits. A cold Cranelift check spends roughly 25 to 270 ms
+/// generating and compiling before it searches, so promoting after 25 ms or 25,000 distinct
+/// states lets small specs finish on tier 0 in a few milliseconds while bounding the wasted
+/// cold work on fast JIT workloads. The interpreter holds about 1 KB a distinct state, so the
+/// state limit also caps pre-promotion memory near 25 MB
+const MAX_STATES: u64 = 25_000;
+const MAX_MS: u64 = 25;
+/// Fixed state limit for re-checking a compiled successor evaluation error on tier 0
+const RECHECK_MAX_STATES: u64 = 50_000;
+
+/// What tier 0 did in a check, for the report
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Tier0 {
+    /// What became of the check
+    pub outcome: Outcome,
+    /// Why it was not `checked`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Loading and searching, in seconds
+    pub seconds: f64,
+    /// The evaluation error, one TLC raises too, that a cold check met and handed to the
+    /// compiled pipeline to report in TLC's words, which that pipeline must then report as
+    /// an error of the same kind
+    #[serde(skip)]
+    pub handed: Option<Handed>,
+}
+
+/// An evaluation error a cold check handed to the compiled pipeline
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Handed {
+    /// The error, in the interpreter's words
+    pub message: String,
+    /// Whether TLC raises it, and how
+    pub met: Met,
+}
+
+/// How surely TLC raises an evaluation error a cold check handed on
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Met {
+    /// TLC raises it where the interpreter met it, with this exit code, which the compiled
+    /// pipeline's error must exit with too, and closes with these totals, which an error the
+    /// compiled pipeline agrees with closes with too
+    Raised { exit: u8, totals: Option<BfsTotals> },
+    /// TLC may raise it later or not at all (`Stop::MaybeEval`), so any error or stop of the
+    /// compiled pipeline agrees with it
+    Maybe,
+}
+
+/// What became of a check tier 0 took part in, as the report's `tier0.outcome` names it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    /// The interpreter gave the verdict
+    Checked,
+    /// It passed its limit and the compiled pipeline took over
+    Promoted,
+    /// It does not evaluate the spec, or met an error the compiled pipeline reports
+    Declined,
+    /// The generator refused the spec and the interpreter checked it
+    Fallback,
+    /// Neither could check it
+    Refused,
+}
+
+impl std::fmt::Display for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Checked => "checked",
+            Self::Promoted => "promoted",
+            Self::Declined => "declined",
+            Self::Fallback => "fallback",
+            Self::Refused => "refused",
+        })
+    }
+}
+
+/// How a check uses the interpreter
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Use {
+    /// A cold check: up to the limits, then the compiled pipeline
+    Cold,
+    /// `--cpu-backend interp`: the interpreter alone
+    Only,
+    /// The generator refused the spec
+    Fallback,
+}
+
+/// Whether tier 0 is turned off by `WARPSPEC_TIER0`
+fn disabled() -> bool {
+    std::env::var(ENV).is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false" | "no"
+        )
+    })
+}
+
+/// Why the interpreter cannot run a check with these options, if it cannot
+fn unfit(opts: &CheckOptions) -> Option<&'static str> {
+    Some(if opts.simulate.is_some() {
+        "--simulate"
+    } else if opts.dfid.is_some() {
+        "--dfid"
+    } else if opts.continue_search {
+        "--continue"
+    } else if opts.checkpoint.is_some() {
+        "--checkpoint and --recover"
+    } else if opts.diagnostics.any() {
+        "--coverage and --dump-dot"
+    } else if opts.build_only {
+        "--build-only"
+    } else if opts.generator.all_init {
+        "--all-init"
+    } else if opts.compact.is_some() {
+        // tier 0 keeps every state it finds in memory, so it would pass a search the compact
+        // set's capacity stops, and could not refuse its bounds as the compiled tier does
+        "--compact"
+    } else if opts.spill.is_some() {
+        // nor does it spill anything to disk
+        "--spill"
+    } else {
+        return None;
+    })
+}
+
+/// The memory the interpreter's search may hold: under the process's address-space limit
+/// (`ulimit -v`), and three quarters of the memory available as it starts, so a search too
+/// large for either stops with a report rather than abort or swap
+fn memory_limit() -> warpspec_interp::MemoryLimit {
+    warpspec_interp::MemoryLimit {
+        address_space: address_space_limit(),
+        resident_growth: tla_gpu_host::memory::available().map(|a| a / 4 * 3),
+    }
+}
+
+/// The process's address-space limit (`RLIMIT_AS`), none when it has none
+#[cfg(unix)]
+fn address_space_limit() -> Option<u64> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes the limit into the rlimit it is given
+    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut lim) } != 0 {
+        return None;
+    }
+    (lim.rlim_cur != libc::RLIM_INFINITY).then_some(lim.rlim_cur)
+}
+
+#[cfg(not(unix))]
+fn address_space_limit() -> Option<u64> {
+    None
+}
+
+/// A number from the variable `name`, else `default`
+fn limit_var(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+/// Whether the cache holds the CPU generation of these inputs, so the compiled pipeline
+/// starts without the generator
+fn warm(opts: &CheckOptions, inputs: &Inputs) -> bool {
+    if opts.no_cache {
+        return false;
+    }
+    let Ok(gen_bin) = generator::locate() else {
+        return false;
+    };
+    let Ok(cache) = Cache::locate(opts.cache_dir.as_deref()) else {
+        return false;
+    };
+    let Ok(bundled) = runtime::bundled(&cache) else {
+        return false;
+    };
+    let key = generator::input_key(
+        &gen_bin,
+        &inputs.spec,
+        &inputs.cfg,
+        &opts.generator,
+        &bundled.modules_dir(),
+        Some(Lowering::Lir),
+    );
+    key.zip(cache.known_exe_digest(&gen_bin))
+        .is_some_and(|(k, d)| cache.recorded(&k.key(&d)).is_some())
+}
+
+/// The generator and inputs that evaluate the check's ALIAS over the counterexample `trace`
+/// shows, its POSTCONDITIONs and, under `--tlc-ints`, the integer error behind `verdict`
+/// once it is done, as for a compiled check; `None` when the check needs none of them, so a
+/// plain check, one with an ALIAS and no trace to show, or one under `--tlc-ints` that ends
+/// in no error, never looks for the generator
+fn after_check(
+    opts: &CheckOptions,
+    generator: &mut generator::CheckGenerator,
+    inputs: &Inputs,
+    trace: bool,
+    verdict: &Verdict,
+) -> Result<Option<AfterCheck>, Stop> {
+    let needed = (opts.generator.ints == Ints::Tlc && crate::explain::applies(verdict))
+        || (trace && crate::alias::configured(&inputs.cfg).is_some())
+        || !crate::postcondition::configured(&inputs.cfg).is_empty();
+    if !needed {
+        return Ok(None);
+    }
+    let usage = |m: String| Stop::new(StopKind::Usage, m);
+    let generator = generator.get()?;
+    let cache = Cache::locate(opts.cache_dir.as_deref()).map_err(|e| usage(format!("{e:#}")))?;
+    let bundled =
+        runtime::bundled(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
+    Ok(Some(AfterCheck {
+        generator,
+        spec: inputs.spec.clone(),
+        cfg: inputs.cfg.clone(),
+        flags: opts.generator.clone(),
+        bundled: bundled.modules_dir(),
+        cache,
+    }))
+}
+
+/// Tier 0 before the compiled pipeline: the verdict when the interpreter reached one, or
+/// `None` for the pipeline to check the spec
+pub(crate) fn before(
+    opts: &CheckOptions,
+    generator: &mut generator::CheckGenerator,
+    report: &mut Draft,
+    after: &mut Option<AfterCheck>,
+) -> Result<Option<Verdict>, Stop> {
+    let only = opts.cpu_backend == CpuBackendChoice::Interp;
+    if opts.backend == BackendChoice::Gpu || (!only && opts.cpu_backend != CpuBackendChoice::Auto) {
+        return Ok(None);
+    }
+    if let Some(flag) = unfit(opts) {
+        return match only {
+            true => Err(Stop::new(
+                StopKind::Usage,
+                format!("--cpu-backend interp does not support {flag}"),
+            )
+            .with_hint("use --cpu-backend auto or jit")),
+            false => Ok(None),
+        };
+    }
+    if !only && disabled() {
+        return Ok(None);
+    }
+    // a missing spec or cfg is the pipeline's to report, as it always was
+    let inputs = match Inputs::resolve(&opts.spec, opts.cfg.as_deref()) {
+        Ok(i) => i,
+        Err(e) if only => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    if !only && warm(opts, &inputs) {
+        return Ok(None);
+    }
+    let limits = match only {
+        true => warpspec_interp::Limits {
+            memory: memory_limit(),
+            ..Default::default()
+        },
+        false => warpspec_interp::Limits {
+            max_distinct: Some(limit_var(ENV_MAX_STATES, MAX_STATES)),
+            max_elapsed: Some(Duration::from_millis(limit_var(ENV_MAX_MS, MAX_MS))),
+            memory: memory_limit(),
+        },
+    };
+    let how = if only { Use::Only } else { Use::Cold };
+    run(opts, generator, report, after, &inputs, how, limits)
+}
+
+/// Why the compiled pipeline's verdict `v` is one the interpreter may answer instead, and
+/// how: the generator refused the spec, or the runner met a value its encoding cannot hold,
+/// which it reports as TLC's evaluation error since it cannot tell the two apart, and the
+/// interpreter checks it with no limit; or the runner met an error computing a successor,
+/// which it cannot tell from a standard-module exception (TLC's exit 255), and the
+/// interpreter tells which within the cold check's default state limit
+fn handed_on(v: &Verdict) -> Option<(String, Recheck)> {
+    match v {
+        Verdict::Stopped(s) if s.kind == StopKind::Generation => Some((
+            format!(
+                "the compiled pipeline refused the spec ({})",
+                first_line(&s.message)
+            ),
+            Recheck::Answer,
+        )),
+        Verdict::Error(EvalError::EncodingOverflow(_)) => Some((
+            "the compiled model's state encoding overflowed".to_string(),
+            Recheck::Answer,
+        )),
+        Verdict::Error(EvalError::Next {
+            raised: Raised::Error,
+            ..
+        }) => Some((
+            "the compiled pipeline cannot tell a standard-module exception computing a \
+             successor (TLC's exit 255) from another error (exit 75)"
+                .to_string(),
+            Recheck::NextError,
+        )),
+        _ => None,
+    }
+}
+
+/// What the interpreter does with a compiled verdict it is handed after the search
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recheck {
+    /// It checks the spec with no limit and its verdict stands, as the compiled pipeline
+    /// reached none of TLC's
+    Answer,
+    /// The compiled pipeline met an error computing a successor; the interpreter, within the
+    /// cold check's default state limit, replaces it with the error TLC raises, its counts
+    /// and trace, and stops the check where it finds no such error
+    NextError,
+}
+
+/// Tier 0 after the compiled pipeline: when it refused the spec or overflowed, the
+/// interpreter's verdict, which it reaches with no limit, else `v` as it was
+pub(crate) fn fallback(
+    opts: &CheckOptions,
+    generator: &mut generator::CheckGenerator,
+    report: &mut Draft,
+    after: &mut Option<AfterCheck>,
+    v: Verdict,
+) -> Verdict {
+    let Some((why, recheck)) = handed_on(&v) else {
+        return v;
+    };
+    // a cold check the interpreter declined already met the error and handed it on as one
+    // the compiled pipeline reports with the same exit code, or does not evaluate the spec
+    if recheck == Recheck::NextError
+        && report
+            .tier0
+            .as_ref()
+            .is_some_and(|t| t.outcome == Outcome::Declined)
+    {
+        return v;
+    }
+    // an explicit --gpu is never answered on the CPU
+    let eligible = opts.backend != BackendChoice::Gpu
+        && matches!(
+            opts.cpu_backend,
+            CpuBackendChoice::Auto | CpuBackendChoice::Interp
+        )
+        && unfit(opts).is_none()
+        && !disabled();
+    if !eligible {
+        return v;
+    }
+    let Ok(inputs) = Inputs::resolve(&opts.spec, opts.cfg.as_deref()) else {
+        return v;
+    };
+    let mut tried = Draft::new(Some(&opts.spec));
+    let mut tried_after = None;
+    // the memory bound holds here too, so a search no state limit stops reports rather than
+    // aborts where it outgrows the memory
+    let limits = match recheck {
+        Recheck::Answer => warpspec_interp::Limits {
+            memory: memory_limit(),
+            ..Default::default()
+        },
+        // a fixed state limit and no time limit, so whether the interpreter answers depends
+        // neither on how busy the machine is nor on the cold check's tuning
+        Recheck::NextError => warpspec_interp::Limits {
+            max_distinct: Some(RECHECK_MAX_STATES),
+            max_elapsed: None,
+            memory: memory_limit(),
+        },
+    };
+    let found = run(
+        opts,
+        generator,
+        &mut tried,
+        &mut tried_after,
+        &inputs,
+        Use::Fallback,
+        limits,
+    );
+    if recheck == Recheck::NextError {
+        return match found {
+            Ok(Some(found @ Verdict::Error(EvalError::Next { .. }))) => {
+                adopt(report, tried);
+                *after = tried_after;
+                crate::check::note_to(
+                    report,
+                    opts,
+                    format!("{why}; the tier-0 interpreter reported TLC's error instead"),
+                );
+                if let Some(t) = report.tier0.as_mut() {
+                    t.reason = Some(why);
+                }
+                found
+            }
+            Ok(Some(found)) => stop_compiled(
+                report,
+                after,
+                Stop::new(
+                    StopKind::Runner,
+                    format!(
+                        "the compiled pipeline met an error computing a successor, where the \
+                         tier-0 interpreter found `{}`; the two disagree, so the check gives \
+                         neither",
+                        found.label()
+                    ),
+                )
+                .with_hint("check this spec with TLC"),
+            ),
+            // past the limit, or a spec the interpreter does not check: the compiled error
+            // stands, as before tier 0
+            _ => v,
+        };
+    }
+    match found {
+        Ok(Some(found)) => {
+            adopt(report, tried);
+            *after = tried_after;
+            crate::check::note_to(
+                report,
+                opts,
+                format!("{why}; the tier-0 interpreter checked it instead"),
+            );
+            if let Some(t) = report.tier0.as_mut() {
+                t.reason = Some(why);
+            }
+            found
+        }
+        // a cfg error TLC stops with, or `--slots` filling the table as it fills the compiled
+        // checker's, is the answer the compiled pipeline did not reach
+        Err(stop)
+            if matches!(
+                stop.kind,
+                StopKind::Config | StopKind::Spec | StopKind::Capacity
+            ) =>
+        {
+            report.tier0 = tried.tier0;
+            crate::check::note_to(
+                report,
+                opts,
+                format!("{why}; the tier-0 interpreter stopped on it instead"),
+            );
+            if let Some(t) = report.tier0.as_mut() {
+                t.outcome = Outcome::Fallback;
+                t.reason = Some(why);
+            }
+            stop_compiled(report, after, stop)
+        }
+        _ => {
+            report.tier0 = tried.tier0.map(|t| Tier0 {
+                outcome: Outcome::Refused,
+                ..t
+            });
+            v
+        }
+    }
+}
+
+/// The error behind an interpreter's error verdict, in the interpreter's words
+fn error_message(v: &warpspec_interp::Verdict) -> String {
+    use warpspec_interp::Verdict as V;
+    match v {
+        V::InvariantError {
+            invariant, message, ..
+        } => format!("evaluating {invariant}: {message}"),
+        V::NextError { message, .. } | V::InitError { message, .. } | V::Assumption { message } => {
+            message.clone()
+        }
+        v => format!("{v:?}"),
+    }
+}
+
+/// Replaces a rejected or superseded compiled verdict with `stop`, clearing its derived
+/// public trace, stop totals, and post-search hooks together while leaving any raw compiled
+/// output in `report.runner` as diagnostic data
+fn stop_compiled(report: &mut Draft, after: &mut Option<AfterCheck>, stop: Stop) -> Verdict {
+    report.clear_verdict_outputs();
+    *after = None;
+    Verdict::Stopped(stop)
+}
+
+/// The compiled pipeline's verdict `v` on a cold check, unless tier 0 met an evaluation
+/// error TLC raises too and handed it on, and `v` is no error or one TLC exits with another
+/// code for: the two disagree, and the check stops rather than give an answer TLC does not,
+/// clearing the rejected compiled trace and derived outputs together
+pub(crate) fn agree(report: &mut Draft, after: &mut Option<AfterCheck>, v: Verdict) -> Verdict {
+    let Some(met) = report.tier0.as_ref().and_then(|t| t.handed.as_ref()) else {
+        return v;
+    };
+    let agrees = match (&v, &met.met) {
+        (Verdict::Stopped(_), _) => true,
+        // a value the compiled encoding cannot hold is no answer of TLC's, and stops the check
+        (Verdict::Error(EvalError::EncodingOverflow(_)), _) | (Verdict::Error(_), Met::Maybe) => {
+            true
+        }
+        (Verdict::Error(_), Met::Raised { exit, totals }) if v.exit_code() == *exit => {
+            // tier 0 stopped where TLC stops, so its totals are TLC's closing ones, where the
+            // compiled search's are a snapshot from before the failing level
+            if let Some(t) = *totals {
+                report.stopped_bfs = Some(StoppedBfs::AtFailure(t));
+            }
+            return v;
+        }
+        _ => false,
+    };
+    if agrees {
+        return v;
+    }
+    let tlc = match &met.met {
+        Met::Raised { exit, .. } => format!(" (TLC's exit {exit})"),
+        Met::Maybe => String::new(),
+    };
+    let found = match &v {
+        Verdict::Error(_) => format!("an error TLC exits {} for", v.exit_code()),
+        v => format!("`{}`", v.label()),
+    };
+    let message = format!(
+        "the tier-0 interpreter met an evaluation error TLC raises{tlc} ({}), where the \
+         compiled pipeline found {found}; the two disagree, so the check gives neither",
+        met.message
+    );
+    stop_compiled(
+        report,
+        after,
+        Stop::new(StopKind::Runner, message).with_hint("check this spec with TLC"),
+    )
+}
+
+fn first_line(s: &str) -> &str {
+    s.lines().next().unwrap_or(s)
+}
+
+/// What a fallback's check found, in place of what the compiled pipeline left
+fn adopt(report: &mut Draft, tried: Draft) {
+    report.spec = tried.spec;
+    report.cfg = tried.cfg;
+    report.backend = tried.backend;
+    report.cpu_backend = tried.cpu_backend;
+    report.threads = tried.threads;
+    report.device = None;
+    report.prints = tried.prints;
+    report.trace = tried.trace;
+    report.lasso_trace = None;
+    report.trace_text = tried.trace_text;
+    report.stopped_bfs = tried.stopped_bfs;
+    report.timings.run_s = tried.timings.run_s;
+    report.timings.search_s = tried.timings.search_s;
+    report.notes.extend(tried.notes);
+    report.tier0 = tried.tier0;
+}
+
+fn run(
+    opts: &CheckOptions,
+    generator: &mut generator::CheckGenerator,
+    report: &mut Draft,
+    after: &mut Option<AfterCheck>,
+    inputs: &Inputs,
+    how: Use,
+    limits: warpspec_interp::Limits,
+) -> Result<Option<Verdict>, Stop> {
+    let start = Instant::now();
+    let iopts = warpspec_interp::Options {
+        lib_first: opts.generator.lib_first.clone(),
+        libs: opts.generator.libs.clone(),
+        skip_liveness: opts.generator.skip_liveness,
+        no_deadlock: opts.no_deadlock,
+        slots: opts.slots,
+        after_assigned: opts.generator.after_assigned,
+        max_set_size: opts
+            .generator
+            .max_set_size
+            .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE),
+    };
+    let res = warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits);
+    let seconds = start.elapsed().as_secs_f64();
+    let tier0 = |outcome, reason: Option<String>| Tier0 {
+        outcome,
+        reason,
+        seconds,
+        handed: None,
+    };
+    let declined = |report: &mut Draft, outcome, why: String| {
+        if opts.progress {
+            eprintln!("warpspec: tier 0 {outcome}: {why}");
+        }
+        report.tier0 = Some(tier0(outcome, Some(why)));
+        Ok(None)
+    };
+    let r = match (res, how) {
+        (Ok(r), _) => r,
+        (Err(warpspec_interp::Stop::Limit(why)), _) => {
+            return declined(report, Outcome::Promoted, why);
+        }
+        // past the memory it may hold: the interpreter alone stops with what it held, a cold
+        // check goes on to the compiled pipeline, which keeps states compactly and spills
+        // them, and a fallback leaves the compiled pipeline's refusal standing
+        (Err(warpspec_interp::Stop::Memory(why)), Use::Only) => {
+            report.tier0 = Some(tier0(Outcome::Checked, None));
+            return Err(Stop::new(
+                StopKind::Capacity,
+                format!("the tier-0 interpreter stopped short of the memory it may hold: {why}"),
+            )
+            .with_hint("use --cpu-backend auto or jit, whose search keeps states compactly and spills them to disk"));
+        }
+        (Err(warpspec_interp::Stop::Memory(why)), Use::Cold) => {
+            return declined(report, Outcome::Promoted, why);
+        }
+        (Err(warpspec_interp::Stop::Memory(why)), Use::Fallback) => {
+            return declined(report, Outcome::Refused, why);
+        }
+        // `--slots` fills tier 0's table where it fills the compiled checker's
+        (Err(warpspec_interp::Stop::TableFull), _) => {
+            report.tier0 = Some(tier0(Outcome::Checked, None));
+            return Err(Stop::new(StopKind::Capacity, "table full")
+                .with_hint(crate::outcome::TABLE_FULL_HINT));
+        }
+        // a cold check leaves the cfg's errors to the compiled pipeline, which reports them,
+        // and a fallback reports them where it did not
+        (Err(warpspec_interp::Stop::Spec(m)), Use::Only | Use::Fallback) => {
+            report.tier0 = Some(tier0(Outcome::Checked, None));
+            return Err(Stop::new(StopKind::Spec, m));
+        }
+        (Err(warpspec_interp::Stop::Config(m)), Use::Only | Use::Fallback) => {
+            report.tier0 = Some(tier0(Outcome::Checked, None));
+            return Err(Stop::new(StopKind::Config, m));
+        }
+        (Err(warpspec_interp::Stop::MaybeEval(why)), Use::Only) => {
+            return Err(Stop::new(
+                StopKind::Generation,
+                format!("unsupported by the tier-0 interpreter: {why}"),
+            )
+            .with_hint(
+                "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
+            ));
+        }
+        (Err(warpspec_interp::Stop::MaybeEval(why)), Use::Cold) => {
+            declined(report, Outcome::Declined, why.clone())?;
+            if let Some(t) = report.tier0.as_mut() {
+                t.handed = Some(Handed {
+                    message: why,
+                    met: Met::Maybe,
+                });
+            }
+            return Ok(None);
+        }
+        (Err(warpspec_interp::Stop::Unsupported(why)), Use::Only) => {
+            return Err(Stop::new(
+                StopKind::Generation,
+                format!("unsupported by the tier-0 interpreter: {why}"),
+            )
+            .with_hint(
+                "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
+            ));
+        }
+        (Err(e), _) => return declined(report, Outcome::Declined, e.message().to_string()),
+    };
+    // TLC's exit for an error is the compiled pipeline's to report on a cold check, which
+    // has it, except for a standard-module exception computing a successor (TLC's exit 255),
+    // which no compiled runner tells from another error, so the interpreter reports it
+    let handed = match &r.verdict {
+        warpspec_interp::Verdict::Passed
+        | warpspec_interp::Verdict::Violated { .. }
+        | warpspec_interp::Verdict::PropertyViolated { .. }
+        | warpspec_interp::Verdict::Deadlock => false,
+        warpspec_interp::Verdict::NextError { cause, .. } => !cause.module(),
+        warpspec_interp::Verdict::InitError {
+            at: warpspec_interp::InitStep::Incomplete,
+            ..
+        } => false,
+        warpspec_interp::Verdict::InvariantError { .. }
+        | warpspec_interp::Verdict::InitError { .. }
+        | warpspec_interp::Verdict::Assumption { .. } => true,
+    };
+    if how == Use::Cold && handed {
+        declined(
+            report,
+            Outcome::Declined,
+            "it met an evaluation error, which the compiled pipeline reports".to_string(),
+        )?;
+        let exit = verdict(r.verdict.clone(), &r.stats).exit_code();
+        let totals = stopped(&r.verdict, &r.stats).and_then(|b| b.at_failure());
+        if let Some(t) = report.tier0.as_mut() {
+            t.handed = Some(Handed {
+                message: error_message(&r.verdict),
+                met: Met::Raised { exit, totals },
+            });
+        }
+        return Ok(None);
+    }
+    report.spec = Some(inputs.spec.clone());
+    report.cfg = Some(inputs.cfg.clone());
+    report.backend = Some("cpu");
+    report.cpu_backend = Some(CpuBackend::Interp);
+    report.threads = Some(1);
+    report.device = None;
+    // TLC pretty-prints each value to 80 columns, and the report holds a print's lines apart
+    report.prints = r
+        .prints
+        .iter()
+        .flat_map(|p| {
+            let line: Vec<String> = p.iter().map(|v| tla_gpu_host::rt::ppr(v)).collect();
+            line.join("  ")
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for n in r.notes {
+        crate::check::note_to(report, opts, n);
+    }
+    report.timings.run_s = seconds;
+    report.timings.search_s = r.stats.seconds;
+    report.tier0 = Some(tier0(
+        if how == Use::Fallback {
+            Outcome::Fallback
+        } else {
+            Outcome::Checked
+        },
+        None,
+    ));
+    // tier 0 keeps every state it found, so its trace needs no search of its own; it stays
+    // within --trace-limit as the compiled tier's trace search does, counting those states
+    match (r.trace, opts.trace_limit) {
+        (Some(_), Some(limit)) if !opts.no_trace && r.stats.distinct > limit => {
+            crate::check::note_to(
+                report,
+                opts,
+                format!(
+                    "no counterexample trace: the trace search passed --trace-limit ({limit} states); rerun with a higher --trace-limit, which bounds the states the trace search keeps"
+                ),
+            );
+        }
+        (Some(t), _) if !opts.no_trace => {
+            report.trace = t.json.get("trace").cloned();
+            report.trace_text = Some(t.text);
+        }
+        _ => {}
+    }
+    if let warpspec_interp::Verdict::InvariantError { message, .. }
+    | warpspec_interp::Verdict::NextError { message, .. } = &r.verdict
+    {
+        crate::check::note_to(report, opts, format!("TLC's error: {message}"));
+    }
+    report.stopped_bfs = stopped(&r.verdict, &r.stats);
+    let v = verdict(r.verdict, &r.stats);
+    *after = after_check(opts, generator, inputs, report.trace.is_some(), &v)?;
+    // the trace's heading is the verdict's, which the JSON and the exit code read too
+    if let (Verdict::Error(EvalError::Next { .. }), Some(t)) = (&v, &mut report.trace_text) {
+        let rest = t.split_once('\n').map(|(_, r)| r).unwrap_or_default();
+        *t = format!("{}\n{rest}", crate::report::describe(&v));
+    }
+    Ok(Some(v))
+}
+
+/// The report's verdict for the interpreter's
+fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Verdict {
+    use warpspec_interp::Verdict as V;
+    match v {
+        V::Passed => Verdict::Passed(stats(s)),
+        V::Violated { invariant } => Verdict::Violated {
+            property: invariant,
+        },
+        V::Deadlock => Verdict::Deadlock,
+        V::PropertyViolated { kind, property } => Verdict::PropertyViolated {
+            kind: kind.name().to_string(),
+            property,
+            stats: Some(stats(s)),
+        },
+        // TLC raises an error on an initial state while it computes them, exiting 75
+        V::InvariantError {
+            invariant,
+            initial: true,
+            ..
+        } => Verdict::Error(EvalError::InitInvariant(invariant)),
+        V::InvariantError { invariant, .. } => Verdict::Error(EvalError::Invariant(invariant)),
+        // TLC exits 14 for a false Assert computing a successor, 255 for a standard-module
+        // EvalException (e.g. `\div` by 0 in Next or VIEW), and 75 for another error
+        V::NextError { action, cause, .. } => Verdict::Error(EvalError::Next {
+            action,
+            raised: if cause.assert() {
+                Raised::Assert
+            } else if cause.module() {
+                Raised::Module
+            } else {
+                Raised::Error
+            },
+        }),
+        // TLC's error for an initial state that leaves a variable unassigned (exit 255, 2102)
+        V::InitError {
+            message,
+            at: warpspec_interp::InitStep::Incomplete,
+        } => Verdict::Error(EvalError::InitIncomplete(message)),
+        // TLC's error computing the initial states (exit 75), in its words
+        V::InitError { message, .. } => {
+            Verdict::Error(EvalError::Init(message.trim_end_matches('.').to_string()))
+        }
+        V::Assumption { message } => Verdict::Error(EvalError::Assumption(message)),
+    }
+}
+
+/// The totals TLC closes with after the failure `v` stopped the search, counted where it
+/// stopped. TLC prints none for an initial state that violates an invariant, which it
+/// reports as Init finds it, and none after a pass, whose stats are the verdict's. TLC's own
+/// error checking an initial state has none the interpreter knows (`Raised::Tlc`): TLC
+/// computes the initial states again for one it raises as a `FingerprintException` and
+/// closes with that count, and the interpreter cannot tell which errors those are, so it
+/// publishes none, as the compiled pipeline does
+fn stopped(v: &warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Option<StoppedBfs> {
+    use warpspec_interp::{InitStep, Raised, Verdict as V};
+    match v {
+        V::Passed | V::Assumption { .. } => None,
+        // TLC prints no totals for a violation on an initial state
+        V::Violated { .. } | V::PropertyViolated { .. } if s.init.is_none() => None,
+        V::InvariantError {
+            initial: true,
+            raised: Raised::Tlc,
+            ..
+        }
+        | V::InitError {
+            at: InitStep::State(Raised::Tlc) | InitStep::Incomplete,
+            ..
+        } => None,
+        _ => Some(StoppedBfs::AtFailure(BfsTotals {
+            depth: s.depth,
+            generated: s.generated,
+            distinct: s.distinct,
+            queue: s.queue,
+            init: s.init.map(init_totals),
+        })),
+    }
+}
+
+fn init_totals(i: warpspec_interp::InitCount) -> InitTotals {
+    InitTotals {
+        distinct: i.distinct,
+        generated: i.generated,
+    }
+}
+
+fn stats(s: &warpspec_interp::Stats) -> Stats {
+    let per = |n: u64| {
+        if s.seconds > 0.0 {
+            n as f64 / s.seconds
+        } else {
+            0.0
+        }
+    };
+    Stats {
+        distinct: s.distinct,
+        generated: s.generated,
+        depth: s.depth,
+        search: SearchStats {
+            init: s.init.map(init_totals).unwrap_or_default(),
+            widest_level: s.widest_level,
+            seconds: s.seconds,
+            distinct_per_s: per(s.distinct),
+            generated_per_s: per(s.generated),
+        },
+        dfid: None,
+    }
+}
+
+/// Tier 0's part of the JSON report
+pub(crate) fn json(t: &Tier0) -> Value {
+    serde_json::to_value(t).unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tier0_report_names_its_outcome_and_reason() {
+        let t = Tier0 {
+            outcome: Outcome::Promoted,
+            reason: Some("more than 10 distinct states".into()),
+            seconds: 0.5,
+            handed: None,
+        };
+        assert_eq!(
+            json(&t),
+            serde_json::json!({"outcome": "promoted", "reason": "more than 10 distinct states", "seconds": 0.5})
+        );
+        let checked = Tier0 {
+            outcome: Outcome::Checked,
+            reason: None,
+            seconds: 0.0,
+            handed: None,
+        };
+        assert_eq!(
+            json(&checked),
+            serde_json::json!({"outcome": "checked", "seconds": 0.0})
+        );
+    }
+
+    #[test]
+    fn rejecting_a_compiled_verdict_clears_public_traces_and_keeps_runner_diagnostics() {
+        let mut draft = Draft::new(None);
+        draft.tier0 = Some(Tier0 {
+            outcome: Outcome::Declined,
+            reason: Some("it met an evaluation error".into()),
+            seconds: 0.01,
+            handed: Some(Handed {
+                message: "evaluating Inv: type mismatch".into(),
+                met: Met::Raised {
+                    exit: 75,
+                    totals: None,
+                },
+            }),
+        });
+        draft.trace = Some(serde_json::json!([{"state": 1, "vars": {"x": 0}}]));
+        draft.lasso_trace = Some(serde_json::json!({"stem": [], "cycle": []}));
+        draft.trace_text = Some("Error: Invariant Inv is violated.\nState 1:\nx = 0".into());
+        draft.stopped_bfs = Some(StoppedBfs::Compiled(BfsTotals {
+            depth: 1,
+            generated: 1,
+            distinct: 1,
+            queue: 1,
+            init: None,
+        }));
+        draft.runner = Some(serde_json::json!({"violation": {"name": "Inv"}, "trace": []}));
+        let mut after = None;
+
+        let verdict = agree(
+            &mut draft,
+            &mut after,
+            Verdict::Violated {
+                property: "Inv".into(),
+            },
+        );
+        assert!(matches!(
+            verdict,
+            Verdict::Stopped(ref s) if s.kind == StopKind::Runner
+        ));
+        assert!(draft.trace.is_none());
+        assert!(draft.lasso_trace.is_none());
+        assert!(draft.trace_text.is_none());
+        assert!(draft.stopped_bfs.is_none());
+        assert!(draft.runner.is_some());
+    }
+}

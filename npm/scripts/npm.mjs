@@ -976,25 +976,34 @@ function smoke(args) {
       const ws = (a) =>
         spawn(cmd, [...pre, ...a, "--cache-dir", cache], { cwd: project, env, encoding: "utf8" });
 
-      const lock = ws(["check", "Lock.tla", "--cpu", "--json"]);
-      const lockJson = parseReport(how, lock);
-      if (
-        lock.status !== 0 ||
-        lockJson.result !== "ok" ||
-        lockJson.stats.distinct !== 20 ||
-        lockJson.stats.generated !== 49 ||
-        lockJson.stats.depth !== 5 ||
-        // the default CPU path must be the Cranelift JIT, not a silent rustc fallback
-        lockJson.cpu_backend !== "jit"
-      ) {
-        die(`${how}: Lock.tla gave exit ${lock.status}: ${lock.stdout}${lock.stderr}`);
+      // both CPU tiers run from the package without rustc; each is named, since a cache the
+      // release step warmed sends the default to the compiled model
+      for (const backend of ["interp", "jit"]) {
+        const pick = ["--cpu-backend", backend];
+        const lock = ws(["check", "Lock.tla", "--cpu", ...pick, "--json"]);
+        const lockJson = parseReport(how, lock);
+        if (
+          lock.status !== 0 ||
+          lockJson.result !== "ok" ||
+          lockJson.stats.distinct !== 20 ||
+          lockJson.stats.generated !== 49 ||
+          lockJson.stats.depth !== 5 ||
+          lockJson.cpu_backend !== backend
+        ) {
+          die(`${how}: Lock.tla on ${backend} gave exit ${lock.status}: ${lock.stdout}${lock.stderr}`);
+        }
+        const jugs = ws(["check", "Jugs.tla", "--cpu", ...pick, "--json"]);
+        const jugsJson = parseReport(how, jugs);
+        if (
+          jugs.status !== 12 ||
+          jugsJson.result !== "violation" ||
+          jugsJson.violation.property !== "NotSolved" ||
+          jugsJson.cpu_backend !== backend
+        ) {
+          die(`${how}: Jugs.tla on ${backend} gave exit ${jugs.status}: ${jugs.stdout}${jugs.stderr}`);
+        }
+        console.log(`${how}: Lock.tla ok on ${backend} (20 distinct, 49 generated, depth 5), Jugs.tla exit 12 NotSolved`);
       }
-      const jugs = ws(["check", "Jugs.tla", "--cpu", "--json"]);
-      const jugsJson = parseReport(how, jugs);
-      if (jugs.status !== 12 || jugsJson.result !== "violation" || jugsJson.violation.property !== "NotSolved") {
-        die(`${how}: Jugs.tla gave exit ${jugs.status}: ${jugs.stdout}${jugs.stderr}`);
-      }
-      console.log(`${how}: Lock.tla ok on the JIT (20 distinct, 49 generated, depth 5), Jugs.tla exit 12 NotSolved`);
     }
 
     // without its platform package the shim must say what is missing and how to fix it

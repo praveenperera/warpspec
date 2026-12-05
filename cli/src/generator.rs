@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use warpspec_interp::AfterAssigned;
 use warpspec_lir::gpu::Blocker;
 
 use crate::eligibility;
@@ -52,6 +53,12 @@ pub struct GenFlags {
     pub skip_liveness: bool,
     /// Keep every initial state, not one per VIEW (`--all-init`), as `warpspec conform` does
     pub all_init: bool,
+    /// What Next does with its conjuncts once every variable is assigned: TLC's Boolean test,
+    /// or under `warpspec tlc -nowarning` its walk (`--walk-assigned`)
+    pub after_assigned: AfterAssigned,
+    /// TLC's `-maxSetSize` bound on constructed enumerated sets (`--max-set-size`); `None`
+    /// uses TLC's default 1,000,000
+    pub max_set_size: Option<u64>,
 }
 
 /// What one generator run does with the effects of evaluating the constants: TLC's prints, the
@@ -232,6 +239,11 @@ pub struct Generated {
     /// older than them
     #[serde(default)]
     pub sites: Vec<crate::widen::Site>,
+    /// Whether a CONSTRAINT or ACTION_CONSTRAINT may raise TLC's error on a successor (the
+    /// `constraint-raises` line), which the runner reports as Next's error: TLC traces the
+    /// successor it evaluated and exits by the kind of error
+    #[serde(default)]
+    pub constraint_raises: bool,
     /// Time the generator took; zero for a recorded generation
     #[serde(skip)]
     pub seconds: f64,
@@ -533,7 +545,7 @@ pub fn generate(
         generator, spec, cfg, out, gpu, lowering, flags, effects, bundled, cancel, &mut said,
     )
     .map_err(|verdict| Failed {
-        verdict: Box::new(verdict),
+        verdict,
         prints: said.prints,
         effects: said.effects,
     })
@@ -580,7 +592,7 @@ fn run(
     bundled: &Path,
     cancel: Option<&crate::proc::Cancel>,
     said: &mut Said,
-) -> Result<Generated, Verdict> {
+) -> Result<Generated, Box<Verdict>> {
     let bin = generator.path();
     generator.verify()?;
     let dir = spec_dir(spec);
@@ -612,6 +624,14 @@ fn run(
     }
     if flags.all_init {
         cmd.arg("--all-init");
+    }
+    if flags.after_assigned == AfterAssigned::Walk {
+        cmd.arg("--walk-assigned");
+    }
+    if let Some(n) = flags.max_set_size
+        && n != warpspec_interp::DEFAULT_MAX_SET_SIZE
+    {
+        cmd.arg("--max-set-size").arg(n.to_string());
     }
     let record = match effects {
         EffectMode::Perform => None,
@@ -680,10 +700,10 @@ fn run(
         .collect();
     if !output.status.success() {
         let v = parse_generator_failure(&stderr, output.status.code());
-        return Err(match flags.ints {
+        return Err(Box::new(match flags.ints {
             Ints::Tlc => init_overflow(v),
             Ints::Default | Ints::Bits(_) => v,
-        });
+        }));
     }
 
     let notes = text
@@ -739,6 +759,7 @@ fn run(
         actions,
         under_symmetry,
         sites,
+        constraint_raises: text.lines().any(|l| l == "constraint-raises"),
         seconds,
         io_record: record.filter(|r| r.is_file()).map(Path::to_path_buf),
     })
@@ -1022,10 +1043,19 @@ pub fn input_key(
     part(spec.as_os_str().as_encoded_bytes());
     part(cfg.as_os_str().as_encoded_bytes());
     part(&read(cfg)?);
+    let max_set_size = flags
+        .max_set_size
+        .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE);
     part(
         format!(
-            "{:?} {:?} {} {} {}",
-            flags.ints, flags.seq_words, flags.seq_cap_room, flags.skip_liveness, flags.all_init
+            "{:?} {:?} {} {} {} {:?} {}",
+            flags.ints,
+            flags.seq_words,
+            flags.seq_cap_room,
+            flags.skip_liveness,
+            flags.all_init,
+            flags.after_assigned,
+            max_set_size,
         )
         .as_bytes(),
     );

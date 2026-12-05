@@ -17,14 +17,16 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use warpspec_interp::AfterAssigned;
+
 use crate::backend::BackendChoice;
 use crate::check::{self, CheckOptions, Threads};
 use crate::cpu_backend::{self, CpuBackendChoice};
 use crate::generator::{GenFlags, Ints};
 use crate::java::ModulePath;
 use crate::outcome::{
-    self, EvalError, Found, IntError, OverflowAt, OverflowSite, Raised, Stop, StopKind, StoppedBfs,
-    Verdict,
+    self, BfsTotals, EvalError, Found, InitTotals, IntError, OverflowAt, OverflowSite, Raised,
+    Stop, StopKind, Verdict,
 };
 use crate::progress;
 use crate::report::{self, Draft, Mode, Report};
@@ -86,7 +88,8 @@ Options:
                       given once per format
   -difftrace          print each counterexample state after the first with only the
                       variables that changed
-  -cleanup, -terse, -gzip, -fp N, -fpbits N, -fpmem X, -maxSetSize N, -noGenerateSpecTE,
+  -maxSetSize N       maximum size of a constructed enumerated set [default: 1000000]
+  -cleanup, -terse, -gzip, -fp N, -fpbits N, -fpmem X, -noGenerateSpecTE,
   -teSpecOutDir DIR, -lncheck WHEN, -aril N, -view
                       accepted and ignored with a warning: they tune TLC itself
   -generateSpecTE, -userFile, -debugger, -postcondition
@@ -160,14 +163,6 @@ const IGNORED: &[(&str, Takes, &str)] = &[
         "warpspec sizes its fingerprint table itself",
     ),
     (
-        "-maxSetSize",
-        Takes::Integer {
-            min: 1,
-            max: i32::MAX as i64,
-        },
-        "warpspec has no limit on the sets it enumerates",
-    ),
-    (
         "-teSpecOutDir",
         Takes::Text,
         "warpspec writes no trace-exploration spec",
@@ -228,6 +223,8 @@ pub struct Invocation {
     pub dump: Option<StateDump>,
     /// `-difftrace` and `-dumpTrace`
     pub trace_output: TraceOutput,
+    /// `-maxSetSize N`: maximum size of a constructed enumerated set (default 1,000,000)
+    pub max_set_size: Option<u64>,
     /// The options accepted with no effect, with why, which a warning names
     pub ignored: Vec<(String, &'static str)>,
     /// Directories searched for EXTENDS and INSTANCE modules before the spec's own, as TLC
@@ -312,6 +309,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         coverage: false,
         dump: None,
         trace_output: TraceOutput::default(),
+        max_set_size: None,
         ignored: Vec::new(),
         lib_first: Vec::new(),
         libs: Vec::new(),
@@ -374,6 +372,21 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             // double-dashed, as no TLC option is, so it cannot collide with one TLC adds
             "--sound-symmetry-liveness" => inv.sound_symmetry_liveness = true,
             "-difftrace" => inv.trace_output.diff = true,
+            "-maxSetSize" => {
+                let v = value("-maxSetSize")?;
+                let n = v
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|n| (1..=i32::MAX as i64).contains(n))
+                    .ok_or_else(|| {
+                        bad(
+                            "-maxSetSize",
+                            &v,
+                            format!("expected an integer from 1 to {}", i32::MAX),
+                        )
+                    })?;
+                inv.max_set_size = Some(n as u64);
+            }
             "-coverage" => {
                 // TLC reports every MIN minutes and once more at the end; warpspec at the end
                 let v = value("-coverage")?;
@@ -689,6 +702,13 @@ impl Invocation {
                 ints: Ints::Tlc,
                 libs: self.libs.clone(),
                 lib_first: self.lib_first.clone(),
+                // TLC's warnings flag also switches its successor walk once every variable
+                // is assigned
+                after_assigned: match self.no_warning {
+                    true => AfterAssigned::Walk,
+                    false => AfterAssigned::Test,
+                },
+                max_set_size: self.max_set_size,
                 ..GenFlags::default()
             },
             dfid: self.dfid,
@@ -826,17 +846,34 @@ pub struct Live {
     pub init: bool,
 }
 
-/// TLC's message that the initial states are computed
-fn init_done(init: u64, at: SystemTime) -> Msg {
-    Msg::new(
-        2190,
-        Class::Info,
-        format!(
-            "Finished computing initial states: {init} distinct state{} generated at {}.",
-            if init == 1 { "" } else { "s" },
-            timestamp(at, ' ')
+/// TLC's message that the initial states are computed: `init` distinct of the `generated`
+/// Init gave, when known, which TLC words apart when they differ
+fn init_done(init: InitTotals, at: SystemTime) -> Msg {
+    let plural = |n: u64| if n == 1 { "" } else { "s" };
+    let InitTotals {
+        distinct: init,
+        generated: g,
+    } = init;
+    match g != init {
+        true => Msg::new(
+            2191,
+            Class::Info,
+            format!(
+                "Finished computing initial states: {g} state{} generated, with {init} of them distinct at {}.",
+                plural(g),
+                timestamp(at, ' ')
+            ),
         ),
-    )
+        false => Msg::new(
+            2190,
+            Class::Info,
+            format!(
+                "Finished computing initial states: {init} distinct state{} generated at {}.",
+                plural(init),
+                timestamp(at, ' ')
+            ),
+        ),
+    }
 }
 
 /// TLC's message that a depth-first search computed its initial states, which TLC prints
@@ -876,7 +913,7 @@ impl progress::Render for Progress {
         }
         match (live.init, snap) {
             (false, progress::Snapshot::Bfs { init: Some(n), .. }) => {
-                out.push(init_done(*n, SystemTime::now()));
+                out.push(init_done(InitTotals::counted_once(*n), SystemTime::now()));
                 live.init = true;
             }
             (false, progress::Snapshot::Dfid { init: Some(n), .. }) => {
@@ -1294,7 +1331,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
     if searched && dfid {
         // TLC's depth-first search announces Init only once it is done
         if let (false, Some(s)) = (live.init, counted) {
-            out.push(dfid_init_done(s.search.init));
+            out.push(dfid_init_done(s.search.init.distinct));
         }
     } else if searched && draft.mode != Mode::Simulate {
         if !live.head {
@@ -1306,10 +1343,8 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 found_failure(out, f, dfid, report.overflow_cause(), &draft.notes);
             }
         }
-        if let (false, Some(init)) = (
-            live.init,
-            closing(verdict, draft, searched).and_then(|s| s.init),
-        ) {
+        let closed = closing(verdict, draft, searched);
+        if let (false, Some(init)) = (live.init, closed.and_then(|s| s.init)) {
             out.push(init_done(init, clock.finished));
         }
     }
@@ -1411,6 +1446,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             out,
             v,
             draft.trace_text.as_deref(),
+            draft.trace.as_ref(),
             dfid,
             report.overflow_cause(),
             &draft.notes,
@@ -1545,23 +1581,31 @@ fn coverage(out: &mut Lines, draft: &Draft, clock: &Clock) {
     out.push(Msg::new(2202, Class::Info, "End of statistics."));
 }
 
-/// The breadth-first totals TLC closes with: the search's, or, when a failure stopped it,
-/// its counts as the failing level started
-fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBfs> {
+/// The breadth-first totals TLC closes with: tier 0's at a failure that stopped the search,
+/// else the search's, or a compiled search's counts as the failing level started
+fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<BfsTotals> {
     // TLC stops inside Init on a PROPERTY an initial state breaks, as on such an INVARIANT,
     // so it prints neither Init's total nor the search's
     if matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "initial") {
         return None;
     }
+    // tier 0's totals at the failure are TLC's own, the states left on the queue included,
+    // which a property violation's statistics do not count
+    if searched
+        && draft.mode == Mode::Exhaustive
+        && let Some(t) = draft.stopped_bfs.and_then(|b| b.at_failure())
+    {
+        return Some(t);
+    }
     match verdict.stats() {
-        Some(s) => Some(StoppedBfs {
+        Some(s) => Some(BfsTotals {
             depth: s.depth,
             generated: s.generated,
             distinct: s.distinct,
             queue: 0,
             init: Some(s.search.init),
         }),
-        None if searched && draft.mode == Mode::Exhaustive => draft.stopped_bfs,
+        None if searched && draft.mode == Mode::Exhaustive => draft.stopped_bfs.map(|b| b.totals()),
         None => None,
     }
 }
@@ -1666,6 +1710,7 @@ fn found_failure(
         out,
         &f.failure.verdict(),
         f.trace_text.as_deref(),
+        f.trace.as_ref(),
         dfid,
         cause,
         notes,
@@ -1685,6 +1730,7 @@ fn failure(
     out: &mut Lines,
     v: &Verdict,
     trace_text: Option<&str>,
+    trace: Option<&serde_json::Value>,
     dfid: bool,
     cause: Option<&crate::widen::Cause>,
     notes: &[String],
@@ -1835,11 +1881,25 @@ fn failure(
                 ),
                 EvalError::ActionProperty {
                     property,
-                    raised: Raised::Error,
+                    raised: Raised::Error | Raised::Module,
                 } => error(
                     2113,
                     format!("Evaluating action property {property} failed."),
                 ),
+                // TLC reports an initial state that leaves a variable unassigned with
+                // EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_INITIAL (2102) and the partial state
+                EvalError::InitIncomplete(m) => {
+                    let partial = trace_text
+                        .and_then(|t| t.split_once("While working on the initial state:\n"))
+                        .map(|(_, vars)| vars.trim_end());
+                    let body = match partial {
+                        Some(vars) => {
+                            format!("{m}\nWhile working on the initial state:\n{vars}\n")
+                        }
+                        None => m.clone(),
+                    };
+                    error(2102, body)
+                }
                 // TLC raises these while it computes a state, as a general error
                 EvalError::EncodingOverflow(OverflowSite::Next { .. })
                 | EvalError::Next { .. }
@@ -1855,14 +1915,17 @@ fn failure(
                 msg.text.push_str(&format!("\nhint: {h}"));
             }
             out.push(msg);
-            if !steps.is_empty() {
+            if !steps.is_empty() && !matches!(e, EvalError::InitIncomplete(_)) {
                 out.push(behavior());
             }
         }
         other => out.push(error(CODE_GENERAL, report::describe(other))),
     }
-    // the initial state of an invariant violated there is in its message
-    if matches!(v, Verdict::Violated { .. }) && steps.len() == 1 {
+    // the initial state of an invariant violated there or an incomplete initial state is in
+    // its message
+    if matches!(v, Verdict::Error(EvalError::InitIncomplete(_)))
+        || (matches!(v, Verdict::Violated { .. }) && steps.len() == 1)
+    {
         return;
     }
     for step in steps {
@@ -1872,6 +1935,16 @@ fn failure(
                 Msg::new(2216, Class::State, format!("{n}:\n{vars}\n"))
             }
             Step::State { n, label, vars } => {
+                let label = if label.starts_with('<')
+                    && label.ends_with('>')
+                    && label != "<Initial predicate>"
+                {
+                    step_call(trace, n)
+                        .map(|call| format!("<{call}>"))
+                        .unwrap_or(label)
+                } else {
+                    label
+                };
                 Msg::new(2217, Class::State, format!("{n}: {label}\n{vars}\n"))
             }
             Step::Stuttering { n } => Msg::new(2218, Class::State, format!("{n}: Stuttering")),
@@ -1881,6 +1954,16 @@ fn failure(
             },
         });
     }
+}
+
+/// The parameterized action call (`A(1)`) recorded on step `state` of the JSON trace, if any
+fn step_call(trace: Option<&serde_json::Value>, state: u64) -> Option<&str> {
+    trace?
+        .as_array()?
+        .iter()
+        .find(|s| s.get("state").and_then(|v| v.as_u64()) == Some(state))?
+        .get("call")?
+        .as_str()
 }
 
 /// One step of a TLC-format trace
@@ -2242,8 +2325,6 @@ mod tests {
             ("-fpbits", "0"),
             ("-fpbits", "30"),
             ("-fp", "130"),
-            ("-maxSetSize", "1"),
-            ("-maxSetSize", "2147483647"),
             ("-aril", "-1"),
             ("-aril", "2147483648"),
             ("-fpmem", "0"),
@@ -2252,6 +2333,11 @@ mod tests {
         for (flag, v) in accepted {
             let inv = parsed(&[flag, v, "S"]).unwrap_or_else(|e| panic!("{flag} {v}: {e}"));
             assert_eq!(inv.ignored[0].0, flag);
+        }
+        for (v, expected) in [("1", 1), ("2147483647", i32::MAX as u64)] {
+            let inv = parsed(&["-maxSetSize", v, "S"]).unwrap_or_else(|e| panic!("{v}: {e}"));
+            assert_eq!(inv.max_set_size, Some(expected));
+            assert!(inv.ignored.is_empty(), "{:?}", inv.ignored);
         }
         for v in ["0", "2147483647"] {
             assert!(

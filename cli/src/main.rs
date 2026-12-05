@@ -36,6 +36,7 @@ mod generator;
 mod gpu_build;
 mod gpu_sim;
 mod gpu_trace;
+mod interp;
 mod java;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal;
@@ -331,10 +332,15 @@ struct CheckArgs {
     /// Run on the CPU even when a GPU is available
     #[arg(long, conflicts_with = "gpu")]
     cpu: bool,
-    /// What compiles the model a CPU check runs: `jit` compiles it in-process with
-    /// Cranelift, `rustc` into a cached runner; `auto` takes the JIT and falls back to rustc
-    /// for a model the JIT cannot run, such as one whose state is wider than 64 words
-    /// [default: $WARPSPEC_CPU_BACKEND, else auto]
+    /// What runs a CPU check: `interp` checks the spec in process with the tier-0
+    /// interpreter, no generator or compiler; `jit` compiles the model in process with
+    /// Cranelift, `rustc` into a cached runner; `auto` runs the interpreter first on a cold
+    /// check (no cached model, or --no-cache) until it passes WARPSPEC_TIER0_MAX_STATES
+    /// distinct states or WARPSPEC_TIER0_MAX_MS milliseconds, then takes the JIT, and never
+    /// runs cargo or rustc: a model the JIT cannot run, such as one whose state is wider
+    /// than 64 words, or a spec the generator refuses, is checked by the interpreter, and
+    /// one the interpreter refuses too stops with a hint to pass `rustc` (WARPSPEC_TIER0=off
+    /// turns the interpreter off) [default: $WARPSPEC_CPU_BACKEND, else auto]
     #[arg(long, value_name = "BACKEND", value_enum, conflicts_with = "gpu")]
     cpu_backend: Option<CpuBackendChoice>,
     /// Run on the GPU: Metal on Apple silicon Macs, else NVIDIA GPU 0; fails with a setup hint
@@ -555,8 +561,8 @@ struct ConformArgs {
     /// How many matched states and nearest candidate states a mismatch shows
     #[arg(long, value_name = "N", default_value_t = 3)]
     nearest: usize,
-    /// What compiles the model: `jit`, `rustc` or `auto`, as for check [default:
-    /// $WARPSPEC_CPU_BACKEND, else auto]
+    /// What compiles the model: `jit`, `rustc` or `auto`, as for check; conform always
+    /// compiles it, so `interp` is `auto` here [default: $WARPSPEC_CPU_BACKEND, else auto]
     #[arg(long, value_name = "BACKEND", value_enum)]
     cpu_backend: Option<CpuBackendChoice>,
     #[command(flatten)]
@@ -675,6 +681,8 @@ fn main() -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 all_init: false,
+                after_assigned: warpspec_interp::AfterAssigned::Test,
+                max_set_size: None,
             };
             match check::gen_only(
                 &args.spec,
@@ -972,6 +980,8 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             lib_first: Vec::new(),
             skip_liveness: args.generator.skip_liveness,
             all_init: false,
+            after_assigned: warpspec_interp::AfterAssigned::Test,
+            max_set_size: None,
         },
         dfid: args.dfid,
         no_deadlock: args.no_deadlock,
@@ -1016,6 +1026,8 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 all_init: true,
+                after_assigned: warpspec_interp::AfterAssigned::Test,
+                max_set_size: None,
             },
             cache_dir: args.cache_dir,
             no_cache: args.no_cache,

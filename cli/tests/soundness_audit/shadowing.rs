@@ -17,19 +17,36 @@ const COUNTER: &str = "---- MODULE Counter ----\nEXTENDS Naturals\nVARIABLE x\nI
 /// `COUNTER` extending TLAPS as well
 const COUNTER_TLAPS: &str = "---- MODULE Counter ----\nEXTENDS Naturals, TLAPS\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == x <= 3\n====\n";
 
-/// `warpspec check` of the spec in `dir` on `backend`, with its exit code and JSON report
+/// The default backend, whose tier 0 runs only on a cold check, which hands what it refuses
+/// to the compiled model, so its refusals are the generator's
+const AUTO: &str = "auto";
+
+/// The tier-0 interpreter alone, which refuses a local copy it would ignore with its own
+/// message
+const INTERP: &str = "interp";
+
+/// `warpspec check` of the spec in `dir` on `backend`, with its exit code and JSON report;
+/// cold, so the default backend runs tier 0 first
 fn check(dir: &Path, tla: &str, backend: &str) -> (Option<i32>, Value) {
     let (p, c) = write_spec(dir, "Counter", tla, CFG);
-    let out = run(&[
-        "check",
-        arg(&p),
-        arg(&c),
-        "--cpu",
-        "--cpu-backend",
-        backend,
-        "--json",
-    ]);
+    let mut args = vec!["check", arg(&p), arg(&c), "--cpu", "--cpu-backend", backend];
+    args.extend(["--json"]);
+    if matches!(backend, AUTO | INTERP) {
+        args.push("--no-cache");
+    }
+    let out = run(&args);
     (out.status.code(), json(&out))
+}
+
+/// A check the interpreter refused for the local copy of `module`
+fn assert_interp_refused(module: &str, (code, v): (Option<i32>, Value)) {
+    assert_eq!(code, Some(1), "{module}: {v}");
+    assert_eq!(v["error"]["kind"], "generation", "{module}: {v}");
+    let message = v["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains(&format!("the local copy of the standard module {module}")),
+        "{module}: {message}"
+    );
 }
 
 /// The spec `tla` checked beside the local module `module` with text `text`
@@ -93,7 +110,7 @@ fn modified_local_standard_modules_are_refused() {
             sequences,
         ),
     ];
-    for backend in BACKENDS {
+    for backend in BACKENDS.into_iter().chain([AUTO]) {
         for (module, text, tla) in &cases {
             assert_refused(
                 module,
@@ -104,6 +121,9 @@ fn modified_local_standard_modules_are_refused() {
                 backend,
             );
         }
+    }
+    for (module, text, tla) in &cases {
+        assert_interp_refused(module, beside(module, text, tla, INTERP));
     }
 }
 
@@ -136,7 +156,7 @@ fn local_proof_modules_with_assumptions_or_standard_operators_are_refused() {
             "local proof module TLAPS EXTENDS TLC, and TLC evaluates its definitions at startup",
         ),
     ];
-    for backend in BACKENDS {
+    for backend in BACKENDS.into_iter().chain([AUTO]) {
         for (text, tla, reason) in cases {
             assert_refused(
                 "TLAPS",
@@ -146,6 +166,9 @@ fn local_proof_modules_with_assumptions_or_standard_operators_are_refused() {
             );
         }
     }
+    for (text, tla, _) in cases {
+        assert_interp_refused("TLAPS", beside("TLAPS", text, tla, INTERP));
+    }
 }
 
 /// The built-in Naturals copied beside the spec, or a TLAPS holding only a theorem, leaves
@@ -154,11 +177,17 @@ fn local_proof_modules_with_assumptions_or_standard_operators_are_refused() {
 fn unmodified_or_theorem_only_local_copies_check_as_the_built_in_modules() {
     let naturals = warpspec_syntax::standard_source("Naturals").expect("the built-in Naturals");
     let theorems = "---- MODULE TLAPS ----\nTHEOREM T == TRUE = TRUE\nOBVIOUS\n====\n";
-    for backend in BACKENDS {
+    for backend in BACKENDS.into_iter().chain([AUTO, INTERP]) {
         for (module, text, tla) in [
             ("Naturals", naturals, COUNTER),
             ("TLAPS", theorems, COUNTER_TLAPS),
         ] {
+            // the interpreter refuses any copy that is not the built-in text, which the
+            // default backend then hands to the compiled model
+            if backend == INTERP && module == "TLAPS" {
+                assert_interp_refused(module, beside(module, text, tla, backend));
+                continue;
+            }
             let alone = tempfile::tempdir().expect("a temporary directory");
             let (code, base) = check(alone.path(), tla, backend);
             assert_eq!(code, Some(0), "{module} on {backend}: {base}");
@@ -169,6 +198,32 @@ fn unmodified_or_theorem_only_local_copies_check_as_the_built_in_modules() {
             assert_eq!(v["result"], base["result"], "{module} on {backend}: {v}");
             assert_eq!(counts(&v), counts(&base), "{module} on {backend}: {v}");
         }
+    }
+}
+
+/// A LOCAL definition is its own module's: `LOCAL Len(s) == 0` in a helper the spec extends
+/// leaves the spec's Len Sequences', so x = Len(<<1>>) is 1 and violates Inv on the initial
+/// state (exit 12), where one namespace once read the helper's Len everywhere and passed.
+/// The interpreter, which holds one namespace, refuses it, and the default backend hands it
+/// to the compiled model
+#[test]
+fn a_local_definition_stays_in_its_module() {
+    let helper = "---- MODULE Helper ----\nLOCAL Len(s) == 0\nH == Len(<<1, 2>>)\n====\n";
+    let tla = "---- MODULE Counter ----\nEXTENDS Sequences, Helper\nVARIABLE x\nInit == x = Len(<<1>>)\nNext == UNCHANGED x\nInv == x = 0\n====\n";
+    for backend in BACKENDS.into_iter().chain([AUTO, INTERP]) {
+        let (code, v) = beside("Helper", helper, tla, backend);
+        if backend == INTERP {
+            assert_eq!(code, Some(1), "{backend}: {v}");
+            let message = v["error"]["message"].as_str().expect("a message");
+            assert!(
+                message.contains("Len, which a module defines LOCALly"),
+                "{message}"
+            );
+            continue;
+        }
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        assert_eq!(v["trace"][0]["vars"]["x"], 1, "{backend}: {v}");
     }
 }
 

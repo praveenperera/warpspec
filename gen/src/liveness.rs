@@ -195,6 +195,41 @@ impl Tf {
 }
 
 /// A literal as the host reads it: `atom << 2 | step << 1 | positive`
+/// Where a conjunct of a PROPERTY sits
+#[derive(Clone, Copy)]
+struct Site<'s> {
+    /// The innermost definition it came from, which TLC names a violated initial or action
+    /// conjunct by
+    inner: &'s str,
+    /// Whether no conjunction or quantifier holds it
+    top: bool,
+    /// How many conjunctions, quantifiers and names deep it is
+    depth: u32,
+}
+
+impl<'s> Site<'s> {
+    /// A conjunct of a conjunction or quantifier sitting here, inside definition `inner`
+    fn below<'t>(self, inner: &'t str) -> Site<'t> {
+        Site {
+            inner,
+            top: false,
+            depth: self.depth + 1,
+        }
+    }
+}
+
+/// The name TLC reports a violated `[]p` by: p itself when p is a bare name, one step only,
+/// be it a definition, variable, constant or TRUE and FALSE, else `inner`, the innermost
+/// definition holding the `[]`
+pub fn always_name<'s>(inner: &'s str, p: &'s Ast) -> &'s str {
+    match p {
+        Ast::Ident(n) => n,
+        Ast::Bool(true) => "TRUE",
+        Ast::Bool(false) => "FALSE",
+        _ => inner,
+    }
+}
+
 fn lit(step: bool, atom: usize, pos: bool) -> u32 {
     ((atom as u32) << 2) | (u32::from(step) << 1) | u32::from(pos)
 }
@@ -421,6 +456,20 @@ pub struct Live<'a> {
     /// SPECIFICATION conjuncts that constrain behaviors as fairness does but are not WF or SF,
     /// such as `<>[][A]_v`, conjoined into every check
     pub assume: Vec<Tf>,
+    /// Which conjuncts the PROPERTIES are split into
+    split: Split,
+}
+
+/// Which conjuncts of a PROPERTY [`Live`] keeps
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Split {
+    /// Every conjunct, each checked as TLC checks it
+    #[default]
+    All,
+    /// Only `[]P` for a state predicate P, checked as an invariant, as `--skip-liveness`
+    /// checks a PROPERTY: initial, action and temporal conjuncts are left unchecked rather
+    /// than refused, so a refusal of one never drops the invariants of the others
+    SafetyOnly,
 }
 
 /// A step atom's statements over `s` and `t`, its value, and its checks, each with the kind of
@@ -802,7 +851,7 @@ impl<'a> Live<'a> {
                 Ast::Prime(_) | Ast::Unchanged(_) => kids(seen).max(Level::Action),
                 Ast::Ident(n) | Ast::Apply(n, _) => {
                     let body: Option<(&'a Ast, Env<'a>)> = match lookup(env, n) {
-                        Some(Bind::Lazy(b, e)) | Some(Bind::Op(_, _, b, e)) => {
+                        Some(Bind::Lazy(b, e, _)) | Some(Bind::Op(_, _, b, e)) => {
                             Some((*b, e.clone()))
                         }
                         Some(Bind::Val(_)) => None,
@@ -832,7 +881,7 @@ impl<'a> Live<'a> {
     fn unfold(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> R<Option<(&'a Ast, Env<'a>)>> {
         Ok(match a {
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(b, e)) => Some((*b, e.clone())),
+                Some(Bind::Lazy(b, e, _)) => Some((*b, e.clone())),
                 Some(_) => None,
                 None => {
                     let n2 = g.subst.get(n).map(|s| s.as_str()).unwrap_or(n);
@@ -848,6 +897,33 @@ impl<'a> Live<'a> {
             Ast::Let(defs, body) => Some((&**body, g.bind_let(env, defs))),
             _ => None,
         })
+    }
+
+    /// Adds `[]p`, for a state predicate p inside definition `inner`, as an invariant
+    fn always(&mut self, inner: &str, p: &'a Ast, env: &Env<'a>) {
+        let by = match p {
+            // a bound variable's name is no name TLC reports
+            Ast::Ident(n) if lookup(env, n).is_some() => inner,
+            _ => always_name(inner, p),
+        };
+        self.invs.push((by.to_string(), p, env.clone()));
+    }
+
+    /// Whether `a`, through names, is itself `[]Q` for a formula Q
+    fn boxes_a_box(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> R<bool> {
+        let (mut a, mut env) = (a, env.clone());
+        for _ in 0..64 {
+            match a {
+                Ast::Temporal("[]", xs) => {
+                    return Ok(!matches!(xs.as_slice(), [Ast::BoxAction(..)]));
+                }
+                _ => match Self::unfold(g, a, &env)? {
+                    Some((b, e)) => (a, env) = (b, e),
+                    None => return Ok(false),
+                },
+            }
+        }
+        Ok(false)
     }
 
     /// The scopes of a bounded quantifier over constant domains
@@ -871,28 +947,56 @@ impl<'a> Live<'a> {
         Ok(out)
     }
 
-    /// Adds PROPERTY `name`'s formula `a`, split into its conjuncts' kinds
-    pub fn property(&mut self, g: &Gen<'a>, name: &str, a: &'a Ast, env: &Env<'a>) -> R<()> {
-        self.conjunct(g, name, name, a, env, true)
+    /// No PROPERTY yet, under a SPECIFICATION with the fairness conjuncts `fair_src`
+    pub fn with_fairness(fair_src: Vec<&'a Ast>) -> Self {
+        Self {
+            fair_src,
+            ..Self::default()
+        }
     }
 
-    /// One conjunct of PROPERTY `name`; `inner` is the innermost definition it came from, which
-    /// TLC names a violated initial or action conjunct by
+    /// Adds only the `[]P` conjuncts of PROPERTY `name`'s formula `a`, with P a state
+    /// predicate, to [`Self::invs`]; an error is one in the formula's structure, never a
+    /// conjunct left unchecked
+    pub fn safety_property(&mut self, g: &Gen<'a>, name: &str, a: &'a Ast, env: &Env<'a>) -> R<()> {
+        let was = std::mem::replace(&mut self.split, Split::SafetyOnly);
+        let r = self.property(g, name, a, env);
+        self.split = was;
+        r
+    }
+
+    /// Adds PROPERTY `name`'s formula `a`, split into its conjuncts' kinds
+    pub fn property(&mut self, g: &Gen<'a>, name: &str, a: &'a Ast, env: &Env<'a>) -> R<()> {
+        let at = Site {
+            inner: name,
+            top: true,
+            depth: 0,
+        };
+        self.conjunct(g, name, at, a, env)
+    }
+
+    /// One conjunct of PROPERTY `name`, sitting at `at`
     fn conjunct(
         &mut self,
         g: &Gen<'a>,
         name: &str,
-        inner: &str,
+        at: Site<'_>,
         a: &'a Ast,
         env: &Env<'a>,
-        top: bool,
     ) -> R<()> {
+        let Site { inner, top, depth } = at;
+        // TLC overflows its stack on a recursive definition here
+        if depth > 64 {
+            return Err(format!(
+                "PROPERTY {name}: its definitions name each other more than 64 deep"
+            ));
+        }
         let level = Self::level(g, a, env);
         match a {
             Ast::And(xs) => {
                 return xs
                     .iter()
-                    .try_for_each(|x| self.conjunct(g, name, inner, x, env, false));
+                    .try_for_each(|x| self.conjunct(g, name, at.below(inner), x, env));
             }
             Ast::Quant(true, bounds, body) if level == Level::Temporal => {
                 let all = Self::instances(g, env, bounds)?;
@@ -902,7 +1006,7 @@ impl<'a> Live<'a> {
                     ));
                 }
                 for e in all {
-                    self.conjunct(g, name, inner, body, &e, false)?;
+                    self.conjunct(g, name, at.below(inner), body, &e)?;
                 }
                 return Ok(());
             }
@@ -912,10 +1016,24 @@ impl<'a> Live<'a> {
                         Ast::Ident(n) | Ast::Apply(n, _) if lookup(env, n).is_none() => n,
                         _ => inner,
                     };
-                    return self.conjunct(g, name, def, b, &e, top);
+                    let at = Site {
+                        inner: def,
+                        top,
+                        depth: depth + 1,
+                    };
+                    return self.conjunct(g, name, at, b, &e);
                 }
             }
             _ => {}
+        }
+        if self.split == Split::SafetyOnly {
+            if let Ast::Temporal("[]", xs) = a
+                && let [p] = xs.as_slice()
+                && Self::level(g, p, env) == Level::State
+            {
+                self.always(inner, p, env);
+            }
+            return Ok(());
         }
         match level {
             Level::State => {
@@ -929,6 +1047,13 @@ impl<'a> Live<'a> {
                 ));
             }
             Level::Temporal => match a {
+                Ast::Temporal("[]", xs) if xs.len() == 1 && Self::boxes_a_box(g, &xs[0], env)? => {
+                    return Err(format!(
+                        "PROPERTY {name} has []Q with Q a [] formula, which TLC checks through \
+                         its tableau as it expands each state, so a deadlock or error there \
+                         comes first; warpspec checks it neither as an invariant nor as liveness"
+                    ));
+                }
                 Ast::Temporal("[]", xs) if xs.len() == 1 => match &xs[0] {
                     Ast::BoxAction(act, v) => {
                         let k = self.step_atom(
@@ -939,9 +1064,7 @@ impl<'a> Live<'a> {
                         );
                         self.actions.push((inner.to_string(), k));
                     }
-                    p if Self::level(g, p, env) == Level::State => {
-                        self.invs.push((name.to_string(), p, env.clone()));
-                    }
+                    p if Self::level(g, p, env) == Level::State => self.always(inner, p, env),
                     _ => {
                         let f = self.tr(g, name, a, env)?;
                         self.temporal.push((name.to_string(), f));

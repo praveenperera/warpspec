@@ -30,6 +30,16 @@ fn int_code(v: &V) -> String {
     }
 }
 
+/// A SPECIFICATION split into its parts, each in the order written
+struct SpecWalk<'a> {
+    /// The conjuncts that are neither temporal nor fairness
+    inits: Vec<&'a Ast>,
+    /// The `Next` of its `[][Next]_v`
+    next: Option<&'a Ast>,
+    /// Its fairness conjuncts
+    fair: Vec<&'a Ast>,
+}
+
 /// Action composition
 pub const CDOT: &str = "\\cdot";
 
@@ -86,7 +96,15 @@ impl<'a> Gen<'a> {
     /// branches, which all yield the same successor, stay one slot
     fn count_guard(&self, mut br: Cx, env: &Env<'a>, e: &'a Ast) -> R<Option<Cx>> {
         br.used_prime = false;
+        let sets = self.rt.sets();
         let m = self.mult(&mut br, env, e)?;
+        // a fork of at most one branch, such as an action's `\A` whose instances do not fork,
+        // runs every write before its one successor in TLC too
+        let one_branch =
+            matches!(m, V::C(CV::Int(0 | 1))) || self.irange(&m).is_some_and(|(_, hi)| hi <= 1);
+        if self.rt.sets() > sets && !one_branch {
+            self.forked_sets.set(true);
+        }
         match m {
             V::C(CV::Int(0)) => self.guard(br, V::C(CV::Bool(false))),
             V::C(CV::Int(1)) => Ok(Some(br)),
@@ -226,7 +244,7 @@ impl<'a> Gen<'a> {
             }
             Ast::Ident(n) => match lookup(env, n) {
                 // q' for a parameter q passed a variable
-                Some(Bind::Lazy(a, e2))
+                Some(Bind::Lazy(a, e2, _))
                     if !primed || matches!(a, Ast::Ident(_) | Ast::Apply(..)) =>
                 {
                     let e2 = e2.clone();
@@ -673,6 +691,15 @@ impl<'a> Gen<'a> {
     pub fn enumerate(&self, e: &'a Ast, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
         // every arm with locals of its own is a method, so a recursive action's frames stay
         // small even unoptimized, where each local keeps its own stack slot
+        //
+        // once every variable is assigned TLC evaluates the rest of Next as a Boolean, so a
+        // fork there yields one successor and a disjunct after one that holds is never
+        // evaluated; under -nowarning it keeps walking (Tool.java getNextStates0). Liveness
+        // step atoms pre-assign every variable too, and stage their own witness loops in
+        // `liveness.rs`
+        if !br.init && !br.witness && !br.live && !self.walk_assigned && self.all_assigned(&br) {
+            return self.guard_expr(br, env, e).map(|b| b.into_iter().collect());
+        }
         if let Some(folded) = self.enumerate_folded(e, env, &br)? {
             return Ok(folded);
         }
@@ -700,7 +727,7 @@ impl<'a> Gen<'a> {
             Ast::Bin("=>", p, q) => self.enumerate_if(br, env, p, q, None),
             Ast::Case(arms, other) => self.enumerate_case(arms, other, env, br),
             Ast::Let(defs, body) => {
-                let env2 = self.bind_let(env, defs);
+                let env2 = self.bind_action_let(env, defs);
                 self.enumerate(body, &env2, br)
             }
             Ast::Apply(n, args) => self.enumerate_call(e, n, args, env, br),
@@ -732,6 +759,10 @@ impl<'a> Gen<'a> {
             // [A]_v in an action is A \/ UNCHANGED v: TLC walks A's successors, then the
             // one leaving v unchanged (Tool.java getNextStates, OPCODE_sa)
             Ast::BoxAction(a, v) => {
+                // TLC's split into actions stops at [A]_v, so the action holding it names
+                // both, not the operators A reaches
+                let mut br = br;
+                br.act.fixed = true;
                 let mut out = self.enumerate(a, env, br.clone())?;
                 let mut b = br;
                 let mark = (b.checks.len(), b.err_at.len());
@@ -784,12 +815,21 @@ impl<'a> Gen<'a> {
 
     /// The branches folding the primeless fork `e` leaves, or None to enumerate it instead
     fn enumerate_folded(&self, e: &'a Ast, env: &Env<'a>, br: &Cx) -> R<Option<Vec<Cx>>> {
+        let fork = matches!(e, Ast::Or(_) | Ast::Quant(..) | Ast::Bin("=>", ..))
+            || self.is_let_fn_app(env, e);
+        // once Init has assigned every variable TLC evaluates the rest as a Boolean rather
+        // than walking its branches (Tool.java getInitStates, allAssigned), so a fork there
+        // gives one state, and a disjunct after one that holds is never evaluated
+        if fork && br.init && self.all_assigned(br) {
+            return Ok(Some(
+                self.guard_expr(br.clone(), env, e)?.into_iter().collect(),
+            ));
+        }
         // in Init an unprimed `x \in S` assigns, so only Next folds primeless forks; once
         // every variable is assigned a primed one is a value too, which an arena model folds
         // as well, as its runtime sets can be too wide to fork per member
-        if !br.init
-            && (matches!(e, Ast::Or(_) | Ast::Quant(..) | Ast::Bin("=>", ..))
-                || self.is_let_fn_app(env, e))
+        if fork
+            && !br.init
             && (self.is_primeless(e, env) || (self.interned() && self.all_assigned(br)))
         {
             let rt_snap = self.rt.snap();
@@ -1329,7 +1369,7 @@ impl<'a> Gen<'a> {
 
     /// A name as an action: a LET or parameter's action, a definition's body, else a guard
     fn enumerate_ident(&self, e: &'a Ast, n: &'a str, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
-        if let Some(Bind::Lazy(a, e2)) = lookup(env, n) {
+        if let Some(Bind::Lazy(a, e2, _)) = lookup(env, n) {
             let e2 = e2.clone();
             if !bound_before_enabled(env, n, &br) {
                 return self.enumerate(a, &e2, br);
@@ -1773,7 +1813,9 @@ impl<'a> Gen<'a> {
                         return true;
                     }
                     let (body, e2): (&'a Ast, Env<'a>) = match lookup(env, n) {
-                        Some(Bind::Lazy(b, e2)) | Some(Bind::Op(_, _, b, e2)) => (*b, e2.clone()),
+                        Some(Bind::Lazy(b, e2, _)) | Some(Bind::Op(_, _, b, e2)) => {
+                            (*b, e2.clone())
+                        }
                         Some(Bind::Val(_)) => return false,
                         None => {
                             let n2 = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
@@ -1840,7 +1882,7 @@ impl<'a> Gen<'a> {
     fn lazy_order(&self, br: &Cx, env: &Env<'a>, s: &'a Ast) -> Option<Vec<CV>> {
         match s {
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(a, e2)) => self.lazy_order(br, &e2.clone(), a),
+                Some(Bind::Lazy(a, e2, _)) => self.lazy_order(br, &e2.clone(), a),
                 Some(_) => None,
                 None => self
                     .spec_def(n)
@@ -1884,7 +1926,7 @@ impl<'a> Gen<'a> {
             Ast::Bin("\\cap", a, b) => self.normalized_set(env, a) || self.normalized_set(env, b),
             Ast::Bin("\\", a, _) => self.normalized_set(env, a),
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(a, e2)) => self.normalized_set(&e2.clone(), a),
+                Some(Bind::Lazy(a, e2, _)) => self.normalized_set(&e2.clone(), a),
                 Some(_) => false,
                 None => self
                     .spec_def(n)
@@ -2025,14 +2067,45 @@ impl<'a> Gen<'a> {
     /// fairness conjuncts; several state predicates are conjoined into one Init, and none
     /// leaves Init out, which TLC refuses only when the spec has variables
     pub fn spec_parts(&self, spec: &str) -> R<(Option<&'a Ast>, &'a Ast, Vec<&'a Ast>)> {
+        let SpecWalk { inits, next, fair } = self.spec_walk(spec)?;
+        let init: Option<&'a Ast> = match inits.len() {
+            0 => None,
+            1 => Some(inits[0]),
+            // the generator runs once per model, so leaking the joined Init is free
+            _ => Some(Box::leak(Box::new(Ast::And(
+                inits.into_iter().cloned().collect(),
+            )))),
+        };
+        Ok((
+            init,
+            next.ok_or("SPECIFICATION has no [][Next]_vars")?,
+            fair,
+        ))
+    }
+
+    /// The conjuncts of the cfg's SPECIFICATION that are neither temporal nor fairness, in
+    /// order, which TLC reads one by one: a constant among them by its value, the rest as
+    /// its initial predicate
+    pub fn spec_inits(&self, spec: &str) -> R<Vec<&'a Ast>> {
+        Ok(self.spec_walk(spec)?.inits)
+    }
+
+    /// The state predicates, `[][Next]_v` and fairness conjuncts of the SPECIFICATION
+    fn spec_walk(&self, spec: &str) -> R<SpecWalk<'a>> {
         let d = self
             .spec_def(spec)
             .ok_or_else(|| format!("no definition {spec} without parameters"))?;
         let mut inits = Vec::new();
         let mut next = None;
         let mut fair = Vec::new();
+        // how many definitions deep the walks follow names: TLC overflows its stack on a
+        // recursive definition here
+        const DEPTH: u32 = 64;
         // fairness matters only for liveness, which liveness.rs lowers when a property needs it
-        fn fairness<'b>(g: &Gen<'b>, a: &'b Ast) -> bool {
+        fn fairness<'b>(g: &Gen<'b>, a: &'b Ast, depth: u32) -> bool {
+            if depth > DEPTH {
+                return false;
+            }
             match a {
                 Ast::Temporal("WF" | "SF", _) => true,
                 // <>[][A]_v constrains only infinite behaviors' suffixes, as fairness does
@@ -2040,11 +2113,13 @@ impl<'a> Gen<'a> {
                     xs.as_slice(),
                     [Ast::Temporal("[]", ys)] if matches!(ys.as_slice(), [Ast::BoxAction(..)])
                 ),
-                Ast::And(xs) => xs.iter().all(|x| fairness(g, x)),
-                Ast::Quant(_, _, body) => fairness(g, body),
+                Ast::And(xs) => xs.iter().all(|x| fairness(g, x, depth + 1)),
+                Ast::Quant(_, _, body) => fairness(g, body, depth + 1),
                 // `c => WF_v(A)`, fairness under a condition on the quantifier's bound names
-                Ast::Bin("=>", _, q) => fairness(g, q),
-                Ast::Ident(n) => g.spec_def(n).is_some_and(|d| fairness(g, &d.body)),
+                Ast::Bin("=>", _, q) => fairness(g, q, depth + 1),
+                Ast::Ident(n) => g
+                    .spec_def(n)
+                    .is_some_and(|d| fairness(g, &d.body, depth + 1)),
                 _ => false,
             }
         }
@@ -2054,13 +2129,21 @@ impl<'a> Gen<'a> {
             inits: &mut Vec<&'b Ast>,
             next: &mut Option<&'b Ast>,
             fair: &mut Vec<&'b Ast>,
+            depth: u32,
         ) -> R<()> {
-            if fairness(g, a) {
+            if depth > DEPTH {
+                return Err(format!(
+                    "a SPECIFICATION whose definitions name each other more than {DEPTH} deep"
+                ));
+            }
+            if fairness(g, a, 0) {
                 fair.push(a);
                 return Ok(());
             }
             match a {
-                Ast::And(xs) => xs.iter().try_for_each(|x| walk(g, x, inits, next, fair)),
+                Ast::And(xs) => xs
+                    .iter()
+                    .try_for_each(|x| walk(g, x, inits, next, fair, depth + 1)),
                 Ast::Temporal("[]", xs) => match &xs[0] {
                     Ast::BoxAction(n, _) => {
                         if next.is_some() {
@@ -2075,8 +2158,15 @@ impl<'a> Gen<'a> {
                     "unsupported temporal operator {op} in SPECIFICATION"
                 )),
                 // a named conjunction of Init, [][Next]_v and fairness, such as Spec == Init /\\ Live
-                Ast::Ident(n) if g.spec_def(n).is_some_and(|d| has_temporal(g, &d.body)) => {
-                    walk(g, &g.spec_def(n).unwrap().body, inits, next, fair)
+                Ast::Ident(n) if g.spec_def(n).is_some_and(|d| has_temporal(g, &d.body, 0)) => {
+                    walk(
+                        g,
+                        &g.spec_def(n).unwrap().body,
+                        inits,
+                        next,
+                        fair,
+                        depth + 1,
+                    )
                 }
                 // anything else is a state predicate, which TLC conjoins into Init
                 _ => {
@@ -2086,29 +2176,22 @@ impl<'a> Gen<'a> {
             }
         }
         // through names, so `LiveSpec == Spec /\ Liveness` with `Spec == Init /\ [][Next]_v`
-        // is a conjunction of temporal parts too; a definition cannot name itself
-        fn has_temporal(g: &Gen, a: &Ast) -> bool {
+        // is a conjunction of temporal parts too
+        fn has_temporal(g: &Gen, a: &Ast, depth: u32) -> bool {
+            if depth > DEPTH {
+                return false;
+            }
             match a {
                 Ast::Temporal(..) => true,
-                Ast::And(xs) => xs.iter().any(|x| has_temporal(g, x)),
-                Ast::Ident(n) => g.spec_def(n).is_some_and(|d| has_temporal(g, &d.body)),
+                Ast::And(xs) => xs.iter().any(|x| has_temporal(g, x, depth + 1)),
+                Ast::Ident(n) => g
+                    .spec_def(n)
+                    .is_some_and(|d| has_temporal(g, &d.body, depth + 1)),
                 _ => false,
             }
         }
-        walk(self, &d.body, &mut inits, &mut next, &mut fair)?;
-        let init: Option<&'a Ast> = match inits.len() {
-            0 => None,
-            1 => Some(inits[0]),
-            // the generator runs once per model, so leaking the joined Init is free
-            _ => Some(Box::leak(Box::new(Ast::And(
-                inits.into_iter().cloned().collect(),
-            )))),
-        };
-        Ok((
-            init,
-            next.ok_or("SPECIFICATION has no [][Next]_vars")?,
-            fair,
-        ))
+        walk(self, &d.body, &mut inits, &mut next, &mut fair, 0)?;
+        Ok(SpecWalk { inits, next, fair })
     }
 
     /// Whether every argument evaluates to a constant outside any state
@@ -2171,7 +2254,7 @@ impl<'a> Gen<'a> {
                 }
             },
             Ast::Let(defs, body) => {
-                let env2 = self.bind_let(env, defs);
+                let env2 = self.bind_action_let(env, defs);
                 self.conjuncts(body, &env2, out)
             }
             _ => {

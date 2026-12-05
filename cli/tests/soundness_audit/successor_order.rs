@@ -712,7 +712,7 @@ fn sparse_member_enumeration_follows_tlcs_string_order() {
             .is_some_and(|m| m.contains("VIEW")),
         "{v}"
     );
-    // VIEW liveness: exact, spill, labeled, --no-trace, and automatic CPU selection
+    // VIEW liveness: exact, spill, labeled and --no-trace, and the default backend's refusal
     for mode in view_modes(dir.path()) {
         let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
         let at = format!("SparseViewHold rustc {mode:?}");
@@ -742,10 +742,17 @@ fn sparse_member_enumeration_follows_tlcs_string_order() {
         "1",
         "--json",
     ]);
+    // tier 0 refuses the PROPERTY and the JIT the VIEW, and the default backend never
+    // compiles a rustc runner, so the check stops and names the backend that checks it
     let v = json(&out);
-    assert_eq!(out.status.code(), Some(13), "SparseViewHold auto: {v}");
-    assert_eq!(v["violation"]["property"], "Good", "{v}");
-    assert_eq!(counts(&v), (2, 4, 2), "{v}");
+    assert_eq!(out.status.code(), Some(1), "SparseViewHold auto: {v}");
+    assert_eq!(v["error"]["kind"], "generation", "{v}");
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("--cpu-backend rustc")),
+        "{v}"
+    );
     let (code, v) = check("SparseViewHold", "SparseViewHold", "jit");
     assert_eq!(code, Some(1), "SparseViewHold jit: {v}");
     assert!(

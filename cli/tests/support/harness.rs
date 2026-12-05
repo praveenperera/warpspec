@@ -62,7 +62,17 @@ pub fn warpspec(args: &[&str]) -> Command {
         .arg(cache_dir())
         .env("WARPSPEC_GEN", generator())
         .env_remove("WARPSPEC_CACHE_DIR")
+        // the tests check the compiled pipeline, which tier 0 would stand in for on a cold
+        // check; tests of tier 0 turn it back on with `tier0`
+        .env("WARPSPEC_TIER0", "off")
         .current_dir(repo());
+    cmd
+}
+
+/// `warpspec(args)` with tier 0 on, as a user's check runs
+pub fn tier0(args: &[&str]) -> Command {
+    let mut cmd = warpspec(args);
+    cmd.env_remove("WARPSPEC_TIER0");
     cmd
 }
 

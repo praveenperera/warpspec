@@ -42,6 +42,7 @@ pub const KNOWN_BLOCKERS: &[(&str, &str, &str)] = &[
     ("warpspec", "Cargo.toml", "warpspec-cranelift"),
     ("warpspec", "Cargo.toml", "warpspec-cuda"),
     ("warpspec", "Cargo.toml", "warpspec-intern"),
+    ("warpspec", "Cargo.toml", "warpspec-interp"),
     ("warpspec", "Cargo.toml", "warpspec-lir"),
     ("warpspec", "Cargo.toml", "warpspec-metal"),
     ("warpspec", "Cargo.toml", "warpspec-modules"),

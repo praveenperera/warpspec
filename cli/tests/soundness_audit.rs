@@ -1,6 +1,9 @@
 //! Adversarial soundness regressions checked against TLC 2.19's verdicts, on the Cranelift JIT
-//! and the `rustc` CPU backends: each module holds one bug class that once let a check finish
-//! with a wrong answer or a duplicated effect, so the class cannot return unnoticed
+//! and the `rustc` CPU backends, and for the local modules of `shadowing` and the tier-0
+//! fixtures of the modules from `let_effects` on, on the default backend cold and warm, the
+//! interpreter, and for the later ones the JIT's `--compact` and `--spill` too: each
+//! module holds one bug class that once let a check finish with a wrong answer or a duplicated
+//! effect, so the class cannot return unnoticed
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -23,8 +26,62 @@ mod speculative;
 #[path = "soundness_audit/maps.rs"]
 mod maps;
 
+#[path = "soundness_audit/let_effects.rs"]
+mod let_effects;
+
+#[path = "soundness_audit/surrogates.rs"]
+mod surrogates;
+
+#[path = "soundness_audit/startup_errors.rs"]
+mod startup_errors;
+
+#[path = "soundness_audit/temporal_shape.rs"]
+mod temporal_shape;
+
+#[path = "soundness_audit/operator_scope.rs"]
+mod operator_scope;
+
+#[path = "soundness_audit/check_order.rs"]
+mod check_order;
+
+#[path = "soundness_audit/skipped_liveness.rs"]
+mod skipped_liveness;
+
+#[path = "soundness_audit/function_sets.rs"]
+mod function_sets;
+
+#[path = "soundness_audit/symmetry_sets.rs"]
+mod symmetry_sets;
+
+#[path = "soundness_audit/fixed_table.rs"]
+mod fixed_table;
+
 #[path = "soundness_audit/same_level.rs"]
 mod same_level;
+
+#[path = "soundness_audit/cfg_reading.rs"]
+mod cfg_reading;
+
+#[path = "soundness_audit/tier0_values.rs"]
+mod tier0_values;
+
+#[path = "soundness_audit/strict_text.rs"]
+mod strict_text;
+
+#[path = "soundness_audit/observed_sizes.rs"]
+mod observed_sizes;
+
+#[path = "soundness_audit/membership_kinds.rs"]
+mod membership_kinds;
+
+#[path = "soundness_audit/interval_sizes.rs"]
+mod interval_sizes;
+
+#[path = "soundness_audit/tlc_module_errors.rs"]
+mod tlc_module_errors;
+
+#[path = "soundness_audit/domain_forms.rs"]
+mod domain_forms;
 
 #[path = "soundness_audit/view_liveness.rs"]
 mod view_liveness;
@@ -34,3 +91,6 @@ mod successor_order;
 
 #[path = "soundness_audit/primed_split.rs"]
 mod primed_split;
+
+#[path = "soundness_audit/record_order.rs"]
+mod record_order;

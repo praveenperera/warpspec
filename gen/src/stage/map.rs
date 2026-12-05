@@ -2144,7 +2144,7 @@ impl<'a> Gen<'a> {
             }
             Sym::Any => V::C(CV::Bool(true)),
             // TLC stops on a function tested against a set of numbers, strings or sets
-            Sym::Nat | Sym::Int | Sym::Str | Sym::Subset(_) => {
+            Sym::Nat | Sym::Int | Sym::Str | Sym::Subset(_) | Sym::Interval(..) => {
                 self.check(cx, "false".into(), Kind::Error);
                 V::C(CV::Bool(false))
             }

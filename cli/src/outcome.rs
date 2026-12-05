@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -22,6 +23,42 @@ pub struct Stats {
     pub dfid: Option<DepthBound>,
 }
 
+/// What Init gave: the distinct initial states, and every state it generated, repeats and
+/// the ones a CONSTRAINT pruned included, which TLC's summary tells apart when they differ
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InitTotals {
+    pub distinct: u64,
+    pub generated: u64,
+}
+
+impl InitTotals {
+    /// `n` distinct initial states, as a search that counts no repeat apart reports them,
+    /// which TLC's summary words as all distinct
+    pub fn counted_once(n: u64) -> Self {
+        Self {
+            distinct: n,
+            generated: n,
+        }
+    }
+
+    fn write<M: SerializeMap>(&self, m: &mut M) -> Result<(), M::Error> {
+        m.serialize_entry("init", &self.distinct)?;
+        if self.generated != self.distinct {
+            m.serialize_entry("init_generated", &self.generated)?;
+        }
+        Ok(())
+    }
+}
+
+/// `init`, and `init_generated` only where it differs
+impl Serialize for InitTotals {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(None)?;
+        self.write(&mut m)?;
+        m.end()
+    }
+}
+
 /// The bound of a depth-first iterative deepening search
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct DepthBound {
@@ -37,7 +74,9 @@ pub struct DepthBound {
 /// A search's measurements beyond TLC's totals
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct SearchStats {
-    pub init: u64,
+    /// The states Init gave, reported as `init` and `init_generated`
+    #[serde(flatten)]
+    pub init: InitTotals,
     pub widest_level: u64,
     /// Search time, without setup or compilation
     pub seconds: f64,
@@ -144,6 +183,10 @@ pub enum EvalError {
     /// Computing the initial states raised an error TLC raises there too, such as
     /// `Tail(<<>>)` or a false Assert in Init, before any initial state (TLC's exit 75)
     Init(String),
+    /// An initial state Init left with a variable unassigned, which TLC reports with
+    /// EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_INITIAL (2102), the partial state (`null`
+    /// where unassigned), no closing totals, and exit 255
+    InitIncomplete(String),
     /// `--tlc-ints`: an error of TLC's 32-bit integer arithmetic, such as an overflow
     Int { at: OverflowAt, error: IntError },
     /// `--tlc-ints`: a numeral outside TLC's 32-bit integers, which TLC fails on before it
@@ -220,9 +263,11 @@ pub enum OverflowAt {
 /// Which error an evaluation raised, which TLC gives exit codes apart
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Raised {
-    /// An Assert whose first argument is FALSE
+    /// An Assert whose first argument is FALSE (TLC exit 14)
     Assert,
-    /// Any other error TLC raises, such as a function applied outside its domain
+    /// A standard-module `EvalException` such as `\div` by 0 or 32-bit overflow (TLC exit 255)
+    Module,
+    /// Any other error TLC raises, such as a function applied outside its domain (TLC exit 75)
     Error,
 }
 
@@ -316,7 +361,7 @@ impl Failure {
                 ..
             } => "assert",
             Self::Next {
-                raised: Raised::Error,
+                raised: Raised::Error | Raised::Module,
                 ..
             } => "next_evaluation",
             Self::Deadlock => "deadlock",
@@ -556,9 +601,18 @@ impl Verdict {
                 OverflowAt::Next { .. } => 255,
             },
             Self::Error(EvalError::NumberTooBig { .. }) => 255,
+            // TLC's exit for a standard-module EvalException computing a successor or its VIEW,
+            // or an incomplete initial state (code 2102)
+            Self::Error(
+                EvalError::Next {
+                    raised: Raised::Module,
+                    ..
+                }
+                | EvalError::InitIncomplete(_),
+            ) => 255,
             // TLC's generic error exit, for any other error evaluating a [][A]_v conjunct
             Self::Error(EvalError::ActionProperty {
-                raised: Raised::Error,
+                raised: Raised::Error | Raised::Module,
                 ..
             }) => 255,
             Self::Stopped(s) => s.kind.exit_code(),
@@ -625,6 +679,13 @@ impl Verdict {
 impl From<Stop> for Verdict {
     fn from(s: Stop) -> Self {
         Self::Stopped(s)
+    }
+}
+
+/// For the paths that box a verdict, as it is large and failure is their rare case
+impl From<Stop> for Box<Verdict> {
+    fn from(s: Stop) -> Self {
+        Box::new(Verdict::Stopped(s))
     }
 }
 
@@ -801,21 +862,73 @@ pub struct RunnerOutcome {
     pub prints: Vec<String>,
 }
 
-/// A breadth-first search's counts as the level a failure stopped it in started, which TLC
-/// reports as its totals after the failure
+/// Breadth-first counts from a search a failure stopped, typed by where they were measured,
+/// so a compiled search's earlier snapshot is never taken for TLC's closing totals
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StoppedBfs {
-    /// The level being expanded
+pub enum StoppedBfs {
+    /// TLC's closing totals, counted at the failure as TLC counts them (tier 0): the failing
+    /// successor generated and distinct but not queued, the rest of the level queued
+    AtFailure(BfsTotals),
+    /// A compiled search's own counts from before the failure, as the failing level started
+    /// or as its property check kept them, which TLC's closing totals need not match
+    Compiled(BfsTotals),
+}
+
+impl StoppedBfs {
+    /// The counts, wherever they were measured
+    pub fn totals(&self) -> BfsTotals {
+        match *self {
+            StoppedBfs::AtFailure(t) | StoppedBfs::Compiled(t) => t,
+        }
+    }
+
+    /// TLC's closing totals, when these are they
+    pub fn at_failure(&self) -> Option<BfsTotals> {
+        match *self {
+            StoppedBfs::AtFailure(t) => Some(t),
+            StoppedBfs::Compiled(_) => None,
+        }
+    }
+
+    /// A compiled search's snapshot, when these are one
+    pub fn compiled(&self) -> Option<BfsTotals> {
+        match *self {
+            StoppedBfs::Compiled(t) => Some(t),
+            StoppedBfs::AtFailure(_) => None,
+        }
+    }
+}
+
+/// A breadth-first search's counts at one point
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BfsTotals {
+    /// The depth TLC reports
     pub depth: u64,
     pub generated: u64,
     pub distinct: u64,
     /// States left to expand
     pub queue: u64,
-    /// Distinct initial states, once level 1 started
-    pub init: Option<u64>,
+    /// What Init gave, once it was done
+    pub init: Option<InitTotals>,
 }
 
-impl StoppedBfs {
+/// The totals, with `init` null while Init was not done
+impl Serialize for BfsTotals {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(None)?;
+        m.serialize_entry("depth", &self.depth)?;
+        m.serialize_entry("generated", &self.generated)?;
+        m.serialize_entry("distinct", &self.distinct)?;
+        m.serialize_entry("queue", &self.queue)?;
+        match &self.init {
+            Some(i) => i.write(&mut m)?,
+            None => m.serialize_entry("init", &None::<u64>)?,
+        }
+        m.end()
+    }
+}
+
+impl BfsTotals {
     /// The runner's `stopped_bfs` object
     fn of(v: &Value) -> Option<Self> {
         let u = |k: &str| v.get(k).and_then(Value::as_u64);
@@ -824,7 +937,7 @@ impl StoppedBfs {
             generated: u("generated")?,
             distinct: u("distinct")?,
             queue: u("queue")?,
-            init: u("init"),
+            init: u("init").map(InitTotals::counted_once),
         })
     }
 }
@@ -950,17 +1063,17 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         let lasso_trace = v.get("counterexample").cloned();
         // a [][A]_v property's trace is a safety trace through the step that violates it
         let trace = v.get("trace").cloned();
-        // an error verdict carries no totals, so TLC's closing ones come from the search's, its
-        // depth the level of the step that failed, where the behavior ends
+        // an error verdict carries no totals, so the search's stand in for TLC's closing
+        // ones, its depth the level of the step that failed, where the behavior ends
         let steps = trace.as_ref().and_then(Value::as_array).map_or(0, Vec::len) as u64;
         let stopped_bfs = match (&verdict, stats_of(v)) {
-            (Verdict::Error(_), Some(s)) => Some(StoppedBfs {
+            (Verdict::Error(_), Some(s)) => Some(StoppedBfs::Compiled(BfsTotals {
                 depth: s.depth.max(steps),
                 generated: s.generated,
                 distinct: s.distinct,
                 queue: 0,
                 init: Some(s.search.init),
-            }),
+            })),
             _ => None,
         };
         return RunnerOutcome {
@@ -1026,7 +1139,8 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
     let stopped_bfs = raw
         .as_ref()
         .and_then(|v| v.get("stopped_bfs"))
-        .and_then(StoppedBfs::of);
+        .and_then(BfsTotals::of)
+        .map(StoppedBfs::Compiled);
     RunnerOutcome {
         verdict,
         raw,
@@ -1091,7 +1205,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
             field("kind")
                 == Some(match raised {
                     Raised::Assert => "assert",
-                    Raised::Error => "evaluation error",
+                    Raised::Error | Raised::Module => "evaluation error",
                 })
         }
         EvalError::ActionProperty { property, .. } => {
@@ -1099,6 +1213,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         }
         EvalError::Assumption(_)
         | EvalError::Init(_)
+        | EvalError::InitIncomplete(_)
         | EvalError::InitView
         | EvalError::Int { .. }
         | EvalError::NumberTooBig { .. } => false,
@@ -1239,7 +1354,7 @@ fn stats_of(v: &Value) -> Option<Stats> {
         generated: u("generated_all")?,
         depth: u("depth")?,
         search: SearchStats {
-            init: u("init")?,
+            init: InitTotals::counted_once(u("init")?),
             widest_level: u("widest_level").unwrap_or(0),
             seconds: f("seconds")?,
             distinct_per_s: f("distinct_per_s").unwrap_or(0.0),
@@ -1355,6 +1470,10 @@ impl Diagnostics {
 
 /// What to do when a GPU level outgrows its frontier buffers, or under --compact its candidate
 /// buffer, which --frontier also sizes
+/// The hint of a fixed fingerprint table that filled, the compiled checker's or tier 0's
+pub const TABLE_FULL_HINT: &str =
+    "raise --slots or use --compact; on the CPU, leave out --slots to let the table grow";
+
 const FRONTIER_HINT: &str = "a GPU frontier or candidate buffer filled: raise --frontier (states per buffer; under --compact it sizes the candidate buffer too), or rerun on the CPU with --cpu in place of --gpu and without --frontier";
 
 /// One error the drivers report in a `checker error:` list
@@ -1459,7 +1578,7 @@ fn checker_errors(errs: &str) -> Verdict {
         let hint = if what == "frontier full" {
             FRONTIER_HINT
         } else {
-            "raise --slots or use --compact; on the CPU, leave out --slots to let the table grow"
+            TABLE_FULL_HINT
         };
         return Stop::new(StopKind::Capacity, what.clone())
             .with_hint(hint)

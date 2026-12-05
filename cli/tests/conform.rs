@@ -510,14 +510,22 @@ fn a_view_keeps_no_initial_state_from_the_log() {
         &[r#"{"x": 0, "tag": "b"}"#, r#"{"x": 1, "tag": "b"}"#],
     );
     let c = log(dir.path(), "c.jsonl", &[r#"{"x": 0, "tag": "c"}"#]);
-    // only the rustc runner checks a VIEW, which the default backend picks for it
-    for extra in [&[][..], &["--cpu-backend", "rustc"]] {
-        let (code, v) = conform_json(VIEW_INIT, &b, extra);
-        assert_eq!(code, Some(0), "{extra:?}: {v}");
-        let (code, v) = conform_json(VIEW_INIT, &c, extra);
-        assert_eq!(code, Some(22), "{extra:?}: {v}");
-        assert_eq!(v["violation"]["name"], "Inv", "{extra:?}");
-    }
+    // only the rustc runner checks a VIEW, which the default backend never compiles: it
+    // stops, naming the flag that asks for it
+    let rustc = ["--cpu-backend", "rustc"];
+    let (code, v) = conform_json(VIEW_INIT, &b, &rustc);
+    assert_eq!(code, Some(0), "{v}");
+    let (code, v) = conform_json(VIEW_INIT, &c, &rustc);
+    assert_eq!(code, Some(22), "{v}");
+    assert_eq!(v["violation"]["name"], "Inv");
+    let (code, v) = conform_json(VIEW_INIT, &b, &[]);
+    assert_eq!(code, Some(1), "{v}");
+    assert!(
+        v["error"]["hint"]
+            .to_string()
+            .contains("--cpu-backend rustc"),
+        "{v}"
+    );
 }
 
 #[test]

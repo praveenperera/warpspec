@@ -52,6 +52,7 @@ fn generator() -> &'static Path {
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .env("WARPSPEC_TIER0", "off")
         .args(args)
         .arg("--cache-dir")
         .arg(target().join("cli-test-cache"))

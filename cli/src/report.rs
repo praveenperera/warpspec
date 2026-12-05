@@ -121,12 +121,15 @@ pub struct Draft {
     pub continue_search: bool,
     /// What a `--dfid` search counted before a failure stopped it, which TLC reports
     pub stopped_dfid: Option<Stats>,
-    /// Where a breadth-first search was when a failure stopped it, which TLC reports
+    /// Where a breadth-first search was when a failure stopped it: tier 0's totals at the
+    /// failure, which TLC reports, or a compiled search's earlier snapshot
     pub stopped_bfs: Option<StoppedBfs>,
     /// What `--coverage` and `--dump-dot` reported
     pub diagnostics: Diagnostics,
     /// The cfg's ALIAS, which the traces are printed through
     pub alias: Option<AliasReport>,
+    /// What the tier-0 interpreter did, when the check ran it
+    pub tier0: Option<crate::interp::Tier0>,
     /// The counterexample files `--dump-trace-json` and `--dump-trace-tla` wrote
     pub trace_dumps: Vec<crate::trace_dump::Written>,
     /// What the cfg's POSTCONDITIONs came to, when TLC evaluates them after this check
@@ -136,6 +139,9 @@ pub struct Draft {
     pub symmetry_liveness: Option<SymmetryRun>,
     /// The overflow sites of the model the check ran, from its generation
     pub overflow_sites: Vec<crate::widen::Site>,
+    /// Whether the model's CONSTRAINT or ACTION_CONSTRAINT may raise TLC's error on a
+    /// successor, which the runner reports as Next's, from its generation
+    pub constraint_raises: bool,
     /// A successor overflowed in the level where the reported invariant failed
     pub level_overflow: bool,
     /// Evaluating the constants read or wrote outside the spec and cfg
@@ -180,14 +186,32 @@ impl Draft {
             stopped_bfs: None,
             diagnostics: Diagnostics::default(),
             alias: None,
+            tier0: None,
             trace_dumps: Vec::new(),
             postcondition: None,
             symmetry_liveness: None,
             overflow_sites: Vec::new(),
+            constraint_raises: false,
             level_overflow: false,
             effects: false,
             auto_widen: None,
         }
+    }
+
+    /// Drops the counterexample trace fields that belong to a verdict the check no longer reports
+    pub fn clear_trace(&mut self) {
+        self.trace = None;
+        self.lasso_trace = None;
+        self.trace_text = None;
+    }
+
+    /// Drops the public verdict-derived outputs (traces, stop totals, alias and postcondition
+    /// reports) while keeping any raw compiled output in `runner` and `runner_log` as diagnostics
+    pub fn clear_verdict_outputs(&mut self) {
+        self.clear_trace();
+        self.stopped_bfs = None;
+        self.alias = None;
+        self.postcondition = None;
     }
 }
 
@@ -236,7 +260,7 @@ impl Report {
                         ..
                     } => ("assert", None),
                     EvalError::Next {
-                        raised: Raised::Error,
+                        raised: Raised::Error | Raised::Module,
                         ..
                     } => ("next_evaluation", None),
                     EvalError::ActionProperty {
@@ -244,10 +268,10 @@ impl Report {
                         ..
                     } => ("action_property_assert", None),
                     EvalError::ActionProperty {
-                        raised: Raised::Error,
+                        raised: Raised::Error | Raised::Module,
                         ..
                     } => ("action_property_evaluation", None),
-                    EvalError::Init(_) => ("init_evaluation", None),
+                    EvalError::Init(_) | EvalError::InitIncomplete(_) => ("init_evaluation", None),
                     EvalError::InitView => ("view_evaluation", None),
                     EvalError::NumberTooBig { .. } => ("number_too_big", None),
                     EvalError::Int { at, error } => (
@@ -320,6 +344,8 @@ impl Report {
             "threads": self.draft.threads,
             "device": self.draft.device,
             "stats": stats,
+            "stopped_bfs": self.draft.stopped_bfs.and_then(|b| b.at_failure()),
+            "compiled_bfs": self.draft.stopped_bfs.and_then(|b| b.compiled()),
             "simulation": self.draft.simulation.as_ref().map(Simulation::to_json),
             "violation": violation,
             "trace": self.draft.trace,
@@ -344,6 +370,9 @@ impl Report {
         });
         if let Some(a) = &self.draft.alias {
             out["alias"] = a.to_json();
+        }
+        if let Some(t) = &self.draft.tier0 {
+            out["tier0"] = crate::interp::json(t);
         }
         if let Some(p) = &self.draft.postcondition {
             out["postcondition"] = p.to_json();
@@ -503,7 +532,11 @@ impl Report {
                     Some(t) => println!("{t}"),
                     None => println!("{}", describe(&self.verdict)),
                 }
-                let cause = self.overflow_cause();
+                // the cause a compiled run left describes only its own overflow, not the
+                // verdict tier 0 reached after it
+                let cause = self
+                    .overflow_cause()
+                    .filter(|_| matches!(e, EvalError::EncodingOverflow(_)));
                 if let Some(c) = cause.filter(|c| **c != crate::widen::Cause::Unknown) {
                     println!("The successor stopped the run because {}.", c.describe());
                 }
@@ -704,7 +737,7 @@ fn found_line(f: &Found) -> String {
                 Raised::Assert => format!(
                     "The first argument of Assert evaluated to FALSE computing a successor{with} in"
                 ),
-                Raised::Error => format!("Evaluating a successor{with} failed in"),
+                Raised::Error | Raised::Module => format!("Evaluating a successor{with} failed in"),
             }
         }
         Failure::Deadlock => "Deadlock reached in".to_string(),
@@ -947,14 +980,15 @@ pub fn describe(v: &Verdict) -> String {
             let with = action.as_ref().map(|a| format!(" with action {a}")).unwrap_or_default();
             match raised {
                 Raised::Assert => format!("Error: The first argument of Assert evaluated to FALSE computing a successor{with}."),
-                Raised::Error => format!("Error: Evaluating Next failed computing a successor{with}."),
+                Raised::Error | Raised::Module => format!("Error: Evaluating Next failed computing a successor{with}."),
             }
         }
         Verdict::Error(EvalError::ActionProperty { property, raised }) => match raised {
             Raised::Assert => format!("Error: Evaluating action property {property} failed: the first argument of Assert evaluated to FALSE."),
-            Raised::Error => format!("Error: Evaluating action property {property} failed."),
+            Raised::Error | Raised::Module => format!("Error: Evaluating action property {property} failed."),
         },
         Verdict::Error(EvalError::Init(m)) => format!("Error: {m}."),
+        Verdict::Error(EvalError::InitIncomplete(m)) => format!("Error: {m}"),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a), .. })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed."),
         Verdict::Error(EvalError::Int { at: OverflowAt::Invariant { name, initial: false }, error }) => format!("Error: Evaluating invariant {name} failed.\n{}", error.message()),
         Verdict::Error(EvalError::Int { error, .. }) => format!("Error: {}", error.message()),
@@ -999,16 +1033,16 @@ pub fn eval_hint(
         (EvalError::InitView, _) => Some(
             "TLC stops with this error too, such as a function the view applies outside its domain".to_string(),
         ),
-        (EvalError::Init(_), _) => Some(
+        (EvalError::Init(_) | EvalError::InitIncomplete(_), _) => Some(
             "TLC stops computing the initial states with this error too; fix the expression Init evaluates".to_string(),
         ),
         (
             EvalError::Next {
-                raised: Raised::Error,
+                raised: Raised::Error | Raised::Module,
                 ..
             }
             | EvalError::ActionProperty {
-                raised: Raised::Error,
+                raised: Raised::Error | Raised::Module,
                 ..
             },
             _,

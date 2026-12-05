@@ -683,7 +683,9 @@ fn verify_alternate_with_tlc(
         let mut cmd = Command::new("java");
         cmd.arg(format!("-DTLA-Library={}", spec_dir.display()))
             .args(["-XX:+UseParallelGC", "-Xmx2g", "-cp", &cp.join(":")])
-            .args(["tlc2.TLC", "-workers", "1", "-nowarning", "-cleanup"])
+            // warnings stay on: -nowarning also switches TLC's successor walk once every
+            // variable is assigned, away from the default warpspec matches
+            .args(["tlc2.TLC", "-workers", "1", "-cleanup"])
             .arg("-metadir")
             .arg(&meta)
             .arg("-config")

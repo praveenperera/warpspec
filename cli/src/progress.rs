@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::outcome::StoppedBfs;
+use crate::outcome::{BfsTotals, InitTotals, StoppedBfs};
 use crate::report::{Draft, Mode};
 
 /// The variable that asks the runner for progress lines
@@ -219,13 +219,13 @@ pub fn last_level() -> Option<StoppedBfs> {
             distinct,
             queue,
             init,
-        }) => Some(StoppedBfs {
+        }) => Some(StoppedBfs::Compiled(BfsTotals {
             depth,
             generated,
             distinct,
             queue,
-            init,
-        }),
+            init: init.map(InitTotals::counted_once),
+        })),
         _ => None,
     }
 }
