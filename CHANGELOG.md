@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- A set literal whose member is a record with a sequence field checks when unioned with a conditional set, as in `{m} \cup (IF c THEN S ELSE {})`. It used to stop with an encoding overflow that no wider layout fixed.
+- A set literal whose member is a record with a sequence field checks when unioned with a conditional set, as in `{m} \cup (IF c THEN S ELSE {})`. It used to stop with an encoding overflow that no wider layout fixed, as did a conditional set of such records unioned with a set built over other records.
 
 ## [0.3.2] - 2026-12-09
 
