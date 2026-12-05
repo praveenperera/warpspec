@@ -946,6 +946,10 @@ fn search<P: Spec>(
     // TLC checks each initial state as it computes it, in an order the search does not know,
     // so the stop is placed only when one distinct initial state fails
     let (mut init_failing, mut init_code) = (0usize, 0);
+    // TLCGet("level") reads 0 while the initial states are checked, as in the plain search,
+    // whatever level an earlier search in this process stopped at
+    crate::rt::set_thread_level(None);
+    crate::rt::set_level(0);
     for s in P::init() {
         tot.gen_in += 1;
         let fp = P::fingerprint(s);

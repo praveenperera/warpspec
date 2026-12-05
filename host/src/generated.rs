@@ -896,12 +896,17 @@ pub(crate) fn rt_begin<P: Spec>(threads: usize, recover: bool) -> Result<usize> 
 }
 
 /// `f` on the thread count it may use, as the search's states are explored again to find a
-/// trace: nothing prints a second time, and a model that writes registers explores from the
+/// trace: nothing prints a second time, and every exploration starts where the search did,
+/// with `TLCGet("level")` at the initial states' and a model that writes registers from the
 /// search's start, in its order on one worker, so each state reads the registers the search
 /// read there
 pub(crate) fn exploring_again<P: Spec, T>(threads: usize, f: impl FnOnce(usize) -> T) -> T {
     let writes = writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
+    // the search that stopped left the level at its last, which an initial state's invariant
+    // would read as its own
+    crate::rt::set_thread_level(None);
+    crate::rt::set_level(0);
     if writes {
         crate::rt::replay_from_start();
     }

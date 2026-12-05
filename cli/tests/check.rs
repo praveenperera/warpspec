@@ -907,15 +907,16 @@ fn one_levels_failures_weigh_alike_in_every_search() {
     // With no deadlock check TLC stops on Inv at the pruned x = 4 (LevelFailures.cfg), and on
     // Early at the kept x = 3 before Late at x = 4 (LevelFailuresOrder.cfg), and so must the
     // plain, compact and spill searches, which weigh the level's failures together. With it,
-    // every search reports the deadlock at x = 2, the shorter counterexample
-    // (LevelFailuresDead.cfg), where TLC reports Inv, as its queue reaches x = 4 first
+    // the searches rank the deadlock at x = 2 first, the shorter counterexample
+    // (LevelFailuresDead.cfg), where TLC (2026.11.28) reports Inv at x = 4, as its queue
+    // reaches x = 4 first, so every search refuses rather than answer differently
     let dir = target().join("spill-level-failures");
     std::fs::create_dir_all(&dir).expect("spill dir");
     let spill = dir.to_str().expect("utf-8");
-    for (cfg, name, trace) in [
-        ("LevelFailures.cfg", "Inv", &["0", "1", "4"][..]),
-        ("LevelFailuresOrder.cfg", "Early", &["0", "1", "3"][..]),
-        ("LevelFailuresDead.cfg", "deadlock", &["0", "2"][..]),
+    for (cfg, tlcs) in [
+        ("LevelFailures.cfg", Some(("Inv", &["0", "1", "4"]))),
+        ("LevelFailuresOrder.cfg", Some(("Early", &["0", "1", "3"]))),
+        ("LevelFailuresDead.cfg", None),
     ] {
         let cfg = format!("cli/tests/specs/{cfg}");
         for mode in [
@@ -936,13 +937,12 @@ fn one_levels_failures_weigh_alike_in_every_search() {
             .concat();
             let out = run(&args);
             let v = json(&out);
-            if name == "deadlock" {
-                assert_eq!(out.status.code(), Some(11), "{args:?}: {v}");
-                assert_eq!(v["result"], "deadlock", "{args:?}: {v}");
-            } else {
-                assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
-                assert_eq!(v["violation"]["property"], name, "{args:?}: {v}");
-            }
+            let Some((name, trace)) = tlcs else {
+                assert_refused_stop(&out, &v, "Deadlock reached", &format!("{args:?}"));
+                continue;
+            };
+            assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
+            assert_eq!(v["violation"]["property"], name, "{args:?}: {v}");
             let xs: Vec<&str> = v["trace"]
                 .as_array()
                 .expect("a trace")
@@ -952,6 +952,21 @@ fn one_levels_failures_weigh_alike_in_every_search() {
             assert_eq!(xs, trace, "{args:?}: {v}");
         }
     }
+}
+
+/// A breadth-first stop warpspec ranks differently from TLC, or cannot give TLC's totals at,
+/// refuses with exit 1 and no verdict or trace, never the failure it ranked first (`found`)
+fn assert_refused_stop(out: &Output, v: &Value, found: &str, at: &str) {
+    assert_eq!(out.status.code(), Some(1), "{at}: {v}");
+    assert_eq!(v["result"], "stopped", "{at}: {v}");
+    assert_eq!(v["violation"], Value::Null, "{at}: {v}");
+    assert_eq!(v["trace"], Value::Null, "{at}: {v}");
+    let message = v["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with(found)
+            && message.contains("but warpspec cannot give TLC's totals where its search stopped"),
+        "{at}: {v}"
+    );
 }
 
 #[test]
@@ -1011,24 +1026,29 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
     }
 
     // past an overflow the spill search checks, in a fresh table, successors the others' full
-    // table never took, so it can name another invariant the level fails (TLC: EarlierSeen)
+    // table never took, so it ranks another invariant the level fails (Preferred at x = 7)
+    // first, where TLC (2026.11.28) stops on EarlierSeen at x = 2, and so it refuses
     let (spec, cfg) = (
         "cli/tests/specs/LaterKept.tla",
         "cli/tests/specs/LaterKept.cfg",
     );
     let small = ["--slots", "4", "--threads", "1"];
-    for (mode, name, trace) in [
-        (&[][..], "EarlierSeen", ["0", "2"]),
-        (&["--compact", "4096"][..], "EarlierSeen", ["0", "2"]),
+    for (mode, tlcs) in [
+        (&[][..], Some(("EarlierSeen", ["0", "2"]))),
         (
-            &["--compact", "4096", "--spill", spill][..],
-            "Preferred",
-            ["1", "7"],
+            &["--compact", "4096"][..],
+            Some(("EarlierSeen", ["0", "2"])),
         ),
+        (&["--compact", "4096", "--spill", spill][..], None),
     ] {
         let args = [&["check", spec, cfg, "--cpu", "--json"][..], &small, mode].concat();
         let out = run(&args);
         let v = json(&out);
+        let Some((name, trace)) = tlcs else {
+            let at = format!("{args:?}");
+            assert_refused_stop(&out, &v, "Invariant Preferred is violated", &at);
+            continue;
+        };
         assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
         assert_eq!(v["violation"]["property"], name, "{args:?}: {v}");
         let xs: Vec<&str> = v["trace"]
@@ -7492,9 +7512,11 @@ fn deadlock_outranks_an_overflow_in_the_same_level() {
 #[test]
 fn deadlock_outranks_a_view_error_in_the_same_level() {
     // the initial state other than Src deadlocks, and Src's successor has a failing view; TLC
-    // reports whichever it expands first, x = 0: 75 for Src = 0 and 11 for Src = 1. A level
-    // reports the deadlock either way, the shortest counterexample, as over an action's error
-    for (src, stuck) in [("0", 1), ("1", 0)] {
+    // (2026.11.28) reports whichever it expands first, x = 0: 75 for Src = 0 and 11 for
+    // Src = 1. A level ranks the deadlock first either way, the shortest counterexample, as
+    // over an action's error, which is TLC's stop for Src = 1; for Src = 0 the check refuses
+    // rather than report a deadlock TLC never reaches
+    for src in ["0", "1"] {
         let cfg = format!("cli/tests/specs/ViewDeadlock{src}.cfg");
         let out = run(&[
             "check",
@@ -7506,9 +7528,22 @@ fn deadlock_outranks_a_view_error_in_the_same_level() {
             "--json",
         ]);
         let v = json(&out);
+        if src == "0" {
+            assert_refused_stop(&out, &v, "Deadlock reached", "Src = 0");
+            continue;
+        }
         assert_eq!(out.status.code(), Some(11), "Src = {src}: {v}");
         assert_eq!(v["result"], "deadlock", "Src = {src}: {v}");
-        assert_eq!(v["trace"][0]["vars"]["x"], stuck, "Src = {src}: {v}");
+        assert_eq!(v["trace"][0]["vars"]["x"], 0, "Src = {src}: {v}");
+        // TLC's totals where it stops: 2 generated, 2 distinct, 1 on the queue, depth 1
+        let at = &v["runner"]["stopped_bfs"];
+        let totals = (
+            &at["generated"],
+            &at["distinct"],
+            &at["queue"],
+            &at["depth"],
+        );
+        assert_eq!(totals, (&2.into(), &2.into(), &1.into(), &1.into()), "{v}");
     }
 }
 
@@ -10655,6 +10690,20 @@ mod runtime_builtins {
             assert_eq!(
                 (&trace[7]["vars"]["tok"], &trace[7]["vars"]["round"]),
                 (&1.into(), &2.into()),
+                "{backend}: {v}"
+            );
+            // TLC (2026.11.28) stops at 8 generated, 8 distinct, 0 queued, depth 8, which the
+            // search placing the stop finds again from level 0, not the level the first left
+            let at = &v["runner"]["stopped_bfs"];
+            let totals = (
+                &at["generated"],
+                &at["distinct"],
+                &at["queue"],
+                &at["depth"],
+            );
+            assert_eq!(
+                totals,
+                (&8.into(), &8.into(), &0.into(), &8.into()),
                 "{backend}: {v}"
             );
 
