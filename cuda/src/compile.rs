@@ -446,11 +446,6 @@ pub fn is_kernel_head(cubin: bool, head: &[u8], partial: bool) -> bool {
         .is_some_and(|t| t.lines().any(|l| l.trim_start().starts_with(".version")))
 }
 
-/// The first [`KERNEL_HEAD`] bytes of `bytes`
-fn kernel_head(bytes: &[u8]) -> &[u8] {
-    &bytes[..bytes.len().min(KERNEL_HEAD as usize)]
-}
-
 /// Whether the open kernel `file` holds what [`is_kernel_head`] accepts
 fn owns_kernel(cubin: bool, file: &mut std::fs::File) -> bool {
     let mut head = Vec::new();
@@ -458,9 +453,10 @@ fn owns_kernel(cubin: bool, file: &mut std::fs::File) -> bool {
 }
 
 /// The cached CUBIN and PTX under `key`, when there is at least one. A file lacking warpspec's
-/// cache header ([`is_kernel_head`]), as another tool may leave, reads as absent, so the caller
-/// compiles again and keeps the file. Valid hits refresh stale modification times at most once
-/// per hour so LRU pruning keeps recently used kernels
+/// cache header ([`is_kernel_head`]), as another tool may leave, reads as absent after reading
+/// at most [`KERNEL_HEAD`] bytes, so the caller compiles again and keeps the file. Valid hits
+/// refresh stale modification times at most once per hour so LRU pruning keeps recently used
+/// kernels
 pub(crate) fn read_cached(dir: &CacheDir, key: &str) -> Option<Cached> {
     read_cached_with_prefix(dir, key, None)
 }
@@ -472,17 +468,12 @@ pub(crate) fn read_cached_with_prefix(
     key: &str,
     ptx_prefix: Option<&str>,
 ) -> Option<Cached> {
-    let cubin = read_valid_bytes(dir, &format!("{key}.cubin"), |c| {
-        if !is_kernel_head(true, kernel_head(c), false) {
-            return None;
-        }
+    let cubin = read_owned_kernel(dir, &format!("{key}.cubin"), true, |c| {
         Some(c[CUBIN_CACHE_MAGIC.len()..].to_vec())
     });
-    let ptx = read_valid_string(dir, &format!("{key}.ptx"), |p| {
-        if !is_kernel_head(false, kernel_head(p.as_bytes()), false) {
-            return None;
-        }
-        let body = p.strip_prefix(PTX_CACHE_HEADER)?;
+    let ptx = read_owned_kernel(dir, &format!("{key}.ptx"), false, |bytes| {
+        let text = String::from_utf8(bytes).ok()?;
+        let body = text.strip_prefix(PTX_CACHE_HEADER)?;
         ptx_prefix
             .is_none_or(|prefix| body.starts_with(prefix))
             .then(|| body.to_string())
@@ -490,32 +481,27 @@ pub(crate) fn read_cached_with_prefix(
     (cubin.is_some() || ptx.is_some()).then_some((cubin, ptx))
 }
 
-/// The cached file `name` under `dir` when it is a regular file of the cache and `parse`
-/// accepts it, read and refreshed through one handle that never follows a symlink out of the
-/// cache
-fn read_valid_bytes<T>(
+/// Reads the cached kernel `name` under `dir` only after verifying its first [`KERNEL_HEAD`]
+/// bytes with [`is_kernel_head`], never following a symlink and never reading the body of a
+/// foreign file into memory. Refreshes stale modification times through the same handle when
+/// `parse` accepts it
+fn read_owned_kernel<T>(
     dir: &CacheDir,
     name: &str,
-    parse: impl FnOnce(&[u8]) -> Option<T>,
+    cubin: bool,
+    parse: impl FnOnce(Vec<u8>) -> Option<T>,
 ) -> Option<T> {
     let mut file = dir.open_regular(name).ok()?;
     let mut bytes = Vec::new();
+    file.by_ref()
+        .take(KERNEL_HEAD)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if !is_kernel_head(cubin, &bytes, false) {
+        return None;
+    }
     file.read_to_end(&mut bytes).ok()?;
-    let parsed = parse(&bytes)?;
-    warpspec_cachefile::touch_if_stale(&file);
-    Some(parsed)
-}
-
-/// Like [`read_valid_bytes`], for a text file
-fn read_valid_string<T>(
-    dir: &CacheDir,
-    name: &str,
-    parse: impl FnOnce(&str) -> Option<T>,
-) -> Option<T> {
-    let mut file = dir.open_regular(name).ok()?;
-    let mut text = String::new();
-    file.read_to_string(&mut text).ok()?;
-    let parsed = parse(&text)?;
+    let parsed = parse(bytes)?;
     warpspec_cachefile::touch_if_stale(&file);
     Some(parsed)
 }
@@ -819,5 +805,23 @@ mod tests {
             before,
             "touched external PTX through symlinked ptx/"
         );
+    }
+
+    /// Regression for PR #149 r12 (`ptx_memory`): a multi-gigabyte sparse foreign `.ptx` or
+    /// `.cubin` file at a cache key must be rejected after reading only its leading header bytes,
+    /// never allocating or reading the full file into memory
+    #[test]
+    fn read_cached_rejects_huge_sparse_foreign_kernel_without_reading_body() {
+        use std::io::Write;
+        let t = tempfile::tempdir().expect("tempdir");
+        let dir = CacheDir::root(t.path());
+        let key = "0123456789abcdef0123";
+        for ext in ["ptx", "cubin"] {
+            let path = t.path().join(format!("{key}.{ext}"));
+            let mut f = File::create(&path).unwrap();
+            f.write_all(b"foreign cache file\n").unwrap();
+            f.set_len(5u64 << 30).unwrap();
+        }
+        assert!(read_cached(&dir, key).is_none());
     }
 }

@@ -279,6 +279,26 @@ pub fn remove_regular_under(root: &Path, rel: &Path) -> io::Result<()> {
     platform::remove_regular_under(root, &comps)
 }
 
+/// What stands at a directory path beneath a cache root
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExistingDir {
+    /// `root` or some component of the path does not exist
+    Absent,
+    /// Every component from `root` to `rel` exists as a real, readable directory
+    Real,
+    /// A symlink, reparse point, regular file or special file stands at `root` or at some
+    /// component of `rel`, so the path is not a real directory warpspec manages
+    Foreign,
+}
+
+/// Probes whether `rel` beneath `root` exists as a real directory without following symlinks or
+/// reparse points, telling absent (`ExistingDir::Absent`) and foreign (`ExistingDir::Foreign`)
+/// paths apart from real I/O errors such as `PermissionDenied`
+pub fn probe_real_dir_under(root: &Path, rel: &Path) -> io::Result<ExistingDir> {
+    let comps = normal_components(rel, true)?;
+    platform::probe_real_dir_under(root, &comps)
+}
+
 /// Verifies that `root` exists as a directory and every component of `rel` beneath it exists as
 /// a real directory (not a symlink or reparse point)
 pub fn verify_real_dir_under(root: &Path, rel: &Path) -> io::Result<()> {
@@ -351,7 +371,7 @@ fn next_partial_name(leaf: &OsStr) -> OsString {
 mod platform {
     use std::ffi::{CString, OsStr};
 
-    use super::{ExistingLock, Replace, next_partial_name};
+    use super::{ExistingDir, ExistingLock, Replace, next_partial_name};
     use std::fs::File;
     use std::io::{self, ErrorKind, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -555,6 +575,31 @@ mod platform {
     pub(super) fn verify_real_dir_under(root: &Path, comps: &[&OsStr]) -> io::Result<()> {
         let _dir = walk_parents(root, comps)?;
         Ok(())
+    }
+
+    pub(super) fn probe_real_dir_under(root: &Path, comps: &[&OsStr]) -> io::Result<ExistingDir> {
+        let mut dir = match open_root_dir(root) {
+            Ok(d) => d,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ExistingDir::Absent),
+            Err(e) if e.kind() == ErrorKind::NotADirectory => return Ok(ExistingDir::Foreign),
+            Err(e) => return Err(e),
+        };
+        for comp in comps {
+            match found_at(&dir, comp)? {
+                Found::Missing => return Ok(ExistingDir::Absent),
+                Found::File | Found::Other => return Ok(ExistingDir::Foreign),
+                Found::Dir => {}
+            }
+            dir = match open_dir_component(&dir, comp) {
+                Ok(next) => next,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ExistingDir::Absent),
+                Err(_) if !matches!(found_at(&dir, comp)?, Found::Dir) => {
+                    return Ok(ExistingDir::Foreign);
+                }
+                Err(e) => return Err(e),
+            };
+        }
+        Ok(ExistingDir::Real)
     }
 
     fn ensure_parents(root: &Path, comps: &[&OsStr]) -> io::Result<OwnedFd> {
@@ -790,7 +835,7 @@ mod platform {
 mod platform {
     use std::ffi::OsStr;
 
-    use super::{ExistingLock, Replace, next_partial_name};
+    use super::{ExistingDir, ExistingLock, Replace, next_partial_name};
     use std::fs::File;
     use std::io::{self, ErrorKind, Write};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -961,6 +1006,37 @@ mod platform {
     pub(super) fn verify_real_dir_under(root: &Path, comps: &[&OsStr]) -> io::Result<()> {
         let _dir = verify_chain(root, comps)?;
         Ok(())
+    }
+
+    pub(super) fn probe_real_dir_under(root: &Path, comps: &[&OsStr]) -> io::Result<ExistingDir> {
+        match std::fs::metadata(root) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Ok(ExistingDir::Foreign),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ExistingDir::Absent),
+            Err(e) => return Err(e),
+        }
+        let mut cur = root.to_path_buf();
+        for comp in comps {
+            cur.push(comp);
+            match found_at(&cur)? {
+                Found::Missing => return Ok(ExistingDir::Absent),
+                Found::File | Found::Other => return Ok(ExistingDir::Foreign),
+                Found::Dir => {
+                    // verify the directory can be opened/read so access errors surface as Err
+                    match std::fs::read_dir(&cur) {
+                        Ok(_) => {}
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            return Ok(ExistingDir::Absent);
+                        }
+                        Err(_) if !matches!(found_at(&cur)?, Found::Dir) => {
+                            return Ok(ExistingDir::Foreign);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        Ok(ExistingDir::Real)
     }
 
     fn ensure_chain(root: &Path, comps: &[&OsStr]) -> io::Result<PathBuf> {
@@ -1507,6 +1583,58 @@ mod tests {
         dir.write_atomic("k.json", b"{\"a\":5}", Replace::Any)
             .unwrap();
         assert_eq!(std::fs::read(cache.join(&rel)).unwrap(), b"{\"a\":5}");
+    }
+
+    #[test]
+    fn probe_real_dir_distinguishes_absent_real_foreign_and_permission_denied() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("cache");
+        assert_eq!(
+            super::probe_real_dir_under(&root, Path::new("v1")).unwrap(),
+            super::ExistingDir::Absent
+        );
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(
+            super::probe_real_dir_under(&root, Path::new("v1")).unwrap(),
+            super::ExistingDir::Absent
+        );
+        let v1 = root.join("v1");
+        std::fs::write(&v1, b"not a dir").unwrap();
+        assert_eq!(
+            super::probe_real_dir_under(&root, Path::new("v1")).unwrap(),
+            super::ExistingDir::Foreign
+        );
+        std::fs::remove_file(&v1).unwrap();
+        std::fs::create_dir(&v1).unwrap();
+        assert_eq!(
+            super::probe_real_dir_under(&root, Path::new("v1")).unwrap(),
+            super::ExistingDir::Real
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let outside = t.path().join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            let linked = root.join("linked");
+            symlink(&outside, &linked).unwrap();
+            assert_eq!(
+                super::probe_real_dir_under(&root, Path::new("linked")).unwrap(),
+                super::ExistingDir::Foreign
+            );
+
+            // unreadable real directory must surface PermissionDenied instead of Absent/Foreign
+            std::fs::set_permissions(&v1, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let res = super::probe_real_dir_under(&root, Path::new("v1"));
+            let can_read = std::fs::read_dir(&v1).is_ok();
+            std::fs::set_permissions(&v1, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if !can_read {
+                assert_eq!(
+                    res.unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+            }
+        }
     }
 
     /// A junction, which any Windows user can make, at an area directory or the destination's

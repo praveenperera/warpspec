@@ -4422,7 +4422,7 @@ fn cargo_build_target_config_still_runs_this_spec() {
         .lines()
         .find_map(|l| l.strip_prefix("host: ").map(str::to_string))
         .expect("rustc reports its host");
-    let cache = target().join("cli-test-cache-build-target");
+    let cache = harness::cache_dir().with_file_name("cli-test-cache-build-target");
     // the cache outlives the test, and another warpspec build left its own target directory
     match std::fs::remove_dir_all(cache.join("v1/targets")) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("clear targets/: {e}"),

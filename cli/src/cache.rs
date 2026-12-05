@@ -413,7 +413,7 @@ impl Cache {
             Path::new(MODELS)
                 .join(key)
                 .join("zero")
-                .join(&lowered[..lowered.len().min(20)]),
+                .join(lowered_dir_key(lowered)),
         )
     }
 
@@ -650,6 +650,18 @@ impl Cache {
                 "refusing to build into foreign directory {}: missing warpspec target marker ({TARGET_MARKER})",
                 path.display()
             ));
+        } else {
+            let owned = match kind {
+                "host" => is_cargo_host_target(&path, Some(key)),
+                "oxide" => is_oxide_target(&path, Some(key)),
+                _ => false,
+            };
+            if !owned {
+                return Err(eyre!(
+                    "refusing to build into contaminated or symlinked build directory {}: contains unexpected or symlinked entries",
+                    path.display()
+                ));
+            }
         }
         Ok(path)
     }
@@ -1179,7 +1191,7 @@ fn child_area_of(
         PTX | CUDA => is_file && is_kernel_file(name) && content(FileFormat::Kernel),
         NVRTC if is_file && name == NVRTC_INSTALL_LOCK => return Area::Locks,
         NVRTC => is_dir && is_nvrtc_entry(name, path),
-        TMP => is_dir && is_scratch_dir(name) && is_scratch_tree(path, stamped.then_some(name)),
+        TMP => is_dir && is_scratch_dir(name) && is_scratch_tree(name, path, stamped),
         SPILL => is_dir && is_spill_dir(name) && is_spill_tree(path),
         _ => false,
     };
@@ -1771,9 +1783,7 @@ fn is_model_dir(dir: &Path, stamp: Option<&str>) -> bool {
         }
         (FileKind::Dir, "ptx-out") => {
             has_any = true;
-            each_child(path, |kind, name, _| {
-                kind == FileKind::File && name.ends_with(".ptx")
-            })
+            is_oxide_ptx_dir(path)
         }
         _ => false,
     });
@@ -1848,32 +1858,139 @@ fn is_inputs_file(name: &str) -> bool {
     }
 }
 
-/// Whether `dir` is a `tmp/<scratch>` tree with no symlinks, special files or foreign `.tla`
-/// modules (bundled modules staged under `gen/modules/` are allowed). With `stamp` (every layout
-/// scratch directory, `Some(name)`), it must carry the [`SCRATCH_MARKER`] [`Cache::scratch`]
-/// wrote for `name`
-fn is_scratch_tree(dir: &Path, stamp: Option<&str>) -> bool {
-    if let Some(name) = stamp
-        && !has_marker(dir, SCRATCH_MARKER, &scratch_marker_text(name))
-    {
-        return false;
-    }
-    scratch_tree_ok(dir, None, None)
+/// Whether `dir` is a `ptx-out/` directory holding only real `.ptx` files whose leading bytes
+/// carry compiled PTX directives (`.version` and `.target sm_`), with no symlinks or foreign
+/// files; shared by `gpu_build` and cache maintenance so a user's `.ptx` file is never deleted
+pub(crate) fn is_oxide_ptx_dir(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|m| !m.is_symlink() && m.is_dir())
+        && each_child(dir, |kind, name, _| {
+            kind == FileKind::File && is_oxide_ptx_file(dir, name)
+        })
 }
 
-fn scratch_tree_ok(dir: &Path, parent_name: Option<&str>, grandparent_name: Option<&str>) -> bool {
-    each_child(dir, |kind, name, path| match kind {
-        FileKind::Dir => scratch_tree_ok(path, Some(name), parent_name),
-        FileKind::File => {
-            let is_tla = name
-                .rsplit_once('.')
-                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("tla"));
-            !is_tla
-                || (parent_name == Some("modules")
-                    && grandparent_name == Some("gen")
-                    && crate::runtime::is_bundled_module(name))
+fn is_oxide_ptx_file(dir: &Path, name: &str) -> bool {
+    if !name.ends_with(".ptx") {
+        return false;
+    }
+    let Ok(mut file) = warpspec_cachefile::open_regular_under(dir, Path::new(name)) else {
+        return false;
+    };
+    let Some(bytes) = read_head(&mut file, warpspec_cuda::compile::KERNEL_HEAD) else {
+        return false;
+    };
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(t) => t,
+        Err(e) => match std::str::from_utf8(&bytes[..e.valid_up_to()]) {
+            Ok(t) => t,
+            Err(_) => return false,
+        },
+    };
+    let mut has_version = false;
+    let mut has_target = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with(".version") {
+            has_version = true;
+        } else if trimmed.starts_with(".target sm_") {
+            has_target = true;
         }
-        FileKind::Special => false,
+    }
+    has_version && has_target
+}
+
+/// Whether `dir` is a `tmp/<scratch>` tree holding only files warpspec's scratch tag writes,
+/// with no symlinks, special files or foreign files. When `stamped` (every layout scratch
+/// directory), it must also carry the [`SCRATCH_MARKER`] [`Cache::scratch`] wrote for `name`
+fn is_scratch_tree(name: &str, dir: &Path, stamped: bool) -> bool {
+    if stamped && !has_marker(dir, SCRATCH_MARKER, &scratch_marker_text(name)) {
+        return false;
+    }
+    let Some(tag) = scratch_tag(name) else {
+        return false;
+    };
+    each_child(dir, |kind, child_name, path| {
+        if kind == FileKind::File && child_name == SCRATCH_MARKER {
+            return stamped;
+        }
+        match tag {
+            "gen" => {
+                kind == FileKind::File
+                    && matches!(
+                        child_name,
+                        "model.rs"
+                            | "model.metal"
+                            | "model.cu"
+                            | "model.lir"
+                            | "model.json"
+                            | "gpu.json"
+                            | "io.json"
+                    )
+            }
+            "alias" => {
+                kind == FileKind::File && matches!(child_name, "states.json" | "aliased.json")
+            }
+            "explain" => {
+                kind == FileKind::File && matches!(child_name, "state.json" | "explained.json")
+            }
+            "postcondition" => {
+                kind == FileKind::File && matches!(child_name, "run.json" | "checked.json")
+            }
+            "model" => {
+                kind == FileKind::Dir
+                    && child_name == "tree"
+                    && each_child(path, |k, n, _| k == FileKind::File && n == MODEL_MARKER)
+            }
+            "runtime" | "runtime-stale" => {
+                kind == FileKind::Dir && child_name == "tree" && is_staged_embedded_tree(path)
+            }
+            "clib" => {
+                kind == FileKind::File
+                    && matches!(
+                        child_name,
+                        "probe.c"
+                            | "probe"
+                            | "probe.exe"
+                            | "probe.o"
+                            | "probe.obj"
+                            | "probe.pdb"
+                            | "lib.so"
+                            | "lib.dylib"
+                            | "lib.dll"
+                            | "model.c"
+                            | "model.so"
+                            | "model.dylib"
+                            | "model.dll"
+                            | "model.o"
+                            | "model.obj"
+                            | "model.pdb"
+                            | "model.lib"
+                            | "model.exp"
+                    )
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Whether `dir` is a partial or complete embedded tree staged under `tmp/runtime-*` or
+/// `tmp/runtime-stale-*`: only `.complete`, `host/`, `intern/`, `model/` and `gen/modules/`
+/// with warpspec's known file shapes and no symlinks or foreign files
+fn is_staged_embedded_tree(dir: &Path) -> bool {
+    each_child(dir, |kind, name, path| match (kind, name) {
+        (FileKind::File, ".complete") => true,
+        (FileKind::Dir, "host") => each_child(path, |kind, name, path| match (kind, name) {
+            (FileKind::File, "Cargo.toml" | "Cargo.lock") => true,
+            (FileKind::Dir, "src") => only_rs_files(path),
+            _ => false,
+        }),
+        (FileKind::Dir, "intern") => each_child(path, |kind, name, path| match (kind, name) {
+            (FileKind::File, "Cargo.toml") => true,
+            (FileKind::Dir, "benches" | "src") => only_rs_files(path),
+            _ => false,
+        }),
+        (FileKind::Dir, "model") => only_rs_files(path),
+        (FileKind::Dir, "gen") => is_bundled_gen_dir(path, false),
+        _ => false,
     })
 }
 
@@ -2041,11 +2158,26 @@ fn encode_inputs_record(generated: &Generated) -> serde_json::Result<Vec<u8>> {
     })
 }
 
+/// Directory name under `models/<key>/zero/` for a lowering hash: at most 20 bytes, always
+/// ending on a UTF-8 character boundary so malformed input never panics
+pub fn lowered_dir_key(lowered: &str) -> &str {
+    let mut end = lowered.len().min(20);
+    while !lowered.is_char_boundary(end) {
+        end -= 1;
+    }
+    &lowered[..end]
+}
+
 /// Single typed parser for `v1/inputs/<key>.json`, shared by [`Cache::recorded`] and
 /// [`FileFormat::Inputs`]: rejects foreign JSON objects and malformed records alike
 fn parse_inputs_record(bytes: &[u8]) -> Option<Generated> {
     let env: InputsEnvelope = serde_json::from_slice(bytes).ok()?;
-    (env.warpspec_cache == INPUTS_FORMAT && is_hex(&env.generated.digest, 64))
+    let lowered_ok = env
+        .generated
+        .lowered
+        .as_deref()
+        .is_none_or(|h| is_hex(h, 64));
+    (env.warpspec_cache == INPUTS_FORMAT && is_hex(&env.generated.digest, 64) && lowered_ok)
         .then_some(env.generated)
 }
 
@@ -2292,18 +2424,33 @@ fn is_nvrtc_dir(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// A `Cache::scratch` directory, `<tag>-<pid>-<nanos>-<seq>`, as are the C-compiler probe
-/// directories releases before the C backend was removed left
-pub(crate) fn is_scratch_dir(name: &str) -> bool {
+/// The known tag of a `Cache::scratch` directory (`<tag>-<pid>-<nanos>-<seq>`), or None for
+/// any other name (including unrelated user directories under `tmp/`)
+fn scratch_tag(name: &str) -> Option<&str> {
     let mut parts = name.rsplitn(4, '-');
     let numbers = (&mut parts).take(3).all(is_digits);
-    numbers
-        && parts.next().is_some_and(|tag| {
-            !tag.is_empty()
-                && tag
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
+    if !numbers {
+        return None;
+    }
+    let tag = parts.next()?;
+    matches!(
+        tag,
+        "gen"
+            | "model"
+            | "runtime"
+            | "runtime-stale"
+            | "alias"
+            | "explain"
+            | "postcondition"
+            | "clib"
+    )
+    .then_some(tag)
+}
+
+/// A `Cache::scratch` directory, `<tag>-<pid>-<nanos>-<seq>`, with one of warpspec's known
+/// scratch tags (including `clib` from releases before the C backend was removed)
+pub(crate) fn is_scratch_dir(name: &str) -> bool {
+    scratch_tag(name).is_some()
 }
 
 fn is_runtime_lock_name(name: &str) -> bool {
@@ -2372,25 +2519,25 @@ pub enum LayoutMaintenance {
     Held(LayoutHold),
     /// A process holds the layout's `cache.lock`, so nothing in it may be deleted
     Busy,
-    /// No layout stands under the cache directory as a real directory: absent, or a symlink
-    /// or file in its place. Nothing under `v1/` may be read for deletion, as a process could
-    /// create the layout and start using it at any moment
-    NoLayout,
+    /// No layout directory exists under the cache directory yet. Nothing under `v1/` may be
+    /// read for deletion, as a process could create the layout and start using it at any moment
+    Absent,
+    /// A symlink, file or special entry stands in place of the layout directory; foreign and
+    /// never followed or modified
+    Foreign,
 }
 
 /// Takes the layout's `cache.lock` exclusively without waiting, for deleting from the layout
 /// under the cache directory `base`. The layout and every component to its lock are traversed
-/// without following symlinks, and the layout is never created: when there is none, the caller
-/// deletes nothing in it
+/// without following symlinks, and the layout is never created: when it is absent or foreign,
+/// the caller deletes nothing in it, while real I/O errors such as `PermissionDenied` are
+/// returned
 pub fn layout_maintenance(base: &Path) -> std::io::Result<LayoutMaintenance> {
     let layout = Path::new(LAYOUT_DIR);
-    match warpspec_cachefile::verify_real_dir_under(base, layout) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(LayoutMaintenance::NoLayout);
-        }
-        // a symlink or file standing in for the layout is foreign, and holds no layout
-        Err(_) => return Ok(LayoutMaintenance::NoLayout),
+    match warpspec_cachefile::probe_real_dir_under(base, layout)? {
+        warpspec_cachefile::ExistingDir::Real => {}
+        warpspec_cachefile::ExistingDir::Absent => return Ok(LayoutMaintenance::Absent),
+        warpspec_cachefile::ExistingDir::Foreign => return Ok(LayoutMaintenance::Foreign),
     }
     match try_exclusive(base, &layout.join(IN_USE_LOCK))? {
         Some(lock) => Ok(LayoutMaintenance::Held(LayoutHold {

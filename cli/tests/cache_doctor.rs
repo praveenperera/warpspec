@@ -116,7 +116,7 @@ fn populated() -> tempfile::TempDir {
     file(d, "ptx/0123456789abcdef0123.ptx", 300, 5);
     file(d, &format!("{NVRTC}/lib/libnvrtc.so"), 7000, 20);
     assert_eq!(stamp_nvrtc(&place(d, NVRTC)), NVRTC_MANIFEST);
-    file(d, "tmp/gen-123-456-0/x", 10, 2);
+    file(d, "tmp/gen-123-456-0/model.rs", 10, 2);
     file(d, "build.lock", 0, 2);
     file(d, "runtime-0123456789abcdef.lock", 0, 2);
     file(d, "notes.txt", 5, 40);
@@ -313,7 +313,7 @@ fn prune_by_bytes_evicts_stale_and_least_recently_used_managed_entries() {
     assert!(place(t.path(), "ptx/0123456789abcdef0123.ptx").exists());
     // nvrtc, tmp, locks and foreign files are never pruned
     assert!(place(t.path(), NVRTC).exists());
-    assert!(place(t.path(), "tmp/gen-123-456-0/x").exists());
+    assert!(place(t.path(), "tmp/gen-123-456-0/model.rs").exists());
     assert!(place(t.path(), "notes.txt").exists());
 
     // within the limit already: nothing to do
@@ -468,7 +468,7 @@ fn clean_and_prune_delete_only_what_warpspec_wrote() {
     }
     assert!(place(d, NVRTC).exists(), "prune removed nvrtc");
     assert!(
-        place(d, "tmp/gen-123-456-0/x").exists(),
+        place(d, "tmp/gen-123-456-0/model.rs").exists(),
         "prune removed tmp"
     );
 
@@ -1366,4 +1366,117 @@ fn doctor_fails_when_an_existing_layout_area_is_read_only() {
     ok(&o);
     assert_eq!(json(&o)["cache"]["writable"], true);
     ok(&check_counter(t.path(), &d));
+}
+
+/// Regression for PR #149 r12 P2: unreadable `v1/` or `v1/models/` (`chmod 000`) must return
+/// exit 1 with an error from `cache prune` (both live and `--dry-run`), `cache clean --models`
+/// and `cache status`, never exit 0 reporting zero remaining entries/bytes while data survives
+#[cfg(unix)]
+#[test]
+fn unreadable_layout_and_area_fail_prune_and_clean() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path().join("cache");
+    let key = "a".repeat(20);
+    let model = d.join("v1/models").join(&key);
+    std::fs::create_dir_all(&model).unwrap();
+    std::fs::write(
+        model.join(".warpspec-model"),
+        format!("warpspec-model\n{key}\n"),
+    )
+    .unwrap();
+    std::fs::write(model.join("model.rs"), "// cached model\n").unwrap();
+
+    let mode = |dir: &Path, m: u32| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    for (label, blocked) in [
+        ("layout v1/", d.join("v1")),
+        ("area v1/models/", d.join("v1/models")),
+    ] {
+        mode(&blocked, 0o000);
+        if std::fs::read_dir(&blocked).is_ok() {
+            // superuser bypasses mode 000
+            mode(&blocked, 0o700);
+            return;
+        }
+        let cmds: &[&[&str]] = &[
+            &["cache", "prune", "--max-bytes", "0", "--json"],
+            &["cache", "prune", "--max-bytes", "0", "--dry-run", "--json"],
+            &["cache", "clean", "--models", "--json"],
+            &["cache", "status", "--json"],
+        ];
+        let outputs: Vec<_> = cmds.iter().map(|args| cache(args, &d)).collect();
+        mode(&blocked, 0o700);
+        for (args, o) in cmds.iter().zip(outputs) {
+            assert_eq!(
+                o.status.code(),
+                Some(1),
+                "{label} {args:?}: stdout={} stderr={}",
+                stdout(&o),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            let v = json(&o);
+            assert!(
+                v["error"].as_str().is_some_and(|e| !e.is_empty()),
+                "{label} {args:?}: expected error in {v}"
+            );
+        }
+        assert!(
+            model.join("model.rs").is_file(),
+            "{label} unexpectedly deleted model.rs"
+        );
+    }
+}
+
+/// Read-only `v1/build.lock`, `v1/runtime-<hash>.lock` or `v1/code/write.lock` (`chmod 0444`)
+/// must fail `warpspec doctor` just as it fails checks that open those locks for writing
+#[cfg(unix)]
+#[test]
+fn doctor_fails_when_a_layout_lock_is_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path().join("cache");
+    ok(&check_counter(t.path(), &d));
+
+    let v1 = d.join("v1");
+    let runtime_lock = std::fs::read_dir(&v1)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().into_string().unwrap())
+        .find(|n| n.starts_with("runtime-") && n.ends_with(".lock"))
+        .expect("check created runtime-<hash>.lock");
+    let locks = [
+        v1.join("build.lock"),
+        v1.join(&runtime_lock),
+        v1.join("code/write.lock"),
+    ];
+    for lock in &locks {
+        if !lock.exists() {
+            std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            std::fs::write(lock, b"").unwrap();
+        }
+        std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let can_write = std::fs::OpenOptions::new().write(true).open(lock).is_ok();
+        if can_write {
+            std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+            return;
+        }
+        let o = doctor(generator(), true, &d);
+        std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let v = json(&o);
+        assert_eq!(o.status.code(), Some(1), "{}: {v}", lock.display());
+        assert_eq!(v["ok"], false, "{}: {v}", lock.display());
+        assert_eq!(v["cache"]["ok"], false, "{}: {v}", lock.display());
+        assert!(
+            v["cache"]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains(lock.file_name().unwrap().to_str().unwrap())),
+            "{}: {v}",
+            lock.display()
+        );
+    }
+    let o = doctor(generator(), true, &d);
+    ok(&o);
+    assert_eq!(json(&o)["cache"]["ok"], true);
 }

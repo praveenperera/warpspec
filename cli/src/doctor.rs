@@ -493,35 +493,49 @@ fn embedded_tree_errors(layout: &Path) -> Vec<String> {
 }
 
 /// Fails as a check would on the layout `layout`: a check creates its area directories, and
-/// the locks it takes, without following a symlink, so one that stands as a symlink, a file or
-/// anything but a real directory (an area) or a regular file (a lock) stops it
+/// opens its locks for reading and writing without following a symlink, so an area that is not
+/// a real directory or a lock that is not a writable regular file stops it
 fn layout_entries_usable(layout: &Path) -> Result<(), String> {
     use crate::cache::{self, FileKind};
-    let runtime_lock = cache::runtime_lock_name(crate::runtime::hash());
     let areas = cache::Area::ALL
         .iter()
         .flat_map(|a| a.dirs())
-        .filter(|top| *top != cache::NVRTC && *top != cache::LEGACY_TARGET)
-        .map(|top| (top, FileKind::Dir));
-    let locks = [cache::BUILD_LOCK, runtime_lock.as_str()]
-        .into_iter()
-        .map(|name| (name, FileKind::File));
-    for (name, want) in areas.chain(locks) {
+        .filter(|top| *top != cache::NVRTC && *top != cache::LEGACY_TARGET);
+    for name in areas {
         let path = layout.join(name);
         let kind = match std::fs::symlink_metadata(&path) {
             Ok(m) => FileKind::of(m.file_type()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("read {}: {e}", path.display())),
         };
-        if kind != want {
-            let what = match want {
-                FileKind::Dir => "a real directory",
-                _ => "a regular file",
-            };
+        if kind != FileKind::Dir {
             return Err(format!(
-                "{} is not {what}, so a check cannot use it; remove it",
+                "{} is not a real directory, so a check cannot use it; remove it",
                 path.display()
             ));
+        }
+    }
+    let runtime_lock = cache::runtime_lock_name(crate::runtime::hash());
+    let code_lock = Path::new(cache::CODE).join(crate::zero_rustc::code_cache::LOCK);
+    let locks = [
+        Path::new(cache::BUILD_LOCK),
+        Path::new(runtime_lock.as_str()),
+        code_lock.as_path(),
+    ];
+    for rel in locks {
+        let path = layout.join(rel);
+        match warpspec_cachefile::open_existing_lock_under(layout, rel) {
+            Ok(
+                warpspec_cachefile::ExistingLock::Absent
+                | warpspec_cachefile::ExistingLock::Opened(_),
+            ) => {}
+            Ok(warpspec_cachefile::ExistingLock::Foreign) => {
+                return Err(format!(
+                    "{} is not a regular file, so a check cannot use it; remove it",
+                    path.display()
+                ));
+            }
+            Err(e) => return Err(format!("open {}: {e}", path.display())),
         }
     }
     Ok(())

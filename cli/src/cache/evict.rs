@@ -94,13 +94,43 @@ pub struct ManagedEntry {
 /// Every entry of a managed area of the layout at `root`: the one definition of managed bytes
 /// that `cache status`, trimming and `cache prune` all hold to the cap. Active
 /// `runtime/`/`bundled/` trees and protected entries count here even though nothing removes
-/// them; symlinked area directories, locks and foreign files do not
+/// them; symlinked area directories, locks and foreign files do not.
+///
+/// Best-effort for automatic background eviction ([`trim_at`]): unreadable areas are skipped so
+/// a check never fails on an unrelated cache permission error. Manual `cache prune` calls
+/// [`try_managed_entries`] so read errors fail instead of reporting an empty cache
 pub fn managed_entries(root: &Path, versions: &ActiveVersions) -> Vec<ManagedEntry> {
+    scan_managed_entries(root, versions, false).unwrap_or_default()
+}
+
+/// Like [`managed_entries`], surfacing real I/O errors such as `PermissionDenied` on `root` or
+/// any managed area directory instead of presenting an incomplete scan as complete
+pub fn try_managed_entries(
+    root: &Path,
+    versions: &ActiveVersions,
+) -> std::io::Result<Vec<ManagedEntry>> {
+    scan_managed_entries(root, versions, true)
+}
+
+fn scan_managed_entries(
+    root: &Path,
+    versions: &ActiveVersions,
+    strict: bool,
+) -> std::io::Result<Vec<ManagedEntry>> {
+    if strict {
+        match std::fs::read_dir(root) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        }
+    }
     let mut out = Vec::new();
     for &top in cache::MANAGED_TOP_DIRS {
         let dir = root.join(top);
-        let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
-            continue;
+        let dir_meta = match std::fs::symlink_metadata(&dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound || !strict => continue,
+            Err(e) => return Err(e),
         };
         // never follow a symlink standing in for a cache area directory
         if !dir_meta.is_dir() {
@@ -109,6 +139,13 @@ pub fn managed_entries(root: &Path, versions: &ActiveVersions) -> Vec<ManagedEnt
         // a legacy shared cargo `target/` is classified and removed as one atomic unit so its
         // marker is never dropped while its build artifacts remain
         if top == LEGACY_TARGET {
+            if strict {
+                match std::fs::read_dir(&dir) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                }
+            }
             if cache::is_legacy_target(root, &dir) {
                 out.push(ManagedEntry {
                     top,
@@ -120,12 +157,21 @@ pub fn managed_entries(root: &Path, versions: &ActiveVersions) -> Vec<ManagedEnt
             }
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == ErrorKind::NotFound || !strict => continue,
+            Err(e) => return Err(e),
         };
-        for child in entries.flatten() {
-            let Ok(ft) = child.file_type() else {
-                continue;
+        for child in entries {
+            let child = match child {
+                Ok(c) => c,
+                Err(e) if e.kind() == ErrorKind::NotFound || !strict => continue,
+                Err(e) => return Err(e),
+            };
+            let ft = match child.file_type() {
+                Ok(ft) => ft,
+                Err(e) if e.kind() == ErrorKind::NotFound || !strict => continue,
+                Err(e) => return Err(e),
             };
             let kind = FileKind::of(ft);
             let name = child.file_name().to_string_lossy().into_owned();
@@ -143,7 +189,7 @@ pub fn managed_entries(root: &Path, versions: &ActiveVersions) -> Vec<ManagedEnt
             });
         }
     }
-    out
+    Ok(out)
 }
 
 /// Total bytes of `entries`, saturating

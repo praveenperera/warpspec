@@ -246,13 +246,16 @@ fn scan_level(
     Ok(())
 }
 
-/// The layout under the cache directory `dir` when it exists as a real directory, which a
-/// `prune --dry-run` reports on without holding it
-fn layout_dir(dir: &Path) -> Option<PathBuf> {
-    let layout = dir.join(cache::LAYOUT_DIR);
-    std::fs::symlink_metadata(&layout)
-        .is_ok_and(|m| m.is_dir())
-        .then_some(layout)
+/// The layout under the cache directory `dir` when it exists as a real, readable directory,
+/// which a `prune --dry-run` reports on without holding it; real I/O errors such as
+/// `PermissionDenied` are returned rather than treated as an absent layout
+fn layout_dir(dir: &Path) -> io::Result<Option<PathBuf>> {
+    match warpspec_cachefile::probe_real_dir_under(dir, Path::new(cache::LAYOUT_DIR))? {
+        warpspec_cachefile::ExistingDir::Real => Ok(Some(dir.join(cache::LAYOUT_DIR))),
+        warpspec_cachefile::ExistingDir::Absent | warpspec_cachefile::ExistingDir::Foreign => {
+            Ok(None)
+        }
+    }
 }
 
 fn entry(area: Area, layout: Layout, top: String, path: PathBuf) -> Entry {
@@ -774,7 +777,7 @@ fn clean_with(root: &Root, plan: &CleanPlan, locked: impl FnOnce()) -> io::Resul
                 out.refused = Some(BUSY.to_string());
                 return Ok(out);
             }
-            LayoutMaintenance::NoLayout => {
+            LayoutMaintenance::Absent | LayoutMaintenance::Foreign => {
                 if wants_nvrtc {
                     out.refused = Some(format!(
                         "{} is not a real directory, so nvrtc/, which its lock covers, was kept",
@@ -856,8 +859,11 @@ fn clean_with(root: &Root, plan: &CleanPlan, locked: impl FnOnce()) -> io::Resul
 
 /// `nvrtc/install.lock` taken without waiting, when `nvrtc/` exists as a real directory
 fn nvrtc_lock(dir: &Path) -> io::Result<Option<Maintenance>> {
-    if warpspec_cachefile::verify_real_dir_under(dir, Path::new(cache::NVRTC)).is_err() {
-        return Ok(None);
+    match warpspec_cachefile::probe_real_dir_under(dir, Path::new(cache::NVRTC))? {
+        warpspec_cachefile::ExistingDir::Real => {}
+        warpspec_cachefile::ExistingDir::Absent | warpspec_cachefile::ExistingDir::Foreign => {
+            return Ok(None);
+        }
     }
     let rel = Path::new(cache::NVRTC).join(cache::NVRTC_INSTALL_LOCK);
     let file = warpspec_cachefile::open_or_create_lock_under(dir, &rel)?;
@@ -984,7 +990,7 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
     };
     // a prune deletes from the layout only under its exclusive hold; a dry run deletes nothing
     let (hold, layout) = match root {
-        Root::Dir(dir) if dry_run => (None, layout_dir(dir)),
+        Root::Dir(dir) if dry_run => (None, layout_dir(dir)?),
         Root::Dir(dir) => match cache::layout_maintenance(dir)? {
             LayoutMaintenance::Held(hold) => {
                 let layout = hold.layout().to_path_buf();
@@ -994,13 +1000,13 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
                 out.refused = Some(BUSY.to_string());
                 return Ok(out);
             }
-            LayoutMaintenance::NoLayout => (None, None),
+            LayoutMaintenance::Absent | LayoutMaintenance::Foreign => (None, None),
         },
         Root::Missing(_) => (None, None),
     };
     let _hold = hold;
     let entries = match &layout {
-        Some(layout) => cache::evict::managed_entries(layout, &ActiveVersions::current()),
+        Some(layout) => cache::evict::try_managed_entries(layout, &ActiveVersions::current())?,
         None => Vec::new(),
     };
     // every managed entry counts toward the cap, as `cache status` and the trim after a check

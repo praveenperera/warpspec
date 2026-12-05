@@ -123,7 +123,7 @@ impl ModelFiles {
     pub fn cached(model_dir: &Path, lowered: &str) -> Self {
         let dir = model_dir
             .join("zero")
-            .join(&lowered[..lowered.len().min(20)]);
+            .join(crate::cache::lowered_dir_key(lowered));
         Self {
             rust: model_dir.join("model.rs"),
             lir: dir.join("model.lir"),

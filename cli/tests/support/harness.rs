@@ -51,8 +51,14 @@ pub fn generator() -> &'static Path {
 }
 
 /// The cache every test shares, so the runner's dependencies compile once per checkout
+///
+/// CI sets `WARPSPEC_TEST_CACHE_DIR` outside `target/` so `Swatinem/rust-cache`'s target cleanup
+/// never strips warpspec's markers and embedded modules while leaving empty directories behind
 pub fn cache_dir() -> PathBuf {
-    target().join("cli-test-cache")
+    std::env::var_os("WARPSPEC_TEST_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| target().join("cli-test-cache"))
 }
 
 pub fn warpspec(args: &[&str]) -> Command {

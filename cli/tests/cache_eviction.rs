@@ -3460,3 +3460,187 @@ fn prune_below_its_limit_still_sweeps_partial_files_dead_writers_left() {
         }
     }
 }
+
+/// Concurrent cold-cache stress test: 16 simultaneous `warpspec check` processes sharing a
+/// brand-new empty cache directory must all install/share `v1/bundled/<hash>` cleanly with zero
+/// `missing embedded files` or lock failures
+#[test]
+fn concurrent_cold_bundled_extraction_succeeds_across_many_processes() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cold-cache");
+    let tla = spec(t.path(), "ColdBundled", 4);
+    let outputs = race(
+        || {
+            let mut cmd = check_cmd(&tla, &cache);
+            cmd.args(["--threads", "1"]);
+            cmd
+        },
+        16,
+    );
+    for (i, o) in outputs.iter().enumerate() {
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "worker {i} failed: stdout={} stderr={}",
+            stdout(o),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let v = json(o);
+        assert_eq!(v["result"], "ok", "worker {i}: {v}");
+    }
+    let bundled_dir = only_file(&layout(&cache).join("bundled"));
+    assert!(bundled_dir.join(".complete").is_file());
+    assert!(bundled_dir.join("gen/modules/Bags.tla").is_file());
+}
+
+/// Regression for PR #149 r12 (`corrupted_lowering`): a malformed non-ASCII `generated.lowered`
+/// hash in `v1/inputs/*.json` (where byte index 20 falls inside a multibyte UTF-8 character)
+/// must never panic when slicing; it is rejected as a cache miss/foreign record and kept
+#[test]
+fn malformed_lowered_hash_in_inputs_record_does_not_panic() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let tla = spec(t.path(), "CorruptLower", 4);
+    let mut cmd = check_cmd(&tla, &cache);
+    cmd.args(["--threads", "1"]);
+    run_ok(&mut cmd);
+
+    let record = only_file(&layout(&cache).join("inputs"));
+    let mut data: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    data["generated"]["lowered"] = Value::String(format!("{}é{}", "0".repeat(19), "0".repeat(43)));
+    let corrupted = serde_json::to_string(&data).unwrap();
+    std::fs::write(&record, &corrupted).unwrap();
+
+    let mut cmd = check_cmd(&tla, &cache);
+    cmd.args(["--threads", "1"]);
+    let o = cmd.output().unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "malformed lowered panicked or failed: stdout={} stderr={}",
+        stdout(&o),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v = json(&o);
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        corrupted,
+        "foreign/malformed inputs record was overwritten"
+    );
+}
+
+/// Regression for PR #149 r12 (`target`): a symlink `v1/targets/<hash>/release -> external`
+/// inside an otherwise stamped target directory must be refused before invoking `cargo`, so no
+/// rustc build artifact can escape the cache directory
+#[cfg(unix)]
+#[test]
+fn symlinked_release_in_stamped_target_dir_is_refused_before_cargo() {
+    use std::os::unix::fs::symlink;
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let tla = spec(t.path(), "TargetSymlink", 4);
+    let mut warmup = check_cmd(&tla, &cache);
+    warmup.args(["--threads", "1"]);
+    run_ok(&mut warmup);
+
+    let runtime_hash = only_file(&layout(&cache).join("bundled"))
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let target_dir = layout(&cache).join("targets").join(&runtime_hash);
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::write(
+        target_dir.join(".warpspec-target"),
+        format!("warpspec-host-target\n{runtime_hash}\n"),
+    )
+    .unwrap();
+    let external = t.path().join("external-target");
+    std::fs::create_dir(&external).unwrap();
+    symlink(&external, target_dir.join("release")).unwrap();
+
+    let mut cmd = bare(&[
+        "check",
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--build-only",
+        "--threads",
+        "1",
+        "--json",
+        "--cache-dir",
+    ]);
+    cmd.arg(&cache).arg(&tla).env("WARPSPEC_GEN", generator());
+    let o = cmd.output().unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "symlinked target dir should be refused: {}",
+        stdout(&o)
+    );
+    let v = json(&o);
+    let msg = v["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("contaminated or symlinked build directory"),
+        "{v}"
+    );
+    assert!(
+        std::fs::read_dir(&external).unwrap().next().is_none(),
+        "cargo wrote into external symlink target"
+    );
+}
+
+/// Regression for PR #149 r12 (`ownership`): a foreign `.ptx` file inside
+/// `v1/models/<key>/ptx-out/`, a foreign `notes.md` inside a stamped `v1/tmp/gen-*` scratch dir,
+/// and a user `tmp/export-42-500-4/report.csv` directory must all be classified as `other` and
+/// survive both `cache prune --max-bytes 0` and `cache clean --all`
+#[test]
+fn foreign_ptx_out_and_scratch_files_survive_prune_and_clean() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+    let key = "a".repeat(20);
+    let model = v1.join("models").join(&key);
+    std::fs::create_dir_all(model.join("ptx-out")).unwrap();
+    std::fs::write(
+        model.join(".warpspec-model"),
+        format!("warpspec-model\n{key}\n"),
+    )
+    .unwrap();
+    let foreign_ptx = model.join("ptx-out/experiment.ptx");
+    std::fs::write(&foreign_ptx, "// user source\n").unwrap();
+
+    let scratch_dir = v1.join("tmp/gen-42-500-4");
+    std::fs::create_dir_all(&scratch_dir).unwrap();
+    std::fs::write(
+        scratch_dir.join(".warpspec-scratch"),
+        "warpspec-scratch\ngen-42-500-4\n",
+    )
+    .unwrap();
+    let foreign_scratch = scratch_dir.join("notes.md");
+    std::fs::write(&foreign_scratch, "user note\n").unwrap();
+
+    let legacy_scratch = cache.join("tmp/export-42-500-4/report.csv");
+    std::fs::create_dir_all(legacy_scratch.parent().unwrap()).unwrap();
+    std::fs::write(&legacy_scratch, "do not remove\n").unwrap();
+
+    let pruned = cache_json(&cache, &["cache", "prune", "--max-bytes", "0"]);
+    assert_eq!(pruned["removed_count"], 0, "{pruned}");
+    let cleaned = cache_json(&cache, &["cache", "clean", "--all"]);
+    assert_eq!(cleaned["removed_count"], 0, "{cleaned}");
+
+    assert_eq!(
+        std::fs::read_to_string(&foreign_ptx).unwrap(),
+        "// user source\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&foreign_scratch).unwrap(),
+        "user note\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&legacy_scratch).unwrap(),
+        "do not remove\n"
+    );
+}
