@@ -1581,13 +1581,21 @@ fn coverage(out: &mut Lines, draft: &Draft, clock: &Clock) {
     out.push(Msg::new(2202, Class::Info, "End of statistics."));
 }
 
-/// The breadth-first totals TLC closes with: the search's, or, when a failure stopped it,
-/// tier 0's at the failure or a compiled search's counts as the failing level started
+/// The breadth-first totals TLC closes with: tier 0's at a failure that stopped the search,
+/// else the search's, or a compiled search's counts as the failing level started
 fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<BfsTotals> {
     // TLC stops inside Init on a PROPERTY an initial state breaks, as on such an INVARIANT,
     // so it prints neither Init's total nor the search's
     if matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "initial") {
         return None;
+    }
+    // tier 0's totals at the failure are TLC's own, the states left on the queue included,
+    // which a property violation's statistics do not count
+    if searched
+        && draft.mode == Mode::Exhaustive
+        && let Some(t) = draft.stopped_bfs.and_then(|b| b.at_failure())
+    {
+        return Some(t);
     }
     match verdict.stats() {
         Some(s) => Some(BfsTotals {

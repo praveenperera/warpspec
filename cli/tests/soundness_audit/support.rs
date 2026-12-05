@@ -44,6 +44,9 @@ pub enum Tlc<'a> {
     Evaluation,
     /// Exit 75, an evaluation error TLC raises evaluating Init itself
     InitEvaluation,
+    /// An error computing a successor: TLC's exit code, the report's error kind
+    /// (`next_evaluation`, `assert`) and each state's variables up to the failing one
+    Successor(i32, &'a str, &'a [Value]),
     /// Exit 151 with TLC's message
     Config(&'a str),
     /// Exit 1, refused before the search
@@ -238,6 +241,11 @@ pub fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value
         Tlc::InitEvaluation => {
             assert_eq!(code, Some(75), "{at}");
             assert_eq!(v["error"]["kind"], "init_evaluation", "{at}");
+        }
+        Tlc::Successor(exit, kind, trace) => {
+            assert_eq!(code, Some(*exit), "{at}");
+            assert_eq!(v["error"]["kind"], *kind, "{at}");
+            assert_eq!(states(), *trace, "{at}");
         }
         Tlc::Config(m) => {
             assert_eq!(code, Some(151), "{at}");

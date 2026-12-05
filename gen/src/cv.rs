@@ -297,6 +297,29 @@ impl CV {
         }
     }
 
+    /// Whether this value is or holds a described interval of more than 2^31 - 1 members,
+    /// which stops TLC wherever it sizes, lists or orders it
+    pub fn holds_unsized_interval(&self) -> bool {
+        match self {
+            CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => false,
+            CV::Tup(xs) | CV::Set(xs) => xs.iter().any(CV::holds_unsized_interval),
+            CV::Rec(fs) => fs.iter().any(|(_, v)| v.holds_unsized_interval()),
+            CV::Fun(g) => g
+                .iter()
+                .any(|(k, v)| k.holds_unsized_interval() || v.holds_unsized_interval()),
+            CV::Sym(s) => match &**s {
+                Sym::Interval(..) => self.tlc_size().is_err(),
+                Sym::Nat | Sym::Int | Sym::Str | Sym::Any => false,
+                Sym::Seq(x) | Sym::Subset(x) | Sym::Perms(x) => x.holds_unsized_interval(),
+                Sym::FuncSet(a, b) | Sym::Diff(a, b) => {
+                    a.holds_unsized_interval() || b.holds_unsized_interval()
+                }
+                Sym::RecSet(fs) => fs.iter().any(|(_, v)| v.holds_unsized_interval()),
+                Sym::Product(xs) | Sym::Cup(xs) => xs.iter().any(CV::holds_unsized_interval),
+            },
+        }
+    }
+
     /// Whether this constant set is empty as TLC's `isEmpty()` tells it, raising the errors it
     /// raises: it asks an interval its size, which fails past 2^31 - 1 members, and fails on a
     /// value that is not a set, on `Seq(S)` and on `Any`. A union or difference, which TLC
@@ -856,6 +879,16 @@ impl CV {
 
     /// Membership in a constant set, symbolic or listed
     pub fn member(&self, s: &CV) -> R<bool> {
+        // TLC compares the value with the members it searches, and an interval of more than
+        // 2^31 - 1 members stops it when sized, which the search here does not model
+        if matches!(s, CV::Set(xs) if !xs.is_empty())
+            && (self.holds_unsized_interval()
+                || matches!(s, CV::Set(xs) if xs.iter().any(CV::holds_unsized_interval)))
+        {
+            return Err(format!(
+                "membership of {self} in {s}, which compares an interval TLC cannot size"
+            ));
+        }
         match s {
             // TLC compares the value with the members, which stops on Any on either side
             CV::Set(xs) if !xs.is_empty() && (self.is_any() || xs.iter().any(CV::is_any)) => {
@@ -880,7 +913,25 @@ impl CV {
                         "{self} compared with the members of {s}"
                     )));
                 }
-                Ok(xs.binary_search(self).is_ok())
+                let found = xs.binary_search(self).is_ok();
+                // members of several kinds, which TLC cannot sort, so it searches them in the
+                // order it built them, which a listed set no longer has: a member it cannot
+                // compare with the value stops it unless one it reaches first equals the value
+                if listed_kind(xs).is_none()
+                    && xs
+                        .iter()
+                        .any(|m| clash(top_cv(m), top_cv(self)) == Some(Clash::Error))
+                {
+                    if found {
+                        return Err(format!(
+                            "membership of {self} in {s}, whose members TLC compares in the order it built them, which decides whether it stops"
+                        ));
+                    }
+                    return Err(eval_error(format!(
+                        "{self} compared with the members of {s}"
+                    )));
+                }
+                Ok(found)
             }
             CV::Sym(sym) => match &**sym {
                 Sym::Any => Ok(true),
@@ -1201,8 +1252,36 @@ pub(crate) fn listed_kind(xs: &[CV]) -> Option<(Top, bool)> {
     Some((kind, xs.iter().any(|m| top_cv(m) == Top::Model(None))))
 }
 
+/// `a = b` as TLC's `IntervalValue.equals` begins it when `a` is a described interval: it
+/// takes `a`'s size first, which stops TLC on an interval of more than 2^31 - 1 members
+/// whatever `b` is, and answers another interval by its bounds, so `(0..5) = (0..2^31-1)` is
+/// FALSE while the reverse stops TLC. None where `a` is no described interval or `b` is no
+/// interval, which TLC compares as the set it lists
+pub fn interval_tlc_eq(a: &CV, b: &CV) -> R<Option<bool>> {
+    let CV::Sym(x) = a else { return Ok(None) };
+    let Sym::Interval(lo, hi) = **x else {
+        return Ok(None);
+    };
+    // a described interval is never empty, so TLC never sizes `b`
+    a.tlc_size()?;
+    Ok(match b {
+        CV::Sym(y) if let Sym::Interval(c, d) = **y => Some((lo, hi) == (c, d)),
+        _ => None,
+    })
+}
+
 /// Set equality where either side may be symbolic but finite
 pub fn set_eq(a: &CV, b: &CV) -> R<bool> {
+    if let Some(e) = interval_tlc_eq(a, b)? {
+        return Ok(e);
+    }
+    // TLC sizes or lists an interval it compares, which stops it past 2^31 - 1 members even
+    // where the two are the same value
+    if a.holds_unsized_interval() || b.holds_unsized_interval() {
+        return Err(format!(
+            "comparing {a} with {b}, which holds an interval TLC cannot size"
+        ));
+    }
     // TLC's Any compares with nothing, itself included; Any against another value fails
     // below, as the generator cannot list Any
     if let (CV::Sym(x), CV::Sym(y)) = (a, b)

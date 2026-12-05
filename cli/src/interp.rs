@@ -76,10 +76,20 @@ pub struct Tier0 {
 pub struct Handed {
     /// The error, in the interpreter's words
     pub message: String,
-    /// TLC's exit code for it, which the compiled pipeline's error must exit with too; `None`
-    /// where the interpreter met an error TLC may raise later or not at all
-    /// (`Stop::MaybeEval`), which any error or stop of the compiled pipeline agrees with
-    pub exit: Option<u8>,
+    /// Whether TLC raises it, and how
+    pub met: Met,
+}
+
+/// How surely TLC raises an evaluation error a cold check handed on
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Met {
+    /// TLC raises it where the interpreter met it, with this exit code, which the compiled
+    /// pipeline's error must exit with too, and closes with these totals, which an error the
+    /// compiled pipeline agrees with closes with too
+    Raised { exit: u8, totals: Option<BfsTotals> },
+    /// TLC may raise it later or not at all (`Stop::MaybeEval`), so any error or stop of the
+    /// compiled pipeline agrees with it
+    Maybe,
 }
 
 /// What became of a check tier 0 took part in, as the report's `tier0.outcome` names it
@@ -520,19 +530,28 @@ pub(crate) fn agree(report: &mut Draft, after: &mut Option<AfterCheck>, v: Verdi
     let Some(met) = report.tier0.as_ref().and_then(|t| t.handed.as_ref()) else {
         return v;
     };
-    let agrees = match (&v, met.exit) {
+    let agrees = match (&v, &met.met) {
         (Verdict::Stopped(_), _) => true,
         // a value the compiled encoding cannot hold is no answer of TLC's, and stops the check
-        (Verdict::Error(EvalError::EncodingOverflow(_)), _) | (Verdict::Error(_), None) => true,
-        (Verdict::Error(_), Some(code)) => v.exit_code() == code,
+        (Verdict::Error(EvalError::EncodingOverflow(_)), _) | (Verdict::Error(_), Met::Maybe) => {
+            true
+        }
+        (Verdict::Error(_), Met::Raised { exit, totals }) if v.exit_code() == *exit => {
+            // tier 0 stopped where TLC stops, so its totals are TLC's closing ones, where the
+            // compiled search's are a snapshot from before the failing level
+            if let Some(t) = *totals {
+                report.stopped_bfs = Some(StoppedBfs::AtFailure(t));
+            }
+            return v;
+        }
         _ => false,
     };
     if agrees {
         return v;
     }
-    let tlc = match met.exit {
-        Some(code) => format!(" (TLC's exit {code})"),
-        None => String::new(),
+    let tlc = match &met.met {
+        Met::Raised { exit, .. } => format!(" (TLC's exit {exit})"),
+        Met::Maybe => String::new(),
     };
     let found = match &v {
         Verdict::Error(_) => format!("an error TLC exits {} for", v.exit_code()),
@@ -662,7 +681,7 @@ fn run(
             if let Some(t) = report.tier0.as_mut() {
                 t.handed = Some(Handed {
                     message: why,
-                    exit: None,
+                    met: Met::Maybe,
                 });
             }
             return Ok(None);
@@ -698,10 +717,11 @@ fn run(
             "it met an evaluation error, which the compiled pipeline reports".to_string(),
         )?;
         let exit = verdict(r.verdict.clone(), &r.stats).exit_code();
+        let totals = stopped(&r.verdict, &r.stats).and_then(|b| b.at_failure());
         if let Some(t) = report.tier0.as_mut() {
             t.handed = Some(Handed {
                 message: error_message(&r.verdict),
-                exit: Some(exit),
+                met: Met::Raised { exit, totals },
             });
         }
         return Ok(None);
@@ -916,7 +936,10 @@ mod tests {
             seconds: 0.01,
             handed: Some(Handed {
                 message: "evaluating Inv: type mismatch".into(),
-                exit: Some(75),
+                met: Met::Raised {
+                    exit: 75,
+                    totals: None,
+                },
             }),
         });
         draft.trace = Some(serde_json::json!([{"state": 1, "vars": {"x": 0}}]));

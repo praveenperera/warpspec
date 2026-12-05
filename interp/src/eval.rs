@@ -36,6 +36,24 @@ pub(crate) enum Binding<'p> {
     Let(&'p LetDef, LetFrom, Memo),
 }
 
+/// A set enumeration a membership test reads as TLC holds it
+enum Written<'p, 'e> {
+    /// The value a global definition keeps, which TLC sorted when it pre-evaluated it
+    Kept(Value),
+    /// The value a LET definition keeps, which TLC keeps as it enumerated it
+    Scanned(Value),
+    /// The members to evaluate, where, and what keeps the set once it is built
+    Members(&'p [Expr], Env<'p>, Ctx<'e>, Option<Keep<'e>>),
+}
+
+/// What keeps a set enumeration's value once it is built
+enum Keep<'e> {
+    /// A global definition's kept value, which TLC sorts as it pre-evaluates it
+    Global(&'e RefCell<Option<Value>>),
+    /// A LET definition's kept value, which TLC keeps unsorted
+    Let(&'e Memo),
+}
+
 /// The value a lazy argument or LET definition keeps, as TLC's `LazyValue` caches one: with
 /// the states and control it was computed under, and reused only under the same control where
 /// each variable those states assigned holds the same value. So a value computed for one
@@ -701,22 +719,156 @@ impl<'p> Machine<'p> {
     /// Whether `x` is a member of the set `set` evaluates to. TLC tests a set it has just
     /// enumerated, which it has not sorted, member by member in the order written, so it
     /// compares `x` with each member until one equals it and fails only on a member it
-    /// reaches that it cannot compare, where sorting the set would fail before any
+    /// reaches that it cannot compare, where sorting the set would fail before any. A set
+    /// enumeration named by a LET definition is one TLC has not sorted either, and so is one
+    /// named by a definition of no arguments that TLC pre-evaluates only when it can sort it
+    /// (`SpecProcessor.evalConstantDefn`'s `deepNormalize`), evaluating it again at each use
+    /// otherwise
     fn member_of(&self, x: &Value, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<bool> {
-        let Expr::SetEnum(xs) = set else {
+        let budget = self.budget();
+        let Some(written) = self.written_set(set, env, cx, budget) else {
             let s = self.eval(set, env, cx)?;
-            return value::member(x, &s, self.budget());
+            return value::member(x, &s, budget);
+        };
+        let (xs, xenv, xcx, keeps) = match written {
+            Written::Kept(v) => return value::member(x, &v, budget),
+            Written::Scanned(v) => return Self::scan(x, v.members(budget)?.iter(), budget),
+            Written::Members(xs, xenv, xcx, keeps) => (xs, xenv, xcx, keeps),
+        };
+        // an effect that ran evaluating a set TLC keeps, but which is kept here only once it
+        // sorts, would run again at the next use
+        let before = keeps
+            .is_some()
+            .then(|| (self.prints.borrow().len(), self.regs.borrow().clone()));
+        let ran = |m: &Self| {
+            before
+                .as_ref()
+                .is_some_and(|(p, r)| m.prints.borrow().len() != *p || *m.regs.borrow() != *r)
         };
         let members = xs
             .iter()
-            .map(|e| self.eval(e, env, cx))
+            .map(|e| self.eval(e, &xenv, &xcx))
             .collect::<R<Vec<_>>>()?;
-        for m in &members {
-            if value::eq(m, x, self.budget())? {
+        if let Some(keep) = keeps {
+            match Value::set_unsized(members.clone(), budget, false) {
+                Ok(v) => {
+                    let sorted = matches!(keep, Keep::Global(_));
+                    match keep {
+                        Keep::Global(memo) => *memo.borrow_mut() = Some(v.clone()),
+                        Keep::Let(memo) => memo.put(&xcx, &v),
+                    }
+                    if sorted {
+                        return value::member(x, &v, budget);
+                    }
+                }
+                Err(Fault::MaybeEval(why)) if ran(self) => return Err(Fault::MaybeEval(why)),
+                // TLC leaves the set unsorted and tests it as written
+                Err(Fault::MaybeEval(_)) => {}
+                Err(f) => return Err(f),
+            }
+        }
+        Self::scan(x, members.iter(), budget)
+    }
+
+    /// Whether `x` equals a member of `members`, compared in their order as TLC's unsorted
+    /// `ValueVec.search` compares them, each member asked to equal `x`
+    fn scan<'v>(
+        x: &Value,
+        members: impl Iterator<Item = &'v Value>,
+        budget: value::Budget<'_>,
+    ) -> R<bool> {
+        for m in members {
+            if value::eq(m, x, budget)? {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// `set` when it is a set enumeration TLC may hold unsorted: written there, or named by a
+    /// global definition or a LET definition of no arguments whose body is one
+    fn written_set<'e>(
+        &'e self,
+        set: &'p Expr,
+        env: &'e Env<'p>,
+        cx: &Ctx<'e>,
+        budget: value::Budget<'_>,
+    ) -> Option<Written<'p, 'e>> {
+        match set {
+            Expr::SetEnum(xs) => Some(Written::Members(xs, env.clone(), *cx, None)),
+            Expr::Call(id, args) if args.is_empty() => {
+                let op = &self.prog.ops[*id as usize];
+                let Expr::SetEnum(xs) = &op.body else {
+                    return None;
+                };
+                if !op.params.is_empty() {
+                    return None;
+                }
+                if !op.kept {
+                    return Some(Written::Members(xs, None, *cx, None));
+                }
+                if let Some(v) = &*op.memo.borrow() {
+                    return Some(Written::Kept(v.clone()));
+                }
+                Some(Written::Members(
+                    xs,
+                    None,
+                    Ctx::CONSTANT,
+                    Some(Keep::Global(&op.memo)),
+                ))
+            }
+            Expr::Local(s) => match lookup(env, *s) {
+                // an argument TLC passes as a `LazyValue`, which keeps the set as enumerated
+                (Binding::Arg(Expr::SetEnum(xs), aenv, memo), _) => {
+                    if let Some(v) = memo.get(cx, budget) {
+                        return Some(Written::Scanned(v));
+                    }
+                    Some(Written::Members(
+                        xs,
+                        aenv.clone(),
+                        *cx,
+                        Some(Keep::Let(memo)),
+                    ))
+                }
+                (Binding::Thunk(Expr::SetEnum(xs), aenv), _) => {
+                    Some(Written::Members(xs, aenv.clone(), *cx, None))
+                }
+                (Binding::Let(d, from, memo), frame) => {
+                    self.written_let(d, *from, memo, frame, cx, budget)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// A LET definition of no arguments whose body is a set enumeration, which TLC keeps as
+    /// it enumerated it
+    fn written_let<'e>(
+        &'e self,
+        d: &'p LetDef,
+        from: LetFrom,
+        memo: &'e Memo,
+        frame: &'e Rc<Frame<'p>>,
+        cx: &Ctx<'e>,
+        budget: value::Budget<'_>,
+    ) -> Option<Written<'p, 'e>> {
+        let Expr::SetEnum(xs) = &d.body else {
+            return None;
+        };
+        if !d.params.is_empty() {
+            return None;
+        }
+        let keep = d.memo || from == LetFrom::Expression;
+        if keep && let Some(v) = memo.get(cx, budget) {
+            return Some(Written::Scanned(v));
+        }
+        Some(Written::Members(
+            xs,
+            Some(frame.clone()),
+            *cx,
+            keep.then_some(Keep::Let(memo)),
+        ))
     }
 
     /// Whether `v` is unchanged from the current state to the next

@@ -61,18 +61,19 @@ fn tlc_eval_lists_an_interval_and_a_state_keeps_one_as_written() {
 
 #[test]
 fn a_cold_check_never_passes_a_spec_whose_evaluation_error_tier0_found() {
-    // `0 \notin {1, TRUE}` is TLC's error (exit 75), which the compiled tier does not raise:
-    // tier 0 alone reports it, and a cold check stops rather than report the compiled pass
+    // `0 \notin {1, TRUE}` is TLC's error (exit 75), as TLC compares 0 with 1 and then TRUE:
+    // tier 0 hands it to the compiled tier, which now raises it too, so the two agree
     let v = assert_tlc("TypedSetTail", "interp", &Tlc::Evaluation);
     assert_eq!(v["tier0"]["outcome"], "checked", "{v}");
-    let v = assert_tlc("TypedSetTail", "auto", &Tlc::Stopped("runner"));
+    let v = assert_tlc("TypedSetTail", "auto", &Tlc::Evaluation);
     assert_eq!(v["tier0"]["outcome"], "declined", "{v}");
-    assert!(v["trace"].is_null(), "{v}");
-    // when the compiled tier produces a counterexample trace that disagrees with tier 0's
-    // evaluation error, the agreement stop drops the rejected trace and lasso trace too
-    let v = assert_tlc("RejectedTrace", "interp", &Tlc::Evaluation);
-    assert_eq!(v["tier0"]["outcome"], "checked", "{v}");
-    let v = assert_tlc("RejectedTrace", "auto", &Tlc::Stopped("runner"));
+    assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
+    // when the compiled tier produces a counterexample trace that disagrees with what tier 0
+    // met, the agreement stop drops the rejected trace and lasso trace too. TLC stops sorting
+    // {x, s} (exit 75), which tier 0 declines and the compiled tier wrongly reports as a
+    // violation; once the compiled tier raises TLC's error, this needs another such spec
+    assert_tlc("SortDisagrees", "interp", &Tlc::Refused);
+    let v = assert_tlc("SortDisagrees", "auto", &Tlc::Stopped("runner"));
     assert_eq!(v["tier0"]["outcome"], "declined", "{v}");
     assert!(v["violation"].is_null(), "{v}");
     assert!(v["trace"].is_null(), "rejected trace leaked: {v}");

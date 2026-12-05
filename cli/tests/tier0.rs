@@ -1219,10 +1219,10 @@ fn tier0_gives_tlcs_verdict_trace_and_totals_on_the_r12_repros() {
         "{v}"
     );
 
-    // `0 \notin {1, TRUE}` is TLC's error (exit 75): tier 0 alone reports it, and a cold check
-    // whose compiled pipeline passes it stops rather than pass
+    // `0 \notin {1, TRUE}` is TLC's error (exit 75), as TLC compares 0 with 1 and then TRUE:
+    // tier 0 raises it, and a cold check hands it to the compiled pipeline, which agrees
     let s = format!("{SPECS}/TypedSetTail.tla");
-    for (backend, code, kind) in [("interp", 75, None), ("auto", 1, Some("runner"))] {
+    for backend in ["interp", "auto"] {
         let out = tier0(&[
             "check",
             &s,
@@ -1235,10 +1235,9 @@ fn tier0_gives_tlcs_verdict_trace_and_totals_on_the_r12_repros() {
         .output()
         .expect("run warpspec");
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(code), "{backend}: {v}");
-        if let Some(kind) = kind {
-            assert_eq!(v["error"]["kind"], kind, "{backend}: {v}");
-        }
+        assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{backend}: {v}");
+        assert_eq!(v["trace"][0]["vars"]["x"], 0, "{backend}: {v}");
     }
 }
 
@@ -1558,10 +1557,11 @@ fn let_assignment_targets_agree_with_tlc_across_cold_promoted_and_warm_paths() {
 
 #[test]
 fn engine_disagreement_clears_the_rejected_compiled_trace_in_json_and_text() {
-    // RejectedTrace fails Inv on the initial state x = 0 in TLC and tier 0 (exit 75), while
-    // the compiled pipeline reports a violation x = 0 -> x = 1; cold auto rejects that
-    // compiled verdict and must publish no rejected counterexample in JSON or text output
-    let spec = "interp/tests/specs/RejectedTrace.tla";
+    // TLC stops sorting SortDisagrees's {x, s} on the initial state (exit 75), which tier 0
+    // declines, while the compiled pipeline reports a violation of Inv there; cold auto
+    // rejects that compiled verdict and must publish no rejected counterexample in JSON or
+    // text output. Once the compiled tier raises TLC's error, this needs another such spec
+    let spec = "interp/tests/specs/SortDisagrees.tla";
     let interp = tier0(&[
         "check",
         spec,
@@ -1574,8 +1574,8 @@ fn engine_disagreement_clears_the_rejected_compiled_trace_in_json_and_text() {
     .output()
     .expect("run warpspec interp");
     let iv = json(&interp);
-    assert_eq!(interp.status.code(), Some(75), "{iv}");
-    assert_eq!(outcome(&iv), "checked", "{iv}");
+    assert_eq!(interp.status.code(), Some(1), "{iv}");
+    assert_eq!(iv["error"]["kind"], "generation", "{iv}");
 
     let auto_json = tier0(&[
         "check",
@@ -1722,4 +1722,71 @@ fn a_search_past_the_memory_it_may_hold_stops_with_a_report() {
     assert_eq!(outcome(&v), "refused", "{v}");
     let reason = v["tier0"]["reason"].as_str().expect("a reason");
     assert!(reason.contains("near its limit of 1536 MiB"), "{v}");
+}
+
+/// Tier 0 raises an interval TLC cannot size, an unset or negative `TLCGet` register and an
+/// `Assert` of a non-Boolean value as TLC does: its exit code (75 for the first three, as TLC
+/// raises them as runtime exceptions, 14 for the assertion), its message, and its totals
+/// where it stopped, with or without a trace
+#[test]
+fn tier0_raises_tlcs_value_errors_with_tlcs_exit_and_message() {
+    const SIZE: &str =
+        "Size of interval value exceeds the maximum representable size (32bits): 0..2147483647.";
+    let cases: &[(&str, i32, &str)] = &[
+        ("OversizeEq", 75, SIZE),
+        ("OversizeNeq", 75, SIZE),
+        ("GetUnset", 75, "TLCGet(0) was undefined."),
+        (
+            "GetNegative",
+            75,
+            "The argument of TLCGet should be a nonnegative integer, but instead it is:\n-1",
+        ),
+        (
+            "BadAssert",
+            14,
+            "The first argument of Assert evaluated to FALSE; the second argument was:\n\"bad\"",
+        ),
+    ];
+    for &(module, code, message) in cases {
+        for traced in [true, false] {
+            let s = format!("interp/tests/specs/{module}.tla");
+            let mut args = vec![
+                "check",
+                &s,
+                "--cpu",
+                "--no-cache",
+                "--json",
+                "--cpu-backend",
+                "interp",
+            ];
+            if !traced {
+                args.push("--no-trace");
+            }
+            let out = tier0(&args).output().expect("run warpspec");
+            let v = json(&out);
+            let at = format!("{module} traced {traced}: {v}");
+            assert_eq!(out.status.code(), Some(code), "{at}");
+            let notes: Vec<&str> = v["notes"]
+                .as_array()
+                .expect("notes")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert!(
+                notes.contains(&format!("TLC's error: {message}").as_str()),
+                "{at}"
+            );
+            let b = &v["stopped_bfs"];
+            let n = |k: &str| b[k].as_u64();
+            assert_eq!(
+                (n("generated"), n("distinct"), n("queue"), n("depth")),
+                (Some(1), Some(1), Some(0), Some(1)),
+                "{at}"
+            );
+            match traced {
+                true => assert_eq!(v["trace"][0]["vars"], serde_json::json!({"x": 0}), "{at}"),
+                false => assert!(v["trace"].is_null(), "{at}"),
+            }
+        }
+    }
 }

@@ -70,6 +70,12 @@
 - Under a `VIEW`, a liveness check stops with an error when any fair accepting component, not only the one it reports, has a step whose concrete replay TLC can fail on, or when multiple incomparable fair accepting components make TLC's counterexample depend on its fingerprint order.
 - `Init`, and an action's `x' \in S` over a set of records, functions, tuples or subsets, take strings in TLC's order too. `Init == x \in {"zz", "aa"}` under a `VIEW` every state shares kept `"aa"` and could pass a property TLC finds violated on `"zz"`; without a `VIEW` the first trace could differ from TLC's.
 - Under a `VIEW`, a liveness check also stops with an error when some shortest stem into the reported component, which TLC may replay in place of the reported one depending on its fingerprint order, reaches a concrete state with no step to the stem's next view, where TLC fails with "Failed to recover the next state from its fingerprint".
+- Comparing an interval of more than 2^31 - 1 members, as `(0..2147483647) = (0..2147483647)`, is TLC's evaluation error (exit 75) instead of a pass; the generator, which folds such a comparison while it compiles, refuses it and tier 0 checks it.
+- In tier 0, `TLCGet` of an unset or negative register exits 75 with TLC's message, as the compiled tiers do, instead of 255, and `Assert` of a value other than TRUE, such as `Assert(1, "bad")`, fails as an assertion (exit 14), as TLC does, on every CPU backend.
+- `x \in S` for a set enumeration of several kinds, such as `S == {1, "a"}`, written there or named by a definition, a LET or an argument, tests the members in the order written, as TLC does: `1 \in S` holds on every backend, and `"a" \in S` and `<<"a">> \in {<<1>>}` are TLC's error (exit 75) instead of a pass.
+- The compiled tiers test a set enumeration whose members read the state in the order written too, so `x \notin {1, s}` for a string `s`, `x \notin {s, "c"}` and `<<x>> \notin {<<1>>, <<s>>}` are TLC's error (exit 75) instead of a pass or a violation.
+- A cfg constant holding a set TLC cannot sort, such as `P = {1_x, 2_x}` of two differently typed model values, is refused, as TLC stops on it at startup (exit 255) even where the spec never reads it; the compiled tiers once checked the spec.
+- `warpspec tlc` closes an action property's violation with the states tier 0 left on the queue, and a cold check whose error tier 0 handed to the compiled tier with TLC's totals at the failure.
 
 ## [0.2.1] - 2026-12-03
 

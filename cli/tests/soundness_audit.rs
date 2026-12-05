@@ -74,6 +74,12 @@ mod observed_sizes;
 #[path = "soundness_audit/membership_kinds.rs"]
 mod membership_kinds;
 
+#[path = "soundness_audit/interval_sizes.rs"]
+mod interval_sizes;
+
+#[path = "soundness_audit/tlc_module_errors.rs"]
+mod tlc_module_errors;
+
 #[path = "soundness_audit/domain_forms.rs"]
 mod domain_forms;
 

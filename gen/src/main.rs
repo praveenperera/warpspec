@@ -1827,6 +1827,27 @@ fn check_constants(
     Ok(())
 }
 
+/// Refuses a cfg constant holding a set TLC cannot sort, such as `{1_x, 2_x}`: TLC normalizes
+/// every cfg value before it evaluates anything, so it stops there, used or not, while the
+/// search would go on from values TLC never reaches
+fn refuse_unsortable_cfg_sets(g: &Gen, cfg: &cfg::Base) -> Result<()> {
+    fn stops(c: &CV, ord: &stage::TlcOrder) -> bool {
+        match c {
+            CV::Set(xs) => xs.iter().any(|x| stops(x, ord)) || stage::sort_stops(xs, ord),
+            CV::Tup(xs) => xs.iter().any(|x| stops(x, ord)),
+            _ => false,
+        }
+    }
+    for (n, v) in &cfg.constants {
+        if stops(&cfg_cv(v), &g.order) {
+            bail!(
+                "the cfg's value of {n}, {v}, holds a set TLC cannot sort, which stops TLC at startup"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn cfg_cv(v: &cfg::Value) -> CV {
     match v {
         cfg::Value::Int(i) => CV::Int(i64::from(*i)),
@@ -2943,6 +2964,7 @@ fn compile_staged(
         ));
     }
     check_cfg_names(&g, &cfg, &cfg_hidden)?;
+    refuse_unsortable_cfg_sets(&g, &cfg)?;
     // the cfg names the root module's scope: its constants and those of the modules it
     // extends, not those only a named instance declares
     let root_constants: HashSet<&str> = modules
@@ -8362,12 +8384,13 @@ mod tests {
                 cfg.replace("{p1, p2}", "{a_1, a_2}"),
                 None,
             ),
-            // TLC types a model value by its first character whatever that is
+            // TLC types a model value by its first character whatever that is, so it cannot
+            // sort {1_x, 2_x} and stops on the cfg's value before it evaluates anything
             (
                 "vardigit",
                 main("", "m # (CHOOSE p \\in P : TRUE)"),
                 cfg.replace("{p1, p2}", "{1_x, 2_x}"),
-                None,
+                Some("holds a set TLC cannot sort"),
             ),
             // TLC: tests "val" \in Nat, its error, before it reaches the names x and z
             (

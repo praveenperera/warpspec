@@ -2230,6 +2230,38 @@ fn nowarning_walks_next_after_every_variable_is_assigned() {
     }
 }
 
+/// A cold `warpspec tlc` on the default backend hands an evaluation error tier 0 met to the
+/// compiled pipeline, and where the two agree closes with tier 0's totals at the failure,
+/// which are TLC's, rather than the compiled search's snapshot from before the failing level
+#[test]
+fn a_handed_on_error_closes_with_tier0s_totals() {
+    for (module, code) in [("GetUnset", 75), ("BadAssert", 14)] {
+        let cache = tempfile::tempdir().expect("a cache directory");
+        let spec = format!("interp/tests/specs/{module}");
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["tlc", "-workers", "1", &spec])
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_CACHE_DIR", cache.path())
+            .env("WARPSPEC_NO_GPU", "1")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec tlc");
+        let text = stdout(&out);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{module}: {text}{err}");
+        assert!(
+            err.contains("tier 0 declined: it met an evaluation error"),
+            "{module}: {err}"
+        );
+        assert!(
+            text.contains("1 states generated, 1 distinct states found, 0 states left on queue."),
+            "{module}: {text}"
+        );
+    }
+}
+
 /// `tlc(args)` checked by the tier-0 interpreter alone
 fn tlc_interp(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
@@ -2302,6 +2334,16 @@ fn tier0_closes_a_failure_with_tlcs_totals_where_it_stopped() {
             )),
         ),
         ("InitViol", 12, None, None),
+        // an action property's violation leaves the rest of its level on the queue
+        (
+            "QueueAction",
+            13,
+            Some((2190, "1 distinct state generated")),
+            Some((
+                "4 states generated, 3 distinct states found, 1 states left on queue.",
+                "The depth of the complete state graph search is 2.",
+            )),
+        ),
     ];
     for &(module, code, init, closing) in cases {
         let spec = format!("interp/tests/specs/{module}");

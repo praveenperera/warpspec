@@ -912,6 +912,18 @@ pub(crate) fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             Ordering::Equal => cmp_list(x, y, budget),
             o => Ok(o),
         },
+        // TLC's IntervalValue.compareTo sizes both intervals, which stops it past 2^31 - 1
+        // members, then orders them by size and then by their lower bounds, empty ones equal
+        (Value::Lazy(x), Value::Lazy(y))
+            if let (Lazy::Interval(lo, _), Lazy::Interval(c, _)) = (&**x, &**y) =>
+        {
+            let (n, m) = (tlc_size(a, budget)?, tlc_size(b, budget)?);
+            Ok(match n.cmp(&m) {
+                Ordering::Equal if n == 0 => Ordering::Equal,
+                Ordering::Equal => lo.cmp(c),
+                o => o,
+            })
+        }
         (Value::Lazy(_), _) | (_, Value::Lazy(_)) if a.is_set() && b.is_set() => {
             let (x, y) = (a.members(budget)?, b.members(budget)?);
             match x.len().cmp(&y.len()) {
@@ -1102,6 +1114,24 @@ pub(crate) fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
 
 /// Equality of two sets, one of them lazy
 fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
+    // TLC's IntervalValue.equals takes its own size first, which stops it past 2^31 - 1
+    // members whatever the other set is, and answers another interval by its bounds, sizing
+    // that one only when its own is empty: `(0..5) = (0..2147483647)` is FALSE while the
+    // reverse stops TLC
+    if let Value::Lazy(x) = a
+        && let Lazy::Interval(lo, hi) = **x
+    {
+        let n = tlc_size(a, budget)?;
+        if let Value::Lazy(y) = b
+            && let Lazy::Interval(c, d) = **y
+        {
+            return Ok(if n == 0 {
+                tlc_size(b, budget)? == 0
+            } else {
+                (lo, hi) == (c, d)
+            });
+        }
+    }
     let unlisted = |v: &Value| match v {
         Value::Lazy(l) => is_unlisted(l),
         _ => false,

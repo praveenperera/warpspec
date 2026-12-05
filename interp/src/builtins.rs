@@ -431,19 +431,28 @@ impl<'p> Machine<'p> {
                 Ok(Value::TRUE)
             }
             Bi::Assert => {
-                // TLC's Assert is Java's, which gets both arguments evaluated, in order
+                // TLC's Assert is Java's, which gets both arguments evaluated, in order, and
+                // holds only on TRUE: any other value, a non-Boolean one included, fails it
                 let (holds, msg) = (ev(0)?, ev(1)?);
-                if holds.as_bool()? {
+                if matches!(holds, Value::Bool(true)) {
                     return Ok(Value::TRUE);
                 }
                 Err(Fault::Assert(format!(
                     "The first argument of Assert evaluated to FALSE; the second argument was:\n{msg}"
                 )))
             }
+            // TLC raises both errors from its TLCGetEval override, which reach it as a runtime
+            // exception (exit 75 in Next) rather than a module EvalException
             Bi::TlcGet => match ev(0)? {
-                Value::Int(i) => self.regs.borrow().get(&i).cloned().ok_or_else(|| {
-                    Fault::module(format!("TLCGet({i}) reads a register TLCSet never set"))
-                }),
+                Value::Int(i) if i < 0 => Err(Fault::eval(format!(
+                    "The argument of TLCGet should be a nonnegative integer, but instead it is:\n{i}"
+                ))),
+                Value::Int(i) => self
+                    .regs
+                    .borrow()
+                    .get(&i)
+                    .cloned()
+                    .ok_or_else(|| Fault::eval(format!("TLCGet({i}) was undefined."))),
                 // primed, it is the level of the successor, one more than the state's, except
                 // inside ENABLED where TLC evaluates TLCGet("level")' at the current state's level
                 Value::Str(s) if s.as_str() == "level" => int(

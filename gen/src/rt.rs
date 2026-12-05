@@ -489,7 +489,7 @@ impl<'a> Gen<'a> {
         if !cx.when.runs() {
             return match self.rt.regs.borrow().get(&i) {
                 Some(&v) => Ok(V::C(CV::Int(v))),
-                None => Err(eval_error(format!("TLCGet({i}) was undefined"))),
+                None => Err(eval_error(format!("TLCGet({i}) was undefined."))),
             };
         }
         self.rt.note("TLCGet(i)");
