@@ -82,3 +82,75 @@ fn a_simulated_constraint_error_is_refused() {
         }
     }
 }
+
+/// TLC (2026.11.28) under `-simulate num=2 -depth 4 -seed 1`:
+/// - `SimInitialProperty` skips initial-state `PROPERTY InitProp` (`x = 1`) and exits 0;
+/// - `SimRank` checks successors in generation order (`x = 1`, then `x = 2`) and exits 12 on
+///   `Second` (`x = 0, 1`), rather than ranking `First` (`x = 2`) above it by invariant index
+#[test]
+fn simulation_skips_initial_property_and_checks_successors_in_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let init_prop = "---- MODULE SimInitialProperty ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+InitProp == x = 1
+====
+";
+    write_spec(
+        d,
+        "SimInitialProperty",
+        init_prop,
+        "INIT Init\nNEXT Next\nPROPERTY InitProp\n",
+    );
+    let sim_rank = "---- MODULE SimRank ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' \\in 1..2
+First == x # 2
+Second == x # 1
+====
+";
+    write_spec(
+        d,
+        "SimRank",
+        sim_rank,
+        "INIT Init\nNEXT Next\nINVARIANTS First Second\n",
+    );
+    for b in BACKENDS {
+        let (code, text) = tlc(
+            d,
+            b,
+            &[
+                "-simulate",
+                "num=2",
+                "-depth",
+                "4",
+                "-seed",
+                "1",
+                "SimInitialProperty",
+            ],
+        );
+        assert_eq!(code, Some(0), "SimInitialProperty {b}: {text}");
+        assert!(
+            !text.contains("InitProp is violated"),
+            "SimInitialProperty {b}: {text}"
+        );
+
+        let (code, text) = tlc(
+            d,
+            b,
+            &["-simulate", "num=2", "-depth", "4", "-seed", "1", "SimRank"],
+        );
+        assert_eq!(code, Some(12), "SimRank {b}: {text}");
+        assert!(
+            text.contains("Error: Invariant Second is violated.")
+                && text.contains("x = 1")
+                && !text.contains("Error: Invariant First is violated."),
+            "SimRank {b}: {text}"
+        );
+    }
+}

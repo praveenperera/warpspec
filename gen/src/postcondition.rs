@@ -37,6 +37,7 @@ use std::rc::Rc;
 use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 use warpspec_syntax::lower::{Ast, Def, Module};
+use warpspec_syntax::resolved::Level;
 
 use crate::const_eval::{self, Finished, FrameKind};
 use crate::cv::{CV, EVAL_ERROR};
@@ -66,6 +67,34 @@ impl Outcome {
             Self::Refused(m) => ("refused", Some(m.as_str())),
         }
     }
+}
+
+/// Whether TLC replaced cfg `POSTCONDITION name` by a constant Value at startup, which
+/// `SpecProcessor.getPostConditionSpec()` rejects before evaluating any postcondition or
+/// `-dumpTrace` file (numeral and string literals stay definitions in TLC, as do operators
+/// reaching `TLCGet`, `TLCSet`, `CounterExample`, or failing checks)
+fn is_constant_postcondition(g: &stage::Gen, levels: &HashMap<String, Level>, name: &str) -> bool {
+    let op = g.subst.get(name).map_or(name, String::as_str);
+    if g.consts.contains_key(op) {
+        return true;
+    }
+    if op != name || levels.get(op) != Some(&Level::Constant) {
+        return false;
+    }
+    let Some(d) = g.defs.get(op) else {
+        return false;
+    };
+    if !d.params.is_empty() || matches!(d.body, Ast::Num(_) | Ast::Str(_)) {
+        return false;
+    }
+    if crate::reach(op, g, &mut HashMap::new()).1 {
+        return false;
+    }
+    let mut cx = Cx::default();
+    matches!(
+        g.ev(&mut cx, &None, &Ast::Ident(op.to_string())),
+        Ok(V::C(c)) if !stage::Gen::unnormalizable(&c)
+    ) && cx.checks.is_empty()
 }
 
 /// Puts `g` where TLC was once its startup finished, for what is evaluated over a finished
@@ -160,6 +189,15 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         }
     }
     replay_startup(&mut g, &modules, &option_scopes, &mut opt_gens, &req)?;
+    // TLC's `SpecProcessor.getPostConditionSpec()` rejects any cfg POSTCONDITION whose entry
+    // in the symbol table was replaced by a constant Value at startup, before running any
+    // `-postCondition`, `-dumpTrace`, `_POSSIBLE` check, or cfg `POSTCONDITION`; check this
+    // before `set_finished` so `CounterExample` is not yet in scope
+    let constant_post = cfg
+        .postconditions
+        .iter()
+        .find(|n| is_constant_postcondition(&g, &levels, n))
+        .cloned();
     let models = alias::model_values(&g);
     let next = cfg.next.as_deref().unwrap_or("Next");
     let at = |modules: &[Module], op: &str| {
@@ -219,6 +257,19 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             stopped = true;
         }
         Some(possible::Replay::Clean(_)) | None => {}
+    }
+    if !stopped && let Some(name) = constant_post {
+        let op = substituted(&g.subst, &name)?;
+        let at = location(&modules, op)
+            .map_or_else(|| name.clone(), |(m, r)| format!("{r} of module {m}"));
+        results.push(json!({
+            "kind": "postcondition",
+            "name": name,
+            "location": at,
+            "outcome": "constant",
+            "message": format!("The post condition {name} cannot be a constant."),
+        }));
+        stopped = true;
     }
     // TLC's command line's postconditions come first, its -dumpTrace files written among
     // them where the command line names them

@@ -89,7 +89,11 @@ fn every_kind_of_report_matches_the_schema() {
 
     let deadlock = check(
         &v,
-        &[dead, "cli/tests/specs/ContinueDeadlock.cfg", "--cpu"],
+        &[
+            "cli/tests/specs/tlc/Counter.tla",
+            "cli/tests/specs/tlc/CounterDeadlock.cfg",
+            "--cpu",
+        ],
         11,
         "deadlock",
     );

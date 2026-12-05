@@ -17,7 +17,7 @@ use crate::generator::{
 };
 use crate::nvrtc_install;
 use crate::outcome::{
-    CheckStage, Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, Verdict,
+    CheckStage, Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, StopTotals, Verdict,
     parse_runner,
 };
 use crate::report::{CacheInfo, Draft, Mode, Report, Simulation};
@@ -429,6 +429,7 @@ pub fn run(mut opts: CheckOptions) -> Report {
         // an invariant that fails to evaluate on an initial state stops TLC as it computes
         // them, which the `_POSSIBLE` replay orders against them
         initial_invariant_error(&mut draft, &mut verdict);
+        resolve_unknown_stop(&mut draft, &mut verdict);
         let mut trace_output = opts.trace_output.clone();
         // the counterexample files not yet written, which TLC writes among the command
         // line's POSTCONDITIONs
@@ -476,13 +477,14 @@ pub fn run(mut opts: CheckOptions) -> Report {
             draft.lasso_trace = None;
             draft.trace_text = None;
         }
-        // a trace the check hides is dumped nowhere either, nor one TLC failed printing,
-        // before the postconditions that write -dumpTrace's files
-        let pending = match hide_trace || draft.rebuild.is_some() {
-            true => Vec::new(),
-            false => pending
-                .unwrap_or_else(|| trace_output.render(&opts.generator.libs, &draft, &verdict)),
-        };
+        // a trace the check hides is dumped nowhere either, nor one TLC failed printing or a
+        // refused stop, before the postconditions that write -dumpTrace's files
+        let pending =
+            match hide_trace || draft.rebuild.is_some() || matches!(verdict, Verdict::Stopped(_)) {
+                true => Vec::new(),
+                false => pending
+                    .unwrap_or_else(|| trace_output.render(&opts.generator.libs, &draft, &verdict)),
+            };
         trace_output.apply(&pending, opts.simulate.is_some(), &mut draft, &mut verdict);
         if let Some(why) = &log.refused {
             note_to(
@@ -552,6 +554,42 @@ fn unsettled_level(opts: &CheckOptions, draft: &mut Draft, verdict: &mut Verdict
     );
 }
 
+/// Refuses a breadth-first stop when warpspec cannot match TLC's stop or give TLC's totals at
+/// it, before trace formatting, trace dumps, or postconditions run on a verdict TLC does not
+/// make
+fn resolve_unknown_stop(draft: &mut Draft, verdict: &mut Verdict) {
+    let Some(StopTotals::Unknown(why)) = &draft.stopped_bfs else {
+        return;
+    };
+    let action_prop = matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "action");
+    if (verdict.stats().is_some() && !action_prop)
+        || draft.mode != Mode::Exhaustive
+        || matches!(
+            verdict,
+            Verdict::Stopped(_) | Verdict::Error(EvalError::EncodingOverflow(_))
+        )
+    {
+        return;
+    }
+    let found = crate::report::describe(verdict);
+    let found = found.strip_prefix("Error: ").unwrap_or(&found);
+    let message = format!(
+        "{}, but warpspec cannot give TLC's totals where its search stopped: {why}",
+        found.trim_end_matches('.')
+    );
+    draft.trace = None;
+    draft.lasso_trace = None;
+    draft.trace_text = None;
+    draft.trace_bare_end = false;
+    draft.rebuild = None;
+    draft.view_error = None;
+    draft.alias = None;
+    draft.postcondition = None;
+    draft.stopped_bfs = None;
+    draft.trace_dumps.clear();
+    *verdict = Stop::new(StopKind::Runner, message).into();
+}
+
 /// Settings the post-search generator passes read from `run`
 struct AfterContext<'a> {
     opts: &'a CheckOptions,
@@ -571,6 +609,9 @@ fn after_search(
     draft: &mut Draft,
     verdict: &mut Verdict,
 ) -> Result<(), Stop> {
+    if matches!(verdict, Verdict::Stopped(_)) {
+        return Ok(());
+    }
     let opts = ctx.opts;
     let log = opts.diagnostics.possible_log.as_deref();
     // every backend's trace is in the draft by now, so one pass explains them all, over the
@@ -585,6 +626,10 @@ fn after_search(
     };
     if !ctx.unsettled && opts.generator.ints == Ints::Tlc {
         crate::explain::apply(check, draft, verdict)?;
+    }
+    resolve_unknown_stop(draft, verdict);
+    if matches!(verdict, Verdict::Stopped(_)) {
+        return Ok(());
     }
     if raised.is_some() {
         // TLC's simulator checks each successor's INVARIANTs, and the `[][A]_v` conjuncts of

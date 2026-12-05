@@ -568,3 +568,264 @@ fn a_depth_first_search_checks_no_postcondition() {
         );
     }
 }
+
+/// TLC (2026.11.28): external `-postCondition` module startup prints run before the root
+/// module's startup prints (both in BFS and under `-dfid`, even when the named operator is
+/// missing under `-dfid`)
+#[test]
+fn external_postcondition_startup_order_and_dfid_effects() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    crate::support::write_module(
+        d,
+        "MainPrint",
+        "EXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nStartup == PrintT(\"main startup\")",
+    );
+    std::fs::write(d.join("MainPrint.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    crate::support::write_module(
+        d,
+        "ExternalPrint",
+        "EXTENDS TLC\nFirst == PrintT(\"external startup\")",
+    );
+    for b in BACKENDS {
+        let bfs_log = d.join(format!("bfs-{b}.log"));
+        let _ = std::fs::remove_file(&bfs_log);
+        let (code, text) = crate::support::tlc(
+            d,
+            b,
+            &[
+                "-postCondition",
+                "ExternalPrint!First",
+                "-userFile",
+                arg(&bfs_log),
+                "MainPrint",
+            ],
+        );
+        assert_eq!(code, Some(0), "{b} BFS: {text}");
+        let lines: Vec<String> = std::fs::read_to_string(&bfs_log)
+            .expect("bfs log")
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "\"external startup\"",
+                "\"main startup\"",
+                "\"external startup\""
+            ],
+            "{b} BFS user.log"
+        );
+
+        let dfid_log = d.join(format!("dfid-{b}.log"));
+        let _ = std::fs::remove_file(&dfid_log);
+        let (code, text) = crate::support::tlc(
+            d,
+            b,
+            &[
+                "-dfid",
+                "4",
+                "-postCondition",
+                "ExternalPrint!Missing",
+                "-userFile",
+                arg(&dfid_log),
+                "MainPrint",
+            ],
+        );
+        assert_eq!(code, Some(0), "{b} DFID: {text}");
+        let lines: Vec<String> = std::fs::read_to_string(&dfid_log)
+            .expect("dfid log")
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            lines,
+            ["\"external startup\"", "\"main startup\""],
+            "{b} DFID user.log"
+        );
+    }
+}
+
+/// TLC (2026.11.28): rejecting a constant `_POSSIBLE` preserves earlier startup prints in
+/// `-userFile` and exits 151
+#[test]
+fn constant_possible_refusal_preserves_startup_prints() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    crate::support::write_module(
+        d,
+        "PossibleConstantEffect",
+        "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nWitness == Print(\"constant possible\", TRUE)",
+    );
+    std::fs::write(
+        d.join("PossibleConstantEffect.cfg"),
+        "INIT Init\nNEXT Next\n_POSSIBLE Witness\n",
+    )
+    .unwrap();
+    for b in BACKENDS {
+        let log = d.join(format!("poss-{b}.log"));
+        let _ = std::fs::remove_file(&log);
+        let (code, text) =
+            crate::support::tlc(d, b, &["-userFile", arg(&log), "PossibleConstantEffect"]);
+        assert_eq!(code, Some(151), "{b}: {text}");
+        assert!(
+            text.contains("The possible Witness cannot be a constant."),
+            "{b}: {text}"
+        );
+        let content = std::fs::read_to_string(&log).expect("user.log");
+        assert!(
+            content.contains("\"constant possible\"  TRUE"),
+            "{b} user.log: {content:?}"
+        );
+    }
+}
+
+/// TLC (2026.11.28): `-dfid` classifies a CONSTRAINT `Assert(FALSE, ...)` as an unexpected
+/// exception (exit 255) with trace `x = 0, 1` and 1 distinct state, not a Next exit 14
+#[test]
+fn dfid_constraint_fault_exits_255_and_names_constraint() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    crate::support::write_module(
+        d,
+        "DfidError",
+        "EXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nKeep == IF x = 1 THEN Assert(FALSE, \"constraint fault\") ELSE TRUE",
+    );
+    std::fs::write(
+        d.join("DfidError.cfg"),
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\n",
+    )
+    .unwrap();
+    for b in BACKENDS {
+        let (code, text) = crate::support::tlc(d, b, &["-dfid", "4", "DfidError"]);
+        assert_eq!(code, Some(255), "{b}: {text}");
+        assert!(
+            text.contains("TLC threw an unexpected exception.")
+                && text.contains("CONSTRAINT")
+                && text.contains("x = 0")
+                && text.contains("x = 1")
+                && text.contains("1 distinct states found."),
+            "{b}: {text}"
+        );
+    }
+}
+
+/// TLC (2026.11.28): a constant cfg `POSTCONDITION` (`Post == FALSE` or `Post == Print(...,
+/// FALSE)`) is rejected by `getPostConditionSpec()` before `-dumpTrace` or `-postCondition`
+/// run: after a BFS violation it leaves `trace.json` absent and keeps exit 12 without printing
+/// `Postcondition ... is false`; after a clean BFS run it exits 255; under `-simulate` it
+/// exits 151
+#[test]
+fn constant_cfg_postcondition_skips_dumps_and_matches_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    crate::support::write_module(
+        d,
+        "PostLiteral",
+        "EXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nSafe == x = 0\nPost == FALSE",
+    );
+    std::fs::write(
+        d.join("PostLiteral.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Safe\nPOSTCONDITION Post\n",
+    )
+    .unwrap();
+    crate::support::write_module(
+        d,
+        "PostFalse",
+        "EXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nSafe == x = 0\nPost == Print(\"finalizer\", FALSE)",
+    );
+    std::fs::write(
+        d.join("PostFalse.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Safe\nPOSTCONDITION Post\n",
+    )
+    .unwrap();
+    crate::support::write_module(
+        d,
+        "PostFalseOk",
+        "EXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nSafe == x \\in 0..1\nPost == FALSE",
+    );
+    std::fs::write(
+        d.join("PostFalseOk.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Safe\nPOSTCONDITION Post\n",
+    )
+    .unwrap();
+    for b in BACKENDS {
+        let dump = d.join(format!("post-lit-{b}.json"));
+        let _ = std::fs::remove_file(&dump);
+        let (code, text) =
+            crate::support::tlc(d, b, &["-dumpTrace", "json", arg(&dump), "PostLiteral"]);
+        assert_eq!(code, Some(12), "{b} PostLiteral: {text}");
+        assert!(
+            text.contains("Invariant Safe is violated.")
+                && text.contains(
+                    "2 states generated, 2 distinct states found, 0 states left on queue."
+                )
+                && !text.contains("Postcondition Post")
+                && !text.contains("CounterExample written"),
+            "{b} PostLiteral: {text}"
+        );
+        assert!(
+            !dump.exists(),
+            "{b} PostLiteral: trace.json should not exist"
+        );
+
+        let dump2 = d.join(format!("post-false-{b}.json"));
+        let log2 = d.join(format!("post-false-{b}.log"));
+        let _ = std::fs::remove_file(&dump2);
+        let _ = std::fs::remove_file(&log2);
+        let (code, text) = crate::support::tlc(
+            d,
+            b,
+            &[
+                "-dumpTrace",
+                "json",
+                arg(&dump2),
+                "-userFile",
+                arg(&log2),
+                "PostFalse",
+            ],
+        );
+        assert_eq!(code, Some(12), "{b} PostFalse: {text}");
+        assert!(
+            text.contains("Invariant Safe is violated.")
+                && !text.contains("Postcondition Post")
+                && !text.contains("CounterExample written"),
+            "{b} PostFalse: {text}"
+        );
+        assert!(
+            !dump2.exists(),
+            "{b} PostFalse: trace.json should not exist"
+        );
+        let log_text = std::fs::read_to_string(&log2).expect("post-false user.log");
+        assert!(
+            log_text.contains("\"finalizer\"  FALSE"),
+            "{b} PostFalse user.log: {log_text:?}"
+        );
+
+        let (code, text) = crate::support::tlc(d, b, &["PostFalseOk"]);
+        assert_eq!(code, Some(255), "{b} PostFalseOk BFS: {text}");
+        assert!(
+            text.contains("The post condition Post cannot be a constant."),
+            "{b} PostFalseOk BFS: {text}"
+        );
+
+        let (code, text) = crate::support::tlc(
+            d,
+            b,
+            &[
+                "-simulate",
+                "num=2",
+                "-depth",
+                "3",
+                "-seed",
+                "1",
+                "PostFalseOk",
+            ],
+        );
+        assert_eq!(code, Some(151), "{b} PostFalseOk Sim: {text}");
+        assert!(
+            text.contains("The post condition Post cannot be a constant."),
+            "{b} PostFalseOk Sim: {text}"
+        );
+    }
+}

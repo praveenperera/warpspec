@@ -566,11 +566,13 @@ fn load_option_scopes(
     let spec_names: HashSet<&str> = spec_modules.iter().map(|m| m.name.as_str()).collect();
     let mut scopes: Vec<OptionScope> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
-    for p in &args.postconditions {
-        if spec_names.contains(p.module.as_str())
-            || STANDARD.contains(&p.module.as_str())
-            || !seen.insert(p.module.as_str())
-        {
+    for module in args
+        .postconditions
+        .iter()
+        .map(|p| p.module.as_str())
+        .chain(args.parsed_modules.iter().map(String::as_str))
+    {
+        if spec_names.contains(module) || STANDARD.contains(&module) || !seen.insert(module) {
             continue;
         }
         let mut opt_modules = Vec::new();
@@ -582,7 +584,7 @@ fn load_option_scopes(
         let mut opt_skipped = Vec::new();
         load(
             sources,
-            &p.module,
+            module,
             &mut opt_modules,
             &mut opt_uses,
             &mut opt_skipped,
@@ -595,15 +597,14 @@ fn load_option_scopes(
             .iter()
             .flat_map(|m| &m.defs)
             .any(|d| writes_cdot(&d.body));
-        let shared_clashes =
-            rename_local_clashes(&mut opt_modules, &mut opt_uses, &p.module).shared;
+        let shared_clashes = rename_local_clashes(&mut opt_modules, &mut opt_uses, module).shared;
         let shared_modules = opt_modules
             .iter()
             .filter(|m| spec_names.contains(m.name.as_str()))
             .map(|m| m.name.clone())
             .collect();
         scopes.push(OptionScope {
-            module: p.module.clone(),
+            module: module.to_string(),
             modules: opt_modules,
             uses: opt_uses,
             shared_modules,
@@ -1625,17 +1626,9 @@ fn undefined_in_cfg(section: &str, name: &str) -> color_eyre::Report {
     ))
 }
 
-/// Checks the cfg's `_POSSIBLE` predicates as TLC does while it builds the module that tracks
-/// them (`SpecProcessor.processConfigPossible`): each names an operator without parameters
-/// below temporal level that is no constant, the root module does not declare LOCAL, and none
-/// twice. A state-level one beside an ACTION_CONSTRAINT is refused, as TLC counts it on the
-/// successors the ACTION_CONSTRAINT prunes, which the search that counts them never sees
-fn check_possible(
-    g: &Gen,
-    cfg: &cfg::Base,
-    levels: &HashMap<String, Level>,
-    root_locals: &HashSet<String>,
-) -> Result<()> {
+/// Checks the structural SANY rules on the cfg's `_POSSIBLE` predicates before startup
+/// evaluation runs: no name twice, and none declared LOCAL in the root module
+fn check_possible_syntax(cfg: &cfg::Base, root_locals: &HashSet<String>) -> Result<()> {
     for (i, n) in cfg.possible.iter().enumerate() {
         // TLC generates one definition per name, which SANY rejects as a redefinition, in a
         // module that extends the root one and so does not see its LOCAL definitions
@@ -1654,6 +1647,17 @@ fn check_possible(
                 "names {n}, which the root module defines LOCAL"
             )));
         }
+    }
+    Ok(())
+}
+
+/// Checks the cfg's `_POSSIBLE` predicates after startup constant evaluation, as TLC does in
+/// `SpecProcessor.processConfigPossible` (before ASSUMEs): each names an operator without
+/// parameters below temporal level that is no constant. A state-level one beside an
+/// ACTION_CONSTRAINT is refused, as TLC counts it on the successors the ACTION_CONSTRAINT
+/// prunes, which the search that counts them never sees
+fn check_possible_values(g: &Gen, cfg: &cfg::Base, levels: &HashMap<String, Level>) -> Result<()> {
+    for n in &cfg.possible {
         let op = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
         let def = g.defs.get(op);
         if def.is_some_and(|d| !d.params.is_empty()) {
@@ -1664,7 +1668,8 @@ fn check_possible(
         // TLC replaces each constant definition by its value at startup, then rejects a
         // value; a cfg value is one, while a numeral or string literal stays a definition,
         // as does one whose evaluation fails, and `n <- m` binds n to m's definition, which
-        // that replacement never reaches
+        // that replacement never reaches; evaluating by identifier reuses any startup memo so
+        // earlier prints are neither dropped nor repeated
         let constant = g.consts.contains_key(op)
             || (op == n.as_str()
                 && levels.get(op) == Some(&Level::Constant)
@@ -1673,8 +1678,10 @@ fn check_possible(
                         return false;
                     }
                     let mut cx = Cx::on("s");
-                    matches!(g.ev(&mut cx, &None, &d.body), Ok(V::C(c)) if !Gen::unnormalizable(&c))
-                        && cx.checks.is_empty()
+                    matches!(
+                        g.ev(&mut cx, &None, &Ast::Ident(op.to_string())),
+                        Ok(V::C(c)) if !Gen::unnormalizable(&c)
+                    ) && cx.checks.is_empty()
                 }));
         if constant {
             return Err(config_error(format!(
@@ -1805,6 +1812,35 @@ fn check_constant_checks(
     Ok(())
 }
 
+/// Evaluates startup constant definitions in TLC's order: the spec's extended modules, then
+/// each external `-postCondition` option module (appended to the root module's EXTENDS list in
+/// TLC), then the root module's own definitions
+fn run_startup<'a>(
+    g: &Gen<'a>,
+    modules: &'a [Module],
+    option_scopes: &'a [OptionScope],
+    opt_gens: &mut [Gen<'a>],
+) {
+    let split = modules.len().saturating_sub(1);
+    let (ext_modules, root_modules) = modules.split_at(split);
+    // TLC computes every loaded module's constant definitions before the spec's ASSUMEs, so
+    // what they print, draw, read and write comes first; one it cannot compute is computed at
+    // its use instead
+    g.builtins.set_startup(true);
+    for n in startup_defs(ext_modules, g) {
+        let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.to_string()));
+    }
+    g.builtins.set_startup(false);
+    if !option_scopes.is_empty() {
+        run_option_startup(g, option_scopes, opt_gens);
+    }
+    g.builtins.set_startup(true);
+    for n in startup_defs(root_modules, g) {
+        let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.to_string()));
+    }
+    g.builtins.set_startup(false);
+}
+
 /// Checks the ASSUMEs of the root module and of those it extends, as TLC does before it
 /// computes a state (it skips those of instantiated modules). One that stages to FALSE is
 /// refused with TLC's words; so is one whose evaluation fails as TLC's does. Any other ASSUME
@@ -1817,17 +1853,12 @@ fn check_assumes<'a>(
     option_scopes: &'a [OptionScope],
     opt_gens: &mut [Gen<'a>],
 ) -> Result<()> {
-    // TLC computes every loaded module's constant definitions (both the spec's and any
-    // `-postCondition` option module's) before the spec's ASSUMEs, so what they print, draw,
-    // read and write comes first; one it cannot compute is computed at its use instead
-    g.builtins.set_startup(true);
-    for n in &g.startup {
-        let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
-    }
-    g.builtins.set_startup(false);
-    if !option_scopes.is_empty() {
-        run_option_startup(g, option_scopes, opt_gens);
-    }
+    run_startup(g, modules, option_scopes, opt_gens);
+    check_assumes_only(g, modules)
+}
+
+/// Evaluates each ASSUME of `modules` once startup constant definitions have run
+fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> {
     for m in modules {
         for a in &m.assumes {
             let at = format!("{} of module {}", a.range, m.name);
@@ -3450,7 +3481,7 @@ fn compile_staged(
         ));
     }
     check_cfg_names(&g, &cfg)?;
-    check_possible(&g, &cfg, &levels, &root_locals)?;
+    check_possible_syntax(&cfg, &root_locals)?;
     check_postcondition_ops(&modules, &option_scopes, &args.postconditions)?;
     // the cfg names the root module's scope: its constants and those of the modules it
     // extends, not those only a named instance declares
@@ -3487,7 +3518,9 @@ fn compile_staged(
             og
         })
         .collect();
-    check_assumes(&g, &modules, &option_scopes, &mut opt_gens)?;
+    run_startup(&g, &modules, &option_scopes, &mut opt_gens);
+    check_possible_values(&g, &cfg, &levels)?;
+    check_assumes_only(&g, &modules)?;
     check_substitutes(&g, &cfg.substitutions, &root_constants)?;
     check_constant_checks(&g, &cfg, &levels, &root_constants)?;
     // TLC's registers keep what the ASSUMEs set, so Init and the search start from them

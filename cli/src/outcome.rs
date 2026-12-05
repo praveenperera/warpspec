@@ -120,13 +120,14 @@ pub enum Verdict {
     },
     /// A reachable state has no successor and the cfg checks deadlock
     Deadlock,
-    /// The check found nothing else, but a `POSTCONDITION` is FALSE or failed to evaluate
-    /// after it, or a `_POSSIBLE` predicate was never witnessed, which TLC exits 10 for;
-    /// `message` is TLC's error, the stats the run's
+    /// The check found nothing else, but a `POSTCONDITION` is FALSE, constant, or failed to
+    /// evaluate after it, or a `_POSSIBLE` predicate was never witnessed; TLC exits 10 unless
+    /// `constant`, which exits 255 in BFS; `message` is TLC's error, the stats the run's
     PostconditionFailed {
         kind: AfterKind,
         postcondition: String,
         message: String,
+        constant: bool,
         stats: Option<Stats>,
     },
     /// `--continue` searched every reachable state and found these failures, then checked
@@ -486,6 +487,8 @@ pub enum AfterContinue {
     Held,
     /// One failed, which TLC exits 10 for
     Failed,
+    /// A cfg POSTCONDITION is a constant, which TLC exits 255 for in BFS
+    Constant,
     /// warpspec cannot evaluate one, which TLC would
     Refused,
 }
@@ -626,7 +629,9 @@ impl Verdict {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Passed(_) | Self::Simulated | Self::Built => 0,
-            Self::Error(EvalError::Assumption(_)) | Self::PostconditionFailed { .. } => 10,
+            Self::Error(EvalError::Assumption(_)) => 10,
+            Self::PostconditionFailed { constant: true, .. } => 255,
+            Self::PostconditionFailed { .. } => 10,
             Self::Deadlock => 11,
             Self::Violated { .. } => 12,
             // TLC files a violated initial-state or action property with liveness
@@ -688,6 +693,7 @@ impl Verdict {
                 (Some(f), _) => f.failure.verdict().exit_code(),
                 (None, AfterContinue::Held) => 0,
                 (None, AfterContinue::Failed) => 10,
+                (None, AfterContinue::Constant) => 255,
                 (None, AfterContinue::Refused) => StopKind::Generation.exit_code(),
             },
             v => v.exit_code(),

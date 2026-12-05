@@ -2446,40 +2446,100 @@ pub fn unknown_totals(why: &str) -> Value {
     serde_json::json!({ "stopped_bfs_unknown": why })
 }
 
-/// `res`, with TLC's totals at a stop the plain search reported, which the labeled search
-/// places again. The plain search ranks a level's failures and counts only whole levels, while
-/// the labeled search checks each successor as Next generates it and stops where one-worker
-/// TLC does. The plain search's verdict stays, as every backend's ranks a level's failures
-/// alike; when the labeled search stops on the same cause, its totals there, and any error TLC
-/// raises rebuilding the trace's last step, are TLC's for that verdict. Otherwise the totals
-/// are unknown, never the counts the failing level started from
+/// `res`, with TLC's totals at a stop the plain search or liveness pass reported, which the
+/// labeled search places again. The plain search and liveness pass rank a level's failures and
+/// count only whole levels, while the labeled search checks each successor as Next generates
+/// it and stops where one-worker TLC does. The reported verdict stays, as every backend ranks
+/// a level's failures alike; when the labeled search stops on the same cause, its totals
+/// there, and any error TLC raises rebuilding the trace's last step, are TLC's for that
+/// verdict. Otherwise the totals are unknown, never the counts the failing level started from
+/// or finished with
 fn place_stop<P: Spec>(res: Result<Value>, args: &GenArgs, threads: usize, live: &dyn Fn() -> Result<crate::liveness::LiveSpill>) -> Result<Value> {
-    let mut stop = match res {
-        Err(e) if e.downcast_ref::<Stopped>().is_some_and(|s| s.summary.is_none()) && crate::progress::last_level().is_some() => e.downcast::<Stopped>()?,
-        // a stop before the search counted any level, on an initial state, gives no totals
-        other => return other,
-    };
-    let why = if P::meta().labels_each_copy {
-        // the search runs again with its prints and writes muted, and a model that writes
-        // TLC's registers replays them from the search's start, as a trace's search does
-        let again = crate::progress::quiet(|| exploring_again::<P, _>(threads, |threads| crate::explore::run::<P>(args, threads, &crate::explore::DiagArgs::default(), live)));
-        match again.map_err(|e| e.downcast::<Stopped>()) {
-            Err(Ok(placed)) if placed.cause != stop.cause => "TLC meets another failure first, which warpspec ranks below this one".to_string(),
-            Err(Ok(placed)) if placed.summary.as_ref().is_some_and(|v| v.get("stopped_bfs").is_some()) => {
-                stop.summary = placed.summary;
-                stop.rebuild = placed.rebuild;
-                return Err(Report::new(stop));
-            }
-            Err(Ok(_)) => "the search placing TLC's stop gave no totals at it".to_string(),
-            Err(Err(other)) => format!("the search placing TLC's stop failed: {other:#}"),
-            Ok(_) => "the search placing TLC's stop ran to its end".to_string(),
+    let mut place_args = args.clone();
+    place_args.trace.no_trace = true;
+    match res {
+        Ok(mut out)
+            if out.get("kind").and_then(Value::as_str) == Some("action")
+                && matches!(out.get("status").and_then(Value::as_str), Some("property_violated" | "property_error"))
+                && out.get("stopped_bfs").is_none()
+                && out.get("stopped_bfs_unknown").is_none() =>
+        {
+            let why = if P::meta().labels_each_copy {
+                let again = crate::progress::quiet(|| exploring_again::<P, _>(threads, |threads| crate::explore::run::<P>(&place_args, threads, &crate::explore::DiagArgs::default(), live)));
+                match again.map_err(|e| e.downcast::<Stopped>()) {
+                    Ok(placed)
+                        if placed.get("status") == out.get("status")
+                            && placed.get("kind") == out.get("kind")
+                            && placed.get("property") == out.get("property")
+                            && placed.get("stopped_bfs").is_some() =>
+                    {
+                        out["stopped_bfs"] = placed["stopped_bfs"].clone();
+                        return Ok(out);
+                    }
+                    Ok(placed) if placed.get("stopped_bfs_unknown").and_then(Value::as_str).is_some() => {
+                        placed["stopped_bfs_unknown"].as_str().unwrap_or_default().to_string()
+                    }
+                    Ok(placed)
+                        if placed.get("status") == out.get("status")
+                            && placed.get("kind") == out.get("kind")
+                            && placed.get("property") == out.get("property") =>
+                    {
+                        "the search placing TLC's stop gave no totals at it".to_string()
+                    }
+                    Ok(placed)
+                        if matches!(
+                            placed.get("status").and_then(Value::as_str),
+                            Some("property_violated" | "property_error")
+                        ) =>
+                    {
+                        "TLC meets another failure first, which warpspec ranks below this one".to_string()
+                    }
+                    Ok(_) => "the search placing TLC's stop ran to its end".to_string(),
+                    Err(Ok(_)) => "TLC meets another failure first, which warpspec ranks below this one".to_string(),
+                    Err(Err(other)) => format!("the search placing TLC's stop failed: {other:#}"),
+                }
+            } else {
+                // a model library before ABI version 3 does not report each copy in Next's order
+                "the model library reports no successor's place in Next's order".to_string()
+            };
+            out["stopped_bfs_unknown"] = Value::String(why);
+            Ok(out)
         }
-    } else {
-        // a model library before ABI version 3 does not report each copy in Next's order
-        "the model library reports no successor's place in Next's order".to_string()
-    };
-    stop.summary = Some(unknown_totals(&why));
-    Err(Report::new(stop))
+        Err(e) if e.downcast_ref::<Stopped>().is_some_and(|s| s.summary.is_none()) && crate::progress::last_level().is_some() => {
+            let mut stop = e.downcast::<Stopped>()?;
+            let why = if P::meta().labels_each_copy {
+                // the search runs again with its prints and writes muted, and a model that writes
+                // TLC's registers replays them from the search's start, as a trace's search does
+                let again = crate::progress::quiet(|| exploring_again::<P, _>(threads, |threads| crate::explore::run::<P>(&place_args, threads, &crate::explore::DiagArgs::default(), live)));
+                match again.map_err(|e| e.downcast::<Stopped>()) {
+                    Err(Ok(placed)) if placed.cause != stop.cause => "TLC meets another failure first, which warpspec ranks below this one".to_string(),
+                    Err(Ok(placed)) if placed.summary.as_ref().is_some_and(|v| v.get("stopped_bfs").is_some()) => {
+                        stop.summary = placed.summary;
+                        stop.rebuild = placed.rebuild;
+                        return Err(Report::new(stop));
+                    }
+                    Err(Ok(_)) => "the search placing TLC's stop gave no totals at it".to_string(),
+                    Err(Err(other)) => format!("the search placing TLC's stop failed: {other:#}"),
+                    Ok(placed)
+                        if matches!(
+                            placed.get("status").and_then(Value::as_str),
+                            Some("property_violated" | "property_error")
+                        ) =>
+                    {
+                        "TLC meets another failure first, which warpspec ranks below this one".to_string()
+                    }
+                    Ok(_) => "the search placing TLC's stop ran to its end".to_string(),
+                }
+            } else {
+                // a model library before ABI version 3 does not report each copy in Next's order
+                "the model library reports no successor's place in Next's order".to_string()
+            };
+            stop.summary = Some(unknown_totals(&why));
+            Err(Report::new(stop))
+        }
+        // a stop before the search counted any level, on an initial state, gives no totals
+        other => other,
+    }
 }
 
 /// A liveness model's run with the chosen pass (`--liveness-engine`), or None for a model

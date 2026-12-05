@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use crate::alias::AliasReport;
 use crate::eligibility::Ineligible;
 use crate::outcome::{
-    Diagnostics, EvalError, Failure, Found, IntError, OverflowAt, OverflowSite, Raised, SimRun,
-    Stats, Verdict,
+    CheckStage, Diagnostics, EvalError, Failure, Found, IntError, OverflowAt, OverflowSite, Raised,
+    SimRun, Stats, Verdict,
 };
 use crate::postcondition::PostconditionReport;
 use crate::runner::Simulate;
@@ -262,6 +262,39 @@ impl Draft {
 }
 
 impl Report {
+    /// TLC's exit code for this report, accounting for search mode (DFID exits 255 on
+    /// Next/constraint assertions and constraint errors, and simulation exits 151 on a
+    /// constant cfg POSTCONDITION)
+    pub fn exit_code(&self) -> u8 {
+        if self.draft.mode == Mode::Dfid
+            && matches!(
+                self.verdict,
+                Verdict::Error(
+                    EvalError::Next {
+                        raised: Raised::Assert,
+                        ..
+                    } | EvalError::Next {
+                        stage: CheckStage::Constraint | CheckStage::ActionConstraint,
+                        ..
+                    }
+                )
+            )
+        {
+            return 255;
+        }
+        if self.draft.mode == Mode::Simulate
+            && self
+                .draft
+                .postcondition
+                .as_ref()
+                .and_then(|p| p.constant_error())
+                .is_some()
+        {
+            return 151;
+        }
+        self.verdict.exit_code()
+    }
+
     pub fn to_json(&self) -> Value {
         // a --continue run reports its first failure as the default run reports its only one
         let primary = match &self.verdict {
@@ -386,7 +419,7 @@ impl Report {
             "schema_version": SCHEMA_VERSION,
             "version": env!("CARGO_PKG_VERSION"),
             "result": self.verdict.label(),
-            "exit_code": self.verdict.exit_code(),
+            "exit_code": self.exit_code(),
             "mode": self.draft.mode.name(),
             "spec": path(&self.draft.spec).or_else(|| path(&self.draft.spec_arg)),
             "cfg": path(&self.draft.cfg),
@@ -770,16 +803,34 @@ fn found_line(f: &Found) -> String {
             "A successor overflows the state encoding, or an action fails to evaluate, in"
                 .to_string()
         }
-        Failure::Next { action, raised, .. } => {
+        Failure::Next {
+            action,
+            raised,
+            stage,
+        } => {
             let with = action
                 .as_ref()
                 .map(|a| format!(" with action {a}"))
                 .unwrap_or_default();
-            match raised {
-                Raised::Assert => format!(
+            match (raised, stage) {
+                (Raised::Assert, CheckStage::Next) => format!(
                     "The first argument of Assert evaluated to FALSE computing a successor{with} in"
                 ),
-                Raised::Error => format!("Evaluating a successor{with} failed in"),
+                (Raised::Assert, CheckStage::Constraint) => format!(
+                    "The first argument of Assert evaluated to FALSE evaluating the CONSTRAINT on a successor{with} in"
+                ),
+                (Raised::Assert, CheckStage::ActionConstraint) => format!(
+                    "The first argument of Assert evaluated to FALSE evaluating the ACTION_CONSTRAINT on a successor{with} in"
+                ),
+                (Raised::Error, CheckStage::Next) => {
+                    format!("Evaluating a successor{with} failed in")
+                }
+                (Raised::Error, CheckStage::Constraint) => {
+                    format!("Evaluating the CONSTRAINT on a successor{with} failed in")
+                }
+                (Raised::Error, CheckStage::ActionConstraint) => {
+                    format!("Evaluating the ACTION_CONSTRAINT on a successor{with} failed in")
+                }
             }
         }
         Failure::Deadlock => "Deadlock reached in".to_string(),
@@ -1018,11 +1069,34 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(n))) => format!("Error: Encoding overflow while evaluating invariant {n}."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: None, .. })) => "Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action or the cfg's VIEW failed.".to_string(),
         Verdict::Error(EvalError::InitView) => "Error: Evaluating the cfg's VIEW on an initial state failed.".to_string(),
-        Verdict::Error(EvalError::Next { action, raised, .. }) => {
-            let with = action.as_ref().map(|a| format!(" with action {a}")).unwrap_or_default();
-            match raised {
-                Raised::Assert => format!("Error: The first argument of Assert evaluated to FALSE computing a successor{with}."),
-                Raised::Error => format!("Error: Evaluating Next failed computing a successor{with}."),
+        Verdict::Error(EvalError::Next {
+            action,
+            raised,
+            stage,
+        }) => {
+            let with = action
+                .as_ref()
+                .map(|a| format!(" with action {a}"))
+                .unwrap_or_default();
+            match (raised, stage) {
+                (Raised::Assert, CheckStage::Next) => format!(
+                    "Error: The first argument of Assert evaluated to FALSE computing a successor{with}."
+                ),
+                (Raised::Assert, CheckStage::Constraint) => format!(
+                    "Error: The first argument of Assert evaluated to FALSE evaluating the CONSTRAINT on a successor{with}."
+                ),
+                (Raised::Assert, CheckStage::ActionConstraint) => format!(
+                    "Error: The first argument of Assert evaluated to FALSE evaluating the ACTION_CONSTRAINT on a successor{with}."
+                ),
+                (Raised::Error, CheckStage::Next) => {
+                    format!("Error: Evaluating Next failed computing a successor{with}.")
+                }
+                (Raised::Error, CheckStage::Constraint) => {
+                    format!("Error: Evaluating the CONSTRAINT failed on a successor{with}.")
+                }
+                (Raised::Error, CheckStage::ActionConstraint) => format!(
+                    "Error: Evaluating the ACTION_CONSTRAINT failed on a successor{with}."
+                ),
             }
         }
         Verdict::Error(EvalError::ActionProperty { property, raised }) => match raised {

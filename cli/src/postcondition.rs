@@ -61,6 +61,9 @@ pub enum Holds {
     False,
     /// TLC's evaluation fails too, with this message
     Failed(String),
+    /// A cfg `POSTCONDITION` was replaced by a constant Value at startup, which TLC rejects
+    /// in `getPostConditionSpec()` before running any postcondition or `-dumpTrace`
+    Constant(String),
     /// For a `_POSSIBLE` predicate, TLC's evaluation fails on an initial state with this
     /// message, which stops TLC computing them
     FailedAtInit(String),
@@ -80,7 +83,14 @@ impl Checked {
         let (name, at) = (&self.name, &self.location);
         match (&self.holds, self.kind) {
             // TLC stops its search there, before checking anything after the run
-            (Holds::True | Holds::Refused(_) | Holds::FailedAtInit(_) | Holds::Unknown(_), _)
+            (
+                Holds::True
+                | Holds::Refused(_)
+                | Holds::Constant(_)
+                | Holds::FailedAtInit(_)
+                | Holds::Unknown(_),
+                _,
+            )
             | (Holds::Failed(_), AfterKind::Possible) => None,
             (Holds::False, AfterKind::Possible) => Some(format!(
                 "The _POSSIBLE predicate {name} at {at} was never witnessed.\nOthers may be unwitnessed too; only witnessed predicates appear with a\nnon-zero count in the record printed above.\nSee https://explain.tlapl.us/possible-conditions for additional details."
@@ -113,6 +123,13 @@ impl PostconditionReport {
             (Holds::False | Holds::Failed(_), _) => true,
             _ => false,
         })
+    }
+
+    /// A cfg `POSTCONDITION` TLC rejects as a constant before evaluating any finalizer
+    pub fn constant_error(&self) -> Option<&Checked> {
+        self.checked
+            .iter()
+            .find(|c| matches!(c.holds, Holds::Constant(_)))
     }
 
     /// TLC's error evaluating a `_POSSIBLE` predicate on an initial state, which stops TLC
@@ -175,6 +192,10 @@ impl PostconditionReport {
             out.push(format!("Error: {s}."));
         } else if let Some(e) = self.failed().and_then(Checked::tlc_error) {
             out.push(format!("Error: {e}"));
+        } else if let Some(c) = self.constant_error() {
+            if let Holds::Constant(m) = &c.holds {
+                out.push(format!("Error: {m}"));
+            }
         } else if let Some(r) = self.refusal() {
             out.push(format!("Error: {r}."));
         }
@@ -189,7 +210,7 @@ impl PostconditionReport {
                 let (outcome, message) = match &c.holds {
                     Holds::True => ("true", None),
                     Holds::False => ("false", None),
-                    Holds::Failed(m) => ("failed", Some(m)),
+                    Holds::Failed(m) | Holds::Constant(m) => ("failed", Some(m)),
                     Holds::FailedAtInit(m) => ("failed_at_init", Some(m)),
                     Holds::Refused(m) => ("refused", Some(m)),
                     Holds::Unknown(m) => ("unknown", Some(m)),
@@ -524,12 +545,35 @@ pub fn apply_finalizers(
     } else if let Some(why) = report.stopped_search().or(found_unknown) {
         // TLC would have stopped at that state, before whatever the search went on to find
         stop_before(why, dumps, draft, verdict);
+    } else if let Some(c) = report.constant_error() {
+        let msg = match &c.holds {
+            Holds::Constant(m) => m.clone(),
+            _ => unreachable!("constant_error returns Holds::Constant"),
+        };
+        if draft.mode == Mode::Simulate {
+            if finished_clean {
+                *verdict = Verdict::Stopped(Stop::new(StopKind::Config, msg));
+            }
+        } else if finished_clean {
+            *verdict = Verdict::PostconditionFailed {
+                kind: c.kind,
+                postcondition: c.name.clone(),
+                message: msg,
+                constant: true,
+                stats: verdict.stats().cloned(),
+            };
+        } else if let Verdict::Violations { found, after, .. } = verdict
+            && found.tlc_stop().is_none()
+        {
+            *after = AfterContinue::Constant;
+        }
     } else if finished_clean {
         if let Some(c) = report.failed() {
             *verdict = Verdict::PostconditionFailed {
                 kind: c.kind,
                 postcondition: c.name.clone(),
                 message: c.tlc_error().unwrap_or_default(),
+                constant: false,
                 stats: verdict.stats().cloned(),
             };
         } else if let Some(r) = report.refusal() {
@@ -812,6 +856,7 @@ fn parse(v: &Value) -> Result<PostconditionReport, String> {
                 Some("true") => Holds::True,
                 Some("false") => Holds::False,
                 Some("error") => Holds::Failed(text(r, "message")),
+                Some("constant") => Holds::Constant(text(r, "message")),
                 Some("init_error") => Holds::FailedAtInit(text(r, "message")),
                 Some("refused") => Holds::Refused(text(r, "message")),
                 Some("unknown") => Holds::Unknown(text(r, "message")),

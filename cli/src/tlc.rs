@@ -935,7 +935,6 @@ pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
             {
                 report.draft.stopped_bfs = progress::last_level().map(StopTotals::Exact);
             }
-            unknown_totals(&mut report);
             report
         }
         Err(e) => Report {
@@ -953,7 +952,7 @@ pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
     ExitCode::from(if inv.continue_search {
         report.verdict.continued_exit_code()
     } else {
-        report.verdict.exit_code()
+        report.exit_code()
     })
 }
 
@@ -1550,7 +1549,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         Verdict::Passed(_) | Verdict::Simulated | Verdict::PostconditionFailed { .. }
     );
     if post_first {
-        postcondition(out, draft);
+        postcondition(out, draft, verdict);
     }
     match verdict {
         // its error is the POSTCONDITION's, already out
@@ -1667,7 +1666,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
     // TLC's -dumpTrace is a POSTCONDITION of its own, evaluated before the cfg's; a refused
     // POSTCONDITION is the stop's own message
     if !post_first && !matches!(verdict, Verdict::Stopped(_)) {
-        postcondition(out, draft);
+        postcondition(out, draft, verdict);
     }
     coverage(out, draft, clock);
     if let Some(sim) = &draft.simulation
@@ -1781,33 +1780,6 @@ fn coverage(out: &mut Lines, draft: &Draft, clock: &Clock) {
     out.push(Msg::new(2202, Class::Info, "End of statistics."));
 }
 
-/// Stops a check whose search stopped on a failure where warpspec cannot give TLC's totals,
-/// which TLC prints after the failure, rather than print other counts as TLC's
-fn unknown_totals(report: &mut Report) {
-    let Some(StopTotals::Unknown(why)) = &report.draft.stopped_bfs else {
-        return;
-    };
-    if report.verdict.stats().is_some()
-        || report.draft.mode != Mode::Exhaustive
-        || matches!(report.verdict, Verdict::Stopped(_))
-    {
-        return;
-    }
-    let found = crate::report::describe(&report.verdict);
-    let found = found.strip_prefix("Error: ").unwrap_or(&found);
-    let message = format!(
-        "{}, but warpspec cannot give TLC's totals where its search stopped: {why}",
-        found.trim_end_matches('.')
-    );
-    let d = &mut report.draft;
-    d.trace = None;
-    d.lasso_trace = None;
-    d.trace_text = None;
-    d.postcondition = None;
-    d.stopped_bfs = None;
-    report.verdict = Stop::new(StopKind::Runner, message).into();
-}
-
 /// The breadth-first totals TLC closes with: the search's, or, when a failure stopped it,
 /// TLC's totals at the stop
 fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBfs> {
@@ -1844,12 +1816,35 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBf
 /// What the `_POSSIBLE` checks and POSTCONDITIONs printed, then TLC's error for one that does
 /// not hold (`EC.TLC_POSSIBLE_UNWITNESSED`, `EC.TLC_POSTCONDITION_FALSE`,
 /// `EC.TLC_POSTCONDITION_EVALUATION_ERROR`) or warpspec's for one it could not evaluate
-fn postcondition(out: &mut Lines, draft: &crate::report::Draft) {
+fn postcondition(out: &mut Lines, draft: &crate::report::Draft, verdict: &Verdict) {
     let Some(p) = &draft.postcondition else {
         return;
     };
     for line in &p.printed {
         out.push(Line::Output(line.clone()));
+    }
+    if let Some(c) = p.constant_error()
+        && let crate::postcondition::Holds::Constant(msg) = &c.holds
+    {
+        if draft.mode == Mode::Simulate {
+            out.push(Msg::new(cfg_error_code(msg), Class::Error, msg.clone()));
+        } else if matches!(
+            verdict,
+            Verdict::PostconditionFailed { constant: true, .. }
+                | Verdict::Violations {
+                    after: crate::outcome::AfterContinue::Constant,
+                    ..
+                }
+        ) {
+            out.push(Msg::new(
+                CODE_GENERAL,
+                Class::Error,
+                format!(
+                    "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.RuntimeException\n: {msg}"
+                ),
+            ));
+        }
+        return;
     }
     match p.failed() {
         Some(c) => {
@@ -2104,6 +2099,27 @@ fn failure(
                         "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.NumberFormatException\n: For input string: \"{numeral}\""
                     ),
                 ),
+                // TLC's DFIDWorker reports Next/constraint assertions and constraint errors as
+                // an unexpected exception (exit 255, EC.GENERAL) rather than BFS's exit 14
+                EvalError::Next {
+                    raised: Raised::Assert,
+                    ..
+                }
+                | EvalError::Next {
+                    stage:
+                        crate::outcome::CheckStage::Constraint
+                        | crate::outcome::CheckStage::ActionConstraint,
+                    ..
+                } if dfid => {
+                    let text = report::describe(v);
+                    let detail = text.strip_prefix("Error: ").unwrap_or(&text);
+                    error(
+                        CODE_GENERAL,
+                        format!(
+                            "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nThe error occurred when TLC was computing the set of next states.\n{detail}"
+                        ),
+                    )
+                }
                 // TLC's "The first argument of Assert evaluated to FALSE", whose second
                 // argument the model does not keep
                 EvalError::Next {

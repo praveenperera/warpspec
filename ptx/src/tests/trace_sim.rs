@@ -549,14 +549,6 @@ fn below(r: &mut u64, n: u64) -> u64 {
     ((u128::from(x) * u128::from(n)) >> 64) as u64
 }
 
-fn first_failure(a: u32, c: u32) -> u32 {
-    match (a, c) {
-        (_, 0) => a,
-        (0, _) => c,
-        _ => a.min(c),
-    }
-}
-
 /// How a walk ended, as the kernels' five words give it: status, steps, generated, error
 /// bits and code
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -595,25 +587,38 @@ fn interp_walk(
         let mut rec = Rec::default();
         let n = interp_call(it, "successors", &s, Some(&mut rec)).expect("no panic");
         e.generated += rec.generated;
-        let (mut kcode, mut pcode, mut kept, mut pick) = (0, 0, 0u64, None);
-        for t in &rec.emitted {
-            let c = interp_call(it, "invariants_hold", t, None).expect("no panic");
-            kcode = first_failure(kcode, scalar(&c) as u32);
+        let (mut code, mut kept, mut pick) = (0, 0u64, None);
+        let mut ovf = rec.overflow;
+        let mut next_pruned = 0;
+        for (j, t) in rec.emitted.iter().enumerate() {
+            while next_pruned < rec.pruned_at.len() && rec.pruned_at[next_pruned].0 <= j {
+                let c = rec.pruned_at[next_pruned].1;
+                if trunc != 0 && c == trunc {
+                    ovf = true;
+                } else if c & prop == 0 && code == 0 && c != 0 {
+                    code = c;
+                }
+                next_pruned += 1;
+            }
+            if code == 0 {
+                let c =
+                    scalar(&interp_call(it, "invariants_hold", t, None).expect("no panic")) as u32;
+                if c != 0 {
+                    code = c;
+                }
+            }
             kept += 1;
             if kept == 1 || below(&mut rng, kept) == 0 {
                 pick = Some(t.clone());
             }
         }
-        let mut ovf = rec.overflow;
-        for &c in &rec.pruned {
+        for &(_, c) in &rec.pruned_at[next_pruned..] {
             if trunc != 0 && c == trunc {
                 ovf = true;
-            } else if c & prop == 0 {
-                pcode = first_failure(pcode, c);
+            } else if c & prop == 0 && code == 0 && c != 0 {
+                code = c;
             }
         }
-        let code = first_failure(kcode, pcode);
-        let pruned_bad = pcode != 0 && (kcode == 0 || pcode < kcode);
         let mut err = 0;
         if ovf {
             err |= ERR_ENCODING as u32;
@@ -621,7 +626,7 @@ fn interp_walk(
         if code != 0 {
             err |= ERR_INVARIANT as u32;
         }
-        if (scalar(&n) == 0 || kept == 0) && !ovf && !pruned_bad && deadlock {
+        if (scalar(&n) == 0 || kept == 0) && !ovf && code == 0 && deadlock {
             err |= ERR_DEADLOCK as u32;
         }
         if err != 0 {
