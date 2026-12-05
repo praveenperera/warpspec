@@ -210,7 +210,7 @@ pub(crate) fn enumerate_init<'p>(
     a: &'p Expr,
     next: &mut Vec<Option<Value>>,
     sink: &mut Sink<'_>,
-) -> R<()> {
+) -> Result<(), NextFault> {
     let mut e = Enum {
         m,
         s: &[],
@@ -221,8 +221,14 @@ pub(crate) fn enumerate_init<'p>(
         witness: false,
         partial: None,
     };
-    e.go(a, &None, None, &Act::new("Init"))?;
-    Ok(())
+    match e.go(a, &None, None, &Act::new("Init")) {
+        Ok(_) => Ok(()),
+        Err(fault) => Err(NextFault {
+            fault,
+            action: e.failed_in.take(),
+            partial: e.partial.take(),
+        }),
+    }
 }
 
 /// The witnesses of ENABLED `a` in state `s`: each way the action completes, assigned or not,
@@ -438,11 +444,11 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         .map(|(j, _)| self.m.prog.vars[j].as_str())
                         .collect();
                     if self.init {
-                        return Err(Fault::eval(format!(
-                            "Successor state is not completely specified by action {}. The following variables are not assigned: {}.",
-                            act.name,
-                            missing.join(", ")
-                        )));
+                        self.partial = Some(Partial {
+                            vars: self.next.clone(),
+                            label: act.label(),
+                        });
+                        return Err(Fault::eval("current state is not a legal state"));
                     }
                     self.partial = Some(Partial {
                         vars: self.next.clone(),

@@ -1886,6 +1886,20 @@ fn failure(
                     2113,
                     format!("Evaluating action property {property} failed."),
                 ),
+                // TLC reports an initial state that leaves a variable unassigned with
+                // EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_INITIAL (2102) and the partial state
+                EvalError::InitIncomplete(m) => {
+                    let partial = trace_text
+                        .and_then(|t| t.split_once("While working on the initial state:\n"))
+                        .map(|(_, vars)| vars.trim_end());
+                    let body = match partial {
+                        Some(vars) => {
+                            format!("{m}\nWhile working on the initial state:\n{vars}\n")
+                        }
+                        None => m.clone(),
+                    };
+                    error(2102, body)
+                }
                 // TLC raises these while it computes a state, as a general error
                 EvalError::EncodingOverflow(OverflowSite::Next { .. })
                 | EvalError::Next { .. }
@@ -1901,14 +1915,17 @@ fn failure(
                 msg.text.push_str(&format!("\nhint: {h}"));
             }
             out.push(msg);
-            if !steps.is_empty() {
+            if !steps.is_empty() && !matches!(e, EvalError::InitIncomplete(_)) {
                 out.push(behavior());
             }
         }
         other => out.push(error(CODE_GENERAL, report::describe(other))),
     }
-    // the initial state of an invariant violated there is in its message
-    if matches!(v, Verdict::Violated { .. }) && steps.len() == 1 {
+    // the initial state of an invariant violated there or an incomplete initial state is in
+    // its message
+    if matches!(v, Verdict::Error(EvalError::InitIncomplete(_)))
+        || (matches!(v, Verdict::Violated { .. }) && steps.len() == 1)
+    {
         return;
     }
     for step in steps {

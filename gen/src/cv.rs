@@ -18,6 +18,8 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::stage::TlcOrder;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CV {
     Bool(bool),
@@ -219,6 +221,11 @@ impl CV {
     /// fails on the domain's size although it is 1. A set the generator cannot count as TLC
     /// does is refused
     pub fn tlc_size(&self) -> R<u64> {
+        self.tlc_size_in(None)
+    }
+
+    /// [`CV::tlc_size`] with TLC's field-name interning order for record sets
+    pub fn tlc_size_in(&self, ord: Option<&TlcOrder>) -> R<u64> {
         const MAX: u64 = i32::MAX as u64;
         let over = || {
             eval_error(format!(
@@ -253,7 +260,7 @@ impl CV {
             // cannot list, or too large for it to list
             Sym::Cup(xs) => {
                 for x in xs {
-                    if !x.finite()? {
+                    if !x.finite_in(ord)? {
                         return Err(eval_error(format!(
                             "Attempted to compute the number of elements in {self}, which TLC cannot list"
                         )));
@@ -266,22 +273,22 @@ impl CV {
                 Some(n) if n <= MAX as u128 => Ok(n as u64),
                 _ => Err(format!("the number of elements in {self}")),
             },
-            Sym::Subset(b) => match b.tlc_size()? {
+            Sym::Subset(b) => match b.tlc_size_in(ord)? {
                 n if n >= 31 => Err(over()),
                 n => Ok(1 << n),
             },
             Sym::FuncSet(d, c) => {
-                if d.tlc_is_empty()? {
+                if d.tlc_is_empty_in(ord)? {
                     return Ok(1);
                 }
-                if c.tlc_is_empty()? {
+                if c.tlc_is_empty_in(ord)? {
                     return Ok(0);
                 }
-                let cn = c.tlc_size()?;
+                let cn = c.tlc_size_in(ord)?;
                 if cn == 1 {
                     return Ok(1);
                 }
-                let dn = d.tlc_size()?;
+                let dn = d.tlc_size_in(ord)?;
                 // cn is at least 2 here, so this stops within 32 rounds
                 let mut n = 1u64;
                 for _ in 0..dn {
@@ -292,8 +299,41 @@ impl CV {
                 }
                 Ok(n)
             }
-            Sym::RecSet(fs) => tlc_product_size(fs.iter().map(|(_, s)| s), &over),
-            Sym::Product(ss) => tlc_product_size(ss.iter(), &over),
+            Sym::RecSet(fs) => {
+                let names: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
+                if let Some(ix) = ord.and_then(|o| o.fields(&names)) {
+                    let ordered: Vec<&CV> = ix.into_iter().map(|i| &fs[i].1).collect();
+                    tlc_product_size(ordered.into_iter(), &over, ord)
+                } else {
+                    // without field order, evaluate emptiness across all fields and refuse if
+                    // an empty field could mask an error on another field
+                    let mut any_empty = false;
+                    let mut first_err = None;
+                    for (_, s) in fs {
+                        match s.tlc_is_empty_in(ord) {
+                            Ok(true) => any_empty = true,
+                            Ok(false) => {}
+                            Err(e) => {
+                                first_err.get_or_insert(e);
+                            }
+                        }
+                    }
+                    if let Some(e) = first_err {
+                        return Err(if any_empty {
+                            format!(
+                                "the number of elements in {self}, whose field order decides whether an empty field masks an error"
+                            )
+                        } else {
+                            e
+                        });
+                    }
+                    if any_empty {
+                        return Ok(0);
+                    }
+                    tlc_product_size(fs.iter().map(|(_, s)| s), &over, ord)
+                }
+            }
+            Sym::Product(ss) => tlc_product_size(ss.iter(), &over, ord),
         }
     }
 
@@ -325,6 +365,11 @@ impl CV {
     /// value that is not a set, on `Seq(S)` and on `Any`. A union or difference, which TLC
     /// answers by listing as it built it, is refused
     pub fn tlc_is_empty(&self) -> R<bool> {
+        self.tlc_is_empty_in(None)
+    }
+
+    /// [`CV::tlc_is_empty`] with TLC's field-name interning order for record sets
+    pub fn tlc_is_empty_in(&self, ord: Option<&TlcOrder>) -> R<bool> {
         let sym = match self {
             CV::Set(xs) => return Ok(xs.is_empty()),
             CV::Sym(sym) => sym,
@@ -335,23 +380,48 @@ impl CV {
             }
         };
         match &**sym {
-            Sym::Interval(..) => Ok(self.tlc_size()? == 0),
+            Sym::Interval(..) => Ok(self.tlc_size_in(ord)? == 0),
             Sym::Nat | Sym::Int | Sym::Str | Sym::Subset(_) | Sym::Perms(_) => Ok(false),
             Sym::Seq(_) | Sym::Any => Err(eval_error(format!(
                 "Attempted to check whether {self} is empty, which TLC does not answer"
             ))),
-            Sym::FuncSet(d, c) => Ok(!d.tlc_is_empty()? && c.tlc_is_empty()?),
+            Sym::FuncSet(d, c) => Ok(!d.tlc_is_empty_in(ord)? && c.tlc_is_empty_in(ord)?),
             Sym::RecSet(fs) => {
-                for (_, s) in fs {
-                    if s.tlc_is_empty()? {
-                        return Ok(true);
+                let names: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
+                if let Some(ix) = ord.and_then(|o| o.fields(&names)) {
+                    for i in ix {
+                        if fs[i].1.tlc_is_empty_in(ord)? {
+                            return Ok(true);
+                        }
                     }
+                    Ok(false)
+                } else {
+                    let mut any_empty = false;
+                    let mut first_err = None;
+                    for (_, s) in fs {
+                        match s.tlc_is_empty_in(ord) {
+                            Ok(true) => any_empty = true,
+                            Ok(false) => {}
+                            Err(e) => {
+                                first_err.get_or_insert(e);
+                            }
+                        }
+                    }
+                    if let Some(e) = first_err {
+                        return Err(if any_empty {
+                            format!(
+                                "whether {self} is empty, whose field order decides whether an empty field masks an error"
+                            )
+                        } else {
+                            e
+                        });
+                    }
+                    Ok(any_empty)
                 }
-                Ok(false)
             }
             Sym::Product(ss) => {
                 for s in ss {
-                    if s.tlc_is_empty()? {
+                    if s.tlc_is_empty_in(ord)? {
                         return Ok(true);
                     }
                 }
@@ -671,9 +741,14 @@ impl CV {
     /// member in order tested for membership in `s`. An interval is walked without listing
     /// it, and a walk past [`MAX_INTERVAL_WALK`] members is refused
     pub fn subseteq(&self, s: &CV) -> R<bool> {
+        self.subseteq_in(s, None)
+    }
+
+    /// [`CV::subseteq`] with TLC's field-name interning order for record sets
+    pub fn subseteq_in(&self, s: &CV, ord: Option<&TlcOrder>) -> R<bool> {
         let CV::Sym(sym) = self else {
             for x in self.elems()? {
-                if !x.member(s)? {
+                if !x.member_in(s, ord)? {
                     return Ok(false);
                 }
             }
@@ -681,7 +756,7 @@ impl CV {
         };
         let Sym::Interval(lo, hi) = **sym else {
             for x in self.elems()? {
-                if !x.member(s)? {
+                if !x.member_in(s, ord)? {
                     return Ok(false);
                 }
             }
@@ -700,7 +775,7 @@ impl CV {
             ));
         }
         for i in lo..=hi {
-            if !CV::Int(i).member(s)? {
+            if !CV::Int(i).member_in(s, ord)? {
                 return Ok(false);
             }
         }
@@ -821,51 +896,114 @@ impl CV {
         }
     }
 
+    /// Whether this constant set is structurally empty without listing its members
+    pub fn is_empty_set(&self) -> bool {
+        match self {
+            CV::Set(xs) => xs.is_empty(),
+            CV::Sym(s) => match &**s {
+                Sym::Interval(lo, hi) => hi < lo,
+                Sym::Product(ss) => ss.iter().any(CV::is_empty_set),
+                Sym::RecSet(fs) => fs.iter().any(|(_, x)| x.is_empty_set()),
+                Sym::FuncSet(d, c) => d.is_nonempty() && c.is_empty_set(),
+                Sym::Cup(ss) => ss.iter().all(CV::is_empty_set),
+                Sym::Nat
+                | Sym::Int
+                | Sym::Str
+                | Sym::Subset(_)
+                | Sym::Seq(_)
+                | Sym::Perms(_)
+                | Sym::Diff(..)
+                | Sym::Any => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Whether a constant set is finite, as TLC's IsFiniteSet
     pub fn finite(&self) -> R<bool> {
+        self.finite_in(None)
+    }
+
+    /// [`CV::finite`] with TLC's field-name interning order for record sets
+    pub fn finite_in(&self, ord: Option<&TlcOrder>) -> R<bool> {
         Ok(match self {
             CV::Set(_) => true,
             CV::Sym(sym) => match &**sym {
                 Sym::Nat | Sym::Int | Sym::Str | Sym::Any => false,
                 Sym::Interval(..) => true,
                 // only <<>> is a sequence over the empty set
-                Sym::Seq(e) => e.elems().is_ok_and(|x| x.is_empty()),
+                Sym::Seq(e) => e.finite_in(ord)? && e.is_empty_set(),
                 Sym::FuncSet(d, c) => {
-                    let fd = d.finite()?;
+                    let fd = d.finite_in(ord)?;
                     if fd && d.count() == Some(0) {
                         return Ok(true);
                     }
-                    let fc = c.finite()?;
+                    let fc = c.finite_in(ord)?;
                     if fc && c.count().is_some_and(|n| n <= 1) {
                         return Ok(true);
                     }
                     fd && fc
                 }
-                Sym::Subset(b) => b.finite()?,
+                Sym::Subset(b) => b.finite_in(ord)?,
                 Sym::RecSet(fs) => {
-                    let mut all = true;
-                    for (_, x) in fs {
-                        if x.elems().is_ok_and(|x| x.is_empty()) {
-                            return Ok(true);
+                    let names: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
+                    if let Some(ix) = ord.and_then(|o| o.fields(&names)) {
+                        let mut all = true;
+                        for i in ix {
+                            let x = &fs[i].1;
+                            let f = x.finite_in(ord)?;
+                            if f && x.is_empty_set() {
+                                return Ok(true);
+                            }
+                            all &= f;
                         }
-                        all &= x.finite()?;
+                        all
+                    } else {
+                        // without TLC's field order, an empty field can mask a later error;
+                        // refuse only when both occur
+                        let mut all = true;
+                        let mut any_empty = false;
+                        let mut first_err = None;
+                        for (_, x) in fs {
+                            match x.finite_in(ord) {
+                                Ok(f) => {
+                                    if f && x.is_empty_set() {
+                                        any_empty = true;
+                                    }
+                                    all &= f;
+                                }
+                                Err(e) => {
+                                    first_err.get_or_insert(e);
+                                }
+                            }
+                        }
+                        if let Some(e) = first_err {
+                            return Err(if any_empty {
+                                format!(
+                                    "IsFiniteSet of {self}, whose field order decides whether an empty field masks an error"
+                                )
+                            } else {
+                                e
+                            });
+                        }
+                        any_empty || all
                     }
-                    all
                 }
                 Sym::Product(xs) => {
                     let mut all = true;
                     for x in xs {
-                        if x.elems().is_ok_and(|x| x.is_empty()) {
+                        let f = x.finite_in(ord)?;
+                        if f && x.is_empty_set() {
                             return Ok(true);
                         }
-                        all &= x.finite()?;
+                        all &= f;
                     }
                     all
                 }
                 Sym::Cup(xs) => {
                     let mut all = true;
                     for x in xs {
-                        all &= x.finite()?;
+                        all &= x.finite_in(ord)?;
                     }
                     all
                 }
@@ -879,6 +1017,11 @@ impl CV {
 
     /// Membership in a constant set, symbolic or listed
     pub fn member(&self, s: &CV) -> R<bool> {
+        self.member_in(s, None)
+    }
+
+    /// [`CV::member`] with TLC's field-name interning order for record sets
+    pub fn member_in(&self, s: &CV, ord: Option<&TlcOrder>) -> R<bool> {
         // TLC compares the value with the members it searches, and an interval of more than
         // 2^31 - 1 members stops it when sized, which the search here does not model
         if matches!(s, CV::Set(xs) if !xs.is_empty())
@@ -957,7 +1100,7 @@ impl CV {
                 Sym::Seq(e) => match self {
                     CV::Tup(xs) => {
                         for x in xs {
-                            if !x.member(e)? {
+                            if !x.member_in(e, ord)? {
                                 return Ok(false);
                             }
                         }
@@ -974,7 +1117,7 @@ impl CV {
                         return Ok(false);
                     }
                     for (_, v) in &g {
-                        if !v.member(c)? {
+                        if !v.member_in(c, ord)? {
                             return Ok(false);
                         }
                     }
@@ -983,7 +1126,7 @@ impl CV {
                 Sym::Subset(b) => match self {
                     CV::Set(xs) => {
                         for x in xs {
-                            if !x.member(b)? {
+                            if !x.member_in(b, ord)? {
                                 return Ok(false);
                             }
                         }
@@ -991,7 +1134,7 @@ impl CV {
                     }
                     // a described set, such as SUBSET (1..13), by its members, refused when it
                     // has too many to list
-                    CV::Sym(_) => self.subseteq(b),
+                    CV::Sym(_) => self.subseteq_in(b, ord),
                     _ => Ok(false),
                 },
                 Sym::RecSet(fs) => match self {
@@ -999,26 +1142,61 @@ impl CV {
                         if rf.len() != fs.len() {
                             return Ok(false);
                         }
-                        let mut sorted = fs.clone();
-                        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                        for ((n, v), (m, s)) in rf.iter().zip(&sorted) {
-                            if n != m || !v.member(s)? {
-                                return Ok(false);
+                        let rnames: Vec<&str> = rf.iter().map(|(n, _)| n.as_str()).collect();
+                        let snames: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
+                        if let Some((ro, so)) =
+                            ord.and_then(|o| Some((o.fields(&rnames)?, o.fields(&snames)?)))
+                        {
+                            for (ri, si) in ro.into_iter().zip(so) {
+                                let ((n, v), (m, ss)) = (&rf[ri], &fs[si]);
+                                if n != m || !v.member_in(ss, ord)? {
+                                    return Ok(false);
+                                }
+                            }
+                            return Ok(true);
+                        }
+                        // without TLC's field order, check every matching field without
+                        // short-circuiting and refuse if a mismatch or false field could mask
+                        // an error
+                        let mut sorted_fs = fs.clone();
+                        sorted_fs.sort_by(|a, b| a.0.cmp(&b.0));
+                        let mut all_ok = true;
+                        let mut mismatch = false;
+                        let mut first_err = None;
+                        for (n, v) in rf {
+                            match sorted_fs.iter().find(|(m, _)| m == n) {
+                                Some((_, ss)) => match v.member_in(ss, ord) {
+                                    Ok(true) => {}
+                                    Ok(false) => all_ok = false,
+                                    Err(e) => {
+                                        first_err.get_or_insert(e);
+                                    }
+                                },
+                                None => mismatch = true,
                             }
                         }
-                        Ok(true)
+                        if let Some(e) = first_err {
+                            return Err(if mismatch || !all_ok {
+                                format!(
+                                    "membership of {self} in {s}, whose field order decides whether a mismatch or false field masks an error"
+                                )
+                            } else {
+                                e
+                            });
+                        }
+                        Ok(!mismatch && all_ok)
                     }
                     _ => Ok(false),
                 },
                 Sym::Cup(ss) => {
                     for s in ss {
-                        if self.member(s)? {
+                        if self.member_in(s, ord)? {
                             return Ok(true);
                         }
                     }
                     Ok(false)
                 }
-                Sym::Diff(a, b) => Ok(self.member(a)? && !self.member(b)?),
+                Sym::Diff(a, b) => Ok(self.member_in(a, ord)? && !self.member_in(b, ord)?),
                 // a bijection on b: its domain is b and its values are b, each once
                 Sym::Perms(b) => {
                     let Some(g) = self.graph() else {
@@ -1031,7 +1209,7 @@ impl CV {
                 Sym::Product(ss) => match self {
                     CV::Tup(xs) if xs.len() == ss.len() => {
                         for (x, s) in xs.iter().zip(ss) {
-                            if !x.member(s)? {
+                            if !x.member_in(s, ord)? {
                                 return Ok(false);
                             }
                         }
@@ -1040,7 +1218,7 @@ impl CV {
                     _ => Ok(false),
                 },
             },
-            _ => Err(format!("membership in a non-set {s}")),
+            _ => Err(eval_error(format!("membership in a non-set {s}"))),
         }
     }
 }
@@ -1524,15 +1702,16 @@ impl PartialEq for Univ {
 fn tlc_product_size<'a>(
     parts: impl Iterator<Item = &'a CV> + Clone,
     over: &dyn Fn() -> String,
+    ord: Option<&TlcOrder>,
 ) -> R<u64> {
     for s in parts.clone() {
-        if s.tlc_is_empty()? {
+        if s.tlc_is_empty_in(ord)? {
             return Ok(0);
         }
     }
     let mut n = 1u64;
     for s in parts {
-        n *= s.tlc_size()?;
+        n *= s.tlc_size_in(ord)?;
         if n > i32::MAX as u64 {
             return Err(over());
         }

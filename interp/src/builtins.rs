@@ -461,17 +461,22 @@ impl<'p> Machine<'p> {
                 ),
                 v => Err(Fault::unsupported(format!("TLCGet({v})"))),
             },
-            Bi::TlcSet => match ev(0)? {
-                Value::Int(i) if i < 0 => Err(Fault::module(format!(
-                    "The first argument of TLCSet should be a nonnegative integer, but instead it is {i}"
-                ))),
-                Value::Int(i) => {
-                    let v = ev(1)?.normalized(self.budget())?;
-                    self.regs.borrow_mut().insert(i, v);
-                    Ok(Value::TRUE)
+            Bi::TlcSet => {
+                // TLC evaluates both arguments left-to-right before validating the register key
+                let k = ev(0)?;
+                let v = ev(1)?;
+                match k {
+                    Value::Int(i) if i < 0 => Err(Fault::module(format!(
+                        "The first argument of TLCSet should be a nonnegative integer, but instead it is {i}"
+                    ))),
+                    Value::Int(i) => {
+                        let v = v.normalized(self.budget())?;
+                        self.regs.borrow_mut().insert(i, v);
+                        Ok(Value::TRUE)
+                    }
+                    v => Err(Fault::unsupported(format!("TLCSet({v}, ...)"))),
                 }
-                v => Err(Fault::unsupported(format!("TLCSet({v}, ...)"))),
-            },
+            }
             // TLC builds `:>` and `@@` on their keys listed, whatever the operands were built on
             Bi::ColonGt => {
                 let (k, v) = (ev(0)?, ev(1)?);

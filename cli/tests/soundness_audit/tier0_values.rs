@@ -152,10 +152,14 @@ fn enabled_level_singleton_range_set_limits_and_warm_parity_match_tlc() {
         assert_every_run(module, &[], &Expect::everywhere(Tlc::Passed((1, 2, 1))));
     }
     // empty set operations visit the empty operand before rejecting a non-set operand, as TLC does
-    for module in ["SetCompareSub", "SetCompareDiff", "SetCompareCap"] {
+    for module in [
+        "SetCompareSub",
+        "SetCompareDiff",
+        "SetCompareCap",
+        "SetCompareIvSub",
+    ] {
         assert_every_run(module, &[], &Expect::everywhere(Tlc::Passed((1, 2, 1))));
     }
-    assert_every_run("SetCompareIvSub", &[], &tier0_only(Tlc::Passed((1, 2, 1))));
     // warm and cold auto agree with TLC on ToString(1..3) and CHOOSE over strings
     assert_every_run(
         "ToStringInterval",

@@ -1790,3 +1790,78 @@ fn tier0_raises_tlcs_value_errors_with_tlcs_exit_and_message() {
         }
     }
 }
+
+#[test]
+fn an_incomplete_initial_state_exits_255_with_partial_state_and_no_totals() {
+    let s = "interp/tests/specs/InitUnassigned.tla";
+    let c = "interp/tests/specs/InitUnassigned.cfg";
+    for (label, args, env) in [
+        (
+            "interp",
+            &[
+                "check",
+                s,
+                c,
+                "--cpu",
+                "--no-cache",
+                "--json",
+                "--cpu-backend",
+                "interp",
+            ][..],
+            &[][..],
+        ),
+        (
+            "auto-cold",
+            &[
+                "check",
+                s,
+                c,
+                "--cpu",
+                "--no-cache",
+                "--json",
+                "--cpu-backend",
+                "auto",
+            ][..],
+            &[][..],
+        ),
+        (
+            "auto-promoted",
+            &[
+                "check",
+                s,
+                c,
+                "--cpu",
+                "--no-cache",
+                "--json",
+                "--cpu-backend",
+                "auto",
+            ][..],
+            &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
+        ),
+    ] {
+        let out = tier0(args)
+            .envs(env.iter().copied())
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        let at = format!("{label}: {v}");
+        assert_eq!(out.status.code(), Some(255), "{at}");
+        assert_eq!(v["result"], "error", "{at}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{at}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("current state is not a legal state"),
+            "{at}"
+        );
+        assert!(v["stopped_bfs"].is_null(), "{at}");
+        assert!(v["stats"].is_null(), "{at}");
+        assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{at}");
+        assert_eq!(
+            v["trace"][0]["tla"],
+            serde_json::json!({"x": "0", "y": "null"}),
+            "{at}"
+        );
+    }
+}

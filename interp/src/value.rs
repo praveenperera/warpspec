@@ -1241,8 +1241,12 @@ pub(crate) fn finite(l: &Lazy, budget: Budget<'_>) -> R<bool> {
             fd && fr
         }
         Lazy::RecSet(fs) => {
+            // TLC normalizes SetOfRcdsValue by UniqueString token rank before checking each
+            // field's finiteness and emptiness
+            let mut ordered: Vec<&(Atom, Value)> = fs.iter().collect();
+            ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
             let mut every = true;
-            for (_, s) in fs {
+            for (_, s) in ordered {
                 let f = finite_val(s, budget)?;
                 if f && is_empty(s) {
                     return Ok(true);
@@ -1531,7 +1535,11 @@ pub(crate) fn tlc_size(v: &Value, budget: Budget<'_>) -> R<u64> {
             }
             Ok(n)
         }
-        Lazy::RecSet(fs) => tlc_product_size(fs.iter().map(|(_, s)| s), &over, budget),
+        Lazy::RecSet(fs) => {
+            let mut ordered: Vec<&(Atom, Value)> = fs.iter().collect();
+            ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
+            tlc_product_size(ordered.iter().map(|(_, s)| s), &over, budget)
+        }
         Lazy::Product(ss) => tlc_product_size(ss.iter(), &over, budget),
     }
 }
@@ -1580,7 +1588,9 @@ pub(crate) fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
         ))),
         Lazy::FunSet(d, r) => Ok(!tlc_is_empty(d, budget)? && tlc_is_empty(r, budget)?),
         Lazy::RecSet(fs) => {
-            for (_, s) in fs {
+            let mut ordered: Vec<&(Atom, Value)> = fs.iter().collect();
+            ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
+            for (_, s) in ordered {
                 if tlc_is_empty(s, budget)? {
                     return Ok(true);
                 }
@@ -2175,17 +2185,13 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
                 if xs.len() != fs.len() {
                     return Ok(false);
                 }
-                // check every field name matches first, then test membership in xs's
-                // atom-rank order as TLC's normalized record does
-                let mut matched = Vec::with_capacity(xs.len());
-                for (a, v) in xs.iter() {
-                    let Some((_, s)) = fs.iter().find(|(n, _)| n == a) else {
-                        return Ok(false);
-                    };
-                    matched.push((v, s));
-                }
-                for (v, s) in matched {
-                    if !member(v, s, budget).map_err(Fault::demote_module)? {
+                // TLC normalizes both the record and the record set by UniqueString token
+                // rank, then walks them together stopping at the first differing field name
+                // or value outside its set
+                let mut want: Vec<&(Atom, Value)> = fs.iter().collect();
+                want.sort_by(|(a, _), (b, _)| a.cmp(b));
+                for ((a, v), (n, s)) in xs.iter().zip(want) {
+                    if a != n || !member(v, s, budget).map_err(Fault::demote_module)? {
                         return Ok(false);
                     }
                 }

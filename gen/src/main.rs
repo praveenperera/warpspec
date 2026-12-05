@@ -1483,31 +1483,35 @@ fn startup_constant<'a>(g: &Gen<'a>, levels: &HashMap<String, Level>, r: &str) -
         .then_some(&d.body)
 }
 
-/// Whether the cfg's INVARIANT or PROPERTY `n` is a constant-level definition, which TLC
-/// evaluates once at startup rather than on states
+/// Whether the cfg's INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT `n` is a
+/// constant-level definition, which TLC evaluates once at startup rather than on states
 fn constant_check<'a>(
     g: &Gen<'a>,
     levels: &HashMap<String, Level>,
     constants: &HashSet<&str>,
     n: &str,
 ) -> Option<&'a Ast> {
-    if constants.contains(n) {
+    // a `<-` substitution (whether for a declared constant or a definition) is checked per
+    // state rather than rejected at startup
+    if constants.contains(n) || g.subst.contains_key(n) {
         return None;
     }
-    startup_constant(g, levels, g.subst.get(n).map_or(n, String::as_str))
+    startup_constant(g, levels, n)
 }
 
-/// Refuses a constant-level INVARIANT or PROPERTY whose value is not TRUE, as TLC does once,
-/// at startup, before it computes any state ("The invariant of Inv is equal to FALSE")
+/// Refuses a constant-level INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT whose value
+/// is FALSE, as TLC does once at startup before computing any state
 fn check_constant_checks(
     g: &Gen,
     cfg: &cfg::Base,
     levels: &HashMap<String, Level>,
     constants: &HashSet<&str>,
 ) -> Result<()> {
-    for (what, names) in [
-        ("invariant", &cfg.invariants),
-        ("property", &cfg.properties),
+    for (what, names, init_stage) in [
+        ("invariant", &cfg.invariants, true),
+        ("property", &cfg.properties, true),
+        ("constraint", &cfg.constraints, true),
+        ("action constraint", &cfg.action_constraints, false),
     ] {
         for n in names {
             // TLC checks at startup only a definition the cfg names; a constant replaced by
@@ -1517,12 +1521,13 @@ fn check_constant_checks(
             };
             match startup_value(g, body) {
                 // a value that is no Boolean fails TLC's evaluation of the check instead,
-                // which the initial states' check reports as TLC does
+                // which the state or transition check reports as TLC does
                 Startup::Value(c) if c == CV::Bool(false) => {
                     return Err(config_error(format!("The {what} of {n} is equal to {c}")));
                 }
-                // TLC raises the error evaluating it at startup, before any successor
-                Startup::Error(m) => {
+                // TLC raises a constant invariant/property/constraint error during Init; an
+                // action constraint is only evaluated on transitions, so leave it for Next
+                Startup::Error(m) if init_stage => {
                     return Err(Rejected::Init(format!(
                         "{INIT_EVAL_ERROR}: evaluating the {what} {n} raises TLC's error{m}"
                     ))
@@ -2640,15 +2645,22 @@ fn front(args: &Args) -> Result<Front> {
         }
         cfg::scope_value(&mut modules, &uses.instance_params, s).map_err(|e| eyre!(e))?;
     }
-    // a PROPERTY or INVARIANT naming a declared constant or a definition the cfg gives a
-    // value, which outranks the definition: TLC checks it once, at startup, ignoring one
-    // equal to TRUE and refusing any other value. A `<-` for the name wins over its value,
-    // and the name is then checked on every state like a definition; a value for a name the
-    // spec neither declares nor defines leaves the name undefined
-    for (what, names) in [
-        ("property", &mut cfg.properties),
-        ("invariant", &mut cfg.invariants),
+    // an INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT naming a declared constant or a
+    // definition the cfg gives a value, which outranks the definition: TLC checks it once at
+    // startup (constraints only after confirming an initial predicate exists), ignoring TRUE
+    // and refusing any other value. A `<-` for the name wins over its value, and the name is
+    // then checked per state/step like a definition; a value for a name the spec neither
+    // declares nor defines leaves the name undefined
+    let has_init = cfg.spec.is_some() || cfg.init.is_some();
+    for (what, names, active) in [
+        ("invariant", &mut cfg.invariants, true),
+        ("property", &mut cfg.properties, true),
+        ("constraint", &mut cfg.constraints, has_init),
+        ("action constraint", &mut cfg.action_constraints, has_init),
     ] {
+        if !active {
+            continue;
+        }
         let mut refused = None;
         names.retain(|n| {
             let declared = modules
@@ -6268,10 +6280,32 @@ fn check_substitutes(g: &Gen, subs: &[(String, String)], constants: &HashSet<&st
     Ok(())
 }
 
-/// TLC's refusals of a constant INIT, NEXT or FALSE INVARIANT, which it makes as it reads the
+/// TLC's refusals of a constant INIT, NEXT or FALSE INVARIANT (and, when no SPECIFICATION can
+/// fail before them, FALSE CONSTRAINT or ACTION_CONSTRAINT), which it makes as it reads the
 /// cfg, after the constant definitions and before the ASSUMEs
 fn check_constant_cfg(g: &Gen, cfg: &cfg::Base) -> Result<()> {
     let constant = |n: &str| !above_constant(g, &Ast::Ident(n.to_string()), &mut HashSet::new());
+    let check_false = |what: &str, names: &[String]| -> Result<()> {
+        for n in names {
+            if g.subst.contains_key(n.as_str())
+                || !g.defs.get(n.as_str()).is_some_and(|d| d.params.is_empty())
+                || !constant(n)
+            {
+                continue;
+            }
+            // TLC checks the value it computed at startup, and one that fails to compute stays
+            // a predicate checked per state
+            let mut cx = Cx::default();
+            // a value that is no Boolean is TLC's evaluation error on the first state instead
+            if let Ok(V::C(CV::Bool(false))) = g.ev(&mut cx, &None, &Ast::Ident(n.to_string()))
+                && cx.checks.is_empty()
+            {
+                return Err(config_error(format!("The {what} of {n} is equal to FALSE")));
+            }
+        }
+        Ok(())
+    };
+    check_false("invariant", &cfg.invariants)?;
     // without variables both always are, which TLC refuses all the same
     if cfg.spec.is_none() {
         for (what, n) in [
@@ -6287,21 +6321,9 @@ fn check_constant_cfg(g: &Gen, cfg: &cfg::Base) -> Result<()> {
                 )));
             }
         }
-    }
-    for n in &cfg.invariants {
-        if !g.defs.get(n.as_str()).is_some_and(|d| d.params.is_empty()) || !constant(n) {
-            continue;
-        }
-        // TLC checks the value it computed at startup, and one that fails to compute stays
-        // a predicate checked per state
-        let mut cx = Cx::default();
-        // a value that is no Boolean is TLC's evaluation error on the first state instead
-        if let Ok(V::C(CV::Bool(false))) = g.ev(&mut cx, &None, &Ast::Ident(n.to_string()))
-            && cx.checks.is_empty()
-        {
-            return Err(config_error(format!(
-                "The invariant of {n} is equal to FALSE"
-            )));
+        if cfg.init.is_some() {
+            check_false("constraint", &cfg.constraints)?;
+            check_false("action constraint", &cfg.action_constraints)?;
         }
     }
     Ok(())

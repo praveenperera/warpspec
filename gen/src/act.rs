@@ -244,7 +244,7 @@ impl<'a> Gen<'a> {
             }
             Ast::Ident(n) => match lookup(env, n) {
                 // q' for a parameter q passed a variable
-                Some(Bind::Lazy(a, e2))
+                Some(Bind::Lazy(a, e2, _))
                     if !primed || matches!(a, Ast::Ident(_) | Ast::Apply(..)) =>
                 {
                     let e2 = e2.clone();
@@ -727,7 +727,7 @@ impl<'a> Gen<'a> {
             Ast::Bin("=>", p, q) => self.enumerate_if(br, env, p, q, None),
             Ast::Case(arms, other) => self.enumerate_case(arms, other, env, br),
             Ast::Let(defs, body) => {
-                let env2 = self.bind_let(env, defs);
+                let env2 = self.bind_action_let(env, defs);
                 self.enumerate(body, &env2, br)
             }
             Ast::Apply(n, args) => self.enumerate_call(e, n, args, env, br),
@@ -1369,7 +1369,7 @@ impl<'a> Gen<'a> {
 
     /// A name as an action: a LET or parameter's action, a definition's body, else a guard
     fn enumerate_ident(&self, e: &'a Ast, n: &'a str, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
-        if let Some(Bind::Lazy(a, e2)) = lookup(env, n) {
+        if let Some(Bind::Lazy(a, e2, _)) = lookup(env, n) {
             let e2 = e2.clone();
             if !bound_before_enabled(env, n, &br) {
                 return self.enumerate(a, &e2, br);
@@ -1813,7 +1813,9 @@ impl<'a> Gen<'a> {
                         return true;
                     }
                     let (body, e2): (&'a Ast, Env<'a>) = match lookup(env, n) {
-                        Some(Bind::Lazy(b, e2)) | Some(Bind::Op(_, _, b, e2)) => (*b, e2.clone()),
+                        Some(Bind::Lazy(b, e2, _)) | Some(Bind::Op(_, _, b, e2)) => {
+                            (*b, e2.clone())
+                        }
                         Some(Bind::Val(_)) => return false,
                         None => {
                             let n2 = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
@@ -1880,7 +1882,7 @@ impl<'a> Gen<'a> {
     fn lazy_order(&self, br: &Cx, env: &Env<'a>, s: &'a Ast) -> Option<Vec<CV>> {
         match s {
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(a, e2)) => self.lazy_order(br, &e2.clone(), a),
+                Some(Bind::Lazy(a, e2, _)) => self.lazy_order(br, &e2.clone(), a),
                 Some(_) => None,
                 None => self
                     .spec_def(n)
@@ -1924,7 +1926,7 @@ impl<'a> Gen<'a> {
             Ast::Bin("\\cap", a, b) => self.normalized_set(env, a) || self.normalized_set(env, b),
             Ast::Bin("\\", a, _) => self.normalized_set(env, a),
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(a, e2)) => self.normalized_set(&e2.clone(), a),
+                Some(Bind::Lazy(a, e2, _)) => self.normalized_set(&e2.clone(), a),
                 Some(_) => false,
                 None => self
                     .spec_def(n)
@@ -2252,7 +2254,7 @@ impl<'a> Gen<'a> {
                 }
             },
             Ast::Let(defs, body) => {
-                let env2 = self.bind_let(env, defs);
+                let env2 = self.bind_action_let(env, defs);
                 self.conjuncts(body, &env2, out)
             }
             _ => {

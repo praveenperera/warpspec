@@ -13,7 +13,7 @@ use crate::action::{Label, Sink, enumerate_init, enumerate_named};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine};
 use crate::ir::Expr;
-use crate::load::{CheckKind, Program, SpecConstant};
+use crate::load::{CheckKind, ConstantTarget, Program, SpecConstant};
 use crate::value::{Atom, Budget, Lazy, Value};
 
 /// When the interpreter gives a search up for the compiled pipeline
@@ -116,6 +116,9 @@ pub enum Verdict {
 pub enum InitStep {
     /// Evaluating the initial predicate, where TLC stops with its totals so far
     Predicate,
+    /// An initial state Init left with a variable unassigned, where TLC exits 255 with code
+    /// 2102, the partial state (`null` where unassigned), and no closing totals
+    Incomplete,
     /// Checking an initial state the predicate gave, its CONSTRAINT or VIEW, where TLC's
     /// totals depend on what kind of error it raised
     State(Raised),
@@ -262,6 +265,7 @@ impl Stop {
 
 /// A state of a trace, the action into it, and whether the constraints pruned it
 type Step = (Rc<[Value]>, Option<Label>, bool);
+type PartialStep = (Rc<[Option<Value>]>, Option<Label>);
 
 /// One state of a rendered trace, `None` for a variable Next left unassigned
 struct Row<'a> {
@@ -373,21 +377,31 @@ fn stop(f: Fault) -> Stop {
     }
 }
 
-/// Stops as TLC does on a constant INVARIANT or PROPERTY of `kind` whose value computed to
-/// FALSE; one that failed to compute is checked on each state instead
+/// Stops as TLC does on a constant INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT of
+/// `kind` whose cfg value is not TRUE or whose constant definition computed to FALSE; a
+/// definition that failed to compute is checked on each state instead
 fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(), Stop> {
     for c in prog.constant_checks.iter().filter(|c| c.kind == kind) {
-        match m.call_global(c.op, &[], &None, &Ctx::CONSTANT) {
-            Ok(Value::Bool(false)) => {
+        match &c.target {
+            ConstantTarget::Valued(shown) => {
                 return Err(Stop::Config(format!(
-                    "The {} of {} is equal to FALSE",
+                    "The {} of {} is equal to {shown}",
                     kind.word(),
                     c.name
                 )));
             }
-            // a value that is no Boolean is TLC's evaluation error on the first state
-            Ok(_) | Err(Fault::Eval(_) | Fault::Module(_) | Fault::Assert(_)) => continue,
-            Err(u) => return Err(stop(u)),
+            ConstantTarget::Op(op) => match m.call_global(*op, &[], &None, &Ctx::CONSTANT) {
+                Ok(Value::Bool(false)) => {
+                    return Err(Stop::Config(format!(
+                        "The {} of {} is equal to FALSE",
+                        kind.word(),
+                        c.name
+                    )));
+                }
+                // a value that is no Boolean is TLC's evaluation error on the first state
+                Ok(_) | Err(Fault::Eval(_) | Fault::Module(_) | Fault::Assert(_)) => continue,
+                Err(u) => return Err(stop(u)),
+            },
         }
     }
     Ok(())
@@ -434,6 +448,8 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
             "The configuration file did not specify the initial state predicate.".into(),
         ));
     };
+    constant_checks(m, prog, CheckKind::Constraint)?;
+    constant_checks(m, prog, CheckKind::ActionConstraint)?;
     for (at, e) in &prog.assumes {
         let message = match m.eval(e, &None, &Ctx::CONSTANT) {
             Ok(Value::Bool(true)) => continue,
@@ -979,11 +995,25 @@ impl<'m, 'p> Search<'m, 'p> {
         self.stats.queue = level.len() as u64;
         match res {
             Ok(()) => {}
-            Err(Fault::Eval(message) | Fault::Module(message) | Fault::Assert(message)) => {
-                let at = InitStep::Predicate;
-                return Ok((Verdict::InitError { message, at }, None));
-            }
-            Err(u) => return Err(u),
+            Err(f) => match f.fault {
+                Fault::Eval(message) if f.partial.is_some() => {
+                    let partial = f.partial.unwrap();
+                    let last = (Rc::from(partial.vars), None);
+                    let t = self.render_with(&[], Some(&last), Head::InitIncomplete);
+                    return Ok((
+                        Verdict::InitError {
+                            message,
+                            at: InitStep::Incomplete,
+                        },
+                        Some(t),
+                    ));
+                }
+                Fault::Eval(message) | Fault::Module(message) | Fault::Assert(message) => {
+                    let at = InitStep::Predicate;
+                    return Ok((Verdict::InitError { message, at }, None));
+                }
+                u => return Err(u),
+            },
         }
         if let Some((message, raised)) = checking {
             let at = InitStep::State(raised);
@@ -1234,7 +1264,8 @@ impl<'m, 'p> Search<'m, 'p> {
                 let path = self.path(&At::Kept(b.from));
                 let action = b.action.map(|a| a.to_string());
                 let head = Head::Next(action.as_deref(), b.cause);
-                let t = self.render_with(&path, b.successor.as_ref(), head);
+                let last = b.successor.map(|(vars, label)| (vars, Some(label)));
+                let t = self.render_with(&path, last.as_ref(), head);
                 (
                     Verdict::NextError {
                         action,
@@ -1282,14 +1313,9 @@ impl<'m, 'p> Search<'m, 'p> {
         self.render_with(path, None, head)
     }
 
-    /// [`Self::render`], with `last` after `path`: the successor computing it failed on,
-    /// `None` where Next left a variable unassigned, as TLC traces it
-    fn render_with(
-        &self,
-        path: &[Step],
-        last: Option<&(Rc<[Option<Value>]>, Label)>,
-        head: Head<'_>,
-    ) -> Trace {
+    /// [`Self::render`], with `last` after `path`: the state computing it failed on,
+    /// `None` where Init or Next left a variable unassigned, as TLC traces it
+    fn render_with(&self, path: &[Step], last: Option<&PartialStep>, head: Head<'_>) -> Trace {
         let rows: Vec<Row<'_>> = path
             .iter()
             .map(|(s, label, pruned)| Row {
@@ -1299,7 +1325,7 @@ impl<'m, 'p> Search<'m, 'p> {
             })
             .chain(last.map(|(vars, label)| Row {
                 vars: vars.iter().map(Option::as_ref).collect(),
-                label: Some(label),
+                label: label.as_ref(),
                 pruned: false,
             }))
             .collect();
@@ -1325,6 +1351,11 @@ impl<'m, 'p> Search<'m, 'p> {
                 "action",
                 Some(x),
                 format!("Error: Action property {x} is violated"),
+            ),
+            Head::InitIncomplete => (
+                "init evaluation",
+                None,
+                "Error: current state is not a legal state".to_string(),
             ),
             Head::Next(a, cause) => {
                 let with = a.map(|a| format!(" with action {a}")).unwrap_or_default();
@@ -1359,7 +1390,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 head,
                 Head::Violated(_) | Head::Property(PropertyKind::Initial, _)
             );
-            if initial && n == 1 {
+            if matches!(head, Head::InitIncomplete) {
+                text.push_str("\nWhile working on the initial state:\n");
+            } else if initial && n == 1 {
                 text.push_str(" by the initial state:\n");
             } else {
                 if i == 0 {
@@ -1427,6 +1460,7 @@ enum Head<'a> {
     Violated(&'a str),
     InvariantError(&'a str),
     Property(PropertyKind, &'a str),
+    InitIncomplete,
     Next(Option<&'a str>, NextCause),
 }
 

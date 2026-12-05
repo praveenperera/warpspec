@@ -2547,3 +2547,47 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
         }
     }
 }
+
+#[test]
+fn incomplete_initial_state_formats_as_tlc_2102_without_totals() {
+    for backend in ["auto", "interp"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .arg("tlc")
+            .args([
+                "-tool",
+                "-workers",
+                "1",
+                "-config",
+                "interp/tests/specs/InitUnassigned.cfg",
+                "interp/tests/specs/InitUnassigned.tla",
+            ])
+            .env("WARPSPEC_CPU_BACKEND", backend)
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .env("WARPSPEC_NO_GPU", "1")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec tlc");
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(255), "{backend}: {text}");
+        let f = frames(&text);
+        let c = codes(&f);
+        assert!(
+            f.iter().any(|(code, _, body)| {
+                *code == 2102
+                    && body.contains("current state is not a legal state")
+                    && body.contains("While working on the initial state:")
+                    && body.contains("/\\ x = 0")
+                    && body.contains("/\\ y = null")
+            }),
+            "{backend}: {f:#?}"
+        );
+        // TLC omits behavior (2121), state step (2217) and closing state totals (2190/2199)
+        for absent in [2121, 2217, 2190, 2199] {
+            assert!(
+                !c.contains(&absent),
+                "{backend}: unexpected {absent} in {f:#?}"
+            );
+        }
+    }
+}

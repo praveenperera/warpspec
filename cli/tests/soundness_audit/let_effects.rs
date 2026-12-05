@@ -7,7 +7,7 @@
 
 use serde_json::{Value, json};
 
-use crate::support::{Tlc, assert_tlc};
+use crate::support::{Expect, Tlc, assert_every_run, assert_promoted, assert_tlc};
 
 /// x = 0, then x = `then`
 fn steps(then: i64) -> [Value; 2] {
@@ -53,4 +53,32 @@ fn an_invariants_let_prints_once_per_evaluation() {
         let v = assert_tlc("LetPrint", backend, &Tlc::Passed((1, 2, 1)));
         assert_eq!(v["prints"], json!(["\"once\""]), "{backend}: {v}");
     }
+}
+
+#[test]
+fn action_let_rereads_tlcget_across_tlcset_while_expression_let_caches() {
+    let one = steps(1);
+    let violated = Tlc::Violated("Inv", &one);
+    assert_every_run(
+        "LetGetAfterSet",
+        &[],
+        &Expect {
+            tier0: violated,
+            compiled: violated,
+            // compact/spill refuse specs that write TLC registers
+            compact: Tlc::Stopped("runner"),
+        },
+    );
+    assert_promoted("LetGetAfterSet", &violated);
+    let passed = Tlc::Passed((1, 2, 1));
+    assert_every_run(
+        "LetExprGetCached",
+        &[],
+        &Expect {
+            tier0: passed,
+            compiled: passed,
+            compact: Tlc::Stopped("runner"),
+        },
+    );
+    assert_promoted("LetExprGetCached", &passed);
 }

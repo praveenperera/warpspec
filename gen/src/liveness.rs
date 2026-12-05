@@ -851,7 +851,7 @@ impl<'a> Live<'a> {
                 Ast::Prime(_) | Ast::Unchanged(_) => kids(seen).max(Level::Action),
                 Ast::Ident(n) | Ast::Apply(n, _) => {
                     let body: Option<(&'a Ast, Env<'a>)> = match lookup(env, n) {
-                        Some(Bind::Lazy(b, e)) | Some(Bind::Op(_, _, b, e)) => {
+                        Some(Bind::Lazy(b, e, _)) | Some(Bind::Op(_, _, b, e)) => {
                             Some((*b, e.clone()))
                         }
                         Some(Bind::Val(_)) => None,
@@ -881,7 +881,7 @@ impl<'a> Live<'a> {
     fn unfold(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> R<Option<(&'a Ast, Env<'a>)>> {
         Ok(match a {
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(b, e)) => Some((*b, e.clone())),
+                Some(Bind::Lazy(b, e, _)) => Some((*b, e.clone())),
                 Some(_) => None,
                 None => {
                     let n2 = g.subst.get(n).map(|s| s.as_str()).unwrap_or(n);

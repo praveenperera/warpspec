@@ -121,13 +121,19 @@ enum SpecConjunct {
     Check(SpecConstant),
 }
 
-/// An INVARIANT or PROPERTY whose definition is constant, which TLC computes as it reads
-/// the cfg (`SpecProcessor.processConfigInvariants` and `processConfigProps`)
+/// An INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT that TLC checks at startup as it
+/// reads the cfg (`SpecProcessor.processConfig`)
 pub(crate) struct ConstantCheck {
     pub(crate) kind: CheckKind,
     /// The name the cfg gives it
     pub(crate) name: String,
-    pub(crate) op: OpId,
+    pub(crate) target: ConstantTarget,
+}
+
+/// Either a constant-level definition or a cfg-assigned value (`Name = val`)
+pub(crate) enum ConstantTarget {
+    Op(OpId),
+    Valued(String),
 }
 
 /// Which cfg entry a [`ConstantCheck`] is, as TLC's message names it
@@ -135,6 +141,8 @@ pub(crate) struct ConstantCheck {
 pub(crate) enum CheckKind {
     Invariant,
     Property,
+    Constraint,
+    ActionConstraint,
 }
 
 impl CheckKind {
@@ -143,6 +151,8 @@ impl CheckKind {
         match self {
             CheckKind::Invariant => "invariant",
             CheckKind::Property => "property",
+            CheckKind::Constraint => "constraint",
+            CheckKind::ActionConstraint => "action constraint",
         }
     }
 }
@@ -1134,7 +1144,7 @@ impl<'a> Loader<'a> {
             (ops[id as usize].kept && !self.replace.contains_key(&n.name)).then(|| ConstantCheck {
                 kind,
                 name: n.name.clone(),
-                op: id,
+                target: ConstantTarget::Op(id),
             })
         };
         let mut constant_checks = Vec::new();
@@ -1225,22 +1235,51 @@ impl<'a> Loader<'a> {
                 unchecked.join(", ")
             ));
         }
-        let constraints = cfg
-            .constraints
-            .iter()
-            .map(|n| state_level("CONSTRAINT", n))
-            .collect::<L<Vec<_>>>()?;
-        let action_constraints = cfg
-            .action_constraints
-            .iter()
-            .map(|n| {
-                let id = named("ACTION_CONSTRAINT", n)?;
-                if levels[id as usize] > 2 {
-                    return Err(unsupported(format!("the ACTION_CONSTRAINT {n}")));
+        // a declared constant or a definition the cfg gives a value may name a CONSTRAINT
+        // or ACTION_CONSTRAINT too; defer its refusal to `processConfig` order (after the
+        // initial-predicate check and before ASSUMEs)
+        let valued_check = |kind: CheckKind, n: &cfg::Name| -> Option<Option<ConstantCheck>> {
+            let is_named = self.modules.iter().any(|m| m.constants.contains(&n.name))
+                || (self.index.contains_key(&n.name) && !self.hidden.contains(&n.name));
+            match self.consts.get(&n.name) {
+                Some(Value::Bool(true)) if is_named => Some(None),
+                Some(v) if is_named => {
+                    let mut shown = String::new();
+                    v.write_tla(&mut shown);
+                    Some(Some(ConstantCheck {
+                        kind,
+                        name: n.name.clone(),
+                        target: ConstantTarget::Valued(shown),
+                    }))
                 }
-                Ok(Expr::Call(id, Vec::new()))
-            })
-            .collect::<L<Vec<_>>>()?;
+                _ => None,
+            }
+        };
+        let mut constraints = Vec::new();
+        for n in &cfg.constraints {
+            if let Some(check) = valued_check(CheckKind::Constraint, n) {
+                constant_checks.extend(check);
+                continue;
+            }
+            let e = state_level("CONSTRAINT", n)?;
+            if let Expr::Call(id, _) = e {
+                constant_checks.extend(startup_check(CheckKind::Constraint, n, id));
+            }
+            constraints.push(e);
+        }
+        let mut action_constraints = Vec::new();
+        for n in &cfg.action_constraints {
+            if let Some(check) = valued_check(CheckKind::ActionConstraint, n) {
+                constant_checks.extend(check);
+                continue;
+            }
+            let id = named("ACTION_CONSTRAINT", n)?;
+            if levels[id as usize] > 2 {
+                return Err(unsupported(format!("the ACTION_CONSTRAINT {n}")));
+            }
+            constant_checks.extend(startup_check(CheckKind::ActionConstraint, n, id));
+            action_constraints.push(Expr::Call(id, Vec::new()));
+        }
         let view = cfg
             .view
             .as_ref()

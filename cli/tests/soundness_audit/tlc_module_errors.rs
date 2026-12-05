@@ -7,7 +7,7 @@
 
 use serde_json::json;
 
-use crate::support::{Expect, Tlc, assert_every_run};
+use crate::support::{Expect, Tlc, assert_every_run, assert_promoted};
 
 #[test]
 fn register_reads_and_asserts_exit_as_tlc_exits() {
@@ -32,4 +32,15 @@ fn register_reads_and_asserts_exit_as_tlc_exits() {
     assert_every_run("GetNegative", &[], &folded(75));
     // Assert's message is evaluated even where the assertion holds
     assert_every_run("AssertMsgFirst", &[], &folded(255));
+    // TLCSet evaluates both arguments left-to-right before validating the register key
+    let rhs_assert = Tlc::Successor(14, "assert", &first);
+    for module in ["SetBadArgsNext", "SetStrArgsNext"] {
+        assert_every_run(module, &[], &Expect::everywhere(rhs_assert));
+        assert_promoted(module, &rhs_assert);
+    }
+    assert_every_run("SetDivArgsNext", &[], &folded(255));
+    assert_promoted(
+        "SetDivArgsNext",
+        &Tlc::Successor(255, "next_evaluation", &first),
+    );
 }

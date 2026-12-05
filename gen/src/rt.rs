@@ -47,7 +47,7 @@ pub enum When {
 
 impl When {
     /// Whether the code runs as the model runs, rather than while generating
-    fn runs(self) -> bool {
+    pub(crate) fn runs(self) -> bool {
         matches!(self, When::Next | When::Successor)
     }
 }
@@ -507,13 +507,19 @@ impl<'a> Gen<'a> {
 
     /// `TLCSet(i, x)`, which is TRUE
     fn reg_set(&self, cx: &mut Cx, env: &Env<'a>, i: i64, x: &'a Ast) -> R<V> {
-        // TLC checks the index before it evaluates the value
+        // TLC evaluates both arguments left-to-right before validating the register key
+        let x = self.ev(cx, env, x)?;
         if i < 0 {
+            // emit as a check when running so an earlier Assert/Error from evaluating `x`
+            // fires first instead of being discarded by an early Err
+            if cx.when.runs() {
+                self.check(cx, "false".into(), Kind::Error);
+                return Ok(V::C(CV::Bool(true)));
+            }
             return Err(eval_error(format!(
                 "The first argument of TLCSet should be a nonnegative integer, but instead it is:\n{i}"
             )));
         }
-        let x = self.ev(cx, env, x)?;
         self.volatile();
         self.rt.sets.set(self.rt.sets.get() + 1);
         // a register Init sets is read as the model runs, by the GPU's kernels too, and a

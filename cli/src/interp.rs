@@ -46,13 +46,15 @@ pub const ENV_MAX_STATES: &str = "WARPSPEC_TIER0_MAX_STATES";
 /// The most milliseconds a cold check searches before it hands the spec on
 pub const ENV_MAX_MS: &str = "WARPSPEC_TIER0_MAX_MS";
 
-/// The cold check's default limits. A cold compiled check spends 50 to 270 ms generating and
-/// compiling before it searches, about what the interpreter takes to generate 30,000 states,
-/// so past about that time the compile pays for itself, and promoting then costs at most
-/// twice the better of the two. The interpreter holds about 1 KB a distinct state, so the
-/// state limit keeps it near 50 MB where the time limit has not yet stopped it
-const MAX_STATES: u64 = 50_000;
-const MAX_MS: u64 = 100;
+/// The cold check's default limits. A cold Cranelift check spends roughly 25 to 270 ms
+/// generating and compiling before it searches, so promoting after 25 ms or 25,000 distinct
+/// states lets small specs finish on tier 0 in a few milliseconds while bounding the wasted
+/// cold work on fast JIT workloads. The interpreter holds about 1 KB a distinct state, so the
+/// state limit also caps pre-promotion memory near 25 MB
+const MAX_STATES: u64 = 25_000;
+const MAX_MS: u64 = 25;
+/// Fixed state limit for re-checking a compiled successor evaluation error on tier 0
+const RECHECK_MAX_STATES: u64 = 50_000;
 
 /// What tier 0 did in a check, for the report
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -407,7 +409,7 @@ pub(crate) fn fallback(
         // a fixed state limit and no time limit, so whether the interpreter answers depends
         // neither on how busy the machine is nor on the cold check's tuning
         Recheck::NextError => warpspec_interp::Limits {
-            max_distinct: Some(MAX_STATES),
+            max_distinct: Some(RECHECK_MAX_STATES),
             max_elapsed: None,
             memory: memory_limit(),
         },
@@ -706,6 +708,10 @@ fn run(
         | warpspec_interp::Verdict::PropertyViolated { .. }
         | warpspec_interp::Verdict::Deadlock => false,
         warpspec_interp::Verdict::NextError { cause, .. } => !cause.module(),
+        warpspec_interp::Verdict::InitError {
+            at: warpspec_interp::InitStep::Incomplete,
+            ..
+        } => false,
         warpspec_interp::Verdict::InvariantError { .. }
         | warpspec_interp::Verdict::InitError { .. }
         | warpspec_interp::Verdict::Assumption { .. } => true,
@@ -824,6 +830,11 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Verdict {
                 Raised::Error
             },
         }),
+        // TLC's error for an initial state that leaves a variable unassigned (exit 255, 2102)
+        V::InitError {
+            message,
+            at: warpspec_interp::InitStep::Incomplete,
+        } => Verdict::Error(EvalError::InitIncomplete(message)),
         // TLC's error computing the initial states (exit 75), in its words
         V::InitError { message, .. } => {
             Verdict::Error(EvalError::Init(message.trim_end_matches('.').to_string()))
@@ -851,7 +862,7 @@ fn stopped(v: &warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Option<S
             ..
         }
         | V::InitError {
-            at: InitStep::State(Raised::Tlc),
+            at: InitStep::State(Raised::Tlc) | InitStep::Incomplete,
             ..
         } => None,
         _ => Some(StoppedBfs::AtFailure(BfsTotals {

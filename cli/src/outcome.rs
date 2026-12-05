@@ -183,6 +183,10 @@ pub enum EvalError {
     /// Computing the initial states raised an error TLC raises there too, such as
     /// `Tail(<<>>)` or a false Assert in Init, before any initial state (TLC's exit 75)
     Init(String),
+    /// An initial state Init left with a variable unassigned, which TLC reports with
+    /// EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_INITIAL (2102), the partial state (`null`
+    /// where unassigned), no closing totals, and exit 255
+    InitIncomplete(String),
     /// `--tlc-ints`: an error of TLC's 32-bit integer arithmetic, such as an overflow
     Int { at: OverflowAt, error: IntError },
     /// `--tlc-ints`: a numeral outside TLC's 32-bit integers, which TLC fails on before it
@@ -597,11 +601,15 @@ impl Verdict {
                 OverflowAt::Next { .. } => 255,
             },
             Self::Error(EvalError::NumberTooBig { .. }) => 255,
-            // TLC's exit for a standard-module EvalException computing a successor or its VIEW
-            Self::Error(EvalError::Next {
-                raised: Raised::Module,
-                ..
-            }) => 255,
+            // TLC's exit for a standard-module EvalException computing a successor or its VIEW,
+            // or an incomplete initial state (code 2102)
+            Self::Error(
+                EvalError::Next {
+                    raised: Raised::Module,
+                    ..
+                }
+                | EvalError::InitIncomplete(_),
+            ) => 255,
             // TLC's generic error exit, for any other error evaluating a [][A]_v conjunct
             Self::Error(EvalError::ActionProperty {
                 raised: Raised::Error | Raised::Module,
@@ -1205,6 +1213,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         }
         EvalError::Assumption(_)
         | EvalError::Init(_)
+        | EvalError::InitIncomplete(_)
         | EvalError::InitView
         | EvalError::Int { .. }
         | EvalError::NumberTooBig { .. } => false,

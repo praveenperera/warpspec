@@ -42,6 +42,8 @@ pub enum Tlc<'a> {
     Deadlock(&'a [Value]),
     /// Exit 75, an evaluation error TLC raises too
     Evaluation,
+    /// Exit 76, an evaluation error TLC raises checking an invariant on a successor, with trace
+    InvEvaluation(&'a [Value]),
     /// Exit 75, an evaluation error TLC raises evaluating Init itself
     InitEvaluation,
     /// An error computing a successor: TLC's exit code, the report's error kind
@@ -237,6 +239,11 @@ pub fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value
         Tlc::Evaluation => {
             assert_eq!(code, Some(75), "{at}");
             assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+        }
+        Tlc::InvEvaluation(trace) => {
+            assert_eq!(code, Some(76), "{at}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+            assert_eq!(states(), *trace, "{at}");
         }
         Tlc::InitEvaluation => {
             assert_eq!(code, Some(75), "{at}");
