@@ -86,6 +86,37 @@ fn a_cut_in_an_earlier_action_outranks_a_later_error() {
     }
 }
 
+#[test]
+fn a_sequence_from_a_listed_set_is_cut_and_grown() {
+    // `log \in Logs`, with Logs a listed set of tuples that is not every sequence over its
+    // elements, is held as an index into that set; SubSeq and Append on it were refused
+    // ("unsupported operator SubSeq") or failed ("Append to a non-sequence")
+    for backend in ["jit", "rustc"] {
+        let (out, v) = check(
+            "cli/tests/specs/ListedSeqOps.tla",
+            &["--cpu-backend", backend],
+        );
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        // TLC: 3213 states generated, 1802 distinct, depth 13
+        assert_eq!(counts(&v), (1802, 3213, 13), "{backend}: {v}");
+    }
+}
+
+#[test]
+fn a_listed_sequence_cut_past_its_end_exits_as_tlc_does() {
+    // SubSeq(log, 1, cut) with cut above Len(log) is the Sequences module's error, which TLC
+    // exits 255 on, after the Init and Cut states
+    for backend in ["jit", "rustc"] {
+        let (out, v) = check(
+            "cli/tests/specs/ListedSubSeqError.tla",
+            &["--cpu-backend", backend],
+        );
+        assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{backend}: {v}");
+        assert_eq!(trace_of(&v, "cut"), [0, 1], "{backend}: {v}");
+    }
+}
+
 /// The length of each value `var` takes along `v`'s trace
 fn lens_of(v: &Value, var: &str) -> Vec<Option<usize>> {
     trace_of(v, var)

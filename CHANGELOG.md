@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `SubSeq` and `Append` work on a sequence typed by a listed set of tuples that is not every sequence over its elements, such as the logs with no value twice. `SubSeq` was refused as an unsupported operator.
+
 ## [0.3.2] - 2026-12-09
 
 - Removed the top-level `warpspec install-nvrtc` subcommand. On-demand NVRTC downloads still run through `warpspec check --install-nvrtc`, `WARPSPEC_INSTALL_NVRTC=1`, or the interactive prompt when direct PTX declines a model or on GPUs older than `sm_70`, and NVRTC hints now follow the selected backend and GPU architecture.
