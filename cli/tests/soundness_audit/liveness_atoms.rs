@@ -421,3 +421,259 @@ fn enabled_square_action_masks_failing_subscript_when_action_has_witness() {
         }
     }
 }
+
+/// Initial-state liveness atom errors replay `Init` as TLC does and report TLC's exact
+/// `(generated, distinct, queue, depth)` totals at the stop, and initial-state property /
+/// invariant evaluation errors populate those totals and omit the trace (matching TLC `[]`)
+#[test]
+fn initial_liveness_atom_and_property_errors_match_tlc() {
+    struct InitCase {
+        name: &'static str,
+        tla: &'static str,
+        cfg: &'static str,
+        exit: i32,
+        kind: &'static str,
+        totals: (u64, u64, u64, u64),
+        safety_only: bool,
+    }
+
+    let cases = [
+        InitCase {
+            name: "LiveInitAtomBare",
+            tla: r#"---- MODULE LiveInitAtomBare ----
+EXTENDS Integers
+VARIABLE x
+Init == x \in 0..4
+Next == UNCHANGED x
+Bad == x # 2 \/ x \div (x - 2) = 1
+Prop == <> Bad
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            exit: 255,
+            kind: "liveness_evaluation",
+            totals: (5, 5, 5, 1),
+            safety_only: false,
+        },
+        InitCase {
+            name: "LiveInitAtomAndFirstCount",
+            tla: r#"---- MODULE LiveInitAtomAndFirstCount ----
+EXTENDS Integers
+VARIABLE x
+Init == x \in 0..4
+Next == UNCHANGED x
+Bad == x # 2 \/ x \div (x - 2) = 1
+Prop == <> Bad
+Inv == x < 4
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n",
+            exit: 255,
+            kind: "liveness_evaluation",
+            totals: (5, 5, 5, 1),
+            safety_only: false,
+        },
+        InitCase {
+            name: "LiveFuzz09",
+            tla: r#"---- MODULE LiveFuzz09 ----
+EXTENDS Integers
+VARIABLE x
+Init == x \in {0, 2}
+Advance == x < 3 /\ x' = x + 1
+Next == IF x = 0 THEN x' \in {1, 2, 3} ELSE UNCHANGED x
+Spec == Init /\ [][Next]_x /\ WF_x(Advance)
+Inv == x # 2
+Prop == <>((<>([]((x = 0))) /\ <>(<>((x # 0 \/ x \div x = 1)))))
+====
+"#,
+            cfg: "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n",
+            exit: 255,
+            kind: "liveness_evaluation",
+            totals: (2, 2, 2, 1),
+            safety_only: false,
+        },
+        InitCase {
+            name: "LiveInitAtomInvAt3",
+            tla: r#"---- MODULE LiveInitAtomInvAt3 ----
+EXTENDS Integers
+VARIABLE x
+Init == x \in 0..4
+Next == UNCHANGED x
+Bad == x # 2 \/ x \div (x - 2) = 1
+Prop == <> Bad
+Inv == x < 3
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n",
+            exit: 255,
+            kind: "liveness_evaluation",
+            totals: (4, 4, 4, 1),
+            safety_only: false,
+        },
+        InitCase {
+            name: "LiveInitAtomNestedErr",
+            tla: r#"---- MODULE LiveInitAtomNestedErr ----
+EXTENDS Integers
+VARIABLE x
+Init == x \in 0..4
+Next == UNCHANGED x
+Bad == (x # 2 \/ x \div (x - 2) = 1) /\ (x # 3 \/ x \div (x - 3) = 1)
+Prop == <> Bad
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            exit: 75,
+            kind: "init_evaluation",
+            totals: (4, 4, 4, 1),
+            safety_only: false,
+        },
+        InitCase {
+            name: "InitialConjOrderRev",
+            tla: r#"---- MODULE InitialConjOrderRev ----
+EXTENDS Integers
+VARIABLE x
+Init == (x = 0) \/ (x = 1)
+Next == x' = x
+Bad == x \div x = 1
+Prop == Bad /\ (x = 1)
+Inv == x # 1
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n",
+            exit: 75,
+            kind: "evaluation",
+            totals: (1, 1, 1, 1),
+            safety_only: false,
+        },
+        InitCase {
+            name: "LiveTautologyError",
+            tla: r#"---- MODULE LiveTautologyError ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Bad == x \div x = 1
+Prop == [] (Bad \/ ~Bad)
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            exit: 75,
+            kind: "evaluation",
+            totals: (1, 1, 1, 1),
+            safety_only: true,
+        },
+        InitCase {
+            name: "InitInvErrSecond",
+            tla: r#"---- MODULE InitInvErrSecond ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1 \/ x = 0 \/ x = 2
+Next == UNCHANGED x
+Inv == x \div x = 1
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            exit: 75,
+            kind: "evaluation",
+            totals: (2, 2, 2, 1),
+            safety_only: true,
+        },
+    ];
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let live_modes: &[&[&str]] = &[
+        &[],
+        &["--no-trace"],
+        &["--spill", spill, "--spill-ram", "0"],
+        &["--spill", spill, "--spill-ram", "0", "--no-trace"],
+    ];
+    let safety_modes: &[&[&str]] = &[
+        &[],
+        &["--no-trace"],
+        &["--compact", "64"],
+        &["--compact", "64", "--no-trace"],
+        &["--compact", "64", "--spill", spill, "--spill-ram", "0"],
+        &[
+            "--compact",
+            "64",
+            "--spill",
+            spill,
+            "--spill-ram",
+            "0",
+            "--no-trace",
+        ],
+    ];
+    for b in BACKENDS {
+        for c in &cases {
+            let (spec, conf) = write_spec(dir.path(), c.name, c.tla, c.cfg);
+            let modes = if c.safety_only {
+                safety_modes
+            } else {
+                live_modes
+            };
+            for extra in modes {
+                let _ = std::fs::remove_dir_all(spill);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&conf),
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(*extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{} {b} {extra:?}: {v}", c.name);
+                assert_eq!(out.status.code(), Some(c.exit), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert_eq!(v["error"]["kind"], c.kind, "{at}");
+                if !c.safety_only || extra.contains(&"--no-trace") {
+                    assert!(v["trace"].is_null(), "expected empty trace: {at}");
+                }
+                let s = &v["runner"]["stopped_bfs"];
+                let got = ["generated", "distinct", "queue", "depth"]
+                    .map(|k| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {at}")));
+                assert_eq!(got, <[u64; 4]>::from(c.totals), "{at}");
+            }
+        }
+    }
+    // `warpspec tlc` prints TLC's (1, 1, 1, 1) closing totals and no behavior trace on
+    // initial-state property evaluation errors, on both CPU backends
+    for b in BACKENDS {
+        for c in cases
+            .iter()
+            .filter(|c| matches!(c.name, "InitialConjOrderRev" | "LiveTautologyError"))
+        {
+            let (spec, conf) = write_spec(dir.path(), c.name, c.tla, c.cfg);
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .args(["tlc", "-workers", "1", "-config", arg(&conf), arg(&spec)])
+                .env("WARPSPEC_GEN", crate::harness::generator())
+                .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
+                .env("WARPSPEC_CPU_BACKEND", b)
+                .env("WARPSPEC_NO_GPU", "1")
+                .output()
+                .expect("run warpspec tlc");
+            let text = crate::harness::stdout(&out);
+            assert_eq!(out.status.code(), Some(75), "{} {b}: {text}", c.name);
+            assert!(
+                text.contains(
+                    "1 states generated, 1 distinct states found, 1 states left on queue."
+                ),
+                "{} {b}: {text}",
+                c.name
+            );
+            assert!(
+                text.contains("The depth of the complete state graph search is 1."),
+                "{} {b}: {text}",
+                c.name
+            );
+            assert!(!text.contains("State 1:"), "{} {b}: {text}", c.name);
+        }
+    }
+}

@@ -47,7 +47,9 @@ Next == A \cdot B",
         totals: (1, 1, 0, 1),
         trace: &[(0, 0)],
     },
-    // B leaves y unassigned: A's x = 1 counts, then B's successor counts and is rejected
+    // B leaves y unassigned: A's x = 1 counts, then B's successor counts and is rejected.
+    // State vectors have no null sentinel, so `incomplete_successor` intentionally renders only
+    // the complete predecessor states up to the source state (shared with plain Next below)
     Case {
         name: "CdotPartialB",
         defs: r"A == x' = 1 /\ y' = 0
@@ -165,6 +167,207 @@ fn a_composition_or_an_incomplete_successor_stops_as_tlc_does() {
                             c.trace.iter().map(|&(x, y)| json!([x, y])).collect();
                         assert_eq!(trace(&v), want, "{at}");
                     }
+                }
+            }
+        }
+    }
+}
+
+/// `TLCSet`, `TLCGet`, and `PrintT` inside `A \cdot B` execute in TLC's left-to-right order
+/// across all branches of `A` before any successor of `A` is counted or `B` runs, and keep
+/// persistent register state into later branches of `A` and into `B` (as confirmed against
+/// `tla2tools.jar -workers 1 -Dtlc2.tool.impl.Tool.cdot=true`)
+#[test]
+fn a_composition_keeps_tlc_register_and_print_order() {
+    struct RtCase {
+        name: &'static str,
+        tla: &'static str,
+        cfg: &'static str,
+        exit: i32,
+        result: &'static str,
+        totals: (u64, u64, u64, u64),
+        trace_x: &'static [i64],
+        prints: &'static [&'static str],
+    }
+
+    let cases = [
+        // A1 sets register 0 to 1, A2 reads it and emits x = 2, B takes x = 2 to 4 (violating Inv)
+        RtCase {
+            name: "ComposeSetGuard",
+            tla: r#"---- MODULE ComposeSetGuard ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0 /\ TLCSet(0, 0)
+A1 == x' = 1 /\ TLCSet(0, 1)
+A2 == TLCGet(0) = 1 /\ x' = 2
+A == A1 \/ A2
+B == x' = x + 2
+Next == IF x = 0 THEN A \cdot B ELSE UNCHANGED x
+Inv == x < 4
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            exit: 12,
+            result: "violation",
+            totals: (5, 3, 1, 2),
+            trace_x: &[0, 4],
+            prints: &[],
+        },
+        // A1 sets register 0 to 1, causing A2 to take the THEN branch and divide by zero in A
+        RtCase {
+            name: "ComposeSetError",
+            tla: r#"---- MODULE ComposeSetError ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0 /\ TLCSet(0, 0)
+A1 == x' = 1 /\ TLCSet(0, 1)
+A2 == IF TLCGet(0) = 1 THEN (x \div x = 1 /\ x' = 2) ELSE x' = 2
+A == A1 \/ A2
+B == x' = x + 2
+Next == IF x = 0 THEN A \cdot B ELSE UNCHANGED x
+Inv == x < 5
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            exit: 255,
+            result: "error",
+            totals: (1, 1, 0, 1),
+            trace_x: &[0],
+            prints: &[],
+        },
+        // A1 reads register 0 (= 0) before A2 sets it to 1, and B sees register 0 = 1
+        RtCase {
+            name: "ComposeGetBeforeSet",
+            tla: r#"---- MODULE ComposeGetBeforeSet ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0 /\ TLCSet(0, 0)
+A1 == TLCGet(0) = 0 /\ x' = 1
+A2 == TLCSet(0, 1) /\ x' = 2
+B == x' = x + TLCGet(0) + 1
+Next == IF x = 0 THEN (A1 \/ A2) \cdot B ELSE UNCHANGED x
+Inv == x < 4
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            exit: 12,
+            result: "violation",
+            totals: (5, 3, 1, 2),
+            trace_x: &[0, 4],
+            prints: &[],
+        },
+        // A1 and A2 both print before B runs on either intermediate state
+        RtCase {
+            name: "ComposePrintOrder",
+            tla: r#"---- MODULE ComposePrintOrder ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+A1 == PrintT("a1") /\ x' = 1
+A2 == PrintT("a2") /\ x' = 2
+B == PrintT(x) /\ x' = x + 10
+Next == IF x = 0 THEN (A1 \/ A2) \cdot B ELSE UNCHANGED x
+Inv == x < 100
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            exit: 0,
+            result: "ok",
+            totals: (7, 3, 0, 2),
+            trace_x: &[],
+            prints: &["\"a1\"", "\"a2\"", "1", "2"],
+        },
+        // A pruned successor after TLCSet in A must still be traced accurately on both backends
+        RtCase {
+            name: "ComposeSetPrunedTrace",
+            tla: r#"---- MODULE ComposeSetPrunedTrace ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0 /\ TLCSet(0, 0)
+A1 == x' = 1 /\ TLCSet(0, 1)
+A2 == TLCGet(0) = 1 /\ x' = 2
+B == x' = x + 2
+Next == IF x = 0 THEN (A1 \/ A2) \cdot B ELSE UNCHANGED x
+Inv == x < 4
+Bound == x # 4
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Bound\n",
+            exit: 12,
+            result: "violation",
+            totals: (5, 2, 1, 2),
+            trace_x: &[0, 4],
+            prints: &[],
+        },
+        // An error in A stops before any PrintT after it in the same branch runs
+        RtCase {
+            name: "ComposeErrThenPrint",
+            tla: r#"---- MODULE ComposeErrThenPrint ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+A1 == x \div x = 1 /\ PrintT("NOPE") /\ x' = 1
+B == x' = x + 1
+Next == IF x = 0 THEN A1 \cdot B ELSE UNCHANGED x
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\n",
+            exit: 255,
+            result: "error",
+            totals: (1, 1, 0, 1),
+            trace_x: &[0],
+            prints: &[],
+        },
+    ];
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    for b in BACKENDS {
+        for c in &cases {
+            let (p, f) = write_spec(dir.path(), c.name, c.tla, c.cfg);
+            for extra in [&[][..], &["--no-trace"]] {
+                let mut args = vec![
+                    "check",
+                    arg(&p),
+                    arg(&f),
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{} {b} {extra:?}: {v}", c.name);
+                assert_eq!(out.status.code(), Some(c.exit), "{at}");
+                assert_eq!(v["result"], c.result, "{at}");
+                let got_totals = if c.result == "ok" {
+                    (
+                        v["stats"]["generated"].as_u64().expect("generated"),
+                        v["stats"]["distinct"].as_u64().expect("distinct"),
+                        0,
+                        v["stats"]["depth"].as_u64().expect("depth"),
+                    )
+                } else {
+                    stopped(&v)
+                };
+                assert_eq!(got_totals, c.totals, "{at}");
+                let got_prints: Vec<&str> = v["prints"]
+                    .as_array()
+                    .expect("prints")
+                    .iter()
+                    .map(|p| p.as_str().expect("print string"))
+                    .collect();
+                assert_eq!(got_prints, c.prints, "{at}");
+                if !extra.contains(&"--no-trace") && !c.trace_x.is_empty() {
+                    let got_x: Vec<i64> = v["trace"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("trace: {at}"))
+                        .iter()
+                        .map(|s| s["vars"]["x"].as_i64().expect("x"))
+                        .collect();
+                    assert_eq!(got_x, c.trace_x, "{at}");
                 }
             }
         }

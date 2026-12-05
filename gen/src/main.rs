@@ -4047,21 +4047,29 @@ fn compile_staged(
     let mut failing = Vec::new();
     let mut probes = BTreeSet::new();
     for mut b in brs {
-        // TLC raises an error before evaluating the guards after it, so an error that precedes
-        // some of the branch's guards gets a slot of its own under only the guards before it
-        let full = (b.pre.len(), b.post.len(), b.family.len());
+        // TLC raises an error before evaluating the guards and effects after it, so an error
+        // that precedes some of the branch's guards or effects gets a slot of its own under
+        // only the guards and effects before it
+        let full = (
+            b.pre.len(),
+            b.post.len(),
+            b.family.len(),
+            b.effects.run().len(),
+        );
         // each error with whether it is raised inside an action composition
         type Errs = Vec<(String, stage::Kind, bool)>;
-        let mut at: BTreeMap<(usize, usize, usize), Errs> = BTreeMap::new();
-        for (i, (ok, np, nq, nf, k)) in b.err_at.iter().enumerate() {
-            if b.dead || (*np, *nq, *nf) != full {
+        let mut at: BTreeMap<(usize, usize, usize, usize), Errs> = BTreeMap::new();
+        for (i, (ok, np, nq, nf, ne, k)) in b.err_at.iter().enumerate() {
+            if b.dead || (*np, *nq, *nf, *ne) != full {
                 let composed = b.composed_err_from.is_some_and(|c| c <= i);
-                at.entry((*np, *nq, *nf))
-                    .or_default()
-                    .push((ok.clone(), k.stopping(), composed));
+                at.entry((*np, *nq, *nf, *ne)).or_default().push((
+                    ok.clone(),
+                    k.stopping(),
+                    composed,
+                ));
             }
         }
-        for ((np, nq, nf), oks) in at {
+        for ((np, nq, nf, ne), oks) in at {
             let fkey: Vec<(String, String, String)> = b.family[..nf]
                 .iter()
                 .map(|l| (l.cur.clone(), l.has.clone(), l.next.clone()))
@@ -4070,6 +4078,7 @@ fn compile_staged(
                 b.pre[..np].to_vec(),
                 b.post[..nq].to_vec(),
                 fkey,
+                b.effects.run()[..ne].to_vec(),
                 oks.iter().map(|(c, _, _)| c.clone()).collect::<Vec<_>>(),
             );
             if !probes.insert(key) {
@@ -4085,8 +4094,9 @@ fn compile_staged(
             p.checks = oks.into_iter().map(|(c, k, _)| (c, k)).collect();
             p.mult.clear();
             p.probe = true;
-            // the branch's own slot runs its effects, after the guards that come before them
-            p.effects.clear_run();
+            // keep only the effects evaluated before this error, so later ones do not run
+            // before the check can stop the run
+            p.effects.truncate_run(ne);
             // a family slot's guards over a loop level hold for some iterations only, so
             // they leave the enabled mask for the builder
             if !p.family.is_empty() {

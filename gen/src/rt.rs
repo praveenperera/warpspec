@@ -108,6 +108,13 @@ impl Effects {
         }
     }
 
+    /// Keeps only the first `n` effects the model runs
+    pub fn truncate_run(&mut self, n: usize) {
+        if let Some(e) = &mut self.0 {
+            e.run.truncate(n);
+        }
+    }
+
     /// Takes the effects the model runs
     pub fn take_run(&mut self) -> Vec<String> {
         self.0

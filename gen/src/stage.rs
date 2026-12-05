@@ -393,11 +393,11 @@ pub struct Cx {
     /// The TLC action this branch belongs to, for counterexample traces
     pub act: Act,
     /// each Error check raised, with how many guards over the current state, over primed
-    /// variables, and how many family levels preceded it: TLC raises it before evaluating
-    /// the guards and domains after it. Where no successor is built (`builds_nothing`) a
-    /// Truncated check is kept here too, with its kind, since the guards after it may read
-    /// the value it cut short
-    pub err_at: Vec<(String, usize, usize, usize, Kind)>,
+    /// variables, how many family levels, and how many runtime effects preceded it: TLC raises
+    /// it before evaluating the guards, domains and effects after it. Where no successor is
+    /// built (`builds_nothing`) a Truncated check is kept here too, with its kind, since the
+    /// guards after it may read the value it cut short
+    pub err_at: Vec<(String, usize, usize, usize, usize, Kind)>,
     /// the branch ends at a guard that is false wherever it is evaluated, after raising errors
     /// that hold under the guards before them, so it yields only those errors
     pub dead: bool,
@@ -3090,13 +3090,22 @@ impl<'a> Gen<'a> {
             None => ok.clone(),
             Some(g) => format!("!{g} || ({ok})"),
         };
-        let pos = (cx.pre.len(), cx.post.len(), cx.family.len());
+        let pos = (
+            cx.pre.len(),
+            cx.post.len(),
+            cx.family.len(),
+            cx.effects.run().len(),
+        );
         let key = (ok.clone(), kind.class());
         if !cx.no_merge
             && let Some((i, old, err_ix)) = cx.check_ix.get(&key).cloned()
             && i >= cx.check_floor
             && i < cx.checks.len()
-            && err_ix.is_none_or(|ei| cx.err_at.get(ei).is_some_and(|e| (e.1, e.2, e.3) == pos))
+            && err_ix.is_none_or(|ei| {
+                cx.err_at
+                    .get(ei)
+                    .is_some_and(|e| (e.1, e.2, e.3, e.4) == pos)
+            })
         {
             let g = match (old, guard) {
                 (None, _) | (_, None) => None,
@@ -3117,7 +3126,8 @@ impl<'a> Gen<'a> {
         // guards before it hold, as an error does
         let err_ix = if kind.raises() || (kind == Kind::Truncated && cx.builds_nothing()) {
             let ei = cx.err_at.len();
-            cx.err_at.push((code.clone(), pos.0, pos.1, pos.2, kind));
+            cx.err_at
+                .push((code.clone(), pos.0, pos.1, pos.2, pos.3, kind));
             Some(ei)
         } else {
             None
@@ -7065,7 +7075,12 @@ impl<'a> Gen<'a> {
     /// Moves the check of each value cut short that `reads` says the next guard reads to
     /// `err_at`, at that guard's position, as `raise_cuts_read_by` does
     pub fn raise_cuts(&self, cx: &mut Cx, reads: impl Fn(&[Stmt], &str) -> bool) {
-        let pos = (cx.pre.len(), cx.post.len(), cx.family.len());
+        let pos = (
+            cx.pre.len(),
+            cx.post.len(),
+            cx.family.len(),
+            cx.effects.run().len(),
+        );
         for c in &cx.cut {
             let Some((code, kind)) = cx.checks.get(c.ix).cloned() else {
                 continue;
@@ -7079,7 +7094,7 @@ impl<'a> Gen<'a> {
                 None => cx
                     .err_at
                     .iter()
-                    .any(|e| e.0 == code && e.4.class() == kind.class()),
+                    .any(|e| e.0 == code && e.5.class() == kind.class()),
             };
             // a merged check keeps the first site of its class, so the classes are compared
             if kind.class() != c.kind.class() || raised || !reads(&cx.stmts, &c.value) {
@@ -7088,7 +7103,7 @@ impl<'a> Gen<'a> {
             if let Some((i, g, None)) = entry {
                 cx.check_ix.insert(key, (i, g, Some(cx.err_at.len())));
             }
-            cx.err_at.push((code, pos.0, pos.1, pos.2, kind));
+            cx.err_at.push((code, pos.0, pos.1, pos.2, pos.3, kind));
         }
     }
 
@@ -13663,7 +13678,7 @@ impl<'a> Gen<'a> {
     /// short at a CONSTRAINT cap stops the run as an overflow where the guards before it hold
     pub fn witness_checks(&self, out: &mut Cx, b: &Cx, gd: &V, open: &V) -> R<Vec<(String, Kind)>> {
         let mut oks = Vec::new();
-        for (ok, np, nq, _, k) in &b.err_at {
+        for (ok, np, nq, _, _, k) in &b.err_at {
             if ok == "true" {
                 continue;
             }

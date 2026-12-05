@@ -2854,6 +2854,7 @@ fn trace_module(m: &Model, families: bool) -> String {
     };
     let build = format!("{past}{build}");
     let overflow = format!("{past}{overflow}");
+    let pruned_build = format!("{past}{pruned_build}");
     // one pass, as the arms and universes quote spec strings that may spell a placeholder
     // the decoders above have registered every helper they call; each group is imported
     // whole, though the decoders call only some of it
@@ -2880,7 +2881,7 @@ fn trace_module(m: &Model, families: bool) -> String {
             ("@MASK@", mask),
             ("@BUILD@", &build),
             ("@OVERFLOW@", &overflow),
-            ("@PRUNED_BUILD@", pruned_build),
+            ("@PRUNED_BUILD@", &pruned_build),
             ("@PRUNED_ARMS@", pruned_arms.trim_end()),
             ("@INIT_ARMS@", init_arms.trim_end()),
             ("@HELPERS@", &helpers),
@@ -3129,7 +3130,7 @@ pub mod trace {
     /// check TLC still makes on it: its slot, the failure's code as `Sink::pruned` takes it and
     /// the cursor its slot started from, in the order `successors` reaches them
     pub fn pruned<F: FnMut(u32, u32, &[u64])>(s: &State, mut f: F) {
-        let m = super::enabled(s);
+        @MASK@
         let mut w = 0;
         while w < MASK_WORDS {
             let mut b = m[w];

@@ -806,18 +806,52 @@ pub(crate) fn check_level_stop<P: Spec>(err: u64, inv: u32, multi_inv: bool, fin
 }
 
 /// Stops Init with error bits `err` and lowest failing invariant code `inv` on the first
-/// initial state that fails in TLC's order
+/// initial state that fails in TLC's order, recording TLC's totals there
 pub(crate) fn check_init_stop<P: Spec>(err: u64, inv: u32) -> Result<()> {
-    if err & ERR_INVARIANT != 0 && P::meta().runtime.is_none() {
-        let mut seen = std::collections::HashSet::new();
-        for s in P::init() {
-            if seen.insert(P::fingerprint(s)) {
-                let c = P::invariants_hold(s);
-                if c != 0 {
-                    let capacity = err & !SPEC_ERRORS;
-                    return check::<P>(ERR_INVARIANT | capacity, c);
+    if err & ERR_INVARIANT != 0 {
+        let init = P::init();
+        let init_gen = P::meta().init_generated;
+        let exact = init.len() as u64 == init_gen;
+        let find = || {
+            let mut seen = std::collections::HashSet::new();
+            for (idx, s) in init.iter().enumerate() {
+                if seen.insert(P::fingerprint(s)) {
+                    let c = P::invariants_hold(s);
+                    if c != 0 {
+                        let distinct = seen.len() as u64;
+                        let generated = if exact { (idx + 1) as u64 } else { init_gen };
+                        return (Some(c), generated, distinct);
+                    }
                 }
             }
+            (None, init_gen, seen.len() as u64)
+        };
+        let (found, generated, distinct) = if P::meta().runtime.is_none() {
+            find()
+        } else {
+            let saved = crate::rt::snapshot();
+            let old_level = crate::rt::level();
+            let was = crate::rt::mute(crate::rt::Mute::Prints);
+            crate::rt::replay_from_start();
+            crate::rt::set_level(0);
+            let r = find();
+            crate::rt::restore(&saved);
+            crate::rt::mute(was);
+            crate::rt::set_level(u64::try_from(old_level).unwrap_or(0));
+            r
+        };
+        if let Some(c) = found {
+            // TLC prints closing totals on an initial-state evaluation error, not on an
+            // initial-state invariant violation
+            if matches!(InvFailure::parse::<P>(c), Ok(InvFailure::EvalError(_))) {
+                crate::progress::stopped_in_init(generated, distinct);
+            }
+            let capacity = err & !SPEC_ERRORS;
+            return check::<P>(ERR_INVARIANT | capacity, c);
+        }
+        let pruned = init_pruned_inv::<P>();
+        if pruned != 0 && matches!(InvFailure::parse::<P>(pruned), Ok(InvFailure::EvalError(_))) {
+            crate::progress::stopped_in_init(generated, distinct);
         }
     }
     check::<P>(err, inv)

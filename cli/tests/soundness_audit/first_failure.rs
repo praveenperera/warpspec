@@ -793,3 +793,119 @@ fn liveness_atom_errors_keep_each_solutions_checks_together() {
         }
     }
 }
+
+/// Trace reconstruction selects whichever failing successor `Next` emitted first on the
+/// failing level, whether pruned by `CONSTRAINT` or kept:
+/// - `CompFuzz41`: pruned `(3, 1)` emitted before kept `(4, 0)` from `(0, 0)` -> trace ends at `(3, 1)`
+/// - `KeptBeforePruned`: kept `(4, 0)` emitted before pruned `(3, 1)` from `(0, 0)` -> trace ends at `(4, 0)`
+/// - `PrunedBeforeKeptAcrossParents`: pruned `(3, 1)` from parent `(1, 0)` before kept `(4, 0)` from `(2, 0)` -> trace ends at `(3, 1)`
+#[test]
+fn trace_selection_respects_pruned_and_kept_emission_order() {
+    struct OrderCase {
+        name: &'static str,
+        tla: &'static str,
+        cfg: &'static str,
+        totals: (u64, u64, u64, u64),
+        trace: Vec<Value>,
+    }
+
+    let cases = [
+        OrderCase {
+            name: "CompFuzz41",
+            tla: r#"---- MODULE CompFuzz41 ----
+EXTENDS Integers, TLC
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+A == x' \in {1, 2} /\ (y' = 0 \/ y' = 1)
+B == IF x = 1 THEN x' = 3 /\ y' = 1 ELSE x' = 4 /\ y' = 0
+Next == IF x = 0 THEN (A \cdot B) ELSE UNCHANGED <<x, y>>
+Inv == x + y < 4
+Bound == x # 3
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Bound\n",
+            totals: (6, 1, 0, 1),
+            trace: vec![json!({"x": 0, "y": 0}), json!({"x": 3, "y": 1})],
+        },
+        OrderCase {
+            name: "KeptBeforePruned",
+            tla: r#"---- MODULE KeptBeforePruned ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == IF x = 0 THEN ((x' = 4 /\ y' = 0) \/ (x' = 3 /\ y' = 1)) ELSE UNCHANGED <<x, y>>
+Inv == x + y < 4
+Bound == x # 3
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Bound\n",
+            totals: (2, 2, 0, 2),
+            trace: vec![json!({"x": 0, "y": 0}), json!({"x": 4, "y": 0})],
+        },
+        OrderCase {
+            name: "PrunedBeforeKeptAcrossParents",
+            tla: r#"---- MODULE PrunedBeforeKeptAcrossParents ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next ==
+  \/ (x = 0 /\ ((x' = 1 /\ y' = 0) \/ (x' = 2 /\ y' = 0)))
+  \/ (x = 1 /\ x' = 3 /\ y' = 1)
+  \/ (x = 2 /\ x' = 4 /\ y' = 0)
+  \/ (x > 2 /\ UNCHANGED <<x, y>>)
+Inv == x + y < 4
+Bound == x # 3
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Bound\n",
+            totals: (4, 3, 1, 2),
+            trace: vec![
+                json!({"x": 0, "y": 0}),
+                json!({"x": 1, "y": 0}),
+                json!({"x": 3, "y": 1}),
+            ],
+        },
+    ];
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let modes: &[&[&str]] = &[
+        &["--threads", "1"],
+        &["--threads", "1", "--no-trace"],
+        &["--threads", "1", "--compact", "64"],
+        &["--threads", "1", "--compact", "64", "--no-trace"],
+        &[
+            "--threads",
+            "1",
+            "--compact",
+            "64",
+            "--spill",
+            spill,
+            "--spill-ram",
+            "0",
+        ],
+    ];
+    for b in BACKENDS {
+        for c in &cases {
+            for extra in modes {
+                let _ = std::fs::remove_dir_all(spill);
+                let (code, v) = check(dir.path(), c.name, c.tla, c.cfg, b, extra);
+                let at = format!("{} {b} {extra:?}: {v}", c.name);
+                assert_eq!(code, Some(12), "{at}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                let s = &v["runner"]["stopped_bfs"];
+                let got_totals = (
+                    s["generated"].as_u64().expect("generated"),
+                    s["distinct"].as_u64().expect("distinct"),
+                    s["queue"].as_u64().expect("queue"),
+                    s["depth"].as_u64().expect("depth"),
+                );
+                assert_eq!(got_totals, c.totals, "{at}");
+                if !extra.contains(&"--no-trace") {
+                    assert_eq!(trace(&v), c.trace, "{at}");
+                }
+            }
+        }
+    }
+}

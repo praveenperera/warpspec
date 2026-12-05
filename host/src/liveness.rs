@@ -34,8 +34,8 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::generated::{
-    AtomAt, Fault, GenSink, PrunedFail, SafetyStop, Spec, check, first_failure, init_error, init_eval_error,
-    init_pruned_inv, node_reaches, summary,
+    AtomAt, Fault, GenSink, InvFailure, PrunedFail, SafetyStop, Spec, check, first_failure, init_error,
+    init_eval_error, init_pruned_inv, node_reaches, summary,
 };
 use crate::trace::{self, Lasso, PropertyKind, render_action, render_initial_property, render_lasso, render_step_failure};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
@@ -1002,12 +1002,21 @@ fn atom_name<P: Spec>(base: usize, code: u32) -> &'static str {
 /// initial predicates of `at` itself, which the model's `live::state` never reaches past the
 /// failed atom, are taken to hold
 pub(crate) fn init_atom_error<P: Spec>(init: &[P::St], at: &P::St, atom: u32) -> Result<()> {
+    let init_gen = P::meta().init_generated;
+    let exact_gen = init.len() as u64 == init_gen;
     let at_fp = P::fingerprint(at);
     let mut seen = std::collections::HashSet::new();
     let mut past = false;
     let mut bits = vec![0u64; P::meta().live.state_atoms.div_ceil(64).max(1)];
     let nested = |code: u32| bail!("checker error: {}: error evaluating liveness atom {}", crate::generated::INIT_EVAL_ERROR, atom_name::<P>(0, code));
-    for s in init {
+    let record = |idx: Option<usize>, distinct: usize| {
+        let generated = match idx {
+            Some(i) if exact_gen => (i + 1) as u64,
+            _ => init_gen,
+        };
+        crate::progress::stopped_in_init(generated, distinct as u64);
+    };
+    for (idx, s) in init.iter().enumerate() {
         let fp = P::fingerprint(s);
         if !seen.insert(fp) {
             continue;
@@ -1016,6 +1025,7 @@ pub(crate) fn init_atom_error<P: Spec>(init: &[P::St], at: &P::St, atom: u32) ->
             if fp == at_fp {
                 past = true;
                 if P::invariants_hold(s) != 0 {
+                    record(Some(idx), seen.len());
                     return atom_error::<P>(0, atom, false);
                 }
             }
@@ -1026,10 +1036,17 @@ pub(crate) fn init_atom_error<P: Spec>(init: &[P::St], at: &P::St, atom: u32) ->
         let bit = |a: u32| bits[a as usize / 64] >> (a % 64) & 1 == 1;
         match InitFailure::of::<P>(e, || P::invariants_hold(s), bit) {
             None => {}
-            Some(InitFailure::Found(a) | InitFailure::PropertyError(a)) => return nested(a),
-            Some(InitFailure::Invariant(_) | InitFailure::Property(_)) => return atom_error::<P>(0, atom, false),
+            Some(InitFailure::Found(a) | InitFailure::PropertyError(a)) => {
+                record(Some(idx), seen.len());
+                return nested(a);
+            }
+            Some(InitFailure::Invariant(_) | InitFailure::Property(_)) => {
+                record(Some(idx), seen.len());
+                return atom_error::<P>(0, atom, false);
+            }
         }
     }
+    record(None, seen.len());
     init_eval_error::<P>()?;
     atom_error::<P>(0, atom, false)
 }
@@ -1260,15 +1277,15 @@ fn explore<P: Spec>(
         // meets (gen/src/main.rs `order_init_checks`), so every kept state here precedes the
         // pruned failures listed
         if let Some((s, InitFailure::Found(a))) = got.first {
-            // TLC stops with the error as it adds the state, the states before it found, each
-            // queued, and its totals there are the run's whatever Init's replay then meets
-            tot.distinct = u64::from(s) + 1;
-            crate::progress::stopped_in_init(tot.gen_all, tot.distinct);
+            // TLC replays Init after the atom error, adding every distinct state up to the
+            // end of Init or the first failure the replay meets; `init_atom_error` records
+            // TLC's totals where that replay stops
             let words = g.states.range(s as usize * P::W, (s as usize + 1) * P::W)?;
             init_atom_error::<P>(P::init(), &P::load(&words), a)?;
         }
         if let Some(p) = pruned_init_property::<P>(P::meta().init_pruned) {
             if p.error.is_some() {
+                crate::progress::stopped_in_init(tot.gen_all, distinct);
                 atom_error::<P>(0, P::meta().live.init[p.k].1 + 1, true)?;
             }
             tot.distinct = distinct;
@@ -1281,13 +1298,30 @@ fn explore<P: Spec>(
         // PROPERTY first
         let pruned = init_pruned_inv::<P>();
         if pruned != 0 {
-            check::<P>(got.err | ERR_INVARIANT, first_failure(got.inv, pruned))?;
+            let code = first_failure(got.inv, pruned);
+            if matches!(InvFailure::parse::<P>(code), Ok(InvFailure::EvalError(_))) {
+                crate::progress::stopped_in_init(tot.gen_all, distinct);
+            }
+            check::<P>(got.err | ERR_INVARIANT, code)?;
         }
+        let stop_at = |s: u32| {
+            let d = u64::from(s) + 1;
+            let gen_count = if distinct == tot.gen_all { d } else { tot.gen_all };
+            crate::progress::stopped_in_init(gen_count, d);
+        };
         match got.first {
             // handled above
             None | Some((_, InitFailure::Found(_))) => {}
-            Some((_, InitFailure::Invariant(c))) => check::<P>(ERR_INVARIANT, c)?,
-            Some((_, InitFailure::PropertyError(a))) => atom_error::<P>(0, a, true)?,
+            Some((s, InitFailure::Invariant(c))) => {
+                if matches!(InvFailure::parse::<P>(c), Ok(InvFailure::EvalError(_))) {
+                    stop_at(s);
+                }
+                check::<P>(ERR_INVARIANT, c)?;
+            }
+            Some((s, InitFailure::PropertyError(a))) => {
+                stop_at(s);
+                atom_error::<P>(0, a, true)?;
+            }
             Some((s, InitFailure::Property(k))) => {
                 tot.distinct = distinct;
                 let name = P::meta().live.init[k].0;

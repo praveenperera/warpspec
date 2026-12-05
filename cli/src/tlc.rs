@@ -1911,14 +1911,19 @@ fn failure(
                 msg.text.push_str(&format!("\nhint: {h}"));
             }
             out.push(msg);
-            if !steps.is_empty() {
+            // TLC prints no behavior trace when evaluating an invariant or property fails
+            // on an initial state
+            if !steps.is_empty() && !matches!(e, EvalError::InitInvariant(_)) {
                 out.push(behavior());
             }
         }
         other => out.push(error(CODE_GENERAL, report::describe(other))),
     }
-    // the initial state of an invariant violated there is in its message
-    if matches!(v, Verdict::Violated { .. }) && steps.len() == 1 {
+    // the initial state of an invariant violated there is in its message, and an initial
+    // invariant evaluation error prints no behavior trace in TLC
+    if (matches!(v, Verdict::Violated { .. }) && steps.len() == 1)
+        || matches!(v, Verdict::Error(EvalError::InitInvariant(_)))
+    {
         return;
     }
     for step in steps {

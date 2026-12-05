@@ -1298,12 +1298,12 @@ impl<'a> Gen<'a> {
                     mids.push(t);
                     continue;
                 }
-                // the errors A raised on the way to t, which TLC meets collecting A, before
-                // it counts any successor of A; the branch's own slot runs its effects
-                if !t.err_at.is_empty() {
+                // the errors and runtime effects A ran on the way to t, which TLC meets
+                // collecting A, in A's branch order, before it counts any successor of A or
+                // runs B
+                if !t.err_at.is_empty() || !t.effects.run().is_empty() {
                     let mut carrier = t.clone();
                     carrier.dead = true;
-                    carrier.effects.clear_run();
                     firsts.push(carrier);
                 }
                 if !inner {
