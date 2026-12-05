@@ -101,7 +101,7 @@ pub fn shared_host_dir(cache: &Cache) -> PathBuf {
     cache.runtime_dir(hash()).join("host")
 }
 
-/// Which embedded source tree lives under a cache directory
+/// Which tree warpspec writes under a cache directory with a `warpspec-tree-v1` manifest
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeKind {
     /// `runtime/<hash>/`: embedded host, intern, model and bundled module sources
@@ -110,6 +110,9 @@ pub enum TreeKind {
     Bundled,
     /// `models/<key>/gpu-src/`: per-model copy of all embedded sources plus generated PTX
     GpuSrc,
+    /// `nvrtc/<version>-<platform>/`: NVIDIA's NVRTC, its builtins and `LICENSE` as an install
+    /// unpacked them, with the relative SONAME links NVIDIA's Linux archives carry
+    Nvrtc,
 }
 
 impl TreeKind {
@@ -119,6 +122,7 @@ impl TreeKind {
             Self::Runtime => crate::cache::RUNTIME,
             Self::Bundled => crate::cache::BUNDLED,
             Self::GpuSrc => "gpu-src",
+            Self::Nvrtc => crate::cache::NVRTC,
         }
     }
 
@@ -127,6 +131,7 @@ impl TreeKind {
         match self {
             Self::Runtime | Self::Bundled => ".complete",
             Self::GpuSrc => GPU_SRC_MANIFEST,
+            Self::Nvrtc => NVRTC_MANIFEST,
         }
     }
 
@@ -136,7 +141,13 @@ impl TreeKind {
             Self::Runtime => shared_file,
             Self::Bundled => bundled_file,
             Self::GpuSrc => |_| true,
+            Self::Nvrtc => |_| false,
         }
+    }
+
+    /// Whether the tree may hold relative symlinks, each listed in its manifest with its target
+    fn allows_links(self) -> bool {
+        self == Self::Nvrtc
     }
 
     /// Whether `rel` is a valid relative path shape for a manifest entry of this tree kind
@@ -144,6 +155,7 @@ impl TreeKind {
         if rel.is_empty()
             || rel == ".complete"
             || rel == GPU_SRC_MANIFEST
+            || rel == NVRTC_MANIFEST
             || rel.starts_with('/')
             || rel.ends_with('/')
             || rel.contains('\\')
@@ -167,6 +179,17 @@ impl TreeKind {
                                 .strip_prefix("ptx/")
                                 .is_some_and(|f| !f.contains('/') && f.ends_with(".ptx"))
                     })
+            }
+            // NVIDIA's license and the libraries `nvrtc_install` unpacks, in the directory
+            // each archive keeps them in
+            Self::Nvrtc => {
+                rel == "LICENSE"
+                    || ["lib/", "bin/x64/", "bin/"]
+                        .iter()
+                        .find_map(|d| rel.strip_prefix(d))
+                        .is_some_and(|name| {
+                            !name.contains('/') && crate::nvrtc_install::is_library_name(name)
+                        })
             }
         }
     }
@@ -195,19 +218,50 @@ fn runtime_manifest_rel_ok(rel: &str) -> bool {
 }
 
 /// First line of every warpspec tree manifest (`.complete` in `v1/runtime/<hash>/` and
-/// `v1/bundled/<hash>/`, `.warpspec-manifest` in `v1/models/<key>/gpu-src/`)
+/// `v1/bundled/<hash>/`, `.warpspec-manifest` in `v1/models/<key>/gpu-src/`, `.warpspec-nvrtc`
+/// in `nvrtc/<install>/`)
 pub const TREE_MANIFEST_VERSION: &str = "warpspec-tree-v1";
 
 /// Ownership manifest written inside `models/<key>/gpu-src/`
 pub const GPU_SRC_MANIFEST: &str = ".warpspec-manifest";
 
+/// Ownership manifest an NVRTC install writes inside `nvrtc/<version>-<platform>/` before it
+/// renames the tree into place
+pub const NVRTC_MANIFEST: &str = ".warpspec-nvrtc";
+
 /// Upper bound on a tree manifest's byte length
 const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 
-/// Parsed manifest of a warpspec-written source tree: every relative file path and its
-/// expected SHA-256 digest and byte length
+/// What a manifest lists at one relative path
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ManifestEntry {
+    /// A regular file of this lowercase hex SHA-256 and byte length, listed as
+    /// `<sha256> <len> <rel>`
+    File { sha256: String, len: u64 },
+    /// A symlink to this sibling name, listed as `link <target> <rel>`, in a tree whose kind
+    /// allows links ([`TreeKind::allows_links`])
+    Link { target: String },
+}
+
+/// Parsed manifest of a warpspec-written tree: what every relative path holds
 struct TreeManifest {
-    files: BTreeMap<String, (String, u64)>,
+    files: BTreeMap<String, ManifestEntry>,
+}
+
+/// Renders a deterministic `warpspec-tree-v1` manifest for `kind`, `hash` and `entries`
+fn render_manifest(
+    kind: TreeKind,
+    hash: &str,
+    entries: &BTreeMap<String, ManifestEntry>,
+) -> String {
+    let mut out = format!("{TREE_MANIFEST_VERSION}\n{} {hash}\n", kind.as_str());
+    for (rel, entry) in entries {
+        match entry {
+            ManifestEntry::File { sha256, len } => out.push_str(&format!("{sha256} {len} {rel}\n")),
+            ManifestEntry::Link { target } => out.push_str(&format!("link {target} {rel}\n")),
+        }
+    }
+    out
 }
 
 /// Renders a deterministic `warpspec-tree-v1` manifest for `kind`, `hash` and `files`
@@ -216,13 +270,25 @@ pub(crate) fn render_tree_manifest<'a>(
     hash: &str,
     files: impl IntoIterator<Item = (&'a str, &'a [u8])>,
 ) -> String {
-    let sorted: BTreeMap<&str, &[u8]> = files.into_iter().collect();
-    let mut out = format!("{TREE_MANIFEST_VERSION}\n{} {hash}\n", kind.as_str());
-    for (rel, bytes) in sorted {
-        let digest = crate::cache::hash_bytes(bytes);
-        out.push_str(&format!("{digest} {} {rel}\n", bytes.len()));
-    }
-    out
+    let entries = files
+        .into_iter()
+        .map(|(rel, bytes)| {
+            let entry = ManifestEntry::File {
+                sha256: crate::cache::hash_bytes(bytes),
+                len: bytes.len() as u64,
+            };
+            (rel.to_string(), entry)
+        })
+        .collect();
+    render_manifest(kind, hash, &entries)
+}
+
+/// Whether `target`, what a link in a tree of `kind` points at, names a sibling the tree may
+/// hold: a bare library name, never a path out of its directory
+fn link_target_ok(kind: TreeKind, target: &str) -> bool {
+    kind.allows_links()
+        && !target.contains(['/', '\\'])
+        && crate::nvrtc_install::is_library_name(target)
 }
 
 /// Cached `warpspec-tree-v1` manifest for this binary's active `Runtime` or `Bundled` tree
@@ -249,7 +315,9 @@ fn embedded_tree_manifest(kind: TreeKind) -> &'static str {
                     .map(|(rel, contents)| (*rel, contents.as_bytes())),
             )
         }),
-        TreeKind::GpuSrc => unreachable!("gpu-src manifests are rendered per build"),
+        TreeKind::GpuSrc | TreeKind::Nvrtc => {
+            unreachable!("gpu-src and NVRTC manifests are rendered per tree")
+        }
     }
 }
 
@@ -275,15 +343,26 @@ fn parse_tree_manifest(
     let mut files = BTreeMap::new();
     for line in lines {
         let mut parts = line.splitn(3, ' ');
-        let digest = parts.next()?;
-        let len: u64 = parts.next()?.parse().ok()?;
+        let head = parts.next()?;
+        let second = parts.next()?;
         let rel = parts.next()?;
-        if !crate::cache::is_hex(digest, 64) || !expected_kind.allows_manifest_rel(rel) {
-            return None;
-        }
-        if files
-            .insert(rel.to_string(), (digest.to_string(), len))
-            .is_some()
+        let entry = if head == "link" {
+            if !link_target_ok(expected_kind, second) {
+                return None;
+            }
+            ManifestEntry::Link {
+                target: second.to_string(),
+            }
+        } else {
+            if !crate::cache::is_hex(head, 64) {
+                return None;
+            }
+            ManifestEntry::File {
+                sha256: head.to_string(),
+                len: second.parse().ok()?,
+            }
+        };
+        if !expected_kind.allows_manifest_rel(rel) || files.insert(rel.to_string(), entry).is_some()
         {
             return None;
         }
@@ -307,9 +386,39 @@ fn read_regular_limited(dir: &Path, leaf: &str, limit: u64) -> Option<Vec<u8>> {
     (buf.len() as u64 <= limit).then_some(buf)
 }
 
-/// Verifies that the real directory `dir` holds exactly the files listed in `manifest` (each
-/// matching its expected byte length and SHA-256 digest), the manifest file itself, and no
-/// extra files, unexpected directories, symlinks or special files at any depth
+/// Whether the regular file `leaf` directly inside `dir` (never following a symlink) is exactly
+/// `len` bytes with this lowercase hex SHA-256, hashed as it streams so a large library is never
+/// held in memory
+fn regular_file_matches(dir: &Path, leaf: &str, len: u64, sha256: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let Ok(file) = warpspec_cachefile::open_regular_under(dir, Path::new(leaf)) else {
+        return false;
+    };
+    if file.metadata().map(|m| m.len()).ok() != Some(len) {
+        return false;
+    }
+    let mut hasher = Sha256::new();
+    let mut reader = file.take(len.saturating_add(1));
+    let mut buf = vec![0u8; 64 << 10];
+    let mut read = 0u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                read = read.saturating_add(n as u64);
+                hasher.update(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    read == len && format!("{:x}", hasher.finalize()) == sha256
+}
+
+/// Verifies that the real directory `dir` holds exactly the entries listed in `manifest` (each
+/// file matching its expected byte length and SHA-256 digest, each link, where the kind allows
+/// links, pointing at its listed target), the manifest file itself, and no extra files,
+/// unexpected directories, other symlinks or special files at any depth
 fn verify_dir_against_manifest(dir: &Path, kind: TreeKind, manifest: &TreeManifest) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(dir) else {
         return false;
@@ -331,7 +440,7 @@ fn verify_dir_against_manifest(dir: &Path, kind: TreeKind, manifest: &TreeManife
         cur: &Path,
         prefix: &str,
         manifest_name: &str,
-        expected: &mut BTreeMap<String, (String, u64)>,
+        expected: &mut BTreeMap<String, ManifestEntry>,
         allowed_dirs: &BTreeSet<String>,
     ) -> bool {
         let Ok(entries) = std::fs::read_dir(cur) else {
@@ -344,9 +453,6 @@ fn verify_dir_against_manifest(dir: &Path, kind: TreeKind, manifest: &TreeManife
             let Ok(ft) = entry.file_type() else {
                 return false;
             };
-            if ft.is_symlink() {
-                return false;
-            }
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 return false;
@@ -356,18 +462,19 @@ fn verify_dir_against_manifest(dir: &Path, kind: TreeKind, manifest: &TreeManife
             } else {
                 format!("{prefix}/{name}")
             };
-            let ok = if ft.is_dir() {
+            let ok = if ft.is_symlink() {
+                // only a link the manifest lists, still pointing where it did
+                matches!(expected.remove(&rel), Some(ManifestEntry::Link { target })
+                    if std::fs::read_link(entry.path())
+                        .is_ok_and(|t| t.to_str() == Some(target.as_str())))
+            } else if ft.is_dir() {
                 allowed_dirs.contains(&rel)
                     && walk(&entry.path(), &rel, manifest_name, expected, allowed_dirs)
             } else if ft.is_file() && rel == manifest_name {
                 true
             } else if ft.is_file() {
-                expected.remove(&rel).is_some_and(|(want_sha, want_len)| {
-                    read_regular_limited(cur, name, want_len).is_some_and(|bytes| {
-                        bytes.len() as u64 == want_len
-                            && crate::cache::hash_bytes(&bytes) == want_sha
-                    })
-                })
+                matches!(expected.remove(&rel), Some(ManifestEntry::File { sha256, len })
+                    if regular_file_matches(cur, name, len, &sha256))
             } else {
                 false
             };
@@ -479,7 +586,7 @@ pub(crate) fn is_owned_tree(
                 holds_exactly_dir(dir, FILES.iter().filter(|(rel, _)| shared_file(rel)))
             }
             TreeKind::Bundled => holds_exactly_dir(dir, BUNDLED_FILES.iter()),
-            TreeKind::GpuSrc => false,
+            TreeKind::GpuSrc | TreeKind::Nvrtc => false,
         };
     }
     if let Some(manifest) = parse_tree_manifest(text, kind, Some(hash_name)) {
@@ -496,7 +603,7 @@ pub(crate) fn is_owned_tree(
     match kind {
         TreeKind::Runtime => crate::cache::is_legacy_02_runtime_tree(dir),
         TreeKind::Bundled => crate::cache::is_legacy_02_bundled_tree(dir),
-        TreeKind::GpuSrc => false,
+        TreeKind::GpuSrc | TreeKind::Nvrtc => false,
     }
 }
 
@@ -574,6 +681,98 @@ pub(crate) fn is_owned_gpu_src_tree(dir: &Path, stamped: bool) -> bool {
     }
     std::fs::symlink_metadata(dir).is_ok_and(|m| !m.is_symlink() && m.is_dir())
         && walk(dir, "", &allowed_files, &allowed_dirs)
+}
+
+/// Writes [`NVRTC_MANIFEST`] inside `dir`, an NVRTC tree an install unpacked and has not yet
+/// renamed to `nvrtc/<install>/`, listing every file by length and SHA-256 and every SONAME
+/// link by target, so maintenance can tell it from anything else under `nvrtc/` and from an
+/// install edited since. Refuses a tree holding anything an install does not unpack
+pub(crate) fn write_nvrtc_manifest(dir: &Path, install: &str) -> Result<(), String> {
+    fn collect(
+        cur: &Path,
+        prefix: &str,
+        out: &mut BTreeMap<String, ManifestEntry>,
+    ) -> Result<(), String> {
+        let entries = std::fs::read_dir(cur).map_err(|e| format!("read {}: {e}", cur.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("read {}: {e}", cur.display()))?;
+            let path = entry.path();
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("stat {}: {e}", path.display()))?;
+            let name = entry.file_name();
+            let name = name
+                .to_str()
+                .ok_or_else(|| format!("non-UTF-8 path {}", path.display()))?;
+            let rel = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if ft.is_dir() {
+                collect(&path, &rel, out)?;
+                continue;
+            }
+            let item = if ft.is_symlink() {
+                let target = std::fs::read_link(&path)
+                    .map_err(|e| format!("read link {}: {e}", path.display()))?;
+                let target = target
+                    .to_str()
+                    .filter(|t| link_target_ok(TreeKind::Nvrtc, t))
+                    .ok_or_else(|| format!("unexpected link {}", path.display()))?;
+                ManifestEntry::Link {
+                    target: target.to_string(),
+                }
+            } else if ft.is_file() {
+                let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+                let mut file = warpspec_cachefile::open_regular_under(cur, Path::new(name))
+                    .map_err(|e| format!("open {}: {e}", path.display()))?;
+                let len = std::io::copy(&mut file, &mut hasher)
+                    .map_err(|e| format!("read {}: {e}", path.display()))?;
+                ManifestEntry::File {
+                    sha256: format!("{:x}", sha2::Digest::finalize(hasher)),
+                    len,
+                }
+            } else {
+                return Err(format!("unexpected special file {}", path.display()));
+            };
+            if !TreeKind::Nvrtc.allows_manifest_rel(&rel) {
+                return Err(format!("unexpected NVRTC file {}", path.display()));
+            }
+            out.insert(rel, item);
+        }
+        Ok(())
+    }
+    let mut entries = BTreeMap::new();
+    collect(dir, "", &mut entries)?;
+    if entries.is_empty() {
+        return Err(format!("{} holds no NVRTC", dir.display()));
+    }
+    let manifest = render_manifest(TreeKind::Nvrtc, install, &entries);
+    warpspec_cachefile::write_atomic_under(
+        dir,
+        Path::new(NVRTC_MANIFEST),
+        manifest.as_bytes(),
+        warpspec_cachefile::Replace::Any,
+    )
+    .map_err(|e| format!("write {}: {e}", dir.join(NVRTC_MANIFEST).display()))
+}
+
+/// Whether `dir` is provably the NVRTC install `install` (`<version>-<platform>`) warpspec
+/// wrote, whether at `nvrtc/<install>/` or set aside as `nvrtc/.<install>.replaced/`: a real
+/// directory whose [`NVRTC_MANIFEST`] names `install` and lists exactly what it holds, each
+/// file unedited and each link pointing where it did. The one rule `nvrtc_install`, `cache
+/// status`, `cache clean` and `doctor` share, so a directory a user made under `nvrtc/`, an
+/// install from a release that wrote no manifest, or an install with a foreign or edited file
+/// is `other` and kept
+pub(crate) fn is_owned_nvrtc_tree(dir: &Path, install: &str) -> bool {
+    let Some(bytes) = read_regular_limited(dir, NVRTC_MANIFEST, MAX_MANIFEST_BYTES) else {
+        return false;
+    };
+    std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| parse_tree_manifest(text, TreeKind::Nvrtc, Some(install)))
+        .is_some_and(|manifest| verify_dir_against_manifest(dir, TreeKind::Nvrtc, &manifest))
 }
 
 /// The shared tree under `runtime/<hash>/`, written once, which the rustc runner builds read

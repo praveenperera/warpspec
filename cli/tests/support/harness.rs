@@ -163,3 +163,69 @@ pub fn plant_cache_file(path: &Path, bytes: usize) {
     };
     std::fs::write(path, content).unwrap();
 }
+
+/// Writes the `.warpspec-nvrtc` manifest an NVRTC install leaves in `install`
+/// (`<cache>/nvrtc/<version>-<platform>/`, or its `.<install>.replaced` copy), listing every
+/// file by length and SHA-256 and every link by target as they are now, and dated as old as
+/// the oldest of them so it never makes the install look recently used; the manifest's length.
+/// Plant the install's files first
+pub fn stamp_nvrtc(install: &Path) -> u64 {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::time::SystemTime;
+    fn collect(
+        dir: &Path,
+        prefix: &str,
+        lines: &mut BTreeMap<String, String>,
+        oldest: &mut Option<SystemTime>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let ft = entry.file_type().unwrap();
+            if ft.is_dir() {
+                collect(&entry.path(), &rel, lines, oldest);
+            } else if ft.is_symlink() {
+                let target = std::fs::read_link(entry.path()).unwrap();
+                let line = format!("link {} {rel}", target.to_str().unwrap());
+                lines.insert(rel, line);
+            } else if name != ".warpspec-nvrtc" {
+                let mut hasher = Sha256::new();
+                let len =
+                    std::io::copy(&mut std::fs::File::open(entry.path()).unwrap(), &mut hasher)
+                        .unwrap();
+                let modified = entry.metadata().unwrap().modified().unwrap();
+                *oldest = Some(oldest.map_or(modified, |o| o.min(modified)));
+                let sha = format!("{:x}", hasher.finalize());
+                lines.insert(rel.clone(), format!("{sha} {len} {rel}"));
+            }
+        }
+    }
+    let name = install.file_name().unwrap().to_str().unwrap();
+    let name = name
+        .strip_prefix('.')
+        .and_then(|n| n.strip_suffix(".replaced"))
+        .unwrap_or(name);
+    let mut lines = BTreeMap::new();
+    let mut oldest = None;
+    collect(install, "", &mut lines, &mut oldest);
+    let mut text = format!("warpspec-tree-v1\nnvrtc {name}\n");
+    for line in lines.values() {
+        text.push_str(line);
+        text.push('\n');
+    }
+    let manifest = install.join(".warpspec-nvrtc");
+    std::fs::write(&manifest, &text).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&manifest)
+        .unwrap()
+        .set_modified(oldest.unwrap_or(SystemTime::UNIX_EPOCH))
+        .unwrap();
+    text.len() as u64
+}

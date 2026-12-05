@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
-use harness::{counts, generator, json, plant_cache_file, stdout};
+use harness::{counts, generator, json, plant_cache_file, stamp_nvrtc, stdout};
 use serde_json::Value;
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -241,14 +241,16 @@ fn default_128_mib_cap_evicts_excess_managed_entries_and_protects_nvrtc() {
         200 << 20,
         30 * DAY,
     );
+    // the library and the manifest its install wrote
+    let nvrtc_bytes = (200u64 << 20) + stamp_nvrtc(&cache.join("nvrtc/12.9.86-linux-x86_64"));
 
     let before = status_json(&cache, None);
     assert_eq!(before["max_bytes"], 128u64 << 20, "{before}");
     assert_eq!(before["cap"]["mode"], "bounded", "{before}");
     // the model and its 36-byte stamp
     assert_eq!(before["managed_bytes"], (130u64 << 20) + 36, "{before}");
-    assert_eq!(before["nvrtc_bytes"], 200u64 << 20, "{before}");
-    assert_eq!(before["non_evicted_bytes"], 200u64 << 20, "{before}");
+    assert_eq!(before["nvrtc_bytes"], nvrtc_bytes, "{before}");
+    assert_eq!(before["non_evicted_bytes"], nvrtc_bytes, "{before}");
 
     let tla = spec(t.path(), "DefaultCap", 6);
     let out = json(&run_ok(&mut check_cmd(&tla, &cache)));
@@ -265,7 +267,7 @@ fn default_128_mib_cap_evicts_excess_managed_entries_and_protects_nvrtc() {
         after["managed_bytes"].as_u64().unwrap() <= 128 << 20,
         "managed bytes exceeded 128 MiB default cap: {after}"
     );
-    assert_eq!(after["nvrtc_bytes"], 200u64 << 20, "{after}");
+    assert_eq!(after["nvrtc_bytes"], nvrtc_bytes, "{after}");
 }
 
 #[test]
@@ -345,6 +347,7 @@ fn write_time_eviction_covers_all_managed_areas_and_stale_versions_first() {
         32_768,
         40 * DAY,
     );
+    stamp_nvrtc(&cache.join("nvrtc/12.9.86-linux-x86_64"));
     let tmp_dir = write_aged(&v1, "tmp/gen-123-456-0/model.rs", 256, 5 * DAY);
     let spill_dir = write_aged(&v1, "spill/warpspec-spill-123-456/chunk", 256, 5 * DAY);
     let foreign = write_aged(&v1, "notes.txt", 32, 60 * DAY);
@@ -761,6 +764,7 @@ fn cache_prune_uses_configured_cap_and_covers_all_managed_areas() {
         8192,
         30 * DAY,
     );
+    stamp_nvrtc(&cache.join("nvrtc/12.9.86-linux-x86_64"));
 
     // bare `warpspec cache prune` with WARPSPEC_CACHE_MAX=100 prunes all managed areas down to 100 B
     let mut cmd = bare(&["cache", "prune", "--json", "--cache-dir"]);
@@ -1788,6 +1792,7 @@ fn legacy_entries_outside_the_layout_are_never_trimmed_or_pruned() {
         1024,
         30 * DAY,
     );
+    stamp_nvrtc(&cache.join("nvrtc/12.9.86-linux-x86_64"));
     let stale_layout_model = write_aged(&v1, "models/bbbbbbbbbbbbbbbbbbbb/model.rs", 4096, DAY);
 
     let first = spec(t.path(), "BesideLegacyDefault", 4);
@@ -2582,6 +2587,7 @@ fn clean_all_keeps_foreign_files_in_scratch_spill_and_nvrtc_entries() {
     );
     #[cfg(unix)]
     std::os::unix::fs::symlink("libnvrtc.so.13", install.join("lib/libnvrtc.so")).unwrap();
+    stamp_nvrtc(&install);
 
     let cleaned = cache_json(&cache, &["cache", "clean", "--all"]);
     for path in &notes {
@@ -2876,6 +2882,16 @@ fn warm_hit_keeps_source_txt_inode_and_respects_hourly_touch_throttle() {
         std::os::unix::fs::MetadataExt::ino(&refreshed_meta),
         before_ino,
         "stale warm hit replaced source.txt inode instead of touching in place"
+    );
+
+    // regression for PR #149 r11 P2 (`repro-ownership`): a warm hit leaves a `source.txt` that
+    // no longer names this spec as it is, rather than writing it again
+    std::fs::write(&source, "Local source notes\n").unwrap();
+    let fourth = json(&run_ok(&mut check_cmd(&tla, &cache)));
+    assert_eq!(fourth["cache"]["inputs_hit"], true, "{fourth}");
+    assert_eq!(
+        std::fs::read_to_string(&source).unwrap(),
+        "Local source notes\n"
     );
 }
 
@@ -3177,4 +3193,270 @@ fn unexpected_user_files_in_runtime_bundled_models_and_targets_survive_clean_pru
     assert!(stale_bundled_exp.is_file());
     assert!(gpu_src_exp.is_file());
     assert!(target_exp.is_file());
+}
+
+/// Starts `WORKERS` copies of `cmd` together and returns their outputs
+fn race(cmd: impl Fn() -> Command, workers: usize) -> Vec<Output> {
+    use std::sync::{Arc, Barrier};
+    let barrier = Arc::new(Barrier::new(workers));
+    let runs: Vec<_> = (0..workers)
+        .map(|_| {
+            let mut cmd = cmd();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                cmd.output().expect("run warpspec")
+            })
+        })
+        .collect();
+    runs.into_iter().map(|r| r.join().unwrap()).collect()
+}
+
+/// Regression for PR #149 r11 P1 (`repro-race`): checks building the same new spec at once all
+/// race to create its `v1/models/<key>/`, and none takes another's directory for a foreign one
+/// because it saw the directory before the stamp it carries; a directory a user made at that
+/// key is still refused by every one of them and left as it was
+#[test]
+fn concurrent_checks_creating_one_new_model_never_refuse_each_other() {
+    const WORKERS: usize = 6;
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let build = |tla: &Path| {
+        let mut cmd = check_cmd(tla, &cache);
+        cmd.args(["--build-only", "--cache-max", "unlimited", "--threads", "1"]);
+        cmd
+    };
+    let mut failed = Vec::new();
+    for trial in 0..8 {
+        // a new spec each round, so every worker creates a model key no check made before
+        let tla = spec(t.path(), "Race", 100 + trial);
+        for o in race(|| build(&tla), WORKERS) {
+            if !o.status.success() {
+                failed.push(format!("round {trial}: {}", stdout(&o)));
+            }
+        }
+    }
+    assert_eq!(failed, Vec::<String>::new());
+    let models: Vec<PathBuf> = std::fs::read_dir(layout(&cache).join("models"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(models.len(), 8, "{models:?}");
+    for model in &models {
+        assert!(
+            model.join(".warpspec-model").is_file(),
+            "{}",
+            model.display()
+        );
+    }
+
+    // a user's directory at the next spec's key
+    let tla = spec(t.path(), "Race", 99);
+    let first = json(&run_ok(&mut build(&tla)));
+    let model = PathBuf::from(first["cache"]["dir"].as_str().unwrap());
+    std::fs::remove_dir_all(&model).unwrap();
+    std::fs::create_dir(&model).unwrap();
+    std::fs::write(model.join("notes.txt"), "mine\n").unwrap();
+    for o in race(|| build(&tla), WORKERS) {
+        assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+        assert!(
+            stdout(&o).contains("missing warpspec model marker"),
+            "{}",
+            stdout(&o)
+        );
+    }
+    let names: Vec<_> = std::fs::read_dir(&model)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["notes.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(model.join("notes.txt")).unwrap(),
+        "mine\n"
+    );
+}
+
+/// Regression for PR #149 r11 P1 (`repro-nvrtc-clean`): only an NVRTC install whose
+/// `.warpspec-nvrtc` manifest names it and lists exactly what it holds, or a staging directory
+/// an install stamped, is warpspec's under `nvrtc/`. A foreign directory named like an
+/// install, an install with no manifest, one with a file added, edited or relinked since its
+/// manifest, one carrying another install's manifest and an unstamped staging directory are
+/// all `other`: `cache status` counts none of them as NVRTC, and `cache clean --nvrtc`,
+/// `cache clean --all` and `cache prune --max-bytes 0` leave them byte for byte
+#[test]
+fn only_nvrtc_installs_with_their_manifest_are_cleaned() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let nvrtc = cache.join("nvrtc");
+    let plant = |name: &str, license: &str| -> PathBuf {
+        let install = nvrtc.join(name);
+        std::fs::create_dir_all(install.join("lib")).unwrap();
+        std::fs::write(install.join("LICENSE"), license).unwrap();
+        std::fs::write(install.join("lib/libnvrtc.so.13"), vec![7u8; 4096]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("libnvrtc.so.13", install.join("lib/libnvrtc.so")).unwrap();
+        install
+    };
+    let snapshot = |dir: &Path| -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let e = e.unwrap();
+                let ft = e.file_type().unwrap();
+                if ft.is_dir() {
+                    stack.push(e.path());
+                } else if ft.is_symlink() {
+                    let to = std::fs::read_link(e.path()).unwrap();
+                    out.push((e.path(), to.to_string_lossy().into_owned().into_bytes()));
+                } else {
+                    out.push((e.path(), std::fs::read(e.path()).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
+    };
+
+    // the repro: a user's 33-byte directory named like CUDA 13's install
+    let repro = nvrtc.join("13.0.48-linux-x86_64");
+    std::fs::create_dir_all(&repro).unwrap();
+    std::fs::write(repro.join("LICENSE"), "my own notes about this machine\n\n").unwrap();
+    // shaped like an install, but from a release that wrote no manifest
+    let unstamped = plant("12.9.86-linux-x86_64", "NVIDIA\n");
+    // stamped, then a library added beside the listed ones
+    let added = plant("13.5.37-linux-x86_64", "NVIDIA\n");
+    stamp_nvrtc(&added);
+    std::fs::write(added.join("lib/libnvrtc-builtins.so.13"), "extra").unwrap();
+    // stamped, then its license edited in place to the same length
+    let edited = plant("13.4.1-linux-x86_64", "NVIDIA\n");
+    stamp_nvrtc(&edited);
+    std::fs::write(edited.join("LICENSE"), "nvidia\n").unwrap();
+    // another install's manifest copied in
+    let copied = plant("13.3.2-linux-x86_64", "NVIDIA\n");
+    std::fs::copy(
+        nvrtc.join("13.5.37-linux-x86_64/.warpspec-nvrtc"),
+        copied.join(".warpspec-nvrtc"),
+    )
+    .unwrap();
+    // an unstamped staging directory
+    let staging = nvrtc.join(".13.0.48-1234-5678");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join("nvrtc.tar.xz"), "my archive").unwrap();
+    let mut foreign = vec![&repro, &unstamped, &added, &edited, &copied, &staging];
+    // stamped, then relinked to another sibling library
+    #[cfg(unix)]
+    let relinked = {
+        let install = plant("13.2.9-linux-x86_64", "NVIDIA\n");
+        std::fs::write(install.join("lib/libnvrtc.so.12"), "old").unwrap();
+        stamp_nvrtc(&install);
+        std::fs::remove_file(install.join("lib/libnvrtc.so")).unwrap();
+        std::os::unix::fs::symlink("libnvrtc.so.12", install.join("lib/libnvrtc.so")).unwrap();
+        install
+    };
+    #[cfg(unix)]
+    foreign.push(&relinked);
+    let kept: Vec<_> = foreign.iter().map(|d| snapshot(d)).collect();
+
+    // what warpspec leaves: a stamped install and the stamped staging directory of an install
+    // that was killed
+    let ours = plant("12.8.93-linux-x86_64", "NVIDIA\n");
+    stamp_nvrtc(&ours);
+    let ours_staging = nvrtc.join(".12.8.93-4321-8765");
+    std::fs::create_dir_all(ours_staging.join("unpacked/top/lib")).unwrap();
+    std::fs::write(
+        ours_staging.join(".warpspec-nvrtc-staging"),
+        "warpspec-nvrtc-staging\n.12.8.93-4321-8765\n",
+    )
+    .unwrap();
+    std::fs::write(ours_staging.join("nvrtc.tar.xz"), "archive").unwrap();
+    std::fs::write(ours_staging.join("unpacked/top/lib/libnvrtc.so.12"), "lib").unwrap();
+
+    let assert_kept = |when: &str| {
+        for (dir, before) in foreign.iter().zip(&kept) {
+            assert_eq!(&snapshot(dir), before, "{when} changed {}", dir.display());
+        }
+    };
+    let status = status_json(&cache, None);
+    let nvrtc_area = status["areas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "nvrtc")
+        .unwrap_or_else(|| panic!("{status}"));
+    assert_eq!(nvrtc_area["entries"], 2, "{status}");
+    let other = status["areas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "other")
+        .unwrap_or_else(|| panic!("{status}"));
+    assert_eq!(other["entries"], foreign.len() as u64, "{status}");
+
+    let pruned = cache_json(&cache, &["cache", "prune", "--max-bytes", "0"]);
+    assert_eq!(pruned["removed_count"], 0, "{pruned}");
+    assert!(ours.exists() && ours_staging.exists(), "{pruned}");
+    assert_kept("cache prune --max-bytes 0");
+
+    let cleaned = cache_json(&cache, &["cache", "clean", "--nvrtc"]);
+    assert_eq!(cleaned["removed_count"], 2, "{cleaned}");
+    assert!(!ours.exists() && !ours_staging.exists(), "{cleaned}");
+    assert_kept("cache clean --nvrtc");
+
+    let ours = plant("12.8.93-linux-x86_64", "NVIDIA\n");
+    stamp_nvrtc(&ours);
+    let cleaned = cache_json(&cache, &["cache", "clean", "--all"]);
+    assert!(!ours.exists(), "{cleaned}");
+    assert_kept("cache clean --all");
+}
+
+/// Regression for PR #149 r11 P2 (`repro-prune`): `cache prune` removes the `.partial-*` files
+/// dead writers left in `digests/`, `inputs/`, `code/` and `ptx/` whatever its limit, as the
+/// trim after a check does, while keeping a foreign file named like one and every entry that
+/// fits the limit
+#[test]
+fn prune_below_its_limit_still_sweeps_partial_files_dead_writers_left() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+    let tla = spec(t.path(), "Partials", 4);
+    let first = json(&run_ok(&mut check_cmd(&tla, &cache)));
+    let model = PathBuf::from(first["cache"]["dir"].as_str().unwrap());
+    let partials = [
+        write_aged(
+            &v1,
+            &format!("digests/{}.partial-1234", "e".repeat(32)),
+            0,
+            HOUR,
+        ),
+        write_aged(
+            &v1,
+            &format!("inputs/{}.json.partial-77", "1".repeat(64)),
+            300,
+            HOUR,
+        ),
+        write_aged(
+            &v1,
+            &format!("code/0123456789abcdef-{}.wscode.partial-55", "2".repeat(40)),
+            64,
+            HOUR,
+        ),
+        write_aged(&v1, "ptx/33333333333333333333.ptx.partial-9", 64, HOUR),
+    ];
+    let foreign = v1.join(format!("digests/{}.partial-4321", "f".repeat(32)));
+    std::fs::write(&foreign, "my notes\n").unwrap();
+
+    for limit in [["--max-bytes", "10G"], ["--max-age", "3650"]] {
+        let pruned = cache_json(&cache, &["cache", "prune", limit[0], limit[1]]);
+        for p in &partials {
+            assert!(!p.exists(), "{limit:?} kept {}: {pruned}", p.display());
+        }
+        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "my notes\n");
+        assert!(model.join("model.rs").is_file(), "{pruned}");
+        // the next round plants them again
+        for p in &partials {
+            let rel = p.strip_prefix(&v1).unwrap().to_str().unwrap();
+            write_aged(&v1, rel, 64, HOUR);
+        }
+    }
 }

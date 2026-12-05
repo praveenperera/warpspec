@@ -579,8 +579,13 @@ pub fn install(
         .map_err(|e| format!("create {}: {e}", parent.display()))?;
     recover(cache_root, release)?;
     let backup = backup_dir(cache_root, release);
+    let install_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("install_dir names the install in UTF-8")
+        .to_string();
     // staging sits beside the destination so the final rename stays on one file system
-    let staging = TempDir(parent.join(format!(
+    let staging_name = format!(
         ".{}-{}-{}",
         release.version,
         std::process::id(),
@@ -588,9 +593,16 @@ pub fn install(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0)
-    )));
-    std::fs::create_dir_all(staging.path())
+    );
+    let staging = TempDir(parent.join(&staging_name));
+    std::fs::create_dir(staging.path())
         .map_err(|e| format!("create {}: {e}", staging.path().display()))?;
+    // stamped first, so `cache clean` can remove what a killed install left and nothing else
+    std::fs::write(
+        staging.path().join(crate::cache::NVRTC_STAGING_MARKER),
+        crate::cache::nvrtc_staging_marker_text(&staging_name),
+    )
+    .map_err(|e| format!("stamp {}: {e}", staging.path().display()))?;
 
     let archive = staging.path().join(release.archive_name());
     fetch.fetch(release.url, &archive)?;
@@ -632,15 +644,21 @@ pub fn install(
     run_tar(extract, &format!("unpack {}", archive.display()))?;
 
     let from = unpacked.join(top);
+    // the manifest goes in before the rename, so an install is never in place without it
+    crate::runtime::write_nvrtc_manifest(&from, &install_name)?;
     // a copy already there failed discovery; it waits outside staging, which the error paths
     // delete, until the new one is in place, and goes back if the new one cannot be. Refuse a
-    // symlink or a directory with foreign files rather than deleting user data
+    // symlink or a directory warpspec cannot prove it wrote rather than deleting user data
     let moved_old = match std::fs::symlink_metadata(&dest) {
         Ok(meta) => {
-            if meta.is_symlink() || !meta.is_dir() || !crate::cache::is_nvrtc_tree(&dest) {
+            if meta.is_symlink()
+                || !meta.is_dir()
+                || !crate::cache::is_nvrtc_tree(&dest, &install_name)
+            {
                 return Err(format!(
-                    "refusing to replace foreign entry {}",
-                    dest.display()
+                    "refusing to replace {}: it holds no warpspec NVRTC manifest ({}) matching what is there; move it elsewhere to install again",
+                    dest.display(),
+                    crate::runtime::NVRTC_MANIFEST
                 ));
             }
             true
@@ -650,7 +668,10 @@ pub fn install(
     };
     if moved_old {
         if let Ok(meta) = std::fs::symlink_metadata(&backup) {
-            if meta.is_symlink() || !meta.is_dir() || !crate::cache::is_nvrtc_tree(&backup) {
+            if meta.is_symlink()
+                || !meta.is_dir()
+                || !crate::cache::is_nvrtc_tree(&backup, &install_name)
+            {
                 return Err(format!(
                     "refusing to remove foreign entry {}",
                     backup.display()
@@ -1154,6 +1175,7 @@ mod tests {
         assert_eq!(
             tree(&dir),
             [
+                ".warpspec-nvrtc",
                 "LICENSE",
                 "lib",
                 "lib/libnvrtc-builtins.so.77.3",
@@ -1180,21 +1202,35 @@ mod tests {
         std::fs::rename(&dir, &backup).unwrap();
         install(&wrong, &cache, &fetch).unwrap_err();
         assert!(!backup.exists());
-        assert_eq!(tree(&dir).len(), 6);
-        // reinstalling over a copy replaces it and leaves no backup
-        std::fs::write(dir.join("lib/libnvrtc.so.76"), "old").unwrap();
+        assert_eq!(tree(&dir).len(), 7);
+        assert!(crate::cache::is_nvrtc_tree(&dir, "77.3.1-mock"));
+        // reinstalling over a copy its manifest proves replaces it and leaves no backup
+        let before = std::fs::read(dir.join(crate::runtime::NVRTC_MANIFEST)).unwrap();
         assert_eq!(install(&release, &cache, &fetch).unwrap(), dir);
-        assert!(!dir.join("lib/libnvrtc.so.76").exists() && !backup.exists());
-        assert_eq!(tree(&dir).len(), 6);
-        // but a copy holding a file no install writes is a user's, and is kept
-        std::fs::write(dir.join("notes.txt"), "mine").unwrap();
-        let err = install(&release, &cache, &fetch).unwrap_err();
-        assert!(err.contains("refusing to replace foreign entry"), "{err}");
+        assert!(!backup.exists());
+        assert_eq!(tree(&dir).len(), 7);
         assert_eq!(
-            std::fs::read_to_string(dir.join("notes.txt")).unwrap(),
-            "mine"
+            std::fs::read(dir.join(crate::runtime::NVRTC_MANIFEST)).unwrap(),
+            before
         );
-        std::fs::remove_file(dir.join("notes.txt")).unwrap();
+        // but a copy holding a file its manifest does not list, even a library, or with no
+        // manifest at all, is not provably warpspec's, and is kept
+        for (extra, contents) in [("notes.txt", "mine"), ("lib/libnvrtc.so.76", "old")] {
+            std::fs::write(dir.join(extra), contents).unwrap();
+            assert!(!crate::cache::is_nvrtc_tree(&dir, "77.3.1-mock"));
+            let err = install(&release, &cache, &fetch).unwrap_err();
+            assert!(err.contains("holds no warpspec NVRTC manifest"), "{err}");
+            assert_eq!(std::fs::read_to_string(dir.join(extra)).unwrap(), contents);
+            std::fs::remove_file(dir.join(extra)).unwrap();
+        }
+        // the manifest names the install it was written for
+        assert!(!crate::cache::is_nvrtc_tree(&dir, "77.3.2-mock"));
+        let manifest = std::fs::read(dir.join(crate::runtime::NVRTC_MANIFEST)).unwrap();
+        std::fs::remove_file(dir.join(crate::runtime::NVRTC_MANIFEST)).unwrap();
+        let err = install(&release, &cache, &fetch).unwrap_err();
+        assert!(err.contains("holds no warpspec NVRTC manifest"), "{err}");
+        std::fs::write(dir.join(crate::runtime::NVRTC_MANIFEST), manifest).unwrap();
+        assert!(crate::cache::is_nvrtc_tree(&dir, "77.3.1-mock"));
 
         // an archive without the builtins is refused before anything is unpacked
         let (bare, bare_archive) = mock_release(r.path(), false);

@@ -409,6 +409,7 @@ fn writable(root: &Root) -> Result<(), String> {
                         ) => {}
                     }
                     layout_entries_usable(&layout)?;
+                    layout_areas_writable(&layout)?;
                     layout
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => d.clone(),
@@ -432,13 +433,38 @@ fn writable(root: &Root) -> Result<(), String> {
             above.to_path_buf()
         }
     };
-    let probe = probe_dir.join(format!(".warpspec-doctor-{}", std::process::id()));
+    probe_write(&probe_dir)
+}
+
+/// Whether a file can be made in `dir`, by making one and removing it: permission bits alone
+/// miss ACLs, read-only mounts and a superuser's override
+fn probe_write(dir: &Path) -> Result<(), String> {
+    let probe = dir.join(format!(".warpspec-doctor-{}", std::process::id()));
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&probe)
-        .map_err(|e| format!("create a file in {}: {e}", probe_dir.display()))?;
+        .map_err(|e| format!("create a file in {}: {e}", dir.display()))?;
     let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Fails as a check would on the layout `layout` when an area directory it writes in exists
+/// but cannot be written: a check creates its scratch, models, records and kernels inside
+/// them, so a read-only `tmp/` or `models/` stops it although the layout itself is writable.
+/// [`layout_entries_usable`] has already refused any that is not a real directory
+fn layout_areas_writable(layout: &Path) -> Result<(), String> {
+    use crate::cache::{self, Area};
+    let areas = Area::ALL
+        .iter()
+        .flat_map(|a| a.dirs())
+        .filter(|top| *top != cache::NVRTC && *top != cache::LEGACY_TARGET);
+    for top in areas {
+        let dir = layout.join(top);
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            probe_write(&dir).map_err(|e| format!("{e}, so a check cannot write there"))?;
+        }
+    }
     Ok(())
 }
 

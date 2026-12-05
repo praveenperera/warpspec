@@ -960,7 +960,8 @@ impl Prune {
 
 /// Removes managed entries of the layout (`models/`, `code/`, `inputs/`, `ptx/`, `cuda/`,
 /// `digests/`, `targets/`, `target-oxide/`, a `target/`, stale `runtime/` and `bundled/`) from
-/// the cache at `root` until the rest fit `limit`, never touching `nvrtc/`, active
+/// the cache at `root` until the rest fit `limit`, and, whatever the limit, other versions'
+/// entries and the `.partial-*` and `.tmp` files dead writers left, never touching `nvrtc/`, active
 /// `runtime/`/`bundled/`, `tmp/`, `spill/`, locks, foreign files or anything outside the layout,
 /// such as what releases before it wrote; with `dry_run`, only says which
 pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::Result<Prune> {
@@ -1030,11 +1031,15 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
         }),
     }
     let cutoff = |age: Duration| now.checked_sub(age).unwrap_or(UNIX_EPOCH);
-    for (_, e) in candidates {
-        let evict = match limit {
-            Limit::MaxAge(a) => e.modified.is_none_or(|m| m < cutoff(a.age)),
-            Limit::MaxBytes(max) => total > max,
-        };
+    for (retention, e) in candidates {
+        // another version's entry or a dead writer's partial file goes whatever the limit, as
+        // in the trim after a check: under the exclusive hold no process can be reading it
+        let stale = retention == Retention::StaleVersion;
+        let evict = stale
+            || match limit {
+                Limit::MaxAge(a) => e.modified.is_none_or(|m| m < cutoff(a.age)),
+                Limit::MaxBytes(max) => total > max,
+            };
         let gone = evict
             && if dry_run {
                 out.removed.push(Removed::of(&e));

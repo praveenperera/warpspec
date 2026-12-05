@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
-use harness::{generator, json, plant_cache_file, stdout};
+use harness::{generator, json, plant_cache_file, stamp_nvrtc, stdout};
 use serde_json::Value;
 
 const DAY: u64 = 86_400;
@@ -115,6 +115,7 @@ fn populated() -> tempfile::TempDir {
     file(d, &format!("{TARGET}/release/tla-gpu-host"), 7918, 5);
     file(d, "ptx/0123456789abcdef0123.ptx", 300, 5);
     file(d, &format!("{NVRTC}/lib/libnvrtc.so"), 7000, 20);
+    assert_eq!(stamp_nvrtc(&place(d, NVRTC)), NVRTC_MANIFEST);
     file(d, "tmp/gen-123-456-0/x", 10, 2);
     file(d, "build.lock", 0, 2);
     file(d, "runtime-0123456789abcdef.lock", 0, 2);
@@ -128,6 +129,11 @@ const MODEL_STAMP: u64 = 36;
 const SCRATCH_STAMP: u64 = 31;
 /// Size of the planted `v1/inputs/<key>.json` record (fits the `warpspec-inputs-v1` envelope)
 const INPUT_BYTES: u64 = 200;
+/// The `.warpspec-nvrtc` manifest of the planted NVRTC install: its two header lines and one
+/// line for `lib/libnvrtc.so`
+const NVRTC_MANIFEST: u64 = 17 + 27 + 86;
+/// The planted NVRTC install: its library and manifest
+const NVRTC_BYTES: u64 = 7000 + NVRTC_MANIFEST;
 
 const POPULATED_BYTES: u64 = 1000
     + 24
@@ -138,7 +144,7 @@ const POPULATED_BYTES: u64 = 1000
     + INPUT_BYTES
     + 8000
     + 300
-    + 7000
+    + NVRTC_BYTES
     + 10
     + SCRATCH_STAMP
     + 5;
@@ -188,15 +194,15 @@ fn status_reports_a_populated_cache_by_area() {
     assert_eq!(v["total_bytes"], POPULATED_BYTES);
     assert_eq!(
         v["managed_bytes"],
-        POPULATED_BYTES - 7000 - 10 - SCRATCH_STAMP - 5
+        POPULATED_BYTES - NVRTC_BYTES - 10 - SCRATCH_STAMP - 5
     );
-    assert_eq!(v["non_evicted_bytes"], 7000 + 10 + SCRATCH_STAMP + 5);
-    assert_eq!(v["nvrtc_bytes"], 7000);
+    assert_eq!(v["non_evicted_bytes"], NVRTC_BYTES + 10 + SCRATCH_STAMP + 5);
+    assert_eq!(v["nvrtc_bytes"], NVRTC_BYTES);
     assert_eq!(v["max_bytes"], 128u64 << 20);
     assert_eq!(v["cap"]["mode"], "bounded");
     assert_eq!(v["cap"]["bytes"], 128u64 << 20);
-    // the files planted and the four stamps
-    assert_eq!(v["total_files"], 19);
+    // the files planted, the four stamps and the NVRTC manifest
+    assert_eq!(v["total_files"], 20);
     assert_eq!(v["models"], 3);
     // three models and a record, a target, a kernel, an NVRTC, a scratch dir, two locks and
     // the stray file
@@ -213,7 +219,7 @@ fn status_reports_a_populated_cache_by_area() {
     assert_eq!(area(&v, "build")["managed"], true);
     assert_eq!(area(&v, "kernels")["bytes"], 300);
     assert_eq!(area(&v, "kernels")["managed"], true);
-    assert_eq!(area(&v, "nvrtc")["bytes"], 7000);
+    assert_eq!(area(&v, "nvrtc")["bytes"], NVRTC_BYTES);
     assert_eq!(area(&v, "nvrtc")["managed"], false);
     assert_eq!(area(&v, "locks")["entries"], 2);
     assert_eq!(area(&v, "locks")["managed"], false);
@@ -326,17 +332,23 @@ fn prune_by_age_evicts_managed_entries_unused_that_long() {
     let v = json(&o);
     assert_eq!(v["max_age_days"], 7);
     let removed = removed_names(&v);
-    assert_eq!(removed.len(), 3, "{removed:?}");
+    // the build directory of another runtime version goes whatever its age, as in the trim
+    // after a check
+    assert_eq!(removed.len(), 4, "{removed:?}");
     assert!(removed.contains(&OLD.to_string()));
     assert!(removed.contains(&MID.to_string()));
+    assert!(removed.contains(&"0123456789abcdef".to_string()));
     assert!(removed.iter().any(|n| n.ends_with(".json")));
-    assert_eq!(v["removed_count"], 3);
-    assert_eq!(v["freed_bytes"], 3024 + 2 * MODEL_STAMP + INPUT_BYTES);
+    assert_eq!(v["removed_count"], 4);
+    assert_eq!(
+        v["freed_bytes"],
+        3024 + 2 * MODEL_STAMP + INPUT_BYTES + 8000
+    );
     let models = place(t.path(), "models");
     assert!(!models.join(OLD).exists() && !models.join(MID).exists());
     assert!(!place(t.path(), INPUT).exists());
     assert!(models.join(NEW).exists());
-    assert!(place(t.path(), TARGET).exists());
+    assert!(!place(t.path(), TARGET).exists());
     assert!(place(t.path(), "ptx/0123456789abcdef0123.ptx").exists());
     // nvrtc is 20 days old and is never pruned
     assert!(place(t.path(), NVRTC).exists());
@@ -381,7 +393,7 @@ fn clean_keeps_nvrtc_locks_and_foreign_files_by_default() {
     assert!(!v["areas"].as_array().unwrap().contains(&"nvrtc".into()));
     // three models, the record, the target, the kernel and the scratch directory
     assert_eq!(v["removed_count"], 7);
-    assert_eq!(v["freed_bytes"], POPULATED_BYTES - 7000 - 5);
+    assert_eq!(v["freed_bytes"], POPULATED_BYTES - NVRTC_BYTES - 5);
     assert_eq!(v["refused"], Value::Null);
 
     let o = cache(&["cache", "clean", "--nvrtc"], d);
@@ -1144,6 +1156,7 @@ fn clean_without_a_layout_touches_neither_v1_nor_nvrtc_unlocked() {
     let t = tempfile::tempdir().unwrap();
     let d = t.path();
     let install = file(d, &format!("{NVRTC}/lib/libnvrtc.so"), 100, 3);
+    stamp_nvrtc(&place(d, NVRTC));
     let o = cache(&["cache", "clean", "--json"], d);
     ok(&o);
     let v = json(&o);
@@ -1304,4 +1317,53 @@ fn doctor_and_cache_maintenance_agree_on_edited_bundled_and_extra_runtime_files(
         edited,
         "cache clean deleted same-length edited bundled tree: {cl}"
     );
+}
+
+/// Regression for PR #149 r11 P2 (`repro-doctor`): an area directory of the layout that exists
+/// but cannot be written, such as a `v1/tmp/` made read-only, fails `doctor` as it fails every
+/// check that writes there, and once it is writable again `doctor` passes and the check runs
+#[cfg(unix)]
+#[test]
+fn doctor_fails_when_an_existing_layout_area_is_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path().join("cache");
+    let mode = |dir: &Path, mode: u32| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for area in [
+        "tmp", "models", "code", "inputs", "digests", "ptx", "cuda", "targets", "runtime",
+        "bundled", "spill",
+    ] {
+        let dir = d.join("v1").join(area);
+        std::fs::create_dir_all(&dir).unwrap();
+        mode(&dir, 0o555);
+        // a superuser writes through any mode, as a check run by one would
+        if std::fs::write(dir.join("probe"), "").is_ok() {
+            mode(&dir, 0o755);
+            return;
+        }
+        let o = doctor(generator(), true, &d);
+        let v = json(&o);
+        let check = (area == "tmp").then(|| check_counter(t.path(), &d));
+        mode(&dir, 0o755);
+        assert_eq!(o.status.code(), Some(1), "{area}: {v}");
+        assert_eq!(v["ok"], false, "{area}: {v}");
+        assert_eq!(v["cache"]["ok"], false, "{area}: {v}");
+        assert_eq!(v["cache"]["writable"], false, "{area}: {v}");
+        let error = v["cache"]["error"].as_str().unwrap();
+        assert!(error.contains(dir.to_str().unwrap()), "{area}: {v}");
+        if let Some(check) = check {
+            assert_eq!(check.status.code(), Some(1), "{}", stdout(&check));
+            assert!(
+                stdout(&check).contains("Permission denied"),
+                "{}",
+                stdout(&check)
+            );
+        }
+    }
+    let o = doctor(generator(), true, &d);
+    ok(&o);
+    assert_eq!(json(&o)["cache"]["writable"], true);
+    ok(&check_counter(t.path(), &d));
 }

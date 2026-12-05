@@ -1788,8 +1788,9 @@ fn recorded_arch(backend: &Backend, g: &Generated) -> Option<String> {
 /// Every directory creation, read and write is anchored to the cache root without following
 /// symlinks, so a symlink planted at `models/`, `models/<key>/`, `model.rs` or `source.txt`
 /// never touches or overwrites anything outside the cache. A pre-existing unstamped model
-/// directory is refused rather than adopted, and a warm hit whose `source.txt` already matches
-/// keeps its inode and obeys the hourly touch throttle
+/// directory is refused rather than adopted. `source.txt` is written with a new `model.rs` or
+/// when missing; a warm hit only refreshes the one there, keeping its inode and contents and
+/// obeying the hourly touch throttle, since it is a note of which spec first made the model
 fn store_model(
     cache: &Cache,
     model_dir: &warpspec_cachefile::CacheDir,
@@ -1821,25 +1822,14 @@ fn store_model(
             )));
         }
     };
-    let expected_source = format!("{}\n{}\n", inputs.spec.display(), inputs.cfg.display());
+    let source = format!("{}\n{}\n", inputs.spec.display(), inputs.cfg.display());
+    let write_source = || {
+        let _ = model_dir.write_atomic("source.txt", source.as_bytes(), MODEL_FILE);
+    };
     match model_dir.open_regular("source.txt") {
-        Ok(mut file) => {
-            let mut existing = Vec::new();
-            let matches = file
-                .metadata()
-                .is_ok_and(|m| m.len() == expected_source.len() as u64)
-                && std::io::Read::read_to_end(&mut file, &mut existing).is_ok()
-                && existing == expected_source.as_bytes();
-            if matches {
-                warpspec_cachefile::touch_if_stale(&file);
-            } else {
-                let _ =
-                    model_dir.write_atomic("source.txt", expected_source.as_bytes(), MODEL_FILE);
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let _ = model_dir.write_atomic("source.txt", expected_source.as_bytes(), MODEL_FILE);
-        }
+        Ok(_) if wrote => write_source(),
+        Ok(file) => warpspec_cachefile::touch_if_stale(&file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => write_source(),
         Err(_) => {}
     }
     Ok(wrote)

@@ -701,7 +701,10 @@ impl Cache {
     /// Never adopts or writes [`MODEL_MARKER`] into a pre-existing directory that lacks it, and
     /// refuses any symlink or non-directory at `models/` or `models/<key>`. A missing directory
     /// is staged under `tmp/` with its stamp already written and renamed into place atomically,
-    /// so an unstamped `models/<key>/` never appears on disk
+    /// so an unstamped `models/<key>/` never appears on disk. A directory is read for its stamp
+    /// only after it is seen to exist: a concurrent check creating the same key can rename its
+    /// stamped directory into place between any two reads here, and a stamp read before that
+    /// would take its directory for a foreign one
     pub fn prepare_model_dir(&self, dir: &CacheDir) -> std::io::Result<()> {
         let key = dir
             .rel()
@@ -721,11 +724,21 @@ impl Cache {
             ));
         }
         let text = model_marker_text(key);
+        // the warm path: a stamped directory, read once
         if has_marker_in(dir, MODEL_MARKER, &text) {
             return Ok(());
         }
         warpspec_cachefile::ensure_real_dir_under(&self.root, Path::new(MODELS))?;
         let target = dir.path();
+        let foreign = || {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "refusing to use foreign model directory {}: missing warpspec model marker ({MODEL_MARKER})",
+                    target.display()
+                ),
+            )
+        };
         match std::fs::symlink_metadata(&target) {
             Ok(meta) if !meta.is_dir() => {
                 return Err(std::io::Error::new(
@@ -736,15 +749,10 @@ impl Cache {
                     ),
                 ));
             }
-            Ok(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!(
-                        "refusing to use foreign model directory {}: missing warpspec model marker ({MODEL_MARKER})",
-                        target.display()
-                    ),
-                ));
-            }
+            // seen to exist, so a stamp read now is final: warpspec's directories appear only
+            // by rename with their stamp inside
+            Ok(_) if has_marker_in(dir, MODEL_MARKER, &text) => return Ok(()),
+            Ok(_) => return Err(foreign()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
@@ -757,21 +765,13 @@ impl Cache {
         warpspec_cachefile::verify_real_dir_under(&self.root, Path::new(MODELS))?;
         match std::fs::rename(&tree, &target) {
             Ok(()) => Ok(()),
-            Err(err) => {
-                if has_marker_in(dir, MODEL_MARKER, &text) {
-                    Ok(())
-                } else if std::fs::symlink_metadata(&target).is_ok() {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        format!(
-                            "refusing to use foreign model directory {}: missing warpspec model marker ({MODEL_MARKER})",
-                            target.display()
-                        ),
-                    ))
-                } else {
-                    Err(err)
-                }
-            }
+            // another check renamed its stamped directory in first, or something else stands
+            // there; seen to exist first, as above
+            Err(err) => match std::fs::symlink_metadata(&target) {
+                Ok(meta) if meta.is_dir() && has_marker_in(dir, MODEL_MARKER, &text) => Ok(()),
+                Ok(_) => Err(foreign()),
+                Err(_) => Err(err),
+            },
         }
     }
 
@@ -1893,37 +1893,77 @@ pub(crate) fn is_spill_tree(dir: &Path) -> bool {
     })
 }
 
-/// Whether `dir`, named `name` under `nvrtc/`, is exactly what an install leaves there: an
-/// install or the copy one set aside ([`is_nvrtc_tree`]), or an install's staging directory
-/// holding the downloaded archive and the members it unpacked
+/// Ownership stamp an NVRTC install writes first inside its staging directory
+/// `nvrtc/.<version>-<pid>-<nanos>/`, so one it left behind can be told from a user's
+pub const NVRTC_STAGING_MARKER: &str = ".warpspec-nvrtc-staging";
+
+/// Exact contents of [`NVRTC_STAGING_MARKER`] in the staging directory `name`
+pub fn nvrtc_staging_marker_text(name: &str) -> String {
+    format!("warpspec-nvrtc-staging\n{name}\n")
+}
+
+/// What a directory under `nvrtc/` is by its name alone
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NvrtcEntry<'a> {
+    /// The install `<version>-<platform>`, at its own name or set aside by a later install as
+    /// `.<version>-<platform>.replaced`
+    Install(&'a str),
+    /// An install's staging directory, `.<version>-<pid>-<nanos>`
+    Staging,
+}
+
+impl<'a> NvrtcEntry<'a> {
+    fn of(name: &'a str) -> Option<Self> {
+        if !is_nvrtc_dir(name) {
+            return None;
+        }
+        Some(match name.strip_prefix('.') {
+            None => Self::Install(name),
+            Some(hidden) => match hidden.strip_suffix(".replaced") {
+                Some(install) => Self::Install(install),
+                None => Self::Staging,
+            },
+        })
+    }
+}
+
+/// Whether `dir`, named `name` under `nvrtc/`, is provably what an install leaves there: an
+/// install or the copy one set aside, whose manifest names the install and lists exactly what
+/// it holds ([`is_nvrtc_tree`]), or an install's stamped staging directory holding the
+/// downloaded archive and the members it unpacked
 fn is_nvrtc_entry(name: &str, dir: &Path) -> bool {
-    if !is_nvrtc_dir(name) {
-        return false;
+    match NvrtcEntry::of(name) {
+        None => false,
+        Some(NvrtcEntry::Install(install)) => is_nvrtc_tree(dir, install),
+        Some(NvrtcEntry::Staging) => {
+            has_marker(dir, NVRTC_STAGING_MARKER, &nvrtc_staging_marker_text(name))
+                && each_child(dir, |kind, name, path| match (kind, name) {
+                    (FileKind::File, NVRTC_STAGING_MARKER | "nvrtc.tar.xz" | "nvrtc.zip") => true,
+                    (FileKind::Dir, "unpacked") => each_child(path, |kind, _, path| {
+                        kind == FileKind::Dir && nvrtc_unpacked_ok(path)
+                    }),
+                    _ => false,
+                })
+        }
     }
-    let staging = name.starts_with('.') && !name.ends_with(".replaced");
-    if !staging {
-        return is_nvrtc_tree(dir);
-    }
-    each_child(dir, |kind, name, path| match (kind, name) {
-        (FileKind::File, "nvrtc.tar.xz" | "nvrtc.zip") => true,
-        (FileKind::Dir, "unpacked") => each_child(path, |kind, _, path| {
-            kind == FileKind::Dir && nvrtc_install_ok(path)
-        }),
-        _ => false,
-    })
 }
 
-/// Whether `dir` is an `nvrtc/<install>` tree holding only what an install unpacks: NVIDIA's
-/// `LICENSE` and the NVRTC libraries under `lib/`, `bin/` or `bin/x64/`, with the relative
-/// SONAME symlinks NVIDIA's Linux archives carry (`libnvrtc.so -> libnvrtc.so.12`) pointing at
-/// a sibling library, and nothing else: no foreign file, directory, `.tla` module or other link
-pub(crate) fn is_nvrtc_tree(dir: &Path) -> bool {
-    nvrtc_install_ok(dir)
+/// Whether `dir` is the NVRTC install `install` warpspec wrote (`runtime::is_owned_nvrtc_tree`):
+/// its `.warpspec-nvrtc` manifest names `install` and lists every file by length and SHA-256
+/// and every SONAME link by target, and it holds nothing else. An install from a release that
+/// wrote no manifest, a directory a user made, or an install with a foreign, edited or added
+/// file or link is `other`, never removed or replaced
+pub(crate) fn is_nvrtc_tree(dir: &Path, install: &str) -> bool {
+    crate::runtime::is_owned_nvrtc_tree(dir, install)
 }
 
-fn nvrtc_install_ok(dir: &Path) -> bool {
+/// Whether `dir`, inside an install's stamped staging directory, holds only what an install
+/// unpacks: NVIDIA's `LICENSE` and the NVRTC libraries under `lib/`, `bin/` or `bin/x64/`, with
+/// the relative SONAME symlinks NVIDIA's Linux archives carry pointing at a sibling library,
+/// and the manifest the install writes before its rename
+fn nvrtc_unpacked_ok(dir: &Path) -> bool {
     each_child(dir, |kind, name, path| match (kind, name) {
-        (FileKind::File, "LICENSE") => true,
+        (FileKind::File, "LICENSE" | crate::runtime::NVRTC_MANIFEST) => true,
         (FileKind::Dir, "lib") => nvrtc_lib_dir_ok(path, false),
         (FileKind::Dir, "bin") => nvrtc_lib_dir_ok(path, true),
         _ => false,
@@ -2500,7 +2540,78 @@ pub fn file_identity(path: &Path) -> Option<String> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{Cache, CacheLimit, DEFAULT_MAX, parse_bytes, parse_limit};
+    use super::{Cache, CacheLimit, DEFAULT_MAX, MODEL_MARKER, parse_bytes, parse_limit};
+
+    /// Checks racing to create one new model directory all get it, stamped, whichever renames
+    /// its directory in first, while a directory standing there unstamped is refused by every
+    /// one of them and left as it was
+    #[test]
+    fn racing_creators_of_one_model_directory_all_take_the_winner_s() {
+        use std::sync::{Arc, Barrier};
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::for_test(dir.path().join("cache"));
+        const WORKERS: usize = 8;
+        const KEYS: usize = 150;
+        let barrier = Arc::new(Barrier::new(WORKERS));
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                let cache = cache.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let mut refused = Vec::new();
+                    for n in 0..KEYS {
+                        let key = format!("{n:020x}");
+                        barrier.wait();
+                        if let Err(e) = cache.prepare_model_dir(&cache.model_cache_dir(&key)) {
+                            refused.push(format!("{key}: {e}"));
+                        }
+                    }
+                    refused
+                })
+            })
+            .collect();
+        let refused: Vec<String> = workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect();
+        assert_eq!(refused, Vec::<String>::new());
+        for n in 0..KEYS {
+            let key = format!("{n:020x}");
+            assert_eq!(
+                std::fs::read_to_string(cache.model_dir(&key).join(MODEL_MARKER)).unwrap(),
+                super::model_marker_text(&key)
+            );
+        }
+        // every stage was renamed into place or removed
+        let tmp = cache.root.join(super::TMP);
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+
+        let foreign = "ffffffffffffffffffff";
+        let notes = cache.model_dir(foreign).join("notes.txt");
+        std::fs::create_dir_all(notes.parent().unwrap()).unwrap();
+        std::fs::write(&notes, "mine\n").unwrap();
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                let cache = cache.clone();
+                std::thread::spawn(move || {
+                    cache
+                        .prepare_model_dir(&cache.model_cache_dir(foreign))
+                        .unwrap_err()
+                        .to_string()
+                })
+            })
+            .collect();
+        for w in workers {
+            let err = w.join().unwrap();
+            assert!(err.contains("missing warpspec model marker"), "{err}");
+        }
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "mine\n");
+        let names: Vec<_> = std::fs::read_dir(cache.model_dir(foreign))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["notes.txt"]);
+    }
 
     /// The digest is remembered for the file as it is, and a rewrite of the file is hashed
     /// again; a script has none
