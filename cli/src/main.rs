@@ -661,7 +661,11 @@ fn main() -> ExitCode {
             let cache = args.code_cache.clone();
             zero_rustc::runner_main(args.installed(), cache, args.args)
         }
-        Cmd::Tlc(args) => tlc::main(&args.args, &java::ModulePath::default()),
+        Cmd::Tlc(args) => tlc::main(
+            &args.args,
+            &java::ModulePath::default(),
+            &generator::JvmProperties::default(),
+        ),
         // clap drops a `--`, which SANY's command line and java's pass on, so these two read
         // their arguments as given
         Cmd::Sany(_) => sany::main(&passed_args(), sany::Search::Warpspec),
@@ -675,6 +679,8 @@ fn main() -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 all_init: false,
+                // `-D` properties come only from a `java` command line (`warpspec java`)
+                jvm_properties: generator::JvmProperties::default(),
             };
             match check::gen_only(
                 &args.spec,
@@ -972,6 +978,8 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             lib_first: Vec::new(),
             skip_liveness: args.generator.skip_liveness,
             all_init: false,
+            // `-D` properties come only from a `java` command line (`warpspec java`)
+            jvm_properties: generator::JvmProperties::default(),
         },
         dfid: args.dfid,
         no_deadlock: args.no_deadlock,
@@ -1016,6 +1024,8 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 all_init: true,
+                // `-D` properties come only from a `java` command line (`warpspec java`)
+                jvm_properties: generator::JvmProperties::default(),
             },
             cache_dir: args.cache_dir,
             no_cache: args.no_cache,

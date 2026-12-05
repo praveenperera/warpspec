@@ -30,7 +30,7 @@ use std::time::Instant;
 use color_eyre::eyre::{Report, Result};
 use serde_json::{Value, json};
 
-use crate::generated::{Cause, GenSink, InvFailure, PrunedFail, Spec, Stopped, summary};
+use crate::generated::{Cause, GenSink, InvFailure, PrunedFail, RaisedOn, Spec, Stopped, summary};
 use crate::trace::{self, Target};
 use crate::Totals;
 
@@ -453,11 +453,15 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
         (Cause::Overflow, End::Kept) if !trace => trace::behavior_fault::<P>(&states, trace::PrunedChecks::Checked),
         _ => None,
     };
-    let initial = matches!(cause, Cause::Invariant { code, failure: InvFailure::EvalError(_) } if crate::generated::fails_initially::<P>(1, code));
+    let raised_on = match (cause, &end) {
+        (Cause::Invariant { code, failure: InvFailure::EvalError(_) }, _) if crate::generated::fails_initially::<P>(1, code) => RaisedOn::Initial,
+        (Cause::Invariant { failure: InvFailure::EvalError(_), .. }, End::PrunedSuccessor(_)) => RaisedOn::Pruned,
+        _ => RaisedOn::Kept,
+    };
     // an overflow beside the failed invariant is named, as the breadth-first search names one
     // in its level, so `warpspec check` settles it with a wider layout
     let other = if beside { crate::ERR_ENCODING } else { 0 };
-    let mut stop = Stopped { cause, other, trace: None, fault, summary: Some(counted), initial };
+    let mut stop = Stopped { cause, other, trace: None, fault, summary: Some(counted), raised_on };
     if trace {
         let path = match end {
             End::Kept => trace::path_through::<P>(target, states, None),

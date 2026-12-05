@@ -128,6 +128,10 @@ pub enum EvalError {
     /// while it still computes the initial states (TLC's exit 75), as the one-state trace
     /// to it shows
     InitInvariant(String),
+    /// Evaluating the named invariant raised an error on a successor CONSTRAINT or
+    /// ACTION_CONSTRAINT prunes, which TLC reports and then fails to fingerprint as it prints
+    /// the trace (TLC's exit 75)
+    PrunedInvariant(String),
     /// A value fell outside the state encoding, or, where no CPU trace tells them apart, an
     /// action's evaluation failed
     EncodingOverflow(OverflowSite),
@@ -247,6 +251,9 @@ pub enum Failure {
     Invariant(String),
     /// Evaluating the named invariant raised an error
     Evaluation(String),
+    /// Evaluating the named invariant raised an error first on a successor CONSTRAINT or
+    /// ACTION_CONSTRAINT prunes, which TLC then fails to fingerprint (exit 75)
+    PrunedEvaluation(String),
     /// A value fell outside the state encoding: while evaluating the named invariant, or
     /// while computing a successor
     EncodingOverflow(Option<String>),
@@ -270,6 +277,7 @@ impl Failure {
                 property: n.clone(),
             },
             Self::Evaluation(n) => Verdict::Error(EvalError::Invariant(n.clone())),
+            Self::PrunedEvaluation(n) => Verdict::Error(EvalError::PrunedInvariant(n.clone())),
             Self::EncodingOverflow(n) => Verdict::Error(EvalError::EncodingOverflow(match n {
                 Some(n) => OverflowSite::Invariant(n.clone()),
                 None => OverflowSite::Next {
@@ -291,7 +299,10 @@ impl Failure {
     pub fn on_a_state(&self) -> bool {
         matches!(
             self,
-            Self::Invariant(_) | Self::Evaluation(_) | Self::EncodingOverflow(Some(_))
+            Self::Invariant(_)
+                | Self::Evaluation(_)
+                | Self::PrunedEvaluation(_)
+                | Self::EncodingOverflow(Some(_))
         )
     }
 
@@ -309,7 +320,7 @@ impl Failure {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Invariant(_) => "invariant",
-            Self::Evaluation(_) => "evaluation",
+            Self::Evaluation(_) | Self::PrunedEvaluation(_) => "evaluation",
             Self::EncodingOverflow(_) => "encoding_overflow",
             Self::Next {
                 raised: Raised::Assert,
@@ -327,7 +338,7 @@ impl Failure {
     /// The invariant it names, if any
     pub fn name(&self) -> Option<&str> {
         match self {
-            Self::Invariant(n) | Self::Evaluation(n) => Some(n),
+            Self::Invariant(n) | Self::Evaluation(n) | Self::PrunedEvaluation(n) => Some(n),
             Self::EncodingOverflow(n) => n.as_deref(),
             Self::Next { action, .. } => action.as_deref(),
             Self::Deadlock | Self::Init(_) => None,
@@ -339,7 +350,7 @@ impl Failure {
     fn rank(&self) -> u8 {
         match self {
             Self::Invariant(_) => 0,
-            Self::Evaluation(_) => 1,
+            Self::Evaluation(_) | Self::PrunedEvaluation(_) => 1,
             Self::EncodingOverflow(_) | Self::Next { .. } | Self::Init(_) => 2,
             Self::Deadlock => 3,
         }
@@ -547,6 +558,7 @@ impl Verdict {
                 }
                 | EvalError::Init(_)
                 | EvalError::InitInvariant(_)
+                | EvalError::PrunedInvariant(_)
                 | EvalError::InitView,
             ) => 75,
             Self::Error(EvalError::Int { at, .. }) => match at {
@@ -1077,7 +1089,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
     let violation = raw.and_then(|v| v.get("violation"));
     let field = |k: &str| violation.and_then(|v| v.get(k)).and_then(Value::as_str);
     match e {
-        EvalError::Invariant(n) | EvalError::InitInvariant(n) => {
+        EvalError::Invariant(n) | EvalError::InitInvariant(n) | EvalError::PrunedInvariant(n) => {
             field("kind") == Some("invariant evaluation error") && field("name") == Some(n.as_str())
         }
         EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => {
@@ -1179,6 +1191,9 @@ fn found_of(v: &Value) -> Option<Found> {
     let name = v.get("name").and_then(Value::as_str).map(str::to_string);
     let failure = match (v.get("kind")?.as_str()?, name) {
         ("invariant", Some(n)) => Failure::Invariant(n),
+        ("evaluation", Some(n)) if v.get("raised_on").and_then(Value::as_str) == Some("pruned") => {
+            Failure::PrunedEvaluation(n)
+        }
         ("evaluation", Some(n)) => Failure::Evaluation(n),
         // the trace of a failure computing a successor tells an error TLC raises from an
         // overflow
@@ -1364,6 +1379,8 @@ enum CheckerError {
     EvalError(String),
     /// An invariant's evaluation error an initial state raised
     InitEvalError(String),
+    /// An invariant's evaluation error a successor CONSTRAINT or ACTION_CONSTRAINT prunes raised
+    PrunedEvalError(String),
     Overflow(OverflowSite),
     InitView,
     Deadlock,
@@ -1379,9 +1396,12 @@ fn parse_errors(errs: &str) -> Vec<CheckerError> {
         let e = if let Some(n) = part.strip_prefix("invariant violated: ") {
             CheckerError::Violated(n.to_string())
         } else if let Some(n) = part.strip_prefix("error evaluating invariant ") {
-            match n.strip_suffix(tla_gpu_host::generated::INIT_SUFFIX) {
-                Some(n) => CheckerError::InitEvalError(n.to_string()),
-                None => CheckerError::EvalError(n.to_string()),
+            if let Some(n) = n.strip_suffix(tla_gpu_host::generated::INIT_SUFFIX) {
+                CheckerError::InitEvalError(n.to_string())
+            } else if let Some(n) = n.strip_suffix(tla_gpu_host::generated::PRUNED_SUFFIX) {
+                CheckerError::PrunedEvalError(n.to_string())
+            } else {
+                CheckerError::EvalError(n.to_string())
             }
         } else if let Some(n) = part.strip_prefix("error evaluating liveness atom ") {
             match n.strip_suffix(tla_gpu_host::generated::INIT_SUFFIX) {
@@ -1445,6 +1465,11 @@ fn checker_errors(errs: &str) -> Verdict {
     {
         return Verdict::Error(EvalError::InitInvariant(n.clone()));
     }
+    if let Some(CheckerError::PrunedEvalError(n)) =
+        find(|e| matches!(e, CheckerError::PrunedEvalError(_)))
+    {
+        return Verdict::Error(EvalError::PrunedInvariant(n.clone()));
+    }
     // the initial states hold no deeper error, and the run stops once they are checked
     if find(|e| matches!(e, CheckerError::InitView)).is_some() {
         return Verdict::Error(EvalError::InitView);
@@ -1482,6 +1507,7 @@ pub fn level_failures(stderr: &str) -> Vec<Verdict> {
             CheckerError::Violated(property) => Some(Verdict::Violated { property }),
             CheckerError::EvalError(n) => Some(Verdict::Error(EvalError::Invariant(n))),
             CheckerError::InitEvalError(n) => Some(Verdict::Error(EvalError::InitInvariant(n))),
+            CheckerError::PrunedEvalError(n) => Some(Verdict::Error(EvalError::PrunedInvariant(n))),
             CheckerError::Overflow(n) => Some(Verdict::Error(EvalError::EncodingOverflow(n))),
             CheckerError::InitView => Some(Verdict::Error(EvalError::InitView)),
             CheckerError::Deadlock => Some(Verdict::Deadlock),
@@ -1670,6 +1696,12 @@ mod tests {
         assert!(
             matches!(checker_errors("error evaluating invariant Inv"), Verdict::Error(EvalError::Invariant(ref n)) if n == "Inv")
         );
+        let pruned = checker_errors("error evaluating invariant Inv on a pruned successor");
+        assert!(
+            matches!(pruned, Verdict::Error(EvalError::PrunedInvariant(ref n)) if n == "Inv"),
+            "{pruned:?}"
+        );
+        assert_eq!(pruned.exit_code(), 75);
         assert!(matches!(checker_errors("deadlock"), Verdict::Deadlock));
         // a spilling level that filled its table and met a deadlock names both
         assert!(matches!(

@@ -6,6 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The stack rustc gets, as the runner gives it: rustc reads `RUST_MIN_STACK` too, so a small
+/// one set for the test threads would otherwise overflow it on deeply nested generated code
+const RUSTC_STACK: &str = "268435456";
+
 fn regress(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../specs/regress")
@@ -38,6 +42,7 @@ fn assert_compiles(out: &Path) {
     let dir = out.parent().unwrap();
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     let built = Command::new(rustc)
+        .env("RUST_MIN_STACK", RUSTC_STACK)
         .args([
             "--edition",
             "2024",

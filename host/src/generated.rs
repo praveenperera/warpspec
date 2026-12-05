@@ -594,15 +594,39 @@ pub struct Stopped {
     /// and counts, or the states a depth-first search counted, which TLC reports for it; a
     /// breadth-first search has no use for these once it stops
     pub summary: Option<Value>,
-    /// Whether an initial state raised the invariant's evaluation error, which TLC reports as
-    /// an error computing the initial states (exit 75) rather than evaluating the invariant
-    pub initial: bool,
+    /// Which state raised the invariant's evaluation error, which decides how TLC reports it
+    pub raised_on: RaisedOn,
+}
+
+/// The state that raised an invariant's evaluation error
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RaisedOn {
+    /// A successor the search keeps, or a failure that is no evaluation error: TLC reports the
+    /// invariant (exit 76)
+    #[default]
+    Kept,
+    /// An initial state: TLC reports an error computing the initial states (exit 75)
+    Initial,
+    /// A successor CONSTRAINT or ACTION_CONSTRAINT prunes: TLC reports the invariant, then fails
+    /// to fingerprint the state as it prints the trace and exits as for that (exit 75)
+    Pruned,
+}
+
+impl RaisedOn {
+    /// What a checker error naming the invariant's evaluation error ends with
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Kept => "",
+            Self::Initial => INIT_SUFFIX,
+            Self::Pruned => PRUNED_SUFFIX,
+        }
+    }
 }
 
 impl std::fmt::Display for Stopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let inv = match self.cause {
-            Cause::Invariant { failure: failure @ InvFailure::EvalError(_), .. } if self.initial => format!("{failure}{INIT_SUFFIX}"),
+            Cause::Invariant { failure: failure @ InvFailure::EvalError(_), .. } => format!("{failure}{}", self.raised_on.suffix()),
             Cause::Invariant { failure, .. } => failure.to_string(),
             _ => String::new(),
         };
@@ -615,6 +639,10 @@ impl std::error::Error for Stopped {}
 /// What a checker error naming an invariant's evaluation error ends with when an initial
 /// state raised it
 pub const INIT_SUFFIX: &str = " on an initial state";
+
+/// What a checker error naming an invariant's evaluation error ends with when a successor
+/// CONSTRAINT or ACTION_CONSTRAINT prunes raised it
+pub const PRUNED_SUFFIX: &str = " on a pruned successor";
 
 /// Whether an initial state, kept or pruned, fails the invariant with code `code`. The
 /// initial states are checked before any other, so a run that stopped on an invariant one of
@@ -642,7 +670,7 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
     match Cause::of::<P>(err, inv)? {
         Some(cause) => {
             let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
-            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, initial: false }))
+            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, raised_on: RaisedOn::Kept }))
         }
         None => check_err(err),
     }
@@ -793,18 +821,29 @@ pub(crate) fn traced<P: Spec>(
     // running while its states are explored again
     crate::progress::pause();
     let mut stop = e.downcast::<Stopped>()?;
-    if let Cause::Invariant { code, failure: InvFailure::EvalError(_) } = stop.cause {
-        stop.initial = fails_initially::<P>(threads, code);
+    let eval_error = matches!(stop.cause, Cause::Invariant { failure: InvFailure::EvalError(_), .. });
+    if let Cause::Invariant { code, failure: InvFailure::EvalError(_) } = stop.cause
+        && fails_initially::<P>(threads, code)
+    {
+        stop.raised_on = RaisedOn::Initial;
     }
     let inv = match stop.cause {
         Cause::Invariant { failure, .. } => Some(failure),
         _ => None,
     };
-    if !t.no_trace {
+    // whether a pruned successor raised the evaluation error changes TLC's exit code, and only
+    // the path to it tells, so it is found even when no trace is printed
+    let settles_pruned = eval_error && stop.raised_on == RaisedOn::Kept && P::meta().pruned_checks && checks == trace::PrunedChecks::Checked;
+    if !t.no_trace || settles_pruned {
         let found = exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(stop.cause.target(), checks, threads, t.trace_limit));
-        match found.and_then(|p| trace::render::<P>(&p, inv, checks)) {
-            Ok(r) => stop.trace = Some(r),
-            Err(e) => eprintln!("no counterexample trace: {e}"),
+        if settles_pruned && let Ok(p) = &found && matches!(p.pruned, Some(trace::PrunedEnd::Successor { .. })) {
+            stop.raised_on = RaisedOn::Pruned;
+        }
+        if !t.no_trace {
+            match found.and_then(|p| trace::render::<P>(&p, inv, checks)) {
+                Ok(r) => stop.trace = Some(r),
+                Err(e) => eprintln!("no counterexample trace: {e}"),
+            }
         }
     }
     // the exit code tells a false Assert and an evaluation error from an overflow, so a run

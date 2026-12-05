@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 use crate::backend::BackendChoice;
 use crate::check::{self, CheckOptions, Threads};
 use crate::cpu_backend::{self, CpuBackendChoice};
-use crate::generator::{GenFlags, Ints};
+use crate::generator::{GenFlags, Ints, JvmProperties};
 use crate::java::ModulePath;
 use crate::outcome::{
     self, EvalError, Found, IntError, OverflowAt, OverflowSite, Raised, Stop, StopKind, StoppedBfs,
@@ -239,6 +239,9 @@ pub struct Invocation {
     /// `--sound-symmetry-liveness`, warpspec's own: check temporal PROPERTIES under a SYMMETRY
     /// over every state rather than over the orbits as TLC does
     pub sound_symmetry_liveness: bool,
+    /// The Java system properties `warpspec java` takes from the command line, which
+    /// `TLCGet("-D...")` reads
+    pub jvm_properties: JvmProperties,
 }
 
 /// Why a command line cannot run
@@ -316,6 +319,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         lib_first: Vec::new(),
         libs: Vec::new(),
         sound_symmetry_liveness: false,
+        jvm_properties: JvmProperties::default(),
     };
     let (mut simulate, mut traces, mut depth, mut seed) = (false, None, None, None);
     // the arguments after -simulate that TLC reads as its options, such as `num=10`
@@ -689,6 +693,7 @@ impl Invocation {
                 ints: Ints::Tlc,
                 libs: self.libs.clone(),
                 lib_first: self.lib_first.clone(),
+                jvm_properties: self.jvm_properties.clone(),
                 ..GenFlags::default()
             },
             dfid: self.dfid,
@@ -741,14 +746,16 @@ fn config_path(config: &Path, spec: &Path) -> PathBuf {
 /// `warpspec tlc`: runs the check the TLC command line `args` asks for, prints TLC's messages
 /// and exits with TLC's exit code. Modules are looked up as TLC looks them up: in the working
 /// directory, then the spec's, then `path`, which `warpspec java` takes from the Java command
-/// line; a spec not found where its path points is looked up there too
-pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
+/// line; a spec not found where its path points is looked up there too. `jvm_properties` are
+/// the Java system properties that command line sets, which `TLCGet("-D...")` reads
+pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties) -> ExitCode {
     let started = SystemTime::now();
     let inv = match parse(args) {
         Ok(inv) => Invocation {
             spec: path.find(&inv.spec),
             lib_first: std::env::current_dir().into_iter().collect(),
             libs: path.dirs().collect(),
+            jvm_properties: jvm_properties.clone(),
             ..inv
         },
         Err(ArgError::Help) => {
@@ -1766,7 +1773,11 @@ fn failure(
                     error(2104, format!("{m}."))
                 }
                 EvalError::Assumption(m) => error(2105, format!("{m}.")),
-                EvalError::Invariant(n) => error(2111, format!("Evaluating invariant {n} failed.")),
+                // TLC reports the pruned successor's error as it does a kept one's, then fails
+                // to fingerprint that successor as it prints the trace
+                EvalError::Invariant(n) | EvalError::PrunedInvariant(n) => {
+                    error(2111, format!("Evaluating invariant {n} failed."))
+                }
                 EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => error(
                     2111,
                     format!(

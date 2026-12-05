@@ -2166,6 +2166,9 @@ impl<'a> Gen<'a> {
                 V::C(CV::Bool(false))
             }
             SetX::Guarded(_) => return self.mem_guarded(cx, x, sx),
+            SetX::Cap(..) | SetX::Diff(..) | SetX::Cup(..) => {
+                unreachable!("handled in mem_x before map_in_x")
+            }
         })
     }
 

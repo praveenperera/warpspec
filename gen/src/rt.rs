@@ -101,11 +101,16 @@ impl Effects {
         self.get().start.push(x);
     }
 
+    /// Keeps only the first `len` runtime effects (those staged before an earlier check)
+    pub fn truncate_run(&mut self, len: usize) {
+        if let Some(e) = &mut self.0 {
+            e.run.truncate(len);
+        }
+    }
+
     /// Drops the effects the model runs, keeping those evaluated while generating
     pub fn clear_run(&mut self) {
-        if let Some(e) = &mut self.0 {
-            e.run.clear();
-        }
+        self.truncate_run(0);
     }
 
     /// Takes the effects the model runs
@@ -271,7 +276,6 @@ impl Runtime {
         self.sets.set(snap.sets);
         self.uses.set(snap.uses);
     }
-
     /// Whether `f` stages a use of an operator where it runs, with what it staged forgotten,
     /// so a caller can choose how to stage an expression before staging it in earnest
     pub fn probe<T>(&self, f: impl FnOnce() -> T) -> (T, bool) {

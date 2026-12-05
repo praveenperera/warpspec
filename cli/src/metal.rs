@@ -933,7 +933,7 @@ fn trace(
     failure: &Failure,
     limit: u64,
     rs: &Path,
-) -> Result<Rendered, String> {
+) -> Result<gpu_trace::Traced, String> {
     let traced = gpu_trace::ready(layout).and_then(|layout| {
         let mut tracer = Tracer::new(model).map_err(gpu_trace::kernels)?;
         gpu_trace::search(&mut tracer, layout, failure, limit, rs)
@@ -1178,7 +1178,7 @@ pub fn stage(
         .stop
         .as_ref()
         .and_then(|stop| gpu_trace::failure(&model.meta, &verdict, stop))
-        .filter(|f| opts.traces(*f == Failure::Overflow));
+        .filter(|_| opts.traces(gpu_trace::settled_by_trace(&model.meta, &verdict)));
     // --tlc-ints tells TLC's integer overflow from the trace's last state, which only the CPU
     // runner's trace gives, so the check goes on there
     if failed == Some(Failure::Overflow) && opts.generator.ints == crate::generator::Ints::Tlc {
@@ -1207,8 +1207,9 @@ pub fn stage(
             opts.trace_limit.unwrap_or(DEFAULT_LIMIT),
             rs,
         ) {
-            Ok(r) => {
-                gpu_trace::name_overflow(&mut verdict, &r);
+            Ok(t) => {
+                t.settle(&mut verdict);
+                let r = t.rendered;
                 report.trace = r.json.get("trace").cloned();
                 report.trace_text = Some(r.text.trim_end().to_string());
             }

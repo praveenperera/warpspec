@@ -449,6 +449,7 @@ impl Gen<'_> {
                         return Err("interning a function whose values raise errors".into());
                     }
                     let body = crate::stage::Stmt::join_rendered(&inner.stmts);
+                    cx.vars_read.extend(inner.vars_read);
                     pushes.push_str(&format!("if {gc} {{ {body} m.push(({kh}, {xh})); }} "));
                 }
                 self.h_call(
@@ -486,6 +487,7 @@ impl Gen<'_> {
                         return Err("interning a function whose values raise errors".into());
                     }
                     let body = crate::stage::Stmt::join_rendered(&inner.stmts);
+                    cx.vars_read.extend(inner.vars_read);
                     pushes.push_str(&format!(
                         "if (({code}) >> {}) & 1 != 0 {{ {body} m.push(({kh}, {xh})); }} ",
                         i % 64
@@ -671,6 +673,9 @@ impl Gen<'_> {
             V::Tup(xs) | V::Elems(xs) => xs.iter().any(Self::holds_h),
             V::X(sx) => match &**sx {
                 SetX::Guarded(xs) => xs.iter().any(|(x, _)| Self::holds_h(x)),
+                SetX::Cap(a, b) | SetX::Diff(a, b) | SetX::Cup(a, b) => {
+                    Self::holds_h(a) || Self::holds_h(b)
+                }
                 _ => false,
             },
             _ => false,
@@ -888,6 +893,7 @@ impl Gen<'_> {
         {
             return Err("an action inside a quantifier over a set of interned values".into());
         }
+        cx.vars_read.extend(sub.vars_read);
         // one flag for each kind the body raises, so an overflow keeps its own site; the
         // error's is flag 0, which `loop_int` and `loop_bool` clear
         let mut oks: Vec<(Kind, Vec<String>)> = vec![(Kind::Error, Vec::new())];
@@ -1186,9 +1192,10 @@ impl<'a> Gen<'a> {
     /// Whether branch `br` already holds every variable's next value, as a liveness step
     /// atom's does, so an action inside it only tests the successor
     pub fn all_assigned(&self, br: &Cx) -> bool {
-        self.layout
-            .as_ref()
-            .is_some_and(|l| l.vars.iter().all(|(n, _)| br.assigns.contains_key(n)))
+        match &self.layout {
+            Some(l) => l.vars.iter().all(|(n, _)| br.assigns.contains_key(n)),
+            None => self.vars.iter().all(|n| br.assigns.contains_key(n)),
+        }
     }
 
     /// Whether a bound's set is one only the arena lists, staged on a copy of `br`

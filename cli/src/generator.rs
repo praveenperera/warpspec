@@ -1,5 +1,6 @@
 //! Running `tla-gpu-gen`, the spec-to-Rust generator
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -24,6 +25,82 @@ pub enum Ints {
     /// `--tlc-ints`: out to TLC's 32-bit bound, with TLC's integer overflow errors reported
     /// as TLC reports them
     Tlc,
+}
+
+/// Which Java system-property defaults apply when `TLCGet("-Dname")` or `\cdot` runs
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JvmProfile {
+    /// Native warpspec commands (`check`, `tlc`, `gen`, `conform`): `\cdot` enabled by default
+    #[default]
+    Native,
+    /// `warpspec java`: only `-D` properties passed on the `java` command line are set,
+    /// matching plain `java -cp tla2tools.jar tlc2.TLC`
+    Java,
+}
+
+/// Prefixes of Java system properties owned by the JVM itself: `-D` overrides on these keys
+/// are overwritten or mutated by the JVM at startup and must never be trusted as effective
+/// values for `TLCGet("-D...")`
+const JVM_OWNED_PREFIXES: &[&str] = &[
+    "java.", "javax.", "jdk.", "sun.", "com.sun.", "os.", "user.", "file.", "path.", "line.",
+    "native.", "stdin.", "stdout.", "stderr.", "jvmci.", "awt.",
+];
+
+/// Whether `name` is a JVM-owned system property whose effective runtime value the JVM sets or
+/// overrides itself regardless of `-D<name>=VALUE`
+pub fn is_jvm_owned_property(name: &str) -> bool {
+    JVM_OWNED_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// The Java system properties a `java` command line sets (`-Dname=value`), which
+/// `TLCGet("-Dname")` reads in TLC: by name, the last one given winning, as in Java, paired
+/// with the [`JvmProfile`] selecting whether warpspec's native defaults apply. JVM-owned
+/// properties are ignored as CLI overrides so the generator never treats a `-D` value as the
+/// JVM's effective value
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JvmProperties {
+    profile: JvmProfile,
+    given: BTreeMap<String, String>,
+}
+
+impl JvmProperties {
+    /// Properties for a `warpspec java` invocation (no implicit `cdot=true`)
+    pub fn java() -> Self {
+        Self {
+            profile: JvmProfile::Java,
+            given: BTreeMap::new(),
+        }
+    }
+
+    /// Sets `name` to `value`, replacing any value given before; ignores JVM-owned properties
+    /// whose effective value the JVM sets or overrides itself
+    pub fn set(&mut self, name: &str, value: &str) {
+        if is_jvm_owned_property(name) {
+            return;
+        }
+        self.given.insert(name.to_string(), value.to_string());
+    }
+
+    /// The value of property `name`, if one was given
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.given.get(name).map(String::as_str)
+    }
+
+    /// The properties in name order
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.given.iter().map(|(n, v)| (n.as_str(), v.as_str()))
+    }
+
+    /// Passes the profile and each property to the generator
+    fn pass(&self, cmd: &mut Command) {
+        if self.profile == JvmProfile::Java {
+            cmd.arg("--jvm-profile").arg("java");
+        }
+        // attached, so a name that starts with `-` (`-D-foo=bar`) is not read as a flag
+        for (name, value) in self.iter() {
+            cmd.arg(format!("--jvm-property={name}={value}"));
+        }
+    }
 }
 
 /// A lowering the generator writes beside the model: MSL for Metal, CUDA C++ for NVRTC, or
@@ -52,6 +129,8 @@ pub struct GenFlags {
     pub skip_liveness: bool,
     /// Keep every initial state, not one per VIEW (`--all-init`), as `warpspec conform` does
     pub all_init: bool,
+    /// The Java system properties `warpspec java` was given, which `TLCGet("-D...")` reads
+    pub jvm_properties: JvmProperties,
 }
 
 /// What one generator run does with the effects of evaluating the constants: TLC's prints, the
@@ -613,6 +692,7 @@ fn run(
     if flags.all_init {
         cmd.arg("--all-init");
     }
+    flags.jvm_properties.pass(&mut cmd);
     let record = match effects {
         EffectMode::Perform => None,
         EffectMode::Record(r) => {
@@ -869,6 +949,7 @@ impl AfterCheck {
         if self.flags.ints == Ints::Tlc {
             cmd.arg("--tlc-ints");
         }
+        self.flags.jvm_properties.pass(&mut cmd);
         java_io_args(&mut cmd);
         for lib in absolute(&self.flags.lib_first) {
             cmd.arg("--lib-first").arg(lib);
@@ -1024,8 +1105,13 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {:?} {} {} {}",
-            flags.ints, flags.seq_words, flags.seq_cap_room, flags.skip_liveness, flags.all_init
+            "{:?} {:?} {} {} {} {:?}",
+            flags.ints,
+            flags.seq_words,
+            flags.seq_cap_room,
+            flags.skip_liveness,
+            flags.all_init,
+            flags.jvm_properties
         )
         .as_bytes(),
     );

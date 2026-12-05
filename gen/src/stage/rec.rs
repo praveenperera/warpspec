@@ -263,7 +263,7 @@ struct Outer {
     stmts: Vec<crate::stage::Stmt>,
     checks: Vec<(String, Kind)>,
     check_ix: HashMap<(String, CheckClass), CheckIx>,
-    err_at: Vec<(String, usize, usize, usize, Kind)>,
+    err_at: Vec<(String, usize, usize, usize, usize, Kind)>,
     cut: Vec<Cut>,
     truncs: usize,
     effects: crate::rt::Effects,
@@ -548,7 +548,10 @@ impl<'a> Gen<'a> {
         at.iter()
             .zip(lts)
             .map(|(a, t)| match (a, t) {
-                (Some(j), _) => self.read_lay(cx, src, &lay.vars[*j].1),
+                (Some(j), _) => {
+                    cx.vars_read.insert(lay.vars[*j].0.clone());
+                    self.read_lay(cx, src, &lay.vars[*j].1)
+                }
                 (None, Lt::C(c)) => Ok(V::C(c.clone())),
                 (None, Lt::T(_)) => unreachable!(),
             })

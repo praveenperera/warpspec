@@ -132,8 +132,13 @@ fn fault_code(kind: Kind) -> &'static str {
 fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     let sl = &m.slots[k];
     // Next's checks, then the ACTION_CONSTRAINT's, which TLC evaluates only on a successor the
-    // CONSTRAINT keeps
-    let (next, action) = sl.cx.checks.split_at(sl.ac_from.min(sl.cx.checks.len()));
+    // CONSTRAINT keeps, then fingerprinting's (`fp_from..fp_to`), which TLC evaluates only on
+    // one both keep, then packing checks (`fp_to..`)
+    let n_checks = sl.cx.checks.len();
+    let ac_from = sl.ac_from.min(n_checks);
+    let fp_from = sl.fp_from.clamp(ac_from, n_checks);
+    let fp_to = sl.fp_to.clamp(fp_from, n_checks);
+    let (next, action) = sl.cx.checks[..fp_from].split_at(ac_from);
     let pick = |checks: &[(String, Kind)], want: &dyn Fn(Kind) -> bool| -> Vec<String> {
         checks
             .iter()
@@ -164,17 +169,27 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             })
             .collect()
     };
-    let stops_next = pick_stops(0..next.len());
-    let stops_action = pick_stops(next.len()..sl.cx.checks.len());
+    let stops_next = pick_stops(0..ac_from);
+    let stops_action = pick_stops(ac_from..fp_from);
+    // fingerprint checks include overflow stops (such as an unevaluated lazy set under a VIEW)
+    // so they run after every constraint, including runtime `constraint_status(t)`
+    let stops_fp: Vec<(String, Kind)> = (fp_from..fp_to)
+        .filter(|&i| sl.cx.checks[i].1.raises() || sl.cx.checks[i].1.overflows())
+        .map(|i| {
+            let (c, k) = &sl.cx.checks[i];
+            (format!("({c})"), *k)
+        })
+        .collect();
     let cons = pick(next, &|k| k.prunes());
     let action_cons = pick(action, &|k| k.prunes());
+    let fp_cons = pick(&sl.cx.checks[fp_from..fp_to], &|k| k.prunes());
     // any other encoding check only fails to pack a successor, which a pruned one never needs
     let ovf: Vec<(String, Kind)> = sl
         .cx
         .checks
         .iter()
         .enumerate()
-        .filter(|(i, (_, k))| k.overflows() && !cut_at.contains(i))
+        .filter(|(i, (_, k))| k.overflows() && !cut_at.contains(i) && !(fp_from..fp_to).contains(i))
         .map(|(_, (c, k))| (format!("({c})"), *k))
         .collect();
     let post: Vec<String> = sl.cx.post.iter().map(|c| format!("({c})")).collect();
@@ -184,6 +199,8 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     roots.extend(cons.iter().map(|s| s.as_str()));
     roots.extend(stops_action.iter().map(|(s, _)| s.as_str()));
     roots.extend(action_cons.iter().map(|s| s.as_str()));
+    roots.extend(stops_fp.iter().map(|(s, _)| s.as_str()));
+    roots.extend(fp_cons.iter().map(|s| s.as_str()));
     roots.extend(ovf.iter().map(|(s, _)| s.as_str()));
     if let Some(c) = &sl.constraint {
         roots.extend(c.checks.iter().map(|(s, _)| s.as_str()));
@@ -297,7 +314,8 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     }
     // TLC's errors building the successor come before any pruning; then its CONSTRAINT, the
     // bounds and the conjuncts left over, an error evaluating which stops the run; then its
-    // ACTION_CONSTRAINT, evaluated only on a successor the CONSTRAINT keeps. A value an Append
+    // ACTION_CONSTRAINT, evaluated only on a successor the CONSTRAINT keeps; then the errors
+    // of fingerprinting a successor both keep, such as a lazy \cap's. A value an Append
     // cut short stops the run before anything reads it. The rest of the encoding is checked
     // last, as TLC has none and a pruned successor is never packed
     // the checks in order, so the first that fails names the fault and leaves its site; the
@@ -339,6 +357,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             writeln!(o, "{ind}    if !({}) {{ break 'b {r}; }}", conj(xs)).unwrap();
         }
     };
+    let rt_constraint = m.rt.as_ref().is_some_and(|r| r.constraint.is_some());
     stop(&mut o, &stops_next);
     prune(&mut o, &cons);
     if let Some(c) = &sl.constraint {
@@ -351,11 +370,15 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     }
     stop(&mut o, &stops_action);
     prune(&mut o, &action_cons);
+    if !rt_constraint {
+        stop(&mut o, &stops_fp);
+        prune(&mut o, &fp_cons);
+    }
     if fault {
         stop(&mut o, &ovf);
         // the CONSTRAINT's runtime checks and the VIEW read the packed successor, which an
-        // encoding check that passed lets them
-        let rt_constraint = m.rt.as_ref().is_some_and(|r| r.constraint.is_some());
+        // encoding check that passed lets them; deferred fingerprint checks run only after the
+        // runtime CONSTRAINT keeps the successor
         if rt_constraint {
             for (w, off, width, raw) in &sl.writes {
                 let mask = crate::stage::mask(*width) << off;
@@ -370,6 +393,8 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
                 "{ind}    let cf: u32 = constraint_fault(t);\n{ind}    if cf != 0 {{ break 'b cf; }}"
             )
             .unwrap();
+            stop(&mut o, &stops_fp);
+            prune(&mut o, &fp_cons);
         }
         // an error the VIEW raises is told apart from an overflow only by the run that stops
         // on it, so it stays an overflow, as does a CONSTRAINT check that holds again here
@@ -404,6 +429,9 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             "{ind}    let cs: u64 = constraint_status(t);\n{ind}    if cs >= 2 {{ t[0] = cs - 2; break 'b ({kc} << 2) | OVERFLOW; }}\n{ind}    if cs == 1 {{ {pruned}break 'b ({kc} << 2) | CONSTRAINED; }}"
         )
         .unwrap();
+        // TLC fingerprints a successor only after the runtime CONSTRAINT keeps it
+        stop(&mut o, &stops_fp);
+        prune(&mut o, &fp_cons);
     }
     // TLC evaluates the VIEW only on a successor the constraints keep, and stops on its error;
     // the view's checks name no site

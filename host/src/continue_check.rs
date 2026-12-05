@@ -296,7 +296,10 @@ fn kinds<P: Spec>(found: Found) -> Result<Vec<Kind>> {
 /// each trace on stderr as TLC prints a counterexample
 fn report<P: Spec>(kinds: &[Kind], threads: usize, t: TraceArgs) -> Vec<Value> {
     let targets: Vec<Target> = kinds.iter().flat_map(|k| k.failures.iter().map(|f| f.target())).collect();
-    let mut paths = match (t.no_trace, targets.is_empty()) {
+    // whether a pruned successor raised an invariant's evaluation error changes TLC's exit
+    // code, and only the path to it tells, so it is found even when no trace is printed
+    let settles = |k: &Kind| matches!(k.inv, Some(InvFailure::EvalError(_))) && P::meta().pruned_checks;
+    let mut paths = match (t.no_trace && !kinds.iter().any(settles), targets.is_empty()) {
         (false, false) => crate::generated::exploring_again::<P, _>(threads, |threads| trace::reconstruct_all::<P>(&targets, PrunedChecks::Checked, threads, t.trace_limit)).into_iter().map(Some).collect(),
         _ => targets.iter().map(|_| None).collect::<Vec<_>>(),
     }
@@ -320,6 +323,10 @@ fn report<P: Spec>(kinds: &[Kind], threads: usize, t: TraceArgs) -> Vec<Value> {
             _ => best,
         });
         let mut v = json!({"kind": kind, "name": name, "states": k.seen.states, "depth": k.seen.depth, "first": [k.seen.first.0, k.seen.first.1], "trace": null, "text": null});
+        if settles(k) && matches!(&path, Some(Ok(p)) if matches!(p.pruned, Some(trace::PrunedEnd::Successor { .. }))) {
+            v["raised_on"] = json!("pruned");
+        }
+        let path = if t.no_trace { None } else { path };
         match path.map(|p| p.and_then(|p| trace::render::<P>(&p, k.inv, PrunedChecks::Checked))) {
             Some(Ok(r)) => {
                 eprint!("{}", r.text);

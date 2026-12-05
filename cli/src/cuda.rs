@@ -175,6 +175,13 @@ fn same_failure(gpu: &Verdict, cpu: &Verdict) -> bool {
                 ..
             },
         ) => (ka, a) == (kb, b),
+        // a search the GPU did not trace cannot tell that a successor CONSTRAINT or
+        // ACTION_CONSTRAINT prunes raised an invariant's evaluation error, which the CPU's
+        // trace tells
+        (
+            Verdict::Error(EvalError::Invariant(a)),
+            Verdict::Error(EvalError::PrunedInvariant(b)),
+        ) => a == b,
         _ => (next(gpu) && next(cpu)) || format!("{gpu:?}") == format!("{cpu:?}"),
     }
 }
@@ -680,6 +687,7 @@ fn search(
             | Verdict::Error(
                 EvalError::Invariant(_)
                     | EvalError::InitInvariant(_)
+                    | EvalError::PrunedInvariant(_)
                     | EvalError::EncodingOverflow(_)
             )
     );
@@ -687,11 +695,7 @@ fn search(
     // level failed from the search's own stop, so the check widens past it as it does after
     // the CPU runner's settling run
     let level_overflow = crate::outcome::level_overflowed(&ran.stderr);
-    let overflow = matches!(
-        parsed.verdict,
-        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { .. }))
-    );
-    if !violation || !opts.traces(overflow) {
+    if !violation || !opts.traces(gpu_trace::settled_by_trace(&model.meta, &parsed.verdict)) {
         report.level_overflow = level_overflow;
         return Ok(Ok(Stage::Done(parsed.verdict)));
     }
@@ -727,9 +731,11 @@ fn search(
     });
     report.timings.run_s += start.elapsed().as_secs_f64();
     let stage = match traced {
-        Ok(r) => {
-            // the trace is extra: the search's verdict stands with or without it
-            gpu_trace::name_overflow(&mut verdict, &r);
+        Ok(t) => {
+            // the trace is extra: the search's verdict stands with or without it, but for
+            // what only the trace tells
+            t.settle(&mut verdict);
+            let r = t.rendered;
             report.trace = r.json.get("trace").cloned();
             report.trace_text = Some(r.text.trim_end().to_string());
             Stage::Done(verdict)
@@ -1127,6 +1133,31 @@ mod tests {
             notes,
             ["the CUDA search found the violation; the CPU runner reconstructed its trace"]
         );
+    }
+
+    /// The GPU, which did not trace it, reports an invariant's evaluation error as raised on a
+    /// kept state; the CPU runner's trace finds a successor CONSTRAINT prunes raised it, which
+    /// TLC exits 75 for, and its verdict is the check's
+    #[test]
+    fn a_pruned_successor_s_evaluation_error_is_the_cpu_s() {
+        let raised = Verdict::Error(EvalError::Invariant("Inv".into()));
+        let gpu = Found {
+            gpu: Gpu::Cuda,
+            level: vec![raised.clone()],
+            verdict: raised,
+            replay: None,
+        };
+        let cpu = parse_runner(
+            false,
+            "",
+            "Error: \n   0: checker error: error evaluating invariant Inv on a pruned successor\n",
+        );
+        let (v, _) = gpu.settle(&cpu).expect("the searches agree");
+        assert!(
+            matches!(v, Verdict::Error(EvalError::PrunedInvariant(ref n)) if n == "Inv"),
+            "{v:?}"
+        );
+        assert_eq!(v.exit_code(), 75);
     }
 
     #[test]

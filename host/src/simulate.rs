@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 
 use super::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 use crate::check_err;
-use crate::generated::{Cause, GenArgs, GenSink, PrunedFail, SPEC_ERRORS, Spec, Stopped, first_failure};
+use crate::generated::{Cause, GenArgs, GenSink, PrunedFail, RaisedOn, SPEC_ERRORS, Spec, Stopped, first_failure};
 use crate::liveness::{self, BehaviorViolation};
 use crate::trace::{self, PropertyKind, Target};
 
@@ -749,7 +749,7 @@ fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, end: End, regs: &[B
     };
 
     // TLC's simulator stops on an initial state's error with a code of its own, 255
-    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), initial: false })
+    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), raised_on: RaisedOn::Kept })
 }
 
 // the tests run compiled-in generated models, which a sweep build leaves out

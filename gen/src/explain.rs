@@ -108,17 +108,22 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
                 (None, Some(n)) => &g.defs.get(n.as_str()).ok_or(eyre!("no NEXT {n}"))?.body,
                 (None, None) => bail!("the cfg names no NEXT"),
             };
-            let constraints = cfg
-                .action_constraints
-                .iter()
-                .map(|n| {
-                    g.defs
-                        .get(n.as_str())
-                        .map(|d| &d.body)
-                        .ok_or(eyre!("no ACTION_CONSTRAINT {n}"))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            next_error(&g, next, &constraints, state, level)
+            let named = |names: &[String], what: &str| {
+                names
+                    .iter()
+                    .map(|n| g.cfg_def(n).map(|d| &d.body).ok_or(eyre!("no {what} {n}")))
+                    .collect::<Result<Vec<_>>>()
+            };
+            let state_constraints = named(&cfg.constraints, "CONSTRAINT")?;
+            let action_constraints = named(&cfg.action_constraints, "ACTION_CONSTRAINT")?;
+            next_error(
+                &g,
+                next,
+                &state_constraints,
+                &action_constraints,
+                state,
+                level,
+            )
         }
         Site::Invariant(n) => match g.defs.get(n.as_str()) {
             Some(d) => invariant_error(&g, always_body(&d.body), state, level),
@@ -155,11 +160,13 @@ fn always_body(body: &Ast) -> &Ast {
 }
 
 /// The first error Next raises from `state`, at `level`, in the order TLC evaluates its
-/// branches, and then the first an ACTION_CONSTRAINT raises on a successor
+/// branches, and then the first the CONSTRAINT, an ACTION_CONSTRAINT or fingerprinting raises
+/// on a successor, in that order
 fn next_error<'a>(
     g: &Gen<'a>,
     next: &'a Ast,
-    constraints: &[&'a Ast],
+    state_constraints: &[&'a Ast],
+    action_constraints: &[&'a Ast],
     state: BTreeMap<String, V>,
     level: i64,
 ) -> Found {
@@ -212,28 +219,61 @@ fn next_error<'a>(
         }
     }
     for mut b in successors {
+        // the CONSTRAINT reads the successor as a state, so its variables are the successor's
+        let mut cx = Cx {
+            assigns: b.assigns.clone(),
+            primed: true,
+            no_family: true,
+            level: Some(level),
+            when: rt::When::Successor,
+            ..Default::default()
+        };
+        match holds(g, &mut cx, state_constraints, "a CONSTRAINT") {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(found) => return found,
+        }
         // an ACTION_CONSTRAINT's unprimed variables are the source state's, even after a
         // composition, and its primed ones the successor's
         b.over = Some(state.clone());
         b.memo.clear();
         b.checks.clear();
         b.failed = None;
-        for &c in constraints {
-            match g.ev(&mut b, &None, c) {
+        match holds(g, &mut b, action_constraints, "an ACTION_CONSTRAINT") {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(found) => return found,
+        }
+        // TLC fingerprints a successor both keep, which evaluates any lazy \cap or \ in it
+        if g.holds_lazy_sets(&b) {
+            match g.materialize_assigned(&mut b) {
                 Err(m) => return from_err(m),
-                Ok(_) if b.failed.is_some() => return Found::Error(b.failed.take().unwrap()),
-                // TLC evaluates the next only where this one holds
-                Ok(V::C(CV::Bool(true))) => {}
-                Ok(V::C(CV::Bool(false))) => break,
-                Ok(v) => {
-                    return Found::Refused(format!(
-                        "an ACTION_CONSTRAINT is not a constant boolean here: {v:?}"
-                    ));
-                }
+                Ok(Some(why)) => return Found::Error(why),
+                Ok(None) => {}
             }
         }
     }
     Found::Nothing
+}
+
+/// Whether the constraints `cs` all hold in `cx`, evaluated in order as TLC does, stopping at
+/// the first that is false; what to report where one raises an error or is not constant
+fn holds<'a>(g: &Gen<'a>, cx: &mut Cx, cs: &[&'a Ast], what: &str) -> Result<bool, Found> {
+    for &c in cs {
+        match g.ev(cx, &None, c) {
+            Err(m) => return Err(from_err(m)),
+            Ok(_) if cx.failed.is_some() => return Err(Found::Error(cx.failed.take().unwrap())),
+            // TLC evaluates the next only where this one holds
+            Ok(V::C(CV::Bool(true))) => {}
+            Ok(V::C(CV::Bool(false))) => return Ok(false),
+            Ok(v) => {
+                return Err(Found::Refused(format!(
+                    "{what} is not a constant boolean here: {v:?}"
+                )));
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// The error invariant `body` raises on `state`, at `level`
