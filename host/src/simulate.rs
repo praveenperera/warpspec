@@ -12,11 +12,11 @@
 //!
 //! The cfg's PROPERTIES are checked on the walks too, unless `--skip-liveness`. A `[][A]_v`
 //! conjunct is checked on each step to a successor the walk generates, kept or pruned, after
-//! the invariants, as TLC's simulator checks it; a state-predicate conjunct on every initial
-//! state, as the search checks it (TLC's simulator leaves these unchecked); and each temporal
-//! check, fairness included, on each behavior that ends, over the graph of its states and
-//! steps with every state stuttering, as TLC's simulator checks a trace. None of them draws,
-//! so the behaviors a seed walks do not depend on the PROPERTIES
+//! the invariants, as TLC's simulator checks it; initial-state predicates are left unchecked,
+//! as TLC's simulator leaves them unchecked; and each temporal check, fairness included, runs
+//! on each behavior that ends, over the graph of its states and steps with every state
+//! stuttering, as TLC's simulator checks a trace. None of them draws, so the behaviors a seed
+//! walks do not depend on the PROPERTIES
 //!
 //! A step picks its successor as a reservoir of one picks from a stream, drawing a number
 //! for each successor the CONSTRAINT keeps after the first. The GPU kernels (metal/msl/sim.metal,
@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 
 use super::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 use crate::check_err;
-use crate::generated::{Cause, GenArgs, GenSink, PrunedFail, SPEC_ERRORS, Spec, Stopped, first_failure};
+use crate::generated::{Cause, GenArgs, GenSink, PrunedFail, Raised, SPEC_ERRORS, Spec, Stopped};
 use crate::liveness::{self, BehaviorViolation};
 use crate::trace::{self, PropertyKind, Target};
 
@@ -115,7 +115,9 @@ struct Expansion<St> {
     kept: Vec<St>,
     generated: u64,
     overflow: bool,
-    pruned: Vec<u32>,
+    /// The codes of the checks pruned successors failed, each paired with how many kept
+    /// successors Next emitted before it so checks follow Next's emission order
+    pruned: Vec<(usize, u32)>,
     /// For a model that calls the checker's runtime, the invariants, checked on each kept
     /// successor as Next generates it, as TLC checks them, with their codes in `codes`
     check: Option<fn(&St) -> u32>,
@@ -138,6 +140,9 @@ impl<St: Copy> Expansion<St> {
 }
 
 impl<St: Copy> GenSink<St> for Expansion<St> {
+    // it counts the successors, whatever their order
+    const PLACED: bool = false;
+
     fn generated(&mut self) {
         self.generated += 1;
     }
@@ -154,7 +159,7 @@ impl<St: Copy> GenSink<St> for Expansion<St> {
     }
 
     fn pruned(&mut self, code: u32) {
-        self.pruned.push(code);
+        self.pruned.push((self.kept.len(), code));
     }
 }
 
@@ -185,24 +190,6 @@ enum Fault<St> {
     /// Evaluating a PROPERTY's atom raised an error, which stops the run as it stops the
     /// liveness pass
     Atom(Report),
-}
-
-/// The error a `[][A]_v` conjunct raised on a step, which TLC tells apart by its exit code
-#[derive(Clone, Copy)]
-enum Raised {
-    Assert,
-    Error,
-}
-
-impl Raised {
-    /// The error TLC raises for the model's fault, or `None` for one the encoding failed
-    fn of(f: Option<crate::generated::Fault>) -> Option<Self> {
-        match f? {
-            crate::generated::Fault::Assert => Some(Self::Assert),
-            crate::generated::Fault::Eval => Some(Self::Error),
-            crate::generated::Fault::Overflow => None,
-        }
-    }
 }
 
 /// A behavior that stopped the run: what failed it, its states up to the failing one, and
@@ -239,6 +226,14 @@ struct Tally {
 }
 
 impl Tally {
+    /// Counts a behavior that completed after `steps` steps
+    fn done(&mut self, steps: u64) {
+        self.completed += 1;
+        self.steps += steps;
+        self.max_depth = self.max_depth.max(steps);
+    }
+
+    /// Adds the totals of other behaviors
     fn add(&mut self, o: &Tally) {
         self.completed += o.completed;
         self.steps += o.steps;
@@ -291,7 +286,19 @@ fn action_fault<P: Spec>(cur: &P::St, ex: &Expansion<P::St>, bits: &mut Vec<u64>
         Some(r) => Fault::PropertyError(k, r),
         None => Fault::Atom(liveness::atom_error::<P>(live.state_atoms, live.action[k].1 + 1, false).expect_err("a nonzero atom code is an error")),
     };
+    let check_pruned = |p: u32| match PrunedFail::parse::<P>(p) {
+        PrunedFail::Property { k, error: Some(f) } => Some((StepTo::Pruned(p), error(k, Some(f)))),
+        PrunedFail::Property { k, error: None } => Some((StepTo::Pruned(p), Fault::Property(PropertyKind::Action, k))),
+        PrunedFail::Invariant(_) | PrunedFail::Truncated => None,
+    };
+    let mut next_pruned = 0;
     for (j, t) in ex.kept.iter().enumerate() {
+        while next_pruned < ex.pruned.len() && ex.pruned[next_pruned].0 <= j {
+            if let Some(hit) = check_pruned(ex.pruned[next_pruned].1) {
+                return Some(hit);
+            }
+            next_pruned += 1;
+        }
         bits.clear();
         bits.resize(live.step_atoms.div_ceil(64).max(1), 0);
         let e = P::live_step(cur, t, true, bits);
@@ -306,11 +313,7 @@ fn action_fault<P: Spec>(cur: &P::St, ex: &Expansion<P::St>, bits: &mut Vec<u64>
             }
         }
     }
-    ex.pruned.iter().find_map(|&p| match PrunedFail::parse::<P>(p) {
-        PrunedFail::Property { k, error: Some(f) } => Some((StepTo::Pruned(p), error(k, Some(f)))),
-        PrunedFail::Property { k, error: None } => Some((StepTo::Pruned(p), Fault::Property(PropertyKind::Action, k))),
-        PrunedFail::Invariant(_) | PrunedFail::Truncated => None,
-    })
+    ex.pruned[next_pruned..].iter().find_map(|&(_, p)| check_pruned(p))
 }
 
 /// Walks behavior `id` of block `block`, giving up once `stop` names a lower block; the states
@@ -338,26 +341,38 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
         let n = P::successors(&cur, plan.inline, ex);
         tally.generated += ex.generated;
 
-        // every successor's invariants are checked before the walk picks one, as the search
-        // checks every state it adds; the lowest code wins, as it does across a level
-        let (mut code, mut bad) = (0, None);
+        // every successor's invariants are checked in generation order, kept and pruned
+        // interleaved as Next emitted them, stopping at the first failing successor as TLC's
+        // simulator does; a sequence cut short in a pruned successor stops the run as an
+        // overflow
+        let (mut code, mut bad, mut pruned_bad) = (0, None, None);
+        let mut next_pruned = 0;
         for (j, t) in ex.kept.iter().enumerate() {
-            let c = match ex.check {
-                Some(_) => ex.codes[j],
-                None => P::invariants_hold(t),
-            };
-            if c != 0 && first_failure(code, c) != code {
-                (code, bad) = (c, Some(j));
+            while next_pruned < ex.pruned.len() && ex.pruned[next_pruned].0 <= j {
+                let p = ex.pruned[next_pruned].1;
+                match PrunedFail::parse::<P>(p) {
+                    PrunedFail::Invariant(c) if code == 0 => {
+                        (code, pruned_bad) = (c, Some(p));
+                    }
+                    PrunedFail::Truncated => ex.overflow = true,
+                    PrunedFail::Invariant(_) | PrunedFail::Property { .. } => {}
+                }
+                next_pruned += 1;
+            }
+            if code == 0 {
+                let c = match ex.check {
+                    Some(_) => ex.codes[j],
+                    None => P::invariants_hold(t),
+                };
+                if c != 0 {
+                    (code, bad) = (c, Some(j));
+                }
             }
         }
-
-        // so are the pruned ones', as TLC's simulator checks them; a sequence cut short there
-        // holds no value to check, which stops the run as an overflow
-        let mut pruned_bad = None;
-        for &p in &ex.pruned {
+        for &(_, p) in &ex.pruned[next_pruned..] {
             match PrunedFail::parse::<P>(p) {
-                PrunedFail::Invariant(c) if first_failure(code, c) != code => {
-                    (code, bad, pruned_bad) = (c, None, Some(p));
+                PrunedFail::Invariant(c) if code == 0 => {
+                    (code, pruned_bad) = (c, Some(p));
                 }
                 PrunedFail::Truncated => ex.overflow = true,
                 PrunedFail::Invariant(_) | PrunedFail::Property { .. } => {}
@@ -466,11 +481,7 @@ fn run_walks<P: Spec>(plan: Plan<'_>, threads: NonZeroUsize) -> (Tally, Option<F
                         let mut out = BlockOut { block: b, tally: Tally::default(), failure: None };
                         for id in b * size..((b + 1) * size).min(plan.traces) {
                             match walk::<P>(plan, id, b, &stop, &mut out.tally, &mut path, &mut ex) {
-                                Walk::Done { steps } => {
-                                    out.tally.completed += 1;
-                                    out.tally.steps += steps;
-                                    out.tally.max_depth = out.tally.max_depth.max(steps);
-                                }
+                                Walk::Done { steps } => out.tally.done(steps),
                                 Walk::Failed(f) => {
                                     stop.fetch_min(b, Ordering::Relaxed);
                                     out.failure = Some(f);
@@ -518,7 +529,7 @@ fn replay<P: Spec>(plan: Plan<'_>, id: u64) -> Result<(Tally, Option<Failure<P::
     let mut ex = Expansion::new::<P>();
     Ok(match walk::<P>(plan, id, 0, &AtomicU64::new(u64::MAX), &mut tally, &mut path, &mut ex) {
         Walk::Done { steps } => {
-            (tally.completed, tally.steps, tally.max_depth) = (1, steps, steps);
+            tally.done(steps);
             (tally, None)
         }
         Walk::Failed(f) => (tally, Some(f)),
@@ -561,49 +572,23 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         })
     };
 
-    // TLC checks every initial state before it walks from any, so a failing one stops the run
-    // whatever the seed, the CONSTRAINT's pruned ones included
+    // TLC checks initial states in order before it walks from any, so the first failing one
+    // stops the run whatever the seed, the CONSTRAINT's pruned ones included; TLC's simulator
+    // leaves initial-state PROPERTY predicates unchecked
     crate::rt::set_thread_level(Some(0));
-    let (mut code, mut bad) = P::init().iter().fold((0, None), |(code, bad), s| {
+    let mut bad = P::init().iter().find_map(|s| {
         let c = P::invariants_hold(s);
-        if c != 0 && first_failure(code, c) != code { (c, Some((vec![*s], End::Kept))) } else { (code, bad) }
+        (c != 0).then(|| (c, vec![*s], End::Kept))
     });
-    for (j, &p) in P::meta().init_pruned.iter().enumerate() {
-        if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(p)
-            && first_failure(code, c) != code
-        {
-            (code, bad) = (c, Some((Vec::new(), End::PrunedInit(j))));
-        }
+    if bad.is_none() {
+        bad = P::meta().init_pruned.iter().enumerate().find_map(|(j, &p)| match PrunedFail::parse::<P>(p) {
+            PrunedFail::Invariant(c) => Some((c, Vec::new(), End::PrunedInit(j))),
+            PrunedFail::Property { .. } | PrunedFail::Truncated => None,
+        });
     }
-    if let Some((states, end)) = bad {
+    if let Some((code, states, end)) = bad {
         let f = Failure { trace_id: 0, fault: Fault::Safety { err: ERR_INVARIANT, code }, states, end, regs: Vec::new() };
         return finish::<P>(f, traced, summary(&Tally::default(), None));
-    }
-
-    // so are the state predicates of the PROPERTIES, as the search checks them (TLC's
-    // simulator does not), the CONSTRAINT's pruned initial states included
-    if props && !live.init.is_empty() {
-        let mut bits = vec![0; live.state_atoms.div_ceil(64).max(1)];
-        let mut bad = None;
-        for s in P::init() {
-            bits.fill(0);
-            liveness::atom_error::<P>(0, P::live_state(s, true, &mut bits), false)?;
-            if let Some(k) = live.init.iter().position(|&(_, a)| !bit(&bits, a)) {
-                bad = Some((k, vec![*s], End::Kept));
-                break;
-            }
-        }
-        if bad.is_none() {
-            bad = P::meta().init_pruned.iter().enumerate().find_map(|(j, &c)| match PrunedFail::parse::<P>(c) {
-                // the generator refuses a conjunct that is not a constant boolean here, so this one is false
-                PrunedFail::Property { k, .. } => Some((k, Vec::new(), End::PrunedInit(j))),
-                PrunedFail::Invariant(_) | PrunedFail::Truncated => None,
-            });
-        }
-        if let Some((k, states, end)) = bad {
-            let f = Failure { trace_id: 0, fault: Fault::Property(PropertyKind::Initial, k), states, end, regs: Vec::new() };
-            return finish::<P>(f, traced, summary(&Tally::default(), None));
-        }
     }
 
     // TLC stops on an Init no state satisfies, and a pass over no behavior would claim too much
@@ -738,7 +723,7 @@ fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, end: End, regs: &[B
         _ => None,
     };
     let trace = match target.filter(|_| traced) {
-        Some(t) => match failure_path::<P>(t, states, end, regs).and_then(|p| trace::render::<P>(&p, inv, trace::PrunedChecks::Checked)) {
+        Some(t) => match failure_path::<P>(t, states, end, regs).and_then(|p| trace::render_simulation::<P>(&p, inv, trace::PrunedChecks::Checked)) {
             Ok(r) => Some(r),
             Err(e) => {
                 eprintln!("no counterexample trace: {e}");
@@ -749,7 +734,7 @@ fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, end: End, regs: &[B
     };
 
     // TLC's simulator stops on an initial state's error with a code of its own, 255
-    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), initial: false })
+    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), initial: false, rebuild: None })
 }
 
 // the tests run compiled-in generated models, which a sweep build leaves out

@@ -382,6 +382,10 @@ pub struct Cx {
     /// Set where a branch cannot be a family slot, as in an invariant, which needs each
     /// branch's guards whole
     pub no_family: bool,
+    /// Enumerating Init into the copies of its states TLC computes, each one a branch: once
+    /// every variable is assigned, TLC evaluates what is left as a Boolean (Tool.java
+    /// getInitStates), so a disjunction, quantifier or implication there forks no copy
+    pub init_copies: bool,
     /// In a witness search (`ENABLED` and the liveness atoms that search an action), the
     /// cursor array its family levels read, which `Gen::witness_loop` steps in a loop of its
     /// own; None in a family slot, whose builder's cursor is `it`
@@ -767,7 +771,10 @@ pub struct Gen<'a> {
     pub dead_actions: RefCell<BTreeSet<String>>,
     /// The TLC and CommunityModules operators TLC implements in Java that the generator
     /// evaluates on constants (`const_eval`), with their seed, registers and prints
-    pub builtins: crate::const_eval::Builtins,
+    pub builtins: Rc<crate::const_eval::Builtins>,
+    /// Constants declared only by an external `-postCondition` module (outside the spec's
+    /// own module graph), which the cfg never binds and whose evaluation fails in TLC
+    pub unbound: HashSet<String>,
     /// The order TLC sorts values in, which is the order it compares a set's elements and
     /// a record's or function's members in
     pub order: TlcOrder,
@@ -2791,6 +2798,12 @@ fn mk_var(u: Rc<Univ>, code: String, fields: Vec<(String, V)>) -> V {
 }
 
 impl<'a> Gen<'a> {
+    /// The operator the cfg's `n <- m` makes of the name `n`: `m`, whose definition TLC
+    /// binds `n` to, or `n` itself
+    pub fn resolved<'n>(&'n self, n: &'n str) -> &'n str {
+        self.subst.get(n).map_or(n, String::as_str)
+    }
+
     pub fn t(&self, cx: &mut Cx, ty: &str, expr: String) -> String {
         let key = format!("{ty}={expr}");
         if let Some(v) = cx.cse.get(&key) {
@@ -8877,6 +8890,11 @@ impl<'a> Gen<'a> {
             }
             return Ok(v);
         }
+        if self.unbound.contains(n) {
+            return Err(crate::cv::eval_error(format!(
+                "In evaluation, the identifier {n} is either undefined or not an operator."
+            )));
+        }
         self.standard_ident(n)
     }
 
@@ -9784,6 +9802,30 @@ impl<'a> Gen<'a> {
                 self.bind_call(&None, &d.params, Some(&d.op_arity), args, env)?,
             ))),
             _ => Ok(None),
+        }
+    }
+
+    /// `TLCGet("config").f` or, in a POSTCONDITION, `TLCGet("stats").f`, read as that one
+    /// field, so a field the run does not know, the fingerprint polynomial TLC picks at random
+    /// without `-fp` or a simulation's `behavior` record, refuses only what reads it; None for
+    /// anything else, which the rest of the evaluator reads
+    fn config_field(&self, env: &Env<'a>, r: &'a Ast, f: &str) -> Option<R<CV>> {
+        let Ast::Apply(n, args) = r else {
+            return None;
+        };
+        // the call `apply_op` leaves to the evaluator's own TLCGet, which no definition takes
+        let builtin = match n.strip_prefix(STANDARD) {
+            Some(n) => n == "TLCGet",
+            None => {
+                n == "TLCGet"
+                    && lookup(env, n).is_none()
+                    && matches!(self.user_call(env, n, args), Ok(None))
+            }
+        };
+        match args.as_slice() {
+            [Ast::Str(k)] if builtin && k == "config" => self.builtins.config_field(f),
+            [Ast::Str(k)] if builtin && k == "stats" => self.builtins.stats_field(f),
+            _ => None,
         }
     }
 
@@ -12983,10 +13025,13 @@ impl<'a> Gen<'a> {
                 }
                 return self.ev_apply(cx, env, f, args);
             }
-            Ast::Field(r, f) => {
-                let rv = self.ev(cx, env, r)?;
-                self.field(cx, &rv, f)?
-            }
+            Ast::Field(r, f) => match self.config_field(env, r, f) {
+                Some(v) => V::C(v?),
+                None => {
+                    let rv = self.ev(cx, env, r)?;
+                    self.field(cx, &rv, f)?
+                }
+            },
             Ast::Tuple(xs) => {
                 let mut vs = Vec::new();
                 for x in xs {

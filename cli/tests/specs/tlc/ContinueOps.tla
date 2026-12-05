@@ -1,0 +1,3 @@
+---- MODULE ContinueOps ----
+Fail == FALSE
+====

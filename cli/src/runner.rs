@@ -412,17 +412,19 @@ pub struct Checkpoint {
     pub recover: Option<PathBuf>,
 }
 
-/// `--dump-dot PATH`, `--dump-states PATH` and `--coverage`, which the CPU driver alone
-/// reports
+/// `--dump-dot PATH`, `--dump-states PATH`, `--coverage` and the witness log of a cfg's
+/// `_POSSIBLE` predicates, which the CPU driver's labeled search alone writes
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Diagnostics {
     pub dump: Option<StateDump>,
     pub coverage: bool,
+    /// Where the search writes what TLC evaluates the cfg's `_POSSIBLE` predicates on
+    pub possible_log: Option<PathBuf>,
 }
 
 impl Diagnostics {
     pub fn any(&self) -> bool {
-        self.dump.is_some() || self.coverage
+        self.dump.is_some() || self.coverage || self.possible_log.is_some()
     }
 }
 
@@ -520,9 +522,66 @@ pub struct Simulate {
     /// The most steps a behavior takes after its initial state
     pub depth: u64,
     pub seed: u64,
+    /// TLC's `-simulate num`, the behaviors each of its workers walks, which
+    /// `TLCGet("config").traces` reports times the workers: Long.MAX_VALUE when `warpspec tlc`
+    /// was given none, as TLC then walks until it is stopped, and None when no TLC run walks
+    /// `traces` behaviors on the run's workers
+    pub num: Option<i64>,
 }
 
 impl Simulate {
+    /// TLC's `-simulate num=N` (`num`, None when not given) on `workers` workers, each of
+    /// which walks N behaviors, or one when N is 0 or less, as a TLC worker checks its count
+    /// only after each behavior; an error when warpspec cannot count them all
+    pub fn tlc(
+        num: Option<i64>,
+        workers: crate::generator::TlcWorkers,
+        depth: u64,
+        seed: u64,
+    ) -> Result<Self, String> {
+        let traces = match num {
+            // without num TLC walks until it is stopped, and warpspec walks its default
+            None => Self::DEFAULT_TRACES,
+            Some(n) => n
+                .max(1)
+                .unsigned_abs()
+                .checked_mul(u64::from(workers.get()))
+                .ok_or_else(|| {
+                    format!(
+                        "each of TLC's {} workers walks {n} behaviors, more in all than warpspec counts",
+                        workers.get()
+                    )
+                })?,
+        };
+        Ok(Self {
+            traces,
+            depth,
+            seed,
+            num: Some(num.unwrap_or(i64::MAX)),
+        })
+    }
+
+    /// warpspec's own simulation of `traces` behaviors in all on `workers` TLC workers, which
+    /// a TLC run gives only when each walks as many
+    pub fn total(
+        traces: u64,
+        workers: crate::generator::TlcWorkers,
+        depth: u64,
+        seed: u64,
+    ) -> Self {
+        let w = u64::from(workers.get());
+        let num = traces
+            .is_multiple_of(w)
+            .then(|| i64::try_from(traces / w).ok())
+            .flatten();
+        Self {
+            traces,
+            depth,
+            seed,
+            num,
+        }
+    }
+
     pub const DEFAULT_TRACES: u64 = 10_000;
     /// TLC's default `-depth`
     pub const DEFAULT_DEPTH: u64 = 100;
@@ -910,6 +969,9 @@ pub fn command_for(exe: &Exe, plan: &RunPlan) -> Command {
                 if bfs.diagnostics.coverage {
                     cmd.arg("--coverage");
                 }
+                if let Some(path) = &bfs.diagnostics.possible_log {
+                    cmd.arg("--possible-log").arg(path);
+                }
             }
         }
     }
@@ -1136,6 +1198,7 @@ mod tests {
                             },
                         }),
                         coverage: true,
+                        possible_log: None,
                     },
                 })),
             };
@@ -1217,6 +1280,7 @@ mod tests {
                 Diagnostics {
                     dump: None,
                     coverage: true,
+                    possible_log: None,
                 }
             ),
             "gen-cpu-bfs --model user_spec --threads 4 --live-spill-dir /c/spill --coverage"
@@ -1278,6 +1342,7 @@ mod tests {
                 traces: 500,
                 depth: 40,
                 seed: 9,
+                num: Some(500),
             }),
         };
         let args: Vec<String> = command_for(&Exe::Built("/r".into()), &plan)
@@ -1300,6 +1365,7 @@ mod tests {
                     traces: 500,
                     depth: 40,
                     seed: 9,
+                    num: Some(500),
                 },
                 behavior: 141,
             },

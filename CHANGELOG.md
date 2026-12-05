@@ -36,6 +36,7 @@
 ### Language and TLC parity
 
 - `POSTCONDITION` is evaluated once the check is done, as in TLC, and TLCExt's `CounterExample`, `ToTrace` and `Trace` work.
+- The cfg's `_POSSIBLE` predicates are counted as TLC counts them, and `warpspec tlc` takes TLC's `-postCondition`, `-userFile`, `-view` and `-fp`. What warpspec cannot evaluate as TLC does is refused rather than answered differently: a simulation's `TLCGet("stats")` reads the fields TLC computes the same way and refuses the rest, and `-view` stops rather than print a state other than as TLC prints it.
 - Recursive operators and functions that recurse on a state's values run as loops instead of being unrolled, so `MCbtree` and `TLCSailfish1` now generate.
 - Subexpression selectors (`Q!(2)`, `Q!@`, labels, `!<<`, `!:`) evaluate as in TLC. Operator symbols a spec defines, binds or substitutes with `WITH` are the ones called, and named instances of standard modules (`Q == INSTANCE Sequences`) work.
 - More CommunityModules and TLC Java operators are computed as TLC computes them (IOUtils, CSV, CBOR, SVG, Randomization, Statistics), and values print in TLC's order.

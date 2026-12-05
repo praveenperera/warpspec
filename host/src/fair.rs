@@ -389,6 +389,9 @@ impl<P: Spec> FirstSink<'_, P> {
 }
 
 impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
+    // it counts the successors, whatever their order
+    const PLACED: bool = false;
+
     fn generated(&mut self) {}
 
     fn emit(&mut self, t: &P::St) {
@@ -1153,6 +1156,9 @@ impl<P: Spec> CpuDev<P> {
 struct SimSink<'a, P: Spec>(Rec<'a, HostModel<P>, HostAt>);
 
 impl<P: Spec> GenSink<P::St> for SimSink<'_, P> {
+    // it counts the successors, whatever their order
+    const PLACED: bool = false;
+
     fn generated(&mut self) {
         self.0.t.gen_all += 1;
     }

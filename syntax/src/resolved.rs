@@ -11,7 +11,7 @@
 use std::fmt;
 
 use crate::sema::graph::{Graph, NodeId, NodeKind, OpDecl, OpDef, Subst, kind, levels};
-use crate::sema::level::exported_level;
+use crate::sema::level::{exported_all_params, exported_level};
 
 /// A TLA+ level: what a formula may mention
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -315,6 +315,13 @@ impl<'a> DefRef<'a> {
     /// levels; `None` when SANY did not level-check it
     pub fn level(&self) -> Option<Level> {
         level(self.graph, self.id)
+    }
+
+    /// SANY's `getAllParams()`: the names of the constants, variables and formal parameters
+    /// that appear in its body, directly or through the definitions it uses, which TLC counts
+    /// to tell a VIEW it prints as one line per variable
+    pub fn all_params(&self) -> Vec<&'a str> {
+        exported_all_params(self.graph, self.id)
     }
 
     /// Whether it is LOCAL

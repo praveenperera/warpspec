@@ -388,6 +388,8 @@ pub enum SearchDir {
 pub struct Library {
     path: Vec<SearchDir>,
     modules: Vec<(String, Cow<'static, str>)>,
+    /// Modules loaded beside the root module, which does not extend them
+    beside_root: Vec<String>,
 }
 
 impl Default for Library {
@@ -413,7 +415,25 @@ impl Library {
         Self {
             path,
             modules: Vec::new(),
+            beside_root: Vec::new(),
         }
+    }
+
+    /// This library with `name` loaded beside the root module, as TLC loads the module of
+    /// each `-postCondition Mod!Op`: it loads as a dependency of the root module, so a cycle
+    /// through it is refused, but the root module does not extend it, so neither sees the
+    /// other's names; a module added twice is loaded once
+    pub fn beside(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        if !self.beside_root.contains(&name) {
+            self.beside_root.push(name);
+        }
+        self
+    }
+
+    /// The modules loaded beside the root module, in order
+    pub fn beside_root(&self) -> &[String] {
+        &self.beside_root
     }
 
     /// This library with the module `name` whose text is `source`, found when no directory

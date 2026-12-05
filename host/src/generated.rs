@@ -126,6 +126,17 @@ pub trait Spec: 'static {
     /// successor whose sequence its slot cut short, so the first such slot in Next's order
     /// counts too
     fn overflow_action(s: &Self::St, checks: crate::trace::PrunedChecks) -> Option<OverflowAction>;
+    /// The first action from `s` that fails in Next itself ([`Stage::Next`]), skipping any
+    /// build whose check failed only in CONSTRAINT or ACTION_CONSTRAINT, which TLC does not
+    /// evaluate when rebuilding a trace's last step
+    fn next_overflow_action(s: &Self::St, checks: crate::trace::PrunedChecks) -> Option<OverflowAction> {
+        Self::overflow_action(s, checks).filter(|a| !matches!(a, OverflowAction::Slot { stage, .. } if stage.is_pruning()))
+    }
+    /// Variable `i` of the successor whose CONSTRAINT or ACTION_CONSTRAINT check stopped the
+    /// build `overflow_action` names from `s`, which Next had built
+    /// ([`Stage::Constraint`] or [`Stage::ActionConstraint`]); an error for a build stopped in
+    /// Next, or a model that cannot decode it
+    fn decode_overflow_var(s: &Self::St, checks: crate::trace::PrunedChecks, i: usize) -> Result<trace::Val>;
 }
 
 /// What stopped a slot computing its successor, which the search reports as an overflow:
@@ -140,11 +151,81 @@ pub enum Fault {
     Assert,
 }
 
+/// Set in a model's `FAULT_*` code when the check that failed is the state CONSTRAINT's, on the
+/// successor Next built ([`Stage::Constraint`])
+pub const FAULT_CONSTRAINT: u32 = 4;
+/// Set in a model's `FAULT_*` code when the check that failed is the ACTION_CONSTRAINT's, on
+/// `(source, successor)` Next built ([`Stage::ActionConstraint`])
+pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
+/// Mask for either pruning check (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`)
+pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
+
+/// Where the check that stopped a slot ran, which decides what TLC generated before it stopped
+/// and which predicate explains a `--tlc-ints` overflow
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// In Next, before it built the successor: TLC never generated it
+    Next,
+    /// In the state CONSTRAINT, on the successor Next built: TLC counts it as generated, and
+    /// its trace ends at it
+    Constraint,
+    /// In the ACTION_CONSTRAINT, on `(source, successor)` Next built: TLC counts it as
+    /// generated, and its trace ends at it
+    ActionConstraint,
+}
+
+impl Stage {
+    /// The stage a model's `FAULT_*` code names
+    pub fn of_code(code: u32) -> Self {
+        if code & FAULT_ACTION_CONSTRAINT != 0 {
+            Self::ActionConstraint
+        } else if code & FAULT_CONSTRAINT != 0 {
+            Self::Constraint
+        } else {
+            Self::Next
+        }
+    }
+
+    /// The stage flag bits for a model's `FAULT_*` code
+    pub fn flag(self) -> u32 {
+        match self {
+            Self::Next => 0,
+            Self::Constraint => FAULT_CONSTRAINT,
+            Self::ActionConstraint => FAULT_ACTION_CONSTRAINT,
+        }
+    }
+
+    /// Whether the check ran on the successor Next already built (`CONSTRAINT` or
+    /// `ACTION_CONSTRAINT`)
+    pub fn is_pruning(self) -> bool {
+        matches!(self, Self::Constraint | Self::ActionConstraint)
+    }
+
+    /// The wire name in the trace's `violation.stage`
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Next => "next",
+            Self::Constraint => "constraint",
+            Self::ActionConstraint => "action_constraint",
+        }
+    }
+
+    /// Parses a wire name from the trace's `violation.stage`
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "next" => Some(Self::Next),
+            "constraint" => Some(Self::Constraint),
+            "action_constraint" => Some(Self::ActionConstraint),
+            _ => None,
+        }
+    }
+}
+
 impl Fault {
-    /// The model's `FAULT_*` code: 1 an overflow, 2 an evaluation error, 3 a false Assert;
-    /// `None` for 0, no fault, or a code no model writes
+    /// The model's `FAULT_*` code, without its [`FAULT_PRUNING`] flag: 1 an overflow, 2 an
+    /// evaluation error, 3 a false Assert; `None` for 0, no fault, or a code no model writes
     pub fn from_code(code: u32) -> Option<Self> {
-        match code {
+        match code & !FAULT_PRUNING {
             1 => Some(Self::Overflow),
             2 => Some(Self::Eval),
             3 => Some(Self::Assert),
@@ -152,7 +233,7 @@ impl Fault {
         }
     }
 
-    /// The model's `FAULT_*` code
+    /// The model's `FAULT_*` code, with no stage flag
     pub fn code(self) -> u32 {
         match self {
             Self::Overflow => 1,
@@ -171,13 +252,41 @@ impl Fault {
     }
 }
 
+/// An error TLC raises too, which it tells apart by its exit code: a false Assert, or any
+/// other, such as a function applied outside its domain
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Raised {
+    Assert,
+    Error,
+}
+
+impl Raised {
+    /// The error TLC raises for the model's fault, or `None` for one the encoding failed
+    pub fn of(f: Option<Fault>) -> Option<Self> {
+        match f? {
+            Fault::Assert => Some(Self::Assert),
+            Fault::Eval => Some(Self::Error),
+            Fault::Overflow => None,
+        }
+    }
+
+    /// Its name in the runner's JSON
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Assert => "assert",
+            Self::Error => "error",
+        }
+    }
+}
+
 /// How the successor that stopped an overflow failed, for a run whose trace does not name
-/// it: the fault, and the site of the check that failed, which picks the flag a wider layout
-/// moves just as the trace's would
+/// it: the fault, the site of the check that failed (which picks the flag a wider layout
+/// moves just as the trace's would), and the stage where the check ran
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failed {
     pub fault: Fault,
     pub site: Option<u64>,
+    pub stage: Stage,
 }
 
 impl Failed {
@@ -186,6 +295,9 @@ impl Failed {
         let mut v = serde_json::json!({ "kind": self.fault.kind(), "name": Value::Null });
         if let Some(s) = self.site {
             v["site"] = s.into();
+        }
+        if self.stage.is_pruning() {
+            v["stage"] = self.stage.as_str().into();
         }
         v
     }
@@ -205,9 +317,10 @@ pub const FORK_SITE: u64 = u64::MAX - 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverflowAction {
     /// The first slot, in the order `successors` tries them, whose action overflowed, what
-    /// stopped it, and the overflow site its failed check left when the model names one: 0 for
-    /// an error TLC raises too, else an entry of the generator's `site:` table, from 1
-    Slot { slot: u32, fault: Fault, site: Option<u64> },
+    /// stopped it, the overflow site its failed check left when the model names one (0 for an
+    /// error TLC raises too, else an entry of the generator's `site:` table, from 1), and where
+    /// that check ran
+    Slot { slot: u32, fault: Fault, site: Option<u64>, stage: Stage },
     /// An action overflowed, but the model does not say which: a model library's overflow
     /// event names no slot
     #[cfg_attr(not(feature = "dynamic"), allow(dead_code, reason = "only the dynamic feature loads model libraries"))]
@@ -218,7 +331,7 @@ impl OverflowAction {
     /// How the named slot failed, or None when the model does not name it
     pub fn failed(self) -> Option<Failed> {
         match self {
-            Self::Slot { fault, site, .. } => Some(Failed { fault, site }),
+            Self::Slot { fault, site, stage, .. } => Some(Failed { fault, site, stage }),
             Self::Unnamed => None,
         }
     }
@@ -359,12 +472,18 @@ impl std::fmt::Display for ToLiveness {
 
 impl std::error::Error for ToLiveness {}
 
-/// Whether the step `s -> t` fails a PROPERTY's `[][A]_v` conjunct or cannot evaluate one, as
-/// the liveness pass decides it; `bits` is scratch space of the model's step atom words
-pub(crate) fn fails_action<P: Spec>(s: &P::St, t: &P::St, bits: &mut [u64]) -> bool {
+/// The first PROPERTY `[][A]_v` conjunct the step `s -> t` fails or cannot evaluate, as the
+/// liveness pass decides it; `bits` is scratch space of the model's step atom words
+pub(crate) fn action_fail<P: Spec>(s: &P::St, t: &P::St, bits: &mut [u64]) -> Option<crate::liveness::ActionFail> {
     bits.fill(0);
     let e = P::live_step(s, t, true, bits);
-    P::meta().live.action.iter().any(|&(_, a)| e == a + 1 || bits[a as usize / 64] >> (a % 64) & 1 == 0)
+    crate::liveness::ActionFail::first::<P>(e, bits)
+}
+
+/// Whether the step `s -> t` fails a PROPERTY's `[][A]_v` conjunct or cannot evaluate one
+/// (`action_fail`)
+fn fails_action<P: Spec>(s: &P::St, t: &P::St, bits: &mut [u64]) -> bool {
+    action_fail::<P>(s, t, bits).is_some()
 }
 
 /// Whether initial state `s` fails a PROPERTY's state-predicate conjunct or cannot evaluate
@@ -386,6 +505,9 @@ struct StepCheck<'a, P: Spec, K> {
 }
 
 impl<P: Spec, K: GenSink<P::St>> GenSink<P::St> for StepCheck<'_, P, K> {
+    // it only flags a failing step, whatever the order, so it reads successors as `inner` does
+    const PLACED: bool = K::PLACED;
+
     fn generated(&mut self) {
         self.inner.generated();
     }
@@ -417,6 +539,12 @@ pub type LiveCheck = (&'static str, &'static [(bool, &'static [u32], &'static [u
 
 /// The driver side of a generated module's `Sink`
 pub trait GenSink<St> {
+    /// Whether the sink reads where each successor falls among those Next generated, as a
+    /// search that places TLC's stop among them does: `generated` then comes just before the
+    /// `emit`, `overflow` or `pruned` of its own successor. A sink that only counts them may
+    /// have a model library report the successors the CONSTRAINT pruned after the rest
+    /// (`successors_batch`), which keeps the model's hot path free of that bookkeeping
+    const PLACED: bool;
     fn generated(&mut self);
     fn emit(&mut self, s: &St);
     fn overflow(&mut self);
@@ -597,6 +725,10 @@ pub struct Stopped {
     /// Whether an initial state raised the invariant's evaluation error, which TLC reports as
     /// an error computing the initial states (exit 75) rather than evaluating the invariant
     pub initial: bool,
+    /// The error TLC raises as it prints the trace, rebuilding its last step from the state
+    /// before it action by action, when the search placed one there: TLC keeps its verdict,
+    /// prints the states up to that one, then fails with it
+    pub rebuild: Option<Raised>,
 }
 
 impl std::fmt::Display for Stopped {
@@ -642,7 +774,7 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
     match Cause::of::<P>(err, inv)? {
         Some(cause) => {
             let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
-            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, initial: false }))
+            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, initial: false, rebuild: None }))
         }
         None => check_err(err),
     }
@@ -764,12 +896,17 @@ pub(crate) fn rt_begin<P: Spec>(threads: usize, recover: bool) -> Result<usize> 
 }
 
 /// `f` on the thread count it may use, as the search's states are explored again to find a
-/// trace: nothing prints a second time, and a model that writes registers explores from the
+/// trace: nothing prints a second time, and every exploration starts where the search did,
+/// with `TLCGet("level")` at the initial states' and a model that writes registers from the
 /// search's start, in its order on one worker, so each state reads the registers the search
 /// read there
 pub(crate) fn exploring_again<P: Spec, T>(threads: usize, f: impl FnOnce(usize) -> T) -> T {
     let writes = writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
+    // the search that stopped left the level at its last, which an initial state's invariant
+    // would read as its own
+    crate::rt::set_thread_level(None);
+    crate::rt::set_level(0);
     if writes {
         crate::rt::replay_from_start();
     }
@@ -1098,18 +1235,48 @@ macro_rules! models {
                 }
 
                 fn overflow_action(s: &Self::St, checks: $crate::trace::PrunedChecks) -> Option<$crate::generated::OverflowAction> {
-                    let mut first: Option<(u32, $crate::generated::Fault, Option<u64>)> = None;
+                    let mut first: Option<(u32, $crate::generated::Fault, Option<u64>, $crate::generated::Stage)> = None;
                     // a sequence a pruned successor's capacity cut short leaves the encoding
                     // too where the run checked pruned states, as the search counts it, and
                     // the build Next makes first is the one the search met
                     let cuts = checks == $crate::trace::PrunedChecks::Checked;
-                    $name::trace::overflows(s, cuts, |slot, fault, site| {
-                        let fault = $crate::generated::Fault::from_code(fault).unwrap_or($crate::generated::Fault::Overflow);
+                    $name::trace::overflows(s, cuts, |slot, code, site, _| {
+                        let fault = $crate::generated::Fault::from_code(code).unwrap_or($crate::generated::Fault::Overflow);
                         // the model's NO_SITE, for a check that names none such as the VIEW's
+                        let site = (site != u64::MAX).then_some(site);
+                        first.get_or_insert((slot, fault, site, $crate::generated::Stage::of_code(code)));
+                    });
+                    first.map(|(slot, fault, site, stage)| $crate::generated::OverflowAction::Slot { slot, fault, site, stage })
+                }
+
+                fn next_overflow_action(s: &Self::St, checks: $crate::trace::PrunedChecks) -> Option<$crate::generated::OverflowAction> {
+                    let mut first: Option<(u32, $crate::generated::Fault, Option<u64>)> = None;
+                    let cuts = checks == $crate::trace::PrunedChecks::Checked;
+                    $name::trace::overflows(s, cuts, |slot, code, site, _| {
+                        if $crate::generated::Stage::of_code(code).is_pruning() {
+                            return;
+                        }
+                        let fault = $crate::generated::Fault::from_code(code).unwrap_or($crate::generated::Fault::Overflow);
                         let site = (site != u64::MAX).then_some(site);
                         first.get_or_insert((slot, fault, site));
                     });
-                    first.map(|(slot, fault, site)| $crate::generated::OverflowAction::Slot { slot, fault, site })
+                    first.map(|(slot, fault, site)| $crate::generated::OverflowAction::Slot { slot, fault, site, stage: $crate::generated::Stage::Next })
+                }
+
+                fn decode_overflow_var(s: &Self::St, checks: $crate::trace::PrunedChecks, i: usize) -> $crate::ModelResult<$crate::trace::Val> {
+                    let mut first: Option<(u32, u32, Vec<u64>)> = None;
+                    let cuts = checks == $crate::trace::PrunedChecks::Checked;
+                    $name::trace::overflows(s, cuts, |slot, code, _, it| {
+                        first.get_or_insert_with(|| (slot, code, it.to_vec()));
+                    });
+                    match first {
+                        Some((slot, code, it)) if $crate::generated::Stage::of_code(code).is_pruning() => {
+                            let mut b = $crate::generated::Visitor($crate::trace::Builder::default());
+                            $name::trace::pruned_var(s, slot, &it, i, &mut b);
+                            b.0.finish()
+                        }
+                        _ => Err($crate::ModelError::msg("no CONSTRAINT or ACTION_CONSTRAINT check stopped a successor Next built from the state")),
+                    }
                 }
 
                 fn slot_of(fp: u64, cap: u64) -> u64 {
@@ -1240,6 +1407,7 @@ models! {
     spill_full_pruned => "../../model/gen/spill_full_pruned.rs",
     pruned_unshown => "../../model/gen/pruned_unshown.rs",
     pruned_kept_trace => "../../model/gen/pruned_kept_trace.rs",
+    trace_constraint_fault => "../../model/gen/trace_constraint_fault.rs",
     sym_sparse => "../../model/gen/sym_sparse.rs",
     sym_wide_seq => "../../model/gen/sym_wide_seq.rs",
     sym_wide_split => "../../model/gen/sym_wide_split.rs",
@@ -1575,6 +1743,9 @@ impl<'a, P: Spec> LevelSink<'a, P> {
 }
 
 impl<P: Spec> GenSink<P::St> for LevelSink<'_, P> {
+    // it counts the successors, whatever their order
+    const PLACED: bool = false;
+
     fn generated(&mut self) {
         self.gen_all += 1;
     }
@@ -2007,6 +2178,9 @@ impl<'a, P: Spec> CpuSink<'a, P> {
 }
 
 impl<P: Spec> GenSink<P::St> for CpuSink<'_, P> {
+    // it counts the successors, whatever their order
+    const PLACED: bool = false;
+
     fn generated(&mut self) {
         self.gen_all += 1;
     }
@@ -2196,7 +2370,7 @@ impl WithModel for CpuBfs<'_> {
             // the labeled search checks a level's successors once it is expanded and keeps no
             // level, so it would run TLC's runtime operators out of TLC's order
             if P::meta().runtime.is_some() {
-                bail!("{RUNTIME_OPERATORS}, which --dump-dot and --coverage do not run as TLC does; run without them");
+                bail!("{RUNTIME_OPERATORS}, which {}; run without them", diag.cannot_run());
             }
             return traced::<P>(crate::explore::run::<P>(args, threads, diag, &live), t, trace::PrunedChecks::Checked, threads);
         }
@@ -2239,7 +2413,7 @@ impl WithModel for CpuBfs<'_> {
             if props == Props::Off
                 && let Some(run) = cpu_live::<P>(args, threads, slots.unwrap_or(LEVEL_SLOTS), &live)
             {
-                return traced::<P>(run, t, trace::PrunedChecks::Checked, threads);
+                return traced::<P>(place_stop::<P>(run, args, threads, &live), t, trace::PrunedChecks::Checked, threads);
             }
         }
 
@@ -2250,8 +2424,8 @@ impl WithModel for CpuBfs<'_> {
             bail!("{WRITES_REGISTERS}, which --compact and --spill check out of TLC's order; run without them");
         }
         match (compact, spill.config()?) {
-            (Some(nb), Some(cfg)) => traced::<P>(crate::spill::cpu::run::<P>(args.inline, threads, level, nb, &cfg, ck, args.deadlock::<P>()), t, trace::PrunedChecks::Checked, threads),
-            (Some(nb), None) => traced::<P>(cpu_compact_of::<P>(args.inline, threads, level, nb, ck, args.deadlock::<P>()), t, trace::PrunedChecks::Checked, threads),
+            (Some(nb), Some(cfg)) => traced::<P>(place_stop::<P>(crate::spill::cpu::run::<P>(args.inline, threads, level, nb, &cfg, ck, args.deadlock::<P>()), args, threads, &live), t, trace::PrunedChecks::Checked, threads),
+            (Some(nb), None) => traced::<P>(place_stop::<P>(cpu_compact_of::<P>(args.inline, threads, level, nb, ck, args.deadlock::<P>()), args, threads, &live), t, trace::PrunedChecks::Checked, threads),
             (None, Some(_)) => bail!("--spill without --compact spills the liveness pass's state graph, and this run has no liveness pass; --spill keeps the hot tier of the safety search's visited set in the compact set, so it needs --compact"),
             (None, None) => {
                 // a checkpoint restores its visited set into a table of the size the run starts
@@ -2266,9 +2440,110 @@ impl WithModel for CpuBfs<'_> {
                     Err(e) if e.is::<ToLiveness>() => cpu_live::<P>(args, threads, level, &live).ok_or_else(|| eyre!("the model's build has no liveness pass to report its PROPERTY"))?,
                     run => run,
                 };
-                traced::<P>(run, t, trace::PrunedChecks::Checked, threads)
+                traced::<P>(place_stop::<P>(run, args, threads, &live), t, trace::PrunedChecks::Checked, threads)
             }
         }
+    }
+}
+
+/// A breadth-first stop's summary when warpspec cannot give TLC's totals at it, with why
+pub fn unknown_totals(why: &str) -> Value {
+    serde_json::json!({ "stopped_bfs_unknown": why })
+}
+
+/// `res`, with TLC's totals at a stop the plain search or liveness pass reported, which the
+/// labeled search places again. The plain search and liveness pass rank a level's failures and
+/// count only whole levels, while the labeled search checks each successor as Next generates
+/// it and stops where one-worker TLC does. The reported verdict stays, as every backend ranks
+/// a level's failures alike; when the labeled search stops on the same cause, its totals
+/// there, and any error TLC raises rebuilding the trace's last step, are TLC's for that
+/// verdict. Otherwise the totals are unknown, never the counts the failing level started from
+/// or finished with
+fn place_stop<P: Spec>(res: Result<Value>, args: &GenArgs, threads: usize, live: &dyn Fn() -> Result<crate::liveness::LiveSpill>) -> Result<Value> {
+    let mut place_args = args.clone();
+    place_args.trace.no_trace = true;
+    match res {
+        Ok(mut out)
+            if out.get("kind").and_then(Value::as_str) == Some("action")
+                && matches!(out.get("status").and_then(Value::as_str), Some("property_violated" | "property_error"))
+                && out.get("stopped_bfs").is_none()
+                && out.get("stopped_bfs_unknown").is_none() =>
+        {
+            let why = if P::meta().labels_each_copy {
+                let again = crate::progress::quiet(|| exploring_again::<P, _>(threads, |threads| crate::explore::run::<P>(&place_args, threads, &crate::explore::DiagArgs::default(), live)));
+                match again.map_err(|e| e.downcast::<Stopped>()) {
+                    Ok(placed)
+                        if placed.get("status") == out.get("status")
+                            && placed.get("kind") == out.get("kind")
+                            && placed.get("property") == out.get("property")
+                            && placed.get("stopped_bfs").is_some() =>
+                    {
+                        out["stopped_bfs"] = placed["stopped_bfs"].clone();
+                        return Ok(out);
+                    }
+                    Ok(placed) if placed.get("stopped_bfs_unknown").and_then(Value::as_str).is_some() => {
+                        placed["stopped_bfs_unknown"].as_str().unwrap_or_default().to_string()
+                    }
+                    Ok(placed)
+                        if placed.get("status") == out.get("status")
+                            && placed.get("kind") == out.get("kind")
+                            && placed.get("property") == out.get("property") =>
+                    {
+                        "the search placing TLC's stop gave no totals at it".to_string()
+                    }
+                    Ok(placed)
+                        if matches!(
+                            placed.get("status").and_then(Value::as_str),
+                            Some("property_violated" | "property_error")
+                        ) =>
+                    {
+                        "TLC meets another failure first, which warpspec ranks below this one".to_string()
+                    }
+                    Ok(_) => "the search placing TLC's stop ran to its end".to_string(),
+                    Err(Ok(_)) => "TLC meets another failure first, which warpspec ranks below this one".to_string(),
+                    Err(Err(other)) => format!("the search placing TLC's stop failed: {other:#}"),
+                }
+            } else {
+                // a model library before ABI version 3 does not report each copy in Next's order
+                "the model library reports no successor's place in Next's order".to_string()
+            };
+            out["stopped_bfs_unknown"] = Value::String(why);
+            Ok(out)
+        }
+        Err(e) if e.downcast_ref::<Stopped>().is_some_and(|s| s.summary.is_none()) && crate::progress::last_level().is_some() => {
+            let mut stop = e.downcast::<Stopped>()?;
+            let why = if P::meta().labels_each_copy {
+                // the search runs again with its prints and writes muted, and a model that writes
+                // TLC's registers replays them from the search's start, as a trace's search does
+                let again = crate::progress::quiet(|| exploring_again::<P, _>(threads, |threads| crate::explore::run::<P>(&place_args, threads, &crate::explore::DiagArgs::default(), live)));
+                match again.map_err(|e| e.downcast::<Stopped>()) {
+                    Err(Ok(placed)) if placed.cause != stop.cause => "TLC meets another failure first, which warpspec ranks below this one".to_string(),
+                    Err(Ok(placed)) if placed.summary.as_ref().is_some_and(|v| v.get("stopped_bfs").is_some()) => {
+                        stop.summary = placed.summary;
+                        stop.rebuild = placed.rebuild;
+                        return Err(Report::new(stop));
+                    }
+                    Err(Ok(_)) => "the search placing TLC's stop gave no totals at it".to_string(),
+                    Err(Err(other)) => format!("the search placing TLC's stop failed: {other:#}"),
+                    Ok(placed)
+                        if matches!(
+                            placed.get("status").and_then(Value::as_str),
+                            Some("property_violated" | "property_error")
+                        ) =>
+                    {
+                        "TLC meets another failure first, which warpspec ranks below this one".to_string()
+                    }
+                    Ok(_) => "the search placing TLC's stop ran to its end".to_string(),
+                }
+            } else {
+                // a model library before ABI version 3 does not report each copy in Next's order
+                "the model library reports no successor's place in Next's order".to_string()
+            };
+            stop.summary = Some(unknown_totals(&why));
+            Err(Report::new(stop))
+        }
+        // a stop before the search counted any level, on an initial state, gives no totals
+        other => other,
     }
 }
 

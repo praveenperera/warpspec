@@ -19,11 +19,13 @@ mod const_eval;
 mod cv;
 mod emit;
 mod explain;
+mod fp64;
 mod gpu;
 mod layout;
 mod liveness;
 mod locate;
 mod pinst;
+mod possible;
 mod postcondition;
 mod rt;
 mod shadow;
@@ -31,6 +33,7 @@ mod stage;
 mod sym;
 mod text;
 mod ty;
+mod view;
 
 use clap::Parser as _;
 use color_eyre::eyre::{Result, bail, eyre};
@@ -89,6 +92,16 @@ struct Args {
     /// looks in its working directory first
     #[arg(long, value_name = "DIR")]
     lib_first: Vec<PathBuf>,
+    /// TLC's `-postCondition MOD!OP`: MOD is loaded beside the root module, in a scope of its
+    /// own, and once the check is done OP is evaluated, before the cfg's _POSSIBLE predicates
+    /// and POSTCONDITIONs; may be given more than once
+    #[arg(long = "postcondition", value_name = "MOD!OP", value_parser = PostconditionOp::parse)]
+    postconditions: Vec<PostconditionOp>,
+    /// The module of a TLC `-postCondition` the run never evaluates, as TLC's depth-first
+    /// search never does: MOD is parsed beside the root module, as TLC parses it, but its
+    /// operator is not looked up; may be given more than once
+    #[arg(long = "parse-module", value_name = "MOD")]
+    parsed_modules: Vec<String>,
     /// Check safety only: PROPERTY entries other than `[]P` are left unchecked instead of
     /// lowered for the liveness pass; the model's header and the generator's output name them
     #[arg(long)]
@@ -120,10 +133,38 @@ struct Args {
     /// --emit-cuda or --emit-lir, what that lowering refused; an empty list when nothing does
     #[arg(long)]
     gpu_eligibility: Option<PathBuf>,
-    /// The seed `RandomElement` draws from when it is evaluated on constants, which
-    /// `TLCGet("config").seed` reports; the same seed draws the same values
-    #[arg(long, default_value_t = 0)]
-    seed: u64,
+    /// TLC's seed, which the command line gave: `TLCGet("config").seed` reports it, and a
+    /// draw on constants is refused, as TLC's draws for it are its own. Without it or
+    /// `--picked-seed` TLC picks one at random, so reading it is refused
+    #[arg(long, conflicts_with = "picked_seed")]
+    seed: Option<u64>,
+    /// A seed warpspec picked for a simulation whose command line gave none, as TLC picks its
+    /// own: `TLCGet("config").seed` reports it, and `RandomElement` on constants draws from it
+    #[arg(long)]
+    picked_seed: Option<u64>,
+    /// TLC's `-fp`: which of TLC's fingerprint polynomials `TLCGet("config").fingerprint`
+    /// reports; without it TLC picks one at random, so reading it is refused
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..fp64::POLYS.len() as i64))]
+    fp: Option<u8>,
+    /// TLC's `-simulate num=N`, the Java long TLC parsed, 9223372036854775807 when the run
+    /// gave none: the run is TLC's simulation, whose `TLCGet("config").traces` is N times the
+    /// workers as a Java int, with `--simulate-depth`; without them it is TLC's breadth-first
+    /// search
+    #[arg(long, requires = "simulate_depth", allow_negative_numbers = true)]
+    simulate_num: Option<i64>,
+    /// TLC's `-depth N` under `-simulate`, a Java int: the most steps a behavior takes; the
+    /// run is a simulation, whose `TLCGet("config").traces` is not known without
+    /// `--simulate-num`
+    #[arg(long, value_parser = clap::value_parser!(u64).range(0..=i32::MAX as u64))]
+    simulate_depth: Option<u64>,
+    /// TLC's workers, which `TLCGet("config").worker` reports and each keep a copy of every
+    /// register
+    #[arg(long, default_value = "1", value_parser = parse_workers)]
+    workers: const_eval::Workers,
+    /// TLC's `-deadlock`: `TLCGet("config").deadlock` is FALSE whatever the cfg's
+    /// CHECK_DEADLOCK; the model's own deadlock check is the runner's to skip
+    #[arg(long)]
+    no_deadlock: bool,
     /// The directory relative file names given to IOUtils, Json and CSV operators resolve
     /// against, TLC's working directory; the generator's own by default
     #[arg(long)]
@@ -177,7 +218,9 @@ struct Args {
     held_rooms: BTreeSet<String>,
     /// Instead of generating a model, print counterexample states through the cfg's ALIAS:
     /// reads `{"states": [{var: TLA+ text}], "steps": [[state, next state]]}` from this file
-    /// and writes each step's aliased state to OUT as `{"alias", "steps": [...]}`
+    /// and writes each step's aliased state to OUT as `{"alias", "steps": [...]}`; with
+    /// `"view": true` in the file, through the cfg's VIEW, as TLC's `-view` prints them, as
+    /// `{"view", "steps": [...]}`
     #[arg(long, conflicts_with_all = ["emit_msl", "emit_cuda", "emit_lir", "gpu_eligibility"])]
     eval_alias: Option<PathBuf>,
     /// Instead of generating a model, find the error TLC raises at a counterexample's last
@@ -457,9 +500,187 @@ struct Sources {
     names: Vec<String>,
     /// The level SANY gave each definition in the root module's scope
     levels: HashMap<String, Level>,
+    /// SANY's parameters of the body of each definition without parameters in the root
+    /// module's scope, which `-view` prints a VIEW by
+    all_params: HashMap<String, Vec<String>>,
     /// The `STANDARD` modules the spec loads, lowered for their names and parameters only:
     /// their operators are evaluated natively, which a named instance's `I!Op` calls
     standard: HashMap<String, Module>,
+}
+
+/// An operator of a module named on TLC's command line as `-postCondition Mod!Op`, which the
+/// root module extends
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostconditionOp {
+    pub module: String,
+    pub op: String,
+}
+
+impl PostconditionOp {
+    /// Reads `Mod!Op`, which the CLI checked as TLC does
+    fn parse(s: &str) -> std::result::Result<Self, String> {
+        match s.split_once('!') {
+            Some((module, op)) if !module.is_empty() && !op.is_empty() && !op.contains('!') => {
+                Ok(Self {
+                    module: module.to_string(),
+                    op: op.to_string(),
+                })
+            }
+            _ => Err(format!("expected MOD!OP, found {s}")),
+        }
+    }
+}
+
+/// One external `-postCondition MOD!OP` module (outside the spec's own module graph) and its
+/// transitive `EXTENDS` dependencies, kept in its own lexical scope
+pub(crate) struct OptionScope {
+    pub module: String,
+    pub modules: Vec<Module>,
+    pub uses: Uses,
+    /// Modules in `modules` that are also part of the spec's own module graph
+    pub shared_modules: HashSet<String>,
+    /// Origins (module, name) that still share a name in one module after local renaming
+    shared_clashes: HashSet<(String, String)>,
+    /// Instances in this option scope that failed to load or expand
+    skipped: Vec<String>,
+    /// Whether any definition in `modules` uses `\cdot`
+    pub cdot: bool,
+}
+
+/// Whether `modules` contains module `m` directly or through an expanded INSTANCE's origins
+fn has_module(modules: &[Module], m: &str) -> bool {
+    modules
+        .iter()
+        .any(|md| md.name == m || md.origins.values().any(|(om, _)| om == m))
+}
+
+/// Loads each external `-postCondition Mod!Op` module (not in the spec's module graph) into
+/// its own isolated `OptionScope`, as TLC loads it beside the root module without checking
+/// its ASSUMEs or leaking its names into the spec
+fn load_option_scopes(
+    args: &Args,
+    sources: &Sources,
+    spec_modules: &[Module],
+    spec_uses: &Uses,
+) -> Result<Vec<OptionScope>> {
+    let spec_names: HashSet<&str> = spec_modules.iter().map(|m| m.name.as_str()).collect();
+    let mut scopes: Vec<OptionScope> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for module in args
+        .postconditions
+        .iter()
+        .map(|p| p.module.as_str())
+        .chain(args.parsed_modules.iter().map(String::as_str))
+    {
+        if spec_names.contains(module) || STANDARD.contains(&module) || !seen.insert(module) {
+            continue;
+        }
+        let mut opt_modules = Vec::new();
+        let mut opt_uses = Uses {
+            builtin_text: spec_uses.builtin_text.clone(),
+            standard_defs: spec_uses.standard_defs.clone(),
+            ..Uses::default()
+        };
+        let mut opt_skipped = Vec::new();
+        load(
+            sources,
+            module,
+            &mut opt_modules,
+            &mut opt_uses,
+            &mut opt_skipped,
+        )?;
+        for m in &mut opt_modules {
+            m.assumes.clear();
+        }
+        check_identity(&opt_modules, &opt_uses.identity)?;
+        let cdot = opt_modules
+            .iter()
+            .flat_map(|m| &m.defs)
+            .any(|d| writes_cdot(&d.body));
+        let shared_clashes = rename_local_clashes(&mut opt_modules, &mut opt_uses, module).shared;
+        let shared_modules = opt_modules
+            .iter()
+            .filter(|m| spec_names.contains(m.name.as_str()))
+            .map(|m| m.name.clone())
+            .collect();
+        scopes.push(OptionScope {
+            module: module.to_string(),
+            modules: opt_modules,
+            uses: opt_uses,
+            shared_modules,
+            shared_clashes,
+            skipped: opt_skipped,
+            cdot,
+        });
+    }
+    Ok(scopes)
+}
+
+/// The modules slice in which `-postCondition MOD!OP` lives: the spec's own modules when the
+/// spec loads MOD, else MOD's isolated option scope
+pub(crate) fn postcondition_scope<'m>(
+    spec_modules: &'m [Module],
+    option_scopes: &'m [OptionScope],
+    module: &str,
+) -> Option<&'m [Module]> {
+    if spec_modules.iter().any(|m| m.name == module) {
+        Some(spec_modules)
+    } else {
+        option_scopes
+            .iter()
+            .find(|o| o.module == module)
+            .map(|o| o.modules.as_slice())
+    }
+}
+
+/// Checks each `-postCondition Mod!Op` names an operator Mod defines, which TLC looks up once
+/// the check is done and stops on without one; warpspec refuses it before the check
+fn check_postcondition_ops(
+    spec_modules: &[Module],
+    option_scopes: &[OptionScope],
+    ops: &[PostconditionOp],
+) -> Result<()> {
+    for p in ops {
+        let found = postcondition_scope(spec_modules, option_scopes, &p.module)
+            .and_then(|ms| postcondition_def(ms, &p.module, &p.op));
+        if found.is_none() {
+            bail!("Could not find operator: {} in module: {}", p.op, p.module);
+        }
+    }
+    Ok(())
+}
+
+/// The definition `-postCondition MOD!OP` names and the module that writes it, as TLC looks
+/// OP up among MOD's definitions: MOD's own, LOCAL ones included, then those MOD inherits
+/// through EXTENDS, which leave out the extended modules' LOCAL ones
+pub fn postcondition_def<'m>(
+    modules: &'m [Module],
+    module: &str,
+    op: &str,
+) -> Option<(&'m Module, &'m Rc<Def>)> {
+    let find = |name: &str| modules.iter().find(|m| m.name == name);
+    let root = find(module)?;
+    // a LOCAL one that clashes with another module's goes by the name its rename gave it
+    let local = local_name(op, module);
+    if let Some(d) = (root.defs.iter()).find(|d| d.name == op || d.name == local) {
+        return Some((root, d));
+    }
+    let mut todo: Vec<&str> = root.extends.iter().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        let Some(m) = find(n) else { continue };
+        let local = m.decls.iter().any(|d| {
+            matches!(d, warpspec_syntax::lower::Decl::Sym { name, local: true, .. } if name == op)
+        });
+        if let Some(d) = m.defs.iter().find(|d| d.name == op).filter(|_| !local) {
+            return Some((m, d));
+        }
+        todo.extend(m.extends.iter().map(String::as_str));
+    }
+    None
 }
 
 /// Parses and checks the spec `args.spec` as SANY does, then lowers each module it loaded,
@@ -481,6 +702,13 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         ),
         Standard::Generator,
     );
+    // TLC loads the module of each -postCondition beside the root module, in its own scope
+    let library = args
+        .postconditions
+        .iter()
+        .map(|p| &p.module)
+        .chain(&args.parsed_modules)
+        .fold(library, |l, m| l.beside(m.clone()));
     let checked = check_file(&args.spec, &library);
     if !checked.accepted() {
         let errors: Vec<String> = checked.errors().iter().map(ToString::to_string).collect();
@@ -492,10 +720,21 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
             .filter_map(|d| Some((d.name().to_string(), d.level()?)))
             .collect()
     });
+    let all_params = checked.spec().map_or_else(HashMap::new, |spec| {
+        spec.root()
+            .definitions()
+            .filter(|d| d.arity() == 0)
+            .map(|d| {
+                let ps = d.all_params().into_iter().map(str::to_string).collect();
+                (d.name().to_string(), ps)
+            })
+            .collect()
+    });
     let mut sources = Sources {
         modules: HashMap::new(),
         names: warpspec_syntax::tlc_interned_names(&args.spec, &library),
         levels,
+        all_params,
         standard: HashMap::new(),
     };
     // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
@@ -1016,6 +1255,11 @@ fn standard_alias(name: String, d: &Def) -> Rc<Def> {
     })
 }
 
+/// The name `rename_local_clashes` gives the LOCAL definition `x` that `owner` hides
+fn local_name(x: &str, owner: &str) -> String {
+    format!("{x}__local_{owner}")
+}
+
 /// What `rename_local_clashes` did
 struct LocalRenames {
     /// The origins (module, name) of the definitions that still share a name with another in
@@ -1149,7 +1393,7 @@ fn rename_local_clashes(modules: &mut [Module], uses: &mut Uses, root: &str) -> 
             {
                 continue;
             }
-            let y = format!("{x}__local_{owner}");
+            let y = local_name(x, &owner);
             // y may already be this very definition, renamed in the copy an INSTANCE's group
             // loaded of the module
             let free = bodies.get(&y).is_none_or(|b| {
@@ -1351,15 +1595,112 @@ fn check_cfg_names(g: &Gen, cfg: &cfg::Base) -> Result<()> {
         ("ACTION_CONSTRAINT", &cfg.action_constraints[..]),
         ("SYMMETRY", cfg.symmetry.as_slice()),
         ("POSTCONDITION", &cfg.postconditions[..]),
+        ("_POSSIBLE", &cfg.possible[..]),
     ] {
         named.extend(ns.iter().map(|n| (what, n)));
     }
     match named.into_iter().find(|(_, n)| g.cfg_def(n).is_none()) {
-        Some((what, n)) => Err(config_error(format!(
-            "the {what} {n} named in the cfg is not defined in the spec"
-        ))),
+        Some((what, n)) => Err(undefined_in_cfg(what, n)),
         None => Ok(()),
     }
+}
+
+/// TLC's error for a name the cfg's section `section` gives that the spec does not define
+/// (`EC.TLC_CONFIG_SPECIFIED_NOT_DEFINED`), which names the section as TLC does
+fn undefined_in_cfg(section: &str, name: &str) -> color_eyre::Report {
+    let what = match section {
+        "SPECIFICATION" => "name",
+        "INIT" => "initial predicate",
+        "NEXT" => "next state action",
+        "PROPERTY" => "property",
+        "INVARIANT" => "invariant",
+        "CONSTRAINT" => "constraint",
+        "ACTION_CONSTRAINT" => "action constraint",
+        "SYMMETRY" => "symmetry function",
+        "POSTCONDITION" => "post condition",
+        "_POSSIBLE" => "possible",
+        other => other,
+    };
+    config_error(format!(
+        "The {what} {name} specified in the configuration file\nis not defined in the specification."
+    ))
+}
+
+/// Checks the structural SANY rules on the cfg's `_POSSIBLE` predicates before startup
+/// evaluation runs: no name twice, and none declared LOCAL in the root module
+fn check_possible_syntax(cfg: &cfg::Base, root_locals: &HashSet<String>) -> Result<()> {
+    for (i, n) in cfg.possible.iter().enumerate() {
+        // TLC generates one definition per name, which SANY rejects as a redefinition, in a
+        // module that extends the root one and so does not see its LOCAL definitions
+        let analysis = |why: &str| -> color_eyre::Report {
+            Rejected::Spec(format!(
+                "{}: _POSSIBLE {why}",
+                warpspec_syntax::cfg::POSSIBLE_ANALYSIS_FAILED
+            ))
+            .into()
+        };
+        if cfg.possible[..i].contains(n) {
+            return Err(analysis(&format!("names {n} twice")));
+        }
+        if root_locals.contains(n) {
+            return Err(analysis(&format!(
+                "names {n}, which the root module defines LOCAL"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the cfg's `_POSSIBLE` predicates after startup constant evaluation, as TLC does in
+/// `SpecProcessor.processConfigPossible` (before ASSUMEs): each names an operator without
+/// parameters below temporal level that is no constant. A state-level one beside an
+/// ACTION_CONSTRAINT is refused, as TLC counts it on the successors the ACTION_CONSTRAINT
+/// prunes, which the search that counts them never sees
+fn check_possible_values(g: &Gen, cfg: &cfg::Base, levels: &HashMap<String, Level>) -> Result<()> {
+    for n in &cfg.possible {
+        let op = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
+        let def = g.defs.get(op);
+        if def.is_some_and(|d| !d.params.is_empty()) {
+            return Err(config_error(format!(
+                "TLC requires possible not to take any argument, but one was given: {n}"
+            )));
+        }
+        // TLC replaces each constant definition by its value at startup, then rejects a
+        // value; a cfg value is one, while a numeral or string literal stays a definition,
+        // as does one whose evaluation fails, and `n <- m` binds n to m's definition, which
+        // that replacement never reaches; evaluating by identifier reuses any startup memo so
+        // earlier prints are neither dropped nor repeated
+        let constant = g.consts.contains_key(op)
+            || (op == n.as_str()
+                && levels.get(op) == Some(&Level::Constant)
+                && def.is_some_and(|d| {
+                    if matches!(d.body, Ast::Num(_) | Ast::Str(_)) {
+                        return false;
+                    }
+                    let mut cx = Cx::on("s");
+                    matches!(
+                        g.ev(&mut cx, &None, &Ast::Ident(op.to_string())),
+                        Ok(V::C(c)) if !Gen::unnormalizable(&c)
+                    ) && cx.checks.is_empty()
+                }));
+        if constant {
+            return Err(config_error(format!(
+                "The possible {n} cannot be a constant."
+            )));
+        }
+        let level = levels.get(op).copied().unwrap_or(Level::State);
+        if level == Level::Temporal {
+            return Err(config_error(format!(
+                "The possible of {n} is equal to a temporal formula; only state- and action-level predicates are supported"
+            )));
+        }
+        if level < Level::Action && !cfg.action_constraints.is_empty() {
+            bail!(
+                "_POSSIBLE {n} is a state predicate beside an ACTION_CONSTRAINT: TLC counts it on the successors the ACTION_CONSTRAINT prunes, which warpspec's search does not see; remove the ACTION_CONSTRAINT or the _POSSIBLE entry"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The cfg's invariants and constraints as names, which `checked` hands out for one TLC
@@ -1471,20 +1812,53 @@ fn check_constant_checks(
     Ok(())
 }
 
+/// Evaluates startup constant definitions in TLC's order: the spec's extended modules, then
+/// each external `-postCondition` option module (appended to the root module's EXTENDS list in
+/// TLC), then the root module's own definitions
+fn run_startup<'a>(
+    g: &Gen<'a>,
+    modules: &'a [Module],
+    option_scopes: &'a [OptionScope],
+    opt_gens: &mut [Gen<'a>],
+) {
+    let split = modules.len().saturating_sub(1);
+    let (ext_modules, root_modules) = modules.split_at(split);
+    // TLC computes every loaded module's constant definitions before the spec's ASSUMEs, so
+    // what they print, draw, read and write comes first; one it cannot compute is computed at
+    // its use instead
+    g.builtins.set_startup(true);
+    for n in startup_defs(ext_modules, g) {
+        let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.to_string()));
+    }
+    g.builtins.set_startup(false);
+    if !option_scopes.is_empty() {
+        run_option_startup(g, option_scopes, opt_gens);
+    }
+    g.builtins.set_startup(true);
+    for n in startup_defs(root_modules, g) {
+        let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.to_string()));
+    }
+    g.builtins.set_startup(false);
+}
+
 /// Checks the ASSUMEs of the root module and of those it extends, as TLC does before it
 /// computes a state (it skips those of instantiated modules). One that stages to FALSE is
 /// refused with TLC's words; so is one whose evaluation fails as TLC's does. Any other ASSUME
 /// the generator cannot evaluate, such as one calling an operator TLC implements in Java that
 /// the generator does not reproduce, refuses the model as unsupported, since a search that ran
 /// without it could pass where TLC fails
-fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
-    // TLC computes its constant definitions before the ASSUMEs, so what they print, draw
-    // and write comes first; one it cannot compute is computed at its use instead
-    g.builtins.set_startup(true);
-    for n in &g.startup {
-        let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
-    }
-    g.builtins.set_startup(false);
+fn check_assumes<'a>(
+    g: &Gen<'a>,
+    modules: &'a [Module],
+    option_scopes: &'a [OptionScope],
+    opt_gens: &mut [Gen<'a>],
+) -> Result<()> {
+    run_startup(g, modules, option_scopes, opt_gens);
+    check_assumes_only(g, modules)
+}
+
+/// Evaluates each ASSUME of `modules` once startup constant definitions have run
+fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> {
     for m in modules {
         for a in &m.assumes {
             let at = format!("{} of module {}", a.range, m.name);
@@ -1631,6 +2005,14 @@ fn startup_defs<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
         .collect()
 }
 
+/// `--workers`: TLC's worker count, a Java int of at least 1
+fn parse_workers(s: &str) -> std::result::Result<const_eval::Workers, String> {
+    s.parse::<u64>()
+        .ok()
+        .and_then(const_eval::Workers::new)
+        .ok_or_else(|| format!("expected a worker count from 1 to 2147483647, not {s:?}"))
+}
+
 /// What the run an `--io-record` lists saw: each file it wrote as it was before, and what each process it ran gave
 fn read_io_record(p: &Path) -> Result<const_eval::Record> {
     let text = std::fs::read_to_string(p).map_err(|e| eyre!("{}: {e}", p.display()))?;
@@ -1774,6 +2156,11 @@ pub struct Slot {
     /// What TLC still checks on the successor when CONSTRAINT or ACTION_CONSTRAINT prunes it;
     /// None for a slot whose successor is never pruned or has nothing to check
     pub pruned: Option<Pruned>,
+    /// The successor's values as a trace prints them, staged before they are packed, for a
+    /// trace that ends at a successor this slot built and never packed: one CONSTRAINT or
+    /// ACTION_CONSTRAINT prunes with a check that fails, or one whose evaluation raised an
+    /// error TLC stops on. None for a slot that builds no such successor
+    pub shown: Option<ShownSuccessor>,
     /// The CONSTRAINT conjuncts not compiled into bounds, staged over the successor's values
     /// before they are packed; None where they hold on every successor the slot builds
     pub constraint: Option<SlotConstraint>,
@@ -1817,12 +2204,18 @@ pub struct Pruned {
     /// Each `[][A]_v` conjunct, in `live::ACTION` order: its value and the checks that must
     /// hold for it to be defined, each with the kind of error its failure raises
     pub actions: Vec<(String, Vec<(String, stage::Kind)>)>,
-    /// The successor's value of each variable as a trace prints it, every runtime set literal
-    /// placed in a universe so its members print once and in order, or why it cannot be
-    /// printed, which costs only a trace ending in this successor
-    pub shown: BTreeMap<String, Result<V, String>>,
-    /// `stmts`, then those `shown` adds, which only the trace module runs
-    pub shown_stmts: Vec<stage::Stmt>,
+}
+
+/// A successor a slot builds as a trace prints it, from the values the slot computes rather
+/// than its packed form, since one a CONSTRAINT or ACTION_CONSTRAINT stops at need not fit
+/// the layout
+pub struct ShownSuccessor {
+    /// Each variable's value, every runtime set literal placed in a universe so its members
+    /// print once and in order, or why it cannot be printed, which costs only a trace ending
+    /// in this successor
+    pub vars: BTreeMap<String, Result<V, String>>,
+    /// The slot's statements, then those `vars` add, which only the trace module runs
+    pub stmts: Vec<stage::Stmt>,
 }
 
 impl Pruned {
@@ -2358,6 +2751,8 @@ fn compile(
 /// The spec loaded and checked, and the cfg read, before anything is staged
 struct Front {
     modules: Vec<Module>,
+    /// External `-postCondition MOD!OP` modules (outside `modules`) in their own scopes
+    option_scopes: Vec<OptionScope>,
     uses: Uses,
     skipped: Vec<String>,
     cfg: cfg::Base,
@@ -2365,9 +2760,15 @@ struct Front {
     cdot: bool,
     /// The level SANY gave each definition in the root module's scope
     levels: HashMap<String, Level>,
+    /// SANY's parameters of the body of each definition without parameters in the root
+    /// module's scope
+    all_params: HashMap<String, Vec<String>>,
     /// The definition the cfg's VIEW names (through a `<-`) as its module wrote it: TLC
     /// takes the view's body from there, past the cfg's module-scoped overrides
     view_written: Option<Rc<Def>>,
+    /// The definition each `-postCondition` names as its module wrote it, past the cfg's
+    /// module-scoped override of that definition, in the command line's order
+    postconditions_written: Vec<Option<Rc<Def>>>,
     /// The order TLC sorts strings and model values in
     order: stage::TlcOrder,
     /// The constant function each cfg table `F(a, b) = v` became, by its constant's name
@@ -2397,6 +2798,9 @@ fn front(args: &Args) -> Result<Front> {
     // before the cfg's scoped overrides, which find a renamed definition by its origin and
     // then put the root module's names into it
     let shared = rename_local_clashes(&mut modules, &mut uses, &name).shared;
+    // external -postCondition modules load in their own isolated scopes, never mixed into
+    // the spec's module list
+    let mut option_scopes = load_option_scopes(args, &sources, &modules, &uses)?;
     let view_written = cfg.view.as_ref().and_then(|n| {
         let r = cfg
             .substitutions
@@ -2410,14 +2814,66 @@ fn front(args: &Args) -> Result<Front> {
             .rfind(|d| d.name == *r)
             .cloned()
     });
+    // TLC evaluates a `-postCondition` M!OP's body as M wrote it, past a module-scoped
+    // override of OP itself, so a copy takes only the overrides that rewrite other names
+    let mut written = (!args.postconditions.is_empty() && !cfg.scoped_substitutions.is_empty())
+        .then(|| modules.clone());
+    let mut opt_writtens: Vec<Option<Vec<Module>>> = option_scopes
+        .iter()
+        .map(|o| (!cfg.scoped_substitutions.is_empty()).then(|| o.modules.clone()))
+        .collect();
     for (m, x, y) in &cfg.scoped_substitutions {
-        if let Some((_, n)) = shared.iter().find(|(om, _)| om == m) {
-            bail!(
-                "CONSTANT {x} <-[{m}] {y}: a module holds {m}'s {n} and another of that name (a LOCAL definition), which the generator cannot tell apart"
-            );
+        let mut applied = false;
+        if has_module(&modules, m) {
+            if let Some((_, n)) = shared.iter().find(|(om, _)| om == m) {
+                bail!(
+                    "CONSTANT {x} <-[{m}] {y}: a module holds {m}'s {n} and another of that name (a LOCAL definition), which the generator cannot tell apart"
+                );
+            }
+            scope_subst(&mut modules, m, x, y, true)?;
+            if let Some(w) = &mut written {
+                scope_subst(w, m, x, y, false)?;
+            }
+            applied = true;
         }
-        scope_subst(&mut modules, m, x, y)?;
+        for (opt, opt_written) in option_scopes.iter_mut().zip(&mut opt_writtens) {
+            if has_module(&opt.modules, m) {
+                if let Some((_, n)) = opt.shared_clashes.iter().find(|(om, _)| om == m) {
+                    bail!(
+                        "CONSTANT {x} <-[{m}] {y}: a module holds {m}'s {n} and another of that name (a LOCAL definition), which the generator cannot tell apart"
+                    );
+                }
+                scope_subst(&mut opt.modules, m, x, y, true)?;
+                if let Some(w) = opt_written {
+                    scope_subst(w, m, x, y, false)?;
+                }
+                applied = true;
+            }
+        }
+        if !applied {
+            bail!("CONSTANT {x} <-[{m}] {y}: no module {m} is loaded");
+        }
     }
+    let postconditions_written = args
+        .postconditions
+        .iter()
+        .map(|p| {
+            let ms = if modules.iter().any(|m| m.name == p.module) {
+                Some(written.as_deref().unwrap_or(&modules))
+            } else {
+                option_scopes
+                    .iter()
+                    .position(|o| o.module == p.module)
+                    .map(|i| {
+                        opt_writtens[i]
+                            .as_deref()
+                            .unwrap_or(&option_scopes[i].modules)
+                    })
+            };
+            ms.and_then(|ms| postcondition_def(ms, &p.module, &p.op))
+                .map(|(_, d)| d.clone())
+        })
+        .collect();
     for s in &scoped_values {
         // TLC lets the substitution override the value, in either order
         if cfg
@@ -2428,7 +2884,9 @@ fn front(args: &Args) -> Result<Front> {
             continue;
         }
         // a module that did not load defines nothing, which its note explains
-        if skipped.contains(&s.module) {
+        if skipped.contains(&s.module)
+            || option_scopes.iter().any(|o| o.skipped.contains(&s.module))
+        {
             bail!(
                 "CONSTANT {} = [{}]: INSTANCE {} did not load or expand",
                 s.name,
@@ -2436,16 +2894,42 @@ fn front(args: &Args) -> Result<Front> {
                 s.module
             );
         }
-        if shared.contains(&(s.module.clone(), s.name.clone())) {
-            bail!(
-                "CONSTANT {} = [{}]: a module holds {}'s {} and another of that name (a LOCAL definition), which the generator cannot tell apart",
-                s.name,
-                s.module,
-                s.module,
-                s.name
-            );
+        let mut applied = false;
+        if has_module(&modules, &s.module) {
+            if shared.contains(&(s.module.clone(), s.name.clone())) {
+                bail!(
+                    "CONSTANT {} = [{}]: a module holds {}'s {} and another of that name (a LOCAL definition), which the generator cannot tell apart",
+                    s.name,
+                    s.module,
+                    s.module,
+                    s.name
+                );
+            }
+            cfg::scope_value(&mut modules, &uses.instance_params, s).map_err(|e| eyre!(e))?;
+            applied = true;
         }
-        cfg::scope_value(&mut modules, &uses.instance_params, s).map_err(|e| eyre!(e))?;
+        for opt in &mut option_scopes {
+            if has_module(&opt.modules, &s.module) {
+                if opt
+                    .shared_clashes
+                    .contains(&(s.module.clone(), s.name.clone()))
+                {
+                    bail!(
+                        "CONSTANT {} = [{}]: a module holds {}'s {} and another of that name (a LOCAL definition), which the generator cannot tell apart",
+                        s.name,
+                        s.module,
+                        s.module,
+                        s.name
+                    );
+                }
+                cfg::scope_value(&mut opt.modules, &opt.uses.instance_params, s)
+                    .map_err(|e| eyre!(e))?;
+                applied = true;
+            }
+        }
+        if !applied {
+            cfg::scope_value(&mut modules, &uses.instance_params, s).map_err(|e| eyre!(e))?;
+        }
     }
     // a PROPERTY or INVARIANT naming a declared constant the cfg gives a value, rather than
     // a definition: TLC checks it once, at startup, ignoring one equal to TRUE and refusing
@@ -2500,6 +2984,9 @@ fn front(args: &Args) -> Result<Front> {
     }
     // after the cfg's scoped overrides, which can tell apart two definitions that were alike
     check_one_definition(&modules)?;
+    for opt in &option_scopes {
+        check_one_definition(&opt.modules)?;
+    }
     if let (Some(v), Some(s)) = (&cfg.view, &cfg.symmetry) {
         // TLC hashes the view of the least state of each orbit in its own value order, while
         // `canon` takes the least packed image, so the two can collapse different orbits
@@ -2509,16 +2996,20 @@ fn front(args: &Args) -> Result<Front> {
     }
 
     let levels = std::mem::take(&mut sources.levels);
+    let all_params = std::mem::take(&mut sources.all_params);
     let order = tlc_order(args, &sources);
     Ok(Front {
         modules,
+        option_scopes,
         uses,
         skipped,
         cfg,
         scoped_values,
         cdot,
         levels,
+        all_params,
         view_written,
+        postconditions_written,
         order,
         tables,
     })
@@ -2532,8 +3023,14 @@ fn builtins_config(
     scoped: &[cfg::ScopedValue],
 ) -> Result<const_eval::Config> {
     Ok(const_eval::Config {
-        seed: args.seed,
-        deadlock: cfg.check_deadlock,
+        seed: match (args.seed, args.picked_seed) {
+            (Some(s), _) => const_eval::Seed::Given(s),
+            (None, Some(s)) => const_eval::Seed::Picked(s),
+            (None, None) => const_eval::Seed::Random,
+        },
+        fingerprint: args.fp.map(|i| fp64::POLYS[usize::from(i)]),
+        workers: args.workers,
+        deadlock: cfg.check_deadlock && !args.no_deadlock,
         io_dir: args.io_dir.clone().unwrap_or_else(|| PathBuf::from(".")),
         replay: args.io_replay.as_deref().map(read_io_record).transpose()?,
         env: args
@@ -2549,6 +3046,13 @@ fn builtins_config(
             const_eval::Effects::Withhold
         } else {
             const_eval::Effects::Perform
+        },
+        mode: match args.simulate_depth {
+            Some(depth) => const_eval::RunMode::Simulate {
+                num: args.simulate_num,
+                depth,
+            },
+            None => const_eval::RunMode::Bfs,
         },
     })
 }
@@ -2584,7 +3088,7 @@ struct CfgValues<'c> {
     /// `X = [M]v`, a value for module M's definition X
     scoped: &'c [cfg::ScopedValue],
     /// The constant function each table `F(a, b) = v` became, by its constant's name
-    tables: Vec<(String, CV)>,
+    tables: &'c [(String, CV)],
 }
 
 /// The stager over `modules`, with the cfg's constants and substitutions
@@ -2595,7 +3099,7 @@ fn new_gen<'a>(
     values: CfgValues<'_>,
     cdot: bool,
     order: stage::TlcOrder,
-    builtins: const_eval::Builtins,
+    builtins: Rc<const_eval::Builtins>,
 ) -> Gen<'a> {
     let CfgValues {
         scoped: scoped_values,
@@ -2654,7 +3158,7 @@ fn new_gen<'a>(
                     .iter()
                     .map(|s| (cfg::value_name(&s.module, &s.name), cfg_cv(&s.value))),
             )
-            .chain(tables)
+            .chain(tables.iter().cloned())
             .collect(),
         subst: cfg.substitutions.iter().cloned().collect(),
         abstract_vars: std::mem::take(&mut uses.abstract_vars),
@@ -2687,10 +3191,220 @@ fn new_gen<'a>(
         order,
         stops: Default::default(),
         builtins,
+        unbound: Default::default(),
         seeds,
         sparse: Default::default(),
         startup: Vec::new(),
         tlc_ints: false,
+    }
+}
+
+/// The stager for one external `-postCondition` module's isolated scope: only modules shared
+/// with the spec's own module graph inherit the cfg's unscoped constants and substitutions;
+/// constants declared only by external modules remain unbound, matching TLC
+pub(crate) fn new_option_gen<'a>(
+    opt: &'a OptionScope,
+    spec_modules: &'a [Module],
+    cfg: &cfg::Base,
+    values: CfgValues<'_>,
+    order: stage::TlcOrder,
+    builtins: Rc<const_eval::Builtins>,
+) -> Gen<'a> {
+    let CfgValues {
+        scoped: scoped_values,
+        tables,
+    } = values;
+    let seeds = std::cell::RefCell::new(stage::dynv::Seeds::new(&order));
+    let mut defs: HashMap<String, &'a Def> = HashMap::new();
+    let mut vars = Vec::new();
+    let mut shared_consts: HashSet<&str> = HashSet::new();
+    let mut shared_names: HashSet<&str> = HashSet::new();
+    for m in &opt.modules {
+        let is_shared = opt.shared_modules.contains(&m.name);
+        for d in &m.defs {
+            defs.insert(d.name.clone(), &**d);
+            if is_shared {
+                shared_names.insert(d.name.as_str());
+            }
+        }
+        if is_shared {
+            for c in &m.constants {
+                shared_consts.insert(c.as_str());
+                shared_names.insert(c.as_str());
+            }
+        }
+        vars.extend(m.variables.iter().cloned());
+    }
+    let subst: HashMap<String, String> = cfg
+        .substitutions
+        .iter()
+        .filter(|(x, _)| shared_names.contains(x.as_str()))
+        .cloned()
+        .collect();
+    // pull synthetic [cfg] defs installed on spec modules for shared substitutions/tables
+    for y in subst.values() {
+        if y.starts_with("[cfg]")
+            && !defs.contains_key(y)
+            && let Some(d) = spec_modules
+                .iter()
+                .flat_map(|m| &m.defs)
+                .rfind(|d| d.name == *y)
+        {
+            defs.insert(d.name.clone(), &**d);
+        }
+    }
+    let consts: HashMap<String, CV> = cfg
+        .constants
+        .iter()
+        .filter(|(n, _)| shared_consts.contains(n.as_str()))
+        .map(|(n, v)| (n.clone(), cfg_cv(v)))
+        .chain(
+            scoped_values
+                .iter()
+                .filter(|s| has_module(&opt.modules, &s.module))
+                .map(|s| (cfg::value_name(&s.module, &s.name), cfg_cv(&s.value))),
+        )
+        .chain(
+            tables
+                .iter()
+                .filter(|(n, _)| {
+                    n.strip_prefix("[cfg]")
+                        .is_some_and(|orig| shared_names.contains(orig))
+                })
+                .cloned(),
+        )
+        .collect();
+    // constants declared only by non-shared option modules are never bound by the spec's cfg
+    let unbound: HashSet<String> = opt
+        .modules
+        .iter()
+        .filter(|m| !opt.shared_modules.contains(&m.name))
+        .flat_map(|m| m.constants.iter())
+        .filter(|c| {
+            !consts.contains_key(c.as_str())
+                && !defs.contains_key(c.as_str())
+                && !subst.contains_key(c.as_str())
+        })
+        .cloned()
+        .collect();
+    let substituted: HashSet<&str> = subst.keys().map(String::as_str).collect();
+    let scoped: HashSet<&str> = cfg
+        .scoped_substitutions
+        .iter()
+        .filter(|(m, _, _)| has_module(&opt.modules, m))
+        .map(|(m, _, _)| m.as_str())
+        .chain(
+            scoped_values
+                .iter()
+                .filter(|s| has_module(&opt.modules, &s.module))
+                .map(|s| s.module.as_str()),
+        )
+        .collect();
+    let natives = bundled::natives(&opt.modules, &opt.uses.builtin_text, &substituted, &scoped);
+    let evaluated = bundled::builtins(&opt.modules, &opt.uses.builtin_text);
+    let fresh_sets: HashMap<String, Rc<HashSet<String>>> = opt
+        .modules
+        .iter()
+        .flat_map(|md| {
+            md.defs
+                .iter()
+                .map(move |d| (md.name.clone(), d.name.clone()))
+        })
+        .filter_map(|k| {
+            let set = opt.uses.fresh.get(&k)?;
+            Some((k.1, Rc::new(set.iter().cloned().collect())))
+        })
+        .collect();
+    let inst_scope = stage::instance_scopes(&defs, &fresh_sets);
+    Gen {
+        defs,
+        action_unroll: stage::FAMILY_ELEMS,
+        unrolled_members: std::cell::Cell::new(false),
+        subset_walk: std::cell::Cell::new(false),
+        branch_cap: std::cell::Cell::new(usize::MAX),
+        over_cap: std::cell::Cell::new(false),
+        unroll_sites: Default::default(),
+        natives,
+        evaluated,
+        vars,
+        consts,
+        subst,
+        abstract_vars: opt.uses.abstract_vars.clone(),
+        inst_scope,
+        memo: Default::default(),
+        uses: Default::default(),
+        layout: None,
+        tmp: Default::default(),
+        reads: Default::default(),
+        depth: Default::default(),
+        h_rec: Default::default(),
+        rec_cache: Default::default(),
+        rec: Default::default(),
+        folds: Default::default(),
+        ibounds: Default::default(),
+        card_bounds: Default::default(),
+        intervals: Default::default(),
+        range_spaces: Default::default(),
+        state_reads: Default::default(),
+        guarded_code: Default::default(),
+        resolving: Default::default(),
+        subst_cycle: Default::default(),
+        actions: Default::default(),
+        dead_actions: Default::default(),
+        quiet_sets: Default::default(),
+        cont: Default::default(),
+        cdot: opt.cdot,
+        bits: Default::default(),
+        rt: Default::default(),
+        order,
+        stops: Default::default(),
+        builtins,
+        unbound,
+        seeds,
+        sparse: Default::default(),
+        startup: Vec::new(),
+        tlc_ints: false,
+    }
+}
+
+/// Evaluates constant definitions of each external `-postCondition` module's non-shared
+/// modules at startup (after the spec's own startup and ASSUMEs), reusing memoized values
+/// from `spec_g` for shared dependencies and checking no ASSUMEs
+pub(crate) fn run_option_startup<'a>(
+    spec_g: &Gen<'a>,
+    opt_scopes: &'a [OptionScope],
+    opt_gens: &mut [Gen<'a>],
+) {
+    let spec_memo = spec_g.memo.borrow();
+    for (scope, g) in opt_scopes.iter().zip(opt_gens.iter_mut()) {
+        {
+            let mut memo = g.memo.borrow_mut();
+            for m in &scope.modules {
+                if scope.shared_modules.contains(&m.name) {
+                    for d in &m.defs {
+                        if let Some(v) = spec_memo.get(&d.name) {
+                            memo.insert(d.name.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let non_shared: HashSet<&str> = scope
+            .modules
+            .iter()
+            .filter(|m| !scope.shared_modules.contains(&m.name))
+            .flat_map(|m| m.defs.iter().map(|d| d.name.as_str()))
+            .collect();
+        g.startup = startup_defs(&scope.modules, g)
+            .into_iter()
+            .filter(|n| non_shared.contains(n))
+            .map(String::from)
+            .collect();
+        g.builtins.set_startup(true);
+        for n in &g.startup {
+            let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
+        }
+        g.builtins.set_startup(false);
     }
 }
 
@@ -2719,6 +3433,7 @@ fn compile_staged(
     let int_bits = args.int_bits.unwrap_or(DEFAULT_INT_BITS);
     let Front {
         modules,
+        option_scopes,
         mut uses,
         skipped,
         cfg,
@@ -2728,19 +3443,30 @@ fn compile_staged(
         view_written,
         order,
         tables,
+        ..
     } = front(args)?;
     let named = checked_names(&cfg);
+    let root_locals = args
+        .spec
+        .file_stem()
+        .and_then(|s| uses.locals.get(&*s.to_string_lossy()))
+        .map(|l| l.own.clone())
+        .unwrap_or_default();
+    let builtins = Rc::new(const_eval::Builtins::new(
+        builtins_config(args, &cfg, &scoped_values)?,
+        order.clone(),
+    ));
     let mut g = new_gen(
         &modules,
         &mut uses,
         &cfg,
         CfgValues {
             scoped: &scoped_values,
-            tables,
+            tables: &tables,
         },
         cdot,
         order.clone(),
-        const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
+        builtins.clone(),
     );
     g.tlc_ints = args.tlc_ints;
     if args.member_loops {
@@ -2755,6 +3481,8 @@ fn compile_staged(
         ));
     }
     check_cfg_names(&g, &cfg)?;
+    check_possible_syntax(&cfg, &root_locals)?;
+    check_postcondition_ops(&modules, &option_scopes, &args.postconditions)?;
     // the cfg names the root module's scope: its constants and those of the modules it
     // extends, not those only a named instance declares
     let root_constants: HashSet<&str> = modules
@@ -2772,7 +3500,27 @@ fn compile_staged(
         .collect();
     // what the constants print and write from here on stands should the round fail
     let io = const_eval::KeepIo::new(&g.builtins);
-    check_assumes(&g, &modules)?;
+    let mut opt_gens: Vec<Gen<'_>> = option_scopes
+        .iter()
+        .map(|opt| {
+            let mut og = new_option_gen(
+                opt,
+                &modules,
+                &cfg,
+                CfgValues {
+                    scoped: &scoped_values,
+                    tables: &tables,
+                },
+                order.clone(),
+                builtins.clone(),
+            );
+            og.tlc_ints = args.tlc_ints;
+            og
+        })
+        .collect();
+    run_startup(&g, &modules, &option_scopes, &mut opt_gens);
+    check_possible_values(&g, &cfg, &levels)?;
+    check_assumes_only(&g, &modules)?;
     check_substitutes(&g, &cfg.substitutions, &root_constants)?;
     check_constant_checks(&g, &cfg, &levels, &root_constants)?;
     // TLC's registers keep what the ASSUMEs set, so Init and the search start from them
@@ -2780,11 +3528,7 @@ fn compile_staged(
         g.rt.seed(i, &v);
     }
     let mut fair_src = Vec::new();
-    let undefined = |what: &str, n: &str| {
-        config_error(format!(
-            "the {what} {n} named in the cfg is not defined in the spec"
-        ))
-    };
+    let undefined = undefined_in_cfg;
     let (init_ast, next_ast): (&Ast, &Ast) = match (&cfg.spec, &cfg.init, &cfg.next) {
         (Some(s), _, _) => {
             if !g.defs.contains_key(s.as_str()) {
@@ -2834,13 +3578,15 @@ fn compile_staged(
                 }
             }
         }
+        // the cfg's `Init <- Other` makes Other's definition the initial predicate, as TLC
+        // looks INIT and NEXT up after it applies the substitutions
         (None, Some(i), Some(n)) => (
             &g.defs
-                .get(i.as_str())
+                .get(g.resolved(i))
                 .ok_or_else(|| undefined("INIT", i))?
                 .body,
             &g.defs
-                .get(n.as_str())
+                .get(g.resolved(n))
                 .ok_or_else(|| undefined("NEXT", n))?
                 .body,
         ),
@@ -3227,6 +3973,7 @@ fn compile_staged(
             &None,
             Cx {
                 init: true,
+                init_copies: true,
                 when: rt::When::Init,
                 ..Default::default()
             },
@@ -3254,9 +4001,6 @@ fn compile_staged(
     // TLC checks each initial state's CONSTRAINT and invariants as Init finds it, so they read
     // the registers as Init's effects up to that state and the checks before it left them
     g.rt.restart();
-    // whether some initial state was not packed into `init`: pruned, dropped for its view,
-    // or past the one whose view stops the run
-    let mut unpacked = false;
     // the Init branch that raises TLC's error after the states before it
     let mut cut = None;
     'brs: for (i, b) in init_brs.iter().enumerate() {
@@ -3341,7 +4085,6 @@ fn compile_staged(
             // but TLC still checks the invariants and the PROPERTIES' initial-state conjuncts
             // on it, so the first that fails is recorded for the run to report
             if !ok {
-                unpacked = true;
                 // whether the check fails on the state: Some(true) where evaluating it raises
                 // TLC's error, which a value that is no Boolean is too
                 let mut fails = |what: &str, env: &Env, p: &Ast| -> Result<Option<bool>> {
@@ -3422,7 +4165,6 @@ fn compile_staged(
                         g.pack_const(&vc.lay, &v, &mut vw)
                             .map_err(|m| eyre!("VIEW {n} of an initial state: {m}"))?;
                         if !init_views.insert(vw) {
-                            unpacked = true;
                             continue;
                         }
                     }
@@ -3432,7 +4174,6 @@ fn compile_staged(
                             "VIEW {n}: evaluating it on an initial state fails ({m}), so the run stops there, as TLC does"
                         ));
                         init_error = Some(InitStop::View);
-                        unpacked = true;
                         break 'brs;
                     }
                     Err(m) => bail!("VIEW {n} of an initial state: {m}"),
@@ -3501,7 +4242,7 @@ fn compile_staged(
     cx.when = rt::When::Next;
     // TLC names Next's actions after the cfg's NEXT until it splits Next at another operator
     if let (None, Some(n)) = (&cfg.spec, &cfg.next) {
-        cx.act.enter(n);
+        cx.act.enter(g.resolved(n));
     }
     g.actions.borrow_mut().clear();
     g.dead_actions.borrow_mut().clear();
@@ -3577,6 +4318,7 @@ fn compile_staged(
                 cx: p,
                 writes: Vec::new(),
                 pruned: None,
+                shown: None,
                 constraint: None,
                 ac_from,
             });
@@ -3595,6 +4337,7 @@ fn compile_staged(
                     cx: p,
                     writes: Vec::new(),
                     pruned: None,
+                    shown: None,
                     constraint: None,
                     ac_from,
                 });
@@ -3722,6 +4465,18 @@ fn compile_staged(
         } else {
             None
         };
+        let ac_from = ac_from.unwrap_or(b.checks.len());
+        // TLC's trace ends at the successor its CONSTRAINT or ACTION_CONSTRAINT raised an
+        // error on, which was never packed
+        let raises = rt_checks
+            || constraint
+                .as_ref()
+                .is_some_and(|c| c.checks.iter().any(|(_, k)| k.raises()))
+            || b.checks[ac_from..].iter().any(|(_, k)| k.raises());
+        let shown = (builds && (pruned.is_some() || raises)).then(|| {
+            let after = pruned.as_ref().map_or(&b.stmts, |p| &p.stmts);
+            stage_shown(&g, &b, after)
+        });
         // a family slot's guards over the subset it is at hold for some subsets only, so
         // they leave the enabled mask for the builder
         if !b.family.is_empty() {
@@ -3731,12 +4486,12 @@ fn compile_staged(
             b.pre = pre;
             b.post.splice(0..0, dep);
         }
-        let ac_from = ac_from.unwrap_or(b.checks.len());
         slots.push(Slot {
             label,
             cx: b,
             writes,
             pruned,
+            shown,
             constraint,
             ac_from,
         });
@@ -3968,26 +4723,11 @@ fn compile_staged(
         ));
     }
 
-    // TLC counts the distinct initial states as generated (ModelChecker.java sets the count
-    // to its fingerprint set's size after Init), while Init's branches can repeat a state, as
-    // the disjuncts of a P => Q that both hold do
-    // the states packed into `init` are those distinct states, as their encoding keeps
-    // distinct values apart, unless some were not packed
-    let init_generated = if unpacked {
-        init_brs
-            .iter()
-            .flat_map(Cx::init_states)
-            .map(|a| {
-                lay.vars
-                    .iter()
-                    .map(|(n, _)| format!("{:?}", a.get(n)))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<BTreeSet<_>>()
-            .len()
-    } else {
-        init.len()
-    };
+    // TLC counts every initial-state copy `getInitStates` produces (forking until all
+    // variables are assigned, matching `_POSSIBLE`'s `init_copies`), while `model.init`
+    // keeps only the distinct initial states; a branch over a set's members stands for one
+    // copy per member
+    let init_generated: usize = init_brs.iter().map(Cx::init_count).sum();
     let pruned_slots = slots.iter().filter(|s| s.pruned.is_some()).count();
     if pruned_slots > 0 {
         notes.push(format!(
@@ -4015,11 +4755,11 @@ fn compile_staged(
         ));
     }
     for s in &slots {
-        let Some(p) = &s.pruned else { continue };
-        for (n, v) in &p.shown {
+        let Some(p) = &s.shown else { continue };
+        for (n, v) in &p.vars {
             if let Err(m) = v {
                 notes.push(format!(
-                    "{}: a counterexample trace ending in a successor it builds and CONSTRAINT or ACTION_CONSTRAINT prunes cannot print {n} ({m}); the check itself still runs",
+                    "{}: a counterexample trace ending in a successor it builds and CONSTRAINT or ACTION_CONSTRAINT prunes or fails on cannot print {n} ({m}); the check itself still runs",
                     s.label
                 ));
             }
@@ -4314,23 +5054,37 @@ fn stage_pruned<'a>(
         )?;
         actions.push(a);
     }
-    let stmts = cx.stmts.clone();
-    let mut shown = BTreeMap::new();
+    Ok(Pruned {
+        stmts: cx.stmts,
+        invs: each,
+        actions,
+    })
+}
+
+/// The successor slot `b` builds as a trace prints it, staged after the statements `after`,
+/// which start with the slot's own
+fn stage_shown(g: &Gen, b: &Cx, after: &[stage::Stmt]) -> ShownSuccessor {
+    let mut cx = Cx {
+        src: b.src,
+        stmts: after.to_vec(),
+        assigns: b.assigns.clone(),
+        primed: true,
+        no_family: true,
+        ..Default::default()
+    };
+    let mut vars = BTreeMap::new();
     for (n, v) in &b.assigns {
         let at = cx.stmts.len();
         let v = show(g, &mut cx, v);
         if v.is_err() {
             cx.stmts.truncate(at);
         }
-        shown.insert(n.clone(), v);
+        vars.insert(n.clone(), v);
     }
-    Ok(Pruned {
-        stmts,
-        invs: each,
-        actions,
-        shown,
-        shown_stmts: cx.stmts,
-    })
+    ShownSuccessor {
+        vars,
+        stmts: cx.stmts,
+    }
 }
 
 /// Why `show` gives no value for a set kept as sparse slots
@@ -4872,34 +5626,74 @@ fn generate_rounds(args: &Args) -> Result<(Model, Report)> {
 fn eval_alias(args: &Args, input: &Path) -> Result<()> {
     let Front {
         modules,
+        option_scopes,
         mut uses,
         cfg,
         scoped_values,
         cdot,
         levels,
+        all_params,
+        view_written,
         order,
         tables,
         ..
     } = front(args)?;
-    let g = new_gen(
+    let builtins = Rc::new(const_eval::Builtins::new(
+        builtins_config(args, &cfg, &scoped_values)?,
+        order.clone(),
+    ));
+    let mut g = new_gen(
         &modules,
         &mut uses,
         &cfg,
         CfgValues {
             scoped: &scoped_values,
-            tables,
+            tables: &tables,
         },
         cdot,
         order.clone(),
-        const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
+        builtins.clone(),
     );
-    let name = cfg
-        .alias
-        .as_deref()
-        .ok_or_else(|| eyre!("{} names no ALIAS", args.cfg.display()))?;
-    let a = alias::Alias::new(&g, name, &levels).map_err(|m| eyre!(m))?;
-    let models = alias::model_values(&g);
+    let mut opt_gens: Vec<Gen<'_>> = option_scopes
+        .iter()
+        .map(|opt| {
+            new_option_gen(
+                opt,
+                &modules,
+                &cfg,
+                CfgValues {
+                    scoped: &scoped_values,
+                    tables: &tables,
+                },
+                order.clone(),
+                builtins.clone(),
+            )
+        })
+        .collect();
     let req: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
+    // TLC prints the trace through the values its startup computed, as a POSTCONDITION reads
+    // them
+    postcondition::replay_startup(&mut g, &modules, &option_scopes, &mut opt_gens, &req)?;
+    // TLC's -view prints each state through the cfg's VIEW instead
+    let through = match req["view"].as_bool() == Some(true) {
+        true => {
+            let name = cfg
+                .view
+                .as_deref()
+                .ok_or_else(|| eyre!("{} names no VIEW", args.cfg.display()))?;
+            let def = view_written.ok_or_else(|| eyre!("VIEW {name}: no operator is defined"))?;
+            let params = all_params.get(&def.name).cloned().unwrap_or_default();
+            Through::View(view::View::new(name, def, &params, &g.vars))
+        }
+        false => {
+            let name = cfg
+                .alias
+                .as_deref()
+                .ok_or_else(|| eyre!("{} names no ALIAS", args.cfg.display()))?;
+            Through::Alias(alias::Alias::new(&g, name, &levels).map_err(|m| eyre!(m))?)
+        }
+    };
+    let models = alias::model_values(&g);
     let mut states = Vec::new();
     for s in req["states"]
         .as_array()
@@ -4957,14 +5751,28 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
             span: first..cur + 1,
         }));
         // a state the ALIAS cannot be folded on prints its variables, and the rest keep theirs
-        let out = a.step(&g, &map(cur)?, &map(next)?, &states[cur]);
+        let out = match &through {
+            Through::Alias(a) => a.step(&g, &map(cur)?, &map(next)?, &states[cur]),
+            Through::View(v) => v.step(&g, &states[cur]),
+        };
         steps.push(out);
     }
     std::fs::write(
         &args.out,
-        serde_json::to_string(&serde_json::json!({"alias": a.name(), "steps": steps}))?,
+        serde_json::to_string(&match &through {
+            Through::Alias(a) => serde_json::json!({"alias": a.name(), "steps": steps}),
+            Through::View(v) => serde_json::json!({"view": v.name(), "steps": steps}),
+        })?,
     )?;
     Ok(())
+}
+
+/// What `--eval-alias` prints each state through
+enum Through<'a> {
+    /// The cfg's ALIAS
+    Alias(alias::Alias<'a>),
+    /// The cfg's VIEW, for TLC's `-view`
+    View(view::View),
 }
 
 /// Where `p` leads, to tell whether two paths name one file before either is written: the
@@ -5535,8 +6343,9 @@ fn lower_cpu(
 
 /// Applies the cfg's `x <-[M] y`: a definition of x that module M makes (directly or through an
 /// INSTANCE of M) becomes y, and when M defines no x, such as a built-in Nat it reads, M's own
-/// definitions read y wherever they name x
-fn scope_subst(modules: &mut [Module], m: &str, x: &str, y: &str) -> Result<()> {
+/// definitions read y wherever they name x. With `replace` false a definition of x keeps the
+/// body M wrote, as TLC evaluates a `-postCondition` M!x past the override
+fn scope_subst(modules: &mut [Module], m: &str, x: &str, y: &str, replace: bool) -> Result<()> {
     use std::rc::Rc;
     use warpspec_syntax::lower::Def;
     // (module index, def index, name in its own module) of every definition M made
@@ -5554,6 +6363,9 @@ fn scope_subst(modules: &mut [Module], m: &str, x: &str, y: &str) -> Result<()> 
         bail!("CONSTANT {x} <-[{m}] {y}: no module {m} is loaded");
     }
     let defines = owned.iter().any(|(_, _, n)| n == x);
+    if defines && !replace {
+        return Ok(());
+    }
     for (i, j, n) in owned {
         let d = modules[i].defs[j].clone();
         let body = if defines {
@@ -6245,7 +7057,7 @@ mod tests {
         )
         .expect("InitDup generates");
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!((model.init.len(), model.init_generated), (3, 3));
+        assert_eq!((model.init.len(), model.init_generated), (3, 4));
         assert_eq!(
             model
                 .init

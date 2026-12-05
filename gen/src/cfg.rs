@@ -62,6 +62,10 @@ pub struct Base {
     /// `POSTCONDITION`s, in order: operators evaluated once the check has finished, which
     /// change no generated code; `--eval-postcondition` evaluates them over the run's counts
     pub postconditions: Vec<String>,
+    /// `_POSSIBLE`s, in order: state and action predicates the search must witness at least
+    /// once, which change no generated code; `--eval-postcondition` counts them over the
+    /// witness log the run wrote
+    pub possible: Vec<String>,
     pub check_deadlock: bool,
 }
 
@@ -196,6 +200,7 @@ fn from_config(c: syntax::Config) -> Result<Cfg, String> {
             view: c.view.as_ref().map(s),
             alias: c.alias.as_ref().map(s),
             postconditions: names(&c.postconditions),
+            possible: names(&c.possible),
             check_deadlock: c.check_deadlock(),
         },
         scoped_values: c

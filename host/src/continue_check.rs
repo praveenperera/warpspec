@@ -100,6 +100,9 @@ impl<'a, P: Spec> Sink<'a, P> {
 }
 
 impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
+    // it counts the successors, whatever their order
+    const PLACED: bool = false;
+
     fn generated(&mut self) {
         self.gen_all += 1;
     }

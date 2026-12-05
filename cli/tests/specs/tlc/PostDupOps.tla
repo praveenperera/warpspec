@@ -1,0 +1,3 @@
+---- MODULE PostDupOps ----
+P == TRUE
+====

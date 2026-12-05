@@ -44,8 +44,11 @@ mod simulate;
 pub mod model_abi;
 mod spill;
 pub mod trace;
+mod witness;
 
 pub use color_eyre::eyre::Result as ModelResult;
+/// The error a generated model's decoders give
+pub use color_eyre::eyre::Report as ModelError;
 pub use generated::{Registry, WithModel};
 
 // model/cset.rs asks cuda-oxide to unroll its scan; nothing to do on the CPU
@@ -924,12 +927,9 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                 if let (Some(o), Some(f)) = (out.as_object_mut(), stop.fault) {
                     o.insert("violation".into(), f.violation());
                 }
-                // a breadth-first search reports no summary, so its counts as the failing
-                // level started stand in for TLC's totals at the stop
-                if stop.summary.is_none()
-                    && let (Some(o), Some(at)) = (out.as_object_mut(), progress::last_level())
-                {
-                    o.insert("stopped_bfs".into(), at);
+                // the error TLC raises printing the trace, after the states before its last
+                if let (Some(o), Some(r)) = (out.as_object_mut(), stop.rebuild) {
+                    o.insert("trace_rebuild".into(), r.name().into());
                 }
                 if out.as_object().is_some_and(|o| !o.is_empty()) {
                     println!("{out}");

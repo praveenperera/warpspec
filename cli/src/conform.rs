@@ -325,6 +325,7 @@ fn check_options(opts: &ConformOptions) -> CheckOptions {
         cpu_backend: opts.cpu_backend,
         simulate: None,
         replay: None,
+        seed: None,
         threads: Threads::Fixed(std::num::NonZeroUsize::MIN),
         slots: None,
         compact: None,

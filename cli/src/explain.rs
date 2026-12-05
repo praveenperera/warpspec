@@ -13,12 +13,16 @@
 use serde_json::{Value, json};
 
 use crate::generator::{After, AfterCheck, EvalFailure};
-use crate::outcome::{EvalError, IntError, OverflowAt, OverflowSite, Raised, Stop, Verdict};
-use crate::report::{Draft, describe};
+use crate::outcome::{
+    CheckStage, EvalError, IntError, OverflowAt, OverflowSite, Raised, Stop, Verdict,
+};
+use crate::report::{Draft, Mode, describe};
 
 /// Where the check failed, for the generator's request
 enum Site {
     Next { action: Option<String> },
+    Constraint { action: Option<String> },
+    ActionConstraint { action: Option<String> },
     Invariant(String),
 }
 
@@ -27,14 +31,30 @@ enum Site {
 /// longer evaluate it
 pub fn apply(run: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) -> Result<(), Stop> {
     let site = match &*verdict {
-        Verdict::Error(
-            EvalError::EncodingOverflow(OverflowSite::Next { action, .. })
-            | EvalError::Next {
-                action,
-                raised: Raised::Error,
+        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action, .. })) => {
+            Site::Next {
+                action: action.clone(),
+            }
+        }
+        Verdict::Error(EvalError::Next {
+            action,
+            raised: Raised::Error,
+            stage,
+        }) => match stage {
+            // a simulation's trace ends at the source state, as TLC's simulator's does, so the
+            // replay runs from it through Next and the constraints
+            _ if draft.mode == Mode::Simulate => Site::Next {
+                action: action.clone(),
             },
-        ) => Site::Next {
-            action: action.clone(),
+            CheckStage::Next => Site::Next {
+                action: action.clone(),
+            },
+            CheckStage::Constraint => Site::Constraint {
+                action: action.clone(),
+            },
+            CheckStage::ActionConstraint => Site::ActionConstraint {
+                action: action.clone(),
+            },
         },
         Verdict::Error(EvalError::Invariant(n) | EvalError::InitInvariant(n)) => {
             Site::Invariant(n.clone())
@@ -51,6 +71,20 @@ pub fn apply(run: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) -> Resu
     let level = steps.len();
     let request = match &site {
         Site::Next { .. } => json!({ "state": last["tla"], "level": level, "site": "next" }),
+        Site::Constraint { .. } => {
+            json!({ "state": last["tla"], "level": level, "site": "constraint" })
+        }
+        Site::ActionConstraint { .. } => {
+            let Some(from) = steps.len().checked_sub(2).and_then(|i| steps.get(i)) else {
+                return Ok(());
+            };
+            json!({
+                "from": from["tla"],
+                "state": last["tla"],
+                "level": level - 1,
+                "site": "action_constraint",
+            })
+        }
         Site::Invariant(n) => {
             json!({ "state": last["tla"], "level": level, "site": "invariant", "invariant": n })
         }
@@ -74,7 +108,9 @@ pub fn apply(run: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) -> Resu
         return Ok(());
     };
     let at = match site {
-        Site::Next { action } => OverflowAt::Next { action },
+        Site::Next { action } | Site::Constraint { action } | Site::ActionConstraint { action } => {
+            OverflowAt::Next { action }
+        }
         Site::Invariant(name) => OverflowAt::Invariant { name, initial },
     };
     *verdict = Verdict::Error(EvalError::Int { at, error });

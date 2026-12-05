@@ -2,9 +2,11 @@
 //! generate it that many times, and `build` packs the count above its 2-bit outcome. A count
 //! past 2^30 - 1 once wrapped there to 0 copies, dropping the transition so a violated
 //! invariant passed with exit 0; it now emits one copy, enough to check it, and stops the run
-//! as an encoding overflow (exit 75) when the invariants hold. Also TLC's `i32::MIN \div -1`
+//! as an encoding overflow (exit 75) when the invariants hold. Also TLC's `i32::MIN \div -1`,
+//! and Init's copies: once Init has assigned every variable TLC reads the rest of it as one
+//! Boolean, where a disjunction once counted as two initial states toward `_Counts`
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::harness::{json, run};
 use crate::support::{BACKENDS, arg, write_spec};
@@ -173,5 +175,132 @@ fn min_int_div_minus_one_is_tlc_s_overflow() {
         ]);
         let v = json(&out);
         assert_eq!(out.status.code(), Some(255), "{backend} --tlc-ints: {v}");
+    }
+}
+
+/// Each Init beside the `_Counts` record TLC prints for `P == x = 0` and `Q == x = 1`, with
+/// Next false so the check ends at a deadlock (TLC 2026.11.28, exit 11)
+const INIT_COPIES: [(&str, &str); 8] = [
+    ("x \\in {0, 1} /\\ (x = 0 \\/ TRUE)", "[P |-> 1, Q |-> 1]"),
+    ("x = 0 \\/ x = 0", "[P |-> 2, Q |-> 0]"),
+    ("(x = 0 \\/ TRUE) /\\ x \\in {0, 1}", "[P |-> 2, Q |-> 1]"),
+    (
+        "x \\in {0, 1} /\\ (\\E i \\in {1, 2} : x = 0)",
+        "[P |-> 1, Q |-> 0]",
+    ),
+    (
+        "x \\in {0, 1} /\\ (x = 0 \\/ x = 1 \\/ x = 0)",
+        "[P |-> 1, Q |-> 1]",
+    ),
+    ("x = 0 /\\ (TRUE \\/ TRUE)", "[P |-> 1, Q |-> 0]"),
+    ("x \\in {0, 1} /\\ (x = 0 \\/ x = 0)", "[P |-> 1, Q |-> 0]"),
+    (
+        "x \\in {0, 1} /\\ (\\E i \\in {1, 2} : x = 0 \\/ i = 1)",
+        "[P |-> 1, Q |-> 1]",
+    ),
+];
+
+#[test]
+fn init_forks_copies_only_until_every_variable_is_assigned() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cfg = "INIT Init\nNEXT Next\n_POSSIBLE P Q\nPOSTCONDITION Show\n";
+    for (i, (init, counts)) in INIT_COPIES.iter().enumerate() {
+        let name = format!("InitCopies{i}");
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, TLC, _Possible\nVARIABLE x\nInit == {init}\nNext == x' = x /\\ FALSE\nP == x = 0\nQ == x = 1\nShow == PrintT(_Counts)\n====\n"
+        );
+        let (tla, cfg) = write_spec(dir.path(), &name, &tla, cfg);
+        for b in BACKENDS {
+            let out = run(&[
+                "check",
+                arg(&tla),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(11), "{b} {init}: {v}");
+            assert_eq!(
+                v["postcondition"]["printed"],
+                json!([counts]),
+                "{b} {init}: {v}"
+            );
+        }
+    }
+}
+
+/// TLC (2026.11.28): `Init == \E i \in 1..2 : (x = 0) \/ (x = 0)` generates 4 initial states
+/// (1 distinct), 5 total generated states, and `_Counts["P"] = 5`, so `Count` (expecting
+/// `TLCGet("generated") = 2`) is false (exit 10), and `InitialBranchCount` passes (exit 0)
+/// with `[P |-> 5]` and 5 generated states
+#[test]
+fn init_generated_and_possible_agree_on_duplicate_initial_branches() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let count_verdict = "---- MODULE CountVerdict ----
+EXTENDS Naturals, TLC, _Possible
+VARIABLE x
+Init == \\E i \\in 1..2 : (x = 0) \\/ (x = 0)
+Next == UNCHANGED x
+P == x = 0
+Count == /\\ _Counts[\"P\"] = 5 /\\ TLCGet(\"generated\") = 2
+====
+";
+    let count_cfg = "INIT Init\nNEXT Next\n_POSSIBLE P\nPOSTCONDITION Count\n";
+    let (cv_tla, cv_cfg) = write_spec(dir.path(), "CountVerdict", count_verdict, count_cfg);
+
+    let branch_count = "---- MODULE InitialBranchCount ----
+EXTENDS Naturals, TLC, _Possible
+VARIABLE x
+Init == \\E i \\in 1..2 : (x = 0) \\/ (x = 0)
+Next == UNCHANGED x
+P == x = 0
+C == PrintT(_Counts)
+====
+";
+    let branch_cfg = "INIT Init\nNEXT Next\n_POSSIBLE P\nPOSTCONDITION C\n";
+    let (bc_tla, bc_cfg) = write_spec(dir.path(), "InitialBranchCount", branch_count, branch_cfg);
+
+    for b in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&cv_tla),
+            arg(&cv_cfg),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(10), "{b} CountVerdict: {v}");
+        assert_eq!(v["violation"]["kind"], "postcondition", "{b}: {v}");
+        assert_eq!(v["stats"]["generated"], 5, "{b}: {v}");
+        assert_eq!(v["stats"]["distinct"], 1, "{b}: {v}");
+
+        let out = run(&[
+            "check",
+            arg(&bc_tla),
+            arg(&bc_cfg),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{b} InitialBranchCount: {v}");
+        assert_eq!(v["stats"]["generated"], 5, "{b}: {v}");
+        assert_eq!(v["stats"]["distinct"], 1, "{b}: {v}");
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!(["[P |-> 5]"]),
+            "{b}: {v}"
+        );
     }
 }

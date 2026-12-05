@@ -38,6 +38,11 @@ Without `--cpu` or `--gpu`, a check runs on the GPU when there is one and the mo
 - Liveness runs on the CPU, on Metal and on NVIDIA GPUs. A GPU holds the state graph in its memory; the CPU moves it to disk past its memory budget. On NVIDIA it needs the default direct PTX kernels: a model NVRTC compiles, a cfg with a `SYMMETRY`, a model that checks the states a `CONSTRAINT` prunes and a graph the GPU cannot hold check liveness on the CPU.
 - The GPU runs the plain breadth-first search and `--simulate`. `--continue`, `--dfid`, `--checkpoint`, `--coverage`, `--dump-dot`, `--dump-states`, `VIEW` and TLC's runtime operators (`TLCGet`, `TLCSet`, `Print`) run on the CPU, as do the checks on states a `CONSTRAINT` prunes in a model whose liveness `PROPERTIES` a GPU checks. A model with `PROPERTIES` simulates on the CPU unless `--skip-liveness`.
 - TLC's state counters while states are explored, such as `TLCGet("distinct")`, are refused. A `POSTCONDITION` reads the finished run's counters.
+- `_POSSIBLE` is counted only by the CPU's breadth-first search, so `--gpu`, `--simulate`, `--continue`, `--dfid`, `--compact`, `--spill` and checkpoints are refused with it. What depends on TLC's exploration order, worker timing or prints as it explores is refused rather than guessed (see [architecture.md](architecture.md#_possible)).
+- Without `-fp` and `-seed`, TLC picks its fingerprint polynomial and a search's seed at random, so a spec that reads `TLCGet("config").fingerprint` or `.seed` is refused until `-fp N` (0 to 130) or `-seed N` gives it; the other fields, such as `.mode` and `.worker`, still read. A simulation's seed is always known: the one given, or the one warpspec picks and prints. `.install`, where TLC is installed, is always refused, and so is the whole `TLCGet("config")` record.
+- Under `-seed N`, TLC draws `RandomElement`, `RandomSubset` and `RandomSetOfSubsets` from its own Java random sequence for `N`, which warpspec's draws do not reproduce, so a spec that draws on constants is refused; without `-seed` TLC's draw is random, and warpspec's is one it could make.
+- A `_POSSIBLE` predicate TLC may have failed on before the violation or error the search found, where warpspec cannot tell, stops the check (exit 1) rather than reporting what TLC may not.
+- With `_POSSIBLE`, the verdict, its trace and the totals are those of the failure one-worker TLC meets first, a deadlock or an invariant later in the cfg included, as the witnesses are.
 
 ### Output
 
@@ -48,6 +53,8 @@ A search that runs longer than 2 seconds shows its progress on stderr: the depth
 ### Counterexamples, VIEW and SYMMETRY
 
 Invariant, deadlock and `[][A]_v` violations print a shortest counterexample, and liveness violations print the lasso's stem and cycle. Each state prints through the cfg's `ALIAS` when it names one, as TLC prints it.
+
+The cfg's `POSTCONDITION`s are checked once the search is done. Its `_POSSIBLE` predicates, state predicates and actions the search must witness at least once, are counted as TLC counts them, with TLC's error and exit code 10 for one never witnessed.
 
 `VIEW` (fingerprints taken over the view, with liveness on the graph of views as TLC checks it) and `SYMMETRY` are supported. Liveness under a `VIEW` is refused where TLC would expand a tableau node from a state other than the one its view stands for, or where two steps from one state reach the same view and tableau node with different action atoms (where TLC's verdict depends on which edge its fingerprint order keeps). Liveness under `SYMMETRY` is checked over every state, so its verdict is that of the spec without the symmetry, with a note saying so. `--unsafe-symmetry-liveness` checks it over the symmetry-reduced graph as TLC does instead: up to N! fewer states, but like TLC it can miss a violation or report one no behavior has. A `PROPERTY` that needs a tableau, such as `P ~> Q`, is still checked over every state.
 
@@ -93,6 +100,8 @@ warpspec tlc -help
 ```
 
 It always uses TLC's 32-bit integers (`--tlc-ints`). It runs `-coverage`, `-dump`, `-dump dot`, `-dumpTrace json|tla` and `-difftrace`; [architecture.md](architecture.md#exit-codes-and-tlcs-command-line) lists where its output differs from TLC's.
+
+`-postCondition MOD!OP` checks an operator of another module once the check is done, before the cfg's `_POSSIBLE` predicates and `POSTCONDITION`s; under `-dfid` no postcondition is checked, as TLC's depth-first search checks none. `-userFile FILE` sends what `Print` and `PrintT` print to `FILE`, `-view` prints each counterexample state the cfg's `ALIAS` gives no record for as the cfg's `VIEW` of it, stopping at a state whose `VIEW` fails to evaluate with that error, and stopping the check with no counterexample where it cannot print the `VIEW` as TLC does, and `-fp N` and `-seed N` are what `TLCGet("config")` reports, all as TLC does; a spec that reads either without it is refused. `TLCGet("config").traces` is `-simulate num` times `-workers`, as TLC computes it. `-workers` takes TLC's Java int range and `-simulate num` its long range, and any other value stops with TLC's exit 1; as in TLC, a `num` of 0 or less walks one behavior on each worker, and `TLCGet("config").traces` still reports `num` times `-workers`. `-depth` takes a positive Java int: TLC walks only the initial states with `-depth 0` and never ends a behavior with a negative depth, and warpspec refuses both with exit 1.
 
 Under `SYMMETRY`, `warpspec tlc` checks temporal `PROPERTIES` over the reduced graph as TLC does, with TLC's warning that this can miss violations. Its one option of its own, `--sound-symmetry-liveness`, checks them over every state as `warpspec check` does.
 

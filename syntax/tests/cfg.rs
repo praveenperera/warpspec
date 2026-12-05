@@ -269,6 +269,8 @@ CONSTRAINT Bound
 ACTION_CONSTRAINTS Step
 POSTCONDITION Done
 POSTCONDITIONS Checked
+_POSSIBLE AtOne Wrap
+_POSSIBLE Done
 CHECK_DEADLOCK TRUE
 INIT NEXT
 NEXT Step
@@ -332,6 +334,7 @@ NEXT Step
     assert_eq!(names(&c.constraints), ["Bound"]);
     assert_eq!(names(&c.action_constraints), ["Step"]);
     assert_eq!(names(&c.postconditions), ["Done", "Checked"]);
+    assert_eq!(names(&c.possible), ["AtOne", "Wrap", "Done"]);
     // a single-name section takes the name after it even when it is a keyword
     assert_eq!(name(&c.init), Some("NEXT"));
     assert_eq!(name(&c.next), Some("Step"));

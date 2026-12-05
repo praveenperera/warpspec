@@ -1,5 +1,6 @@
 //! Running `tla-gpu-gen`, the spec-to-Rust generator
 
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -52,6 +53,127 @@ pub struct GenFlags {
     pub skip_liveness: bool,
     /// Keep every initial state, not one per VIEW (`--all-init`), as `warpspec conform` does
     pub all_init: bool,
+    /// TLC's `-postCondition Mod!Op`s: the root module extends each Mod, and each Op is
+    /// evaluated once the check is done, before the cfg's checks
+    pub postconditions: Vec<crate::postcondition::Operator>,
+    /// The modules of TLC's `-postCondition`s a run never evaluates, as its depth-first search
+    /// never does: TLC still parses each beside the root module, so one that fails to parse
+    /// stops the check, but it never looks up the operator
+    pub parsed_modules: Vec<String>,
+    /// The run's seed, as the bits of TLC's Java long: what the constants draw from and
+    /// `TLCGet("config").seed` reports, as generated, searched and evaluated after the run
+    /// alike; `check` sets it
+    pub seed: RunSeed,
+    /// TLC's `-simulate num=N` and `-depth`, or None for its breadth-first search: the mode
+    /// `TLCGet("config")` reports, which every generator run is given (`--simulate-num`,
+    /// `--simulate-depth`); `check` sets it from the run's simulation
+    pub simulate: Option<SimulateMode>,
+    /// TLC's `-fp` (`--fp`), which `TLCGet("config").fingerprint` reports; without it TLC
+    /// picks one at random, so the generator refuses to read it
+    pub fp: Option<FpIndex>,
+    /// TLC's workers (`--workers`), which `TLCGet("config").worker` reports and `_POSSIBLE`'s
+    /// and the named registers' copies follow; `check` sets it
+    pub workers: TlcWorkers,
+    /// TLC's `-deadlock` (`--no-deadlock`): `TLCGet("config").deadlock` is FALSE whatever the
+    /// cfg's CHECK_DEADLOCK; `check` sets it
+    pub no_deadlock: bool,
+}
+
+/// How many workers TLC runs, as `TLCGet("config").worker` reports them: 1 unless given, as
+/// TLC's default, and at most 2^31 - 1, as TLC's count is a Java int
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TlcWorkers(NonZeroU32);
+
+impl TlcWorkers {
+    /// The workers TLC runs for `threads`: `check::parse_threads` keeps a given count within
+    /// TLC's, and `auto` is the machine's cores, which TLC's `-workers auto` runs too
+    pub fn of(threads: crate::check::Threads) -> Self {
+        let n = u32::try_from(threads.count())
+            .unwrap_or(u32::MAX)
+            .min(i32::MAX as u32);
+        Self(NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN))
+    }
+
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+impl Default for TlcWorkers {
+    fn default() -> Self {
+        Self(NonZeroU32::MIN)
+    }
+}
+
+/// TLC's `-fp N`: which of its 131 irreducible polynomials fingerprints the states;
+/// warpspec's own fingerprints do not depend on it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FpIndex(u8);
+
+impl FpIndex {
+    /// The largest index TLC takes
+    pub const MAX: u8 = 130;
+
+    /// Index `n`, when TLC takes it
+    pub fn new(n: i64) -> Option<Self> {
+        u8::try_from(n).ok().filter(|n| *n <= Self::MAX).map(Self)
+    }
+
+    pub fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// A simulation's settings `TLCGet("config")` reports
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SimulateMode {
+    /// TLC's `-simulate num=N`, the Java long it parsed, or Long.MAX_VALUE when not given;
+    /// None when no TLC run walks the run's behaviors on its workers
+    pub num: Option<i64>,
+    /// The most steps each takes, `-depth N`
+    pub depth: u64,
+}
+
+/// Where the run's seed comes from, which the generator's `--seed` and `--picked-seed` pass on
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RunSeed {
+    /// None: TLC picks one at random, so `TLCGet("config").seed` is refused, and a draw on
+    /// constants is one TLC's random seed could give
+    #[default]
+    Random,
+    /// warpspec picked it for a run whose seed TLC would pick, or `warpspec check --seed`
+    /// gave its own: it is reported, and a draw on constants comes from it
+    Picked(u64),
+    /// `warpspec tlc -seed N` gave TLC's: it is reported, but a draw on constants is refused,
+    /// as TLC draws from its own Java sequence for it
+    Given(u64),
+}
+
+/// The run's settings `TLCGet("config")` reports, which every generator run over the spec
+/// is given so that each evaluates as the others did
+fn run_settings(cmd: &mut Command, flags: &GenFlags) {
+    cmd.arg("--workers").arg(flags.workers.get().to_string());
+    match flags.seed {
+        RunSeed::Random => {}
+        RunSeed::Picked(s) => {
+            cmd.arg("--picked-seed").arg(s.to_string());
+        }
+        RunSeed::Given(s) => {
+            cmd.arg("--seed").arg(s.to_string());
+        }
+    }
+    if let Some(fp) = flags.fp {
+        cmd.arg("--fp").arg(fp.get().to_string());
+    }
+    if let Some(sim) = flags.simulate {
+        if let Some(num) = sim.num {
+            cmd.arg("--simulate-num").arg(num.to_string());
+        }
+        cmd.arg("--simulate-depth").arg(sim.depth.to_string());
+    }
+    if flags.no_deadlock {
+        cmd.arg("--no-deadlock");
+    }
 }
 
 /// What one generator run does with the effects of evaluating the constants: TLC's prints, the
@@ -613,6 +735,7 @@ fn run(
     if flags.all_init {
         cmd.arg("--all-init");
     }
+    run_settings(&mut cmd, flags);
     let record = match effects {
         EffectMode::Perform => None,
         EffectMode::Record(r) => {
@@ -645,6 +768,12 @@ fn run(
     }
     for lib in lib_dirs(flags, bundled) {
         cmd.arg("--lib").arg(lib);
+    }
+    for p in &flags.postconditions {
+        cmd.arg("--postcondition").arg(p.to_string());
+    }
+    for m in &flags.parsed_modules {
+        cmd.arg("--parse-module").arg(m);
     }
 
     let start = Instant::now();
@@ -825,6 +954,9 @@ pub struct AfterCheck {
     pub flags: GenFlags,
     pub bundled: PathBuf,
     pub cache: crate::cache::Cache,
+    /// The I/O record of the generation that checked the model (`--io-record`), whose
+    /// processes the POSTCONDITIONs' replay of the ASSUMEs reads instead of running again
+    pub assumed_io: Option<String>,
 }
 
 /// Why an evaluation after the check gave no answer
@@ -869,12 +1001,19 @@ impl AfterCheck {
         if self.flags.ints == Ints::Tlc {
             cmd.arg("--tlc-ints");
         }
+        run_settings(&mut cmd, &self.flags);
         java_io_args(&mut cmd);
         for lib in absolute(&self.flags.lib_first) {
             cmd.arg("--lib-first").arg(lib);
         }
         for lib in lib_dirs(&self.flags, &self.bundled) {
             cmd.arg("--lib").arg(lib);
+        }
+        for p in &self.flags.postconditions {
+            cmd.arg("--postcondition").arg(p.to_string());
+        }
+        for m in &self.flags.parsed_modules {
+            cmd.arg("--parse-module").arg(m);
         }
         let output =
             crate::proc::output(&mut cmd).map_err(|e| format!("run {}: {e}", bin.display()))?;
@@ -1024,8 +1163,19 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {:?} {} {} {}",
-            flags.ints, flags.seq_words, flags.seq_cap_room, flags.skip_liveness, flags.all_init
+            "{:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {} {}",
+            flags.ints,
+            flags.seq_words,
+            flags.seq_cap_room,
+            flags.skip_liveness,
+            flags.all_init,
+            flags.postconditions,
+            flags.parsed_modules,
+            flags.seed,
+            flags.simulate,
+            flags.fp.map(FpIndex::get),
+            flags.workers.get(),
+            flags.no_deadlock
         )
         .as_bytes(),
     );

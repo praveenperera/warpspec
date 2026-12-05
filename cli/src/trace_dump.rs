@@ -25,7 +25,8 @@ use serde_json::{Map, Value, json};
 use warpspec_syntax::Range;
 use warpspec_syntax::ast::{DefKind, Expr, ExprKind, Module, Unit};
 
-use crate::outcome::Verdict;
+use crate::outcome::{AfterKind, Verdict};
+use crate::postcondition::Holds;
 use crate::report::Draft;
 
 /// A counterexample file format of TLC's `-dumpTrace`
@@ -76,13 +77,23 @@ pub enum ModuleName {
     Stem,
 }
 
-/// A counterexample file to write
+/// A counterexample file to write, at one of the places TLC writes it
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceDump {
     pub format: TraceFormat,
     /// As given, relative to the working directory as in TLC
     pub path: PathBuf,
     pub module: ModuleName,
+    /// How many of the command line's `-postCondition`s precede it: TLC writes the file as
+    /// a POSTCONDITION of its own among them, so one that fails before it leaves it unwritten
+    pub after_postconditions: usize,
+}
+
+/// A counterexample file to write, with its text, or why it has none
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rendered {
+    pub dump: TraceDump,
+    pub text: Result<String, String>,
 }
 
 /// A counterexample file the check wrote, or why it could not
@@ -92,6 +103,18 @@ pub struct Written {
     pub path: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether the POSTCONDITIONs' output already says it was written, as TLC's own PrintT
+    /// among them did
+    #[serde(skip)]
+    pub announced: bool,
+}
+
+/// The file one format's counterexample is written to
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Target {
+    format: TraceFormat,
+    path: PathBuf,
+    module: ModuleName,
 }
 
 /// How a check prints and saves its counterexample: TLC's `-difftrace` and `-dumpTrace`
@@ -99,34 +122,85 @@ pub struct Written {
 pub struct TraceOutput {
     /// Print each state after the first with only the variables that changed
     pub diff: bool,
-    pub dumps: Vec<TraceDump>,
+    /// Print each state as the cfg's VIEW of it, TLC's `-view`
+    pub view: bool,
+    /// Each format's file, at most one per format: TLC holds it in one CONSTANT, which the
+    /// last `-dumpTrace` of that format sets
+    targets: Vec<Target>,
+    /// Where TLC writes them, once for each `-dumpTrace`: the format and how many of the
+    /// command line's `-postCondition`s precede it
+    slots: Vec<(TraceFormat, usize)>,
 }
 
 impl TraceOutput {
+    /// A `-dumpTrace format path` after `after_postconditions` of the command line's
+    /// `-postCondition`s: the format's file from now on, at every place it is written
+    pub fn add(
+        &mut self,
+        format: TraceFormat,
+        path: PathBuf,
+        module: ModuleName,
+        after_postconditions: usize,
+    ) {
+        self.targets.retain(|t| t.format != format);
+        self.targets.push(Target {
+            format,
+            path,
+            module,
+        });
+        self.slots.push((format, after_postconditions));
+    }
+
+    /// Whether no counterexample file is written
+    pub fn no_dumps(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Writes no counterexample file
+    pub fn clear_dumps(&mut self) {
+        self.targets.clear();
+        self.slots.clear();
+    }
+
+    /// The file the last `-dumpTrace` named
+    pub fn last_path(&self) -> Option<&Path> {
+        let (format, _) = self.slots.last()?;
+        self.target(*format).map(|t| t.path.as_path())
+    }
+
+    fn target(&self, format: TraceFormat) -> Option<&Target> {
+        self.targets.iter().find(|t| t.format == format)
+    }
+
+    /// Each counterexample file written, in the order TLC writes them: once for each
+    /// `-dumpTrace`, to its format's file
+    pub fn dumps(&self) -> Vec<TraceDump> {
+        (self.slots.iter())
+            .filter_map(|&(format, after_postconditions)| {
+                let t = self.target(format)?;
+                Some(TraceDump {
+                    format,
+                    path: t.path.clone(),
+                    module: t.module,
+                    after_postconditions,
+                })
+            })
+            .collect()
+    }
+
     /// Why two of these files, or one of them and the state dump at `state_dump`, would be
-    /// one file the last writer overwrites, as TLC overwrites it without a word; a dump given
-    /// twice alike is written once
-    pub fn collision(&mut self, state_dump: Option<&Path>) -> Option<String> {
+    /// one file the last writer overwrites, as TLC overwrites it without a word
+    pub fn collision(&self, state_dump: Option<&Path>) -> Option<String> {
         let resolved = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-        let mut kept: Vec<TraceDump> = Vec::new();
-        for d in self.dumps.drain(..) {
-            if !kept
-                .iter()
-                .any(|k| k.format == d.format && resolved(&k.path) == resolved(&d.path))
-            {
-                kept.push(d);
-            }
-        }
-        self.dumps = kept;
         let mut paths: Vec<(PathBuf, String)> = self
-            .dumps
+            .targets
             .iter()
-            .map(|d| {
+            .map(|t| {
                 (
-                    resolved(&d.path),
+                    resolved(&t.path),
                     format!(
                         "the {} counterexample",
-                        json!(d.format).as_str().unwrap_or_default()
+                        json!(t.format).as_str().unwrap_or_default()
                     ),
                 )
             })
@@ -147,23 +221,46 @@ impl TraceOutput {
         })
     }
 
-    /// Applies these to a finished check: writes the dumps of its counterexample, reading
-    /// the spec's modules from `libs`, and diffs the traces it prints; a `simulated` trace
-    /// diffs its last state too, as TLC's simulator prints it
+    /// The dumps of the finished check's counterexample, rendered from the spec's modules,
+    /// read from `libs`; none when it has no counterexample TLC dumps
+    pub fn render(&self, libs: &[PathBuf], draft: &Draft, verdict: &Verdict) -> Vec<Rendered> {
+        if self.no_dumps() {
+            return Vec::new();
+        }
+        let (Some(trace), Some(spec)) = (counterexample(draft, verdict), &draft.spec) else {
+            return Vec::new();
+        };
+        let info = SpecInfo::load(spec, libs);
+        (self.dumps().into_iter())
+            .map(|d| Rendered {
+                text: render(&trace, &info, &d),
+                dump: d,
+            })
+            .collect()
+    }
+
+    /// Applies these to a finished check: writes `pending`, the rendered dumps the
+    /// POSTCONDITIONs' evaluation did not write among them, and diffs the traces it prints;
+    /// a `simulated` trace diffs its last state too, as TLC's simulator prints it
     pub fn apply(
         &self,
-        libs: &[PathBuf],
+        pending: &[Rendered],
         simulated: bool,
         draft: &mut Draft,
         verdict: &mut Verdict,
     ) {
-        if !self.dumps.is_empty()
-            && let Some(trace) = counterexample(draft, verdict)
-            && let Some(spec) = &draft.spec
-        {
-            let info = SpecInfo::load(spec, libs);
-            draft.trace_dumps = write_all(&trace, &info, &self.dumps);
-        }
+        // the command line's POSTCONDITIONs come first, so those that held before the first
+        // that did not are a prefix of what was checked
+        let held = draft.postcondition.as_ref().map_or(usize::MAX, |r| {
+            r.checked
+                .iter()
+                .take_while(|c| c.kind == AfterKind::Postcondition && c.holds == Holds::True)
+                .count()
+        });
+        let due: Vec<&Rendered> = (pending.iter())
+            .filter(|r| r.dump.after_postconditions <= held)
+            .collect();
+        draft.trace_dumps.extend(write_all(&due));
         if self.diff {
             if let Some(t) = &mut draft.trace_text {
                 *t = diff_trace(t, !simulated);
@@ -615,12 +712,14 @@ pub fn render(trace: &Trace, info: &SpecInfo, dump: &TraceDump) -> Result<String
     }
 }
 
-/// Writes each of `dumps` for `trace`, saying what became of each
-pub fn write_all(trace: &Trace, info: &SpecInfo, dumps: &[TraceDump]) -> Vec<Written> {
+/// Writes each of `dumps`, saying what became of each
+pub fn write_all(dumps: &[&Rendered]) -> Vec<Written> {
     dumps
         .iter()
-        .map(|d| {
-            let error = render(trace, info, d)
+        .map(|r| {
+            let d = &r.dump;
+            let error = (r.text.as_ref())
+                .map_err(Clone::clone)
                 .and_then(|text| {
                     // TLC creates the directories the path names
                     let dirs = match d.path.parent() {
@@ -635,6 +734,7 @@ pub fn write_all(trace: &Trace, info: &SpecInfo, dumps: &[TraceDump]) -> Vec<Wri
                 format: d.format,
                 path: d.path.clone(),
                 error,
+                announced: false,
             }
         })
         .collect()
@@ -997,9 +1097,7 @@ struct StateBlock {
 /// that with `whole_last` a trace that ends at a failing state, not a lasso, prints its last
 /// state whole, as TLC's model checker does and its simulator does not
 pub fn diff_trace(text: &str, whole_last: bool) -> String {
-    let lasso = text.lines().any(|l| {
-        l.starts_with("Back to state ") || (l.starts_with("State ") && l.ends_with(": Stuttering"))
-    });
+    let lasso = is_lasso(text);
     let lines: Vec<&str> = text.lines().collect();
     let mut blocks: Vec<StateBlock> = Vec::new();
     let mut i = 0;
@@ -1064,6 +1162,13 @@ pub fn diff_trace(text: &str, whole_last: bool) -> String {
         joined.push('\n');
     }
     joined
+}
+
+/// Whether the TLC-format trace `text` is a lasso, which goes back to a state or stutters
+pub fn is_lasso(text: &str) -> bool {
+    text.lines().any(|l| {
+        l.starts_with("Back to state ") || (l.starts_with("State ") && l.ends_with(": Stuttering"))
+    })
 }
 
 /// The variable a state's line `x = v` gives

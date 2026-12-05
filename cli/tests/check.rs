@@ -907,15 +907,16 @@ fn one_levels_failures_weigh_alike_in_every_search() {
     // With no deadlock check TLC stops on Inv at the pruned x = 4 (LevelFailures.cfg), and on
     // Early at the kept x = 3 before Late at x = 4 (LevelFailuresOrder.cfg), and so must the
     // plain, compact and spill searches, which weigh the level's failures together. With it,
-    // every search reports the deadlock at x = 2, the shorter counterexample
-    // (LevelFailuresDead.cfg), where TLC reports Inv, as its queue reaches x = 4 first
+    // the searches rank the deadlock at x = 2 first, the shorter counterexample
+    // (LevelFailuresDead.cfg), where TLC (2026.11.28) reports Inv at x = 4, as its queue
+    // reaches x = 4 first, so every search refuses rather than answer differently
     let dir = target().join("spill-level-failures");
     std::fs::create_dir_all(&dir).expect("spill dir");
     let spill = dir.to_str().expect("utf-8");
-    for (cfg, name, trace) in [
-        ("LevelFailures.cfg", "Inv", &["0", "1", "4"][..]),
-        ("LevelFailuresOrder.cfg", "Early", &["0", "1", "3"][..]),
-        ("LevelFailuresDead.cfg", "deadlock", &["0", "2"][..]),
+    for (cfg, tlcs) in [
+        ("LevelFailures.cfg", Some(("Inv", &["0", "1", "4"]))),
+        ("LevelFailuresOrder.cfg", Some(("Early", &["0", "1", "3"]))),
+        ("LevelFailuresDead.cfg", None),
     ] {
         let cfg = format!("cli/tests/specs/{cfg}");
         for mode in [
@@ -936,13 +937,12 @@ fn one_levels_failures_weigh_alike_in_every_search() {
             .concat();
             let out = run(&args);
             let v = json(&out);
-            if name == "deadlock" {
-                assert_eq!(out.status.code(), Some(11), "{args:?}: {v}");
-                assert_eq!(v["result"], "deadlock", "{args:?}: {v}");
-            } else {
-                assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
-                assert_eq!(v["violation"]["property"], name, "{args:?}: {v}");
-            }
+            let Some((name, trace)) = tlcs else {
+                assert_refused_stop(&out, &v, "Deadlock reached", &format!("{args:?}"));
+                continue;
+            };
+            assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
+            assert_eq!(v["violation"]["property"], name, "{args:?}: {v}");
             let xs: Vec<&str> = v["trace"]
                 .as_array()
                 .expect("a trace")
@@ -952,6 +952,21 @@ fn one_levels_failures_weigh_alike_in_every_search() {
             assert_eq!(xs, trace, "{args:?}: {v}");
         }
     }
+}
+
+/// A breadth-first stop warpspec ranks differently from TLC, or cannot give TLC's totals at,
+/// refuses with exit 1 and no verdict or trace, never the failure it ranked first (`found`)
+fn assert_refused_stop(out: &Output, v: &Value, found: &str, at: &str) {
+    assert_eq!(out.status.code(), Some(1), "{at}: {v}");
+    assert_eq!(v["result"], "stopped", "{at}: {v}");
+    assert_eq!(v["violation"], Value::Null, "{at}: {v}");
+    assert_eq!(v["trace"], Value::Null, "{at}: {v}");
+    let message = v["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with(found)
+            && message.contains("but warpspec cannot give TLC's totals where its search stopped"),
+        "{at}: {v}"
+    );
 }
 
 #[test]
@@ -1011,24 +1026,29 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
     }
 
     // past an overflow the spill search checks, in a fresh table, successors the others' full
-    // table never took, so it can name another invariant the level fails (TLC: EarlierSeen)
+    // table never took, so it ranks another invariant the level fails (Preferred at x = 7)
+    // first, where TLC (2026.11.28) stops on EarlierSeen at x = 2, and so it refuses
     let (spec, cfg) = (
         "cli/tests/specs/LaterKept.tla",
         "cli/tests/specs/LaterKept.cfg",
     );
     let small = ["--slots", "4", "--threads", "1"];
-    for (mode, name, trace) in [
-        (&[][..], "EarlierSeen", ["0", "2"]),
-        (&["--compact", "4096"][..], "EarlierSeen", ["0", "2"]),
+    for (mode, tlcs) in [
+        (&[][..], Some(("EarlierSeen", ["0", "2"]))),
         (
-            &["--compact", "4096", "--spill", spill][..],
-            "Preferred",
-            ["1", "7"],
+            &["--compact", "4096"][..],
+            Some(("EarlierSeen", ["0", "2"])),
         ),
+        (&["--compact", "4096", "--spill", spill][..], None),
     ] {
         let args = [&["check", spec, cfg, "--cpu", "--json"][..], &small, mode].concat();
         let out = run(&args);
         let v = json(&out);
+        let Some((name, trace)) = tlcs else {
+            let at = format!("{args:?}");
+            assert_refused_stop(&out, &v, "Invariant Preferred is violated", &at);
+            continue;
+        };
         assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
         assert_eq!(v["violation"]["property"], name, "{args:?}: {v}");
         let xs: Vec<&str> = v["trace"]
@@ -7405,11 +7425,10 @@ fn simulate_checks_each_behaviors_properties() {
     assert_eq!(skipped.status.code(), Some(0), "{}", stdout(&skipped));
 }
 
-/// TLC's simulator never checks an initial-state PROPERTY (it exits 0 on this cfg), where its
-/// breadth-first search does; warpspec's simulation checks it on each initial state it walks
-/// from, and reports it as TLC's breadth-first search does
+/// TLC's simulator skips initial-state PROPERTY predicates (it exits 0 on this cfg), where its
+/// breadth-first search checks them; warpspec's simulation matches TLC and exits 0
 #[test]
-fn simulate_checks_initial_state_properties() {
+fn simulate_skips_initial_state_properties() {
     let args = [
         "check",
         "cli/tests/specs/tlc/Counter.tla",
@@ -7420,16 +7439,9 @@ fn simulate_checks_initial_state_properties() {
         "--cpu",
     ];
     let out = run(&[&args[..], &["--json"]].concat());
-    assert_eq!(out.status.code(), Some(13), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     let v = json(&out);
-    assert_eq!(v["violation"]["kind"], "initial", "{v}");
-    assert_eq!(v["violation"]["property"], "StartsAtOne", "{v}");
-    let text = stdout(&run(&args));
-    // TLC's breadth-first search, word for word
-    assert!(
-        text.contains("Error: Property StartsAtOne is violated by the initial state:\nx = 0"),
-        "{text}"
-    );
+    assert_eq!(v["result"], "ok", "{v}");
 }
 
 /// Fair behaviors satisfy every PROPERTY of the cfg, temporal and action alike
@@ -7500,9 +7512,11 @@ fn deadlock_outranks_an_overflow_in_the_same_level() {
 #[test]
 fn deadlock_outranks_a_view_error_in_the_same_level() {
     // the initial state other than Src deadlocks, and Src's successor has a failing view; TLC
-    // reports whichever it expands first, x = 0: 75 for Src = 0 and 11 for Src = 1. A level
-    // reports the deadlock either way, the shortest counterexample, as over an action's error
-    for (src, stuck) in [("0", 1), ("1", 0)] {
+    // (2026.11.28) reports whichever it expands first, x = 0: 75 for Src = 0 and 11 for
+    // Src = 1. A level ranks the deadlock first either way, the shortest counterexample, as
+    // over an action's error, which is TLC's stop for Src = 1; for Src = 0 the check refuses
+    // rather than report a deadlock TLC never reaches
+    for src in ["0", "1"] {
         let cfg = format!("cli/tests/specs/ViewDeadlock{src}.cfg");
         let out = run(&[
             "check",
@@ -7514,9 +7528,22 @@ fn deadlock_outranks_a_view_error_in_the_same_level() {
             "--json",
         ]);
         let v = json(&out);
+        if src == "0" {
+            assert_refused_stop(&out, &v, "Deadlock reached", "Src = 0");
+            continue;
+        }
         assert_eq!(out.status.code(), Some(11), "Src = {src}: {v}");
         assert_eq!(v["result"], "deadlock", "Src = {src}: {v}");
-        assert_eq!(v["trace"][0]["vars"]["x"], stuck, "Src = {src}: {v}");
+        assert_eq!(v["trace"][0]["vars"]["x"], 0, "Src = {src}: {v}");
+        // TLC's totals where it stops: 2 generated, 2 distinct, 1 on the queue, depth 1
+        let at = &v["runner"]["stopped_bfs"];
+        let totals = (
+            &at["generated"],
+            &at["distinct"],
+            &at["queue"],
+            &at["depth"],
+        );
+        assert_eq!(totals, (&2.into(), &2.into(), &1.into(), &1.into()), "{v}");
     }
 }
 
@@ -7597,7 +7624,9 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
     let text = stdout(&error(false));
     assert!(!text.contains("Deadlock"), "{text}");
     assert!(
-        text.contains("Error: Evaluating action Next failed computing a successor of state 1."),
+        text.contains(
+            "Error: Evaluating the CONSTRAINT failed on the successor of state 1 that action Next built."
+        ),
         "{text}"
     );
 
@@ -7928,7 +7957,7 @@ fn assume_effects_run_on_every_check_and_a_reached_write_stops_the_search() {
     write(
         "Effects.tla",
         "---- MODULE Effects ----\nEXTENDS Naturals, TLC, Json\nVARIABLE x\n\
-         ASSUME PrintT(<<\"seed\", TLCGet(\"config\").seed>>)\n\
+         ASSUME PrintT(<<\"mode\", TLCGet(\"config\").mode>>)\n\
          ASSUME JsonSerialize(\"out.json\", <<1, 2>>)\n\
          ASSUME JsonDeserialize(\"out.json\") = <<1, 2>>\n\
          Init == x = 0\nNext == x' = (x + 1) % 4\n\
@@ -7956,7 +7985,7 @@ fn assume_effects_run_on_every_check_and_a_reached_write_stops_the_search() {
         assert_eq!(v["cache"]["inputs_hit"], false, "{v}");
         assert_eq!(
             v["prints"],
-            serde_json::json!(["<<\"seed\", \"0\">>"]),
+            serde_json::json!(["<<\"mode\", \"bfs\">>"]),
             "{v}"
         );
         assert_eq!(
@@ -8349,12 +8378,12 @@ fn dump_dot_and_coverage_match_tlc() {
         },
         Case {
             // Big's step to the state that fails Small is written before Div fails to
-            // evaluate, as TLC tries Big first. Div's error in Small's level may come first
-            // in TLC's order (`MultiOverflowInv`), which no layout settles, so the run stops
-            // on it (75) rather than report the violation
+            // evaluate, as TLC tries Big first, and one-worker TLC stops there, so the
+            // labeled search reports Small (TLC 2026.11.28 exits 12) where the plain search,
+            // which keeps no order in the level, stops on Div's error (75)
             args: &["cli/tests/specs/DivStep.tla"],
             oracle: "divstep",
-            exit: 75,
+            exit: 12,
             coverage: None,
             pruned: 0,
         },
@@ -8653,7 +8682,7 @@ fn dump_dot_and_coverage_match_tlc() {
         "--coverage",
         "--json",
     ]);
-    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
     let v = json(&out);
     assert_eq!(v["coverage_constraint_pruned"], 0);
 
@@ -10663,6 +10692,20 @@ mod runtime_builtins {
                 (&1.into(), &2.into()),
                 "{backend}: {v}"
             );
+            // TLC (2026.11.28) stops at 8 generated, 8 distinct, 0 queued, depth 8, which the
+            // search placing the stop finds again from level 0, not the level the first left
+            let at = &v["runner"]["stopped_bfs"];
+            let totals = (
+                &at["generated"],
+                &at["distinct"],
+                &at["queue"],
+                &at["depth"],
+            );
+            assert_eq!(
+                totals,
+                (&8.into(), &8.into(), &0.into(), &8.into()),
+                "{backend}: {v}"
+            );
 
             let cfg = "specs/regress/RuntimeLevelBoundCon.cfg";
             let (_, v) = check(
@@ -11276,9 +11319,10 @@ mod runtime_builtins {
 
 /// `--dump-dot` and `--coverage` under every CPU backend: the zero-rustc backend runs the
 /// labeled search through the model ABI, so each writes the dump and counts rustc does and
-/// reaches the plain search's verdict, with deadlock checked and under `--no-deadlock`, and
-/// each places a successor that fails to evaluate where `successors` met it and labels each
-/// copy of a successor with the action that built it
+/// reaches the plain search's verdict, with deadlock checked and under `--no-deadlock`, or
+/// TLC's where the plain search ranks a level's failures and stops on one TLC never meets,
+/// and each places a successor that fails to evaluate where `successors` met it and labels
+/// each copy of a successor with the action that built it
 #[test]
 fn dump_dot_and_coverage_agree_across_cpu_backends() {
     let cases: [(&str, &[&str], &str, i32); 8] = [
@@ -11287,9 +11331,10 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
         ("cli/tests/specs/MultiLabel.tla", &[], "ok", 0),
         // a state whose successors the CONSTRAINT all pruned is ranked
         ("cli/tests/specs/OnlyPruned.tla", &[], "ok", 0),
-        // the dump keeps Big's step, built before Div fails to evaluate, and Div's error in
-        // Small's level stops the run
-        ("cli/tests/specs/DivStep.tla", &[], "error", 75),
+        // the dump keeps Big's step, built before Div fails to evaluate, and stops the run
+        // there, as one-worker TLC does (exit 12), where Div's error in Small's level stops
+        // the plain search (75)
+        ("cli/tests/specs/DivStep.tla", &[], "error", 12),
         ("specs/regress/TraceDeadlock.tla", &[], "deadlock", 11),
         (
             "specs/regress/TraceDeadlock.tla",
@@ -11336,7 +11381,12 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
             let at = format!("{spec} {flags:?} {backend}");
             assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
             assert_eq!(out.status.code(), Some(code), "{at}: {v}");
-            assert_eq!(verdict(&v), verdict(&plain), "{at}");
+            if plain["exit_code"] == code {
+                assert_eq!(verdict(&v), verdict(&plain), "{at}");
+            } else {
+                assert_eq!(v["violation"]["property"], "Small", "{at}: {v}");
+                assert_eq!(v["trace"][1]["vars"]["x"], 2, "{at}: {v}");
+            }
             let text = std::fs::read_to_string(&dot).expect("the dump");
             seen.push((backend, text, coverage_rows(&v)));
         }
@@ -11629,7 +11679,7 @@ fn trace_validation_reads_the_diameter() {
 }
 
 /// What a POSTCONDITION reads of the run beyond its counts, each as TLC 2026.12.01 prints it
-/// for the same command line (TLC's own `install` and `fingerprint` aside)
+/// for the same command line
 #[test]
 fn postconditions_read_the_run_s_settings_and_counterexample() {
     let printed = |spec: &str, cfg: &str, extra: &[&str]| {
@@ -11642,35 +11692,44 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
     };
 
     // TLCGet("config") is the run's: -simulate num=4 -depth 7 -seed 42 on one worker
-    let (code, p, v) = printed(
-        "Post",
-        "PostConfig",
-        &[
-            "--simulate",
-            "--traces",
-            "4",
-            "--depth",
-            "7",
-            "--seed",
-            "42",
-            "--threads",
-            "1",
-        ],
-    );
+    let sim = [
+        "--simulate",
+        "--traces",
+        "4",
+        "--depth",
+        "7",
+        "--seed",
+        "42",
+        "--threads",
+        "1",
+    ];
+    let (code, p, v) = printed("Post", "PostSimFields", &sim);
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(
-        p[0],
-        "[aril |-> \"0\", deadlock |-> FALSE, depth |-> 7, install |-> \"\", mode |-> \"simulate\", sched |-> \"random\", seed |-> \"42\", traces |-> 4, worker |-> 1]",
+        p[0], "<<\"simulate\", 4, 7, \"0\", \"random\", \"42\", 1, FALSE>>",
         "{v}"
     );
-    let (_, p, v) = printed("Post", "PostConfig", &["--threads", "2"]);
-    let bfs = p[0].as_str().expect("a line");
+    // the whole record holds where TLC is installed, which warpspec does not know
+    let (code, _, v) = printed("Post", "PostConfig", &sim);
+    assert_eq!(code, Some(1), "{v}");
     assert!(
-        bfs.contains("mode |-> \"bfs\"")
-            && bfs.contains("worker |-> 2")
-            && bfs.contains("deadlock |-> FALSE"),
+        v.to_string().contains(
+            "TLCGet(\\\"config\\\").install: TLC reports the directory its own installation runs from"
+        ),
         "{v}"
     );
+    // a search's record holds the seed and the fingerprint polynomial, which TLC picks at
+    // random without -seed and -fp, so it is refused, while its other fields read
+    let (code, _, v) = printed("Post", "PostConfig", &["--threads", "2"]);
+    assert_eq!(code, Some(1), "{v}");
+    assert!(
+        v.to_string()
+            .contains("TLC picks its seed at random unless the command line gives one"),
+        "{v}"
+    );
+    let (code, p, v) = printed("Post", "PostConfigFields", &["--threads", "2"]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(p[0], "<<\"bfs\", 2, FALSE>>", "{v}");
 
     // a lasso's CounterExample has the step closing its cycle, back to a state or stuttering
     let sim = ["--simulate", "--traces", "2", "--depth", "6", "--seed", "1"];

@@ -25,9 +25,11 @@ use warpspec_lir::ir::{Intern, Meta};
 use crate::image::{Image, Reader, put_bytes, put_u32};
 use crate::{LiveImage, ModelImage};
 
-/// The version of the layout below; a change to it, or to how an image's code reaches its data
-/// and imports, takes a new one
-pub const FORMAT: u32 = 3;
+/// The version of the layout below; a change to it, or to how an image's code reaches its data,
+/// imports and sink, takes a new one. 5: the sink records where the first overflow came among
+/// every successor generated. 6: a model without a runtime records no kept state's place in its
+/// `successors` (`PlacedSuccessors` does)
+pub const FORMAT: u32 = 6;
 
 const MAGIC: &[u8; 8] = b"WSCODE\0\n";
 

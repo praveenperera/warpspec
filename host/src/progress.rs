@@ -84,6 +84,22 @@ pub fn set_hook(hook: Option<fn(Event)>) {
     *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
 }
 
+/// Runs `f`, a search run again to settle what an earlier one found, without publishing its
+/// counts: no progress line or hook sees them, and the earlier search's stay the latest
+pub fn quiet<T>(f: impl FnOnce() -> T) -> T {
+    fn ignore(_: Event) {}
+    let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner).replace(ignore as fn(Event));
+    let earlier = {
+        let l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
+        (l.snapshot, l.init)
+    };
+    let out = f();
+    *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+    let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
+    (l.snapshot, l.init, l.dirty) = (earlier.0, earlier.1, false);
+    out
+}
+
 /// Forgets the counts of an earlier search, for a process that runs the drivers more than once
 pub fn reset() {
     *LATEST.lock().unwrap_or_else(PoisonError::into_inner) = Latest { snapshot: None, dirty: false, init: None };

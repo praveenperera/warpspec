@@ -784,6 +784,16 @@ impl<'a> Gen<'a> {
 
     /// The branches folding the primeless fork `e` leaves, or None to enumerate it instead
     fn enumerate_folded(&self, e: &'a Ast, env: &Env<'a>, br: &Cx) -> R<Option<Vec<Cx>>> {
+        // the copies of Init's states TLC computes: with every variable assigned, it evaluates
+        // the rest of Init as a Boolean
+        if br.init_copies
+            && matches!(e, Ast::Or(_) | Ast::Quant(..) | Ast::Bin("=>", ..))
+            && self.vars.iter().all(|v| br.assigns.contains_key(v))
+        {
+            return Ok(Some(
+                self.guard_expr(br.clone(), env, e)?.into_iter().collect(),
+            ));
+        }
         // in Init an unprimed `x \in S` assigns, so only Next folds primeless forks; once
         // every variable is assigned a primed one is a value too, which an arena model folds
         // as well, as its runtime sets can be too wide to fork per member

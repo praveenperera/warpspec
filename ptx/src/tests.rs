@@ -106,6 +106,8 @@ struct Rec {
     /// The codes of the failed checks on pruned successors, which only a module lowered with
     /// those checks reports
     pruned: Vec<u32>,
+    /// Each pruned check code paired with how many kept successors were emitted before it
+    pruned_at: Vec<(usize, u32)>,
 }
 
 impl interp::Sink for Rec {
@@ -120,6 +122,7 @@ impl interp::Sink for Rec {
     }
 
     fn pruned(&mut self, code: u32) {
+        self.pruned_at.push((self.emitted.len(), code));
         self.pruned.push(code);
     }
 }

@@ -20,3 +20,48 @@ pub fn write_spec(dir: &Path, name: &str, tla: &str, cfg: &str) -> (PathBuf, Pat
 pub fn arg(p: &Path) -> &str {
     p.to_str().expect("a UTF-8 path")
 }
+
+/// A module `name` whose body is `text`, written under `dir`
+pub fn write_module(dir: &Path, name: &str, text: &str) {
+    std::fs::write(
+        dir.join(format!("{name}.tla")),
+        format!("---- MODULE {name} ----\n{text}\n====\n"),
+    )
+    .expect("write the module");
+}
+
+/// The exit code and output of `warpspec tlc -workers 1 -fp 0 args` run in `dir` on
+/// `backend`, with no GPU
+pub fn tlc(dir: &Path, backend: &str, args: &[&str]) -> (Option<i32>, String) {
+    let mut full = vec!["tlc", "-workers", "1", "-fp", "0"];
+    full.extend_from_slice(args);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(dir)
+        .args(&full)
+        .env("WARPSPEC_NO_GPU", "1")
+        .env("WARPSPEC_CPU_BACKEND", backend)
+        .env("WARPSPEC_GEN", crate::harness::generator())
+        .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
+        .output()
+        .expect("warpspec tlc runs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.code(), text)
+}
+
+/// The lines of `text` from the one starting `from` up to, not including, the first holding
+/// `to` after it
+pub fn between(text: &str, from: &str, to: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(start) = lines.iter().position(|l| l.starts_with(from)) else {
+        return String::new();
+    };
+    let end = lines[start..]
+        .iter()
+        .position(|l| l.contains(to))
+        .map_or(lines.len(), |i| start + i);
+    lines[start..end].join("\n")
+}

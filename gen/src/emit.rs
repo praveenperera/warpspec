@@ -303,10 +303,28 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     // the checks in order, so the first that fails names the fault and leaves its site; the
     // hot path tells an error TLC raises apart only by its site, 0, so a run of them is one
     // branch, and each encoding check is one of its own
-    let stop = |o: &mut String, xs: &[(String, Kind)]| {
+    // `stage`: where the checks run: Next before building the successor, state CONSTRAINT on
+    // the successor Next built, or ACTION_CONSTRAINT on `(source, successor)`
+    #[derive(Clone, Copy)]
+    enum FaultStage {
+        Next,
+        Constraint,
+        ActionConstraint,
+    }
+    let stop = |o: &mut String, xs: &[(String, Kind)], stage: FaultStage| {
         if fault {
+            let flag = match stage {
+                FaultStage::Next => "",
+                FaultStage::Constraint => " | FAULT_CONSTRAINT",
+                FaultStage::ActionConstraint => " | FAULT_ACTION_CONSTRAINT",
+            };
             for (c, k) in xs {
-                writeln!(o, "{ind}    if !{c} {{ break 'b {}; }}", fault_code(*k)).unwrap();
+                writeln!(
+                    o,
+                    "{ind}    if !{c} {{ break 'b {}{flag}; }}",
+                    fault_code(*k)
+                )
+                .unwrap();
             }
             return;
         }
@@ -339,20 +357,20 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             writeln!(o, "{ind}    if !({}) {{ break 'b {r}; }}", conj(xs)).unwrap();
         }
     };
-    stop(&mut o, &stops_next);
+    stop(&mut o, &stops_next, FaultStage::Next);
     prune(&mut o, &cons);
     if let Some(c) = &sl.constraint {
         // an error evaluating the CONSTRAINT, which TLC raises too: the first check that fails
         // names it
-        stop(&mut o, &c.checks);
+        stop(&mut o, &c.checks, FaultStage::Constraint);
         if c.holds != "true" {
             prune(&mut o, &[format!("({})", c.holds)]);
         }
     }
-    stop(&mut o, &stops_action);
+    stop(&mut o, &stops_action, FaultStage::ActionConstraint);
     prune(&mut o, &action_cons);
     if fault {
-        stop(&mut o, &ovf);
+        stop(&mut o, &ovf, FaultStage::Next);
         // the CONSTRAINT's runtime checks and the VIEW read the packed successor, which an
         // encoding check that passed lets them
         let rt_constraint = m.rt.as_ref().is_some_and(|r| r.constraint.is_some());
@@ -367,7 +385,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             }
             writeln!(
                 o,
-                "{ind}    let cf: u32 = constraint_fault(t);\n{ind}    if cf != 0 {{ break 'b cf; }}"
+                "{ind}    let cf: u32 = constraint_fault(t);\n{ind}    if cf != 0 {{ break 'b cf | FAULT_CONSTRAINT; }}"
             )
             .unwrap();
         }
@@ -380,7 +398,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         }
         return o;
     }
-    stop(&mut o, &ovf);
+    stop(&mut o, &ovf, FaultStage::Next);
     for (w, off, width, raw) in &sl.writes {
         let mask = crate::stage::mask(*width) << off;
         writeln!(
@@ -876,6 +894,14 @@ const FORK_SITE: u64 = u64::MAX - 2;
 pub const FAULT_OVERFLOW: u32 = 1;
 pub const FAULT_EVAL: u32 = 2;
 pub const FAULT_ASSERT: u32 = 3;
+/// Set in a `fault` code whose check is the state CONSTRAINT's, on the successor Next built,
+/// so TLC counts that successor as generated and its trace ends there
+pub const FAULT_CONSTRAINT: u32 = 4;
+/// Set in a `fault` code whose check is the ACTION_CONSTRAINT's, on `(source, successor)` Next
+/// built, so TLC counts that successor as generated and its trace ends there
+pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
+/// Mask for either pruning check (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`)
+pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
 
 "#,
     );
@@ -2427,14 +2453,14 @@ fn trace_module(m: &Model, families: bool) -> String {
     // a pruned successor decodes from the values its slot staged, which need not fit the layout
     let mut pruned_arms = String::new();
     for (k, sl) in m.slots.iter().enumerate() {
-        let Some(p) = &sl.pruned else {
+        let Some(p) = &sl.shown else {
             continue;
         };
         let mut vars = Vec::new();
         for (n, _) in &m.layout.vars {
             let mut calls = String::new();
             let x = p
-                .shown
+                .vars
                 .get(n)
                 .expect("a built successor assigns every variable");
             // a value the trace cannot print visits nothing, which the host reports as such
@@ -2445,7 +2471,7 @@ fn trace_module(m: &Model, families: bool) -> String {
         }
         let roots: Vec<&str> = vars.iter().map(|c| c.as_str()).collect();
         writeln!(pruned_arms, "            {k} => {{").unwrap();
-        for st in needed(&p.shown_stmts, &roots) {
+        for st in needed(&p.stmts, &roots) {
             writeln!(pruned_arms, "                {st}").unwrap();
         }
         writeln!(pruned_arms, "                match i {{").unwrap();
@@ -2515,9 +2541,9 @@ fn trace_module(m: &Model, families: bool) -> String {
     // overflows too, though no check of the slot's fails, so it names FORK_SITE; with `cuts`,
     // a pruned copy whose sequence its slot cut short too, where the walk meets it
     let overflow = if families {
-        "let mut it = [0u64; super::FAM];\n                loop {\n                    let from = it;\n                    let mut t = *s;\n                    let r = super::build(s, &mut t, k, &mut it);\n                    if r & 3 == super::OVERFLOW || (r & 3 != super::DISABLED && r >> 2 == 0) {\n                        let site = if r & 3 == super::OVERFLOW { t[0] } else { super::FORK_SITE };\n                        let mut at = from;\n                        let mut t = *s;\n                        f(k, super::fault(s, &mut t, k, &mut at), site);\n                    } else if cuts && r & 3 == super::CONSTRAINED && super::pruned(s, k, &from) == super::PRUNED_TRUNCATED {\n                        f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE);\n                    }\n                    if super::cursor_done(&it) {\n                        break;\n                    }\n                }".to_string()
+        "let mut it = [0u64; super::FAM];\n                loop {\n                    let from = it;\n                    let mut t = *s;\n                    let r = super::build(s, &mut t, k, &mut it);\n                    if r & 3 == super::OVERFLOW || (r & 3 != super::DISABLED && r >> 2 == 0) {\n                        let site = if r & 3 == super::OVERFLOW { t[0] } else { super::FORK_SITE };\n                        let mut at = from;\n                        let mut t = *s;\n                        f(k, super::fault(s, &mut t, k, &mut at), site, &from);\n                    } else if cuts && r & 3 == super::CONSTRAINED && super::pruned(s, k, &from) == super::PRUNED_TRUNCATED {\n                        f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &from);\n                    }\n                    if super::cursor_done(&it) {\n                        break;\n                    }\n                }".to_string()
     } else {
-        "let mut t = *s;\n                let r = super::build(s, &mut t, k);\n                if r & 3 == super::OVERFLOW || (r & 3 != super::DISABLED && r >> 2 == 0) {\n                    let site = if r & 3 == super::OVERFLOW { t[0] } else { super::FORK_SITE };\n                    let mut t = *s;\n                    f(k, super::fault(s, &mut t, k), site);\n                } else if cuts && r & 3 == super::CONSTRAINED && super::pruned(s, k, &[]) == super::PRUNED_TRUNCATED {\n                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE);\n                }".to_string()
+        "let mut t = *s;\n                let r = super::build(s, &mut t, k);\n                if r & 3 == super::OVERFLOW || (r & 3 != super::DISABLED && r >> 2 == 0) {\n                    let site = if r & 3 == super::OVERFLOW { t[0] } else { super::FORK_SITE };\n                    let mut t = *s;\n                    f(k, super::fault(s, &mut t, k), site, &[]);\n                } else if cuts && r & 3 == super::CONSTRAINED && super::pruned(s, k, &[]) == super::PRUNED_TRUNCATED {\n                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &[]);\n                }".to_string()
     };
     // a model that runs TLC's runtime operators builds every slot in order, as its
     // `successors` does, so a slot's guard reads the registers the slots before it wrote
@@ -2853,11 +2879,12 @@ pub mod trace {
 
     /// Every build whose action, from `s`, gives a value outside the state encoding or raises
     /// an evaluation error, in the order `successors` makes them, a family's copy by copy, with
-    /// its slot, the `FAULT_*` code of the check that failed and the overflow site it left (0
+    /// its slot, the `FAULT_*` code of the check that failed, the overflow site it left (0
     /// for an error TLC raises, NO_SITE for one that names none, FORK_SITE for a branch count
-    /// past MULT_MAX); with `cuts`, also each pruned successor whose sequence its slot cut
-    /// short, as FAULT_OVERFLOW at TRUNCATED_SITE
-    pub fn overflows<F: FnMut(u32, u32, u64)>(s: &State, cuts: bool, mut f: F) {
+    /// past MULT_MAX) and the cursor its slot started from, which `pruned_var` decodes the
+    /// successor of when the code is flagged FAULT_PRUNING; with `cuts`, also each pruned
+    /// successor whose sequence its slot cut short, as FAULT_OVERFLOW at TRUNCATED_SITE
+    pub fn overflows<F: FnMut(u32, u32, u64, &[u64])>(s: &State, cuts: bool, mut f: F) {
         @MASK@
         let mut w = 0;
         while w < MASK_WORDS {

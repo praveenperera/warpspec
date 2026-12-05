@@ -435,11 +435,11 @@ struct CheckArgs {
     simulate: bool,
     /// With --simulate: behaviors to walk (a number or 2^k), TLC's `-simulate num=N`
     /// [default: 10000]
-    #[arg(long, alias = "traces", value_name = "N", value_parser = check::parse_count, requires = "simulate")]
+    #[arg(long, alias = "traces", value_name = "N", value_parser = check::parse_traces, requires = "simulate")]
     num_traces: Option<u64>,
     /// With --simulate: the most steps a behavior takes after its initial state (a number or
     /// 2^k) [default: 100]
-    #[arg(long, value_name = "N", value_parser = check::parse_count, requires = "simulate")]
+    #[arg(long, value_name = "N", value_parser = check::parse_sim_depth, requires = "simulate")]
     depth: Option<u64>,
     /// With --simulate: the seed every random choice derives from, so a run repeats exactly
     /// [default: a random seed, which the report prints]
@@ -675,6 +675,8 @@ fn main() -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 all_init: false,
+                postconditions: Vec::new(),
+                ..Default::default()
             };
             match check::gen_only(
                 &args.spec,
@@ -918,20 +920,18 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
     let diagnostics = runner::Diagnostics {
         dump,
         coverage: args.coverage,
+        possible_log: None,
     };
-    let dumps = [
+    let mut trace_output = trace_dump::TraceOutput::default();
+    trace_output.diff = args.diff_trace;
+    for (format, path) in [
         (trace_dump::TraceFormat::Json, args.dump_trace_json),
         (trace_dump::TraceFormat::Tla, args.dump_trace_tla),
-    ]
-    .into_iter()
-    .filter_map(|(format, path)| {
-        Some(trace_dump::TraceDump {
-            format,
-            path: path?,
-            module: trace_dump::ModuleName::Stem,
-        })
-    })
-    .collect();
+    ] {
+        if let Some(path) = path {
+            trace_output.add(format, path, trace_dump::ModuleName::Stem, 0);
+        }
+    }
     CheckOptions {
         spec: args.spec,
         cfg: args.cfg,
@@ -942,12 +942,16 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             args.gpu,
         ),
         cpu_backend,
-        simulate: args.simulate.then(|| runner::Simulate {
-            traces: args.num_traces.unwrap_or(runner::Simulate::DEFAULT_TRACES),
-            depth: args.depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
-            seed: args.seed.unwrap_or_else(check::random_seed),
+        simulate: args.simulate.then(|| {
+            runner::Simulate::total(
+                args.num_traces.unwrap_or(runner::Simulate::DEFAULT_TRACES),
+                generator::TlcWorkers::of(args.threads),
+                args.depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
+                args.seed.unwrap_or_else(check::random_seed),
+            )
         }),
         replay: args.replay,
+        seed: None,
         threads: args.threads,
         slots: args.slots,
         compact: args.compact,
@@ -972,6 +976,10 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             lib_first: Vec::new(),
             skip_liveness: args.generator.skip_liveness,
             all_init: false,
+            postconditions: Vec::new(),
+            // `TLCGet("config").worker` is the threads the check asks for
+            workers: generator::TlcWorkers::of(args.threads),
+            ..Default::default()
         },
         dfid: args.dfid,
         no_deadlock: args.no_deadlock,
@@ -985,10 +993,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         install_nvrtc: args.install_nvrtc,
         progress: !args.json && !args.quiet,
         diagnostics,
-        trace_output: trace_dump::TraceOutput {
-            diff: args.diff_trace,
-            dumps,
-        },
+        trace_output,
         symmetry_liveness: Some(SymmetryRequest::check(args.unsafe_symmetry_liveness)),
     }
 }
@@ -1016,6 +1021,8 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 all_init: true,
+                postconditions: Vec::new(),
+                ..Default::default()
             },
             cache_dir: args.cache_dir,
             no_cache: args.no_cache,
@@ -1042,7 +1049,7 @@ fn finish(report: &report::Report, json: bool) -> ExitCode {
         report.print_human();
     }
 
-    ExitCode::from(report.verdict.exit_code())
+    ExitCode::from(report.exit_code())
 }
 
 /// Whether the command line names `flag`, alone or as `flag=value`, before any `--`, after
@@ -1188,7 +1195,8 @@ mod tests {
             };
             Ok::<_, clap::Error>(check_options(*args, CpuBackendChoice::Auto))
         };
-        let sim = opts(&["--simulate", "--seed", "5"])
+        // TLC's four workers each walk a quarter of the behaviors
+        let sim = opts(&["--simulate", "--seed", "5", "--threads", "4"])
             .expect("the arguments parse")
             .simulate
             .expect("a simulation");
@@ -1197,8 +1205,15 @@ mod tests {
             runner::Simulate {
                 traces: 10_000,
                 depth: 100,
-                seed: 5
+                seed: 5,
+                num: Some(2_500),
             }
+        );
+        // no TLC run walks 10,000 behaviors on three workers
+        let odd = opts(&["--simulate", "--threads", "3"]).expect("the arguments parse");
+        assert_eq!(
+            odd.simulate.map(|s| (s.traces, s.num)),
+            Some((10_000, None))
         );
         let random = opts(&["--simulate", "--num-traces", "2^4", "--depth", "7"])
             .expect("the arguments parse")
