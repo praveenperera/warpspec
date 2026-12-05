@@ -396,30 +396,131 @@ fn action_property_holds_on_every_step_into_a_matched_state() {
 }
 
 #[test]
-fn an_error_in_a_temporal_property_stops_the_run_before_an_unknown_initial_property() {
+fn an_error_in_a_temporal_property_stops_the_run_after_initial_properties() {
     let dir = tempfile::tempdir().expect("temp dir");
-    // Eventually's atom fails to evaluate before Small's is known
+    // Small holds on Init's states, and Eventually's temporal atom then fails to evaluate
     let either = log(dir.path(), "either.jsonl", &[r#"{}"#, r#"{"x": 2}"#]);
-    let (code, v) = conform_json(TEMPORAL, &either, &[]);
-    assert_eq!(code, Some(22), "{v}");
-    assert_eq!(v["violation"]["kind"], "property evaluation error");
-    assert_eq!(v["violation"]["line"], 1);
-    assert_eq!(v["unchecked_properties"], serde_json::json!(["Eventually"]));
-    // MustBeOne fails on x = 0, so the run must not conform, whatever stopped it
-    let zero = log(dir.path(), "zero.jsonl", &[r#"{"x": 0}"#]);
-    let (code, v) = conform_json(INIT_ERROR, &zero, &[]);
-    assert_eq!(code, Some(22), "{v}");
-    assert_eq!(v["violation"]["kind"], "property evaluation error");
-    assert!(
-        v["violation"]["name"]
-            .as_str()
-            .is_some_and(|n| n.contains("temporal property")),
-        "{v}"
-    );
-    // --no-invariants checks no property, so neither error nor MustBeOne stops it
-    let (code, v) = conform_json(INIT_ERROR, &zero, &["--no-invariants"]);
-    assert_eq!(code, Some(0), "{v}");
-    assert_eq!(v["checked"]["properties"], serde_json::json!([]));
+    for backend in ["jit", "rustc"] {
+        let (code, v) = conform_json(TEMPORAL, &either, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert_eq!(
+            v["violation"]["kind"], "property evaluation error",
+            "{backend}: {v}"
+        );
+        assert!(
+            v["violation"]["name"]
+                .as_str()
+                .is_some_and(|n| n.contains("temporal property")),
+            "{backend}: {v}"
+        );
+        assert_eq!(v["violation"]["line"], 1, "{backend}: {v}");
+        assert_eq!(
+            v["unchecked_properties"],
+            serde_json::json!(["Eventually"]),
+            "{backend}: {v}"
+        );
+        // MustBeOne is evaluated before Eventually's temporal atom and fails on x = 0
+        let zero = log(dir.path(), "zero.jsonl", &[r#"{"x": 0}"#]);
+        let (code, v) = conform_json(INIT_ERROR, &zero, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert_eq!(
+            v["violation"]["kind"], "initial-state property",
+            "{backend}: {v}"
+        );
+        assert_eq!(v["violation"]["name"], "MustBeOne", "{backend}: {v}");
+        assert_eq!(v["violation"]["line"], 1, "{backend}: {v}");
+        // on x = 1, MustBeOne holds, so Eventually's temporal atom error stops the run
+        let one = log(dir.path(), "one.jsonl", &[r#"{"x": 1}"#]);
+        let (code, v) = conform_json(INIT_ERROR, &one, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert_eq!(
+            v["violation"]["kind"], "property evaluation error",
+            "{backend}: {v}"
+        );
+        assert!(
+            v["violation"]["name"]
+                .as_str()
+                .is_some_and(|n| n.contains("temporal property")),
+            "{backend}: {v}"
+        );
+        // --no-invariants checks no property, so neither error nor MustBeOne stops it
+        let (code, v) = conform_json(
+            INIT_ERROR,
+            &zero,
+            &["--no-invariants", "--cpu-backend", backend],
+        );
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(
+            v["checked"]["properties"],
+            serde_json::json!([]),
+            "{backend}: {v}"
+        );
+    }
+
+    // a temporal-only cfg with no initial-state property still stops on its state atom error
+    let temp_only_cfg = dir.path().join("TempOnly.cfg");
+    std::fs::write(&temp_only_cfg, "SPECIFICATION Spec\nPROPERTY Eventually\n").expect("write cfg");
+    let temp_only = [TEMPORAL[0], temp_only_cfg.to_str().expect("UTF-8 cfg path")];
+    let zero = log(dir.path(), "temp_only.jsonl", &[r#"{"x": 0}"#]);
+    for backend in ["jit", "rustc"] {
+        let (code, v) = conform_json(temp_only, &zero, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert_eq!(
+            v["violation"]["kind"], "property evaluation error",
+            "{backend}: {v}"
+        );
+        assert!(
+            v["violation"]["name"]
+                .as_str()
+                .is_some_and(|n| n.contains("temporal property")),
+            "{backend}: {v}"
+        );
+        let (code, v) = conform_json(
+            temp_only,
+            &zero,
+            &["--no-invariants", "--cpu-backend", backend],
+        );
+        assert_eq!(code, Some(0), "{backend}: {v}");
+    }
+
+    // initial-state properties follow cfg order on one state: P false before Q errors vs Q before P
+    let order_tla = dir.path().join("ConformInitOrder.tla");
+    std::fs::write(
+        &order_tla,
+        "---- MODULE ConformInitOrder ----\n\
+         EXTENDS Naturals, TLC\n\
+         VARIABLE x\n\
+         Init == x \\in 0..1\n\
+         Next == UNCHANGED x\n\
+         P == x # 0\n\
+         Q == IF x = 0 THEN Assert(FALSE, \"later property\") ELSE TRUE\n\
+         ====\n",
+    )
+    .expect("write tla");
+    let pq_cfg = dir.path().join("PQ.cfg");
+    std::fs::write(&pq_cfg, "INIT Init\nNEXT Next\nPROPERTIES P Q\n").expect("write pq cfg");
+    let qp_cfg = dir.path().join("QP.cfg");
+    std::fs::write(&qp_cfg, "INIT Init\nNEXT Next\nPROPERTIES Q P\n").expect("write qp cfg");
+    let tla_s = order_tla.to_str().expect("UTF-8 tla path");
+    let pq = [tla_s, pq_cfg.to_str().expect("UTF-8 pq path")];
+    let qp = [tla_s, qp_cfg.to_str().expect("UTF-8 qp path")];
+    for backend in ["jit", "rustc"] {
+        let (code, v) = conform_json(pq, &zero, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "PQ {backend}: {v}");
+        assert_eq!(
+            v["violation"]["kind"], "initial-state property",
+            "PQ {backend}: {v}"
+        );
+        assert_eq!(v["violation"]["name"], "P", "PQ {backend}: {v}");
+
+        let (code, v) = conform_json(qp, &zero, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "QP {backend}: {v}");
+        assert_eq!(
+            v["violation"]["kind"], "property evaluation error",
+            "QP {backend}: {v}"
+        );
+        assert_eq!(v["violation"]["name"], "Q", "QP {backend}: {v}");
+    }
 }
 
 #[test]

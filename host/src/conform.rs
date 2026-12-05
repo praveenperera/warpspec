@@ -133,6 +133,7 @@ struct Failed {
 /// What the run checks along the log
 struct Checks {
     invariants: bool,
+    state_atoms: bool,
     init: &'static [(&'static str, u32)],
     action: &'static [(&'static str, u32)],
 }
@@ -144,6 +145,7 @@ impl Checks {
         let props = !c.no_invariants && !args.skip_liveness && live.on;
         Self {
             invariants: !c.no_invariants,
+            state_atoms: props && (!live.init.is_empty() || live.state_atoms > 0),
             init: if props { live.init } else { &[] },
             action: if props { live.action } else { &[] },
         }
@@ -449,11 +451,12 @@ impl<P: Spec> Engine<'_, P> {
         for id in first..self.nodes.len() {
             let n = &self.nodes[id];
             match (n.via, n.parent) {
-                (Via::Init, _) if !self.checks.init.is_empty() => {
+                (Via::Init, _) if self.checks.state_atoms => {
                     state_bits.fill(0);
                     at_level(0);
                     // initial-state conjuncts are evaluated first in cfg order, stopping at an
-                    // error, so walking cfg order reports whichever fails or errs first
+                    // error, so walking cfg order reports whichever fails or errs first; a later
+                    // error in a temporal property's atom still stops the run as in TLC
                     let failed = P::live_state(&n.state, true, &mut state_bits);
                     for &(p, a) in self.checks.init {
                         if failed == a + 1 {
@@ -462,6 +465,9 @@ impl<P: Spec> Engine<'_, P> {
                         if !holds(&state_bits, a) {
                             return Ok(Some(Failed { node: id, kind: "initial-state property", name: p.to_string() }));
                         }
+                    }
+                    if failed != 0 {
+                        return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.init, failed - 1) }));
                     }
                 }
                 (Via::Slot(_), Some(parent)) if !self.checks.action.is_empty() => {
