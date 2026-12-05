@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::{ERR_TABLE_FULL, Totals, check_err};
 use crate::cset;
-use crate::generated::{Auto, FpTable, GenSink, InitStop, InvFailure, Level, NoRoom, Owed, PrunedFail, Room, Sizing, Spec, TraceArgs, WRITES_REGISTERS, Worker, chunks_of, expand_from_at, grown, human_bytes, par_over, summary, writes_registers};
+use crate::generated::{Auto, FpTable, GenSink, InitStop, InvFailure, Level, NoRoom, Owed, PrunedFail, RUNTIME_OPERATORS, Room, Sizing, Spec, TableRef, TraceArgs, WRITES_REGISTERS, Worker, chunks_of, expand_from_at, grown, human_bytes, par_over, summary, writes_registers};
 use crate::spill::cpu::Cpu;
 use crate::spill::{Counts, Engine, Expanded, Faults, Handed, Misses};
 use crate::trace::{self, PrunedChecks, Target};
@@ -176,10 +176,13 @@ fn expand_noting<P: Spec, K: GenSink<P::St>>(s: &P::St, inline: bool, deadlock: 
 
 /// A level's sink: dedups successors in the table, checks the new ones and notes failures
 struct Sink<'a, P: Spec> {
-    table: &'a FpTable,
+    table: TableRef<'a>,
     /// Probes after which an insert finds no room
     probes: u64,
     room: NoRoom,
+    /// Whether an earlier chunk already left states waiting in `pending`, so later inserts
+    /// must queue behind them instead of overtaking them in the table
+    defer: bool,
     next: Vec<P::St>,
     /// Successors the table had no room for, not yet known to be new (`NoRoom::Wait`), with
     /// where the state that generated them sits so a grown table keeps TLC's ordering
@@ -199,27 +202,58 @@ struct Sink<'a, P: Spec> {
 }
 
 impl<'a, P: Spec> Sink<'a, P> {
-    fn new(table: &'a FpTable, depth: u64, room: NoRoom) -> Self {
+    fn shared(table: &'a FpTable, depth: u64, room: NoRoom, defer: bool) -> Self {
+        Self::with_table(TableRef::Shared(table), depth, room, defer)
+    }
+
+    fn with_table(table: TableRef<'a>, depth: u64, room: NoRoom, defer: bool) -> Self {
         // the caller sets the place of each state it expands
         let at = Met::somewhere(depth - 1);
-        Self { table, probes: room.probes(table), room, next: Vec::new(), pending: Vec::new(), owed: Owed::default(), gen_all: 0, gen_in: 0, added: 0, full: false, depth, at, found: Found::default() }
+        let probes = room.probes(table.table());
+        Self { table, probes, room, defer, next: Vec::new(), pending: Vec::new(), owed: Owed::default(), gen_all: 0, gen_in: 0, added: 0, full: false, depth, at, found: Found::default() }
     }
 
     /// Adds `s` to the table and, when it is new, checks it and keeps it for the next level
     fn admit(&mut self, s: &P::St) {
+        if self.table.failed() {
+            return;
+        }
+        // once a state waits for room in `pending`, queue every later state behind it so
+        // table growth preserves exact FIFO order
+        if self.room == NoRoom::Wait && (self.defer || !self.pending.is_empty()) {
+            self.pending.push((*s, self.at));
+            return;
+        }
         let fp = P::fingerprint(s);
-        match self.table.insert_within::<P>(fp, self.probes).0 {
-            0 => {}
-            1 => self.fresh(s),
-            _ => match self.room {
-                NoRoom::Stop => self.full = true,
-                NoRoom::Wait => self.pending.push((*s, self.at)),
-                NoRoom::Owe => {
-                    if self.owed.take(s, fp) {
-                        self.fresh(s);
+        loop {
+            match self.table.table().insert_within::<P>(fp, self.probes).0 {
+                0 => return,
+                1 => {
+                    self.fresh(s);
+                    if self.table.should_proactive_grow(self.added) {
+                        let _ = self.table.try_grow::<P>(self.added, self.pending.len(), &mut self.probes, self.room);
                     }
+                    return;
                 }
-            },
+                _ => {
+                    if self.table.try_grow::<P>(self.added, self.pending.len(), &mut self.probes, self.room) {
+                        continue;
+                    }
+                    if self.table.failed() {
+                        return;
+                    }
+                    match self.room {
+                        NoRoom::Stop => self.full = true,
+                        NoRoom::Wait => self.pending.push((*s, self.at)),
+                        NoRoom::Owe => {
+                            if self.owed.take(s, fp) {
+                                self.fresh(s);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
         }
     }
 
@@ -399,11 +433,15 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
         crate::rt::set_level(tot.depth);
         crate::progress::level(tot.depth, tot.gen_all, tot.distinct, width);
         let depth = tot.depth;
-        let chunks = chunks_of(&cur);
+        let single = seed || threads == 1;
+        let chunks = if single { Vec::new() } else { chunks_of(&cur) };
         let mut part = Part::<P>::default();
         let mut from = 0;
+        let mut cursor = (0usize, 0usize);
+        let mut place = 0u64;
         loop {
-            if from == chunks.len() && !part.waiting() {
+            let done = if single { cursor.0 == cur.len() } else { from == chunks.len() };
+            if done && !part.waiting() {
                 break;
             }
 
@@ -418,6 +456,10 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                             bail!("checker error: {why} the {} memory budget at depth {} with {held} states; {WRITES_REGISTERS}, which the compact set and spilling do not, so the search stops here", human_bytes(a.ram), tot.depth);
                         }
 
+                        if P::meta().runtime.is_some() {
+                            bail!("checker error: {why} the {} memory budget at depth {} with {held} states; {RUNTIME_OPERATORS}, which the compact set and spilling do not run in TLC's order, so the search stops here", human_bytes(a.ram), tot.depth);
+                        }
+
                         // the spill tier expands on past Init, where TLC stops on the error
                         if seed && init_eval_error::<P>().is_some() {
                             bail!("checker error: {why} the {} memory budget among Init's {held} states, and Init raises an error after them, which the spill tier does not stop at; raise --auto-ram", human_bytes(a.ram));
@@ -429,7 +471,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         x["auto"]["spill_depth"] = json!(tot.depth);
                         x["auto"]["spill_states"] = json!(held);
                         found.merge(part.found);
-                        let at = chunks.get(from).copied().unwrap_or((cur.len(), 0));
+                        let at = if single { cursor } else { chunks.get(from).copied().unwrap_or((cur.len(), 0)) };
                         let acc = Counts { gen_all: part.gen_all, gen_in: part.gen_in, ..Default::default() };
                         let r = Handed::<P> { tot, seed, cur, at, next: part.next, pending: part.pending.into_iter().map(|(s, _)| s).collect(), acc, deadlock };
                         let (tot, notes) = spilled::<P>(inline, threads, table, r, a, deadlock, &mut x)?;
@@ -443,7 +485,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         grows += 1;
                         // the states that found no room go in now, as if their inserts had waited
                         std::mem::take(&mut part.owed).pay::<P>(&table)?;
-                        let mut sink = Sink::<P>::new(&table, depth + 1, room);
+                        let mut sink = Sink::<P>::shared(&table, depth + 1, room, false);
                         for (s, met) in std::mem::take(&mut part.pending) {
                             sink.at = met;
                             sink.admit(&s);
@@ -455,29 +497,60 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                 }
             }
 
-            if from == chunks.len() {
+            if done {
                 break;
             }
 
-            let level = Level { segs: &cur, chunks: &chunks };
-            let sink = || Sink::<P>::new(&table, depth + 1, room);
-            let (sinks, at) = if seed {
-                // Init's states go in on one thread, in the order Init lists them, which orders
-                // their failures
-                expand_from_at(level, from, 1, trip, sink, |sink, i, s| {
-                    sink.at = Met::at(0, i as u64);
-                    sink.emit(s);
-                })
+            if single {
+                let base_states = width + part.added + part.pending.len() as u64;
+                let t_ref = TableRef::unique::<P>(&mut table, auto, tot.distinct + part.added, base_states, tot.depth, &mut grows, &mut grow_s);
+                let mut sink = Sink::<P>::with_table(t_ref, depth + 1, room, !part.pending.is_empty());
+                let (mut g, mut j) = cursor;
+                let mut stop_now = false;
+                while g < cur.len() {
+                    let seg = &cur[g];
+                    while j < seg.len() {
+                        let s = &seg[j];
+                        if seed {
+                            sink.at = Met::at(0, place);
+                            sink.emit(s);
+                        } else {
+                            sink.at = Met::at(depth, place);
+                            let notes = expand_noting::<P, _>(s, inline, deadlock, depth, sink.at, &mut sink);
+                            sink.found.merge(notes);
+                        }
+                        j += 1;
+                        place += 1;
+                        if sink.table.failed() || sink.waiting() || sink.table.must_spill::<P>(sink.added, sink.pending.len(), sink.waiting(), &mut sink.probes, sink.room) {
+                            stop_now = true;
+                            break;
+                        }
+                    }
+                    if j == seg.len() {
+                        g += 1;
+                        j = 0;
+                    }
+                    if stop_now {
+                        break;
+                    }
+                }
+                cursor = (g, j);
+                let grow_err = sink.table.take_err();
+                part.take(sink)?;
+                grow_err?;
             } else {
-                expand_from_at(level, from, threads, trip, sink, |sink, i, s| {
+                let level = Level { segs: &cur, chunks: &chunks };
+                let defer = !part.pending.is_empty();
+                let sink = || Sink::<P>::shared(&table, depth + 1, room, defer);
+                let (sinks, at) = expand_from_at(level, from, threads, trip, sink, |sink, i, s| {
                     sink.at = Met::at(depth, i as u64);
                     let notes = expand_noting::<P, _>(s, inline, deadlock, depth, sink.at, sink);
                     sink.found.merge(notes);
-                })
-            };
-            from = at;
-            for s in sinks {
-                part.take(s)?;
+                });
+                from = at;
+                for s in sinks {
+                    part.take(s)?;
+                }
             }
         }
 

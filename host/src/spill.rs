@@ -179,9 +179,10 @@ fn orbits<P: Spec>() -> bool {
 }
 
 fn put_states<P: Spec>(out: &mut dyn Put, states: &[P::St]) -> Result<()> {
-    const PIECE: usize = 1 << 16;
-    let mut words = Vec::with_capacity(PIECE.min(states.len()) * P::W);
-    for part in states.chunks(PIECE) {
+    // cap the packing buffer at ~16 MiB so wide states (up to 512 words) stay bounded
+    let piece = ((16 << 20) / (P::W * 8).max(1)).clamp(1, 1 << 16);
+    let mut words = Vec::with_capacity(piece.min(states.len()) * P::W);
+    for part in states.chunks(piece) {
         words.clear();
         for st in part {
             words.extend_from_slice(st.as_ref());

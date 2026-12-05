@@ -253,6 +253,44 @@ fn a_view_run_stops_at_the_budget_rather_than_spill() {
 }
 
 #[test]
+fn a_printing_model_stops_at_the_budget_rather_than_spill_out_of_order() {
+    // spilling expands a batch before checking its new states' invariants, which would print
+    // Next's PrintT calls ahead of Inv's PrintT calls; both plain and --continue auto-spill
+    // must stop at the budget instead
+    let dir = target().join("print-spill");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("spill dir");
+    let spill = dir.to_str().expect("utf-8");
+    for mode in [&[][..], &["--continue"]] {
+        let mut args = vec![
+            "--threads",
+            "1",
+            "--auto-start",
+            "16",
+            "--auto-ram",
+            "128",
+            "--auto-spill-dir",
+            spill,
+        ];
+        args.extend_from_slice(mode);
+        let out = runner_bfs_output("cli/tests/specs/SpillPrint.tla", &args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{mode:?}: {stderr}");
+        assert!(
+            stderr.contains("the 128 B memory budget")
+                && stderr.contains("Print or PrintT")
+                && stderr.contains("so the search stops here"),
+            "{mode:?}: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&dir).expect("spill dir").count(),
+            0,
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
 fn a_full_table_checks_a_register_writers_successor_as_next_generates_it() {
     // Init's state and successors 1 to 15 fill 16 slots, so x = 16 finds no room, and x = 17
     // sets the register Inv reads on x = 16: TLC finds Inv false there, as a checked run must,
@@ -1870,6 +1908,50 @@ fn a_view_shared_by_a_violating_state_passes_as_tlc_or_keeps_the_violation() {
                         Some(t) => {
                             let x = t.last().expect("a step")["vars"]["x"].as_u64();
                             assert!(x.is_some_and(|x| x > 1), "{backend}: {v}");
+                        }
+                        None => assert!(
+                            v["notes"].as_array().expect("notes").iter().any(|n| n
+                                .as_str()
+                                .is_some_and(
+                                    |n| n.contains("kept another state for one of the cfg's views")
+                                )),
+                            "{backend}: {v}"
+                        ),
+                    }
+                }
+                code => panic!("{backend}: exit {code:?}: {v}"),
+            }
+        }
+    }
+}
+
+/// Two distinct frontier states at depth 1 (x = 1 and x = 2) both transition to depth-2
+/// states sharing one view (cli/tests/specs/ViewSharedFrontier.tla): TLC with one worker
+/// expands x = 1 first, keeps (1, 1) for the shared view, and passes with 3 distinct states
+/// of 4 generated at depth 2. On the GPU separate threads expand x = 1 and x = 2 concurrently
+/// and race to insert the shared view: whichever wins either passes as TLC or reports Inv
+/// violated in a real behavior
+#[test]
+fn two_frontier_states_with_a_shared_view_pass_as_tlc_or_keep_the_violation() {
+    let tla = "cli/tests/specs/ViewSharedFrontier.tla";
+    let cfg = "cli/tests/specs/ViewSharedFrontier.cfg";
+    for (backend, flags) in view_backends() {
+        let runs = if backend == "metal" { 8 } else { 1 };
+        for _ in 0..runs {
+            let out = run(&[&["check", tla, cfg, "--json"][..], &flags].concat());
+            let v = json(&out);
+            match out.status.code() {
+                Some(0) => assert_eq!(counts(&v), (3, 4, 2), "{backend}: {v}"),
+                Some(12) if backend == "metal" => {
+                    assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+                    match v["trace"].as_array() {
+                        Some(t) => {
+                            let last = &t.last().expect("a step")["vars"];
+                            assert_eq!(
+                                (last["x"].as_u64(), last["y"].as_u64()),
+                                (Some(2), Some(1)),
+                                "{backend}: {v}"
+                            );
                         }
                         None => assert!(
                             v["notes"].as_array().expect("notes").iter().any(|n| n
@@ -10396,6 +10478,54 @@ fn a_model_past_64_words_runs_on_every_backend_as_tlc() {
                 .collect();
             let n = |a: i64, b: i64| (serde_json::json!(a), serde_json::json!(b));
             assert_eq!(ends, vec![n(0, 0), n(1, 0), n(2, 0), n(2, 1)], "{rustc}");
+        }
+    }
+}
+
+/// A 512-word model runs in `--compact` and `--compact --spill` without reserving gigabytes
+/// for a tiny level's candidate buffer, matching TLC's 9 distinct, 13 generated, depth 5
+#[test]
+fn a_512_word_model_runs_in_compact_and_spill_modes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = spill.to_str().expect("utf-8");
+    for backend in ["jit", "rustc"] {
+        for mode in [
+            &["--compact", "16", "--slots", "128"][..],
+            &[
+                "--compact",
+                "16",
+                "--slots",
+                "128",
+                "--spill",
+                spill,
+                "--spill-ram",
+                "64M",
+            ],
+        ] {
+            let _ = std::fs::remove_dir_all(spill);
+            let args = [
+                &[
+                    "check",
+                    "cli/tests/specs/WideMax.tla",
+                    "cli/tests/specs/WideMaxOk.cfg",
+                    "--int-bits",
+                    "32",
+                    "--cpu",
+                    "--cpu-backend",
+                    backend,
+                    "--threads",
+                    "1",
+                    "--json",
+                ][..],
+                mode,
+            ]
+            .concat();
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{backend} {mode:?}: {v}");
+            assert_eq!(v["cpu_backend"], backend, "{backend} {mode:?}: {v}");
+            assert_eq!(counts(&v), (9, 13, 5), "{backend} {mode:?}: {v}");
         }
     }
 }
