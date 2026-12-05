@@ -81,7 +81,7 @@ pub enum Aliased {
 /// evaluating which arm of an `IF` it takes, as a function constructor's body gives each of
 /// the function's values
 #[derive(Debug, Clone, PartialEq)]
-enum Hint {
+pub(crate) enum Hint {
     /// A record constructor's fields, in the order written
     Rec(Vec<(String, Hint)>),
     /// A tuple constructor's items
@@ -139,7 +139,7 @@ fn order(v: Val, h: &Hint) -> Val {
 /// A value with the field order of the record constructors that built it, which TLC prints,
 /// where a [`CV`]'s record fields are sorted
 #[derive(Debug, Clone, PartialEq)]
-enum Shaped {
+pub(crate) enum Shaped {
     /// A record constructor's fields, in the order written
     Rec(Vec<(String, Shaped)>),
     /// A tuple constructor's items
@@ -161,6 +161,16 @@ impl Shaped {
             value,
             hint: Hint::None,
             fun: false,
+        }
+    }
+
+    fn to_hint(&self) -> Hint {
+        match self {
+            Shaped::Rec(fs) => {
+                Hint::Rec(fs.iter().map(|(n, v)| (n.clone(), v.to_hint())).collect())
+            }
+            Shaped::Tup(xs) => Hint::Tup(xs.iter().map(Shaped::to_hint).collect()),
+            Shaped::Val { hint, .. } => hint.clone(),
         }
     }
 
@@ -313,7 +323,7 @@ impl<'a> Alias<'a> {
             assigns: consts(next),
             ..Default::default()
         };
-        let v = match self.shaped(g, &mut cx, &None, &def.body, 0) {
+        let v = match shaped(g, &mut cx, &None, &def.body, 0, false) {
             Ok(v) => v,
             Err(m) => {
                 return match m.strip_prefix(EVAL_ERROR) {
@@ -398,110 +408,216 @@ impl<'a> Alias<'a> {
         out
     }
 
-    /// `e`'s value, following the record and tuple constructors, IF and CASE arms, LETs,
-    /// definitions, calls and field selections TLC builds it through, so each record keeps
-    /// the field order its constructor writes; anything else is staged as a value
-    fn shaped(&self, g: &Gen<'a>, cx: &mut Cx, env: &Env<'a>, e: &'a Ast, depth: u32) -> R<Shaped> {
-        let leaf = |cx: &mut Cx| -> R<CV> {
-            fold(g.ev(cx, env, e)?).ok_or_else(|| {
-                "its value depends on more than the state's variables and their successors"
-                    .to_string()
-            })
-        };
-        if depth > MAX_SHAPE_DEPTH {
-            return leaf(cx).map(Shaped::plain);
-        }
-        let d = depth + 1;
-        match e {
-            Ast::Record(fs) => {
-                let mut out = Vec::new();
-                for (n, x) in fs {
-                    out.push((n.clone(), self.shaped(g, cx, env, x, d)?));
-                }
-                Ok(Shaped::Rec(out))
-            }
-            Ast::Tuple(xs) => {
-                let mut out = Vec::new();
-                for x in xs {
-                    out.push(self.shaped(g, cx, env, x, d)?);
-                }
-                Ok(Shaped::Tup(out))
-            }
-            Ast::FuncCons(bounds, body) => Ok(Shaped::Val {
-                value: leaf(cx)?,
-                hint: Hint::Elems(Box::new(hint(g, env, body, d))),
-                fun: matches!(&bounds[..], [b] if !is_interval(g, env, b, d)),
-            }),
-            Ast::Field(r, f) => match self.shaped(g, cx, env, r, d)?.field(f) {
-                Some(v) => Ok(v),
-                // TLC's error for a field the value lacks
-                None => leaf(cx).map(Shaped::plain),
-            },
-            Ast::If(c, a, b) => match g.ev(cx, env, c)? {
-                V::C(CV::Bool(true)) => self.shaped(g, cx, env, a, d),
-                V::C(CV::Bool(false)) => self.shaped(g, cx, env, b, d),
-                _ => leaf(cx).map(Shaped::plain),
-            },
-            // TLC takes the first arm whose condition holds
-            Ast::Case(arms, other) => {
-                for (c, x) in arms {
-                    match g.ev(cx, env, c)? {
-                        V::C(CV::Bool(true)) => return self.shaped(g, cx, env, x, d),
-                        V::C(CV::Bool(false)) => {}
-                        _ => return leaf(cx).map(Shaped::plain),
-                    }
-                }
-                match other {
-                    Some(o) => self.shaped(g, cx, env, o, d),
-                    None => Err(eval_error(
-                        "Attempted to evaluate a CASE with no conditions true.".into(),
-                    )),
-                }
-            }
-            Ast::Let(defs, body) => {
-                let env2 = g.bind_let(env, defs);
-                self.shaped(g, cx, &env2, body, d)
-            }
-            Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(a, e2)) => {
-                    let (a, e2) = (*a, e2.clone());
-                    self.shaped(g, cx, &e2, a, d)
-                }
-                Some(_) => leaf(cx).map(Shaped::plain),
-                None => match global_body(g, n) {
-                    Some(body) => self.shaped(g, cx, &None, body, d),
-                    None => leaf(cx).map(Shaped::plain),
-                },
-            },
-            // TLC's own message, where the stager raises a check
-            Ast::Apply(n, args) if n == "Assert" && args.len() == 2 && lookup(env, n).is_none() => {
-                match g.ev(cx, env, &args[0])? {
-                    V::C(CV::Bool(false)) => {
-                        let out = fold(g.ev(cx, env, &args[1])?)
-                            .map_or_else(String::new, |m| value(&m).to_tla());
-                        Err(eval_error(format!(
-                            "The first argument of Assert evaluated to FALSE; the second argument was:\n{out}"
-                        )))
-                    }
-                    _ => leaf(cx).map(Shaped::plain),
-                }
-            }
-            // a recursive operator is staged as a value, as the stager calls it by value
-            Ast::Apply(n, args) if !g.is_recursive_name(env, n) => {
-                match g.user_call(env, n, args)? {
-                    Some((body, e2)) => self.shaped(g, cx, &e2, body, d),
-                    None => leaf(cx).map(Shaped::plain),
-                }
-            }
-            _ => leaf(cx).map(Shaped::plain),
-        }
-    }
-
     fn refusal(&self, why: &str) -> String {
         format!(
             "ALIAS {} cannot be evaluated: {why}; rewrite the ALIAS, or remove it from the cfg to print the state's variables",
             self.name
         )
+    }
+}
+
+/// What the startup pass did with one `startup` definition it evaluated
+#[derive(Debug, Clone)]
+pub(crate) enum StartupDef {
+    /// Its value, cached as TLC caches a constant definition, with its record field order
+    Cached(Shaped),
+    /// Its evaluation failed or was not constant, so TLC computes it again at each use
+    Lazy,
+}
+
+/// Evaluates startup definition `n` once and records what came of it in
+/// [`Gen::startup_done`], so neither `ALIAS` nor the rest of the startup pass evaluates an
+/// effectful body again. None when `n` is not one the pass evaluates this way (a constant,
+/// a variable, a substituted name, an operator, or one already cached)
+fn eval_one_startup(g: &Gen<'_>, n: &str) -> Option<R<Shaped>> {
+    if g.memo.borrow().contains_key(n)
+        || g.startup_done.borrow().contains_key(n)
+        || g.subst.contains_key(n)
+        || g.consts.contains_key(n)
+        || g.vars.iter().any(|v| v == n)
+    {
+        return None;
+    }
+    let d = g.defs.get(n).copied()?;
+    if !d.params.is_empty() {
+        return None;
+    }
+    let mut cx = Cx::default();
+    let before = g.state_reads.get();
+    let raised = (cx.raised, cx.unlogged);
+    g.builtins.enter(crate::const_eval::FrameKind::Def, n);
+    let was = g.builtins.redraw(g.subst.values().any(|r| r == n));
+    let v = g.nested(n, || shaped(g, &mut cx, &None, &d.body, 0, true));
+    g.builtins.redraw(was);
+    let constant = v.is_ok()
+        && g.state_reads.get() == before
+        && (cx.raised, cx.unlogged) == raised
+        && cx.checks.is_empty();
+    let done = match (g.builtins.leave(constant, n), &v) {
+        (Ok(left), Ok(s)) if constant && left.memoize => {
+            g.memo.borrow_mut().insert(n.to_string(), s.cv());
+            StartupDef::Cached(s.clone())
+        }
+        _ => StartupDef::Lazy,
+    };
+    g.startup_done.borrow_mut().insert(n.to_string(), done);
+    Some(v)
+}
+
+/// Evaluates `g.startup` definitions once, capturing both their memoized values and record
+/// field shapes for `ALIAS`
+pub(crate) fn eval_startup(g: &Gen<'_>) {
+    for n in &g.startup {
+        let _ = eval_one_startup(g, n);
+    }
+}
+
+/// `e`'s value, following the record and tuple constructors, IF and CASE arms, LETs,
+/// definitions, calls and field selections TLC builds it through, so each record keeps
+/// the field order its constructor writes; anything else is staged as a value
+fn shaped<'a>(
+    g: &Gen<'a>,
+    cx: &mut Cx,
+    env: &Env<'a>,
+    e: &'a Ast,
+    depth: u32,
+    in_startup: bool,
+) -> R<Shaped> {
+    // `e`'s value, reusing the values `known` holds for the parts this call has already
+    // evaluated, so an effectful condition or argument runs once
+    let leaf_after = |cx: &mut Cx, known: Vec<(&'a Ast, V)>| -> R<CV> {
+        fold(g.with_known(known, || g.ev(cx, env, e))?).ok_or_else(|| {
+            "its value depends on more than the state's variables and their successors".to_string()
+        })
+    };
+    let leaf = |cx: &mut Cx| leaf_after(cx, Vec::new());
+    if depth > MAX_SHAPE_DEPTH {
+        return leaf(cx).map(Shaped::plain);
+    }
+    let d = depth + 1;
+    match e {
+        Ast::Record(fs) => {
+            let mut out = Vec::new();
+            for (n, x) in fs {
+                out.push((n.clone(), shaped(g, cx, env, x, d, in_startup)?));
+            }
+            Ok(Shaped::Rec(out))
+        }
+        Ast::Tuple(xs) => {
+            let mut out = Vec::new();
+            for x in xs {
+                out.push(shaped(g, cx, env, x, d, in_startup)?);
+            }
+            Ok(Shaped::Tup(out))
+        }
+        Ast::FuncCons(bounds, body) => Ok(Shaped::Val {
+            value: leaf(cx)?,
+            hint: Hint::Elems(Box::new(hint(g, env, body, d))),
+            fun: matches!(&bounds[..], [b] if !is_interval(g, env, b, d)),
+        }),
+        Ast::Field(r, f) => {
+            let rec = shaped(g, cx, env, r, d, in_startup)?;
+            match rec.field(f) {
+                Some(v) => Ok(v),
+                // TLC's error for a field the value lacks
+                None => leaf_after(cx, vec![(&**r, V::C(rec.cv()))]).map(Shaped::plain),
+            }
+        }
+        Ast::If(c, a, b) => match g.ev(cx, env, c)? {
+            V::C(CV::Bool(true)) => shaped(g, cx, env, a, d, in_startup),
+            V::C(CV::Bool(false)) => shaped(g, cx, env, b, d, in_startup),
+            cv => leaf_after(cx, vec![(&**c, cv)]).map(Shaped::plain),
+        },
+        // TLC takes the first arm whose condition holds
+        Ast::Case(arms, other) => {
+            let mut known = Vec::new();
+            for (c, x) in arms {
+                match g.ev(cx, env, c)? {
+                    V::C(CV::Bool(true)) => return shaped(g, cx, env, x, d, in_startup),
+                    V::C(CV::Bool(false)) => known.push((c, V::C(CV::Bool(false)))),
+                    cv => {
+                        known.push((c, cv));
+                        return leaf_after(cx, known).map(Shaped::plain);
+                    }
+                }
+            }
+            match other {
+                Some(o) => shaped(g, cx, env, o, d, in_startup),
+                None => Err(eval_error(
+                    "Attempted to evaluate a CASE with no conditions true.".into(),
+                )),
+            }
+        }
+        Ast::Let(defs, body) => {
+            let env2 = g.bind_let(env, defs);
+            shaped(g, cx, &env2, body, d, in_startup)
+        }
+        Ast::Ident(n) => match lookup(env, n) {
+            Some(Bind::Lazy(a, e2)) => {
+                let (a, e2) = (*a, e2.clone());
+                shaped(g, cx, &e2, a, d, in_startup)
+            }
+            Some(_) => leaf(cx).map(Shaped::plain),
+            // a definition TLC computed once at startup keeps both its cached value and its
+            // record field order without re-evaluating its body, except while computing a
+            // cfg-substituted definition that redraws what its dependencies drew
+            None if g.startup.iter().any(|s| s == n) => {
+                if in_startup
+                    && g.builtins.redrawing()
+                    && (g.builtins.drew(n) || g.builtins.draws_via(n))
+                    && let Some(def) = g.defs.get(n).copied()
+                    && def.params.is_empty()
+                {
+                    let name = g.builtins.redraw_name(n);
+                    g.builtins.enter(crate::const_eval::FrameKind::Def, &name);
+                    let v = shaped(g, cx, &None, &def.body, d, true);
+                    g.builtins.leave(v.is_ok(), &name)?;
+                    return v;
+                }
+                // one the pass reaches first through this use is evaluated here, once
+                let first = if in_startup {
+                    eval_one_startup(g, n)
+                } else {
+                    None
+                };
+                let done = g.startup_done.borrow().get(n).cloned();
+                match (done, first) {
+                    (Some(StartupDef::Cached(s)), _) => {
+                        g.builtins.read_def(n);
+                        Ok(s)
+                    }
+                    (_, Some(Err(m))) => Err(m),
+                    // computed at its use, as TLC computes a definition it could not cache;
+                    // one just evaluated without caching raised checks this use must raise too
+                    _ => leaf(cx).map(Shaped::plain),
+                }
+            }
+            None => match global_body(g, n) {
+                Some(body) => shaped(g, cx, &None, body, d, in_startup),
+                None => leaf(cx).map(Shaped::plain),
+            },
+        },
+        // TLC's own message, where the stager raises a check
+        Ast::Apply(n, args) if n == "Assert" && args.len() == 2 && lookup(env, n).is_none() => {
+            match g.ev(cx, env, &args[0])? {
+                V::C(CV::Bool(false)) => {
+                    let out = fold(g.ev(cx, env, &args[1])?)
+                        .map_or_else(String::new, |m| value(&m).to_tla());
+                    Err(eval_error(format!(
+                        "The first argument of Assert evaluated to FALSE; the second argument was:\n{out}"
+                    )))
+                }
+                // the Assert holds, or the stager raises its check, from the value just
+                // computed rather than by running the argument's prints and writes again
+                c => leaf_after(cx, vec![(&args[0], c)]).map(Shaped::plain),
+            }
+        }
+        // a recursive operator is staged as a value, as the stager calls it by value
+        Ast::Apply(n, args) if !g.is_recursive_name(env, n) => match g.user_call(env, n, args)? {
+            Some((body, e2)) => shaped(g, cx, &e2, body, d, in_startup),
+            None => leaf(cx).map(Shaped::plain),
+        },
+        _ => leaf(cx).map(Shaped::plain),
     }
 }
 
@@ -538,6 +654,10 @@ fn hint<'a>(g: &Gen<'a>, env: &Env<'a>, e: &'a Ast, depth: u32) -> Hint {
         Ast::Ident(n) => match lookup(env, n) {
             Some(Bind::Lazy(a, e2)) => hint(g, e2, a, d),
             Some(_) => Hint::None,
+            None if g.startup.iter().any(|s| s == n) => match g.startup_done.borrow().get(n) {
+                Some(StartupDef::Cached(s)) => s.to_hint(),
+                _ => Hint::None,
+            },
             None => global_body(g, n).map_or(Hint::None, |b| hint(g, &None, b, d)),
         },
         Ast::Apply(n, args) if !g.is_recursive_name(env, n) => match g.user_call(env, n, args) {

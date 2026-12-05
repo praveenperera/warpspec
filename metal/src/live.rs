@@ -25,6 +25,7 @@ use warpspec_trace::Lasso;
 use crate::bfs::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, Totals};
 use crate::runtime::{Arg, Batch, Buffer, Gpu, Kernel};
 use crate::{Check, LiveMeta, Model, Stop};
+use warpspec_lir::meta::InitList;
 
 /// More states than the recording holds
 pub const ERR_STATES_FULL: u64 = 64;
@@ -940,29 +941,59 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
     run.rec_dispatch(&mut b, seed, &args, Some(&run.init_err));
     run.finish(b)?;
     let c = run.ctl();
+    tot.distinct = u64::from(c[R_STATES]);
+    // SAFETY: nothing is queued
+    let init_err = unsafe { run.init_err.slice::<u32>(run.n_init as usize) };
+    let g = run.graph_states();
+    // the first initial state, in Init's order, whose property's state-predicate conjunct
+    // fails or raises an evaluation error, as TLC checks them before it explores any: a state's
+    // error stops it no sooner than an earlier state's false conjunct
+    let property_fails = || -> Option<Verdict> {
+        if live.init.is_empty() {
+            return None;
+        }
+        (0..run.n_init).find_map(|s| {
+            let e = init_err[s as usize];
+            for (name, a) in &live.init {
+                if e != 0 && *a + 1 == e {
+                    return Some(atom(0, e));
+                }
+                if !g.state_bit(s, *a) {
+                    return Some(Verdict::PropertyViolated {
+                        kind: PropertyKind::Initial,
+                        property: name.clone(),
+                        behavior: Vec::new(),
+                    });
+                }
+            }
+            None
+        })
+    };
+    // TLC checks each initial state's invariants and then its properties before the next
+    // state's, so where the generator found a property failing on a state before any fails an
+    // invariant, that property is TLC's verdict. This pass checks no pruned initial state, which
+    // keeps such a model off it, so the first failing property is on a kept one
+    match meta.init_property_first {
+        Some(InitList::Kept) => {
+            if let Some(v) = property_fails() {
+                return Ok(Some(v));
+            }
+        }
+        Some(InitList::Pruned) => bail!(
+            "checker error: a PROPERTY fails first on an initial state the CONSTRAINT prunes, which this liveness pass does not check"
+        ),
+        None => {}
+    }
     // an invariant's failure comes before an atom's, as TLC checks invariants first
     if let Some(v) = stop(&c)? {
         return Ok(Some(v));
     }
-    tot.distinct = u64::from(c[R_STATES]);
-    // SAFETY: nothing is queued
-    let init_err = unsafe { run.init_err.slice::<u32>(run.n_init as usize) };
+    if let Some(v) = property_fails() {
+        return Ok(Some(v));
+    }
+    // TLC evaluates the other atoms on the initial states once their properties hold
     if let Some(&e) = init_err.iter().find(|&&e| e != 0) {
         return Ok(Some(atom(0, e)));
-    }
-    // TLC checks a property's state-predicate conjuncts on the initial states, in their order,
-    // before it explores any
-    {
-        let g = run.graph_states();
-        for s in 0..run.n_init {
-            if let Some((name, _)) = live.init.iter().find(|(_, a)| !g.state_bit(s, *a)) {
-                return Ok(Some(Verdict::PropertyViolated {
-                    kind: PropertyKind::Initial,
-                    property: name.clone(),
-                    behavior: Vec::new(),
-                }));
-            }
-        }
     }
 
     let (mut lo, mut hi) = (0u32, c[R_STATES]);

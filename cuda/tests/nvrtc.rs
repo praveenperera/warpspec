@@ -100,6 +100,7 @@ fn toy() -> Model {
             liveness: None,
             runtime: None,
             pruned: Default::default(),
+            init_property_first: None,
             symmetry: false,
             int_bits: 64,
         },

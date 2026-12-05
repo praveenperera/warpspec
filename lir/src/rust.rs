@@ -111,6 +111,16 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         one_worker: m.consts.contains_key("RT_ONE_WORKER") && m.int_const("RT_ONE_WORKER")? != 0,
         optimized: false,
         init_error: m.init_error.clone(),
+        init_constraint_error: m.init_constraint_error.clone(),
+        // a model with none, or from an older generator, leaves the constant out
+        init_property_first: if m.consts.contains_key("INIT_PROPERTY_FIRST") {
+            let code = u32_of("INIT_PROPERTY_FIRST")?;
+            crate::meta::InitList::of(code).map_err(|_| {
+                format!("INIT_PROPERTY_FIRST is {code}, which names no list of Init's states")
+            })?
+        } else {
+            None
+        },
     };
     // the atoms only the liveness pass reads: outside the subset, they are left out with the
     // reason, so the safety search still lowers
@@ -564,6 +574,8 @@ struct ModuleCx {
     invariant_names: Vec<String>,
     /// `INIT_EVAL_ERROR`, which a model from an older generator leaves out
     init_error: String,
+    /// `INIT_CONSTRAINT_ERROR`, which a model from an older generator leaves out
+    init_constraint_error: String,
     /// The `live` module when the PROPERTIES need the liveness pass, or why it is outside the
     /// subset
     live: Option<R<LiveCode>>,
@@ -962,6 +974,16 @@ impl ModuleCx {
                     return Err("INIT_EVAL_ERROR is not a string".into());
                 };
                 self.init_error = s.value();
+                return Ok(());
+            }
+            "INIT_CONSTRAINT_ERROR" => {
+                let SynExpr::Lit(syn::ExprLit {
+                    lit: Lit::Str(s), ..
+                }) = &*c.expr
+                else {
+                    return Err("INIT_CONSTRAINT_ERROR is not a string".into());
+                };
+                self.init_constraint_error = s.value();
                 return Ok(());
             }
             "INVARIANT_NAMES" | "VAR_NAMES" | "SLOT_NAMES" => {

@@ -13,7 +13,6 @@
 //! wider one's search. A wider layout encodes every state the narrower one did, so the rerun
 //! explores the same states up to the overflow and goes on past it
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::generator::{GenFlags, Ints};
@@ -35,41 +34,8 @@ const FIRST_SEQ_WORDS: u32 = 4;
 /// and the cap room)
 pub const MAX_WIDENINGS: usize = (MAX_INT_BITS.ilog2() + MAX_SEQ_WORDS.ilog2() + 1) as usize;
 
-/// What the generator's `site:` lines say a site's check stops on
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SiteKind {
-    /// An integer past the range its encoding holds
-    Int,
-    /// A sequence longer than its encoding holds
-    SeqLen,
-    /// A value no wider layout holds, such as one outside a finite universe
-    Value,
-    /// A sequence past the widest one the generator packs, whatever the flags
-    Limit,
-    /// A sequence cut short in a successor the CONSTRAINT prunes, at the capacity the
-    /// CONSTRAINT's cap gives it, which `--seq-cap-room` widens by the one element TLC reads
-    Cut,
-}
-
-/// One overflow site of a generated model, as the generator's `site:` line lists it
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Site {
-    /// The value `build` leaves in the successor's first word, from 1
-    pub id: u64,
-    pub kind: SiteKind,
-    /// The variable being stored, or the operator whose result leaves the encoding
-    pub at: String,
-    /// What the encoding holds there, such as `at most 31`
-    pub detail: String,
-}
-
-impl Site {
-    /// The site from one `site:` line's JSON
-    pub fn parse(line: &str) -> Result<Self, String> {
-        serde_json::from_str(line).map_err(|e| format!("a site line `{line}`: {e}"))
-    }
-}
+/// The generator's overflow site table, from its `--meta-out` record
+pub use warpspec_trace::gen_meta::{Site, SiteKind};
 
 /// Why a successor's evaluation stopped the run, as far as the run names it
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,7 +142,7 @@ impl Cause {
                 ),
             },
             Cause::Unknown => "the run did not name the value that left the encoding".into(),
-            Cause::SameLevel => "a successor left the encoding in the level where an invariant failed, and may fail an invariant TLC checks first".into(),
+            Cause::SameLevel => "a successor in the level where an invariant failed left the encoding or raised an error, which TLC may meet before that invariant".into(),
         }
     }
 }
@@ -538,8 +504,10 @@ mod tests {
 
     #[test]
     fn a_site_resolves_against_the_table() {
-        let table =
-            [Site::parse(r#"{"id":2,"kind":"int","at":"x","detail":"at most 31"}"#).unwrap()];
+        let table = [serde_json::from_str::<Site>(
+            r#"{"id":2,"kind":"int","at":"x","detail":"at most 31"}"#,
+        )
+        .unwrap()];
         let next = |site| {
             Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
                 action: Some("Next".into()),

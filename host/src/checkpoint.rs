@@ -1084,4 +1084,21 @@ mod tests {
         let raised = src.replace("pub const INIT_EVAL_ERROR: &str = \"\";", "pub const INIT_EVAL_ERROR: &str = \"boom\";");
         assert_ne!(source_hash(raised.as_bytes()), source_hash(src.as_bytes()), "INIT_EVAL_ERROR");
     }
+
+    /// The generator emits a CONSTRAINT's Init error and the initial PROPERTY's lead only for
+    /// a model that has them, so every other model keeps the identity it had before them and
+    /// its checkpoints resume, while a model with one is a model of its own
+    #[test]
+    fn init_order_constants_count_only_where_emitted() {
+        let src = include_str!("../../model/gen/trace_diehard.rs");
+        for name in ["INIT_CONSTRAINT_ERROR", "INIT_PROPERTY_FIRST"] {
+            assert!(!src.contains(name), "{name} is left out where unset");
+        }
+        let anchor = "pub const VIEW: bool = false;";
+        for line in ["pub const INIT_CONSTRAINT_ERROR: &str = \"boom\";", "pub const INIT_PROPERTY_FIRST: u32 = 1;"] {
+            let with = src.replacen(anchor, &format!("{line}\n{anchor}"), 1);
+            assert_ne!(with, src, "{line}");
+            assert_ne!(source_hash(with.as_bytes()), source_hash(src.as_bytes()), "{line}");
+        }
+    }
 }

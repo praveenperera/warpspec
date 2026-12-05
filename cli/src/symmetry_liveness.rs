@@ -10,7 +10,6 @@
 //! search order, which a check over the orbits does not reproduce, so such a model is checked
 //! over every state whatever was asked. [`SymmetryRun`] is what a check settles on
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// How the liveness pass decides temporal PROPERTIES under a SYMMETRY
@@ -80,29 +79,9 @@ impl SymmetryRequest {
     }
 }
 
-/// The temporal checks of a model whose cfg has a SYMMETRY, as the generator reports them on
-/// its `symmetry-liveness:` line
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnderSymmetry {
-    /// The PROPERTIES with a check that needs a tableau, in the cfg's order
-    pub tableau: Vec<String>,
-}
-
-impl UnderSymmetry {
-    /// The generator's `symmetry-liveness: tableau-free` or `symmetry-liveness: tableau P Q`,
-    /// or None for any other line
-    pub fn parse(line: &str) -> Option<Self> {
-        let rest = line.strip_prefix("symmetry-liveness: ")?.trim();
-        if rest == "tableau-free" {
-            return Some(Self {
-                tableau: Vec::new(),
-            });
-        }
-        let names = rest.strip_prefix("tableau ")?;
-        let tableau: Vec<String> = names.split_whitespace().map(str::to_string).collect();
-        (!tableau.is_empty()).then_some(Self { tableau })
-    }
-}
+/// The temporal checks of a model whose cfg has a SYMMETRY, from the generator's
+/// `--meta-out` record
+pub use warpspec_trace::gen_meta::UnderSymmetry;
 
 /// How a check whose liveness pass meets temporal PROPERTIES under a SYMMETRY decides them
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -259,18 +238,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generator_lines_parse_and_settle_the_mode() {
-        assert_eq!(
-            UnderSymmetry::parse("symmetry-liveness: tableau-free"),
-            Some(UnderSymmetry {
-                tableau: Vec::new()
-            })
-        );
-        let tableau = UnderSymmetry::parse("symmetry-liveness: tableau Live Done").unwrap();
-        assert_eq!(tableau.tableau, ["Live", "Done"]);
-        assert_eq!(UnderSymmetry::parse("symmetry-liveness: tableau"), None);
-        assert_eq!(UnderSymmetry::parse("note: symmetry-liveness: x"), None);
-
+    fn the_generator_record_settles_the_mode() {
+        let tableau = UnderSymmetry {
+            tableau: vec!["Live".into(), "Done".into()],
+        };
         let free = UnderSymmetry {
             tableau: Vec::new(),
         };

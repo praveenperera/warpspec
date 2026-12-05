@@ -98,12 +98,11 @@ pub unsafe fn store(p: *mut u64, s: &State) {
 }
 
 /// Init's states that satisfy the CONSTRAINT
-pub const INIT: [State; 2] = [
+pub const INIT: [State; 1] = [
     [0x0],
-    [0x1],
 ];
 /// Init's states as TLC counts them generated, before the CONSTRAINT
-pub const INIT_GENERATED: u64 = 2;
+pub const INIT_GENERATED: u64 = 1;
 /// Whether TLC stops with an error evaluating the VIEW of the initial state after the last of
 /// `INIT`, once `INIT` is checked
 pub const INIT_ERROR: bool = false;

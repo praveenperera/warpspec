@@ -112,6 +112,9 @@ pub const INIT_EVAL_ERROR: &str = "";
 /// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several
 pub const VIEW: bool = false;
 
+/// Which list holds the first initial state whose PROPERTY conjunct fails, where that comes
+/// before every invariant failure among them: 1 `INIT`, 2 `INIT_PRUNED`
+pub const INIT_PROPERTY_FIRST: u32 = 1;
 /// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one
 /// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`
 pub const INIT_PRUNED: &[u32] = &[];

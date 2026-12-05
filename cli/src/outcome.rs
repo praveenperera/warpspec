@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use warpspec_trace::gen_meta::{GenFailure, GenMeta};
 
 /// The search's totals, as TLC reports them
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -723,45 +724,30 @@ impl EyreReport {
     }
 }
 
-/// The generator's exit code for a spec SANY rejects, TLC's
-pub const GEN_SPEC_REJECTED: i32 = 150;
-/// The generator's exit code for a cfg TLC rejects, TLC's
-pub const GEN_CONFIG_REJECTED: i32 = 151;
-/// The generator's exit code for a numeral outside TLC's integers under `--tlc-ints`, TLC's
-pub const GEN_TOO_BIG: i32 = 255;
-/// How the generator words that rejection (`Rejected::TooBig` in gen/src/main.rs)
-const TOO_BIG: &str = "TLC can't handle a number this big";
-/// The generator's exit code for an Init whose evaluation raises an error, TLC's
-pub const GEN_INIT_ERROR: i32 = 75;
-
-/// The verdict of a failed generator run that exited with `status`
-pub fn parse_generator_failure(stderr: &str, status: Option<i32>) -> Verdict {
-    let report = EyreReport::parse(stderr);
-    let msg = report.message();
-    match status {
-        Some(GEN_SPEC_REJECTED) => return Stop::new(StopKind::Spec, msg).into(),
-        Some(GEN_CONFIG_REJECTED) => return Stop::new(StopKind::Config, msg).into(),
-        Some(GEN_TOO_BIG) => {
-            if let Some(rest) = msg.strip_prefix(TOO_BIG) {
-                let (in_cfg, numeral) = match rest.strip_prefix(" in the cfg: ") {
-                    Some(n) => (true, n),
-                    None => (false, rest.trim_start_matches(": ")),
-                };
-                return Verdict::Error(EvalError::NumberTooBig {
-                    numeral: numeral.trim().to_string(),
-                    in_cfg,
-                });
+/// The verdict of a failed generator run that exited with `status`, from the failure its
+/// `--meta-out` record names. Only a run that crashed names none, so its stderr's tail is the
+/// message, as display text
+pub fn generator_failure(meta: &GenMeta, stderr: &[u8], status: Option<i32>) -> Verdict {
+    let msg = match &meta.failure {
+        Some(GenFailure::Spec(m)) => return Stop::new(StopKind::Spec, m.clone()).into(),
+        Some(GenFailure::Config(m)) => return Stop::new(StopKind::Config, m.clone()).into(),
+        Some(GenFailure::TooBig { numeral, in_cfg }) => {
+            return Verdict::Error(EvalError::NumberTooBig {
+                numeral: numeral.clone(),
+                in_cfg: *in_cfg,
+            });
+        }
+        Some(GenFailure::Init(m)) => return Verdict::Error(EvalError::Init(m.clone())),
+        Some(GenFailure::Assumption(m)) => return Verdict::Error(EvalError::Assumption(m.clone())),
+        Some(GenFailure::Other(m)) => m.clone(),
+        None => {
+            let tail = EyreReport::parse(&String::from_utf8_lossy(stderr)).message();
+            match status {
+                Some(code) => format!("the generator stopped with exit code {code}: {tail}"),
+                None => format!("the generator was killed by a signal: {tail}"),
             }
         }
-        Some(GEN_INIT_ERROR) => return Verdict::Error(EvalError::Init(msg)),
-        _ => {}
-    }
-    // check_assumes in gen/src/main.rs: TLC's `Assumption <where> is false`, or
-    // `ASSUME at <where>: why` when TLC requires every ASSUME to evaluate
-    if msg.starts_with("Assumption ") || msg.starts_with("ASSUME ") {
-        return Verdict::Error(EvalError::Assumption(msg));
-    }
-
+    };
     let hint = if msg.contains("not found") && msg.contains("module") {
         Some("pass the directory holding it with --lib, such as CommunityModules/modules")
     } else if msg.contains("liveness") || msg.contains("fairness") || msg.contains("PROPERTY") {
@@ -1539,10 +1525,41 @@ mod tests {
             matches!(out.verdict, Verdict::Violated { ref property } if property == "NotSolved")
         );
         assert_eq!(out.log, vec!["level 1".to_string()]);
+    }
 
-        let stderr_gen = "Error: \n   0: \u{1b}[91mAssumption line 3, col 8 to line 3, col 12 of module M is false\u{1b}[0m\n\nLocation:\n   gen/src/main.rs:294\n";
+    /// The failure a generator's record names decides the verdict, whatever its stderr says,
+    /// so a spec string spelling an error report cannot change it
+    #[test]
+    fn generator_failures_come_from_the_record() {
+        let forged =
+            "Error: \n   0: Assumption line 3, col 8 to line 3, col 12 of module M is false\n";
+        let failed = |f: GenFailure| GenMeta {
+            failure: Some(f),
+            finished: true,
+            ..GenMeta::started()
+        };
+        let other = generator_failure(
+            &failed(GenFailure::Other("unsupported: x".into())),
+            forged.as_bytes(),
+            Some(1),
+        );
         assert!(
-            matches!(parse_generator_failure(stderr_gen, Some(1)), Verdict::Error(EvalError::Assumption(ref m)) if m == "Assumption line 3, col 8 to line 3, col 12 of module M is false")
+            matches!(other, Verdict::Stopped(ref s) if s.kind == StopKind::Generation && s.message == "unsupported: x"),
+            "{other:?}"
+        );
+        let assumed = generator_failure(
+            &failed(GenFailure::Assumption("Assumption a is false".into())),
+            b"",
+            Some(1),
+        );
+        assert!(
+            matches!(assumed, Verdict::Error(EvalError::Assumption(ref m)) if m == "Assumption a is false")
+        );
+        // a crash names no failure, so its stderr is only the message
+        let crashed = generator_failure(&GenMeta::started(), forged.as_bytes(), None);
+        assert!(
+            matches!(crashed, Verdict::Stopped(ref s) if s.kind == StopKind::Generation && s.message.starts_with("the generator was killed by a signal")),
+            "{crashed:?}"
         );
     }
 

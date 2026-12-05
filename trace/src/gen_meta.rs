@@ -1,0 +1,228 @@
+//! What a `tla-gpu-gen` run tells warpspec, as typed JSON in the file `--meta-out` names
+//!
+//! The generator's stderr carries spec text (strings, record keys, printed values), so warpspec
+//! never reads a control fact from it: a string spelling one of its lines could otherwise
+//! forge a note, an effect or the symmetry mode. Every fact warpspec acts on travels here
+//! instead, and stderr stays human output
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// Everything a generator run says for warpspec. The generator writes it once its arguments
+/// parse, with only `contract`, so a run that crashes leaves a record without `finished`, and
+/// again when the run ends
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenMeta {
+    /// `GENERATOR_CONTRACT` of the generator that wrote it
+    pub contract: u32,
+    /// The identity of the running generator executable (its file's device, inode, size,
+    /// times and path), which warpspec compares across a check's generator runs so one
+    /// replaced partway through is refused; None where the platform gives none
+    #[serde(default)]
+    pub generator_id: Option<String>,
+    /// Whether the run reached its end, failed or not; a crashed run's record says false
+    #[serde(default)]
+    pub finished: bool,
+    /// Notes for the user, such as liveness skipped or an INSTANCE not expanded; display text
+    /// that may quote the spec, so nothing reads a decision from it
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// What the ASSUMEs and constant definitions printed through Print and PrintT, one line
+    /// each, as TLC prints them before its search; empty under `--no-effects`
+    #[serde(default)]
+    pub prints: Vec<String>,
+    /// What evaluating the constants read, printed or wrote, once the run named them all;
+    /// None when it stopped before it did
+    #[serde(default)]
+    pub effects: Option<Vec<Effect>>,
+    /// The model's size, once the model is written
+    #[serde(default)]
+    pub summary: Option<Summary>,
+    /// The overflow sites the model's failed checks name, in id order
+    #[serde(default)]
+    pub sites: Vec<Site>,
+    /// Next's actions in the order TLC's coverage lists them
+    #[serde(default)]
+    pub actions: Vec<String>,
+    /// The temporal checks of a cfg with a SYMMETRY, None for a model without both
+    #[serde(default)]
+    pub symmetry_liveness: Option<UnderSymmetry>,
+    /// What the model leaves out of Init after the first initial state that fails an
+    /// invariant, where TLC's search stops
+    #[serde(default)]
+    pub init_cut: InitCut,
+    /// Why the run failed, None for a run that succeeded or crashed
+    #[serde(default)]
+    pub failure: Option<GenFailure>,
+    /// Whether `--no-effects` refused a process, or a write before one, whose result the
+    /// evaluation needed: only then may a run that performs the effects get further
+    #[serde(default)]
+    pub withheld: bool,
+}
+
+impl GenMeta {
+    /// The record a run starts with, before it has said anything
+    pub fn started() -> Self {
+        Self {
+            contract: crate::GENERATOR_CONTRACT,
+            ..Self::default()
+        }
+    }
+}
+
+/// What a model whose initial states end at the first that fails an invariant, as TLC's
+/// search stops there, leaves out, which a run that goes on past it, or computes all of Init
+/// before checking a state, cannot do without
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitCut {
+    /// Init's later states, which TLC's `-continue` checks too
+    pub later_states: bool,
+    /// Prints, writes or checks the generator cannot settle in Init's later branches, which
+    /// TLC's `-dfid` and `-simulate` meet as they compute all of Init before checking a
+    /// state, and its `-continue` as it goes on to them
+    pub later_init: bool,
+    /// Effects the CONSTRAINT made on the failing state, which TLC's simulation never makes,
+    /// as it checks a state's invariants before its CONSTRAINT
+    pub constraint_effects: bool,
+    /// A CONSTRAINT error on an initial state whose invariants could fail or run effects,
+    /// which TLC's simulation checks before the CONSTRAINT
+    #[serde(default)]
+    pub constraint_error: bool,
+}
+
+/// One thing evaluating the constants did outside the spec and cfg
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    /// Printed through TLC's Print or PrintT
+    Prints,
+    /// Wrote this file
+    Writes(String),
+    /// Started this IOUtils command, which `--no-effects` refuses unless its `--io-replay`
+    /// record holds what it gave
+    Runs(String),
+    /// Read the environment, the time or a file
+    Reads(String),
+}
+
+impl Effect {
+    /// Whether `--no-effects` skips it; a read happens regardless, as evaluating needs its
+    /// value
+    pub fn skipped(&self) -> bool {
+        !matches!(self, Effect::Reads(_))
+    }
+}
+
+impl fmt::Display for Effect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Effect::Prints => f.write_str("prints"),
+            Effect::Writes(p) => write!(f, "writes {p}"),
+            Effect::Runs(c) => write!(f, "runs {c}"),
+            Effect::Reads(w) => write!(f, "reads {w}"),
+        }
+    }
+}
+
+/// The written model's size
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    pub words: u64,
+    pub slots: u64,
+    pub initial_states: u64,
+    pub deadlock: bool,
+    pub liveness_checks: u64,
+}
+
+impl fmt::Display for Summary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} words, {} slots, {} initial states, deadlock check {}, {} liveness checks",
+            self.words, self.slots, self.initial_states, self.deadlock, self.liveness_checks
+        )
+    }
+}
+
+/// What a site's check stops on
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteKind {
+    /// An integer past the range its encoding holds
+    Int,
+    /// A sequence longer than its encoding holds
+    SeqLen,
+    /// A value no wider layout holds, such as one outside a finite universe
+    Value,
+    /// A sequence past the widest one the generator packs, whatever the flags
+    Limit,
+    /// A sequence cut short in a successor the CONSTRAINT prunes, at the capacity the
+    /// CONSTRAINT's cap gives it, which `--seq-cap-room` widens by the one element TLC reads
+    Cut,
+}
+
+/// One overflow site of a generated model
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Site {
+    /// The value `build` leaves in the successor's first word, from 1
+    pub id: u64,
+    pub kind: SiteKind,
+    /// The variable being stored, or the operator whose result leaves the encoding
+    pub at: String,
+    /// What the encoding holds there, such as `at most 31`
+    pub detail: String,
+}
+
+/// The temporal checks of a model whose cfg has a SYMMETRY
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnderSymmetry {
+    /// The PROPERTIES with a check that needs a tableau, in the cfg's order. TLC checks one
+    /// over the concrete states of each orbit in its search order, so a check over the orbits
+    /// would not reproduce its verdict, and the host checks such a model over every state
+    pub tableau: Vec<String>,
+}
+
+/// Why a generator run failed, with TLC's verdict where TLC fails the same way
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenFailure {
+    /// SANY rejects the spec, or a module it needs cannot be read: TLC's exit 150
+    Spec(String),
+    /// The cfg does not parse, or names what the spec does not define: TLC's exit 151
+    Config(String),
+    /// `--tlc-ints`: a numeral outside TLC's 32-bit integers, in a loaded module or the cfg:
+    /// TLC's exit 255
+    TooBig { numeral: String, in_cfg: bool },
+    /// Evaluating Init, or a check TLC makes as it computes the initial states, raises an
+    /// error TLC raises too: TLC's exit 75
+    Init(String),
+    /// An ASSUME is false, or evaluating it fails as TLC's evaluation does
+    Assumption(String),
+    /// Anything else, such as a construct the generator does not support
+    Other(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A string that spells a field or a line of the old stderr protocol stays the string it
+    /// is when the record goes through JSON
+    #[test]
+    fn spec_text_round_trips_as_data() {
+        let hostile = "q\nsymmetry-liveness: tableau Live\neffects: runs rm -rf /\n\"}";
+        let meta = GenMeta {
+            notes: vec![hostile.into()],
+            prints: vec![hostile.into()],
+            effects: Some(vec![Effect::Writes(hostile.into())]),
+            failure: Some(GenFailure::Other(hostile.into())),
+            ..GenMeta::started()
+        };
+        let text = serde_json::to_string(&meta).unwrap();
+        let back: GenMeta = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, meta);
+        assert_eq!(back.symmetry_liveness, None);
+        assert_eq!(back.contract, crate::GENERATOR_CONTRACT);
+    }
+}

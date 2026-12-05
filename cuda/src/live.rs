@@ -28,7 +28,7 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use warpspec_lir::gpu::Blocker;
-use warpspec_lir::meta::{Check, Fair, LiveMeta};
+use warpspec_lir::meta::{Check, Fair, InitList, LiveMeta};
 use warpspec_ptx::live::{
     self as abi, ERR_EDGES_FULL, ERR_INIT, ERR_STATES_FULL, F_CYCLIC, HERE, NEED_ACCEPT,
     NEED_ANY_EDGE, NEED_CELL, NEED_DISABLED, NEED_TAKEN, P_ACTIVE, P_AGAIN, P_CHANGED, P_CUR,
@@ -996,28 +996,66 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
     let n_init = u64::from(run.n_init);
     run.rec(abi::SEED, 0, n_init, Arg::Buf(&run.init_err))?;
     let c = run.ctl()?;
+    tot.distinct = c[R_STATES];
+    let init_err = run.u32s(&run.init_err, 0, n_init)?;
+    let sw = live.state_words() as u64;
+    let bits = if live.init.is_empty() {
+        Vec::new()
+    } else {
+        run.dev.download(&run.sbits, 0, n_init * sw)?
+    };
+    // the first initial state, in Init's order, whose property's state-predicate conjunct
+    // fails or raises an evaluation error, as TLC checks them before it explores any: a state's
+    // error stops it no sooner than an earlier state's false conjunct
+    let property_fails = || -> Option<Verdict> {
+        if live.init.is_empty() {
+            return None;
+        }
+        init_err
+            .iter()
+            .zip(bits.chunks(sw as usize))
+            .find_map(|(&e, s)| {
+                for (name, a) in &live.init {
+                    if e != 0 && *a + 1 == e {
+                        return Some(atom(0, u64::from(e)));
+                    }
+                    if !bit(s, *a) {
+                        return Some(Verdict::PropertyViolated {
+                            kind: PropertyKind::Initial,
+                            property: name.clone(),
+                        });
+                    }
+                }
+                None
+            })
+    };
+    // TLC checks each initial state's invariants and then its properties before the next
+    // state's, so where the generator found a property failing on a state before any fails an
+    // invariant, that property is TLC's verdict. This pass checks no pruned initial state, which
+    // keeps such a model off it, so the first failing property is on a kept one
+    match meta.init_property_first {
+        Some(InitList::Kept) => {
+            if let Some(v) = property_fails() {
+                return Ok(Some(v));
+            }
+        }
+        Some(InitList::Pruned) => {
+            return Err(checker(
+                "a PROPERTY fails first on an initial state the CONSTRAINT prunes, which this liveness pass does not check",
+            ));
+        }
+        None => {}
+    }
     // an invariant's failure comes before an atom's, as TLC checks invariants first
     if let Some(v) = stop(&c)? {
         return Ok(Some(v));
     }
-    tot.distinct = c[R_STATES];
-    let init_err = run.u32s(&run.init_err, 0, n_init)?;
+    if let Some(v) = property_fails() {
+        return Ok(Some(v));
+    }
+    // TLC evaluates the other atoms on the initial states once their properties hold
     if let Some(&e) = init_err.iter().find(|&&e| e != 0) {
         return Ok(Some(atom(0, u64::from(e))));
-    }
-    // TLC checks a property's state-predicate conjuncts on the initial states, in their order,
-    // before it explores any
-    if !live.init.is_empty() {
-        let sw = live.state_words() as u64;
-        let bits = run.dev.download(&run.sbits, 0, n_init * sw)?;
-        for s in bits.chunks(sw as usize) {
-            if let Some((name, _)) = live.init.iter().find(|(_, a)| !bit(s, *a)) {
-                return Ok(Some(Verdict::PropertyViolated {
-                    kind: PropertyKind::Initial,
-                    property: name.clone(),
-                }));
-            }
-        }
     }
 
     let (mut lo, mut hi) = (0u64, c[R_STATES]);

@@ -151,7 +151,7 @@ impl<P: Spec> Engine for Cpu<P> {
 
         eprintln!("one state's successors overflow the level table; growing it to {slots} slots");
         // the overflow left the table empty
-        self.level = FpTable::new(slots);
+        self.level = FpTable::new(slots)?;
         Ok(true)
     }
 
@@ -219,7 +219,7 @@ pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: H
     // 8 bytes a slot
     let slots = floor_pow2(a.ram / 16 / 8, 1 << 20).min(1 << 26);
     let nb = floor_pow2(a.ram / 4 / cset::WORDS as u64 / 8, cset::MIN_NB).min(1 << 32);
-    let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8) as usize, grow: true, _p: PhantomData };
+    let mut eng = Cpu::<P> { level: FpTable::new(slots)?, hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8) as usize, grow: true, _p: PhantomData };
     let (tot, spill) = super::resume::<P, _>(&mut eng, store, cfg.ram, threads, r)?;
     let secs = start.elapsed().as_secs_f64();
     let g = eng.hot.g;
@@ -236,7 +236,7 @@ pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: H
 pub(crate) fn run<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, cfg: &Config, ck: &CheckpointArgs, deadlock: bool) -> Result<Value> {
     let mut ck = Session::open::<P>(ck, Mode::Spill, deadlock)?;
     let t_alloc = Instant::now();
-    let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8).max(1) as usize, grow: false, _p: PhantomData };
+    let mut eng = Cpu::<P> { level: FpTable::new(slots)?, hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8).max(1) as usize, grow: false, _p: PhantomData };
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
     let (tot, spill, paused) = search::<P, _>(&mut eng, cfg, threads, false, ck.as_mut(), deadlock, true)?;
@@ -259,7 +259,7 @@ mod tests {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/spill-tests").join(dir);
         std::fs::create_dir_all(&dir)?;
         let cfg = Config { dir, ram: 1 << 30 };
-        let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(1 << 16)?, threads: 4, inline: false, chunk: 1024, grow, _p: PhantomData };
+        let mut eng = Cpu::<P> { level: FpTable::new(slots)?, hot: CSet::new(1 << 16)?, threads: 4, inline: false, chunk: 1024, grow, _p: PhantomData };
         let (t, _, _) = search::<P, _>(&mut eng, &cfg, 4, false, None, P::meta().check_deadlock, true)?;
         Ok((t.distinct, t.gen_all, t.depth))
     }

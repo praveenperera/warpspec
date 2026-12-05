@@ -1890,22 +1890,10 @@ impl<'a> Tr<'a, '_> {
                 self.b.ins().store(fl, g, sink, sink_layout::GENERATED);
             }
             SinkCall::Overflow => {
-                // counted, with the states emitted before the first, so the host places the
-                // first failure among the successors and counts the rest
-                let ov = self
-                    .b
-                    .ins()
-                    .load(types::I64, fl, sink, sink_layout::OVERFLOW);
-                let len = self.b.ins().load(types::I64, fl, sink, sink_layout::LEN);
-                let at = self
-                    .b
-                    .ins()
-                    .load(types::I64, fl, sink, sink_layout::OVERFLOW_AT);
-                let first = self.b.ins().icmp_imm_s(IntCC::Equal, ov, 0);
-                let at = self.b.ins().select(first, len, at);
-                self.b.ins().store(fl, at, sink, sink_layout::OVERFLOW_AT);
-                let ov = self.b.ins().iadd_imm_s(ov, 1);
-                self.b.ins().store(fl, ov, sink, sink_layout::OVERFLOW);
+                if !self.live {
+                    return Ok(());
+                }
+                self.call_sink_fn(sink, sink_layout::ON_OVERFLOW);
             }
             SinkCall::Pruned(x) => {
                 let code = self.eval(x)?.s()?;
@@ -1970,6 +1958,34 @@ impl<'a> Tr<'a, '_> {
                 // or sets anything, so the sink's owner sees it here
                 if self.cx.runtime {
                     self.call_grow(sink);
+                } else {
+                    // fast path: every generated successor so far was a plain kept state;
+                    // otherwise record this kept state's exact position among constrained,
+                    // pruned and overflow events
+                    let gen_n = self
+                        .b
+                        .ins()
+                        .load(types::I64, fl, sink, sink_layout::GENERATED);
+                    let pg = self
+                        .b
+                        .ins()
+                        .load(types::I64, fl, sink, sink_layout::PLAIN_GEN);
+                    let plain = self.b.ins().icmp(IntCC::Equal, gen_n, pg);
+                    let (fast, slow, done) = (
+                        self.b.create_block(),
+                        self.b.create_block(),
+                        self.b.create_block(),
+                    );
+                    self.b.set_cold_block(slow);
+                    self.branch(plain, fast, slow);
+                    self.open(fast);
+                    let pg1 = self.b.ins().iadd_imm_s(pg, 1);
+                    self.b.ins().store(fl, pg1, sink, sink_layout::PLAIN_GEN);
+                    self.goto(done);
+                    self.open(slow);
+                    self.call_sink_fn(sink, sink_layout::ON_EMIT);
+                    self.goto(done);
+                    self.open(done);
                 }
             }
         }
@@ -1997,6 +2013,11 @@ impl<'a> Tr<'a, '_> {
 
     /// Calls the sink's `grow`
     fn call_grow(&mut self, sink: Value) {
+        self.call_sink_fn(sink, sink_layout::GROW);
+    }
+
+    /// Calls a `fn(*mut Sink)` callback stored at byte `offset` in `Sink`
+    fn call_sink_fn(&mut self, sink: Value, offset: i32) {
         let sig = match self.grow_sig {
             Some(s) => s,
             None => {
@@ -2010,7 +2031,7 @@ impl<'a> Tr<'a, '_> {
         let f = self
             .b
             .ins()
-            .load(types::I64, MemFlagsData::trusted(), sink, sink_layout::GROW);
+            .load(types::I64, MemFlagsData::trusted(), sink, offset);
         self.b.ins().call_indirect(sig, f, &[sink]);
     }
 }

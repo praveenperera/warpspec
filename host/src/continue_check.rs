@@ -170,7 +170,7 @@ fn rank<P: Spec>(f: Failure) -> (u8, u32) {
 /// with a trace to the first state of each kind unless `t` asks for none
 pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, deadlock: bool) -> Result<Value> {
     let t_alloc = Instant::now();
-    let table = FpTable::new(slots);
+    let table = FpTable::new(slots)?;
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
     let mut tot = Totals::default();
@@ -198,7 +198,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
     // a later branch of Init that raises stops TLC once the states before it are checked,
     // after the violations they report
     let init_error = match P::meta().init_error {
-        Some(InitStop::Eval(m)) => Some(m),
+        Some(InitStop::Eval(m) | InitStop::Constraint(m)) => Some(m),
         Some(InitStop::View) | None => None,
     };
     let mut cur: Vec<Vec<P::St>> = if init_error.is_some() { Vec::new() } else { vec![seed.next] };

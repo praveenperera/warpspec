@@ -33,10 +33,10 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::generated::{
-    Fault, GenSink, PrunedFail, Spec, check, first_failure, init_error, init_pruned_inv,
+    Fault, GenSink, InitClass, PrunedFail, Spec, check, first_failure, init_error, init_pruned_inv,
     summary,
 };
-use crate::trace::{self, Lasso, PropertyKind, render_action, render_initial_property, render_lasso, render_step_failure};
+use crate::trace::{self, Lasso, PropertyKind, render_action, render_initial_property, render_initial_property_pruned, render_lasso, render_step_failure};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
 use index::{FpMap, Index};
 use store::{Arr, Column, Mem};
@@ -423,10 +423,6 @@ impl Rec {
         self.ch.flush_if_full(mem)
     }
 
-    fn state_bit(&self, s: u32, atom: u32) -> Result<bool> {
-        Ok(self.sb.get(s as usize * self.sbw + atom as usize / 8)? >> (atom % 8) & 1 != 0)
-    }
-
     fn finish(self, mem: &Mem) -> Result<Graph> {
         Ok(Graph { states: self.states.finish(mem)?, sb: self.sb.finish(mem)?, off: self.off.finish(mem)?, dst: self.dst.finish(mem)?, eb: self.eb.finish(mem)?, db: self.db.finish(mem)?, ch: self.ch.finish(mem)?, init: self.init, w: self.w, sbw: self.sbw, ebw: self.ebw, dbw: self.dbw })
     }
@@ -716,7 +712,7 @@ fn explore<P: Spec>(
     checks: Checks,
     inline: bool,
     threads: usize,
-    text: Option<&mut Option<String>>,
+    mut text: Option<&mut Option<String>>,
     deadlock: bool,
     tot: &mut Totals,
     mem: &Mem,
@@ -757,6 +753,75 @@ fn explore<P: Spec>(
     }
     let safety = checks != Checks::Temporal;
     let (err, inv, aerr) = admit::<P>(&mut g, 0, threads, safety, sw)?;
+    tot.distinct = g.states() as u64;
+    // the first initial state whose property's state-predicate conjunct fails or raises an
+    // evaluation error, among the states of one list in their order, as TLC checks them before
+    // exploring any: a state's error stops it no sooner than an earlier state's false conjunct
+    let mut property_fails = |class: InitClass| -> Result<Option<Value>> {
+        let violation = |property| Violation {
+            status: "property_violated",
+            kind: "initial",
+            property,
+            lasso: None,
+        };
+        let finish = |name: &'static str, text: Option<&mut Option<String>>, rendered: Option<Result<crate::trace::Rendered>>| -> Value {
+            let mut out = report::<P>(tot, (g.states(), g.edges()), start, violation(name).json(), None, mem);
+            if let (Some(text), Some(rendered)) = (text, rendered) {
+                match rendered {
+                    Ok(r) => {
+                        *text = Some(r.text);
+                        out["trace"] = r.json;
+                    }
+                    Err(e) => eprintln!("no counterexample trace: {e}"),
+                }
+            }
+            out
+        };
+        match class {
+            InitClass::Kept => {
+                let mut bits = vec![0u64; sw];
+                for &s in &g.init {
+                    let state = P::load(&g.states.range(s as usize * P::W, (s as usize + 1) * P::W)?);
+                    bits.fill(0);
+                    let (pred_err, _) = init_atom_errors::<P>(u64::from(P::live_state(&state, true, &mut bits)));
+                    // live_state evaluates initial-state conjuncts first in cfg order and stops
+                    // at the first error, so walking cfg order reports whichever fails or errs
+                    // first on this state
+                    for &(name, a) in P::meta().live.init {
+                        if pred_err == u64::from(a) + 1 {
+                            atom_error::<P>(0, pred_err as u32, true)?;
+                        }
+                        if bits[a as usize / 64] >> (a % 64) & 1 != 0 {
+                            continue;
+                        }
+                        let rendered = text.is_some().then(|| render_initial_property::<P>(name, &state));
+                        return Ok(Some(finish(name, text.as_deref_mut(), rendered)));
+                    }
+                }
+            }
+            InitClass::Pruned => {
+                for (j, &c) in P::meta().init_pruned.iter().enumerate() {
+                    if let PrunedFail::Property { k, error } = PrunedFail::parse::<P>(c) {
+                        let (name, a) = P::meta().live.init[k];
+                        if error.is_some() {
+                            atom_error::<P>(0, a + 1, true)?;
+                        }
+                        let rendered = text.is_some().then(|| render_initial_property_pruned::<P>(name, j));
+                        return Ok(Some(finish(name, text.as_deref_mut(), rendered)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    };
+    // TLC checks each initial state's invariants and then its properties before the next
+    // state's, so where the generator found a property failing on a state before any fails
+    // an invariant, that property is TLC's verdict
+    if let Some(class) = P::meta().init_property_first.filter(|_| safety)
+        && let Some(out) = property_fails(class)?
+    {
+        return Ok(out);
+    }
     // an invariant's failure comes before an atom's, as TLC checks invariants first, on the
     // initial states CONSTRAINT prunes too
     if safety {
@@ -769,47 +834,18 @@ fn explore<P: Spec>(
         check::<P>(err, first_failure(inv, pruned))?;
     }
     let (pred_err, atom_err) = init_atom_errors::<P>(u64::from(aerr));
-    atom_error::<P>(0, pred_err as u32, true)?;
-    tot.distinct = g.states() as u64;
     // TLC checks a property's state-predicate conjuncts on the initial states before it
     // explores any
-    for &s in g.init.iter().filter(|_| safety) {
-        for &(name, a) in P::meta().live.init {
-            if !g.state_bit(s, a)? {
-                let v = Violation {
-                    status: "property_violated",
-                    kind: "initial",
-                    property: name,
-                    lasso: None,
-                };
-                let mut out = report::<P>(tot, (g.states(), g.edges()), start, v.json(), None, mem);
-                // the failing state is the trace, as TLC prints it and dumps it
-                if let Some(text) = text {
-                    let words = g.states.range(s as usize * P::W, (s as usize + 1) * P::W)?;
-                    match render_initial_property::<P>(name, &P::load(&words)) {
-                        Ok(r) => {
-                            *text = Some(r.text);
-                            out["trace"] = r.json;
-                        }
-                        Err(e) => eprintln!("no counterexample trace: {e}"),
-                    }
-                }
+    if safety {
+        for class in [InitClass::Kept, InitClass::Pruned] {
+            if let Some(out) = property_fails(class)? {
                 return Ok(out);
             }
         }
     }
-    for &c in P::meta().init_pruned.iter().filter(|_| safety) {
-        if let PrunedFail::Property { k, .. } = PrunedFail::parse::<P>(c) {
-            // the generator refuses a conjunct that is not a constant boolean here, so this one is false
-            let v = Violation {
-                status: "property_violated",
-                kind: "initial",
-                property: P::meta().live.init[k].0,
-                lasso: None,
-            };
-            return Ok(report::<P>(tot, (g.states(), g.edges()), start, v.json(), None, mem));
-        }
-    }
+    // the walk above meets every initial predicate's error in order; a search for the temporal
+    // checks alone still stops on one
+    atom_error::<P>(0, pred_err as u32, true)?;
     // where TLC stops computing the initial states, once their invariants and properties are
     // checked, before it evaluates any other atom on them
     init_error::<P>()?;

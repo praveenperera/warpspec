@@ -35,8 +35,8 @@ use tla_gpu_host::model_abi::{
 use tla_gpu_host::rt::{HOOKS, Hooks};
 use warpspec_cranelift::wscode::Artifact;
 use warpspec_cranelift::{
-    Arena, EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel, LiveStateFn,
-    LiveStepFn, ModelImage, Runtime, StateBuf, TracedModel,
+    Arena, BufEvent, EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel,
+    LiveStateFn, LiveStepFn, ModelImage, Runtime, StateBuf, TracedModel,
 };
 use warpspec_intern::{ArenaVal, InternArena, gm};
 use warpspec_lir::interp;
@@ -545,6 +545,8 @@ fn install_ready(ready: Ready) -> Result<()> {
             std::ptr::null()
         },
         overflow_site: Some(overflow_site),
+        init_constraint_error: leak_str(&image_meta.init_constraint_error),
+        init_property_first: warpspec_lir::meta::InitList::code(image_meta.init_property_first),
     }));
     // a checkpoint is the generated model's, whichever backend compiled it
     let code = ModelCode::Generated(src.as_bytes());
@@ -732,6 +734,10 @@ unsafe extern "C" fn successors(
                     Forwarded::Overflow => unsafe { emit(user, SUCC_OVERFLOW, std::ptr::null()) },
                     // SAFETY: the ABI's emit contract; `t` is one aligned state
                     Forwarded::State(t) => unsafe { emit(user, SUCC_KEPT, t.as_ptr()) },
+                    // SAFETY: the ABI's emit contract; a constrained successor carries no state
+                    Forwarded::Constrained => unsafe {
+                        emit(user, SUCC_CONSTRAINED, std::ptr::null())
+                    },
                     Forwarded::Pruned(code) => {
                         // a failed check is no successor
                         met -= 1;
@@ -812,10 +818,7 @@ unsafe extern "C" fn successors_batch(
             ..SuccessorBatch::EMPTY
         };
         // the usual case: every successor Next generated is kept
-        let plain = buf.pruned().is_empty()
-            && !buf.overflowed()
-            && buf.generated_count() == buf.len() as u64;
-        if !plain {
+        if !buf.is_plain_kept() {
             EVENTS.with_borrow_mut(|events| {
                 events.clear();
                 each_event(buf, |e| {
@@ -846,44 +849,27 @@ enum Event<'a> {
     Pruned(u32),
 }
 
-/// The events of the successors in `buf`, in the order Next generated them: the kept ones
-/// with the overflows where the first came among them (the sink places only the first) and
-/// the failed checks on pruned successors where they came, then the ones the CONSTRAINT
-/// pruned
+/// The events of the successors in `buf`, in the exact order Next generated them
 fn each_event(buf: &StateBuf, mut f: impl FnMut(Event<'_>)) {
-    let at = buf.overflow_at().unwrap_or(usize::MAX);
-    let mut pruned = buf.pruned().iter().peekable();
-    let mut pruned_until = |f: &mut dyn FnMut(Event<'_>), i: usize, after_overflow: bool| {
-        while let Some(p) =
-            pruned.next_if(|p| p.at < i || (p.at == i && (p.overflows == 0 || after_overflow)))
-        {
-            f(Event::Pruned(p.code));
+    if let Some((events, trailing)) = buf.events() {
+        let mut states = buf.states();
+        for &e in events {
+            match e {
+                BufEvent::Kept => f(Event::Kept(states.next().expect("a kept state"))),
+                BufEvent::Constrained => f(Event::Constrained),
+                BufEvent::Overflow => f(Event::Overflow),
+                BufEvent::Pruned(code) => f(Event::Pruned(code)),
+            }
         }
-    };
-    let overflows = |f: &mut dyn FnMut(Event<'_>)| {
-        for _ in 0..buf.overflow_count() {
-            f(Event::Overflow);
+        for _ in 0..trailing {
+            f(Event::Constrained);
         }
-    };
-    let mut overflowed = false;
-    for (i, t) in buf.states().enumerate() {
-        pruned_until(&mut f, i, overflowed);
-        if i == at {
-            overflows(&mut f);
-            overflowed = true;
-            pruned_until(&mut f, i, true);
-        }
+        return;
+    }
+    for t in buf.states() {
         f(Event::Kept(t));
     }
-    pruned_until(&mut f, buf.len(), overflowed);
-    if at >= buf.len() && buf.overflowed() {
-        overflows(&mut f);
-    }
-    pruned_until(&mut f, usize::MAX, true);
-    let rest = buf
-        .generated_count()
-        .saturating_sub(buf.len() as u64 + buf.overflow_count());
-    for _ in 0..rest {
+    for _ in 0..buf.generated_count().saturating_sub(buf.len() as u64) {
         f(Event::Constrained);
     }
 }

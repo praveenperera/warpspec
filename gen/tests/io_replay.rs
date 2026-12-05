@@ -145,3 +145,118 @@ fn replay_keeps_reads_before_processes_and_files_they_replace() {
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(read(dir, "f.txt"), "two");
 }
+
+/// An ASSUME that passes the time to a process that logs each run, with an ALIAS the check
+/// evaluates afterwards
+const TIMED_SPEC: &str = r#"---- MODULE Rp ----
+EXTENDS TLC, IOUtils
+VARIABLE x
+ASSUME IOExec(<<"sh", "-c", "echo run >> log.txt", ToString(JavaTime)>>).exitValue = 0
+Init == x = 0
+Next == UNCHANGED x
+Al == [n |-> x]
+====
+"#;
+
+/// The ALIAS request of a one-state trace of `TIMED_SPEC`
+const REQUEST: &str = r#"{"states":[{"x":"0"}],"steps":[[0,0]]}"#;
+
+/// An evaluation after the check repeats the check's startup from its record: the time the
+/// ASSUME read and the process it ran come from it, and one the record lacks stops the
+/// evaluation rather than run the process again, which TLC ran once
+#[test]
+fn an_after_check_evaluation_never_runs_a_startup_process_again() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let dir = dir.path();
+    std::fs::write(dir.join("Rp.tla"), TIMED_SPEC).expect("write the spec");
+    std::fs::write(dir.join("Rp.cfg"), "INIT Init\nNEXT Next\nALIAS Al\n").expect("write the cfg");
+    std::fs::write(dir.join("req.json"), REQUEST).expect("write the request");
+
+    let out = generate(dir, &["--io-record", "rec.json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(read(dir, "log.txt"), "run\n");
+    let mut rec: serde_json::Value = serde_json::from_str(&read(dir, "rec.json")).expect("JSON");
+    assert_eq!(rec["times"].as_object().map(|m| m.len()), Some(1), "{rec}");
+
+    let eval = |record: &str| {
+        Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+            .args(["Rp.tla", "Rp.cfg", "alias.json", "--io-replay", record])
+            .args(["--eval-alias", "req.json"])
+            .current_dir(dir)
+            .output()
+            .expect("run the generator")
+    };
+    // a second later the clock reads another time, which only the record keeps
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let out = eval("rec.json");
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(read(dir, "log.txt"), "run\n");
+    let alias: serde_json::Value = serde_json::from_str(&read(dir, "alias.json")).expect("JSON");
+    assert_eq!(alias["alias"], "Al", "{alias}");
+
+    // without the time, the replay cannot name the command TLC ran
+    rec["times"] = serde_json::json!({});
+    std::fs::write(dir.join("untimed.json"), rec.to_string()).expect("write the record");
+    let out = eval("untimed.json");
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains("which its --io-replay record does not hold"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(read(dir, "log.txt"), "run\n");
+}
+
+/// Each evaluation after the check refuses an OUT that is its `--io-replay` record, as a
+/// generation does, before it reads or writes anything
+#[test]
+fn an_after_check_evaluation_never_writes_over_its_replay_record() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let dir = dir.path();
+    std::fs::write(dir.join("Rp.tla"), TIMED_SPEC).expect("write the spec");
+    std::fs::write(dir.join("Rp.cfg"), "INIT Init\nNEXT Next\nALIAS Al\n").expect("write the cfg");
+    std::fs::write(dir.join("req.json"), REQUEST).expect("write the request");
+    let record = r#"{"files":{},"ran":{},"seen":{},"probed":{}}"#;
+    for flag in ["--eval-alias", "--eval-postcondition", "--explain-error"] {
+        std::fs::write(dir.join("rec.json"), record).expect("write the record");
+        let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+            .args(["Rp.tla", "Rp.cfg", "rec.json", "--io-replay", "rec.json"])
+            .args([flag, "req.json", "--meta-out", "meta.json"])
+            .current_dir(dir)
+            .output()
+            .expect("run the generator");
+        assert!(!out.status.success(), "{flag}: {}", text(&out));
+        assert!(
+            text(&out).contains("OUT rec.json is the same file as --io-replay"),
+            "{flag}: {}",
+            text(&out)
+        );
+        assert_eq!(read(dir, "rec.json"), record, "{flag}");
+        assert!(!dir.join("log.txt").exists(), "{flag}");
+    }
+}
+
+/// `--no-effects` says in its `--meta-out` record when it refused a process the run needed
+/// the result of, and not when it only skipped a print or a write
+#[test]
+fn a_run_without_effects_says_when_it_needed_one() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let dir = dir.path();
+    std::fs::write(dir.join("Rp.cfg"), "INIT Init\nNEXT Next\n").expect("write the cfg");
+    let withheld = |spec: &str| {
+        std::fs::write(dir.join("Rp.tla"), spec).expect("write the spec");
+        let out = generate(dir, &["--no-effects", "--meta-out", "meta.json"]);
+        assert!(!out.status.success(), "{}", text(&out));
+        let meta: serde_json::Value = serde_json::from_str(&read(dir, "meta.json")).expect("JSON");
+        meta["withheld"].as_bool().expect("withheld")
+    };
+    assert!(withheld(
+        TIMED_SPEC
+            .replace("x = 0\nNext", "x = 0 /\\ FALSE\nNext")
+            .as_str()
+    ));
+    assert!(!dir.join("log.txt").exists());
+    let printed = "---- MODULE Rp ----\nEXTENDS TLC, CSV\nVARIABLE x\nASSUME PrintT(\"assume\") /\\ CSVWrite(\"%1$s\", <<\"row\">>, \"rows.csv\") /\\ FALSE\nInit == x = 0\nNext == UNCHANGED x\n====\n";
+    assert!(!withheld(printed));
+    assert!(!dir.join("rows.csv").exists());
+}

@@ -2,6 +2,10 @@
 //! ones. The generator never lowers a `STANDARD` module: it evaluates a standard module's
 //! operators natively and skips a proof module, so a copy is accepted only when that loses
 //! nothing TLC evaluates in it
+//!
+//! A module outside `STANDARD` whose operators TLC replaces with Java (Bags, the
+//! CommunityModules) is lowered from the local copy, but `bundled::java_differs` refuses each
+//! such operator of a copy that changed the built-in definitions, as TLC runs its Java
 
 use std::fmt;
 use std::rc::Rc;

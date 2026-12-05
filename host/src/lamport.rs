@@ -41,12 +41,8 @@ impl LmArgs {
 struct FpTable(Box<[AtomicU64]>);
 
 impl FpTable {
-    fn new(cap: u64) -> Self {
-        // a zeroed boxed slice comes from calloc, so untouched pages stay unmapped
-        let zeros = vec![0u64; cap as usize].into_boxed_slice();
-        // SAFETY: AtomicU64 has the size and alignment of u64, and the box owns the slice
-        let atomics = unsafe { Box::from_raw(Box::into_raw(zeros) as *mut [AtomicU64]) };
-        Self(atomics)
+    fn new(cap: u64) -> Result<Self> {
+        Ok(Self(crate::generated::zeroed_atomics(cap, 1, "the fingerprint table")?))
     }
 
     /// 0 = present, 1 = added, 2 = full
@@ -127,7 +123,7 @@ fn summary(mode: &str, p: &Params, t: &Totals, secs: f64, extra: Value) -> Value
 
 pub fn cpu_bfs(p: Params, inline: bool, threads: usize, slots: u64) -> Result<Value> {
     let t_alloc = Instant::now();
-    let table = FpTable::new(slots);
+    let table = FpTable::new(slots)?;
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
     let mut tot = Totals::default();

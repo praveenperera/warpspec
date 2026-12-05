@@ -892,6 +892,15 @@ pub struct Meta {
     /// those states are checked, or empty where none does
     #[serde(default)]
     pub init_error: String,
+    /// TLC's error evaluating a CONSTRAINT on the initial state after the last of `init`, which
+    /// stops the run once those states are checked, or empty where none does
+    #[serde(default)]
+    pub init_constraint_error: String,
+    /// Which list holds the first initial state whose PROPERTY conjunct fails, where that
+    /// comes before every invariant failure among Init's states, as the model's
+    /// `INIT_PROPERTY_FIRST` says; None where neither does
+    #[serde(default)]
+    pub init_property_first: Option<crate::meta::InitList>,
 }
 
 /// The liveness pass a model's PROPERTIES need, as the generator's `live` module gives it

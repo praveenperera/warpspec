@@ -71,6 +71,54 @@ pub fn invariant(meta: &ModelMeta, code: u32) -> Option<Failure> {
     Some(Failure::Invariant { code, kind, name })
 }
 
+/// Whether `verdict` is a failed invariant: the GPU search folds the level it stopped in to
+/// its lowest invariant code, so [`first`] names the one TLC meets first
+pub fn folds(verdict: &Verdict) -> bool {
+    matches!(
+        verdict,
+        Verdict::Violated { .. }
+            | Verdict::Error(
+                EvalError::Invariant(_)
+                    | EvalError::InitInvariant(_)
+                    | EvalError::EncodingOverflow(OverflowSite::Invariant(_)),
+            )
+    )
+}
+
+/// The failure TLC meets first where a search stopped on a failed invariant, found with `x`
+/// as [`warpspec_trace::first_invariant`] finds it: its verdict, which a level the search
+/// folded to its lowest invariant code may not name, the path to it, and the failure its
+/// trace renders
+pub fn first<X: Expand>(
+    x: &mut X,
+    meta: &ModelMeta,
+    limit: u64,
+) -> Result<(Verdict, TracePath, Failure), NoTrace> {
+    let (code, path) =
+        warpspec_trace::first_invariant(x, limit).map_err(|e| no_trace(e, "GPU trace"))?;
+    let unknown = || {
+        NoTrace::Gpu(format!(
+            "no invariant has code {code}, a bug in the GPU trace"
+        ))
+    };
+    // an error on an initial state, kept or pruned, is TLC's while it computes them
+    let initial = match &path.end {
+        End::Pruned(PrunedEnd::Init(_)) => true,
+        End::Pruned(PrunedEnd::Successor { .. }) | End::Overflow(..) => false,
+        End::Last => path.states.len() == 1,
+    };
+    let verdict = match meta.inv_failure(code).ok_or_else(unknown)? {
+        InvFailure::Violated(property) => Verdict::Violated { property },
+        InvFailure::EvalError(n) if initial => Verdict::Error(EvalError::InitInvariant(n)),
+        InvFailure::EvalError(n) => Verdict::Error(EvalError::Invariant(n)),
+        InvFailure::Overflow(n) => {
+            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(n)))
+        }
+    };
+    let failure = invariant(meta, code).ok_or_else(unknown)?;
+    Ok((verdict, path, failure))
+}
+
 /// The failure a trace leads to for a simulation's `cause`, which only Metal traces on the GPU
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub fn of_cause(meta: &ModelMeta, cause: crate::gpu_sim::Cause) -> Result<Failure, NoTrace> {
@@ -143,6 +191,8 @@ fn no_trace<E: std::fmt::Display>(e: SearchError<E>, run: &str) -> NoTrace {
         SearchError::Unreached(_) | SearchError::Broken(_) => {
             NoTrace::Gpu(format!("{e}, a bug in the {run}"))
         }
+        // the CPU runner meets them in TLC's order
+        SearchError::Unordered => NoTrace::Gpu(e.to_string()),
         SearchError::Expand(e) => kernels(e),
     }
 }

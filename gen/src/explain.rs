@@ -68,6 +68,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     g.tlc_ints = args.tlc_ints;
+    crate::replay_startup(&mut g, &modules)?;
     let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
     let site = match req["site"].as_str() {
         Some("next") => Site::Next,

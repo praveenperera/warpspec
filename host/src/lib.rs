@@ -392,12 +392,8 @@ fn err_message(err: u64, inv: &str) -> Option<String> {
 struct Table(Box<[AtomicU64]>);
 
 impl Table {
-    fn new(cap: u64) -> Self {
-        // a zeroed boxed slice comes from calloc, so untouched pages stay unmapped
-        let zeros = vec![0u64; cap as usize].into_boxed_slice();
-        // SAFETY: AtomicU64 has the size and alignment of u64, and the box owns the slice
-        let atomics = unsafe { Box::from_raw(Box::into_raw(zeros) as *mut [AtomicU64]) };
-        Self(atomics)
+    fn new(cap: u64) -> Result<Self> {
+        Ok(Self(crate::generated::zeroed_atomics(cap, 1, "the fingerprint table")?))
     }
 
     /// 0 = present, 1 = added, 2 = full
@@ -494,7 +490,7 @@ fn parse_threads(s: &str) -> std::result::Result<usize, String> {
 
 fn cpu_bfs(p: Params, threads: usize, slots: u64) -> Result<Value> {
     let t_alloc = Instant::now();
-    let table = Table::new(slots);
+    let table = Table::new(slots)?;
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
     let mut tot = Totals::default();
@@ -921,14 +917,23 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                     o.extend(t.clone());
                 }
                 // the kind a trace's violation carries, for a run that printed none
-                if let (Some(o), Some(f)) = (out.as_object_mut(), stop.fault) {
+                if stop.trace.is_none()
+                    && let (Some(o), Some(f)) = (out.as_object_mut(), stop.fault)
+                {
                     o.insert("violation".into(), f.violation());
                 }
-                // a breadth-first search reports no summary, so its counts as the failing
-                // level started stand in for TLC's totals at the stop
+                // a breadth-first search reports no summary: its totals at the failure a scan
+                // in TLC's order settled, or else its counts as the failing level started,
+                // stand in for TLC's totals at the stop
                 if stop.summary.is_none()
-                    && let (Some(o), Some(at)) = (out.as_object_mut(), progress::last_level())
+                    && let (Some(o), Some(mut at)) = (out.as_object_mut(), progress::last_level())
                 {
+                    if let Some(c) = stop.at {
+                        at["depth"] = c.depth.into();
+                        at["generated"] = c.generated.into();
+                        at["distinct"] = c.distinct.into();
+                        at["queue"] = c.queue.into();
+                    }
                     o.insert("stopped_bfs".into(), at);
                 }
                 if out.as_object().is_some_and(|o| !o.is_empty()) {

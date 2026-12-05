@@ -32,7 +32,10 @@
 //! names what an overflowing action's failed check was; an older table loads with no site
 //! named. Version 11 appends `tableau_atoms` to the liveness tables, the state atoms TLC tests
 //! on each successor, and `live_tableau`, which evaluates those alone, both of which a model
-//! with a VIEW gives; an older model runs no temporal check under its VIEW
+//! with a VIEW gives; an older model runs no temporal check under its VIEW. Version 12 appends
+//! `init_constraint_error`, the error a CONSTRAINT raises on an initial state after the states
+//! before it, and `init_property_first`, which list holds the first initial state failing a
+//! PROPERTY when that comes before every invariant failure; an older table loads with neither
 //!
 //! A state is `words` 64-bit words. The drivers keep states in fixed-size arrays, so a model of
 //! `words` words runs as `DynamicSpec<W>` for the smallest width in `WIDTHS` that holds it, with
@@ -62,18 +65,19 @@ use std::sync::{Mutex, OnceLock};
 
 use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 
-use crate::generated::{Fault, GenSink, InitStop, LiveCheck, LiveMeta, ModelCode, OverflowAction, Spec, SpecMeta};
+use crate::generated::{Fault, GenSink, InitClass, InitStop, LiveCheck, LiveMeta, ModelCode, OverflowAction, Spec, SpecMeta};
 use crate::trace;
 
 /// The version of the table layout this runner reads, and a model it builds declares
-pub const ABI_VERSION: u32 = 11;
+pub const ABI_VERSION: u32 = 12;
 /// The oldest table layout this runner reads: version 1 is version 2 without `overflow_slot`,
 /// version 3 is version 2's layout, version 4 is version 3 with `runtime`, version 5 is
 /// version 4 with `pruned`, version 6 is version 5 with `invariant_failed`, version 7 is version
 /// 6 with `intern`, version 8 is version 7 with `overflow_fault`, `action_fault` and
 /// `init_error`, version 9 is version 8 with `successors_batch`, version 10 is version 9
-/// with `overflow_site`, and version 11 is version 10 with the liveness tables' `tableau_atoms`
-/// and `live_tableau`
+/// with `overflow_site`, version 11 is version 10 with the liveness tables' `tableau_atoms`
+/// and `live_tableau`, and version 12 is version 11 with `init_constraint_error` and
+/// `init_property_first`
 pub const MIN_ABI_VERSION: u32 = 1;
 /// The symbol a model library exports
 pub const ENTRY_SYMBOL: &str = "warpspec_model_vtable";
@@ -338,6 +342,14 @@ pub struct ModelVTable {
     /// tableaux on a successor whose view another state stands for, so an atom it never
     /// evaluates there must raise no error
     pub live_tableau: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64, out: *mut u64) -> u32>,
+    /// Version 12: TLC's error evaluating a CONSTRAINT on the initial state after the last
+    /// state `init` emits, which stops the run once those states are checked, or empty when
+    /// none does
+    pub init_constraint_error: StrRef,
+    /// Version 12: which list holds the first initial state whose PROPERTY conjunct fails,
+    /// where that comes before every invariant failure among Init's states: 1 the states
+    /// `init` emits, 2 the pruned table's `init_codes`, or 0 neither
+    pub init_property_first: u32,
 }
 
 /// Where `ModelIntern::export` writes the arena's snapshot, in one or more pieces
@@ -681,6 +693,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         8 => std::mem::offset_of!(ModelVTable, successors_batch),
         9 => std::mem::offset_of!(ModelVTable, overflow_site),
         10 => std::mem::offset_of!(ModelVTable, live_tableau),
+        11 => std::mem::offset_of!(ModelVTable, init_constraint_error),
         _ => size_of::<ModelVTable>(),
     };
     let mut table = std::mem::MaybeUninit::<ModelVTable>::zeroed();
@@ -708,6 +721,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
     let action_fault = vt.action_fault;
     // SAFETY: the caller's contract; an older table's zeroed field reads as no error
     let init_error = unsafe { text(vt.init_error, "init_error")? };
+    let init_constraint_error = unsafe { text(vt.init_constraint_error, "init_constraint_error")? };
     let overflow_site = vt.overflow_site;
     let fingerprint = match (vt.fingerprint, vt.canonicalize) {
         (Some(f), _) => Fingerprint::Model(f),
@@ -787,7 +801,9 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         init_generated: m.init_generated,
         // the generator leaves a VIEW model off the model library, so only a branch of Init
         // that raises stops it
-        init_error: InitStop::of(false, init_error),
+        init_error: InitStop::of(false, init_error, init_constraint_error),
+        // an older table's zeroed field reads as neither
+        init_property_first: InitClass::of(vt.init_property_first),
         view: m.has_view,
         invariant_names,
         inv_eval_error: INV_EVAL_ERROR,
@@ -2037,7 +2053,7 @@ mod tests {
                 action_fault: Some(Self::action_fault),
                 init_error: str_ref(match P::meta().init_error {
                     Some(InitStop::Eval(m)) => m,
-                    Some(InitStop::View) | None => "",
+                    Some(InitStop::View | InitStop::Constraint(_)) | None => "",
                 }),
                 runtime: std::ptr::null(),
                 pruned: if m.pruned_checks {
@@ -2055,6 +2071,11 @@ mod tests {
                 successors_batch: None,
                 overflow_site: Some(Self::overflow_site),
                 live_tableau: l.on.then_some(Self::live_tableau as LiveTableauFn),
+                init_constraint_error: str_ref(match P::meta().init_error {
+                    Some(InitStop::Constraint(m)) => m,
+                    Some(InitStop::View | InitStop::Eval(_)) | None => "",
+                }),
+                init_property_first: InitClass::code(P::meta().init_property_first),
             }))
         }
     }

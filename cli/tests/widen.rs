@@ -71,10 +71,10 @@ fn a_narrow_integer_widens_to_tlcs_counts() {
 #[test]
 fn a_cut_in_an_earlier_action_outranks_a_later_error() {
     for backend in ["jit", "rustc"] {
-        // TLC: Safe is violated on Grow's pruned successor, s with 13 elements; the check
-        // widens for the cut and stops on Bad's error beside Safe
+        // TLC: Safe is violated on Grow's pruned successor, s with 13 elements, before Bad
+        // raises its error; the check widens for the cut and reports Safe
         let (out, v) = check("cli/tests/specs/CutFirst.tla", &["--cpu-backend", backend]);
-        stops_after_the_cut(&out, &v, "Grow", backend);
+        safe_after_the_cut(&out, &v, "Grow", backend);
 
         let (out, v) = check(
             "cli/tests/specs/CutFirst.tla",
@@ -98,30 +98,24 @@ fn lens_of(v: &Value, var: &str) -> Vec<Option<usize>> {
 fn a_family_copy_cut_before_a_later_error_widens_for_the_cut() {
     for backend in ["jit", "rustc"] {
         // TLC: i = 0 appends, and Safe fails on that pruned successor before i = 1 divides
-        // by zero in the same action; the check widens for the cut and stops on the error
+        // by zero in the same action; the check widens for the cut and reports Safe
         let (out, v) = check("cli/tests/specs/FamilyCut.tla", &["--cpu-backend", backend]);
-        stops_after_the_cut(&out, &v, "Next", backend);
+        safe_after_the_cut(&out, &v, "Next", backend);
     }
 }
 
-/// Asserts that a check widened first for the cut `action` made and then stopped on the
-/// error no layout settles beside Safe, which TLC fails first: the search cannot tell that
-/// order, so it reports neither Safe nor its trace
-fn stops_after_the_cut(out: &Output, v: &Value, action: &str, backend: &str) {
-    assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
-    assert_eq!(v["error"]["kind"], "encoding_overflow", "{backend}: {v}");
-    assert_eq!(v["error"]["cause"]["kind"], "same_level", "{backend}: {v}");
-    assert_eq!(v["violation"], Value::Null, "{backend}: {v}");
-    assert_eq!(v["trace"], Value::Null, "{backend}: {v}");
-    let step = &v["auto_widen"]["steps"][0];
-    assert_eq!(step["cause"]["kind"], "cut", "{backend}: {v}");
-    assert_eq!(step["action"], action, "{backend}: {v}");
-    assert!(
-        v["auto_widen"]["refused"]
-            .as_str()
-            .is_some_and(|r| r.contains("already")),
-        "{backend}: {v}"
-    );
+/// Asserts that a check widened first for the cut `action` made and then reported Safe, as
+/// TLC 2.19 does (exit 12), with the trace to the 13-element successor it prunes: the error
+/// beside Safe in its level fails in every layout, and the level's one state meets Safe first
+fn safe_after_the_cut(out: &Output, v: &Value, action: &str, backend: &str) {
+    assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+    assert_eq!(v["violation"]["property"], "Safe", "{backend}: {v}");
+    let lens: Vec<Option<usize>> = lens_of(v, "s");
+    assert_eq!(lens, [Some(12), Some(13)], "{backend}: {v}");
+    let steps = v["auto_widen"]["steps"].as_array().expect("widening steps");
+    assert_eq!(steps.len(), 1, "{backend}: {v}");
+    assert_eq!(steps[0]["cause"]["kind"], "cut", "{backend}: {v}");
+    assert_eq!(steps[0]["action"], action, "{backend}: {v}");
 }
 
 #[test]

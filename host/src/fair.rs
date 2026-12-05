@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::fairstep::{At, Desc, Flags, LiveModel, Need, PrunedCodes, Rec, Sweep, Tally, ctl};
 use crate::generated::{
-    Fault, GenSink, LiveCheck, PrunedFail, Spec, check, first_failure, init_pruned_inv, mask_deadlock, summary,
+    Fault, GenSink, InitClass, LiveCheck, PrunedFail, Spec, check, first_failure, init_pruned_inv, mask_deadlock, summary,
 };
 use crate::trace::PrunedChecks;
 use crate::{ERR_ENCODING, Totals};
@@ -529,16 +529,6 @@ pub fn run<P: Spec, D: Dev>(
     check_room(c[ctl::ERR], caps, slots)?;
     tot.gen_in = init.len() as u64;
     tot.gen_all = P::meta().init_generated;
-    // an invariant's failure comes before an atom's, as TLC checks invariants first, on the
-    // initial states CONSTRAINT prunes too
-    let pruned = if init_pruned.is_empty() { 0 } else { init_pruned_inv::<P>() };
-    let err = if pruned != 0 { c[ctl::ERR] | crate::fairstep::ERR_INVARIANT } else { c[ctl::ERR] };
-    check::<P>(mask_deadlock(err, deadlock), first_failure(inv_code(c[ctl::INV]), pruned))?;
-    let (pred_err, atom_err) = match c[ctl::STATE_ERR] {
-        ctl::NONE => (0, 0),
-        _ => crate::liveness::init_atom_errors::<P>(firsts::<P>(0, checks).state),
-    };
-    atom_error::<P>(0, pred_err, true)?;
     tot.distinct = c[ctl::STATES];
     let report = |tot: &Totals, status: Value, edges: u64, live: Option<(f64, f64, u64, Value)>| {
         let mut extra = json!({"device": device, "liveness": {"engine": "coloring", "states": tot.distinct, "edges": edges, "checks": P::meta().live.checks.len(), "fairness": P::meta().live.fair.len()}});
@@ -554,30 +544,69 @@ pub fn run<P: Spec, D: Dev>(
         }
         out
     };
+    enum InitProp {
+        Violated(&'static str),
+        Error(u64),
+    }
+    // the first initial state whose property's state-predicate conjunct fails or raises an
+    // evaluation error, among the states of one list, in their order; the host checks them here
+    let property_fails = |class: InitClass| -> Option<InitProp> {
+        match class {
+            InitClass::Kept => {
+                let mut seen = HashSet::new();
+                let mut bits = vec![0u64; words(P::meta().live.state_atoms)];
+                init.iter().filter(|s| seen.insert(P::fingerprint(s))).find_map(|s| {
+                    bits.fill(0);
+                    let (pred_err, _) = crate::liveness::init_atom_errors::<P>(u64::from(P::live_state(s, true, &mut bits)));
+                    for &(name, a) in P::meta().live.init {
+                        if pred_err == u64::from(a) + 1 {
+                            return Some(InitProp::Error(pred_err));
+                        }
+                        if bits[a as usize / 64] >> (a % 64) & 1 == 0 {
+                            return Some(InitProp::Violated(name));
+                        }
+                    }
+                    None
+                })
+            }
+            InitClass::Pruned => init_pruned.iter().find_map(|&code| match PrunedFail::parse::<P>(code) {
+                PrunedFail::Property { k, error: Some(_) } => Some(InitProp::Error(u64::from(P::meta().live.init[k].1) + 1)),
+                PrunedFail::Property { k, error: None } => Some(InitProp::Violated(P::meta().live.init[k].0)),
+                _ => None,
+            }),
+        }
+    };
+    // TLC checks each initial state's invariants and then its properties before the next
+    // state's, so where the generator found a property failing on a state before any fails
+    // an invariant, that property is TLC's verdict
+    tot.distinct = c[ctl::STATES];
+    if let Some(found) = P::meta().init_property_first.and_then(property_fails) {
+        match found {
+            InitProp::Violated(name) => return Ok(report(&tot, violation("initial", name), 0, None)),
+            InitProp::Error(code) => atom_error::<P>(0, code, true)?,
+        }
+    }
+    // an invariant's failure comes before an atom's, as TLC checks invariants first, on the
+    // initial states CONSTRAINT prunes too
+    let pruned = if init_pruned.is_empty() { 0 } else { init_pruned_inv::<P>() };
+    let err = if pruned != 0 { c[ctl::ERR] | crate::fairstep::ERR_INVARIANT } else { c[ctl::ERR] };
+    check::<P>(mask_deadlock(err, deadlock), first_failure(inv_code(c[ctl::INV]), pruned))?;
+    let (pred_err, atom_err) = match c[ctl::STATE_ERR] {
+        ctl::NONE => (0, 0),
+        _ => crate::liveness::init_atom_errors::<P>(firsts::<P>(0, checks).state),
+    };
 
     // TLC checks a property's state-predicate conjuncts on the initial states, in their
-    // order, before it explores any; the host has them, so it checks them here
-    let mut seen = HashSet::new();
-    let mut bits = vec![0u64; words(P::meta().live.state_atoms)];
-    for s in init {
-        if !seen.insert(P::fingerprint(s)) {
-            continue;
-        }
-        bits.fill(0);
-        P::live_state(s, true, &mut bits);
-        if let Some(&(name, _)) = P::meta().live.init
-            .iter()
-            .find(|&&(_, a)| bits[a as usize / 64] >> (a % 64) & 1 == 0)
-        {
-            return Ok(report(&tot, violation("initial", name), 0, None));
+    // order, before it explores any: a state's error stops it no sooner than an earlier
+    // state's false conjunct
+    if let Some(found) = [InitClass::Kept, InitClass::Pruned].into_iter().find_map(property_fails) {
+        match found {
+            InitProp::Violated(name) => return Ok(report(&tot, violation("initial", name), 0, None)),
+            InitProp::Error(code) => atom_error::<P>(0, code, true)?,
         }
     }
-    for &code in init_pruned {
-        if let PrunedFail::Property { k, .. } = PrunedFail::parse::<P>(code) {
-            // the generator refuses a conjunct that is not a constant boolean here, so this one is false
-            return Ok(report(&tot, violation("initial", P::meta().live.init[k].0), 0, None));
-        }
-    }
+    // the walk above meets every initial predicate's error in order
+    atom_error::<P>(0, pred_err, true)?;
     // where TLC stops computing the initial states, once their invariants and properties are
     // checked, before it evaluates any other atom on them
     crate::generated::init_error::<P>()?;
@@ -1004,14 +1033,14 @@ fn par<S: Send>(
 }
 
 /// An element type whose all-zero bytes are a valid value
-trait Zero: Copy {}
+pub(crate) trait Zero: Copy {}
 impl Zero for u32 {}
 impl Zero for u64 {}
 
 /// A zeroed buffer of `n` entries of `words` elements. The zeroed allocation leaves untouched
 /// pages unmapped, so generous capacities cost only what is used, and one the system refuses
 /// is an error rather than an abort
-fn zeroed<T: Zero>(n: u64, words: u64, what: &str) -> Result<Vec<T>> {
+pub(crate) fn zeroed<T: Zero>(n: u64, words: u64, what: &str) -> Result<Vec<T>> {
     let len = buf_len::<T>(n, words, what)?;
     if len == 0 {
         return Ok(Vec::new());
@@ -2032,5 +2061,140 @@ mod tests {
 
     fn dev_states(g: &GraphView) -> usize {
         g.sbits.len() / g.sw
+    }
+
+    #[test]
+    fn initial_properties_respect_cfg_order_in_both_passes() {
+        use crate::generated::{GenSink, LiveMeta, ModelCode, OverflowAction, SpecMeta};
+        use crate::liveness::{self, LiveSpill};
+        use crate::trace::Val;
+
+        struct InitOrderSpec<const ERROR_FIRST: bool>;
+
+        static INIT: [[u64; 1]; 1] = [[0]];
+        static META_PQ: SpecMeta = SpecMeta {
+            name: "init_order_pq",
+            code: ModelCode::Generated(b"init_order_pq"),
+            var_names: &["x"],
+            slot_names: &["Next"],
+            invariant_names: &[],
+            inv_eval_error: 1 << 31,
+            inv_overflow: 1 << 30,
+            init_generated: 1,
+            check_deadlock: false,
+            view: false,
+            symmetry: false,
+            init_error: None,
+            init_pruned: &[],
+            init_property_first: None,
+            pruned_property: 1 << 29,
+            pruned_truncated: 1 << 28,
+            pruned_checks: false,
+            intern: None,
+            runtime: None,
+            labels_each_copy: true,
+            live: LiveMeta {
+                on: true,
+                state_atoms: 2,
+                step_atoms: 0,
+                atom_names: &["P: initial predicate", "Q: initial predicate"],
+                init: &[("P", 0), ("Q", 1)],
+                action: &[],
+                fair: &[],
+                checks: &[],
+                tableau: None,
+            },
+        };
+        static META_QP: SpecMeta = SpecMeta {
+            name: "init_order_qp",
+            code: ModelCode::Generated(b"init_order_qp"),
+            live: LiveMeta {
+                atom_names: &["Q: initial predicate", "P: initial predicate"],
+                init: &[("Q", 0), ("P", 1)],
+                ..META_PQ.live
+            },
+            ..META_PQ
+        };
+
+        impl<const ERROR_FIRST: bool> Spec for InitOrderSpec<ERROR_FIRST> {
+            type St = [u64; 1];
+            const W: usize = 1;
+            const LIVE: bool = true;
+
+            fn meta() -> &'static SpecMeta {
+                if ERROR_FIRST { &META_QP } else { &META_PQ }
+            }
+            fn init() -> &'static [[u64; 1]] {
+                &INIT
+            }
+            fn load(words: &[u64]) -> [u64; 1] {
+                [words[0]]
+            }
+            fn successors<K: GenSink<[u64; 1]>>(s: &[u64; 1], _: bool, sink: &mut K) -> u32 {
+                sink.generated();
+                sink.emit(s);
+                1
+            }
+            fn invariants_hold(_: &[u64; 1]) -> u32 {
+                0
+            }
+            fn fingerprint(s: &[u64; 1]) -> u64 {
+                s[0] + 1
+            }
+            fn slot_of(fp: u64, cap: u64) -> u64 {
+                fp % cap
+            }
+            fn live_state(_: &[u64; 1], _: bool, _out: &mut [u64]) -> u32 {
+                // P is false (bit left 0) and Q raises an error
+                if ERROR_FIRST { 1 } else { 2 }
+            }
+            fn live_tableau(_: &[u64; 1], _: &mut [u64]) -> u32 {
+                0
+            }
+            fn live_step(_: &[u64; 1], _: &[u64; 1], _: bool, _: &mut [u64]) -> u32 {
+                0
+            }
+            fn step_fault(_: &[u64; 1], _: &[u64; 1]) -> u32 {
+                0
+            }
+            fn decode_var(s: &[u64; 1], _: usize) -> Result<Val> {
+                Ok(Val::Int(s[0] as i64))
+            }
+            fn fmt_var(s: &[u64; 1], _: usize, out: &mut String) -> Result<()> {
+                use std::fmt::Write;
+                write!(out, "{}", s[0])?;
+                Ok(())
+            }
+            fn traced_successors(s: &[u64; 1], f: &mut dyn FnMut(u32, &[u64; 1])) {
+                f(0, s);
+            }
+            fn traced_pruned(_: &[u64; 1], _: &mut dyn FnMut(u32, u32, &[u64])) {}
+            fn decode_pruned_var(_: &[u64; 1], _: u32, _: &[u64], _: usize) -> Result<Val> {
+                unreachable!()
+            }
+            fn decode_init_pruned_var(_: usize, _: usize) -> Result<Val> {
+                unreachable!()
+            }
+            fn fmt_pruned_var(_: &[u64; 1], _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+            fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+            fn overflow_action(_: &[u64; 1], _: PrunedChecks) -> Option<OverflowAction> {
+                None
+            }
+        }
+
+        // PROPERTIES P Q: P is false before Q errs, so both Tarjan and coloring report P
+        assert_eq!(
+            agree::<InitOrderSpec<false>>(1),
+            failed("property_violated", "P", 1, 1)
+        );
+        // PROPERTIES Q P: Q errs before P is checked, so both Tarjan and coloring return an error
+        let tarjan = liveness::run::<InitOrderSpec<true>>(false, 1, false, false, &LiveSpill::auto(None).unwrap(), liveness::SymmetryLiveness::default());
+        let coloring = cpu::<InitOrderSpec<true>>(false, 1, 1 << 12, &CAPS, false);
+        assert!(tarjan.unwrap_err().to_string().contains("Q: initial predicate"));
+        assert!(coloring.unwrap_err().to_string().contains("Q: initial predicate"));
     }
 }

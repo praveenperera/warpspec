@@ -287,3 +287,228 @@ fn startup_constants_follow_tlcs_level_bound() {
         }
     }
 }
+
+/// A local copy of a module whose operators TLC replaces with Java, `Bags` from tla2tools or
+/// `Functions` from CommunityModules: TLC binds the Java by module and operator name, so it
+/// ignores the copy's definitions. A copy that changes one is refused; one that keeps every
+/// built-in definition and adds its own checks as TLC does
+#[test]
+fn local_copies_of_java_modules_keep_tlcs_operators() {
+    let functions = std::fs::read_to_string(
+        crate::harness::repo().join("third_party/CommunityModules/modules/Functions.tla"),
+    )
+    .expect("CommunityModules' Functions");
+    let bags = warpspec_syntax::standard_source("Bags").expect("the built-in Bags");
+    // TLC's Java SetToBag gives each element one copy, whatever the copy says: violated by
+    // the initial state (exit 12)
+    let bag_spec = "---- MODULE Counter ----\nEXTENDS Naturals, Bags\nVARIABLE x\nInit == x = SetToBag({1, 2})\nNext == UNCHANGED x\nInv == x[1] = 2\n====\n";
+    // TLC's Java IsInjective holds on [i \in 1..2 |-> i]: no error (exit 0), 1 distinct of 2
+    // generated states, depth 1
+    let func_spec = "---- MODULE Counter ----\nEXTENDS Naturals, Functions\nVARIABLE x\nInit == x = [i \\in 1..2 |-> i]\nNext == UNCHANGED x\nInv == IsInjective(x)\n====\n";
+    let refused = [
+        (
+            "Bags",
+            bags.replacen(
+                "SetToBag(S) == [e \\in S |-> 1]",
+                "SetToBag(S) == [e \\in S |-> 2]",
+                1,
+            ),
+            bag_spec,
+            "Bags!SetToBag",
+        ),
+        (
+            "Functions",
+            functions.replacen(
+                "IsInjective(f) == \\A a,b \\in DOMAIN f : f[a] = f[b] => a = b",
+                "IsInjective(f) == FALSE",
+                1,
+            ),
+            func_spec,
+            "Functions!IsInjective",
+        ),
+    ];
+    for backend in BACKENDS {
+        for (module, text, tla, op) in &refused {
+            let base = if *module == "Bags" {
+                bags
+            } else {
+                functions.as_str()
+            };
+            assert_ne!(text, base, "{module} defines the replaced operator");
+            let (code, v) = beside(module, text, tla, backend);
+            assert_eq!(code, Some(1), "{module} on {backend}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "generation",
+                "{module} on {backend}: {v}"
+            );
+            let message = v["error"]["message"].as_str().expect("a message");
+            assert!(
+                message.contains(&format!("{op} is implemented by TLC in Java")),
+                "{module} on {backend}: {message}"
+            );
+        }
+        let end = bags.find("\n====").expect("the module's end");
+        let extended = format!("{}\nOwnHelper == 1{}", &bags[..end], &bags[end..]);
+        let (code, v) = beside("Bags", &extended, bag_spec, backend);
+        assert_eq!(code, Some(12), "extended Bags on {backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        assert_eq!(
+            v["trace"].as_array().map(Vec::len),
+            Some(1),
+            "{backend}: {v}"
+        );
+        let (code, v) = beside("Functions", &functions, func_spec, backend);
+        assert_eq!(code, Some(0), "unmodified Functions on {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+    }
+}
+
+/// A Java-backed module whose `EXTENDS`/`INSTANCE` imports change (such as `Functions.tla`
+/// importing `ReviewFolds` instead of `Folds`), whose imported dependency (`Folds.tla`) is
+/// locally modified, or a local `SequencesExt.tla` overriding `@Evaluation` Java operators
+/// (`ReplaceFirstSubSeq`, `ReplaceAllSubSeqs`) must be refused with exit 1 instead of
+/// silently evaluating a different TLA+ definition from TLC's Java override
+#[test]
+fn java_module_with_changed_imports_or_modified_dependency_is_refused() {
+    let functions = std::fs::read_to_string(
+        crate::harness::repo().join("third_party/CommunityModules/modules/Functions.tla"),
+    )
+    .expect("CommunityModules' Functions");
+    let rewired = functions.replacen(
+        "EXTENDS Integers, Folds",
+        "EXTENDS Integers, ReviewFolds",
+        1,
+    );
+    assert_ne!(rewired, functions);
+    let review_folds = "---- MODULE ReviewFolds ----\nMapThenFoldSet(op(_,_), base, f(_), choose(_), S) == base\n====\n";
+    let fake_folds =
+        "---- MODULE Folds ----\nMapThenFoldSet(op(_,_), base, f(_), choose(_), S) == base\n====\n";
+    let fold_spec = "---- MODULE Counter ----\nEXTENDS Integers, Functions\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == x = 0 /\\ FoldFunction(+, 0, <<1, 2>>) = 0\n====\n";
+    let seq_first_spec = "---- MODULE Counter ----\nEXTENDS SequencesExt\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == ReplaceFirstSubSeq(\"b\", \"a\", \"a\") = \"a\"\n====\n";
+    let seq_all_spec = "---- MODULE Counter ----\nEXTENDS SequencesExt\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == ReplaceAllSubSeqs(\"b\", \"a\", \"a\") = \"a\"\n====\n";
+    let seq_first_mod = "---- MODULE SequencesExt ----\nReplaceFirstSubSeq(r, s, t) == t\n====\n";
+    let seq_all_mod = "---- MODULE SequencesExt ----\nReplaceAllSubSeqs(r, s, t) == t\n====\n";
+
+    for backend in BACKENDS {
+        // changed EXTENDS in local Functions.tla
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Functions.tla"), &rewired).unwrap();
+        std::fs::write(dir.path().join("ReviewFolds.tla"), review_folds).unwrap();
+        let (code, v) = check(dir.path(), fold_spec, backend);
+        assert_eq!(code, Some(1), "rewired Functions on {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Functions!FoldFunction is implemented by TLC in Java")),
+            "{backend}: {v}"
+        );
+
+        // bundled Functions.tla with modified local Folds.tla
+        let (code, v) = beside("Folds", fake_folds, fold_spec, backend);
+        assert_eq!(code, Some(1), "modified Folds on {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Functions!FoldFunction is implemented by TLC in Java")),
+            "{backend}: {v}"
+        );
+
+        // SequencesExt @Evaluation Java overrides
+        for (mod_text, spec, op) in [
+            (
+                seq_first_mod,
+                seq_first_spec,
+                "SequencesExt!ReplaceFirstSubSeq",
+            ),
+            (seq_all_mod, seq_all_spec, "SequencesExt!ReplaceAllSubSeqs"),
+        ] {
+            let (code, v) = beside("SequencesExt", mod_text, spec, backend);
+            assert_eq!(code, Some(1), "{op} on {backend}: {v}");
+            assert_eq!(v["error"]["kind"], "generation", "{op} on {backend}: {v}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(&format!("{op} is implemented by TLC in Java"))),
+                "{op} on {backend}: {v}"
+            );
+        }
+    }
+}
+
+/// `--meta-out Naturals.tla` (absent before the call) must be refused before creating the file
+/// so it cannot shadow the stdlib `Naturals` module during loading, while an ordinary metadata
+/// path succeeds and hard links to the spec stay refused
+#[test]
+fn meta_out_refuses_new_file_shadowing_imported_module() {
+    let tla = "---- MODULE CheckMeta ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (spec, cfg_path) = write_spec(dir.path(), "CheckMeta", tla, cfg);
+    let out_rs = dir.path().join("out.rs");
+
+    for shadowing in ["Naturals.tla", "_TLCTrace.tla"] {
+        let meta = dir.path().join(shadowing);
+        let out = std::process::Command::new(crate::harness::generator())
+            .args([
+                arg(&spec),
+                arg(&cfg_path),
+                arg(&out_rs),
+                "--meta-out",
+                arg(&meta),
+            ])
+            .current_dir(dir.path())
+            .output()
+            .expect("run tla-gpu-gen");
+        assert!(
+            !out.status.success(),
+            "{shadowing} should be refused: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !meta.exists(),
+            "{shadowing} must not be created on disk when refused"
+        );
+    }
+
+    // hard link to the root spec is also refused
+    let hard = dir.path().join("hard.json");
+    std::fs::hard_link(&spec, &hard).expect("hard link to spec");
+    let out = std::process::Command::new(crate::harness::generator())
+        .args([
+            arg(&spec),
+            arg(&cfg_path),
+            arg(&out_rs),
+            "--meta-out",
+            arg(&hard),
+        ])
+        .current_dir(dir.path())
+        .output()
+        .expect("run tla-gpu-gen");
+    assert!(
+        !out.status.success(),
+        "hard link to spec should be refused: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // an ordinary metadata path succeeds
+    let ordinary = dir.path().join("ordinary.json");
+    let out = std::process::Command::new(crate::harness::generator())
+        .args([
+            arg(&spec),
+            arg(&cfg_path),
+            arg(&out_rs),
+            "--meta-out",
+            arg(&ordinary),
+        ])
+        .current_dir(dir.path())
+        .output()
+        .expect("run tla-gpu-gen");
+    assert!(
+        out.status.success(),
+        "ordinary.json should succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(ordinary.exists());
+}

@@ -265,9 +265,10 @@ fn an_init_error_after_the_assumes_keeps_their_print_and_write() {
     effects_happen_once(INIT_FAILS, "InitFails", 75, &["\"before\""]);
 }
 
-/// A generator older than its `effects reported` line names no effect when an ASSUME fails,
-/// so the CPU's generation beside the probe, which skipped the print, cannot stand for the
-/// check: it generates again and prints `"before"` once, as TLC does
+/// A generator whose `--meta-out` record names no effects, as one that stopped before naming
+/// them leaves it, may have skipped some, so the CPU's generation beside the probe, which
+/// skipped the print, cannot stand for the check: it generates again and prints `"before"`
+/// once, as TLC does
 #[cfg(unix)]
 #[test]
 fn a_generator_that_does_not_say_it_named_its_effects_runs_again() {
@@ -277,7 +278,7 @@ fn a_generator_that_does_not_say_it_named_its_effects_runs_again() {
     std::fs::write(
         &old,
         format!(
-            "#!/usr/bin/env bash\nset -o pipefail\n{{ '{}' \"$@\" 2>&1 1>&3 3>&- | sed '/^effects reported$/d' >&2; }} 3>&1\n",
+            "#!/usr/bin/env bash\n'{}' \"$@\"\ncode=$?\nwhile [ \"$1\" != --meta-out ]; do shift; done\nsed -i 's/\"effects\":\\[[^]]*\\]/\"effects\":null/' \"$2\"\nexit $code\n",
             generator().display()
         ),
     )

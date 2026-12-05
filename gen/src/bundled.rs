@@ -1,11 +1,11 @@
 //! The operators of the built-in modules (`warpspec_modules`) that TLC implements in Java with
 //! a meaning their TLA+ definitions do not have
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use warpspec_modules::source;
-use warpspec_syntax::lower::{Ast, Def, Module};
+use warpspec_syntax::lower::{Ast, Decl, Def, Module};
 
 /// The name a refused operator's body is rewritten to call; it is not an identifier, so no
 /// module can define or write it
@@ -105,6 +105,255 @@ const REFUSED: &[(&str, &[&str])] = &[
     // CHOOSE over injective functions
     ("SequencesExt", &["SetToSeq"]),
 ];
+
+/// Operators TLC replaces with Java by module and operator name, wherever the module's
+/// source comes from, that the generator evaluates from their TLA+ definitions: the built-in
+/// text's definitions mean what the Java computes, a modified copy's need not. TLC binds
+/// the Java of tla2tools' class-named modules (Bags, TransitiveClosure, AnySet) whenever the
+/// module is loaded, and the CommunityModules' `@TLAPlusOperator`s with their jar on the
+/// classpath, which the bundled CommunityModules stand for. The operators `NATIVE` computes
+/// whatever the source and those `REFUSED` lists are left out
+const JAVA_DEFINED: &[(&str, &[&str])] = &[
+    (
+        "Bags",
+        &[
+            "BagToSet",
+            "SetToBag",
+            "BagIn",
+            "EmptyBag",
+            "\\oplus",
+            "\\ominus",
+            "BagUnion",
+            "\\sqsubseteq",
+            "BagOfAll",
+            "BagCardinality",
+            "CopiesIn",
+        ],
+    ),
+    ("BagsExt", &["FoldBag"]),
+    ("Bitwise", &["And", "Or", "Xor"]),
+    ("Combinatorics", &["choose", "factorial"]),
+    ("FiniteSetsExt", &["FoldSet", "Quantify", "kSubset"]),
+    (
+        "Functions",
+        &[
+            "AntiFunction",
+            "FoldFunction",
+            "FoldFunctionOnSet",
+            "IsInjective",
+        ],
+    ),
+    ("Graphs", &["IsStronglyConnected", "SimplePath"]),
+    (
+        "UndirectedGraphs",
+        &["AreConnectedIn", "ConnectedComponents", "SimplePath"],
+    ),
+    (
+        "SequencesExt",
+        &[
+            "AllSubSeqs",
+            "Contains",
+            "FoldLeft",
+            "FoldLeftDomain",
+            "FoldRight",
+            "FoldRightDomain",
+            "FoldSeq",
+            "IsPrefix",
+            "RemoveFirst",
+            "RemoveFirstMatch",
+            "ReplaceAllSubSeqs",
+            "ReplaceFirstSubSeq",
+            "SelectInSeq",
+            "SelectInSubSeq",
+            "SelectLastInSeq",
+            "SelectLastInSubSeq",
+            "SetToSeqs",
+            "Suffixes",
+        ],
+    ),
+    ("TLCExt", &["TLCNoOp"]),
+    ("TransitiveClosure", &["Warshall"]),
+    ("AnySet", &["ANY"]),
+];
+
+/// Collects every identifier and applied operator name referenced inside `a`
+fn collect_refs<'a>(a: &'a Ast, out: &mut HashSet<&'a str>) {
+    match a {
+        Ast::Ident(x) | Ast::Apply(x, _) => {
+            out.insert(x);
+        }
+        _ => {}
+    }
+    for c in warpspec_syntax::lower::children(a) {
+        collect_refs(c, out);
+    }
+}
+
+/// Whether lowered module `local` preserves the built-in module `name`'s imports, declarations,
+/// and definitions without shadowing any name the built-in definitions reference; a copy that
+/// only reformats or adds unreferenced helper definitions still matches
+fn module_matches_builtin(name: &str, local: &Module) -> bool {
+    // `Bags` exists in both `warpspec_modules` (with `EXTENDS TLC`) and SANY's standard library
+    [source(name), warpspec_syntax::standard_source(name)]
+        .into_iter()
+        .flatten()
+        .any(|b| {
+            warpspec_syntax::lower::parse_module(name, b)
+                .ok()
+                .is_some_and(|builtin| module_matches(&builtin, local))
+        })
+}
+
+fn module_matches(builtin: &Module, local: &Module) -> bool {
+    if local.extends != builtin.extends
+        || local.instances != builtin.instances
+        || local.constants != builtin.constants
+        || local.constant_arity != builtin.constant_arity
+        || local.variables != builtin.variables
+    {
+        return false;
+    }
+    let builtin_names: HashSet<&str> = builtin.defs.iter().map(|d| d.name.as_str()).collect();
+    if !builtin.defs.iter().all(|d| {
+        local.defs.iter().filter(|l| l.name == d.name).count()
+            == builtin.defs.iter().filter(|b| b.name == d.name).count()
+            && local.defs.iter().any(|l| **l == **d)
+    }) {
+        return false;
+    }
+    // an extra definition must not shadow any operator the built-in definitions or instances call
+    let mut refs = HashSet::new();
+    for d in &builtin.defs {
+        collect_refs(&d.body, &mut refs);
+    }
+    for inst in &builtin.instances {
+        for (_, sub) in &inst.subs {
+            collect_refs(sub, &mut refs);
+        }
+    }
+    if local
+        .defs
+        .iter()
+        .any(|l| !builtin_names.contains(l.name.as_str()) && refs.contains(l.name.as_str()))
+    {
+        return false;
+    }
+    // every built-in declaration stays, and any added declaration is only a non-variable symbol
+    // for an extra definition (not an extra INSTANCE or shadowing symbol)
+    if !builtin.decls.iter().all(|d| local.decls.contains(d)) {
+        return false;
+    }
+    local.decls.iter().all(|d| {
+        builtin.decls.contains(d)
+            || matches!(
+                d,
+                Decl::Sym {
+                    name,
+                    var: false,
+                    ..
+                } if !builtin_names.contains(name.as_str()) && !refs.contains(name.as_str())
+            )
+    })
+}
+
+/// The operators of `JAVA_DEFINED` that module `name` read from `src` defines with a meaning
+/// that may not be the Java's, checking `name` in isolation (see [`java_differs_in`] for full
+/// transitive import closure checking)
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn java_differs(name: &str, src: &str) -> Vec<&'static str> {
+    let Some((_, ops)) = JAVA_DEFINED.iter().find(|(m, _)| *m == name) else {
+        return Vec::new();
+    };
+    let Ok(local) = warpspec_syntax::lower::parse_module(name, src) else {
+        // the loader reports the copy's own error
+        return Vec::new();
+    };
+    if module_matches_builtin(name, &local) {
+        return Vec::new();
+    }
+    ops.iter()
+        .copied()
+        .filter(|op| local.defs.iter().any(|d| d.name == *op))
+        .collect()
+}
+
+/// The operators of `JAVA_DEFINED` that loaded module `name` defines whose TLA+ evaluation
+/// may diverge from TLC's Java override because `name` itself or any module in its resolved
+/// transitive `EXTENDS` / `INSTANCE` dependency closure differs from the built-in module text
+pub fn java_differs_in(
+    name: &str,
+    modules: &HashMap<String, Result<Module, String>>,
+    standard: &HashSet<&str>,
+    builtin_text: &HashSet<String>,
+) -> Vec<&'static str> {
+    let Some((_, ops)) = JAVA_DEFINED.iter().find(|(m, _)| *m == name) else {
+        return Vec::new();
+    };
+    let Some(Ok(local)) = modules.get(name) else {
+        return Vec::new();
+    };
+    let mut visited = HashSet::new();
+    let mut queue = vec![name.to_string()];
+    let mut closure_ok = true;
+    while let Some(cur) = queue.pop() {
+        if !visited.insert(cur.clone()) || standard.contains(cur.as_str()) {
+            continue;
+        }
+        let Some(Ok(m)) = modules.get(&cur) else {
+            closure_ok = false;
+            break;
+        };
+        if !builtin_text.contains(&cur) && !module_matches_builtin(&cur, m) {
+            closure_ok = false;
+            break;
+        }
+        for e in &m.extends {
+            queue.push(e.clone());
+        }
+        for inst in &m.instances {
+            queue.push(inst.module.clone());
+        }
+    }
+    if closure_ok {
+        return Vec::new();
+    }
+    ops.iter()
+        .copied()
+        .filter(|op| local.defs.iter().any(|d| d.name == *op))
+        .collect()
+}
+
+/// Rewrites the body of each operator of `m` named in `differs` (see [`java_differs`]) to
+/// fail staging where it is called: TLC runs its Java in place of the copy's definition,
+/// which the generator would stage as written
+pub fn refuse_modified_java(m: &mut Module, differs: &[&str]) {
+    for d in &mut m.defs {
+        if differs.contains(&d.name.as_str()) {
+            *d = Rc::new(Def {
+                name: d.name.clone(),
+                params: d.params.clone(),
+                op_arity: d.op_arity.clone(),
+                body: Ast::Apply(
+                    MODIFIED_JAVA.into(),
+                    vec![Ast::Str(format!("{}!{}", m.name, d.name))],
+                ),
+            });
+        }
+    }
+}
+
+/// The name a copy's operator that TLC replaces with Java is rewritten to call; not an
+/// identifier, so no module can define or write it
+pub const MODIFIED_JAVA: &str = "!modified-java";
+
+const MODIFIED_ERROR: &str = "is implemented by TLC in Java, which TLC runs in place of the definition in the local copy of its module; that copy is not the built-in text the generator evaluates";
+
+/// The staging error for a call of `op` (`Module!Op`) that [`refuse_modified_java`] refused
+pub fn modified_java_error(op: &str) -> String {
+    format!(
+        "{op} {MODIFIED_ERROR}, so remove the copy, keep it the built-in text, or rename the operator"
+    )
+}
 
 /// How TLC binds the Java that a native operator reproduces
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -306,7 +555,7 @@ pub fn qualified_native_error(op: &str) -> String {
 
 /// Whether staging error `e` comes from a refused operator, which no fallback may hide
 pub fn is_override_error(e: &str) -> bool {
-    e.contains(OVERRIDE_ERROR) || e.contains(QUALIFIED_ERROR)
+    e.contains(OVERRIDE_ERROR) || e.contains(QUALIFIED_ERROR) || e.contains(MODIFIED_ERROR)
 }
 
 /// Rewrites the body of each refused operator of `m` to call `JAVA_OVERRIDE` with its name
@@ -378,6 +627,82 @@ mod tests {
             &lf.replacen("MapThenFoldSet", "MapThenFold", 1)
         ));
         assert!(!is_builtin_text("Folds", ""));
+    }
+
+    #[test]
+    fn every_java_defined_operator_is_defined_in_its_bundled_module() {
+        for (m, ops) in JAVA_DEFINED {
+            let Some(src) = source(m) else {
+                // tla2tools' class-named modules warpspec does not bundle
+                assert!(
+                    ["TransitiveClosure", "AnySet"].contains(m),
+                    "{m} is not bundled"
+                );
+                continue;
+            };
+            let module = warpspec_syntax::lower::parse_module(m, src).unwrap();
+            for op in *ops {
+                assert!(
+                    module.defs.iter().any(|d| d.name == *op),
+                    "{m}!{op} is not defined in the bundled source"
+                );
+                assert!(
+                    !refused(m, op) && !has_native(m, op),
+                    "{m}!{op} is listed twice"
+                );
+            }
+        }
+    }
+
+    /// A copy that only reformats the built-in text keeps its operators; one that changes a
+    /// definition, even one TLC does not replace, refuses those TLC replaces
+    #[test]
+    fn a_modified_copy_refuses_what_tlc_replaces() {
+        let bags = source("Bags").unwrap();
+        assert!(java_differs("Bags", &format!("\n\n{}", bags.replace("==", " == "))).is_empty());
+        let changed = bags.replacen("[e \\in S |-> 1]", "[e \\in S |-> 2]", 1);
+        assert_ne!(changed, bags);
+        let differs = java_differs("Bags", &changed);
+        assert!(
+            differs.contains(&"SetToBag") && differs.contains(&"\\oplus"),
+            "{differs:?}"
+        );
+        assert!(java_differs("Naturals", "---- MODULE Naturals ----\n====").is_empty());
+    }
+
+    #[test]
+    fn changed_imports_and_modified_imported_helpers_are_refused() {
+        let functions = source("Functions").expect("Functions is bundled");
+        let rewired = functions.replacen(
+            "EXTENDS Integers, Folds",
+            "EXTENDS Integers, ReviewFolds",
+            1,
+        );
+        assert_ne!(rewired, functions);
+        let differs = java_differs("Functions", &rewired);
+        assert!(differs.contains(&"FoldFunction"), "{differs:?}");
+
+        let folds = warpspec_syntax::lower::parse_module(
+            "Folds",
+            "---- MODULE Folds ----\nMapThenFoldSet(op(_,_), base, f(_), choose(_), S) == base\n====\n",
+        )
+        .unwrap();
+        let funcs_mod = warpspec_syntax::lower::parse_module("Functions", functions).unwrap();
+        let modules = HashMap::from([
+            ("Functions".to_string(), Ok(funcs_mod)),
+            ("Folds".to_string(), Ok(folds)),
+        ]);
+        let standard = HashSet::from(["Integers"]);
+        let builtin_text = HashSet::from(["Functions".to_string()]);
+        let differs = java_differs_in("Functions", &modules, &standard, &builtin_text);
+        assert!(differs.contains(&"FoldFunction"), "{differs:?}");
+
+        let seq_mod = "---- MODULE SequencesExt ----\nReplaceFirstSubSeq(r, s, t) == t\nReplaceAllSubSeqs(r, s, t) == t\n====\n";
+        let differs = java_differs("SequencesExt", seq_mod);
+        assert!(
+            differs.contains(&"ReplaceFirstSubSeq") && differs.contains(&"ReplaceAllSubSeqs"),
+            "{differs:?}"
+        );
     }
 
     #[test]

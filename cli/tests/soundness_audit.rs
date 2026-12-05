@@ -26,6 +26,27 @@ mod maps;
 #[path = "soundness_audit/same_level.rs"]
 mod same_level;
 
+#[path = "soundness_audit/generator_record.rs"]
+mod generator_record;
+
+#[path = "soundness_audit/widths.rs"]
+mod widths;
+
+#[path = "soundness_audit/startup_effects.rs"]
+mod startup_effects;
+
+#[path = "soundness_audit/constraint_errors.rs"]
+mod constraint_errors;
+
+#[path = "soundness_audit/allocation.rs"]
+mod allocation;
+
+#[path = "soundness_audit/init_order.rs"]
+mod init_order;
+
+#[path = "soundness_audit/stop_totals.rs"]
+mod stop_totals;
+
 #[path = "soundness_audit/view_liveness.rs"]
 mod view_liveness;
 

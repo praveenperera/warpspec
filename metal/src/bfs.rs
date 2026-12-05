@@ -550,6 +550,7 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
                 liveness: None,
                 runtime: None,
                 pruned: Default::default(),
+                init_property_first: None,
                 symmetry: false,
                 int_bits: 64,
             },

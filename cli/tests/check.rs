@@ -1011,21 +1011,19 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
     }
 
     // past an overflow the spill search checks, in a fresh table, successors the others' full
-    // table never took, so it can name another invariant the level fails (TLC: EarlierSeen)
+    // table never took, and fails another invariant there (Preferred at x = 7), but the level's
+    // first failure in TLC's order names the verdict in every search (TLC: EarlierSeen)
     let (spec, cfg) = (
         "cli/tests/specs/LaterKept.tla",
         "cli/tests/specs/LaterKept.cfg",
     );
     let small = ["--slots", "4", "--threads", "1"];
-    for (mode, name, trace) in [
-        (&[][..], "EarlierSeen", ["0", "2"]),
-        (&["--compact", "4096"][..], "EarlierSeen", ["0", "2"]),
-        (
-            &["--compact", "4096", "--spill", spill][..],
-            "Preferred",
-            ["1", "7"],
-        ),
+    for mode in [
+        &[][..],
+        &["--compact", "4096"][..],
+        &["--compact", "4096", "--spill", spill][..],
     ] {
+        let (name, trace) = ("EarlierSeen", ["0", "2"]);
         let args = [&["check", spec, cfg, "--cpu", "--json"][..], &small, mode].concat();
         let out = run(&args);
         let v = json(&out);
@@ -7406,30 +7404,27 @@ fn simulate_checks_each_behaviors_properties() {
 }
 
 /// TLC's simulator never checks an initial-state PROPERTY (it exits 0 on this cfg), where its
-/// breadth-first search does; warpspec's simulation checks it on each initial state it walks
-/// from, and reports it as TLC's breadth-first search does
+/// breadth-first search does; warpspec's simulation matches TLC's simulator
 #[test]
-fn simulate_checks_initial_state_properties() {
+fn simulate_skips_initial_state_properties() {
     let args = [
         "check",
         "cli/tests/specs/tlc/Counter.tla",
         "cli/tests/specs/tlc/CounterInitProperty.cfg",
         "--simulate",
+        "--traces",
+        "5",
+        "--depth",
+        "5",
         "--seed",
         "1",
         "--cpu",
     ];
     let out = run(&[&args[..], &["--json"]].concat());
-    assert_eq!(out.status.code(), Some(13), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     let v = json(&out);
-    assert_eq!(v["violation"]["kind"], "initial", "{v}");
-    assert_eq!(v["violation"]["property"], "StartsAtOne", "{v}");
-    let text = stdout(&run(&args));
-    // TLC's breadth-first search, word for word
-    assert!(
-        text.contains("Error: Property StartsAtOne is violated by the initial state:\nx = 0"),
-        "{text}"
-    );
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(v["simulation"]["traces_completed"], 5, "{v}");
 }
 
 /// Fair behaviors satisfy every PROPERTY of the cfg, temporal and action alike
@@ -8349,12 +8344,11 @@ fn dump_dot_and_coverage_match_tlc() {
         },
         Case {
             // Big's step to the state that fails Small is written before Div fails to
-            // evaluate, as TLC tries Big first. Div's error in Small's level may come first
-            // in TLC's order (`MultiOverflowInv`), which no layout settles, so the run stops
-            // on it (75) rather than report the violation
+            // evaluate, as TLC tries Big first; Div's error fails in every layout, and the
+            // level's one state meets the violation first, so the run reports it as TLC does
             args: &["cli/tests/specs/DivStep.tla"],
             oracle: "divstep",
-            exit: 75,
+            exit: 12,
             coverage: None,
             pruned: 0,
         },
@@ -8653,7 +8647,7 @@ fn dump_dot_and_coverage_match_tlc() {
         "--coverage",
         "--json",
     ]);
-    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
     let v = json(&out);
     assert_eq!(v["coverage_constraint_pruned"], 0);
 
@@ -10275,6 +10269,14 @@ fn a_generator_of_another_contract_is_refused() {
             "names no generator contract".to_string(),
         ),
         (
+            "stderr",
+            format!(
+                "echo 'contract: {}' >&2\necho '// a model' > \"$3\"",
+                warpspec_trace::GENERATOR_CONTRACT
+            ),
+            "names no generator contract".to_string(),
+        ),
+        (
             "older",
             "echo '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2".to_string(),
             "names no generator contract".to_string(),
@@ -10282,7 +10284,7 @@ fn a_generator_of_another_contract_is_refused() {
         (
             "later",
             format!(
-                "echo 'contract: {}' >&2\nexit 1",
+                "while [ \"$1\" != --meta-out ]; do shift; done\necho '{{\"contract\":{}}}' > \"$2\"\nexit 1",
                 warpspec_trace::GENERATOR_CONTRACT + 1
             ),
             format!(
@@ -10962,8 +10964,10 @@ mod runtime_builtins {
     #[test]
     fn checks_tlc_makes_where_warpspec_does_not_are_refused() {
         for (spec, why) in [
-            ("RuntimeInitInvRegister", "an invariant reads a register"),
-            ("RuntimeInitExists", "an invariant reads a register"),
+            (
+                "RuntimeInitInvRegister",
+                "an invariant the generator cannot evaluate on an initial state",
+            ),
             ("RuntimeInitConRegister", "Init reads a register"),
             ("RuntimeInitPruned", "Init reads a register"),
             (
@@ -10986,6 +10990,29 @@ mod runtime_builtins {
             assert_eq!(out.status.code(), Some(1), "{spec}: {v}");
             let msg = v["error"]["message"].as_str().expect("message");
             assert!(msg.contains(why), "{spec}: {v}");
+            if spec == "RuntimeInitInvRegister" {
+                assert!(
+                    v["error"]["hint"].is_null(),
+                    "invariant-only model should not get a --skip-liveness hint: {v}"
+                );
+            }
+        }
+
+        // RuntimeInitExists settles Inv on x = 0 before Init's next state writes register 1,
+        // matching TLC's exit 12 on x = 0 on both CPU backends
+        for backend in BACKENDS {
+            let out = run(&[
+                "check",
+                "cli/tests/specs/RuntimeInitExists.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+            assert_eq!(steps(&v), [("Initial predicate", 0)], "{backend}: {v}");
         }
     }
 
@@ -11287,9 +11314,9 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
         ("cli/tests/specs/MultiLabel.tla", &[], "ok", 0),
         // a state whose successors the CONSTRAINT all pruned is ranked
         ("cli/tests/specs/OnlyPruned.tla", &[], "ok", 0),
-        // the dump keeps Big's step, built before Div fails to evaluate, and Div's error in
-        // Small's level stops the run
-        ("cli/tests/specs/DivStep.tla", &[], "error", 75),
+        // the dump keeps Big's step, built before Div fails to evaluate, and the violation
+        // Big's step meets first stops the run, as in TLC
+        ("cli/tests/specs/DivStep.tla", &[], "violation", 12),
         ("specs/regress/TraceDeadlock.tla", &[], "deadlock", 11),
         (
             "specs/regress/TraceDeadlock.tla",

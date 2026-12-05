@@ -42,6 +42,42 @@ pub struct ModelMeta {
     /// the lowered code makes them; [`Pruned::None`] for a model without any, and absent then
     #[serde(default, skip_serializing_if = "Pruned::is_none")]
     pub pruned: Pruned,
+    /// Which of Init's lists holds the first initial state whose PROPERTY conjunct fails, where
+    /// that comes before every invariant failure among Init's states, so a liveness pass
+    /// reports it before any invariant; absent where none does
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_property_first: Option<InitList>,
+}
+
+/// One of Init's lists of states: the ones the CONSTRAINT keeps, or the ones it prunes that
+/// fail a check
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum InitList {
+    Kept,
+    Pruned,
+}
+
+impl InitList {
+    /// What a generated module's `INIT_PROPERTY_FIRST` says: 1 the kept states, 2 the pruned
+    /// ones, and 0 neither; an error for any other code
+    pub fn of(code: u32) -> Result<Option<Self>, u32> {
+        match code {
+            0 => Ok(None),
+            1 => Ok(Some(Self::Kept)),
+            2 => Ok(Some(Self::Pruned)),
+            other => Err(other),
+        }
+    }
+
+    /// The code [`InitList::of`] reads back, as the model ABI carries it
+    pub fn code(list: Option<Self>) -> u32 {
+        match list {
+            None => 0,
+            Some(Self::Kept) => 1,
+            Some(Self::Pruned) => 2,
+        }
+    }
 }
 
 /// The checks a model makes on the states CONSTRAINT or ACTION_CONSTRAINT prunes, as the
@@ -330,6 +366,7 @@ impl ModelMeta {
                     cursor_words: crate::traced::cursor_words(module),
                 }),
             },
+            init_property_first: m.init_property_first,
         }
     }
 
@@ -426,6 +463,7 @@ mod tests {
             liveness: None,
             runtime: None,
             pruned: Pruned::None,
+            init_property_first: None,
             symmetry: false,
             int_bits: 64,
         }

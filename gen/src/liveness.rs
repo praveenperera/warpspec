@@ -18,6 +18,7 @@ use crate::cv::{CV, R};
 use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup, witness_groups};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use warpspec_syntax::lower::Ast;
+use warpspec_trace::gen_meta::UnderSymmetry;
 
 /// A temporal formula in negation normal form over the model's atoms
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -454,28 +455,6 @@ pub struct LiveCode {
     /// The temporal checks of a cfg with a SYMMETRY, which the host checks over every state or,
     /// asked to, over the orbits as TLC does; None without a SYMMETRY or a temporal check
     pub under_symmetry: Option<UnderSymmetry>,
-}
-
-/// What a check over the orbits, as TLC makes it, would get right of a model whose cfg has a
-/// SYMMETRY and temporal PROPERTIES
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnderSymmetry {
-    /// The PROPERTIES with a check that needs a tableau, in the cfg's order. TLC checks one
-    /// over the concrete states of each orbit in its search order, so a check over the orbits
-    /// would not reproduce its verdict, and the host checks such a model over every state
-    pub tableau: Vec<String>,
-}
-
-impl UnderSymmetry {
-    /// The line the generator prints for it on stderr, which `warpspec check` reads:
-    /// `symmetry-liveness: tableau-free`, or `symmetry-liveness: tableau P Q` naming the
-    /// PROPERTIES that need a tableau
-    pub fn line(&self) -> String {
-        match self.tableau.is_empty() {
-            true => "symmetry-liveness: tableau-free".to_string(),
-            false => format!("symmetry-liveness: tableau {}", self.tableau.join(" ")),
-        }
-    }
 }
 
 impl LiveCode {

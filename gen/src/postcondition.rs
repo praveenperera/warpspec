@@ -21,6 +21,9 @@
 //!   `ToTrace(CounterExample)` is its states in order
 //! - `Trace` has no current state to end at, so evaluating it is an error
 //! - what it prints is printed, and the files it writes are written
+//! - the definitions TLC computed once at startup keep the values they had then: they are
+//!   computed again as the check's generation computed them, reading files as its
+//!   `--io-replay` record says they were, and what they printed and wrote is not done again
 //!
 //! A POSTCONDITION that is FALSE, that is not a Boolean, or whose evaluation fails, is TLC's
 //! "Postcondition P ... is false" or "Evaluating postcondition P ... failed" (exit 10). One
@@ -36,7 +39,7 @@ use warpspec_syntax::lower::{Ast, Module};
 use crate::const_eval::{self, Finished, FrameKind};
 use crate::cv::{CV, EVAL_ERROR};
 use crate::stage::{self, Cx, V};
-use crate::{CfgValues, Front, alias, builtins_config, front, new_gen};
+use crate::{CfgValues, Front, alias, builtins_config, front, new_gen, replay_startup};
 
 /// How one POSTCONDITION came out
 enum Outcome {
@@ -61,7 +64,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         tables,
         ..
     } = front(args)?;
-    let g = new_gen(
+    let mut g = new_gen(
         &modules,
         &mut uses,
         &cfg,
@@ -73,6 +76,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         order.clone(),
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
+    let startup = replay_startup(&mut g, &modules)?;
     let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
     let models = alias::model_values(&g);
     let next = cfg.next.as_deref().unwrap_or("Next");
@@ -129,7 +133,8 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         }
     }
 
-    let io = g.builtins.take_io();
+    // TLC printed and wrote what its startup definitions did before its search
+    let io = g.builtins.take_io().since(startup);
     if !args.no_effects {
         io.apply().map_err(|m| eyre!(m))?;
     }

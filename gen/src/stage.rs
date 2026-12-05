@@ -782,6 +782,15 @@ pub struct Gen<'a> {
     /// (`startup_defs`), in module order: a use reads the value computed then, so an
     /// invariant, constraint or action never inlines one and prints again for each state
     pub startup: Vec<String>,
+    /// What the startup pass did with each `startup` definition it evaluated: one it cached
+    /// keeps its value and record field order, which `ALIAS` reuses without evaluating its
+    /// body again; one it could not cache is computed at each use, as TLC does. A definition
+    /// the pass has not reached is absent
+    pub(crate) startup_done: RefCell<HashMap<String, crate::alias::StartupDef>>,
+    /// Values a caller already computed for particular nodes (`Gen::with_known`), each
+    /// returned once by the next `ev` of its node instead of evaluating it again, so an
+    /// expression that prints or writes a file runs once when its parent is evaluated after it
+    pub(crate) known: RefCell<Vec<(usize, V)>>,
     /// `--tlc-ints`: an integer overflow TLC raises in an action is its error wherever it is
     /// reached, so one no guard precedes is checked as the model runs instead of stopping
     /// generation
@@ -1134,13 +1143,15 @@ pub enum Why {
 }
 
 impl Why {
-    pub fn name(self) -> &'static str {
+    /// The kind warpspec reads from the `--meta-out` record's site table
+    pub fn kind(self) -> warpspec_trace::gen_meta::SiteKind {
+        use warpspec_trace::gen_meta::SiteKind;
         match self {
-            Why::Int => "int",
-            Why::SeqLen => "seq_len",
-            Why::Value => "value",
-            Why::Limit => "limit",
-            Why::Cut => "cut",
+            Why::Int => SiteKind::Int,
+            Why::SeqLen => SiteKind::SeqLen,
+            Why::Value => SiteKind::Value,
+            Why::Limit => SiteKind::Limit,
+            Why::Cut => SiteKind::Cut,
         }
     }
 }
@@ -1514,6 +1525,10 @@ fn gcd(a: i64, b: i64) -> i64 {
 
 /// The most values `possible` lists for one runtime value
 const MAX_POSSIBLE: usize = 4096;
+
+/// The most members a constant interval `a..b` is listed with; the generator holds a constant
+/// set by its members, and one past this would exhaust memory before any bound applies
+const MAX_LISTED_RANGE: usize = 1 << 22;
 
 /// The index in `u` of the first of `vals` where they lie there in one run, in their order
 fn run_start(u: &Univ, vals: &[CV]) -> Option<usize> {
@@ -9901,6 +9916,13 @@ impl<'a> Gen<'a> {
                     None => Err(crate::bundled::override_error(op)),
                 };
             }
+            crate::bundled::MODIFIED_JAVA => {
+                let op = match args {
+                    [Ast::Str(op)] => op.as_str(),
+                    _ => "an operator",
+                };
+                return Err(crate::bundled::modified_java_error(op));
+            }
             crate::bundled::QUALIFIED_NATIVE => {
                 let op = match args {
                     [Ast::Str(op)] => op.as_str(),
@@ -12307,6 +12329,9 @@ impl<'a> Gen<'a> {
     }
 
     pub fn ev(&self, cx: &mut Cx, env: &Env<'a>, e: &'a Ast) -> R<V> {
+        if let Some(v) = self.take_known(e) {
+            return Ok(v);
+        }
         // what `e` stages reads its value, but where `passing` says otherwise
         let at = STORED.with(|s| s.replace(false));
         let up = HERE.with(|h| h.replace(at));
@@ -12314,6 +12339,38 @@ impl<'a> Gen<'a> {
         HERE.with(|h| h.set(up));
         STORED.with(|s| s.set(at));
         r
+    }
+
+    /// The value [`Gen::with_known`] holds for node `e`, taken so a second evaluation of
+    /// the node evaluates it
+    fn take_known(&self, e: &'a Ast) -> Option<V> {
+        let mut known = self.known.borrow_mut();
+        if known.is_empty() {
+            return None;
+        }
+        let addr = e as *const Ast as usize;
+        let at = known.iter().position(|(a, _)| *a == addr)?;
+        Some(known.remove(at).1)
+    }
+
+    /// Runs `f`, in which the first evaluation of each node of `values` gives the value
+    /// paired with it rather than evaluating the node: a caller that evaluated a condition or
+    /// an argument and then evaluates the expression around it in the same scope reuses the
+    /// value, and so runs the node's prints, file writes and checks once. Calls do not nest:
+    /// `f` evaluates, and evaluation never shapes
+    pub(crate) fn with_known<T>(&self, values: Vec<(&'a Ast, V)>, f: impl FnOnce() -> T) -> T {
+        let held = std::mem::replace(
+            &mut *self.known.borrow_mut(),
+            values
+                .into_iter()
+                .map(|(e, v)| (e as *const Ast as usize, v))
+                .collect(),
+        );
+        debug_assert!(held.is_empty(), "with_known nests");
+        let out = f();
+        // a node `f` never reached keeps no value past it
+        self.known.borrow_mut().clear();
+        out
     }
 
     #[inline(always)]
@@ -14001,6 +14058,14 @@ impl<'a> Gen<'a> {
             }
         }
         if let (C(CV::Int(lo)), C(CV::Int(hi))) = (x, y) {
+            // listed before anything bounds it, so a span past what memory holds is refused
+            // rather than allocated
+            let span = i128::from(*hi) - i128::from(*lo) + 1;
+            if span > MAX_LISTED_RANGE as i128 {
+                return Err(format!(
+                    "unsupported: the interval {lo}..{hi} has {span} members, more than the {MAX_LISTED_RANGE} the generator lists; TLC tests membership in it without listing it"
+                ));
+            }
             return Ok(C(CV::set((*lo..=*hi).map(CV::Int).collect())));
         }
         self.runtime_range(cx, x, y)
