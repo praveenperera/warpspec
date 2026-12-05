@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A set literal whose member is a record with a sequence field checks when unioned with a conditional set, as in `{m} \cup (IF c THEN S ELSE {})`. It used to stop with an encoding overflow that no wider layout fixed.
+
 ## [0.3.2] - 2026-12-09
 
 - Removed the top-level `warpspec install-nvrtc` subcommand. On-demand NVRTC downloads still run through `warpspec check --install-nvrtc`, `WARPSPEC_INSTALL_NVRTC=1`, or the interactive prompt when direct PTX declines a model or on GPUs older than `sm_70`, and NVRTC hints now follow the selected backend and GPU architecture.
