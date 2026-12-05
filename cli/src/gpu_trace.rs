@@ -90,6 +90,7 @@ pub fn failure(meta: &ModelMeta, verdict: &Verdict, stop: &KernelStop) -> Option
         | Verdict::Error(
             EvalError::Invariant(_)
             | EvalError::InitInvariant(_)
+            | EvalError::PrunedInvariant(_)
             | EvalError::EncodingOverflow(OverflowSite::Invariant(_)),
         ) => invariant(meta, stop.inv),
         Verdict::Deadlock => Some(Failure::Deadlock),
@@ -97,6 +98,40 @@ pub fn failure(meta: &ModelMeta, verdict: &Verdict, stop: &KernelStop) -> Option
             Some(Failure::Overflow)
         }
         _ => None,
+    }
+}
+
+/// Whether the GPU traces a search's `verdict` even under `--no-trace`, as only its trace
+/// settles it: an overflow computing a successor, whose action, site and fault pick what a
+/// wider layout moves and TLC's exit code, and an invariant's evaluation error on a model that
+/// checks the states CONSTRAINT or ACTION_CONSTRAINT prunes, as TLC exits 75 when a pruned
+/// successor raised it
+pub fn settled_by_trace(meta: &ModelMeta, verdict: &Verdict) -> bool {
+    match verdict {
+        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { .. })) => true,
+        Verdict::Error(EvalError::Invariant(_)) => meta.pruned.codes().is_some(),
+        _ => false,
+    }
+}
+
+/// A counterexample the GPU's trace search found: rendered, and where its path ends
+pub struct Traced {
+    pub rendered: Rendered,
+    pub end: End,
+}
+
+impl Traced {
+    /// `verdict` settled by this trace: an overflow in Next named (`name_overflow`), and an
+    /// invariant's evaluation error that a successor CONSTRAINT or ACTION_CONSTRAINT prunes
+    /// raised told apart, as TLC then fails to fingerprint that successor printing the trace
+    /// and exits 75
+    pub fn settle(&self, verdict: &mut Verdict) {
+        name_overflow(verdict, &self.rendered);
+        if let (Verdict::Error(EvalError::Invariant(n)), End::Pruned(PrunedEnd::Successor { .. })) =
+            (&*verdict, &self.end)
+        {
+            *verdict = Verdict::Error(EvalError::PrunedInvariant(n.clone()));
+        }
     }
 }
 
@@ -170,10 +205,13 @@ pub fn search<X: Expand>(
     failure: &Failure,
     limit: u64,
     rs: &Path,
-) -> Result<Rendered, NoTrace> {
+) -> Result<Traced, NoTrace> {
     let path = warpspec_trace::reconstruct(x, failure.target(), limit)
         .map_err(|e| no_trace(e, "GPU trace"))?;
-    finish(layout, &path, failure, rs)
+    Ok(Traced {
+        rendered: finish(layout, &path, failure, rs)?,
+        end: path.end,
+    })
 }
 
 /// The counterexample of a random walk through `states` that failed as `failure` says, each

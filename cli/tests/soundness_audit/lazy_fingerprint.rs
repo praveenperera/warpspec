@@ -145,6 +145,71 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
     }
 }
 
+/// A CONSTRAINT bound such as `x < 1` prunes the successor before TLC fingerprints the lazy
+/// set assigned beside it, however Next guards it. The generator once packed every variable
+/// before the bound's check, building the set and stopping with an evaluation error (exit 75)
+/// where TLC 2026.11.28 passes. An invariant that reads the set still raises TLC's error on
+/// the pruned successor, which TLC then cannot fingerprint to print, exiting 75 with no
+/// successor in the trace
+#[test]
+fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let next = |guard: &str| format!("Init == x = 0 /\\ y = {{}}\nNext == {guard}y' = {CAP}");
+    let cases = [
+        ("PrunedCap", next("x' = x + 1 /\\ "), "", Some((1, 2))),
+        (
+            "PrunedConst",
+            next("x = 0 /\\ x' = 1 /\\ "),
+            "",
+            Some((1, 2)),
+        ),
+        (
+            "PrunedGuarded",
+            next("x = 0 /\\ x' = x + 1 /\\ "),
+            "",
+            Some((1, 2)),
+        ),
+        (
+            "PrunedTyped",
+            next("x' = x + 1 /\\ "),
+            "INVARIANT TypeOK",
+            None,
+        ),
+    ];
+    for (name, defs, cfg, passes) in cases {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &spec(
+                name,
+                &format!("{defs}\nKeep == x < 1\nTypeOK == x \\in 0..2 /\\ y \\subseteq {{0}}"),
+            ),
+            &format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\n{cfg}\n"),
+        );
+        let mut runs = modes(dir.path(), name).to_vec();
+        runs.push(vec!["--no-trace".to_string()]);
+        for backend in BACKENDS {
+            for (i, mode) in runs.iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                let what = format!("{name} mode {i} {backend}: {v}");
+                match passes {
+                    Some(want) => {
+                        assert_eq!(code, Some(0), "{what}");
+                        let (d, g, _) = counts(&v);
+                        assert_eq!((d, g), want, "{what}");
+                    }
+                    None => {
+                        assert_eq!(code, Some(75), "{what}");
+                        assert_eq!(v["error"]["kind"], "evaluation", "{what}");
+                        assert_eq!(v["error"]["invariant"], "TypeOK", "{what}");
+                        assert!(v["trace"].is_null(), "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Under the VIEW `x`, TLC 2026.11.28 never evaluates `y'` and passes with 2 distinct states;
 /// the rustc runner, the one that checks a VIEW, stops as unable to pack it rather than raise
 /// TLC's error or pass with a set it never evaluated

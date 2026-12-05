@@ -94,7 +94,8 @@ impl Cause {
     /// a failed invariant
     pub fn of(verdict: &Verdict, sites: &[Site], level_overflow: bool) -> Option<Self> {
         match verdict {
-            Verdict::Violated { .. } | Verdict::Error(EvalError::Invariant(_))
+            Verdict::Violated { .. }
+            | Verdict::Error(EvalError::Invariant(_) | EvalError::PrunedInvariant(_))
                 if level_overflow =>
             {
                 Some(Cause::SameLevel)

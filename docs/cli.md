@@ -185,8 +185,8 @@ A release whose archive has no `tla-gpu-gen` is installed only if its `warpspec`
 | 12 | An invariant, or a `[]P` `PROPERTY`, violated |
 | 13 | A temporal `PROPERTY` violated, or a `PROPERTY` that fails in an initial state or on a step (`[][A]_v`, printed with a counterexample trace unless the failing step leads into a state a `CONSTRAINT` prunes) |
 | 14 | An `Assert` whose first argument is FALSE, evaluating an action or a `[][A]_v` property |
-| 75 | An error evaluating Init or an action, or computing a successor, including a value outside its inferred type, or an invariant on an initial state |
-| 76 | An error evaluating an invariant on a later state |
+| 75 | An error evaluating Init or an action, or computing a successor, including a value outside its inferred type, an invariant on an initial state, or an invariant on a successor `CONSTRAINT` or `ACTION_CONSTRAINT` prunes, which TLC then cannot fingerprint to print |
+| 76 | An error evaluating an invariant on a later state that the constraints keep |
 | 255 | Another error evaluating a `[][A]_v` property, such as a division by zero |
 | 150 | A spec SANY rejects, or a missing spec file |
 | 151 | A cfg TLC rejects: malformed, missing, or naming what the spec does not define |

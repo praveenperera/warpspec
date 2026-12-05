@@ -1773,7 +1773,11 @@ fn failure(
                     error(2104, format!("{m}."))
                 }
                 EvalError::Assumption(m) => error(2105, format!("{m}.")),
-                EvalError::Invariant(n) => error(2111, format!("Evaluating invariant {n} failed.")),
+                // TLC reports the pruned successor's error as it does a kept one's, then fails
+                // to fingerprint that successor as it prints the trace
+                EvalError::Invariant(n) | EvalError::PrunedInvariant(n) => {
+                    error(2111, format!("Evaluating invariant {n} failed."))
+                }
                 EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => error(
                     2111,
                     format!(
