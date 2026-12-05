@@ -1690,6 +1690,37 @@
       ]
     },
     {
+      "path": "specs/regress/SymFactor.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymFactor.cfg",
+          "result": "success",
+          "distinctStates": 280,
+          "totalStates": 1961,
+          "stateDepth": 13
+        },
+        {
+          "path": "specs/regress/SymFactor3.cfg",
+          "result": "success",
+          "distinctStates": 210,
+          "totalStates": 1471,
+          "stateDepth": 13
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SymFactorCoupled.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymFactorCoupled.cfg",
+          "result": "success",
+          "distinctStates": 43,
+          "totalStates": 159,
+          "stateDepth": 13
+        }
+      ]
+    },
+    {
       "path": "specs/regress/SymMixed.tla",
       "models": [
         {

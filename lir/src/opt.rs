@@ -38,6 +38,69 @@ pub fn optimize(m: &Module) -> Module {
     truth_tables(&simplify(m))
 }
 
+/// [`optimize`] over the functions `roots` call, directly or through others, alone: a backend
+/// that compiles only `roots` (every call inlined) gets the same code, without optimizing the
+/// rest of a large model, such as the whole safety search for a liveness atom. A module
+/// [`optimize_lowered`] already optimized is only pruned to them
+pub fn optimize_reachable(m: &Module, roots: &[&str]) -> Module {
+    let mut keep: std::collections::HashSet<&str> = roots.iter().copied().collect();
+    let mut todo: Vec<&str> = roots.to_vec();
+    let funcs: HashMap<&str, &Func> = m.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
+    while let Some(name) = todo.pop() {
+        let Some(f) = funcs.get(name) else { continue };
+        on_exprs(&f.body, |e| {
+            if let ExprKind::Call { func, .. } = &e.kind
+                && let Some((&callee, _)) = funcs.get_key_value(func.as_str())
+                && keep.insert(callee)
+            {
+                todo.push(callee);
+            }
+        });
+    }
+    let pruned = Module {
+        funcs: m
+            .funcs
+            .iter()
+            .filter(|f| keep.contains(f.name.as_str()))
+            .cloned()
+            .collect(),
+        ..m.clone()
+    };
+    if m.meta.optimized {
+        pruned
+    } else {
+        optimize(&pruned)
+    }
+}
+
+/// `m` with its functions and its liveness atoms [`optimize`]d, marked so
+/// ([`crate::ir::Meta::optimized`]): what the generator writes for the CPU JIT, which then
+/// compiles it without optimizing it again on every check
+pub fn optimize_lowered(m: &Module) -> Module {
+    if m.meta.optimized {
+        return m.clone();
+    }
+    let mut out = optimize(m);
+    if let crate::ir::Liveness::Lowered(live) = &mut out.live {
+        // the atoms call the model's functions, so they are optimized beside them
+        let names: std::collections::HashSet<&str> =
+            live.funcs.iter().map(|f| f.name.as_str()).collect();
+        let with = Module {
+            funcs: m.funcs.iter().chain(&live.funcs).cloned().collect(),
+            live: crate::ir::Liveness::Off,
+            pruned_trace: None,
+            ..m.clone()
+        };
+        live.funcs = optimize(&with)
+            .funcs
+            .into_iter()
+            .filter(|f| names.contains(f.name.as_str()))
+            .collect();
+    }
+    out.meta.optimized = true;
+    out
+}
+
 /// The module with literal operations folded, single-assignment literals and copies forwarded,
 /// identities, constant branches and dead code removed
 pub fn simplify(m: &Module) -> Module {

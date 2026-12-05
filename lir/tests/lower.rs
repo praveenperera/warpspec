@@ -295,33 +295,50 @@ fn msl_lowers_wide_integers_to_its_two_word_structs() {
     assert_eq!(lower(&model("ewd998_n3")).unwrap().widest_int(), 64);
 }
 
-/// Every checked-in safety model reads back from the file the generator writes beside its C
-/// lowering as the module it lowered to, and a file of another IR, or lowered from other
-/// generated Rust, is refused
+/// Every checked-in model reads back from the file the generator writes beside its CPU
+/// lowering as the module it lowered to, its liveness atoms and tables and, lowered with the
+/// checks of pruned states, their decoders included, and a file of another IR, or lowered
+/// from other generated Rust, is refused
 #[test]
-fn every_safety_model_round_trips_through_the_wire_format() {
+fn every_model_round_trips_through_the_wire_format() {
     let mut names: Vec<String> = std::fs::read_dir(root().join("model/gen"))
         .expect("model/gen")
         .filter_map(|e| Some(e.ok()?.path().file_stem()?.to_string_lossy().into_owned()))
         .collect();
     names.sort();
-    let mut read = 0;
+    let (mut read, mut live, mut pruned) = (0, 0, 0);
     let mut failed = Vec::new();
     for name in &names {
         let src = model(name);
-        let m = lower(&src).expect("lowers");
-        let Some(text) = warpspec_lir::wire::to_string(&m, &src) else {
-            assert_ne!(m.live, warpspec_lir::ir::Liveness::Off, "{name}");
-            continue;
-        };
-        match warpspec_lir::wire::from_str(&text, &src) {
-            Ok(back) if back == m => read += 1,
-            Ok(_) => failed.push(format!("{name}: reads back as another module")),
-            Err(e) => failed.push(format!("{name}: {e}")),
+        for m in [
+            lower(&src).expect("lowers"),
+            warpspec_lir::rust::lower_checking_pruned(&src).expect("lowers with pruned checks"),
+        ] {
+            let Some(text) = warpspec_lir::wire::to_string(&m, &src) else {
+                assert!(
+                    matches!(m.live, warpspec_lir::ir::Liveness::Unsupported(_)),
+                    "{name}: only atoms that did not lower stay off the file"
+                );
+                continue;
+            };
+            match warpspec_lir::wire::from_str(&text, &src) {
+                Ok(back) if back == m => {
+                    read += 1;
+                    live += usize::from(matches!(m.live, warpspec_lir::ir::Liveness::Lowered(_)));
+                    pruned += usize::from(matches!(m.pruned_trace, Some(Ok(_))));
+                }
+                Ok(_) => failed.push(format!("{name}: reads back as another module")),
+                Err(e) => failed.push(format!("{name}: {e}")),
+            }
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
-    assert!(read >= 20, "only {read} safety models");
+    assert!(read >= 40, "only {read} lowerings");
+    assert!(live >= 10, "only {live} lowerings with liveness atoms");
+    assert!(
+        pruned >= 4,
+        "only {pruned} lowerings with pruned states' decoders"
+    );
 
     let src = model("ewd998_n3");
     let text = warpspec_lir::wire::to_string(&lower(&src).unwrap(), &src).unwrap();

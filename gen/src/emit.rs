@@ -2,8 +2,8 @@
 //!
 //! Its API matches `model/lamport.rs` so the drivers stay the same: `State`, `Sink`,
 //! `enabled`, `successors` (the enabled-mask loop with one emit site, the shape the GPU
-//! needs), `successors_inline` (emit code at every slot, the ablation), `invariants_hold`
-//! and `fingerprint`. Constants are baked in, so `Params` is empty, and Init is a table
+//! needs), `successors_inline` (emit code at every slot, the ablation, with `--inline`; else
+//! `successors` again), `invariants_hold` and `fingerprint`. Constants are baked in, so `Params` is empty, and Init is a table
 
 use crate::cv::{CV, Sym, Univ};
 use crate::stage::temp::{self, Temp};
@@ -1063,15 +1063,28 @@ pub const FAULT_ASSERT: u32 = 3;
     };
     o.push_str(&text::fill(succ, &[(key, &block)]));
 
-    // inline ablation
-    writeln!(o, "/// `successors` with the emit code at every slot, the ablation\n#[inline(always)]\npub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {{").unwrap();
-    if m.rt.is_some() {
-        // the runtime's effects happen in slot order, which only `successors` keeps
-        o.push_str("    successors(s, p, sink)\n}\n\n");
+    // the inline ablation, which only the drivers' --inline runs. Without --inline the name
+    // stays, as the drivers call it, but runs `successors`, so a large model carries no second
+    // copy of every slot that no check runs; a model with runtime operators runs `successors`
+    // either way, as only it keeps their effects in slot order
+    let header = "#[inline(always)]\npub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {\n";
+    let ablation = m.inline && m.rt.is_none();
+    if m.inline {
+        o.push_str("/// `successors` with the emit code at every slot, the ablation\n");
+        o.push_str(header);
+        o.push_str(if ablation {
+            "    let m = enabled(s);\n    let mut n = 0u32;\n"
+        } else {
+            "    successors(s, p, sink)\n}\n\n"
+        });
     } else {
-        o.push_str("    let m = enabled(s);\n    let mut n = 0u32;\n");
+        o.push_str(
+            "/// `successors`: the model was generated without `--inline`, so it has no ablation\n",
+        );
+        o.push_str(header);
+        o.push_str("    successors(s, p, sink)\n}\n\n");
     }
-    for k in (0..n).filter(|_| m.rt.is_none()) {
+    for k in (0..n).filter(|_| ablation) {
         // a slot with nothing to check when pruned needs no call, as `pruned` returns 0 for it
         let checked = m.slots[k].pruned.is_some();
         let pruned_call = |it: &str| checked.then(|| format!("pruned_{k}(s, {it})"));
@@ -1095,7 +1108,7 @@ pub const FAULT_ASSERT: u32 = 3;
         )
         .unwrap();
     }
-    if m.rt.is_none() {
+    if ablation {
         writeln!(o, "    n\n}}\n").unwrap();
     }
 

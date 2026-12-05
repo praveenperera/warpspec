@@ -663,8 +663,6 @@ impl ModelImage {
     /// [`CompiledModel::compile_skipping_pruned_checks`]'s compilation
     pub fn compile_skipping_pruned_checks(m: &Module, runtime: bool) -> Result<Self, Error> {
         check_entry_points(m)?;
-        let optimized = warpspec_lir::opt::optimize(m);
-        let m = &optimized;
         let mut exports = vec![
             Export::plain("successors"),
             Export::abi("invariants_hold"),
@@ -677,6 +675,10 @@ impl ModelImage {
         if one_by_one {
             exports.push(Export::abi("invariant_failed"));
         }
+        // only what the entry points call is compiled, so only that is optimized
+        let names: Vec<&str> = exports.iter().map(|e| e.name).collect();
+        let optimized = warpspec_lir::opt::optimize_reachable(m, &names);
+        let m = &optimized;
         Ok(ModelImage {
             image: Image::compile(m, &exports, runtime)?,
             meta: m.meta.clone(),

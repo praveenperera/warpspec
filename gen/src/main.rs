@@ -108,9 +108,9 @@ struct Args {
     #[arg(long)]
     emit_cuda: Option<PathBuf>,
     /// Also lower the model for the CPU runner's Cranelift JIT, which checks it with no rustc:
-    /// writes the IR to this .lir file (unless the model has a liveness pass, which the file
-    /// does not hold, so the JIT lowers the Rust model itself) and its metadata and state
-    /// layout beside it as .json, unless the lowering refuses the model, which
+    /// writes the IR to this .lir file, liveness atoms and the checks of pruned states included,
+    /// so the JIT never parses the Rust model again, and its metadata and state layout beside
+    /// it as .json, unless the lowering refuses the model, which
     /// --gpu-eligibility then says why. The path must end in .lir, where the JIT looks for
     /// the IR beside the .json
     #[arg(long, value_parser = lir_path)]
@@ -201,6 +201,11 @@ struct Args {
     /// that does not hold, to OUT as `{"results": [...], "printed": [...]}`
     #[arg(long, conflicts_with_all = ["emit_msl", "emit_cuda", "emit_lir", "gpu_eligibility", "eval_alias", "explain_error"])]
     eval_postcondition: Option<PathBuf>,
+    /// Also write `successors_inline`, `successors` with the emit code at every slot, which only
+    /// the drivers' `--inline` ablation runs; without it that name calls `successors`, which
+    /// keeps a large model's file, and the CPU JIT's parse of it, to the code a check runs
+    #[arg(long)]
+    inline: bool,
 }
 
 /// How `Rejected::Init` starts for a check TLC makes as it computes the initial states, such as
@@ -1893,6 +1898,10 @@ pub struct Model {
     pub interned: Vec<(String, String)>,
     /// what TLC's runtime operators need, for a model that runs them as the search does
     pub rt: Option<rt::RtModel>,
+    /// whether `successors_inline` is the ablation (`--inline`) rather than `successors`
+    pub inline: bool,
+    /// the generators of the SYMMETRY group `canon` reduces by, empty without one
+    pub sym_gens: Vec<sym::Perm>,
     /// The sparse-set helpers the model's code calls, recorded as their calls were staged
     pub sparse: stage::SparseHelpers,
     /// The overflow sites the slots' checks name, `stage::SiteId(i + 1)` for entry i
@@ -3257,6 +3266,7 @@ fn compile_staged(
         }
     };
 
+    let mut sym_gens = Vec::new();
     let canon = match &cfg.symmetry {
         None => None,
         Some(n) => {
@@ -3267,12 +3277,19 @@ fn compile_staged(
             let mut gens = Vec::new();
             g.sym_gens(&None, &d.body, &mut gens)
                 .map_err(|m| eyre!("SYMMETRY {n}: {m}"))?;
-            let group = sym::group(&gens).map_err(e)?;
-            notes.push(format!(
-                "SYMMETRY {n}: fingerprints the least of each state's {} images",
-                group.len() + 1
-            ));
-            Some(sym::canon_src(g.layout.as_ref().unwrap(), &group).map_err(e)?)
+            let c = sym::canon(g.layout.as_ref().unwrap(), &gens).map_err(e)?;
+            notes.push(match c.walk {
+                sym::Walk::Whole { order } => format!(
+                    "SYMMETRY {n}: fingerprints the least of each state's {order} images"
+                ),
+                sym::Walk::Factored { .. } => format!(
+                    "SYMMETRY {n}: fingerprints the least of each state's {} images, found factor by factor over {} images, as its symmetry sets meet in no variable",
+                    c.walk.order(),
+                    c.walk.images()
+                ),
+            });
+            sym_gens = gens;
+            Some(c.src)
         }
     };
 
@@ -4387,6 +4404,8 @@ fn compile_staged(
         init_error,
         live,
         rt,
+        inline: args.inline,
+        sym_gens,
         sparse: g.sparse.take(),
         sites: stage::SITES.with(|t| t.borrow().0.clone()),
         word_helpers: stage::take_word_helpers(),
@@ -5756,7 +5775,7 @@ fn lower_gpu(
 }
 
 /// Writes the CPU lowering of the generated Rust `src` at `path`: its IR there, which only
-/// saves the JIT a lowering, and its metadata and the state layout `described` beside it as
+/// saves the JIT a lowering (with its liveness atoms and its checks of pruned states), and its metadata and the state layout `described` beside it as
 /// .json, which the JIT reads for everything but the code; gives its blockers, which send the
 /// model to the rustc runner
 fn lower_cpu(
@@ -5795,8 +5814,19 @@ fn lower_cpu(
         });
     match lowered {
         Ok((low, layout)) => {
-            // a module the file cannot hold leaves none, and the JIT lowers the Rust model
-            match warpspec_lir::wire::to_string(&low.module, src) {
+            // the JIT runs a model that checks pruned states with those checks, which the
+            // lowering above leaves out; a module the file cannot hold, or a lowering with the
+            // checks that fails, leaves none, and the JIT lowers the Rust model itself
+            let checking;
+            let module = if low.module.meta.pruned_checks {
+                checking = warpspec_lir::rust::lower_checking_pruned(src).ok();
+                checking.as_ref()
+            } else {
+                Some(&low.module)
+            };
+            // optimized here once, so the JIT compiles it without optimizing on each check
+            let module = module.map(warpspec_lir::opt::optimize_lowered);
+            match module.and_then(|m| warpspec_lir::wire::to_string(&m, src)) {
                 Some(text) => std::fs::write(path, text)?,
                 None => remove_stale(path)?,
             }
@@ -8571,6 +8601,217 @@ ASSUME (SUBSET (1..13)) \in SUBSET {E \in SUBSET (1..21) : \A e \in E : e <= 13}
         generate(&args).expect(name).1.types
     }
 
+    /// Up to `n` of the model's states in breadth-first order from Init, through the IR's
+    /// interpreter, as the search would meet them before reducing by the SYMMETRY
+    fn reachable_states(model: &crate::Model, report: &crate::Report, n: usize) -> Vec<Vec<u64>> {
+        use warpspec_lir::interp::{Interp, Sink, Value};
+        struct Kept(Vec<Vec<u64>>);
+        impl Sink for Kept {
+            fn generated(&mut self) {}
+            fn overflow(&mut self) {}
+            fn pruned(&mut self, _: u32) {}
+            fn emit(&mut self, state: Value) {
+                if let Value::Array(ws) = state {
+                    self.0.push(
+                        ws.iter()
+                            .map(|v| v.bits().expect("a word") as u64)
+                            .collect(),
+                    );
+                }
+            }
+        }
+        let m = warpspec_lir::lower(&emit::file(model, report)).expect("the model lowers");
+        let it = Interp::new(&m).expect("an interpreter");
+        let mut seen = std::collections::HashSet::new();
+        let mut queue: std::collections::VecDeque<Vec<u64>> = model.init.iter().cloned().collect();
+        let mut out = Vec::new();
+        while let Some(s) = queue.pop_front() {
+            if out.len() >= n {
+                break;
+            }
+            if !seen.insert(s.clone()) {
+                continue;
+            }
+            let mut kept = Kept(Vec::new());
+            let words = s
+                .iter()
+                .map(|&w| Value::Int(warpspec_lir::ir::Int::U64, i128::from(w)))
+                .collect();
+            it.call("successors", &mut [Value::Array(words)], Some(&mut kept))
+                .expect("successors");
+            queue.extend(kept.0);
+            out.push(s);
+        }
+        out
+    }
+
+    /// A product of 64 two-element groups has order 2^64, past `usize`; the note gives it
+    /// exactly, and `canon` takes the 65 images factor by factor
+    #[test]
+    fn a_symmetry_past_usize_reports_its_order() {
+        std::thread::Builder::new()
+            .stack_size(crate::GEN_STACK)
+            .spawn(|| {
+                let pairs: Vec<(String, String)> =
+                    (1..=64).map(|i| (format!("a{i}"), format!("b{i}"))).collect();
+                let names: Vec<&str> = pairs
+                    .iter()
+                    .flat_map(|(a, b)| [a.as_str(), b.as_str()])
+                    .collect();
+                let perms: Vec<String> = pairs
+                    .iter()
+                    .map(|(a, b)| format!("Permutations({{{a}, {b}}})"))
+                    .collect();
+                let spec = format!(
+                    "---- MODULE FactorOrder ----\nEXTENDS TLC\nCONSTANTS {}\nVARIABLE f\nS == {{{}}}\nInit == f = [v \\in S |-> FALSE]\nNext == \\E v \\in S : f' = [f EXCEPT ![v] = TRUE]\nPerms == {}\n====\n",
+                    names.join(", "),
+                    names.join(", "),
+                    perms.join(" \\cup ")
+                );
+                let consts: Vec<String> = names.iter().map(|n| format!("{n} = {n}")).collect();
+                let cfg = format!(
+                    "CONSTANTS {}\nINIT Init\nNEXT Next\nSYMMETRY Perms\n",
+                    consts.join("\n")
+                );
+                let dir = std::env::temp_dir().join("tla-gpu-gen-factor-order");
+                std::fs::create_dir_all(&dir).unwrap();
+                let (tla, cfg_path, out) = (
+                    dir.join("FactorOrder.tla"),
+                    dir.join("FactorOrder.cfg"),
+                    dir.join("model.rs"),
+                );
+                std::fs::write(&tla, spec).unwrap();
+                std::fs::write(&cfg_path, cfg).unwrap();
+                let args = Args::parse_from([
+                    "tla-gpu-gen",
+                    tla.to_str().unwrap(),
+                    cfg_path.to_str().unwrap(),
+                    out.to_str().unwrap(),
+                ]);
+                let (model, report) = generate(&args).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(model.sym_gens.len(), 64);
+                let note = report
+                    .notes
+                    .iter()
+                    .find(|n| n.starts_with("SYMMETRY"))
+                    .expect("a note");
+                assert!(
+                    note.contains("18446744073709551616 images, found factor by factor over 65 images"),
+                    "{note}"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// `canon` finds the least image factor by factor only for a product group whose factors'
+    /// images are independent, and then exactly the whole group's (checked against the orbits
+    /// enumerated in full); groups whose sets meet in a variable are walked whole
+    #[test]
+    fn symmetry_factors_only_when_exact() {
+        // generating and lowering FastPaxos nests deeper than a test thread's stack
+        std::thread::Builder::new()
+            .stack_size(crate::GEN_STACK)
+            .spawn(|| {
+                // (spec, cfg, whether canon finds the least image factor by factor)
+                let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+                let cases = [
+                    (
+                        "specs/regress/SymFactor.tla",
+                        "specs/regress/SymFactor.cfg",
+                        true,
+                    ),
+                    (
+                        "specs/regress/SymFactor.tla",
+                        "specs/regress/SymFactor3.cfg",
+                        true,
+                    ),
+                    (
+                        "specs/regress/SymFactorCoupled.tla",
+                        "specs/regress/SymFactorCoupled.cfg",
+                        false,
+                    ),
+                    (
+                        "specs/sym/SimplifiedFastPaxos/Paxos.tla",
+                        "specs/sym/SimplifiedFastPaxos/Paxos.cfg",
+                        false,
+                    ),
+                    (
+                        "specs/sym/Paxos/MCVoting.tla",
+                        "specs/sym/Paxos/MCVoting.cfg",
+                        false,
+                    ),
+                    (
+                        "specs/sym/GermanProtocol/MCGermanData.tla",
+                        "specs/sym/GermanProtocol/MCGermanData.cfg",
+                        false,
+                    ),
+                    (
+                        "specs/kvs/MCKVS.tla",
+                        "specs/kvs/MCKVSSafetyMedium.cfg",
+                        false,
+                    ),
+                    (
+                        "specs/regress/SymNested.tla",
+                        "specs/regress/SymNested.cfg",
+                        false,
+                    ),
+                    (
+                        "specs/regress/SymShapes.tla",
+                        "specs/regress/SymShapes.cfg",
+                        false,
+                    ),
+                    (
+                        "specs/regress/SymMapBag.tla",
+                        "specs/regress/SymMapBag.cfg",
+                        false,
+                    ),
+                ];
+                let out = std::env::temp_dir().join("tla-gpu-gen-sym-factors.rs");
+                let mut coupled_misses = 0;
+                for (spec, cfg, factors) in cases {
+                    let args = Args::parse_from([
+                        "tla-gpu-gen",
+                        &format!("{root}/{spec}"),
+                        &format!("{root}/{cfg}"),
+                        out.to_str().unwrap(),
+                        "--skip-liveness",
+                    ]);
+                    let (model, report) = generate(&args).unwrap_or_else(|e| panic!("{cfg}: {e}"));
+                    assert!(!model.sym_gens.is_empty(), "{cfg}: a SYMMETRY");
+                    let reachable = reachable_states(&model, &report, 120);
+                    assert!(reachable.len() > 10, "{cfg}: {} states", reachable.len());
+                    let d = crate::sym::test_support::differential(
+                        &model.layout,
+                        &model.sym_gens,
+                        &reachable,
+                        2000,
+                    )
+                    .unwrap_or_else(|e| panic!("{cfg}: {e}"));
+                    assert_eq!(d.factored, factors, "{cfg}");
+                    let note = report
+                        .notes
+                        .iter()
+                        .find(|n| n.starts_with("SYMMETRY"))
+                        .expect("a note");
+                    assert_eq!(note.contains("factor by factor"), factors, "{cfg}: {note}");
+                    if cfg.contains("Coupled") || cfg.contains("Paxos.cfg") {
+                        coupled_misses += d.naive_misses;
+                    }
+                }
+                // where the sets meet, the least image taken one factor at a time is not the orbit's,
+                // which is why those groups are walked whole
+                assert!(
+                    coupled_misses > 0,
+                    "factor-by-factor least images of coupled sets"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     /// A primeless fork past MULT_MAX copies of one successor packs as 0, constant or computed
     /// at run time, rather than wrapping `build`'s u32 to a count it then emits that many
     /// times; nested forks past i32 saturate rather than raise TLC's integer overflow, and the
@@ -8649,7 +8890,6 @@ ASSUME (SUBSET (1..13)) \in SUBSET {E \in SUBSET (1..21) : \A e \in E : e <= 13}
             }
         }
     }
-
     /// Sparse sets lower to MSL for Metal and to CUDA C++ for NVRTC: their helpers are spelled
     /// out per size, and a set member's order key reverses its bits
     #[test]

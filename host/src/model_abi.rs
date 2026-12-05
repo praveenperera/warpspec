@@ -2154,8 +2154,8 @@ mod tests {
                 // a width past the model's own pads its states with zero words
                 let t = args(None, true).trace;
                 let none = CheckpointArgs::default();
-                let got = outcome(generated::traced::<DynamicSpec<9>>(generated::cpu_bfs_of::<DynamicSpec<9>>(false, 4, &generated::Sizing::Fixed(1 << 16), &none, DynamicSpec::<9>::meta().check_deadlock), t, trace::PrunedChecks::Checked, 4));
-                let want = outcome(generated::traced::<P>(generated::cpu_bfs_of::<P>(false, 4, &generated::Sizing::Fixed(1 << 16), &none, P::meta().check_deadlock), t, trace::PrunedChecks::Checked, 4));
+                let got = outcome(generated::traced::<DynamicSpec<9>>(generated::cpu_bfs_of::<DynamicSpec<9>>(false, 4, &generated::Sizing::Fixed(1 << 16), &none, DynamicSpec::<9>::meta().check_deadlock, generated::Props::Off), t, trace::PrunedChecks::Checked, 4));
+                let want = outcome(generated::traced::<P>(generated::cpu_bfs_of::<P>(false, 4, &generated::Sizing::Fixed(1 << 16), &none, P::meta().check_deadlock, generated::Props::Off), t, trace::PrunedChecks::Checked, 4));
                 assert_eq!(got, want, "{name} padded to 9 words");
             }
         }

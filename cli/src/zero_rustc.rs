@@ -101,8 +101,8 @@ impl Description {
 pub struct ModelFiles {
     /// The generated Rust model, which the JIT lowers when the generator wrote no IR
     pub rust: PathBuf,
-    /// The IR the generator lowered it to (`--emit-lir`), which the JIT loads rather than
-    /// lowering the Rust model again; a model with a liveness pass has none
+    /// The IR the generator lowered it to (`--emit-lir`), liveness atoms included, which the
+    /// JIT loads rather than lowering the Rust model again
     pub lir: PathBuf,
     /// The description beside it: the metadata and the state layout
     pub description: PathBuf,
@@ -137,8 +137,8 @@ impl ModelFiles {
     }
 
     /// Whether the CPU lowering is here and is the one hashed as `lowered`: a description
-    /// and IR replaced or mixed with another lowering's (a safety-only `model.lir` beside a
-    /// description with liveness checks, say) never stand in for it
+    /// and IR replaced or mixed with another lowering's (another model's `model.lir` beside
+    /// this description, say) never stand in for it
     pub fn holds(&self, lowered: &str) -> bool {
         self.description.is_file()
             && crate::generator::lowering_hash(&self.description, &self.lir)

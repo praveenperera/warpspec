@@ -138,7 +138,9 @@ impl LiveImage {
         with.funcs.extend(live.funcs.iter().cloned());
         with.live = Liveness::Off;
         // a model that calls the runtime has no liveness pass, which the generator refuses
-        let image = Image::compile(&opt::optimize(&with), &exports, false)?;
+        // the atoms call few of the model's functions, so the rest is not optimized again
+        let names: Vec<&str> = exports.iter().map(|e| e.name).collect();
+        let image = Image::compile(&opt::optimize_reachable(&with, &names), &exports, false)?;
         Ok(Some(LiveImage {
             image,
             words: m.meta.words as usize,

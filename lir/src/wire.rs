@@ -1,6 +1,7 @@
-//! A lowered safety model as a file holds it: the generator writes the module it lowered the
-//! model to for the CPU (`--emit-lir`, `model.lir`), and the CPU JIT loads it rather than
-//! parsing the generated Rust again, which took most of a small spec's check
+//! A lowered model as a file holds it: the generator writes the module it lowered the model
+//! to for the CPU (`--emit-lir`, `model.lir`), its liveness atoms and tables and its pruned
+//! states' decoders included, and the CPU JIT loads it rather than parsing the generated Rust
+//! again, which took most of a small spec's check and most of a warm check of a large one
 //!
 //! The file names the IR it holds by [`format`], a hash of the source that defines the IR's
 //! types, so a file another build of this crate wrote reads only when its IR is this one's, and
@@ -12,7 +13,9 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::ir::{Const, Func, Intern, Liveness, Meta, Module};
+use std::collections::BTreeMap;
+
+use crate::ir::{Const, Func, Intern, Live, Liveness, Meta, Module, PrunedTrace, Table};
 
 /// The source the IR's types are defined in, which `format` hashes
 const IR_SOURCE: &str = include_str!("ir.rs");
@@ -42,7 +45,19 @@ struct Out<'a> {
     consts: &'a [Const],
     funcs: &'a [Func],
     meta: &'a Meta,
+    live: Option<LiveOut<'a>>,
+    pruned_trace: Option<&'a Result<PrunedTrace, String>>,
     intern: Option<&'a Intern>,
+}
+
+/// A lowered `live` module as the file holds it: [`Live`]'s own serialization is the
+/// metadata the liveness hosts read, which leaves out the atoms' code
+#[derive(Serialize)]
+struct LiveOut<'a> {
+    state_atoms: u64,
+    step_atoms: u64,
+    funcs: &'a [Func],
+    tables: &'a BTreeMap<String, Table>,
 }
 
 #[derive(Deserialize)]
@@ -52,23 +67,40 @@ struct In {
     consts: Vec<Const>,
     funcs: Vec<Func>,
     meta: Meta,
+    live: Option<LiveIn>,
+    pruned_trace: Option<Result<PrunedTrace, String>>,
     intern: Option<Intern>,
 }
 
+#[derive(Deserialize)]
+struct LiveIn {
+    state_atoms: u64,
+    step_atoms: u64,
+    funcs: Vec<Func>,
+    tables: BTreeMap<String, Table>,
+}
+
 /// The file's text for `module`, lowered from the generated Rust `src`, or `None` for a module
-/// with a liveness pass, which the file does not hold: only safety models run on the backends
-/// that read it
+/// whose liveness atoms did not lower, which a reader must lower again to learn why
 pub fn to_string(module: &Module, src: &str) -> Option<String> {
-    // the file holds neither the liveness atoms nor the pruned states' decoders
-    if module.live != Liveness::Off || module.pruned_trace.is_some() {
-        return None;
-    }
+    let live = match &module.live {
+        Liveness::Off => None,
+        Liveness::Lowered(l) => Some(LiveOut {
+            state_atoms: l.state_atoms,
+            step_atoms: l.step_atoms,
+            funcs: &l.funcs,
+            tables: &l.tables,
+        }),
+        Liveness::Unsupported(_) => return None,
+    };
     let out = Out {
         format: format(),
         source: source_digest(src),
         consts: &module.consts,
         funcs: &module.funcs,
         meta: &module.meta,
+        live,
+        pruned_trace: module.pruned_trace.as_ref(),
         intern: module.intern.as_ref(),
     };
     serde_json::to_string(&out).ok()
@@ -100,8 +132,15 @@ pub fn from_str(text: &str, src: &str) -> Result<Module, String> {
         consts: wire.consts,
         funcs: wire.funcs,
         meta: wire.meta,
-        live: Liveness::Off,
-        pruned_trace: None,
+        live: wire.live.map_or(Liveness::Off, |l| {
+            Liveness::Lowered(Live {
+                state_atoms: l.state_atoms,
+                step_atoms: l.step_atoms,
+                funcs: l.funcs,
+                tables: l.tables,
+            })
+        }),
+        pruned_trace: wire.pruned_trace,
         intern: wire.intern,
     })
 }

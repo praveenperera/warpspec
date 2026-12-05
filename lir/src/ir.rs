@@ -884,6 +884,10 @@ pub struct Meta {
     pub runtime: bool,
     /// Whether the search must run on one worker, as the model writes TLC's registers
     pub one_worker: bool,
+    /// Whether the functions and liveness atoms are [`crate::opt::optimize`]d already
+    /// ([`crate::opt::optimize_lowered`]), so a backend compiles them as they are
+    #[serde(default)]
+    pub optimized: bool,
     /// TLC's error the branch of Init after the last of `init` raises, which stops the run once
     /// those states are checked, or empty where none does
     #[serde(default)]
@@ -949,7 +953,7 @@ impl Live {
 
 /// A constant table of the `live` module: nested slices and tuples of strings, integers and
 /// bools, serialized as JSON arrays
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Table {
     Int(u64),
@@ -1013,7 +1017,7 @@ pub enum LazySet {
 }
 
 /// One call a trace decoder makes on its value visitor
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VisitOp {
     Int(i64),
     Bool(bool),
@@ -1027,7 +1031,7 @@ pub enum VisitOp {
 
 /// The generated `trace` module's decoders of the states CONSTRAINT or ACTION_CONSTRAINT
 /// prunes, which only the interpreter runs: a counterexample prints one such state at most
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PrunedTrace {
     /// `pruned_var(s: &State, k: u32, it: &[u64; FAM], i: usize)` and the universe decoders it
     /// calls, whose visitor calls are the `Visit*` [`HostFn`]s

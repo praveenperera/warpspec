@@ -588,8 +588,11 @@ pub fn models(root: &Path, opts: &ModelsOpts) -> Result<bool> {
     let mut failed = false;
     for g in GEN_MODELS {
         let mut cmd = Command::new(&bin);
+        // the committed models keep the `--inline` ablation, which the kernels' expand_inline
+        // and the hand-versus-generated benchmarks run
         cmd.args([g.spec, g.cfg])
             .arg(out.join(format!("{}.rs", g.name)))
+            .arg("--inline")
             .args(g.extra)
             .current_dir(root.join("specs").join(g.dir));
         let (status, log) = merged_now(&mut cmd)?;

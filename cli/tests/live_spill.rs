@@ -151,12 +151,32 @@ fn forced_spills_match_the_pass_in_memory() {
         let mem = check(spec, cfg, &[]);
         let spilled = check(spec, cfg, &["--spill", d, "--spill-ram", "0"]);
         assert_eq!(spilled.status.code(), mem.status.code(), "{cfg}");
-        let (a, own_a) = comparable(json(&mem));
-        let (b, own_b) = comparable(json(&spilled));
+        let (mut a, own_a) = comparable(json(&mem));
+        let (mut b, own_b) = comparable(json(&spilled));
+        // a model whose PROPERTIES are only initial-state and [][A]_v conjuncts checks them on
+        // the plain search in memory (`mode: "cpu"`), and on the spilling liveness pass when
+        // `--spill` asks for it (`mode: "cpu-liveness"`), with the same verdict and counts
+        let steps_plain = a["runner"]["mode"] == "cpu" && b["runner"]["mode"] == "cpu-liveness";
+        if steps_plain {
+            for v in [&mut a, &mut b] {
+                if let Some(r) = v.get_mut("runner").and_then(Value::as_object_mut) {
+                    r.remove("mode");
+                    r.remove("extra");
+                    r.remove("status");
+                }
+            }
+        }
         assert_eq!(b, a, "{cfg}");
         // a run whose pass ran spilled it; an error before the pass leaves no graph
         if own_a.get("spilled").is_some() {
             assert_eq!(own_a["spilled"], false, "{cfg}");
+            assert_eq!(own_b["spilled"], true, "{cfg}: {own_b}");
+            assert_eq!(own_b["ram_budget"], 0, "{cfg}");
+            assert!(
+                own_b["spill_bytes"].as_u64().is_some_and(|n| n > 0),
+                "{cfg}: {own_b}"
+            );
+        } else if steps_plain {
             assert_eq!(own_b["spilled"], true, "{cfg}: {own_b}");
             assert_eq!(own_b["ram_budget"], 0, "{cfg}");
             assert!(

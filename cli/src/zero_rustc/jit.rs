@@ -4,9 +4,9 @@
 //! The code is the generated Rust model lowered to warpspec-lir and compiled by
 //! warpspec-cranelift; the names, Init's states and the state decoder come from the
 //! description the generator wrote beside its CPU lowering ([`Description`]). The liveness
-//! pass's tables, when the PROPERTIES need one, come from the generated model's `live` module
-//! with the atoms `live_state` and `live_step` Cranelift compiles, and the description's must
-//! match them. Every table and the compiled code are leaked: the process runs
+//! pass's tables, when the PROPERTIES need one, come from the generated model's `live` module,
+//! as the generator's `.lir` holds it or as lowered here from the Rust, with the atoms
+//! `live_state` and `live_step` Cranelift compiles, and the description's must match them. Every table and the compiled code are leaked: the process runs
 //! this one model until it exits
 //!
 //! A model whose states hold handles into an interned-value arena gets one arena
@@ -138,13 +138,12 @@ fn leak_names<'a>(names: impl Iterator<Item = &'a str>) -> (*const StrRef, usize
 }
 
 /// The IR of the generated model `src`: the generator's, from the `.lir` text `lir` it wrote
-/// beside its description, when this build reads it, it was lowered from `src` and the model
-/// checks no pruned state (the generator's lowering leaves those checks out), else lowered
-/// here with them
+/// beside its description, when this build reads it, it was lowered from `src` and it keeps the
+/// checks of pruned states the model makes, else lowered here with them
 fn module(src: &str, lir: Option<&str>) -> Result<Module> {
     if let Some(text) = lir
         && let Ok(m) = warpspec_lir::wire::from_str(text, src)
-        && !m.meta.pruned_checks
+        && (!m.meta.pruned_checks || m.meta.pruned_lowered)
     {
         return Ok(m);
     }

@@ -450,14 +450,8 @@ struct Bound {
 /// Whether the step `s -> t` fails a PROPERTY's `[][A]_v` conjunct or cannot evaluate one,
 /// as the liveness pass decides it; `bits` is scratch space
 fn fails_action<P: Spec>(s: &P::St, t: &P::St, bits: &mut Vec<u64>) -> bool {
-    bits.clear();
     bits.resize(P::meta().live.step_atoms.div_ceil(64).max(1), 0);
-    let e = P::live_step(s, t, true, bits);
-    P::meta()
-        .live
-        .action
-        .iter()
-        .any(|&(_, a)| e == a + 1 || bits[a as usize / 64] >> (a % 64) & 1 == 0)
+    crate::generated::fails_action::<P>(s, t, bits)
 }
 
 /// The liveness pass when the model needs one, then the search; the runner's JSON object,

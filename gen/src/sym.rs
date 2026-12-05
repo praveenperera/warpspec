@@ -4,6 +4,14 @@
 //! hashes the least of a state and its images, which is constant on each orbit, so the
 //! distinct states found are the orbits TLC's least-value representative finds, whatever
 //! order either side compares in
+//!
+//! Permutations of disjoint sets of model values (`Permutations(A) \cup Permutations(B)`)
+//! generate the direct product of their groups. When the images show that no factor moves a
+//! bit another factor moves or reads (no variable holds values of both sets, say), the least
+//! image under the product is each factor's least image in its own bits, so `canon` finds it
+//! factor by factor, `|A|! + |B|!` images in place of `|A|! * |B|!`, with the same result to
+//! the bit. Any coupling, down to one field whose position one set picks and whose value the
+//! other remaps, keeps the whole group's images
 
 use crate::cv::{CV, R, Sym, Univ};
 use crate::ty::{Edge, KeySeg, Lay, Layout, Pos, Ty, clog2};
@@ -921,7 +929,7 @@ impl Tables {
         (at, at + cs.len())
     }
 
-    fn push(&mut self, e: Emit, words: usize) {
+    fn push(&mut self, e: &Image, words: usize) {
         for w in 0..words {
             self.shift_at.push(self.shifts.len());
             self.look_at.push(self.looks.len());
@@ -952,8 +960,8 @@ impl Tables {
                     .push((l.src.lo().w, l.src.lo().off, l.dst.off, c0, c1));
             }
         }
-        for (n, slots) in e.sorts {
-            self.sorts.entry(n.id).or_insert((n, slots));
+        for (n, slots) in &e.sorts {
+            self.sorts.entry(n.id).or_insert((*n, slots.clone()));
         }
     }
 
@@ -997,22 +1005,278 @@ fn table_const(name: &str, ty: &str, items: Vec<String>, zero: &str) -> String {
 pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
     let mut tables = HashMap::new();
     let mut flat = Vec::new();
-    let mut t = Tables::default();
+    let images = images(layout, group, &mut tables, &mut flat)?;
+    Ok(tables_src(layout, &[images], &flat))
+}
+
+/// The images of the elements of `group` over `layout`, their remap tables added to `tables`
+/// and `flat`
+fn images(
+    layout: &Layout,
+    group: &[Perm],
+    tables: &mut HashMap<Vec<u64>, u32>,
+    flat: &mut Vec<u64>,
+) -> R<Vec<Image>> {
+    let mut out = Vec::new();
     for p in group {
         let mut e = Emit {
             p,
             shifts: BTreeMap::new(),
             looks: Vec::new(),
             dyns: Vec::new(),
-            tables: &mut tables,
-            flat: &mut flat,
+            tables: &mut *tables,
+            flat: &mut *flat,
             sorts: Vec::new(),
         };
         for (n, l) in &layout.vars {
             e.mv(l, l, n)?;
         }
-        t.push(e, layout.words);
+        out.push(Image {
+            perm: p.clone(),
+            shifts: e.shifts,
+            looks: e.looks,
+            dyns: e.dyns,
+            sorts: e.sorts,
+        });
     }
+    Ok(out)
+}
+
+/// `canon` for a SYMMETRY group, with how it walks the group
+pub struct Canon {
+    pub src: String,
+    pub walk: Walk,
+}
+
+/// How `canon` finds a state's least image
+pub enum Walk {
+    /// Over every element of the group, of this order (the identity included)
+    Whole { order: usize },
+    /// Factor by factor, over a direct product of groups of these orders
+    Factored { orders: Vec<usize> },
+}
+
+impl Walk {
+    /// The group's order in decimal, exact however many factors multiply into it
+    pub fn order(&self) -> String {
+        match self {
+            Walk::Whole { order } => order.to_string(),
+            Walk::Factored { orders } => decimal_product(orders),
+        }
+    }
+
+    /// The images `canon` builds per state, the state itself included
+    pub fn images(&self) -> usize {
+        match self {
+            Walk::Whole { order } => *order,
+            Walk::Factored { orders } => orders.iter().map(|f| f - 1).sum::<usize>() + 1,
+        }
+    }
+}
+
+/// The product of `xs` in decimal, in base-10^9 limbs so no product overflows
+fn decimal_product(xs: &[usize]) -> String {
+    const BASE: u128 = 1_000_000_000;
+    // least significant limb first
+    let mut limbs: Vec<u128> = vec![1];
+    for &x in xs {
+        let mut carry = 0u128;
+        for l in &mut limbs {
+            let v = *l * x as u128 + carry;
+            *l = v % BASE;
+            carry = v / BASE;
+        }
+        while carry > 0 {
+            limbs.push(carry % BASE);
+            carry /= BASE;
+        }
+    }
+    let mut out = limbs.last().unwrap().to_string();
+    for l in limbs.iter().rev().skip(1) {
+        out.push_str(&format!("{l:09}"));
+    }
+    out
+}
+
+/// `canon` for the group the generators `gens` generate: factor by factor when the group is a
+/// direct product whose factors' images are independent over `layout` ([`independent`]), else
+/// over every element of the group
+pub fn canon(layout: &Layout, gens: &[Perm]) -> R<Canon> {
+    let comps = components(gens);
+    if comps.len() > 1 {
+        let mut tables = HashMap::new();
+        let mut flat = Vec::new();
+        let mut factors = Vec::new();
+        for c in &comps {
+            factors.push(images(layout, &group(c)?, &mut tables, &mut flat)?);
+        }
+        if independent(&factors, layout.words) {
+            return Ok(Canon {
+                src: tables_src(layout, &factors, &flat),
+                walk: Walk::Factored {
+                    orders: factors.iter().map(|f| f.len() + 1).collect(),
+                },
+            });
+        }
+    }
+    let g = group(gens)?;
+    Ok(Canon {
+        src: canon_src(layout, &g)?,
+        walk: Walk::Whole { order: g.len() + 1 },
+    })
+}
+
+/// The generators split by the model values they move: two generators that move a common
+/// value land in one part, so the parts move disjoint sets of values, commute, and generate
+/// the direct product of the groups each part generates. Parts keep the generators' order,
+/// by their first generator
+fn components(gens: &[Perm]) -> Vec<Vec<Perm>> {
+    let gens: Vec<&Perm> = gens.iter().filter(|p| !p.is_empty()).collect();
+    // union-find over generator indices, joined through the values they move
+    let mut parent: Vec<usize> = (0..gens.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut owner: HashMap<&String, usize> = HashMap::new();
+    for (i, p) in gens.iter().enumerate() {
+        for v in p.keys().chain(p.values()) {
+            match owner.get(v) {
+                Some(&j) => {
+                    let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                    parent[a.max(b)] = a.min(b);
+                }
+                None => {
+                    owner.insert(v, i);
+                }
+            }
+        }
+    }
+    let mut parts: BTreeMap<usize, Vec<Perm>> = BTreeMap::new();
+    for (i, p) in gens.iter().enumerate() {
+        let r = root(&mut parent, i);
+        parts.entry(r).or_default().push((*p).clone());
+    }
+    parts.into_values().collect()
+}
+
+/// A group element's image over the layout: the masked shifts and lookups `Emit` made
+struct Image {
+    /// The element, which the arena applies to interned handles
+    perm: Perm,
+    shifts: BTreeMap<(usize, usize, i32), u64>,
+    looks: Vec<Look>,
+    /// Handles into the interned arena, permuted there
+    dyns: Vec<Look>,
+    /// Sparse sets whose slots must be sorted again
+    sorts: Vec<(Pos, Vec<Pos>)>,
+}
+
+/// Per word, a set of bit positions
+type Bits = Vec<u64>;
+
+fn set_field(b: &mut Bits, w: usize, off: u32, width: u32) {
+    b[w] |= crate::stage::mask(width) << off;
+}
+
+impl Image {
+    /// The bits the image copies to themselves, the bits it writes otherwise (moved by a
+    /// shift or written by a lookup), and the source bits those other writes read
+    fn effect(&self, words: usize) -> (Bits, Bits, Bits) {
+        let (mut same, mut moved, mut reads) = (vec![0; words], vec![0; words], vec![0; words]);
+        for (&(w, sw, d), &m) in &self.shifts {
+            let to = if d >= 0 {
+                m << d
+            } else {
+                m >> d.unsigned_abs()
+            };
+            if w == sw && d == 0 {
+                same[w] |= m;
+            } else {
+                moved[w] |= to;
+                reads[sw] |= m;
+            }
+        }
+        for l in self.looks.iter().chain(&self.dyns) {
+            set_field(&mut moved, l.dst.w, l.dst.off, l.dst.width);
+            set_field(&mut reads, l.src.lo().w, l.src.lo().off, l.src.lo().width);
+            if let Some(hi) = l.src.hi() {
+                set_field(&mut reads, hi.w, hi.off, hi.width);
+            }
+            for c in &l.conds {
+                set_field(&mut reads, c.w, c.off, c.width);
+            }
+        }
+        (same, moved, reads)
+    }
+}
+
+/// Whether the factors' images are independent: over the bits some image writes (the rest
+/// are zero in every state and every image), no two factors change a common bit, and no
+/// factor's changes read a bit another factor changes, where an image changes every bit it
+/// writes other than by copying it to itself. Then an element `a b` of the product, `a` and
+/// `b` from different factors, gives `a`'s image in the bits `a`'s factor changes, `b`'s in
+/// the bits `b`'s factor changes and the state's own bits elsewhere, so the least image
+/// under the product, compared word by word and so bit by bit, is each factor's least image
+/// in its own bits, and finding the factors' least images one after another, each from the
+/// last's result, gives it exactly
+fn independent(factors: &[Vec<Image>], words: usize) -> bool {
+    // an interned value can hold model values of every factor, and its image comes from the
+    // arena, not from its bits, so no bit test shows the factors apart; extended layouts
+    // (split-word lookups or re-sorted sparse sets) keep the whole group's CANON_EXT
+    if factors.iter().flatten().any(|i| {
+        !i.dyns.is_empty()
+            || !i.sorts.is_empty()
+            || i.looks.iter().any(|l| l.src.hi().is_some() || l.dshr != 0)
+    }) {
+        return false;
+    }
+    let effects: Vec<Vec<(Bits, Bits, Bits)>> = factors
+        .iter()
+        .map(|f| f.iter().map(|i| i.effect(words)).collect())
+        .collect();
+    let mut written = vec![0u64; words];
+    for (same, moved, _) in effects.iter().flatten() {
+        for w in 0..words {
+            written[w] |= same[w] | moved[w];
+        }
+    }
+    // per factor, the bits some element changes and the bits those changes read
+    let per: Vec<(Bits, Bits)> = effects
+        .iter()
+        .map(|f| {
+            let (mut changed, mut reads) = (vec![0u64; words], vec![0u64; words]);
+            for (same, moved, r) in f {
+                for w in 0..words {
+                    changed[w] |= written[w] & (moved[w] | !same[w]);
+                    reads[w] |= r[w];
+                }
+            }
+            (changed, reads)
+        })
+        .collect();
+    per.iter().enumerate().all(|(i, (ci, ri))| {
+        per.iter().enumerate().all(|(j, (cj, _))| {
+            i == j || (0..words).all(|w| ci[w] & cj[w] == 0 && ri[w] & cj[w] == 0)
+        })
+    })
+}
+
+/// Rust source for `canon` over the images of `factors`, one factor's elements after
+/// another's, each factor's images taken of the least image the factors before it left; one
+/// factor holding the whole group's elements is the plain least image
+fn tables_src(layout: &Layout, factors: &[Vec<Image>], flat: &[u64]) -> String {
+    let mut t = Tables::default();
+    for f in factors {
+        for i in f {
+            t.push(i, layout.words);
+        }
+    }
+    let group: Vec<Perm> = factors.iter().flatten().map(|i| i.perm.clone()).collect();
+    let group_len = group.len();
     t.shift_at.push(t.shifts.len());
     t.look_at.push(t.looks.len());
     t.dyn_at.push(t.dyns.len());
@@ -1025,7 +1289,7 @@ pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
         "/// SYMMETRY: the group's elements other than the identity"
     )
     .unwrap();
-    writeln!(o, "const SYM_N: usize = {};", group.len()).unwrap();
+    writeln!(o, "const SYM_N: usize = {group_len};").unwrap();
     writeln!(
         o,
         "/// Where the masked shifts building word w of element k's image start: entry k * W + w"
@@ -1183,25 +1447,53 @@ pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
         "0",
     ));
     if interned {
-        o.push_str(&dyn_src(&t, group));
+        o.push_str(&dyn_src(&t, &group));
     }
-    o.push_str(
-        r#"
+    o.push_str(SYM_FIELD);
+    if factors.len() == 1 {
+        let dyn_loop = if interned {
+            "            x |= sym_dyn(s, k, g);\n"
+        } else {
+            ""
+        };
+        o.push_str(&(if ext { CANON_EXT } else { CANON }).replace("@DYN@", dyn_loop));
+    } else {
+        debug_assert!(!ext && !interned);
+        writeln!(
+            o,
+            "/// SYMMETRY: the factors of the group, a direct product, whose least images `canon` finds in turn"
+        )
+        .unwrap();
+        writeln!(o, "const SYM_FACTORS: usize = {};", factors.len()).unwrap();
+        writeln!(
+            o,
+            "/// Where each factor's elements start among the elements, and where the last ends"
+        )
+        .unwrap();
+        let mut at = vec![0usize];
+        for f in factors {
+            at.push(at.last().unwrap() + f.len());
+        }
+        writeln!(
+            o,
+            "const SYM_FACTOR_AT: [u32; {}] = [{}];",
+            at.len(),
+            row(&at)
+        )
+        .unwrap();
+        o.push_str(FACTORED);
+    }
+    o
+}
+
+/// Reads a single-word field from `s`
+const SYM_FIELD: &str = r#"
 #[inline(always)]
 fn sym_field(s: &State, w: u32, off: u32, width: u32) -> u64 {
     let m = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
     (s[w as usize] >> off) & m
 }
-"#,
-    );
-    o.push_str(if ext { CANON_EXT } else { CANON });
-    let dyn_loop = if interned {
-        "            x |= sym_dyn(s, k, g);\n"
-    } else {
-        ""
-    };
-    Ok(o.replace("@DYN@", dyn_loop))
-}
+"#;
 
 /// `canon` over a layout of single-field lookups and no sparse set to sort
 const CANON: &str = r#"
@@ -1432,6 +1724,226 @@ fn sym_dyn(s: &State, k: usize, g: usize) -> u64 {
 "#,
     );
     o
+}
+
+/// `canon` factor by factor
+const FACTORED: &str = r#"
+/// The least of `s` and its images under the other elements of the SYMMETRY group, which
+/// TLC fingerprints, found factor by factor: the group is the direct product of the factors,
+/// whose images change disjoint bits and read none another changes, so each factor's least
+/// image of what the factors before it left is the least image under the whole group. An
+/// image is built a word at a time and dropped at the first word above the least so far.
+/// Inlined because the GPU build allows no calls in the PTX
+#[inline(always)]
+pub fn canon(s: &State) -> State {
+    let mut m = *s;
+    let mut f = 0;
+    while f < SYM_FACTORS {
+        // the least image so far, which this factor's elements map
+        let src = m;
+        let mut k = SYM_FACTOR_AT[f] as usize;
+        while k < SYM_FACTOR_AT[f + 1] as usize {
+            let mut t = [0u64; W];
+            // whether the image's words so far equal the least's
+            let mut tie = true;
+            let mut w = 0;
+            while w < W {
+                let g = k * W + w;
+                let mut x = 0u64;
+                let mut i = SYM_SHIFT_AT[g] as usize;
+                while i < SYM_SHIFT_AT[g + 1] as usize {
+                    let (sw, l, r, mask) = SYM_SHIFT[i];
+                    x |= ((src[sw as usize] & mask) << l) >> r;
+                    i += 1;
+                }
+                let mut i = SYM_LOOK_AT[g] as usize;
+                while i < SYM_LOOK_AT[g + 1] as usize {
+                    let (sw, so, width, dof, tab, c0, c1) = SYM_LOOK[i];
+                    let mut on = true;
+                    let mut c = c0 as usize;
+                    while c < c1 as usize {
+                        let (cw, co, cwidth, codes) = SYM_COND[c];
+                        on &= (codes >> sym_field(&src, cw, co, cwidth)) & 1 != 0;
+                        c += 1;
+                    }
+                    if on {
+                        x |= SYM_TAB[tab as usize + sym_field(&src, sw, so, width) as usize] << dof;
+                    }
+                    i += 1;
+                }
+                t[w] = x;
+                if tie {
+                    if x > m[w] {
+                        break;
+                    }
+                    tie = x == m[w];
+                }
+                w += 1;
+            }
+            // an image that stopped early is above the least; one equal to it changes nothing
+            if !tie {
+                m = t;
+            }
+            k += 1;
+        }
+        f += 1;
+    }
+    m
+}
+
+"#;
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{Image, Perm, R, components, group, images, independent};
+    use crate::ty::Layout;
+    use std::collections::HashMap;
+
+    fn field(s: &[u64], w: usize, off: u32, width: u32) -> u64 {
+        (s[w] >> off) & crate::stage::mask(width)
+    }
+
+    impl Image {
+        /// The image of `s`, as `canon` builds it from the tables
+        fn apply(&self, s: &[u64], flat: &[u64]) -> Vec<u64> {
+            let mut t = vec![0u64; s.len()];
+            for (&(w, sw, d), &m) in &self.shifts {
+                let x = s[sw] & m;
+                t[w] |= if d >= 0 {
+                    x << d
+                } else {
+                    x >> d.unsigned_abs()
+                };
+            }
+            for l in &self.looks {
+                let on = l
+                    .conds
+                    .iter()
+                    .all(|c| c.mask.wrapping_shr(field(s, c.w, c.off, c.width) as u32) & 1 != 0);
+                if on {
+                    let mut code = field(s, l.src.lo().w, l.src.lo().off, l.src.lo().width);
+                    if let Some(hi) = l.src.hi() {
+                        code |= field(s, hi.w, hi.off, hi.width) << l.src.lo().width;
+                    }
+                    let val = (flat[l.tab as usize + code as usize] >> l.dshr)
+                        & crate::stage::mask(l.dst.width);
+                    t[l.dst.w] |= val << l.dst.off;
+                }
+            }
+            for (cnt, slots) in &self.sorts {
+                let n = field(&t, cnt.w, cnt.off, cnt.width) as usize;
+                let mut vals: Vec<u64> = slots
+                    .iter()
+                    .take(n)
+                    .map(|q| field(&t, q.w, q.off, q.width))
+                    .collect();
+                vals.sort_unstable();
+                for (i, q) in slots.iter().enumerate() {
+                    let m = crate::stage::mask(q.width);
+                    t[q.w] &= !(m << q.off);
+                    if let Some(&v) = vals.get(i) {
+                        t[q.w] |= (v & m) << q.off;
+                    }
+                }
+            }
+            t
+        }
+    }
+
+    /// The least of `s` and its images under `elems`, compared word by word as `canon` does
+    fn least(s: &[u64], elems: &[Image], flat: &[u64]) -> Vec<u64> {
+        elems
+            .iter()
+            .map(|e| e.apply(s, flat))
+            .fold(s.to_vec(), |m, t| m.min(t))
+    }
+
+    /// What [`differential`] found
+    pub struct Differential {
+        /// Whether `canon` finds the least image factor by factor
+        pub factored: bool,
+        /// States whose least image, found factor by factor, differs from the whole group's:
+        /// zero whenever `factored` holds, and the reason it does not otherwise
+        pub naive_misses: usize,
+    }
+
+    /// Checks `canon`'s tables for the group `gens` generates over `layout` against the
+    /// group's orbits, enumerated in full: on the `reachable` states, the least image is the
+    /// same from every member of the orbit; and on those and on `random` pseudo-random bit
+    /// patterns over the bits the images write (which need not be states, but the proof of
+    /// [`independent`] is over bits), when the group factors, the least image found factor by
+    /// factor is the whole group's, bit for bit. Fails with the first state where either does
+    /// not hold
+    pub fn differential(
+        layout: &Layout,
+        gens: &[Perm],
+        reachable: &[Vec<u64>],
+        random: usize,
+    ) -> R<Differential> {
+        let (mut tables, mut flat) = (HashMap::new(), Vec::new());
+        let whole = images(layout, &group(gens)?, &mut tables, &mut flat)?;
+        let factors: Vec<Vec<Image>> = components(gens)
+            .iter()
+            .map(|c| images(layout, &group(c)?, &mut tables, &mut flat))
+            .collect::<R<_>>()?;
+        let words = layout.words;
+        let factored = factors.len() > 1 && independent(&factors, words);
+        // the bits some image writes; every other bit is zero in a packed state
+        let mut written = vec![0u64; words];
+        for (same, moved, _) in whole.iter().map(|i| i.effect(words)) {
+            for w in 0..words {
+                written[w] |= same[w] | moved[w];
+            }
+        }
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let patterns: Vec<Vec<u64>> = (0..random)
+            .map(|n| {
+                // sparse patterns too, as states are mostly zero bits
+                let thin = n % 2 == 0;
+                written
+                    .iter()
+                    .map(|&m| {
+                        let r = next();
+                        m & if thin { r & next() & next() } else { r }
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut naive_misses = 0;
+        for (n, s) in reachable.iter().chain(&patterns).enumerate() {
+            let want = least(s, &whole, &flat);
+            if n < reachable.len() {
+                for g in &whole {
+                    let other = least(&g.apply(s, &flat), &whole, &flat);
+                    if other != want {
+                        return Err(format!(
+                            "{s:x?} and its image {:x?} have least images {want:x?} and {other:x?}",
+                            g.apply(s, &flat)
+                        ));
+                    }
+                }
+            }
+            let stepwise = factors.iter().fold(s.clone(), |m, f| least(&m, f, &flat));
+            if stepwise != want {
+                if factored {
+                    return Err(format!(
+                        "{s:x?}: least image {want:x?}, found factor by factor {stepwise:x?}"
+                    ));
+                }
+                naive_misses += 1;
+            }
+        }
+        Ok(Differential {
+            factored,
+            naive_misses,
+        })
+    }
 }
 
 #[cfg(test)]

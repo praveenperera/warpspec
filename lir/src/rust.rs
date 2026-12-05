@@ -109,6 +109,7 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         // the generator writes `rt_start` only in a model that calls the checker's runtime
         runtime: m.fns.contains_key("rt_start"),
         one_worker: m.consts.contains_key("RT_ONE_WORKER") && m.int_const("RT_ONE_WORKER")? != 0,
+        optimized: false,
         init_error: m.init_error.clone(),
     };
     // the atoms only the liveness pass reads: outside the subset, they are left out with the
