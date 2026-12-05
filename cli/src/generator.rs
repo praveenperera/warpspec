@@ -823,7 +823,7 @@ pub struct AfterCheck {
     pub spec: PathBuf,
     pub cfg: PathBuf,
     pub flags: GenFlags,
-    pub bundled: PathBuf,
+    pub bundled: crate::runtime::Bundled,
     pub cache: crate::cache::Cache,
 }
 
@@ -873,7 +873,8 @@ impl AfterCheck {
         for lib in absolute(&self.flags.lib_first) {
             cmd.arg("--lib-first").arg(lib);
         }
-        for lib in lib_dirs(&self.flags, &self.bundled) {
+        let bundled_dir = self.bundled.modules_dir();
+        for lib in lib_dirs(&self.flags, &bundled_dir) {
             cmd.arg("--lib").arg(lib);
         }
         let output =
@@ -1084,20 +1085,26 @@ fn hex(bytes: &[u8]) -> String {
 /// ([`Generated::lowered`]); a lowering without IR, of a model with a liveness pass, hashes
 /// apart from one with it
 pub fn lowering_hash(desc: &Path, lir: &Path) -> Result<String, String> {
-    let mut h = Sha256::new();
     let bytes = std::fs::read(desc)
         .map_err(|e| format!("read the CPU lowering {}: {e}", desc.display()))?;
-    // each file's length first, so no two pairs hash alike
-    h.update((bytes.len() as u64).to_le_bytes());
-    h.update(&bytes);
-    match std::fs::read(lir) {
-        Ok(bytes) => {
-            h.update(b"lir");
-            h.update((bytes.len() as u64).to_le_bytes());
-            h.update(&bytes);
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    let lir_bytes = match std::fs::read(lir) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("read the CPU lowering {}: {e}", lir.display())),
+    };
+    Ok(lowering_hash_bytes(&bytes, lir_bytes.as_deref()))
+}
+
+/// Computes the lowering digest from already-read regular-file bytes
+pub fn lowering_hash_bytes(desc: &[u8], lir: Option<&[u8]>) -> String {
+    let mut h = Sha256::new();
+    // each file's length first, so no two pairs hash alike
+    h.update((desc.len() as u64).to_le_bytes());
+    h.update(desc);
+    if let Some(bytes) = lir {
+        h.update(b"lir");
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
     }
-    Ok(hex(&h.finalize()))
+    hex(&h.finalize())
 }

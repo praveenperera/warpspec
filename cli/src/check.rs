@@ -8,7 +8,7 @@ use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
 use crate::alias::AliasRun;
 use crate::backend::{Backend, BackendChoice, GpuSetup, NoGpu};
-use crate::cache::{self, Cache};
+use crate::cache::{self, Cache, CacheHit, CacheUse, MODEL_FILE};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::download;
 use crate::eligibility::{self, Gpu};
@@ -158,6 +158,7 @@ pub struct CheckOptions {
     /// `--continue`: search on past every failure and report them all
     pub continue_search: bool,
     pub cache_dir: Option<PathBuf>,
+    pub cache_max: Option<cache::CacheLimit>,
     pub no_cache: bool,
     /// Compile and cache the runner without running it
     pub build_only: bool,
@@ -601,9 +602,10 @@ fn run_into(
             "the model writes TLC's registers with TLCSet, so the search runs on one worker, as TLC's does".to_string(),
         );
     }
-    // the cache is on a disk the user chose for builds, where /tmp may be memory
+    // the cache is on a disk the user chose for builds, where /tmp may be memory; never pass a
+    // symlinked or non-directory `v1/spill` to the runner or orphan spill cleanup
     if let Search::Bfs(b) = &mut plan.search {
-        b.auto_spill_dir = Some(cache.spill_dir());
+        b.auto_spill_dir = cache.verified_spill_dir();
         b.symmetry_liveness = report.symmetry_liveness.as_ref().map_or_default(|r| r.mode);
     }
     // a GPU simulation's failing behavior, walked again alone for its trace
@@ -727,7 +729,14 @@ pub(crate) fn prepare(
     }
     // one generator for the whole check: its generation and every evaluation after the search
     let generator = generator.get()?;
-    let cache = Cache::locate(opts.cache_dir.as_deref()).map_err(|e| usage(format!("{e:#}")))?;
+    // --no-cache keeps nothing it builds, and so never trims what earlier checks cached
+    let use_ = if opts.no_cache {
+        CacheUse::Bypass
+    } else {
+        CacheUse::Reuse
+    };
+    let cache = Cache::locate_with(opts.cache_dir.as_deref(), opts.cache_max, use_)
+        .map_err(|e| usage(format!("{e:#}")))?;
     let bundled =
         runtime::bundled(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
     *after = Some(AfterCheck {
@@ -735,7 +744,7 @@ pub(crate) fn prepare(
         spec: inputs.spec.clone(),
         cfg: inputs.cfg.clone(),
         flags: opts.generator.clone(),
-        bundled: bundled.modules_dir(),
+        bundled: bundled.clone(),
         cache: cache.clone(),
     });
 
@@ -749,7 +758,7 @@ pub(crate) fn prepare(
         generator,
         inputs: inputs.clone(),
         flags: opts.generator.clone(),
-        modules: bundled.modules_dir(),
+        bundled,
         cache: cache.clone(),
         no_cache: opts.no_cache,
     };
@@ -774,7 +783,7 @@ pub(crate) fn prepare(
         });
     }
     let setup = GpuSetup {
-        cache_root: &cache.root,
+        cache_root: &cache.base,
         nvrtc: nvrtc_consent(
             opts,
             std::env::var("WARPSPEC_INSTALL_NVRTC").ok().as_deref(),
@@ -815,9 +824,16 @@ pub(crate) fn prepare(
     // a CPU check lowers the model for the zero-rustc backend unless rustc is asked for
     let zero = matches!(backend, Backend::Cpu) && opts.cpu_backend.wants_lowering();
     // the CPU's generation beside the probe is this check's when the probe fell back to it
-    // and it skipped nothing; otherwise this check's own run prints and writes, once. A GPU
-    // check drops it, which stops its generator rather than waiting out its run
-    let generation = match speculative.filter(|_| zero).and_then(Speculative::finish) {
+    // and it skipped nothing; its deferred cache writes publish only now that the CPU path is
+    // selected. Otherwise this check's own run prints and writes, once. A GPU check drops the
+    // speculative thread without touching the cache
+    let generation = match speculative
+        .filter(|_| zero)
+        .and_then(Speculative::finish)
+        .and_then(|outcome| match outcome {
+            Ok(g) => adopt_speculative(g, &plan, &backend, zero).map(Ok),
+            Err(f) => Some(Err(f)),
+        }) {
         Some(g) => g,
         None => generate_for(&plan, &backend, zero, Run::Check),
     };
@@ -826,6 +842,7 @@ pub(crate) fn prepare(
         generated,
         model_src,
         inputs_hit,
+        pending: _,
     } = match generation {
         Ok(g) => g,
         // TLC prints what came before the ASSUME it stops on
@@ -908,15 +925,16 @@ pub(crate) fn prepare(
     // the CPU one only to reconstruct the trace of a violation it found, with its verdict in
     // hand
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    let pipelines =
-        (!opts.no_cache).then(|| cache.model_dir(&crate::metal::cache_key(&generated.digest)));
+    let pipelines = (!opts.no_cache)
+        .then(|| cache.model_cache_dir(&crate::metal::cache_key(&generated.digest)));
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    let (backend, metal_found) =
-        match crate::metal::stage(opts, &files.msl, &model_src, pipelines, report, backend)? {
-            crate::metal::Stage::Done(v) => return Ok(Prep::Done(v)),
-            crate::metal::Stage::Then(b) => (b, None),
-            crate::metal::Stage::Trace(f) => (Backend::Cpu, Some(f)),
-        };
+    let (backend, metal_found) = match crate::metal::stage(
+        opts, &files.msl, &model_src, pipelines, report, backend, &cache,
+    )? {
+        crate::metal::Stage::Done(v) => return Ok(Prep::Done(v)),
+        crate::metal::Stage::Then(b) => (b, None),
+        crate::metal::Stage::Trace(f) => (Backend::Cpu, Some(f)),
+    };
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
     let metal_found: Option<crate::cuda::Found> = None;
     // a GPU's failure stands through the CPU rerun that traces it, whichever GPU found it
@@ -947,9 +965,24 @@ pub(crate) fn prepare(
             cache.model_dir(&key)
         };
         if !opts.no_cache
-            && let Err(stop) = store_model(&model_dir, &model_src, &inputs)
+            && let Backend::Gpu(tc) = &backend
+            && tc.oxide().is_some()
         {
-            return without_trace(opts, report, cuda_found.as_ref(), stop, "").map(Prep::Done);
+            cache.protect(&cache.oxide_target_dir(&tc.arch));
+        }
+        if !opts.no_cache {
+            match store_model(&cache, &cache.model_cache_dir(&key), &model_src, &inputs) {
+                Ok(wrote) => {
+                    cache.protect(&model_dir);
+                    if wrote {
+                        cache.note_write();
+                    }
+                }
+                Err(stop) => {
+                    return without_trace(opts, report, cuda_found.as_ref(), stop, "")
+                        .map(Prep::Done);
+                }
+            }
         }
 
         // a CUDA violation's trace, from the search's rerun or a simulation's replay, comes
@@ -1052,14 +1085,14 @@ pub(crate) fn prepare(
 }
 
 /// What generating the model reads, owned so that the CPU's generation can run on a thread
-/// beside the GPU probe
+/// beside the GPU probe while keeping the bundled modules' shared runtime lock alive
 #[derive(Clone)]
 struct GenPlan {
     generator: generator::Generator,
     inputs: Inputs,
     flags: GenFlags,
-    /// The bundled modules, the generator's last `--lib`
-    modules: PathBuf,
+    /// The bundled modules and their shared runtime lock, the generator's last `--lib`
+    bundled: runtime::Bundled,
     cache: Cache,
     no_cache: bool,
 }
@@ -1074,6 +1107,26 @@ struct GenFiles {
     eligible: PathBuf,
 }
 
+/// What the generator digest a generation was keyed on still owes the cache once the run is
+/// selected
+enum PendingDigest {
+    /// Nothing: no record is keyed on it, or the check's own run settled it already
+    Settled,
+    /// Remembered under `digests/`, whose memo the selected run refreshes and protects
+    Remembered(CacheHit),
+    /// Hashed in memory, which the selected run remembers under `digests/`
+    Computed(cache::ComputedDigest),
+}
+
+/// Cache writes and hits a speculative generation defers until the CPU path is selected
+struct PendingPublish {
+    digest: PendingDigest,
+    /// Input record key to publish under `inputs/` once selected
+    input_record: Option<String>,
+    /// The input record a lookup hit, refreshed and protected once selected
+    recorded_hit: Option<CacheHit>,
+}
+
 /// A model generated for a backend, by the generator or recorded from an earlier check
 struct Generation {
     files: GenFiles,
@@ -1083,6 +1136,7 @@ struct Generation {
     model_src: PathBuf,
     /// A recorded generation stood in for the generator
     inputs_hit: bool,
+    pending: PendingPublish,
 }
 
 /// The CPU's generation running beside the GPU probe. Dropped unused, it kills the generator
@@ -1124,6 +1178,62 @@ impl Drop for Speculative {
     }
 }
 
+/// Settles an accepted speculative generation on the selected CPU path: re-verifies a
+/// speculative `inputs/` hit's model and protects it, then publishes the deferred cache writes
+/// and refreshes the digest memo and input record the speculative lookup read
+fn adopt_speculative(
+    mut g: Generation,
+    plan: &GenPlan,
+    backend: &Backend,
+    zero: bool,
+) -> Option<Generation> {
+    if g.inputs_hit {
+        let key = runner::cache_key(
+            &recorded_arch(backend, &g.generated)?,
+            &g.generated.digest,
+            &runtime::shared_host_dir(&plan.cache),
+        );
+        let dir = plan.cache.model_dir(&key);
+        let cache_dir = plan.cache.model_cache_dir(&key);
+        // a model missing now, as `cache clean` from before the probe began can leave it, means
+        // the speculative hit is discarded and the check generates cleanly
+        plan.cache.protect(&dir);
+        let lowered = |hash: &str| {
+            zero_rustc::ModelFiles::holds_in(&plan.cache.model_zero_cache_dir(&key, hash), hash)
+        };
+        let usable = crate::cache::has_model_marker(&cache_dir, &key)
+            && cache_dir.open_regular("model.rs").is_ok()
+            && (!zero
+                || g.generated.gpu_blockers.as_ref().is_some_and(|b| {
+                    !b.is_empty() || g.generated.lowered.as_deref().is_some_and(lowered)
+                }));
+        if !usable {
+            return None;
+        }
+    }
+    publish_generation_cache(&plan.cache, &g.generated, &mut g.pending);
+    Some(g)
+}
+
+/// Settles what a selected generation owes `cache`: refreshes and protects the digest memo and
+/// input record it read, and writes the digest memo and input record it computed. A record
+/// only saves the next check the generator run, so failing to write one fails nothing
+fn publish_generation_cache(cache: &Cache, generated: &Generated, pending: &mut PendingPublish) {
+    match std::mem::replace(&mut pending.digest, PendingDigest::Settled) {
+        PendingDigest::Settled => {}
+        PendingDigest::Remembered(hit) => cache.adopt(&hit),
+        PendingDigest::Computed(computed) => {
+            cache.publish_exe_digest(&computed);
+        }
+    }
+    if let Some(hit) = pending.recorded_hit.take() {
+        cache.adopt(&hit);
+    }
+    if let Some(input_key) = pending.input_record.take() {
+        let _ = cache.record(&input_key, generated);
+    }
+}
+
 /// The model for `backend`, lowered for the zero-rustc backend when `zero`: a recorded
 /// generation whose model is still cached stands in for the generator when the inputs are
 /// unchanged; otherwise the generator writes into scratch space and the cache is keyed on
@@ -1135,7 +1245,9 @@ fn generate_for(
     zero: bool,
     run: Run,
 ) -> Result<Generation, generator::Failed> {
+    let speculative = matches!(run, Run::Speculative(_));
     let cache = &plan.cache;
+    let modules = plan.bundled.modules_dir();
     let scratch = cache.scratch("gen").map_err(|e| {
         generator::Failed::from(Verdict::from(Stop::new(StopKind::Usage, format!("{e:#}"))))
     })?;
@@ -1160,7 +1272,7 @@ fn generate_for(
             &plan.inputs.spec,
             &plan.inputs.cfg,
             &plan.flags,
-            &plan.modules,
+            &modules,
             zero.then_some(Lowering::Lir),
         )
     };
@@ -1169,41 +1281,62 @@ fn generate_for(
         .then(input_key)
         .flatten();
     // the generator's digest names the record: remembered (or hashed now where the platform
-    // remembers none), or, the first time this cache meets the generator, hashed on a thread
-    // while the generator runs, since nothing can be recorded under a digest not yet known
+    // remembers none), or, the first time this cache meets the generator, hashed in memory on
+    // a thread while the generator runs. Lookups have no side effects: the run that is
+    // selected refreshes what they read (`publish_generation_cache`)
     let known_digest = before
         .as_ref()
         .and_then(|_| cache.known_exe_digest(plan.generator.path()));
     let digest_task = (before.is_some() && known_digest.is_none()).then(|| {
         let (cache, bin) = (cache.clone(), plan.generator.path().to_path_buf());
-        std::thread::spawn(move || cache.exe_digest(&bin))
+        std::thread::spawn(move || cache.compute_exe_digest(&bin))
     });
     let recorded = before
         .as_ref()
-        .zip(known_digest.as_deref())
-        .and_then(|(k, d)| cache.recorded(&k.key(d)))
-        .and_then(|g| {
-            let dir = cache.model_dir(&runner::cache_key(
+        .zip(known_digest.as_ref())
+        .and_then(|(k, d)| {
+            let (g, hit) = cache.recorded(&k.key(&d.digest))?;
+            let key = runner::cache_key(
                 &recorded_arch(backend, &g)?,
                 &g.digest,
                 &runtime::shared_host_dir(cache),
-            ));
+            );
+            let dir = cache.model_dir(&key);
+            let cache_dir = cache.model_cache_dir(&key);
+            if !speculative {
+                cache.protect(&dir);
+            }
             let model = dir.join("model.rs");
-            // a lowering the record says succeeded must be in the model's directory
-            let lowered = |hash: &str| zero_rustc::ModelFiles::cached(&dir, hash).holds(hash);
-            let usable = model.is_file()
+            // a lowering the record says succeeded must be in the model's directory as regular
+            // files beneath the cache root (never followed through a symlink)
+            let lowered = |hash: &str| {
+                zero_rustc::ModelFiles::holds_in(&cache.model_zero_cache_dir(&key, hash), hash)
+            };
+            let usable = crate::cache::has_model_marker(&cache_dir, &key)
+                && cache_dir.open_regular("model.rs").is_ok()
                 && (!zero
                     || g.gpu_blockers.as_ref().is_some_and(|b| {
                         !b.is_empty() || g.lowered.as_deref().is_some_and(lowered)
                     }));
-            usable.then_some((g, model))
+            usable.then_some((g, model, hit))
         });
-    if let Some((generated, model_src)) = recorded {
+    if let Some((generated, model_src, hit)) = recorded {
+        let mut pending = PendingPublish {
+            digest: known_digest
+                .and_then(|k| k.memo)
+                .map_or(PendingDigest::Settled, PendingDigest::Remembered),
+            input_record: None,
+            recorded_hit: Some(hit),
+        };
+        if !speculative {
+            publish_generation_cache(cache, &generated, &mut pending);
+        }
         return Ok(Generation {
             files,
             generated,
             model_src,
             inputs_hit: true,
+            pending,
         });
     }
     let (effects, cancel) = match run {
@@ -1224,7 +1357,7 @@ fn generate_for(
         lowering,
         &plan.flags,
         &effects,
-        &plan.modules,
+        &modules,
         cancel,
     )?;
     // the record only saves the next check the generator run, so failing to write it fails
@@ -1232,18 +1365,36 @@ fn generate_for(
     // key must still match afterwards
     // a generation that read the environment or a file, printed or wrote one must run again
     // on the next check, as TLC does all of that each time it starts
-    if let Some(k) = &before
-        && generated.effects.is_empty()
-        && let Some(digest) = known_digest.or_else(|| digest_task?.join().ok().flatten())
-        && input_key().as_ref() == Some(k)
-    {
-        let _ = cache.record(&k.key(&digest), &generated);
+    let computed_digest = digest_task.and_then(|t| t.join().ok().flatten());
+    let digest = known_digest
+        .as_ref()
+        .map(|k| k.digest.as_str())
+        .or_else(|| computed_digest.as_ref().map(|d| d.digest.as_str()));
+    let input_record = before
+        .as_ref()
+        .filter(|_| generated.effects.is_empty())
+        .zip(digest)
+        .filter(|(k, _)| input_key().as_ref() == Some(*k))
+        .map(|(k, d)| k.key(d));
+    let digest = match (known_digest.and_then(|k| k.memo), computed_digest) {
+        (Some(memo), _) => PendingDigest::Remembered(memo),
+        (None, Some(computed)) => PendingDigest::Computed(computed),
+        (None, None) => PendingDigest::Settled,
+    };
+    let mut pending = PendingPublish {
+        digest,
+        input_record,
+        recorded_hit: None,
+    };
+    if !speculative {
+        publish_generation_cache(cache, &generated, &mut pending);
     }
     Ok(Generation {
         model_src: files.out.clone(),
         files,
         generated,
         inputs_hit: false,
+        pending,
     })
 }
 
@@ -1291,6 +1442,7 @@ fn lower_for_cpu(
     let effects = EffectMode::Skip {
         replay: first.io_record.clone(),
     };
+    let modules = plan.bundled.modules_dir();
     let g = generator::generate(
         &plan.generator,
         &plan.inputs.spec,
@@ -1300,7 +1452,7 @@ fn lower_for_cpu(
         Some((Lowering::Lir, &files.lir)),
         &plan.flags,
         &effects,
-        &plan.modules,
+        &modules,
         None,
     )
     .map_err(|f| {
@@ -1401,26 +1553,32 @@ fn zero_rustc_stage(
         );
     };
     let files = zero_rustc::ModelFiles::cached(model_dir, hash);
+    let lowering_cache = cache.dir_for(files.lowering_dir());
     // a lowering this run wrote goes under its hash, beside the model, in place of any there
     // that is not that lowering; a recorded one is there already
-    if !files.holds(hash) {
-        std::fs::create_dir_all(files.lowering_dir())
+    if !zero_rustc::ModelFiles::holds_in(&lowering_cache, hash) {
+        lowering_cache
+            .ensure_dir()
             .map_err(|e| build(format!("create {}: {e}", files.lowering_dir().display())))?;
         // the IR, which the lowering's hash covers when the generator wrote one, goes first:
         // the description in place says the lowering is whole
         if lowered.lir.is_file() {
-            cache::copy_atomic(&lowered.lir, &files.lir).map_err(|e| build(format!("{e:#}")))?;
+            lowering_cache
+                .copy_atomic(&lowered.lir, "model.lir", MODEL_FILE)
+                .map_err(|e| build(format!("copy {}: {e}", files.lir.display())))?;
         } else {
             // a lowering without IR leaves none of an earlier one's for the JIT to read
-            match std::fs::remove_file(&files.lir) {
+            match lowering_cache.remove_regular("model.lir") {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     return Err(build(format!("remove {}: {e}", files.lir.display())));
                 }
                 _ => {}
             }
         }
-        cache::copy_atomic(&lowered.description, &files.description)
-            .map_err(|e| build(format!("{e:#}")))?;
+        lowering_cache
+            .copy_atomic(&lowered.description, "model.json", MODEL_FILE)
+            .map_err(|e| build(format!("copy {}: {e}", files.description.display())))?;
+        cache.note_write();
     }
     let warpspec = match std::env::current_exe() {
         Ok(p) => p,
@@ -1436,15 +1594,9 @@ fn zero_rustc_stage(
         Err(e) => return Err(build(format!("find the warpspec executable: {e}"))),
     };
 
-    // --no-cache compiles the model afresh and keeps nothing; a budget that does not parse
-    // stops the check, as a bad flag would
-    let code = if opts.no_cache {
-        None
-    } else {
-        let c = zero_rustc::code_cache::CodeCache::new(&cache.root)
-            .map_err(|e| Stop::new(StopKind::Usage, e))?;
-        Some(c)
-    };
+    // --no-cache compiles the model afresh and keeps nothing; Cache::locate_with already
+    // parsed the cache budget once at startup
+    let code = (!opts.no_cache).then(|| cache.code_cache());
     match zero_rustc::jit::prepare(&files.rust, &files.description, code.as_ref()) {
         Ok((cached, seconds)) => Ok(ZeroStage::Run(Prepared {
             exe: Exe::Zero {
@@ -1631,21 +1783,56 @@ fn recorded_arch(backend: &Backend, g: &Generated) -> Option<String> {
     }
 }
 
-/// Keeps the generated model `model_src` in its cache directory `model_dir`, with the spec
-/// and cfg it came from
-fn store_model(model_dir: &Path, model_src: &Path, inputs: &Inputs) -> Result<(), Stop> {
+/// Keeps the generated model `model_src` in its root-anchored cache directory `model_dir`, with
+/// the spec and cfg it came from; returns whether `model.rs` was newly written (cache miss).
+/// Every directory creation, read and write is anchored to the cache root without following
+/// symlinks, so a symlink planted at `models/`, `models/<key>/`, `model.rs` or `source.txt`
+/// never touches or overwrites anything outside the cache. A pre-existing unstamped model
+/// directory is refused rather than adopted. `source.txt` is written with a new `model.rs` or
+/// when missing; a warm hit only refreshes the one there, keeping its inode and contents and
+/// obeying the hourly touch throttle, since it is a note of which spec first made the model
+fn store_model(
+    cache: &Cache,
+    model_dir: &warpspec_cachefile::CacheDir,
+    model_src: &Path,
+    inputs: &Inputs,
+) -> Result<bool, Stop> {
     let build = |what: String| Stop::new(StopKind::Build, what);
-    std::fs::create_dir_all(model_dir)
-        .map_err(|e| build(format!("create {}: {e}", model_dir.display())))?;
-    let stored = model_dir.join("model.rs");
-    if !stored.is_file() {
-        cache::copy_atomic(model_src, &stored).map_err(|e| build(format!("{e:#}")))?;
+    // never adopt a pre-existing unstamped directory; stage and rename atomically when absent
+    cache
+        .prepare_model_dir(model_dir)
+        .map_err(|e| build(format!("create {}: {e}", model_dir.path().display())))?;
+    let wrote = match model_dir.open_regular("model.rs") {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            model_dir
+                .copy_atomic(model_src, "model.rs", MODEL_FILE)
+                .map_err(|e| {
+                    build(format!(
+                        "store {}: {e}",
+                        model_dir.path().join("model.rs").display()
+                    ))
+                })?;
+            true
+        }
+        Err(e) => {
+            return Err(build(format!(
+                "open {}: {e}",
+                model_dir.path().join("model.rs").display()
+            )));
+        }
+    };
+    let source = format!("{}\n{}\n", inputs.spec.display(), inputs.cfg.display());
+    let write_source = || {
+        let _ = model_dir.write_atomic("source.txt", source.as_bytes(), MODEL_FILE);
+    };
+    match model_dir.open_regular("source.txt") {
+        Ok(_) if wrote => write_source(),
+        Ok(file) => warpspec_cachefile::touch_if_stale(&file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => write_source(),
+        Err(_) => {}
     }
-    let _ = std::fs::write(
-        model_dir.join("source.txt"),
-        format!("{}\n{}\n", inputs.spec.display(), inputs.cfg.display()),
-    );
-    Ok(())
+    Ok(wrote)
 }
 
 /// A step of handing a GPU check's model to the CPU that stopped with `stop`: a GPU check's
@@ -1800,11 +1987,22 @@ mod tests {
             spec: "S.tla".into(),
             cfg: "S.cfg".into(),
         };
-        let stop = store_model(&blocker.join("key"), &src, &inputs).expect_err("a file blocks it");
+        let blocked_cache = Cache::for_test(dir.path().to_path_buf());
+        let stop = store_model(
+            &blocked_cache,
+            &blocked_cache.model_cache_dir(&"a".repeat(20)),
+            &src,
+            &inputs,
+        )
+        .expect_err("a file blocks it");
         assert_eq!(stop.kind, StopKind::Build);
         assert!(stop.message.contains("create"), "{}", stop.message);
-        store_model(&dir.path().join("ok"), &src, &inputs).expect("a writable directory");
-        assert!(dir.path().join("ok/model.rs").is_file());
+        let ok_cache = Cache::for_test(dir.path().join("ok"));
+        let ok_key = "0".repeat(20);
+        let ok_dir = ok_cache.model_cache_dir(&ok_key);
+        store_model(&ok_cache, &ok_dir, &src, &inputs).expect("a writable directory");
+        assert!(ok_dir.path().join("model.rs").is_file());
+        assert!(ok_dir.path().join(crate::cache::MODEL_MARKER).is_file());
 
         let cli = crate::Cli::try_parse_from(["warpspec", "check", "S.tla", "--simulate"])
             .expect("the arguments parse");
