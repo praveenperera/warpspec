@@ -333,7 +333,7 @@ struct CheckArgs {
     cpu: bool,
     /// What compiles the model a CPU check runs: `jit` compiles it in-process with
     /// Cranelift, `rustc` into a cached runner; `auto` takes the JIT and falls back to rustc
-    /// for a model the JIT cannot run, such as one whose state is wider than 64 words
+    /// for a model the JIT cannot run, such as one whose state is wider than 512 words
     /// [default: $WARPSPEC_CPU_BACKEND, else auto]
     #[arg(long, value_name = "BACKEND", value_enum, conflicts_with = "gpu")]
     cpu_backend: Option<CpuBackendChoice>,
@@ -1246,6 +1246,8 @@ mod tests {
             },
             level: Vec::new(),
             replay: Some(0),
+            view: false,
+            level_overflow: false,
         };
         let refused = Stop::new(
             StopKind::Usage,

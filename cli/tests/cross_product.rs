@@ -295,10 +295,7 @@ enum Want<'a> {
 }
 
 /// Why warpspec refuses a cell, if it does
-fn refusal(model: Model, storage: Storage, extra: Extra, backend: &str) -> Option<&'static str> {
-    if model == Model::View && backend == "jit" {
-        return Some("the cfg's VIEW View is checked by the rustc CPU runner");
-    }
+fn refusal(model: Model, storage: Storage, extra: Extra) -> Option<&'static str> {
     if model == Model::View && storage != Storage::Exact {
         return Some("--compact under the cfg's VIEW is not supported");
     }
@@ -581,7 +578,7 @@ fn matrix(rep: &Rep, backend: &str) {
                 rep.name,
                 model.name()
             );
-            let want = match refusal(model, storage, extra, backend) {
+            let want = match refusal(model, storage, extra) {
                 Some(r) => Want::Refused(r),
                 None => Want::Tlc(
                     answers

@@ -42,6 +42,8 @@ fn golden(n: u32) -> Model {
             runtime: None,
             pruned: Default::default(),
             symmetry: false,
+            view: false,
+            view_init_error: false,
             int_bits: 64,
         },
         msl: GOLDEN_EWD998.to_string(),

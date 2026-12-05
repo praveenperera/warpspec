@@ -11,7 +11,7 @@ use crate::ir;
 use crate::meta::{self, ModelMeta};
 
 /// The widest state, in 64-bit words, the model ABI's drivers run (`MAX_WORDS` there)
-pub const MAX_WORDS: usize = 64;
+pub const MAX_WORDS: usize = 512;
 
 /// The model ABI's invariant code flags (`INV_EVAL_ERROR` and `INV_OVERFLOW` there)
 const INV_EVAL_ERROR: u32 = 1 << 30;

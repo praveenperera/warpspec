@@ -793,6 +793,7 @@ pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
             verdict: Stop::new(StopKind::Usage, e).into(),
         },
     };
+    let report = unordered_stops(report, inv.continue_search);
     let clock = Clock {
         started,
         finished: SystemTime::now(),
@@ -807,6 +808,26 @@ pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
     } else {
         report.verdict.exit_code()
     })
+}
+
+/// `report`, or under `-continue` a stop when the search's order cannot settle which failure
+/// TLC stops at, rather than a guess that could give another exit code
+fn unordered_stops(report: Report, continue_search: bool) -> Report {
+    let why = match &report.verdict {
+        Verdict::Violations { found, .. } if continue_search => found.unordered(),
+        _ => None,
+    };
+    match why {
+        Some(why) => Report {
+            verdict: Stop::new(StopKind::Capacity, why)
+                .with_hint(
+                    "give the search the memory to hold its fingerprints, or run without -continue",
+                )
+                .into(),
+            ..report
+        },
+        None => report,
+    }
 }
 
 /// How long TLC's search runs before its first progress report

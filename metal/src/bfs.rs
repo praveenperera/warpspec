@@ -299,7 +299,9 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     let setup_s = t_setup.elapsed().as_secs_f64();
 
     let group_u32 = u32::try_from(group)?;
-    let per_batch = if opts.levels {
+    // under a VIEW whose evaluation fails on an initial state, TLC checks Init and stops
+    let init_only = model.meta.view_init_error;
+    let per_batch = if opts.levels || init_only {
         1
     } else {
         u64::from(opts.batch.max(1))
@@ -401,7 +403,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
                 );
                 progress_due = Instant::now() + PROGRESS_EVERY;
             }
-            if stopped() {
+            if stopped() || init_only {
                 continue;
             }
             let depth = match (opts.levels, opts.progress) {
@@ -424,7 +426,9 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         // a full table loses only the states it could not hold, which running the level
         // again finds; a full frontier lost states the table holds, so it cannot be redone
         let refill = st.err & ERR_TABLE_FULL != 0 && st.err & ERR_FRONTIER_FULL == 0;
-        if !(paused || refill) || k >= opts.max_slots_log2 {
+        // under `INIT_ERROR` only Init's level runs: a full table runs it again, but a pause the
+        // step took to grow the table before the next level ends the search
+        if !(paused || refill) || k >= opts.max_slots_log2 || (init_only && !refill) {
             break;
         }
 
@@ -486,10 +490,11 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         depth: u64::from(c[CTL_DEPTH]),
         widest: u64::from(c[CTL_WIDEST]),
     };
-    let stop = (st.err != 0).then_some(Stop {
-        err: st.err,
-        inv: st.inv,
-    });
+    let stop = match st.err {
+        0 if init_only => Some(Stop::init_view()),
+        0 => None,
+        err => Some(Stop { err, inv: st.inv }),
+    };
 
     Ok(Outcome {
         totals: tot,
@@ -551,6 +556,8 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
                 runtime: None,
                 pruned: Default::default(),
                 symmetry: false,
+                view: false,
+                view_init_error: false,
                 int_bits: 64,
             },
             msl: STEPPER.to_string(),

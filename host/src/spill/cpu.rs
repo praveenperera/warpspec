@@ -37,45 +37,23 @@ struct Fresh {
     fps: Vec<u64>,
 }
 
-impl<P: Spec> Engine for Cpu<P> {
-    fn chunk(&self) -> usize {
-        self.chunk
-    }
-
-    fn geo(&self) -> cset::Geo {
-        self.hot.g
-    }
-
-    fn begin_level(&mut self, depth: u64) {
-        crate::rt::set_level(depth);
-    }
-
-    fn progress(&self, depth: u64, generated: u64, distinct: u64, queue: u64) {
-        crate::progress::level(depth, generated, distinct, queue);
-    }
-
-    fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded> {
+impl<P: Spec> Cpu<P> {
+    /// `Engine::expand`, with `work` expanding each state of a level past Init's into its
+    /// worker's sink beside the worker's own `X`; with the workers' `X`s once the chunk ran
+    /// whole, and none when it overflowed and runs again
+    pub(crate) fn expand_by<X: Default + Send>(&mut self, words: &[u64], seed: bool, out: &mut Misses, work: impl Fn(&mut LevelSink<'_, P>, &mut X, &P::St) + Sync) -> Result<(Expanded, Vec<X>)> {
         let states = [words.chunks_exact(P::W).map(P::load).collect::<Vec<P::St>>()];
         // a span of one state has nowhere smaller to go, so it may probe the whole table
         let probes = if states[0].len() == 1 { MAX_PROBE } else { PROBES };
-        let (level, inline) = (&self.level, self.inline);
-        let sinks = if seed {
+        let level = &self.level;
+        let (sinks, xs): (Vec<LevelSink<'_, P>>, Vec<X>) = if seed {
             let mut s = LevelSink::<P>::bounded(level, probes);
             for st in &states[0] {
                 s.emit(st);
             }
-            vec![s]
+            (vec![s], Vec::new())
         } else {
-            par_over(
-                &states,
-                self.threads,
-                || LevelSink::<P>::bounded(level, probes),
-                |sink, s| {
-                    if P::successors(s, inline, sink) == 0 && P::meta().check_deadlock {
-                        sink.err |= ERR_DEADLOCK;
-                    }
-                },
-            )
+            par_over(&states, self.threads, || (LevelSink::<P>::bounded(level, probes), X::default()), |(sink, x), s| work(sink, x, s)).into_iter().unzip()
         };
 
         let mut c = Counts::default();
@@ -106,7 +84,7 @@ impl<P: Spec> Engine for Cpu<P> {
             }
 
             // a pruned successor is never a miss, so the invariant it failed rides along here
-            return Ok(Expanded::Overflow(Faults { err: c.expand.err & (ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT), inv: c.expand.inv }));
+            return Ok((Expanded::Overflow(Faults { err: c.expand.err & (ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT), inv: c.expand.inv }), Vec::new()));
         }
 
         // the misses' invariants are checked once the runs show which are new, in `check_new`
@@ -122,7 +100,35 @@ impl<P: Spec> Engine for Cpu<P> {
             out.fps.extend(f.fps);
         }
 
-        Ok(Expanded::Done(c))
+        Ok((Expanded::Done(c), xs))
+    }
+}
+
+impl<P: Spec> Engine for Cpu<P> {
+    fn chunk(&self) -> usize {
+        self.chunk
+    }
+
+    fn geo(&self) -> cset::Geo {
+        self.hot.g
+    }
+
+    fn begin_level(&mut self, depth: u64) {
+        crate::rt::set_level(depth);
+    }
+
+    fn progress(&self, depth: u64, generated: u64, distinct: u64, queue: u64) {
+        crate::progress::level(depth, generated, distinct, queue);
+    }
+
+    fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded> {
+        let inline = self.inline;
+        let (e, _) = self.expand_by(words, seed, out, |sink, (), s| {
+            if P::successors(s, inline, sink) == 0 && P::meta().check_deadlock {
+                sink.err |= ERR_DEADLOCK;
+            }
+        })?;
+        Ok(e)
     }
 
     fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
@@ -188,14 +194,52 @@ fn floor_pow2(n: u64, lo: u64) -> u64 {
     1 << (63 - n.leading_zeros())
 }
 
-/// Carries on with the compact set and the spill tier a plain CPU search (`gen-cpu-bfs`
-/// without `--slots`) whose table can grow no further within `a.ram`: the table's keys become
-/// sorted runs a piece at a time, then the table is freed for a level table of `a.ram / 16`
-/// bytes (2^20..=2^26 slots) and a hot tier of `a.ram / 4` bytes, and runs and frontier chunks may take
-/// `a.ram / 4` before they go to files under `a.dir`. The table and the frontier filled the
-/// budget, so while the keys move the runs in memory come on top of it `start` is when the search began, and
-/// `extra` its summary's extra fields so far
-pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: Handed<P>, a: &Auto, start: Instant, mut extra: Value) -> Result<Value> {
+/// The spill tier an auto-sized search moves to within `a.ram`: runs and frontier chunks may
+/// take `a.ram / 4` before they go to files under `a.dir`, beside a level table of `a.ram / 16`
+/// bytes (2^20..=2^26 slots) and a hot tier of `a.ram / 4` bytes, the level table doubling when
+/// one state's successors overflow it
+pub(crate) fn auto_engine<P: Spec>(inline: bool, threads: usize, a: &Auto) -> Result<(Config, Cpu<P>)> {
+    let cfg = Config { dir: a.dir.clone(), ram: a.ram / 4 };
+    // 8 bytes a slot
+    let slots = floor_pow2(a.ram / 16 / 8, 1 << 20).min(1 << 26);
+    let nb = floor_pow2(a.ram / 4 / cset::WORDS as u64 / 8, cset::MIN_NB).min(1 << 32);
+    let eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8) as usize, grow: true, _p: PhantomData };
+    Ok((cfg, eng))
+}
+
+/// The summary's fields for the spill tier `eng` ran on
+pub(crate) fn tier_extra<P: Spec>(eng: &Cpu<P>, spill: Value, extra: &mut Value) {
+    let g = eng.hot.g;
+    extra["level_slots"] = json!(eng.level.0.len());
+    extra["compact"] = json!({"buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes()});
+    extra["spill"] = spill;
+    extra["peak_rss"] = json!(peak_rss());
+}
+
+/// Carries on with the compact set and the spill tier (`auto_engine`) a plain CPU search
+/// (`gen-cpu-bfs` without `--slots`) whose table can grow no further within `a.ram`,
+/// checkpointing through `ck` from the next level boundary on: the table's keys become sorted
+/// runs a piece at a time, then the table is freed for the tier's. The table and the frontier
+/// filled the budget, so while the keys move the runs in memory come on top of it. `start` is
+/// when the search began, and `extra` its summary's extra fields so far
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: Handed<P>, a: &Auto, start: Instant, mut extra: Value, mut ck: Option<Session>) -> Result<Value> {
+    let (store, ram, runs_s) = runs_of(table, a, threads)?;
+    let (_, mut eng) = auto_engine::<P>(inline, threads, a)?;
+    if let Some(ck) = &mut ck {
+        ck.set_mode(Mode::Spill);
+    }
+    let (tot, spill, paused) = super::resume::<P, _>(&mut eng, store, ram, threads, r, ck.as_mut())?;
+    let secs = start.elapsed().as_secs_f64();
+    extra["auto"]["table_to_runs_s"] = json!(runs_s);
+    tier_extra(&eng, spill, &mut extra);
+    Ok(crate::checkpoint::reported(ck, summary::<P>("cpu", &tot, secs, extra), paused))
+}
+
+/// The keys of `table`, an auto-sized search's, as the sorted runs of a store under `a.dir`
+/// that may keep `a.ram / 4` in host memory, a piece at a time, freeing the table; the store,
+/// that budget and the seconds it took
+pub(crate) fn runs_of(table: FpTable, a: &Auto, threads: usize) -> Result<(Store, u64, f64)> {
     let cfg = Config { dir: a.dir.clone(), ram: a.ram / 4 };
     let mut store = Store::new(&cfg, threads)?;
     // each slot holds its key at most once, so the pieces need no dedup, and runs that share
@@ -215,20 +259,22 @@ pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: H
     }
 
     drop(table);
-    let runs_s = t_runs.elapsed().as_secs_f64();
-    // 8 bytes a slot
-    let slots = floor_pow2(a.ram / 16 / 8, 1 << 20).min(1 << 26);
-    let nb = floor_pow2(a.ram / 4 / cset::WORDS as u64 / 8, cset::MIN_NB).min(1 << 32);
-    let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8) as usize, grow: true, _p: PhantomData };
-    let (tot, spill) = super::resume::<P, _>(&mut eng, store, cfg.ram, threads, r)?;
+    Ok((store, cfg.ram, t_runs.elapsed().as_secs_f64()))
+}
+
+/// Resumes, with `--recover` under an auto-sized table, a checkpoint whose visited set and
+/// frontier would not fit `a.ram` in the plain table: the search goes on in the spill tier
+/// (`auto_engine`) from the checkpoint's runs, as one that spilled before it was saved
+pub(crate) fn recover<P: Spec>(inline: bool, threads: usize, a: &Auto, mut ck: Session, deadlock: bool) -> Result<Value> {
+    ck.set_mode(Mode::Spill);
+    let (depth, held) = ck.resuming().map_or((0, 0), |l| (l.tot.depth, l.tot.distinct));
+    let (cfg, mut eng) = auto_engine::<P>(inline, threads, a)?;
+    let start = Instant::now();
+    let (tot, spill, paused) = search::<P, _>(&mut eng, &cfg, threads, false, Some(&mut ck), deadlock, true)?;
     let secs = start.elapsed().as_secs_f64();
-    let g = eng.hot.g;
-    extra["level_slots"] = json!(slots);
-    extra["auto"]["table_to_runs_s"] = json!(runs_s);
-    extra["compact"] = json!({"buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes()});
-    extra["spill"] = spill;
-    extra["peak_rss"] = json!(peak_rss());
-    Ok(summary::<P>("cpu", &tot, secs, extra))
+    let mut extra = json!({"threads": threads, "slots": 0, "alloc_s": 0.0, "inline": inline, "auto": {"start_slots": a.start, "grows": 0, "grow_s": 0.0, "ram_budget": a.ram, "spilled": true, "spill_depth": depth, "spill_states": held}});
+    tier_extra(&eng, spill, &mut extra);
+    Ok(crate::checkpoint::reported(Some(ck), summary::<P>("cpu", &tot, secs, extra), paused))
 }
 
 /// `gen-cpu-bfs --compact <nb> --spill`: the hot tier holds `nb` buckets and the level table

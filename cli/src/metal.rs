@@ -52,8 +52,6 @@ use crate::runner::{Simulate, Spill};
 /// grows whenever it is half full. A small model then never allocates or clears
 /// more than it needs
 const START_SLOTS_LOG2: u32 = 22;
-/// The CUDA driver's default frontier, 2^24 states a buffer
-const DEFAULT_FRONTIER: u64 = 1 << 24;
 /// Threads per threadgroup
 const GROUP: usize = 256;
 
@@ -266,7 +264,6 @@ fn safety(
     ran: &mut Ran,
 ) -> Result<Option<(bfs::Outcome, u64)>, Stop> {
     let state_bytes = 8 * model.meta.words as u64;
-    let init = model.init_states() as u64;
 
     let fixed = match slots {
         // the table is a power of two; a count between two is rounded up
@@ -290,7 +287,10 @@ fn safety(
     if let Some(b) = frontier.and_then(frontier_too_large) {
         return Err(Stop::new(StopKind::Capacity, b.reason).with_hint(b.hint));
     }
-    let mut cap = frontier.unwrap_or(DEFAULT_FRONTIER.max(init.next_power_of_two()));
+    // the two frontiers take at most half the working set and a buffer each, so a wide
+    // state starts with fewer states a frontier, which a full frontier quadruples below
+    let budget = (gpu.working_set() / 2).min(2 * gpu.max_buffer() as u64);
+    let mut cap = frontier.unwrap_or_else(|| model.meta.default_frontier(budget));
     // a growing table briefly holds the old table beside the new one, at most half its size
     let fits = |k: u32, cap: u64| {
         let table = 8u64 << k;
@@ -936,7 +936,7 @@ fn trace(
 ) -> Result<Rendered, String> {
     let traced = gpu_trace::ready(layout).and_then(|layout| {
         let mut tracer = Tracer::new(model).map_err(gpu_trace::kernels)?;
-        gpu_trace::search(&mut tracer, layout, failure, limit, rs)
+        gpu_trace::search(&mut tracer, layout, failure, (limit, model.meta.view), rs)
     });
     traced.map_err(|e| e.note())
 }
@@ -1026,6 +1026,9 @@ pub fn stage(
     // the kernels take deadlock at run time, so --no-deadlock turns the cfg's check off in
     // the model the searches, the walks and the tracer all read it from
     model.meta.check_deadlock = gpu_sim::deadlock(opts, &model.meta);
+    if let Some(stop) = crate::eligibility::view_mode(opts, &model.meta) {
+        return Err(stop);
+    }
     if let Some(plan) = &opts.simulate {
         return simulate(opts, plan, &model, &layout, rs, report);
     }
@@ -1172,6 +1175,8 @@ pub fn stage(
             level: vec![verdict.clone()],
             verdict,
             replay: None,
+            view: model.meta.view,
+            level_overflow: report.level_overflow,
         }));
     }
     let failed = ran
@@ -1195,6 +1200,8 @@ pub fn stage(
             level: vec![verdict.clone()],
             verdict,
             replay: None,
+            view: model.meta.view,
+            level_overflow: report.level_overflow,
         }));
     }
     if let Some(f) = failed {
@@ -1573,6 +1580,32 @@ mod tests {
         let sum = fits_compact(&gpu, &sized(1 << 28, 26, 1 << 28), 4, false, true).unwrap_err();
         assert_eq!(subject(&sum), None);
         assert!(sum.reason.contains("working set"), "{}", sum.reason);
+    }
+
+    /// Where the Metal search kept x = 2 for the view of cli/tests/specs/ViewShared.tla and
+    /// failed Inv, the trace search, in Next's order, keeps x = 1 and cannot reach it: it
+    /// says so, and leaves the violation standing, rather than call it a bug
+    #[test]
+    fn a_trace_that_keeps_another_state_for_a_view_says_so() {
+        let msl = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/view_shared.metal");
+        let (model, layout) = load(&msl).map_err(|s| s.message).expect("loads");
+        assert!(model.meta.view);
+        // the trace runs on the GPU, which a VM's paravirtual device is not one Metal accepts;
+        // gpu_trace's tests check the note on every platform
+        if let Err(e) = MetalGpu::new() {
+            eprintln!("skipping: {e:#}");
+            return;
+        }
+        let inv = Failure::Invariant {
+            code: 1,
+            kind: warpspec_trace::InvKind::Violated,
+            name: "Inv".into(),
+        };
+        assert_eq!(
+            // the trace ends at a kept state, so it reads no generated Rust
+            trace(&model, &layout, &inv, 1000, Path::new("unused.rs")).err(),
+            Some(gpu_trace::unreached_under_view())
+        );
     }
 
     /// The count limits hold whatever memory the GPU has

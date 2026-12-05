@@ -1142,9 +1142,10 @@ pub fn search<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, cfg: &Config, thre
 }
 
 /// Carries on the search `h` hands over on `eng`, whose `store` holds every state visited so
-/// far in its runs, for the model `shape` describes (whose Init, run before, it does not take);
-/// the totals and the tier's report. `ram` is the store's host-memory budget
-pub fn resume<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, store: Store, ram: u64, threads: usize, h: Handover) -> Result<(SpillTotals, Value)> {
+/// far in its runs, for the model `shape` describes (whose Init, run before, it does not take),
+/// checkpointing through `ck` from the next level boundary on; the totals, the tier's report
+/// and whether the run paused at a checkpoint. `ram` is the store's host-memory budget
+pub fn resume<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, store: Store, ram: u64, threads: usize, h: Handover, ck: Option<&mut dyn Checkpoints>) -> Result<(SpillTotals, Value, bool)> {
     let w = shape.w;
     let mut s = Search::new(eng, shape, store, ram, threads);
     let mut tot = h.tot;
@@ -1161,9 +1162,9 @@ pub fn resume<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, store: Store, ram:
     tot.gen_all += c.gen_all;
     tot.gen_in += c.gen_in;
     tot.distinct += cur.states;
-    // the search that hands over here never checkpoints
-    let (tot, report, _) = s.finish(tot, cur, None)?;
-    Ok((tot, report))
+    // the level handed over runs to its end before the first boundary, so a checkpoint
+    // holds whole levels as the plain search saves them
+    s.finish(tot, cur, ck)
 }
 
 impl<'e, E: Engine + ?Sized> Search<'e, E> {

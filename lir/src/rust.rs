@@ -93,6 +93,9 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
             .items
             .iter()
             .any(|i| matches!(i, Item::Fn(f) if f.sig.ident == "canon")),
+        // a generator that predates VIEW support writes neither flag, and lowers no VIEW model
+        view: m.consts.contains_key("VIEW") && m.int_const("VIEW")? != 0,
+        view_init_error: m.consts.contains_key("INIT_ERROR") && m.int_const("INIT_ERROR")? != 0,
         pruned_checks: m.pruned_checks,
         pruned_lowered: keep_pruned,
         init_pruned: m.init_pruned.clone(),

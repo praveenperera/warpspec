@@ -430,6 +430,31 @@ impl Violations {
             .collect()
     }
 
+    /// Why the search's order cannot settle what TLC's `-continue` reports: another failure
+    /// met in the level that TLC stops in, where the search kept no place for one of the
+    /// two (the spill tier keeps none), may come before the stop or after it
+    pub fn unordered(&self) -> Option<String> {
+        let stop = self.tlc_stop()?;
+        let level = |f: &Found| f.failure.expanded_at(f.depth);
+        let other = self.0.iter().find(|f| {
+            !std::ptr::eq(*f, stop)
+                && level(f) == level(stop)
+                && (f.first.is_none() || stop.first.is_none())
+        })?;
+        let what = |f: &Found| match f.failure.name() {
+            Some(n) => format!("{} {n}", f.failure.kind().replace('_', " ")),
+            None => f.failure.kind().replace('_', " "),
+        };
+        Some(format!(
+            "the --continue search kept no order among the states it expanded at depth {}, as \
+             it does once it spills to disk, so it cannot tell whether TLC's -continue meets the \
+             {} or the {} first",
+            level(stop),
+            what(stop),
+            what(other)
+        ))
+    }
+
     pub fn all(&self) -> &[Found] {
         &self.0
     }
@@ -1506,6 +1531,53 @@ pub fn level_overflowed(stderr: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continue_stops_on_an_unordered_tie_rather_than_guess() {
+        // ContinueKinds: Boom's Assert expanding x = 1 (depth 2), and Inv's error on x = 3, a
+        // successor of x = 2 (depth 3), both met expanding level 2
+        let found = |failure, depth, first| Found {
+            failure,
+            states: 1,
+            depth,
+            trace: None,
+            trace_text: None,
+            trace_error: None,
+            first,
+        };
+        let assert = |first| {
+            found(
+                Failure::Next {
+                    action: Some("Boom".into()),
+                    raised: Raised::Assert,
+                },
+                2,
+                first,
+            )
+        };
+        let eval = |first| found(Failure::Evaluation("Inv".into()), 3, first);
+
+        let placed = Violations::new(vec![eval(Some((2, 1))), assert(Some((2, 0)))]).unwrap();
+        assert_eq!(placed.unordered(), None);
+        let stop = placed.tlc_stop().unwrap();
+        assert_eq!(stop.failure.kind(), "assert");
+        assert_eq!(stop.failure.verdict().exit_code(), 14);
+
+        // the spill tier keeps no place, and ranking alone would stop on the evaluation (76)
+        let spilled = Violations::new(vec![eval(None), assert(None)]).unwrap();
+        let why = spilled.unordered().unwrap();
+        assert!(why.contains("depth 2"), "{why}");
+        assert!(
+            why.contains("assert") && why.contains("evaluation Inv"),
+            "{why}"
+        );
+
+        // a failure a level later than the stop needs no order
+        let later = found(Failure::Evaluation("Inv".into()), 4, None);
+        let lone = Violations::new(vec![later, assert(None)]).unwrap();
+        assert_eq!(lone.unordered(), None);
+        assert_eq!(lone.tlc_stop().unwrap().failure.kind(), "assert");
+    }
 
     #[test]
     fn a_level_lists_each_of_its_failures() {

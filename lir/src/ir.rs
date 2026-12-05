@@ -859,6 +859,14 @@ pub struct Meta {
     pub inv_overflow: u32,
     /// Whether the cfg has a SYMMETRY
     pub symmetry: bool,
+    /// Whether the cfg's VIEW fingerprints the states (`fingerprint` hashes the view), so one
+    /// fingerprint can stand for several states
+    #[serde(default)]
+    pub view: bool,
+    /// Whether TLC stops with an error evaluating the VIEW of an initial state, once Init's
+    /// states (those before it) are checked
+    #[serde(default)]
+    pub view_init_error: bool,
     /// Whether the model checks states CONSTRAINT or ACTION_CONSTRAINT prunes, as TLC does
     /// (a `pruned_<k>` function or a nonempty `INIT_PRUNED`). [`crate::lower`] leaves those
     /// checks out, so [`crate::lower_model`] refuses such a model

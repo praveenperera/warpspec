@@ -1,6 +1,7 @@
 //! The emitted PTX, run on the host simulator, against `warpspec_lir::interp`: the
 //! differential fuzz cases of warpspec-lir (lir/tests/diff_fuzz), and over every checked-in
-//! model (model/gen, and ptx/fixtures for what model/gen lacks, such as 128-bit integers)
+//! model (model/gen, and ptx/fixtures for what model/gen lacks, such as 128-bit integers and
+//! a VIEW)
 //! each entry point on reachable states and on those states with random bits flipped, then
 //! whole searches through the real kernels, with the exact visited table and with the compact
 //! set; [`trace_sim`] runs the pruned checks, the counterexample kernels and the
