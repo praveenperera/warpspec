@@ -13100,6 +13100,9 @@ impl<'a> Gen<'a> {
         })
     }
 
+    /// `e` staged one node at a time. Each arm with locals of its own is an outlined method:
+    /// a debug build gives every arm's locals a slot in one frame, which every nested
+    /// expression stacks
     fn ev_node(&self, cx: &mut Cx, env: &Env<'a>, e: &'a Ast) -> R<V> {
         use V::C;
         // binders over sets of interned values loop at run time
@@ -13116,89 +13119,24 @@ impl<'a> Gen<'a> {
         {
             return Ok(v);
         }
-        Ok(match e {
-            Ast::Num(i) => C(CV::Int(*i)),
-            Ast::Str(s) => C(CV::Str(s.clone())),
-            Ast::Bool(b) => C(CV::Bool(*b)),
-            Ast::Ident(n) => self.ident(cx, env, n)?,
-            Ast::Apply(n, args) => self.apply_op(cx, env, n, args)?,
+        match e {
+            Ast::Num(i) => Ok(C(CV::Int(*i))),
+            Ast::Str(s) => Ok(C(CV::Str(s.clone()))),
+            Ast::Bool(b) => Ok(C(CV::Bool(*b))),
+            Ast::Ident(n) => self.ident(cx, env, n),
+            Ast::Apply(n, args) => self.apply_op(cx, env, n, args),
             Ast::At => match lookup(env, "@") {
-                Some(Bind::Val(v)) => v.clone(),
-                _ => return Err("@ outside EXCEPT".into()),
+                Some(Bind::Val(v)) => Ok(v.clone()),
+                _ => Err("@ outside EXCEPT".into()),
             },
-            Ast::Prime(x) => match &**x {
-                Ast::Ident(v) if self.vars.contains(v) => {
-                    cx.used_prime = true;
-                    self.state_reads.set(self.state_reads.get() + 1);
-                    if let Some(seen) = &mut cx.primed_seen {
-                        seen.insert(v.clone());
-                    }
-                    cx.invalidate_held(v);
-                    cx.assigns
-                        .get(v)
-                        .cloned()
-                        .ok_or_else(|| format!("{v}' read before it is assigned"))?
-                }
-                _ if cx.init => return Err(format!("prime of {x:?} in Init")),
-                // e' for an expression: e with every variable read primed
-                _ => {
-                    let was = cx.primed;
-                    cx.primed = true;
-                    let r = self.ev(cx, env, x);
-                    cx.primed = was;
-                    r?
-                }
-            },
-            Ast::Unchanged(x) => self.unchanged(cx, env, x)?,
-            Ast::Not(x) => {
-                let v = self.ev(cx, env, x)?;
-                self.not(cx, v)?
-            }
-            Ast::Neg(x) => {
-                let v = self.ev(cx, env, x)?;
-                self.arith_as(cx, "-", C(CV::Int(0)), v, true)?
-            }
-            Ast::And(xs) => {
-                let mut acc = C(CV::Bool(true));
-                for x in xs {
-                    // TLC stops at the first false conjunct, so a later one's checks need the
-                    // earlier ones to hold; one that fails wherever it is reached leaves the
-                    // conjunction FALSE wherever it does not fail
-                    let v = self.ev_reached(cx, env, &acc, true, x)?;
-                    acc = self.and(cx, acc, v.unwrap_or(C(CV::Bool(false))))?;
-                    if matches!(acc, C(CV::Bool(false))) {
-                        break;
-                    }
-                }
-                acc
-            }
-            Ast::Or(xs) => {
-                let mut acc = C(CV::Bool(false));
-                for x in xs {
-                    let v = self.ev_reached(cx, env, &acc, false, x)?;
-                    acc = self.or(cx, acc, v.unwrap_or(C(CV::Bool(true))))?;
-                    if matches!(acc, C(CV::Bool(true))) {
-                        break;
-                    }
-                }
-                acc
-            }
-            Ast::Bin(op, a, b) => self.bin(cx, env, op, a, b)?,
-            Ast::Product(xs) => {
-                let mut vs = Vec::new();
-                for x in xs {
-                    vs.push(self.ev(cx, env, x)?);
-                }
-                if vs.iter().all(is_const) {
-                    C(CV::Sym(Box::new(Sym::Product(
-                        vs.into_iter()
-                            .map(|v| if let C(c) = v { c } else { unreachable!() })
-                            .collect(),
-                    ))))
-                } else {
-                    V::X(Box::new(SetX::Product(vs)))
-                }
-            }
+            Ast::Prime(x) => self.ev_prime(cx, env, x),
+            Ast::Unchanged(x) => self.unchanged(cx, env, x),
+            Ast::Not(x) => self.ev_not(cx, env, x),
+            Ast::Neg(x) => self.ev_neg(cx, env, x),
+            Ast::And(xs) => self.ev_and(cx, env, xs),
+            Ast::Or(xs) => self.ev_or(cx, env, xs),
+            Ast::Bin(op, a, b) => self.bin(cx, env, op, a, b),
+            Ast::Product(xs) => self.ev_product(cx, env, xs),
             // an arena model ranges over the images itself (`h_binder`), so its UNION takes
             // the set of images as any other set
             Ast::Prefix("UNION", inner)
@@ -13207,501 +13145,698 @@ impl<'a> Gen<'a> {
                 let Ast::SetMap(x, bounds) = &**inner else {
                     unreachable!()
                 };
-                self.union_map(cx, env, x, bounds)?
+                self.union_map(cx, env, x, bounds)
             }
-            Ast::Prefix(op, x) => self.ev_prefix(cx, env, op, x)?,
-            Ast::If(c, a, b) => {
-                let cv = self.ev(cx, env, c)?;
-                match cv {
-                    C(CV::Bool(true)) => passing(|| self.ev(cx, env, a))?,
-                    C(CV::Bool(false)) => passing(|| self.ev(cx, env, b))?,
-                    _ => {
-                        // an arm that fails wherever it is taken leaves the other one's value
-                        let x = passing(|| self.ev_reached(cx, env, &cv, true, a))?;
-                        let y = passing(|| self.ev_reached(cx, env, &cv, false, b))?;
-                        match (x, y) {
-                            (Some(x), Some(y)) => self.select(cx, &cv, x, y)?,
-                            (Some(v), None) | (None, Some(v)) => v,
-                            (None, None) => {
-                                return Err(crate::cv::eval_error(
-                                    "both arms of an IF fail".into(),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            Ast::Case(arms, other) => {
-                // TLC evaluates the conditions in order and takes the first true arm, so a
-                // condition's checks are guarded by every earlier one being false, and an arm's
-                // by its being the one taken; no true arm and no OTHER is TLC's error. A
-                // condition or arm that fails wherever it is reached raises TLC's error there,
-                // and its arm is never taken elsewhere
-                let mut none_before = C(CV::Bool(true));
-                let mut taken = Vec::new();
-                let mut failed = false;
-                for (c, _) in arms {
-                    // TLC takes the first arm whose condition holds, never reaching a later one
-                    if matches!(none_before, C(CV::Bool(false))) {
-                        break;
-                    }
-                    let Some(cv) = self.ev_reached(cx, env, &none_before, true, c)? else {
-                        // a condition that fails wherever it is reached ends the search there
-                        failed = true;
-                        none_before = C(CV::Bool(false));
-                        break;
-                    };
-                    let here = self.and(cx, none_before.clone(), cv.clone())?;
-                    taken.push((cv.clone(), here));
-                    let ncv = self.not(cx, cv)?;
-                    none_before = self.and(cx, none_before, ncv)?;
-                }
-                let mut acc = match other {
-                    _ if matches!(none_before, C(CV::Bool(false))) => None,
-                    Some(o) => {
-                        let v = passing(|| self.ev_reached(cx, env, &none_before, true, o))?;
-                        failed |= v.is_none();
-                        v
-                    }
-                    None => {
-                        let ok = self.not(cx, none_before.clone())?;
-                        self.check(cx, bv(&ok)?, Kind::Error);
-                        None
-                    }
-                };
-                for ((_, x), (c, here)) in arms.iter().zip(taken).rev() {
-                    if matches!(here, C(CV::Bool(false))) {
-                        continue;
-                    }
-                    let Some(v) = passing(|| self.ev_reached(cx, env, &here, true, x))? else {
-                        failed = true;
-                        continue;
-                    };
-                    acc = Some(match acc {
-                        None => v,
-                        Some(rest) => self.select(cx, &c, v, rest)?,
-                    });
-                }
-                match acc {
-                    Some(v) => v,
-                    None if failed => {
-                        return Err(crate::cv::eval_error(
-                            "every CASE arm that can be taken fails".into(),
-                        ));
-                    }
-                    // no arm can hold: the check above fails whenever this is evaluated, and the
-                    // last arm, staged where it never runs, gives the value its shape
-                    None => {
-                        let (_, x) = arms.last().ok_or("CASE with no arms")?;
-                        passing(|| self.ev_after(cx, env, &C(CV::Bool(false)), true, x))
-                            .map_err(|m| format!("CASE with no arm that can hold, and its last arm does not stage: {m}"))?
-                    }
-                }
-            }
-            Ast::Let(defs, body) => {
-                let env2 = self.bind_let(env, defs);
-                passing(|| self.ev(cx, &env2, body))?
-            }
-            Ast::Quant(forall, bounds, body) => {
-                // \E: some member satisfies the body; \A: no member fails it. Members whose
-                // body is a constant reduce to their membership tests, which `any` and `none`
-                // combine a bitset word at a time. `open` tracks whether no earlier element
-                // decided the quantifier, guarding later elements' checks (dropped by DCE
-                // when no check references it)
-                let mut hits = Vec::new();
-                let mut fails = Vec::new();
-                let mut oks = C(CV::Bool(true));
-                let mut open = C(CV::Bool(true));
-                // TLC visits a set's members in value order, which runtime members such as
-                // functions whose domain varies have no static listing of
-                let mut unordered = false;
-                let combos: Vec<(Env<'a>, V)> = match &bounds[..] {
-                    // one name over a set: a set of runtime members binds each member
-                    [b] if !b.tuple && b.names.len() == 1 => {
-                        let s = self.ev(cx, env, &b.set)?;
-                        match &s {
-                            // constant members range in value order, as `domain_of` lists them
-                            V::X(sx)
-                                if let SetX::Guarded(ms) = &**sx
-                                    && ms.iter().any(|(m, _)| !is_const(m)) =>
-                            {
-                                unordered = ms.len() > 1;
-                                // TLC sorts the set before it ranges over it
-                                self.guarded_norm(cx, ms, true)?;
-                                self.guarded_bindings(env, &b.names[0], ms)
-                            }
-                            // a set literal holding maps, each element always present
-                            V::Elems(xs) if xs.iter().any(|x| matches!(x, V::Map { .. })) => {
-                                let ms: Vec<(V, V)> =
-                                    xs.iter().map(|x| (x.clone(), C(CV::Bool(true)))).collect();
-                                unordered = ms.len() > 1;
-                                self.guarded_norm(cx, &ms, true)?;
-                                self.guarded_bindings(env, &b.names[0], &ms)
-                            }
-                            // a sparse set's slots are already in value order
-                            _ => self
-                                .domain_vals_of(cx, &s, true)?
-                                .into_iter()
-                                .map(|(x, g)| (bind(env, &b.names[0], Bind::Val(x)), g))
-                                .collect(),
-                        }
-                    }
-                    _ => self
-                        .search_bindings(cx, env, bounds)?
-                        .into_iter()
-                        .map(|(e2, g, _)| (e2, g))
-                        .collect(),
-                };
-                if unordered {
-                    return self.quant_unordered(cx, *forall, combos, body);
-                }
-                for (e2, g) in combos {
-                    if matches!(g, C(CV::Bool(false))) {
-                        continue;
-                    }
-                    let reached = self.and(cx, g.clone(), open.clone())?;
-                    let Some(v) = self.member_ev(cx, &e2, &reached, body)? else {
-                        continue;
-                    };
-                    let decided = matches!(g, C(CV::Bool(true)))
-                        && matches!(v, C(CV::Bool(b)) if b != *forall);
-                    match (&v, *forall) {
-                        (C(CV::Bool(true)), false) => {
-                            let ng = self.not(cx, g.clone())?;
-                            open = self.and(cx, open, ng)?;
-                            hits.push(g);
-                        }
-                        (C(CV::Bool(false)), true) => {
-                            let ng = self.not(cx, g.clone())?;
-                            open = self.and(cx, open, ng)?;
-                            fails.push(g);
-                        }
-                        (C(CV::Bool(_)), _) => {}
-                        (_, false) => {
-                            let hit = self.and(cx, g, v)?;
-                            let nhit = self.not(cx, hit.clone())?;
-                            open = self.and(cx, open, nhit)?;
-                            hits.push(hit);
-                        }
-                        (_, true) => {
-                            let ng = self.not(cx, g)?;
-                            let ok = self.or(cx, ng, v)?;
-                            open = self.and(cx, open, ok.clone())?;
-                            oks = self.and(cx, oks, ok)?;
-                        }
-                    }
-                    if decided {
-                        break;
-                    }
-                }
-                if *forall {
-                    let clear = self.none(cx, fails)?;
-                    self.and(cx, oks, clear)?
-                } else {
-                    self.any(cx, hits)?
-                }
-            }
-            Ast::Choose(b, body) => {
-                if let Some(v) = self.choose_empty_subset(cx, env, b, body)? {
-                    return Ok(v);
-                }
-                // the first element in value order that satisfies the body, as TLC picks;
-                // `domain` ranges over every set in that order
-                let mut cands = Vec::new();
-                let mut done = false;
-                // TLC stops at the first element that satisfies the body, so a later one is
-                // evaluated only where no earlier one did
-                let mut open = C(CV::Bool(true));
-                for (e2, g, _) in self.search_bindings(cx, env, std::slice::from_ref(&**b))? {
-                    let reach = self.and(cx, g.clone(), open.clone())?;
-                    let Some(v) = self.member_ev(cx, &e2, &reach, body)? else {
-                        continue;
-                    };
-                    // the element a bound names, or the tuple a tuple bound takes apart
-                    let mut parts = Vec::new();
-                    for n in &b.names {
-                        let Some(Bind::Val(x)) = lookup(&e2, n) else {
-                            unreachable!()
-                        };
-                        parts.push(x.clone());
-                    }
-                    let x = if b.tuple {
-                        norm(V::Tup(parts))
-                    } else {
-                        parts.swap_remove(0)
-                    };
-                    // the select below takes the first match, so `open` only guards checks,
-                    // and DCE drops it where the body raises none
-                    let ok = self.and(cx, g, v)?;
-                    if matches!(ok, C(CV::Bool(false))) {
-                        continue;
-                    }
-                    done = matches!(ok, C(CV::Bool(true)));
-                    let miss = self.not(cx, ok.clone())?;
-                    open = self.and(cx, open, miss)?;
-                    cands.push((ok, x));
-                    if done {
-                        break;
-                    }
-                }
-                // no element can satisfy the body: the CHOOSE fails wherever it is reached,
-                // which a caller that evaluates it conditionally guards
-                if cands.is_empty() {
-                    return Err(crate::cv::eval_error(
-                        "CHOOSE with no element that satisfies it".into(),
-                    ));
-                }
-                // no element satisfying the body is TLC's error wherever this is evaluated
-                if !done {
-                    let oks = cands.iter().map(|(ok, _)| ok.clone()).collect();
-                    let some = self.any(cx, oks)?;
-                    self.check(cx, bv(&some)?, Kind::Error);
-                }
-                let mut acc: Option<V> = None;
-                for (ok, x) in cands.into_iter().rev() {
-                    acc = Some(match acc {
-                        None => x,
-                        Some(rest) => self.select(cx, &ok, x, rest)?,
-                    });
-                }
-                acc.expect("a CHOOSE with candidates has a value")
-            }
-            Ast::SetEnum(xs) => {
-                let mut vs = Vec::new();
-                for x in xs {
-                    vs.push(self.ev(cx, env, x)?);
-                }
-                norm(V::Elems(vs))
-            }
-            Ast::SetFilter(b, pred) => {
-                if let Some(v) = self.subset_filter(cx, env, b, pred)? {
-                    return Ok(v);
-                }
-                if let Some(v) = self.fn_filter_split(cx, env, e, b)? {
-                    return Ok(v);
-                }
-                let s = self.ev(cx, env, &b.set)?;
-                let s = self.wide_elems(cx, &s)?.unwrap_or(s);
-                // over a sparse set, each slot's member is kept where it satisfies P
-                if matches!(s, V::Sparse(..)) {
-                    let mut keep = Vec::new();
-                    for (e2, g, _) in self.bindings(cx, env, std::slice::from_ref(&**b))? {
-                        keep.push(match self.member_ev(cx, &e2, &g, pred)? {
-                            Some(v) => self.and(cx, g, v)?,
-                            None => C(CV::Bool(false)),
-                        });
-                    }
-                    return self.sp_keep(cx, &s, keep);
-                }
-                let (mut picked, mut kept) = (Vec::new(), Vec::new());
-                // each member bound only while P is evaluated on it, rather than every binding
-                // made first as `bindings` makes them, and a constant set's members built one
-                // at a time: a filter over a constant set of millions of records, as an Init
-                // may range over, would otherwise hold them all, several times over
-                let dom: Box<dyn Iterator<Item = (V, V)>> = match self.ev(cx, env, &b.set)? {
-                    C(c @ (CV::Set(_) | CV::Sym(_))) => {
-                        Box::new(c.members()?.map(|x| (C(x), C(CV::Bool(true)))))
-                    }
-                    s => Box::new(self.domain_vals_of(cx, &s, false)?.into_iter()),
-                };
-                for (i, (x, gx)) in dom.enumerate() {
-                    let e2 = Self::bind_member(env, b, 0, i, x, None)?;
-                    let g = self.and(cx, C(CV::Bool(true)), gx)?;
-                    let Some(v) = self.member_ev(cx, &e2, &g, pred)? else {
-                        continue;
-                    };
-                    let ok = self.and(cx, g, v)?;
-                    // a member P never keeps sets no bit, over a universe that is the set's own
-                    // rather than the members picked (`set_from_bits`)
-                    if matches!(ok, C(CV::Bool(false))) && matches!(s, C(_) | V::Set(..)) {
-                        continue;
-                    }
-                    // the element a bound names, or the tuple a tuple bound takes apart
-                    let mut parts = Vec::new();
-                    for n in &b.names {
-                        let Some(Bind::Val(V::C(x))) = lookup(&e2, n) else {
-                            unreachable!()
-                        };
-                        parts.push(x.clone());
-                    }
-                    let x = if b.tuple {
-                        CV::Tup(parts)
-                    } else {
-                        parts.swap_remove(0)
-                    };
-                    // a member surely kept is held without its guard
-                    match ok {
-                        C(CV::Bool(true)) => kept.push(x),
-                        ok => picked.push((x, ok)),
-                    }
-                }
-                if picked.is_empty() {
-                    C(CV::set(kept))
-                } else {
-                    picked.extend(kept.into_iter().map(|x| (x, C(CV::Bool(true)))));
-                    self.set_from_bits(cx, &s, picked)?
-                }
-            }
+            Ast::Prefix(op, x) => self.ev_prefix(cx, env, op, x),
+            Ast::If(c, a, b) => self.ev_if(cx, env, c, a, b),
+            Ast::Case(arms, other) => self.ev_case(cx, env, arms, other.as_deref()),
+            Ast::Let(defs, body) => self.ev_let(cx, env, defs, body),
+            Ast::Quant(forall, bounds, body) => self.ev_quant(cx, env, *forall, bounds, body),
+            Ast::Choose(b, body) => self.ev_choose(cx, env, b, body),
+            Ast::SetEnum(xs) => self.ev_set_enum(cx, env, xs),
+            Ast::SetFilter(b, pred) => self.ev_set_filter(cx, env, e, b, pred),
             Ast::SetMap(x, bounds) => {
                 let picked = self.map_images(cx, env, x, bounds)?;
-                self.set_of_picked(cx, picked)?
+                self.set_of_picked(cx, picked)
             }
-            Ast::FuncCons(bounds, body) => {
-                if let Some(v) = self.seq_cons(cx, env, bounds, body)? {
-                    return Ok(v);
-                }
-                let mut kv = Vec::new();
-                let combos = self.bindings(cx, env, bounds)?;
-                let keyed = combos.iter().all(|(e2, _, _)| {
-                    bounds
-                        .iter()
-                        .flat_map(|b| &b.names)
-                        .all(|n| matches!(lookup(e2, n), Some(Bind::Val(C(_)))))
-                });
-                if keyed
-                    && combos
-                        .iter()
-                        .any(|(_, g, _)| !matches!(g, C(CV::Bool(true))))
-                {
-                    // a domain known only at run time over constant keys: a map over the keys
-                    // it may hold
-                    let mut picked = Vec::new();
-                    for (e2, g, _) in combos {
-                        picked.push((self.bound_key(&e2, bounds), g, e2));
-                    }
-                    return self.map_cons(cx, picked, body);
-                }
-                // a domain whose members are known only at run time, such as a sparse set's
-                if let Some(v) = self.rtfun_cons(cx, env, bounds, body)? {
-                    return Ok(v);
-                }
-                if !keyed {
-                    return Err("function over a runtime domain".into());
-                }
-                for (e2, _, _) in combos {
-                    let k = self.bound_key(&e2, bounds);
-                    kv.push((k, self.ev(cx, &e2, body)?));
-                }
-                kv.sort_by(|a, b| a.0.cmp(&b.0));
-                // TLC keeps an interval domain, which decides how the function compares, so
-                // a function on a set that happens to be 1..n is no tuple
-                let like = if kv
-                    .iter()
-                    .enumerate()
-                    .all(|(i, (k, _))| *k == CV::Int(i as i64 + 1))
-                    && matches!(bounds.as_slice(), [b] if !b.tuple && self.interval_set(env, &b.set))
-                {
-                    V::Tup(vec![])
-                } else {
-                    V::Fun(vec![])
-                };
-                regraph(&like, kv)
-            }
-            Ast::FuncSet(d, c) => match (self.ev(cx, env, d)?, self.ev(cx, env, c)?) {
-                (C(d), C(c)) => C(CV::Sym(Box::new(Sym::FuncSet(d, c)))),
-                // TLC stops on a domain that is not a set when it compares it, where equality
-                // with a function's domain would read as false
-                (d, _) if !surely_set(&d) => {
-                    return Err(format!(
-                        "a function set over a runtime domain that may not be a set: {d:?}"
-                    ));
-                }
-                (d, c) => V::X(Box::new(SetX::FuncSet(d, c))),
-            },
-            Ast::Record(fs) => {
-                let mut out = Vec::new();
-                for (n, x) in fs {
-                    out.push((n.clone(), self.ev(cx, env, x)?));
-                }
-                out.sort_by(|a, b| a.0.cmp(&b.0));
-                norm(V::Rec(out))
-            }
-            Ast::RecordSet(fs) => {
-                let mut out = Vec::new();
-                for (n, x) in fs {
-                    out.push((n.clone(), self.ev(cx, env, x)?));
-                }
-                // sorted like record values, so [x : S, y : T] and [y : T, x : S] are one set
-                out.sort_by(|a, b| a.0.cmp(&b.0));
-                if out.iter().all(|(_, v)| is_const(v)) {
-                    C(CV::Sym(Box::new(Sym::RecSet(
-                        out.into_iter()
-                            .map(|(n, v)| if let C(c) = v { (n, c) } else { unreachable!() })
-                            .collect(),
-                    ))))
-                } else {
-                    V::X(Box::new(SetX::RecSet(out)))
-                }
-            }
-            Ast::Except(f, ups) => {
-                let mut v = self.ev(cx, env, f)?;
-                for (path, x) in ups {
-                    v = self.except(cx, env, v, path, x)?;
-                }
-                v
-            }
-            Ast::App(f, args) => {
-                // a function f[x \in S] == e is the operator f!app; applying it directly skips
-                // building the whole function, whose domain may be runtime or infinite. A
-                // recursive one's `f[a, b]` applies it to the tuple <<a, b>>, as its body's
-                // own applications do
-                if let Ast::Ident(fname) = &**f {
-                    let app = format!("{fname}!app");
-                    if let Some(arity) = self.function_arity(env, fname, &app)
-                        && let Some(op @ Bind::Op(_, _, body, _)) = self.op_named(env, &app)
-                        && (args.len() == 1
-                            || (args.len() == arity && self.is_recursive(&app, body)))
-                    {
-                        let mut ks = Vec::new();
-                        for a in args {
-                            ks.push(self.ev(cx, env, a)?);
-                        }
-                        let k = if ks.len() == 1 {
-                            ks.pop().unwrap()
-                        } else {
-                            norm(V::Tup(ks))
-                        };
-                        return self.call_rec(cx, &op, &app, vec![k]);
-                    }
-                }
-                return self.ev_apply(cx, env, f, args);
-            }
-            Ast::Field(r, f) => {
-                let rv = self.ev(cx, env, r)?;
-                self.field(cx, &rv, f)?
-            }
-            Ast::Tuple(xs) => {
-                let mut vs = Vec::new();
-                for x in xs {
-                    vs.push(self.ev(cx, env, x)?);
-                }
-                norm(V::Tup(vs))
-            }
-            Ast::Lambda(..) => return Err("LAMBDA as a value".into()),
-            Ast::Temporal("ENABLED", xs) if xs.len() == 1 => self.enabled(cx, env, &xs[0])?,
+            Ast::FuncCons(bounds, body) => self.ev_func_cons(cx, env, bounds, body),
+            Ast::FuncSet(d, c) => self.ev_func_set(cx, env, d, c),
+            Ast::Record(fs) => self.ev_record(cx, env, fs),
+            Ast::RecordSet(fs) => self.ev_record_set(cx, env, fs),
+            Ast::Except(f, ups) => self.ev_except(cx, env, f, ups),
+            Ast::App(f, args) => self.ev_app(cx, env, f, args),
+            Ast::Field(r, f) => self.ev_field(cx, env, r, f),
+            Ast::Tuple(xs) => self.ev_tuple(cx, env, xs),
+            Ast::Lambda(..) => Err("LAMBDA as a value".into()),
+            Ast::Temporal("ENABLED", xs) if xs.len() == 1 => self.enabled(cx, env, &xs[0]),
             // [A]_v and <<A>>_v of a step whose variables are assigned: A \/ v' = v and
             // A /\ v' # v, where TLC evaluates v only once A leaves the value open
-            Ast::BoxAction(a, v) if !cx.init => {
-                let a = self.ev(cx, env, a)?;
-                let open = self.not(cx, a.clone())?;
-                let same = self.test_reached(cx, &open, |cx| self.unchanged(cx, env, v))?;
-                self.or(cx, a, same)?
-            }
+            Ast::BoxAction(a, v) if !cx.init => self.ev_box_action(cx, env, a, v),
             Ast::Temporal("<<>>_", xs) if xs.len() == 2 && !cx.init => {
-                let a = self.ev(cx, env, &xs[0])?;
-                let moved = self.test_reached(cx, &a, |cx| {
-                    let same = self.unchanged(cx, env, &xs[1])?;
-                    self.not(cx, same)
-                })?;
-                self.and(cx, a, moved)?
+                self.ev_angle_action(cx, env, xs)
             }
-            Ast::BoxAction(..) | Ast::Temporal(..) => {
-                return Err(format!(
-                    "temporal formula outside SPECIFICATION: {:.200}",
-                    format!("{e:?}")
-                ));
+            Ast::BoxAction(..) | Ast::Temporal(..) => Err(format!(
+                "temporal formula outside SPECIFICATION: {:.200}",
+                format!("{e:?}")
+            )),
+        }
+    }
+
+    /// `x'`: a primed variable's assigned value, or `x` with every variable read primed
+    #[inline(never)]
+    fn ev_prime(&self, cx: &mut Cx, env: &Env<'a>, x: &'a Ast) -> R<V> {
+        Ok(match x {
+            Ast::Ident(v) if self.vars.contains(v) => {
+                cx.used_prime = true;
+                self.state_reads.set(self.state_reads.get() + 1);
+                if let Some(seen) = &mut cx.primed_seen {
+                    seen.insert(v.clone());
+                }
+                cx.invalidate_held(v);
+                cx.assigns
+                    .get(v)
+                    .cloned()
+                    .ok_or_else(|| format!("{v}' read before it is assigned"))?
+            }
+            _ if cx.init => return Err(format!("prime of {x:?} in Init")),
+            // e' for an expression: e with every variable read primed
+            _ => {
+                let was = cx.primed;
+                cx.primed = true;
+                let r = self.ev(cx, env, x);
+                cx.primed = was;
+                r?
             }
         })
+    }
+
+    /// `~x`
+    #[inline(never)]
+    fn ev_not(&self, cx: &mut Cx, env: &Env<'a>, x: &'a Ast) -> R<V> {
+        let v = self.ev(cx, env, x)?;
+        self.not(cx, v)
+    }
+
+    /// `-x`
+    #[inline(never)]
+    fn ev_neg(&self, cx: &mut Cx, env: &Env<'a>, x: &'a Ast) -> R<V> {
+        use V::C;
+        let v = self.ev(cx, env, x)?;
+        self.arith_as(cx, "-", C(CV::Int(0)), v, true)
+    }
+
+    /// `/\ xs`, stopping at the first conjunct that is surely false, as TLC does
+    #[inline(never)]
+    fn ev_and(&self, cx: &mut Cx, env: &Env<'a>, xs: &'a [Ast]) -> R<V> {
+        use V::C;
+        let mut acc = C(CV::Bool(true));
+        for x in xs {
+            // TLC stops at the first false conjunct, so a later one's checks need the
+            // earlier ones to hold; one that fails wherever it is reached leaves the
+            // conjunction FALSE wherever it does not fail
+            let v = self.ev_reached(cx, env, &acc, true, x)?;
+            acc = self.and(cx, acc, v.unwrap_or(C(CV::Bool(false))))?;
+            if matches!(acc, C(CV::Bool(false))) {
+                break;
+            }
+        }
+        Ok(acc)
+    }
+
+    /// `\/ xs`, stopping at the first disjunct that is surely true, as TLC does
+    #[inline(never)]
+    fn ev_or(&self, cx: &mut Cx, env: &Env<'a>, xs: &'a [Ast]) -> R<V> {
+        use V::C;
+        let mut acc = C(CV::Bool(false));
+        for x in xs {
+            let v = self.ev_reached(cx, env, &acc, false, x)?;
+            acc = self.or(cx, acc, v.unwrap_or(C(CV::Bool(true))))?;
+            if matches!(acc, C(CV::Bool(true))) {
+                break;
+            }
+        }
+        Ok(acc)
+    }
+
+    /// `xs[0] \X xs[1] \X ...`
+    #[inline(never)]
+    fn ev_product(&self, cx: &mut Cx, env: &Env<'a>, xs: &'a [Ast]) -> R<V> {
+        use V::C;
+        let mut vs = Vec::new();
+        for x in xs {
+            vs.push(self.ev(cx, env, x)?);
+        }
+        Ok(if vs.iter().all(is_const) {
+            C(CV::Sym(Box::new(Sym::Product(
+                vs.into_iter()
+                    .map(|v| if let C(c) = v { c } else { unreachable!() })
+                    .collect(),
+            ))))
+        } else {
+            V::X(Box::new(SetX::Product(vs)))
+        })
+    }
+
+    /// `IF c THEN a ELSE b`
+    #[inline(never)]
+    fn ev_if(&self, cx: &mut Cx, env: &Env<'a>, c: &'a Ast, a: &'a Ast, b: &'a Ast) -> R<V> {
+        use V::C;
+        let cv = self.ev(cx, env, c)?;
+        Ok(match cv {
+            C(CV::Bool(true)) => passing(|| self.ev(cx, env, a))?,
+            C(CV::Bool(false)) => passing(|| self.ev(cx, env, b))?,
+            _ => {
+                // an arm that fails wherever it is taken leaves the other one's value
+                let x = passing(|| self.ev_reached(cx, env, &cv, true, a))?;
+                let y = passing(|| self.ev_reached(cx, env, &cv, false, b))?;
+                match (x, y) {
+                    (Some(x), Some(y)) => self.select(cx, &cv, x, y)?,
+                    (Some(v), None) | (None, Some(v)) => v,
+                    (None, None) => {
+                        return Err(crate::cv::eval_error("both arms of an IF fail".into()));
+                    }
+                }
+            }
+        })
+    }
+
+    /// `CASE arms [] OTHER -> other`
+    #[inline(never)]
+    fn ev_case(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        arms: &'a [(Ast, Ast)],
+        other: Option<&'a Ast>,
+    ) -> R<V> {
+        use V::C;
+        // TLC evaluates the conditions in order and takes the first true arm, so a
+        // condition's checks are guarded by every earlier one being false, and an arm's
+        // by its being the one taken; no true arm and no OTHER is TLC's error. A
+        // condition or arm that fails wherever it is reached raises TLC's error there,
+        // and its arm is never taken elsewhere
+        let mut none_before = C(CV::Bool(true));
+        let mut taken = Vec::new();
+        let mut failed = false;
+        for (c, _) in arms {
+            // TLC takes the first arm whose condition holds, never reaching a later one
+            if matches!(none_before, C(CV::Bool(false))) {
+                break;
+            }
+            let Some(cv) = self.ev_reached(cx, env, &none_before, true, c)? else {
+                // a condition that fails wherever it is reached ends the search there
+                failed = true;
+                none_before = C(CV::Bool(false));
+                break;
+            };
+            let here = self.and(cx, none_before.clone(), cv.clone())?;
+            taken.push((cv.clone(), here));
+            let ncv = self.not(cx, cv)?;
+            none_before = self.and(cx, none_before, ncv)?;
+        }
+        let mut acc = match other {
+            _ if matches!(none_before, C(CV::Bool(false))) => None,
+            Some(o) => {
+                let v = passing(|| self.ev_reached(cx, env, &none_before, true, o))?;
+                failed |= v.is_none();
+                v
+            }
+            None => {
+                let ok = self.not(cx, none_before.clone())?;
+                self.check(cx, bv(&ok)?, Kind::Error);
+                None
+            }
+        };
+        for ((_, x), (c, here)) in arms.iter().zip(taken).rev() {
+            if matches!(here, C(CV::Bool(false))) {
+                continue;
+            }
+            let Some(v) = passing(|| self.ev_reached(cx, env, &here, true, x))? else {
+                failed = true;
+                continue;
+            };
+            acc = Some(match acc {
+                None => v,
+                Some(rest) => self.select(cx, &c, v, rest)?,
+            });
+        }
+        Ok(match acc {
+            Some(v) => v,
+            None if failed => {
+                return Err(crate::cv::eval_error(
+                    "every CASE arm that can be taken fails".into(),
+                ));
+            }
+            // no arm can hold: the check above fails whenever this is evaluated, and the
+            // last arm, staged where it never runs, gives the value its shape
+            None => {
+                let (_, x) = arms.last().ok_or("CASE with no arms")?;
+                passing(|| self.ev_after(cx, env, &C(CV::Bool(false)), true, x)).map_err(|m| {
+                    format!("CASE with no arm that can hold, and its last arm does not stage: {m}")
+                })?
+            }
+        })
+    }
+
+    /// `LET defs IN body`
+    #[inline(never)]
+    fn ev_let(&self, cx: &mut Cx, env: &Env<'a>, defs: &'a [Rc<Def>], body: &'a Ast) -> R<V> {
+        let env2 = self.bind_let(env, defs);
+        passing(|| self.ev(cx, &env2, body))
+    }
+
+    /// `\A bounds : body` when `forall`, else `\E bounds : body`
+    #[inline(never)]
+    fn ev_quant(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        forall: bool,
+        bounds: &'a [Bound],
+        body: &'a Ast,
+    ) -> R<V> {
+        use V::C;
+        // \E: some member satisfies the body; \A: no member fails it. Members whose
+        // body is a constant reduce to their membership tests, which `any` and `none`
+        // combine a bitset word at a time. `open` tracks whether no earlier element
+        // decided the quantifier, guarding later elements' checks (dropped by DCE
+        // when no check references it)
+        let mut hits = Vec::new();
+        let mut fails = Vec::new();
+        let mut oks = C(CV::Bool(true));
+        let mut open = C(CV::Bool(true));
+        // TLC visits a set's members in value order, which runtime members such as
+        // functions whose domain varies have no static listing of
+        let mut unordered = false;
+        let combos: Vec<(Env<'a>, V)> = match bounds {
+            // one name over a set: a set of runtime members binds each member
+            [b] if !b.tuple && b.names.len() == 1 => {
+                let s = self.ev(cx, env, &b.set)?;
+                match &s {
+                    // constant members range in value order, as `domain_of` lists them
+                    V::X(sx)
+                        if let SetX::Guarded(ms) = &**sx
+                            && ms.iter().any(|(m, _)| !is_const(m)) =>
+                    {
+                        unordered = ms.len() > 1;
+                        // TLC sorts the set before it ranges over it
+                        self.guarded_norm(cx, ms, true)?;
+                        self.guarded_bindings(env, &b.names[0], ms)
+                    }
+                    // a set literal holding maps, each element always present
+                    V::Elems(xs) if xs.iter().any(|x| matches!(x, V::Map { .. })) => {
+                        let ms: Vec<(V, V)> =
+                            xs.iter().map(|x| (x.clone(), C(CV::Bool(true)))).collect();
+                        unordered = ms.len() > 1;
+                        self.guarded_norm(cx, &ms, true)?;
+                        self.guarded_bindings(env, &b.names[0], &ms)
+                    }
+                    // a sparse set's slots are already in value order
+                    _ => self
+                        .domain_vals_of(cx, &s, true)?
+                        .into_iter()
+                        .map(|(x, g)| (bind(env, &b.names[0], Bind::Val(x)), g))
+                        .collect(),
+                }
+            }
+            _ => self
+                .search_bindings(cx, env, bounds)?
+                .into_iter()
+                .map(|(e2, g, _)| (e2, g))
+                .collect(),
+        };
+        if unordered {
+            return self.quant_unordered(cx, forall, combos, body);
+        }
+        for (e2, g) in combos {
+            if matches!(g, C(CV::Bool(false))) {
+                continue;
+            }
+            let reached = self.and(cx, g.clone(), open.clone())?;
+            let Some(v) = self.member_ev(cx, &e2, &reached, body)? else {
+                continue;
+            };
+            let decided =
+                matches!(g, C(CV::Bool(true))) && matches!(v, C(CV::Bool(b)) if b != forall);
+            match (&v, forall) {
+                (C(CV::Bool(true)), false) => {
+                    let ng = self.not(cx, g.clone())?;
+                    open = self.and(cx, open, ng)?;
+                    hits.push(g);
+                }
+                (C(CV::Bool(false)), true) => {
+                    let ng = self.not(cx, g.clone())?;
+                    open = self.and(cx, open, ng)?;
+                    fails.push(g);
+                }
+                (C(CV::Bool(_)), _) => {}
+                (_, false) => {
+                    let hit = self.and(cx, g, v)?;
+                    let nhit = self.not(cx, hit.clone())?;
+                    open = self.and(cx, open, nhit)?;
+                    hits.push(hit);
+                }
+                (_, true) => {
+                    let ng = self.not(cx, g)?;
+                    let ok = self.or(cx, ng, v)?;
+                    open = self.and(cx, open, ok.clone())?;
+                    oks = self.and(cx, oks, ok)?;
+                }
+            }
+            if decided {
+                break;
+            }
+        }
+        Ok(if forall {
+            let clear = self.none(cx, fails)?;
+            self.and(cx, oks, clear)?
+        } else {
+            self.any(cx, hits)?
+        })
+    }
+
+    /// `CHOOSE b : body`
+    #[inline(never)]
+    fn ev_choose(&self, cx: &mut Cx, env: &Env<'a>, b: &'a Bound, body: &'a Ast) -> R<V> {
+        use V::C;
+        if let Some(v) = self.choose_empty_subset(cx, env, b, body)? {
+            return Ok(v);
+        }
+        // the first element in value order that satisfies the body, as TLC picks;
+        // `domain` ranges over every set in that order
+        let mut cands = Vec::new();
+        let mut done = false;
+        // TLC stops at the first element that satisfies the body, so a later one is
+        // evaluated only where no earlier one did
+        let mut open = C(CV::Bool(true));
+        for (e2, g, _) in self.search_bindings(cx, env, std::slice::from_ref(b))? {
+            let reach = self.and(cx, g.clone(), open.clone())?;
+            let Some(v) = self.member_ev(cx, &e2, &reach, body)? else {
+                continue;
+            };
+            // the element a bound names, or the tuple a tuple bound takes apart
+            let mut parts = Vec::new();
+            for n in &b.names {
+                let Some(Bind::Val(x)) = lookup(&e2, n) else {
+                    unreachable!()
+                };
+                parts.push(x.clone());
+            }
+            let x = if b.tuple {
+                norm(V::Tup(parts))
+            } else {
+                parts.swap_remove(0)
+            };
+            // the select below takes the first match, so `open` only guards checks,
+            // and DCE drops it where the body raises none
+            let ok = self.and(cx, g, v)?;
+            if matches!(ok, C(CV::Bool(false))) {
+                continue;
+            }
+            done = matches!(ok, C(CV::Bool(true)));
+            let miss = self.not(cx, ok.clone())?;
+            open = self.and(cx, open, miss)?;
+            cands.push((ok, x));
+            if done {
+                break;
+            }
+        }
+        // no element can satisfy the body: the CHOOSE fails wherever it is reached,
+        // which a caller that evaluates it conditionally guards
+        if cands.is_empty() {
+            return Err(crate::cv::eval_error(
+                "CHOOSE with no element that satisfies it".into(),
+            ));
+        }
+        // no element satisfying the body is TLC's error wherever this is evaluated
+        if !done {
+            let oks = cands.iter().map(|(ok, _)| ok.clone()).collect();
+            let some = self.any(cx, oks)?;
+            self.check(cx, bv(&some)?, Kind::Error);
+        }
+        let mut acc: Option<V> = None;
+        for (ok, x) in cands.into_iter().rev() {
+            acc = Some(match acc {
+                None => x,
+                Some(rest) => self.select(cx, &ok, x, rest)?,
+            });
+        }
+        Ok(acc.expect("a CHOOSE with candidates has a value"))
+    }
+
+    /// `{xs}`
+    #[inline(never)]
+    fn ev_set_enum(&self, cx: &mut Cx, env: &Env<'a>, xs: &'a [Ast]) -> R<V> {
+        let mut vs = Vec::new();
+        for x in xs {
+            vs.push(self.ev(cx, env, x)?);
+        }
+        Ok(norm(V::Elems(vs)))
+    }
+
+    /// `{b \in S : pred}`, which `e` spells
+    #[inline(never)]
+    fn ev_set_filter(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        e: &'a Ast,
+        b: &'a Bound,
+        pred: &'a Ast,
+    ) -> R<V> {
+        use V::C;
+        if let Some(v) = self.subset_filter(cx, env, b, pred)? {
+            return Ok(v);
+        }
+        if let Some(v) = self.fn_filter_split(cx, env, e, b)? {
+            return Ok(v);
+        }
+        let s = self.ev(cx, env, &b.set)?;
+        let s = self.wide_elems(cx, &s)?.unwrap_or(s);
+        // over a sparse set, each slot's member is kept where it satisfies P
+        if matches!(s, V::Sparse(..)) {
+            let mut keep = Vec::new();
+            for (e2, g, _) in self.bindings(cx, env, std::slice::from_ref(b))? {
+                keep.push(match self.member_ev(cx, &e2, &g, pred)? {
+                    Some(v) => self.and(cx, g, v)?,
+                    None => C(CV::Bool(false)),
+                });
+            }
+            return self.sp_keep(cx, &s, keep);
+        }
+        let (mut picked, mut kept) = (Vec::new(), Vec::new());
+        // each member bound only while P is evaluated on it, rather than every binding
+        // made first as `bindings` makes them, and a constant set's members built one
+        // at a time: a filter over a constant set of millions of records, as an Init
+        // may range over, would otherwise hold them all, several times over
+        let dom: Box<dyn Iterator<Item = (V, V)>> = match self.ev(cx, env, &b.set)? {
+            C(c @ (CV::Set(_) | CV::Sym(_))) => {
+                Box::new(c.members()?.map(|x| (C(x), C(CV::Bool(true)))))
+            }
+            s => Box::new(self.domain_vals_of(cx, &s, false)?.into_iter()),
+        };
+        for (i, (x, gx)) in dom.enumerate() {
+            let e2 = Self::bind_member(env, b, 0, i, x, None)?;
+            let g = self.and(cx, C(CV::Bool(true)), gx)?;
+            let Some(v) = self.member_ev(cx, &e2, &g, pred)? else {
+                continue;
+            };
+            let ok = self.and(cx, g, v)?;
+            // a member P never keeps sets no bit, over a universe that is the set's own
+            // rather than the members picked (`set_from_bits`)
+            if matches!(ok, C(CV::Bool(false))) && matches!(s, C(_) | V::Set(..)) {
+                continue;
+            }
+            // the element a bound names, or the tuple a tuple bound takes apart
+            let mut parts = Vec::new();
+            for n in &b.names {
+                let Some(Bind::Val(V::C(x))) = lookup(&e2, n) else {
+                    unreachable!()
+                };
+                parts.push(x.clone());
+            }
+            let x = if b.tuple {
+                CV::Tup(parts)
+            } else {
+                parts.swap_remove(0)
+            };
+            // a member surely kept is held without its guard
+            match ok {
+                C(CV::Bool(true)) => kept.push(x),
+                ok => picked.push((x, ok)),
+            }
+        }
+        Ok(if picked.is_empty() {
+            C(CV::set(kept))
+        } else {
+            picked.extend(kept.into_iter().map(|x| (x, C(CV::Bool(true)))));
+            self.set_from_bits(cx, &s, picked)?
+        })
+    }
+
+    /// `[bounds |-> body]`
+    #[inline(never)]
+    fn ev_func_cons(&self, cx: &mut Cx, env: &Env<'a>, bounds: &'a [Bound], body: &'a Ast) -> R<V> {
+        use V::C;
+        if let Some(v) = self.seq_cons(cx, env, bounds, body)? {
+            return Ok(v);
+        }
+        let mut kv = Vec::new();
+        let combos = self.bindings(cx, env, bounds)?;
+        let keyed = combos.iter().all(|(e2, _, _)| {
+            bounds
+                .iter()
+                .flat_map(|b| &b.names)
+                .all(|n| matches!(lookup(e2, n), Some(Bind::Val(C(_)))))
+        });
+        if keyed
+            && combos
+                .iter()
+                .any(|(_, g, _)| !matches!(g, C(CV::Bool(true))))
+        {
+            // a domain known only at run time over constant keys: a map over the keys
+            // it may hold
+            let mut picked = Vec::new();
+            for (e2, g, _) in combos {
+                picked.push((self.bound_key(&e2, bounds), g, e2));
+            }
+            return self.map_cons(cx, picked, body);
+        }
+        // a domain whose members are known only at run time, such as a sparse set's
+        if let Some(v) = self.rtfun_cons(cx, env, bounds, body)? {
+            return Ok(v);
+        }
+        if !keyed {
+            return Err("function over a runtime domain".into());
+        }
+        for (e2, _, _) in combos {
+            let k = self.bound_key(&e2, bounds);
+            kv.push((k, self.ev(cx, &e2, body)?));
+        }
+        kv.sort_by(|a, b| a.0.cmp(&b.0));
+        // TLC keeps an interval domain, which decides how the function compares, so
+        // a function on a set that happens to be 1..n is no tuple
+        let like = if kv
+            .iter()
+            .enumerate()
+            .all(|(i, (k, _))| *k == CV::Int(i as i64 + 1))
+            && matches!(bounds, [b] if !b.tuple && self.interval_set(env, &b.set))
+        {
+            V::Tup(vec![])
+        } else {
+            V::Fun(vec![])
+        };
+        Ok(regraph(&like, kv))
+    }
+
+    /// `[d -> c]`
+    #[inline(never)]
+    fn ev_func_set(&self, cx: &mut Cx, env: &Env<'a>, d: &'a Ast, c: &'a Ast) -> R<V> {
+        use V::C;
+        Ok(match (self.ev(cx, env, d)?, self.ev(cx, env, c)?) {
+            (C(d), C(c)) => C(CV::Sym(Box::new(Sym::FuncSet(d, c)))),
+            // TLC stops on a domain that is not a set when it compares it, where equality
+            // with a function's domain would read as false
+            (d, _) if !surely_set(&d) => {
+                return Err(format!(
+                    "a function set over a runtime domain that may not be a set: {d:?}"
+                ));
+            }
+            (d, c) => V::X(Box::new(SetX::FuncSet(d, c))),
+        })
+    }
+
+    /// `[f |-> x, ...]`
+    #[inline(never)]
+    fn ev_record(&self, cx: &mut Cx, env: &Env<'a>, fs: &'a [(String, Ast)]) -> R<V> {
+        let mut out = Vec::new();
+        for (n, x) in fs {
+            out.push((n.clone(), self.ev(cx, env, x)?));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(norm(V::Rec(out)))
+    }
+
+    /// `[f : S, ...]`
+    #[inline(never)]
+    fn ev_record_set(&self, cx: &mut Cx, env: &Env<'a>, fs: &'a [(String, Ast)]) -> R<V> {
+        use V::C;
+        let mut out = Vec::new();
+        for (n, x) in fs {
+            out.push((n.clone(), self.ev(cx, env, x)?));
+        }
+        // sorted like record values, so [x : S, y : T] and [y : T, x : S] are one set
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(if out.iter().all(|(_, v)| is_const(v)) {
+            C(CV::Sym(Box::new(Sym::RecSet(
+                out.into_iter()
+                    .map(|(n, v)| if let C(c) = v { (n, c) } else { unreachable!() })
+                    .collect(),
+            ))))
+        } else {
+            V::X(Box::new(SetX::RecSet(out)))
+        })
+    }
+
+    /// `[f EXCEPT ups]`
+    #[inline(never)]
+    fn ev_except(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        f: &'a Ast,
+        ups: &'a [(Vec<PathEl>, Ast)],
+    ) -> R<V> {
+        let mut v = self.ev(cx, env, f)?;
+        for (path, x) in ups {
+            v = self.except(cx, env, v, path, x)?;
+        }
+        Ok(v)
+    }
+
+    /// `f[args]`
+    #[inline(never)]
+    fn ev_app(&self, cx: &mut Cx, env: &Env<'a>, f: &'a Ast, args: &'a [Ast]) -> R<V> {
+        // a function f[x \in S] == e is the operator f!app; applying it directly skips
+        // building the whole function, whose domain may be runtime or infinite. A
+        // recursive one's `f[a, b]` applies it to the tuple <<a, b>>, as its body's
+        // own applications do
+        if let Ast::Ident(fname) = f {
+            let app = format!("{fname}!app");
+            if let Some(arity) = self.function_arity(env, fname, &app)
+                && let Some(op @ Bind::Op(_, _, body, _)) = self.op_named(env, &app)
+                && (args.len() == 1 || (args.len() == arity && self.is_recursive(&app, body)))
+            {
+                let mut ks = Vec::new();
+                for a in args {
+                    ks.push(self.ev(cx, env, a)?);
+                }
+                let k = if ks.len() == 1 {
+                    ks.pop().unwrap()
+                } else {
+                    norm(V::Tup(ks))
+                };
+                return self.call_rec(cx, &op, &app, vec![k]);
+            }
+        }
+        self.ev_apply(cx, env, f, args)
+    }
+
+    /// `r.f`
+    #[inline(never)]
+    fn ev_field(&self, cx: &mut Cx, env: &Env<'a>, r: &'a Ast, f: &str) -> R<V> {
+        let rv = self.ev(cx, env, r)?;
+        self.field(cx, &rv, f)
+    }
+
+    /// `<<xs>>`
+    #[inline(never)]
+    fn ev_tuple(&self, cx: &mut Cx, env: &Env<'a>, xs: &'a [Ast]) -> R<V> {
+        let mut vs = Vec::new();
+        for x in xs {
+            vs.push(self.ev(cx, env, x)?);
+        }
+        Ok(norm(V::Tup(vs)))
+    }
+
+    /// `[a]_v`
+    #[inline(never)]
+    fn ev_box_action(&self, cx: &mut Cx, env: &Env<'a>, a: &'a Ast, v: &'a Ast) -> R<V> {
+        let a = self.ev(cx, env, a)?;
+        let open = self.not(cx, a.clone())?;
+        let same = self.test_reached(cx, &open, |cx| self.unchanged(cx, env, v))?;
+        self.or(cx, a, same)
+    }
+
+    /// `<<a>>_v`
+    #[inline(never)]
+    fn ev_angle_action(&self, cx: &mut Cx, env: &Env<'a>, xs: &'a [Ast]) -> R<V> {
+        let a = self.ev(cx, env, &xs[0])?;
+        let moved = self.test_reached(cx, &a, |cx| {
+            let same = self.unchanged(cx, env, &xs[1])?;
+            self.not(cx, same)
+        })?;
+        self.and(cx, a, moved)
     }
 
     /// UNCHANGED `x` on a step whose primed variables `x` reads are assigned

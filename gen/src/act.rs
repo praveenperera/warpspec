@@ -56,7 +56,10 @@ fn has_conj(mut cont: &Cont<'_>) -> bool {
 #[must_use]
 pub(super) struct Walk<'a> {
     done: Vec<Cx>,
-    tail: Option<Tail<'a>>,
+    // boxed, as a `Cx` inline would make every `R<Walk>` the walk's methods hold nearly a
+    // kilobyte, which an unoptimized build keeps a slot for per temporary in each frame a
+    // recursive action stacks
+    tail: Option<Box<Tail<'a>>>,
 }
 
 /// A branch about to run the `\A` instances of `cont` (a `Cont::Instances`), with the call
@@ -617,12 +620,12 @@ impl<'a> Gen<'a> {
             Cont::Conj(e, env, next) => self.enumerate_cont(e, env, br, next),
             Cont::Instances(..) => Ok(Walk {
                 done: Vec::new(),
-                tail: Some(Tail {
+                tail: Some(Box::new(Tail {
                     br,
                     cont: cont.clone(),
                     depth: self.depth.get(),
                     detached: self.cont.get(),
-                }),
+                })),
             }),
         }
     }
@@ -632,6 +635,7 @@ impl<'a> Gen<'a> {
     pub(super) fn force(&self, w: Walk<'a>) -> R<Vec<Cx>> {
         let Walk { mut done, mut tail } = w;
         while let Some(t) = tail.take() {
+            let t = *t;
             let depth = self.depth.replace(t.depth);
             let detached = self.cont.replace(t.detached);
             let r = self.instance(t.br, &t.cont);
@@ -896,13 +900,10 @@ impl<'a> Gen<'a> {
         // once Init has assigned every variable, TLC's getInitStates evaluates the rest
         // with eval (short-circuiting boolean guards, without branching or repeating states)
         if br.init && self.all_assigned(&br) {
-            let Some(b) = self.guard_expr(br, env, e)? else {
-                return Ok(Vec::new().into());
-            };
-            return self.run_cont(b, cont);
+            return self.enumerate_guard(e, env, br, cont);
         }
         // every arm with locals of its own is a method, so a recursive action's frames stay
-        // small even unoptimized, where each local keeps its own stack slot
+        // small even unoptimized, where each local and temporary keeps its own stack slot
         if let Some(folded) = self.enumerate_folded(e, env, &br)? {
             return self.run_cont_all(folded, cont);
         }
@@ -915,29 +916,9 @@ impl<'a> Gen<'a> {
         match e {
             Ast::And(xs) => self.enumerate_and(xs, env, br, cont),
             Ast::Bin(op, a, b) if *op == CDOT && self.cdot => {
-                // TLC reads its property only when it reaches a composition, after the ASSUMEs
-                if let Some(reason) = self.builtins.cdot_disabled() {
-                    return Err(format!(
-                        "action composition (\\cdot), which TLC evaluates only with -D{}=true, and {reason}",
-                        crate::const_eval::CDOT_PROPERTY
-                    ));
-                }
-                let out = self.enumerate_cdot(a, b, env, br, cont)?;
-                self.run_cont_all(out, cont)
+                self.enumerate_cdot_cont(a, b, env, br, cont)
             }
-            Ast::Or(xs) => {
-                // the last disjunct is a tail call; the others run their continuation before
-                // the next disjunct is walked
-                let mut out = Vec::new();
-                let Some((last, init)) = xs.split_last() else {
-                    return Ok(out.into());
-                };
-                for x in init {
-                    out.extend(self.force(self.enumerate_cont(x, env, br.clone(), cont)?)?);
-                    self.within_cap(&out)?;
-                }
-                Ok(Walk::after(out, self.enumerate_cont(last, env, br, cont)?))
-            }
+            Ast::Or(xs) => self.enumerate_or(xs, env, br, cont),
             Ast::Quant(false, bounds, body) => {
                 self.enumerate_exists(e, bounds, body, env, br, cont)
             }
@@ -947,40 +928,16 @@ impl<'a> Gen<'a> {
             // conjuncts after it (Tool.java getNextStates and enabled, OPCODE_implies)
             Ast::Bin("=>", p, q) => self.enumerate_if(br, env, p, q, None, cont),
             Ast::Case(arms, other) => self.enumerate_case(arms, other, env, br, cont),
-            Ast::Let(defs, body) => {
-                let env2 = self.bind_let(env, defs);
-                self.enumerate_cont(body, &env2, br, cont)
-            }
+            Ast::Let(defs, body) => self.enumerate_let(defs, body, env, br, cont),
             Ast::Apply(n, args) => self.enumerate_call(e, n, args, env, br, cont),
             Ast::Ident(n) => self.enumerate_ident(e, n, env, br, cont),
-            Ast::Bin("=", lhs, rhs) => {
-                if let Some(v) = self.target(&br, env, lhs)
-                    && !br.assigns.contains_key(&v)
-                {
-                    return self.assign_eq(br, &v, env, rhs, cont);
-                }
-                let Some(b) = self.guard_expr(br, env, e)? else {
-                    return Ok(Vec::new().into());
-                };
-                self.run_cont(b, cont)
-            }
+            Ast::Bin("=", lhs, rhs) => self.enumerate_eq(e, lhs, rhs, env, br, cont),
             Ast::Bin("\\in", lhs, rhs) => self.enumerate_member(e, lhs, rhs, env, br, cont),
-            Ast::Unchanged(x) => {
-                let out = self.enumerate_unchanged(x, env, br)?;
-                self.run_cont_all(out, cont)
-            }
+            Ast::Unchanged(x) => self.enumerate_unchanged_cont(x, env, br, cont),
             Ast::Bool(true) => self.run_cont(br, cont),
-            Ast::Bool(false) => {
-                let out: Vec<Cx> = self.guard(br, V::C(CV::Bool(false)))?.into_iter().collect();
-                self.run_cont_all(out, cont)
-            }
+            Ast::Bool(false) => self.enumerate_false(br, cont),
             // ENABLED is a state predicate, so in an action it is a guard
-            Ast::Temporal("ENABLED", _) => {
-                let Some(b) = self.guard_expr(br, env, e)? else {
-                    return Ok(Vec::new().into());
-                };
-                self.run_cont(b, cont)
-            }
+            Ast::Temporal("ENABLED", _) => self.enumerate_guard(e, env, br, cont),
             // [A]_v in an action is A \/ UNCHANGED v: TLC walks A's successors, then the
             // one leaving v unchanged (Tool.java getNextStates, OPCODE_sa)
             Ast::BoxAction(a, v) => self.enumerate_box_action(a, v, env, br, cont),
@@ -990,13 +947,120 @@ impl<'a> Gen<'a> {
                 self.enumerate_angle_action(&xs[0], &xs[1], env, br, cont)
             }
             Ast::Temporal(..) => Err("temporal operator inside an action".into()),
-            _ => {
-                let Some(b) = self.guard_expr(br, env, e)? else {
-                    return Ok(Vec::new().into());
-                };
-                self.run_cont(b, cont)
-            }
+            _ => self.enumerate_guard(e, env, br, cont),
         }
+    }
+
+    /// `e` as a guard on `br`, then `cont` where it holds
+    #[inline(never)]
+    fn enumerate_guard(
+        &self,
+        e: &'a Ast,
+        env: &Env<'a>,
+        br: Cx,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Walk<'a>> {
+        let Some(b) = self.guard_expr(br, env, e)? else {
+            return Ok(Vec::new().into());
+        };
+        self.run_cont(b, cont)
+    }
+
+    /// `a \cdot b`, then `cont` on each branch it leaves
+    #[inline(never)]
+    fn enumerate_cdot_cont(
+        &self,
+        a: &'a Ast,
+        b: &'a Ast,
+        env: &Env<'a>,
+        br: Cx,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Walk<'a>> {
+        // TLC reads its property only when it reaches a composition, after the ASSUMEs
+        if let Some(reason) = self.builtins.cdot_disabled() {
+            return Err(format!(
+                "action composition (\\cdot), which TLC evaluates only with -D{}=true, and {reason}",
+                crate::const_eval::CDOT_PROPERTY
+            ));
+        }
+        let out = self.enumerate_cdot(a, b, env, br, cont)?;
+        self.run_cont_all(out, cont)
+    }
+
+    /// Each disjunct of `xs` in turn, each followed by `cont`
+    #[inline(never)]
+    fn enumerate_or(
+        &self,
+        xs: &'a [Ast],
+        env: &Env<'a>,
+        br: Cx,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Walk<'a>> {
+        // the last disjunct is a tail call; the others run their continuation before the next
+        // disjunct is walked
+        let mut out = Vec::new();
+        let Some((last, init)) = xs.split_last() else {
+            return Ok(out.into());
+        };
+        for x in init {
+            out.extend(self.force(self.enumerate_cont(x, env, br.clone(), cont)?)?);
+            self.within_cap(&out)?;
+        }
+        Ok(Walk::after(out, self.enumerate_cont(last, env, br, cont)?))
+    }
+
+    /// `LET defs IN body`
+    #[inline(never)]
+    fn enumerate_let(
+        &self,
+        defs: &'a [Rc<Def>],
+        body: &'a Ast,
+        env: &Env<'a>,
+        br: Cx,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Walk<'a>> {
+        let env2 = self.bind_let(env, defs);
+        self.enumerate_cont(body, &env2, br, cont)
+    }
+
+    /// `lhs = rhs`: an assignment where `lhs` is a primed variable not yet assigned, else a
+    /// guard
+    #[inline(never)]
+    fn enumerate_eq(
+        &self,
+        e: &'a Ast,
+        lhs: &'a Ast,
+        rhs: &'a Ast,
+        env: &Env<'a>,
+        br: Cx,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Walk<'a>> {
+        if let Some(v) = self.target(&br, env, lhs)
+            && !br.assigns.contains_key(&v)
+        {
+            return self.assign_eq(br, &v, env, rhs, cont);
+        }
+        self.enumerate_guard(e, env, br, cont)
+    }
+
+    /// `UNCHANGED x`, then `cont` on each branch it leaves
+    #[inline(never)]
+    fn enumerate_unchanged_cont(
+        &self,
+        x: &'a Ast,
+        env: &Env<'a>,
+        br: Cx,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Walk<'a>> {
+        let out = self.enumerate_unchanged(x, env, br)?;
+        self.run_cont_all(out, cont)
+    }
+
+    /// `FALSE`, which leaves no branch, or the one a failure before it left
+    #[inline(never)]
+    fn enumerate_false(&self, br: Cx, cont: &Rc<Cont<'a>>) -> R<Walk<'a>> {
+        let out: Vec<Cx> = self.guard(br, V::C(CV::Bool(false)))?.into_iter().collect();
+        self.run_cont_all(out, cont)
     }
 
     /// The branches folding the primeless fork `e` leaves, or None to enumerate it instead
