@@ -59,6 +59,54 @@ pub enum Sym {
 
 pub type R<T> = Result<T, String>;
 
+/// How TLC holds a set, which the value alone does not show: a listed set may be a
+/// `SetEnumValue`, an `IntervalValue`, or a set TLC keeps lazily and the generator lists,
+/// such as a small SUBSET. It decides how `\cup` joins two sets (`OPCODE_cup`) and how a
+/// function built on the set looks a key up (`FcnRcdValue` on an interval or listed)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetRep {
+    /// `a..b`, an `IntervalValue`
+    Interval,
+    /// A literal, a set map, a filter or a `\cap` or `\` of a reducible set, or a union
+    /// of two reducible sets: a `SetEnumValue`
+    Enum,
+    /// Any other set, such as SUBSET, a product, a function or record set or a union with
+    /// a lazy part, which TLC tests with the set's own membership test
+    Lazy,
+}
+
+impl SetRep {
+    /// The representation a constant's form gives it where the expression that built it
+    /// is not known: a listed set as a literal, a described one lazy
+    pub fn of(c: &CV) -> SetRep {
+        match c {
+            CV::Sym(s) if matches!(**s, Sym::Perms(_)) => SetRep::Enum,
+            CV::Sym(_) => SetRep::Lazy,
+            _ => SetRep::Enum,
+        }
+    }
+
+    /// Whether TLC merges this set with another reducible one in a union (`Reducible`)
+    pub fn reducible(self) -> bool {
+        matches!(self, SetRep::Interval | SetRep::Enum)
+    }
+
+    /// The representation of `a \cup b`: TLC merges two reducible sets into a literal,
+    /// unless the left one is empty, which gives the right one itself, and holds a union
+    /// with a lazy operand lazily (an empty reducible operand gives the lazy one itself).
+    /// None where an operand's representation, or whether a reducible left one is empty
+    /// beside an interval right one, is not known
+    pub fn cup(a: Option<SetRep>, a_empty: Option<bool>, b: Option<SetRep>) -> Option<SetRep> {
+        match (a?, b?) {
+            (a, SetRep::Enum) if a.reducible() => Some(SetRep::Enum),
+            (a, b) if a.reducible() && b.reducible() => {
+                Some(if a_empty? { b } else { SetRep::Enum })
+            }
+            _ => Some(SetRep::Lazy),
+        }
+    }
+}
+
 /// The most elements a set may have for its SUBSET to be listed
 pub const MAX_SUBSET_BASE: usize = 20;
 
@@ -213,29 +261,35 @@ impl CV {
         (b.len() < usize::BITS as usize && xs.len() == 1 << b.len()).then_some(b)
     }
 
-    /// The union of two constant sets, kept described when either is infinite
-    pub fn cup(a: CV, b: CV) -> R<CV> {
-        if let (Ok(x), Ok(y)) = (a.elems(), b.elems()) {
+    /// TLC's `SetCupValue` of two constant sets, which tests `first` and then `second`:
+    /// kept described when either is infinite, so membership follows that order, and
+    /// listed when both are finite. The caller (`Gen::cup_cv`) decides which operand TLC
+    /// tests first and whether TLC merges them into one listed set instead
+    pub fn cup(first: CV, second: CV) -> R<CV> {
+        if let (Ok(x), Ok(y)) = (first.elems(), second.elems()) {
             return Ok(CV::set(x.into_iter().chain(y).collect()));
         }
         let mut parts = Vec::new();
-        for s in [a, b] {
+        for s in [first, second] {
             match s {
                 CV::Sym(sym) => match *sym {
                     Sym::Cup(xs) => parts.extend(xs),
                     sym => parts.push(CV::Sym(Box::new(sym))),
                 },
-                CV::Set(ref xs) if xs.is_empty() => {}
                 CV::Set(_) => parts.push(s),
                 _ => return Err(format!("union of a non-set {s}")),
             }
         }
-        parts.sort();
-        parts.dedup();
-        if parts.len() == 1 {
-            return Ok(parts.pop().unwrap());
+        let mut deduped = Vec::with_capacity(parts.len());
+        for p in parts {
+            if !deduped.contains(&p) {
+                deduped.push(p);
+            }
         }
-        Ok(CV::Sym(Box::new(Sym::Cup(parts))))
+        if deduped.len() == 1 {
+            return Ok(deduped.pop().unwrap());
+        }
+        Ok(CV::Sym(Box::new(Sym::Cup(deduped))))
     }
 
     pub fn rec(mut fs: Vec<(String, CV)>) -> CV {

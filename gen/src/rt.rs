@@ -157,6 +157,9 @@ pub struct Runtime {
     /// How many uses of an operator have been staged where it runs, so a caller can tell
     /// whether what it staged runs one
     uses: Cell<u64>,
+    /// Nesting depth of speculative `probe` calls: while non-zero, global generator caches
+    /// for function normalization must not be mutated
+    probing: Cell<u32>,
 }
 
 impl Runtime {
@@ -272,11 +275,19 @@ impl Runtime {
         self.uses.set(snap.uses);
     }
 
+    /// Whether staging is currently inside a speculative [`Runtime::probe`]
+    pub fn probing(&self) -> bool {
+        self.probing.get() > 0
+    }
+
     /// Whether `f` stages a use of an operator where it runs, with what it staged forgotten,
     /// so a caller can choose how to stage an expression before staging it in earnest
     pub fn probe<T>(&self, f: impl FnOnce() -> T) -> (T, bool) {
         let snap = self.snap();
+        let depth = self.probing.get();
+        self.probing.set(depth + 1);
         let r = f();
+        self.probing.set(depth);
         let used = self.uses.get() != snap.uses;
         self.restore(&snap);
         (r, used)
@@ -392,12 +403,18 @@ impl<'a> Gen<'a> {
             }
             ("PrintT", [x]) => Some((|| {
                 let x = self.ev(cx, env, x)?;
+                let x_orig = std::mem::take(&mut cx.fn_origins);
+                self.record_fn_norm(cx, &x_orig)?;
                 self.print(cx, "PrintT", &[x])?;
                 Ok(V::C(CV::Bool(true)))
             })()),
             ("Print", [o, x]) => Some((|| {
                 let o = self.ev(cx, env, o)?;
+                let o_orig = std::mem::take(&mut cx.fn_origins);
                 let x = self.ev(cx, env, x)?;
+                let x_orig = std::mem::take(&mut cx.fn_origins);
+                self.record_fn_norm(cx, &o_orig)?;
+                self.record_fn_norm(cx, &x_orig)?;
                 self.print(cx, "Print", &[o, x.clone()])?;
                 Ok(x)
             })()),

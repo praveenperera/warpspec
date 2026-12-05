@@ -530,6 +530,8 @@ impl Gen<'_> {
     /// Whether type `t` can hold `v`, as a Boolean, raising no check
     pub(super) fn sp_fits(&self, cx: &mut Cx, t: &Ty, v: &V) -> R<V> {
         use V::*;
+        // how TLC holds a stored set leaves its members, which decide the fit, as they are
+        let v = untagged(v);
         Ok(match (t, v) {
             (_, C(c)) => C(CV::Bool(self.encode_const(t, c).is_ok())),
             (Ty::Enum(u), E(w, _)) if u == w => C(CV::Bool(true)),
@@ -544,7 +546,7 @@ impl Gen<'_> {
                 if fit.len() == w.len() {
                     C(CV::Bool(true))
                 } else {
-                    self.mem(cx, v, &C(CV::Set(fit)))?
+                    self.holds(cx, v, &C(CV::Set(fit)))?
                 }
             }
             (
@@ -560,7 +562,7 @@ impl Gen<'_> {
                 self.and(cx, lo_ok, hi_ok)?
             }
             (Ty::Bool, B(_)) => C(CV::Bool(true)),
-            (Ty::Enum(u), _) => self.mem(cx, v, &C(CV::Set(u.list.clone())))?,
+            (Ty::Enum(u), _) => self.holds(cx, v, &C(CV::Set(u.list.clone())))?,
             (Ty::Rec(_) | Ty::Var { .. }, Var(..)) | (Ty::Var { .. }, _) => {
                 self.sp_fits_rec(cx, t, v)?
             }
@@ -587,7 +589,7 @@ impl Gen<'_> {
                 let all = C(CV::Set(tu.list.clone()));
                 let mut acc = C(CV::Bool(true));
                 for x in xs {
-                    let inside = self.mem(cx, x, &all)?;
+                    let inside = self.holds(cx, x, &all)?;
                     acc = self.and(cx, acc, inside)?;
                 }
                 acc
@@ -610,6 +612,12 @@ impl Gen<'_> {
                     acc = self.and(cx, acc, ok)?;
                 }
                 acc
+            }
+            // a set held lazily may be any set, so whether it fits is not "no"
+            (_, X(_)) => {
+                return Err(format!(
+                    "a lazily held set {v:?} tested against a sparse set of {t:?}"
+                ));
             }
             _ => C(CV::Bool(false)),
         })
@@ -718,6 +726,7 @@ impl Gen<'_> {
         let V::Sparse(t, n, _) = s else {
             unreachable!()
         };
+        let x = &self.sp_member(cx, x.clone())?;
         // TLC compares `x` with the members and stops on a Boolean, integer or string
         // compared with a value of another of those kinds, so `TRUE \in s` for a nonempty
         // set of integers is its error rather than FALSE, as is a record whose field clashes
@@ -1036,10 +1045,33 @@ impl Gen<'_> {
         })
     }
 
+    /// A member `x` a sparse set packs: a lazy set form, such as `S \ T` of a product, is
+    /// listed, as TLC lists it when it normalizes the set holding it
+    fn sp_member(&self, cx: &mut Cx, x: V) -> R<V> {
+        match x {
+            V::X(_) => self.materialize(cx, &x),
+            x => Ok(x),
+        }
+    }
+
+    /// `v` as an operand whose members a sparse set packs: a literal's members each as
+    /// `sp_member` gives them
+    fn sp_operand(&self, cx: &mut Cx, v: V) -> R<V> {
+        let V::Elems(xs) = v else {
+            return Ok(v);
+        };
+        let xs = xs
+            .into_iter()
+            .map(|x| self.sp_member(cx, x))
+            .collect::<R<_>>()?;
+        Ok(V::Elems(xs))
+    }
+
     /// `a op b` for \cup, \cap and \ where an operand is a sparse set
     pub(super) fn sp_set_op(&self, cx: &mut Cx, op: &str, a: V, b: V) -> R<V> {
         match op {
             "\\cup" => {
+                let (a, b) = (self.sp_operand(cx, a)?, self.sp_operand(cx, b)?);
                 let t = self.sp_join(&[&a, &b])?;
                 let mut items = self.sp_items(cx, &a, &t)?;
                 items.extend(self.sp_items(cx, &b, &t)?);
@@ -1277,8 +1309,8 @@ impl Gen<'_> {
                     (b, a)
                 };
                 let V::Sparse(t, ..) = sp else { unreachable!() };
-                if let (Some(k), Some(j)) = (set_kind(other), Class::of_type(t))
-                    && k != j
+                if let (Some(k), Some(j)) = (set_kind(other), top_of_type(t))
+                    && stops(k, j)
                 {
                     let held = self.arith(cx, ">", m, V::C(CV::Int(0)))?;
                     let err = self.and(cx, sized, held)?;
@@ -1352,6 +1384,8 @@ impl Gen<'_> {
 
     /// `IF c THEN a ELSE b` where an arm is a sparse set
     pub(super) fn sp_select(&self, cx: &mut Cx, cs: &str, a: &V, b: &V) -> R<V> {
+        let a = &Self::under(cx, cs, true, |cx| self.sp_operand(cx, a.clone()))?;
+        let b = &Self::under(cx, cs, false, |cx| self.sp_operand(cx, b.clone()))?;
         let t = self.sp_join(&[a, b])?;
         let cap = self.sp_room(a)?.max(self.sp_room(b)?).min(MAX_ITEMS);
         let x = Self::under(cx, cs, true, |cx| {
@@ -1393,6 +1427,16 @@ impl Gen<'_> {
     /// The set of runtime values `picked` gives, each with the condition that it is in the
     /// set, as a sparse set over their joined type
     pub(super) fn sp_from_values(&self, cx: &mut Cx, picked: Vec<(V, V)>) -> R<V> {
+        let picked = picked
+            .into_iter()
+            .map(|(v, g)| {
+                let v = match &g {
+                    V::B(c) => Self::under(cx, c, true, |cx| self.sp_member(cx, v))?,
+                    _ => self.sp_member(cx, v)?,
+                };
+                Ok((v, g))
+            })
+            .collect::<R<Vec<_>>>()?;
         let elems = V::Elems(picked.iter().map(|(v, _)| v.clone()).collect());
         let t = self.sp_join(&[&elems])?;
         let mut items = Vec::new();
@@ -1544,7 +1588,7 @@ impl Gen<'_> {
             for (c, ws) in groups {
                 let is = match &ws[..] {
                     [w] => self.eq(cx, &sel, &V::C(w.clone()))?,
-                    _ => self.mem(cx, &sel, &V::C(CV::set(ws)))?,
+                    _ => self.holds(cx, &sel, &V::C(CV::set(ws)))?,
                 };
                 let hit = self.and(cx, is, c)?;
                 err = self.or(cx, err, hit)?;
@@ -1716,11 +1760,11 @@ impl Gen<'_> {
 
     /// Whether `x` and a value of type `t` are of classes TLC refuses to compare
     fn class_clash(t: &Ty, x: &V) -> bool {
-        matches!((Class::of_value(x), Class::of_type(t)), (Some(a), Some(b)) if a != b)
+        matches!((top(x), top_of_type(t)), (Some(a), Some(b)) if stops(a, b))
     }
 }
 
-/// Whether comparing `x` with some value of type `t` stops TLC: a value of a class `Class`
+/// Whether comparing `x` with some value of type `t` stops TLC: a value of a kind ([`Top`])
 /// refuses to compare with the type's, or such a value inside a record or tuple whose fields
 /// are the type's, or a set of one class of scalar against sets of another
 pub(super) fn clashes(t: &Ty, x: &V) -> bool {
@@ -1736,6 +1780,7 @@ pub(super) fn surely_clashes(t: &Ty, x: &V) -> bool {
 /// `clashes` when `all` is false, else `surely_clashes`: a value only the run picks clashes
 /// in some or in every value it may hold
 fn clash_in(t: &Ty, x: &V, all: bool) -> bool {
+    let x = untagged(x);
     if let Some((_, views)) = alternatives(x) {
         let mut each = views.iter().map(|(_, v)| clash_in(t, v, all));
         return if all {
@@ -1762,14 +1807,14 @@ fn clash_in(t: &Ty, x: &V, all: bool) -> bool {
 /// anything stop it on their first members
 fn set_clash(t: &Ty, x: &V) -> bool {
     let Ty::Set(u) = t else { return false };
-    matches!((set_kind(x), Class::of_all(u.list.iter())), (Some(a), Some(b)) if a != b)
+    matches!((set_kind(x), top_of_all(u.list.iter())), (Some(a), Some(b)) if stops(a, b))
 }
 
 /// Whether `x` is a set some member of which TLC may refuse to compare with a member of a
 /// set of type `t` though their classes agree, as {TRUE} with {1} in sets of sets
 fn nested_clash(t: &Ty, x: &V) -> bool {
     let Ty::Set(u) = t else { return false };
-    let xs = match x {
+    let xs = match untagged(x) {
         V::C(c @ CV::Set(_)) => match c.elems() {
             Ok(xs) => xs,
             Err(_) => return false,
@@ -1793,7 +1838,7 @@ const MAX_LITERAL_VALUES: usize = 256;
 /// The constant values `x` may be, when they are few enough to list: a constant, a Boolean,
 /// an enum's values, and set literals of such values
 fn consts_of(x: &V) -> Option<Vec<CV>> {
-    Some(match x {
+    Some(match untagged(x) {
         V::C(c) => vec![c.clone()],
         V::B(_) => vec![CV::Bool(false), CV::Bool(true)],
         V::E(u, _) => u.list.clone(),
@@ -1839,15 +1884,15 @@ fn cv_clash(a: &CV, b: &CV) -> bool {
         }
         false
     };
-    match (Class::of_const(a), Class::of_const(b)) {
-        (Some(x), Some(y)) if x != y => true,
-        (Some(Class::Set), Some(_)) => match (a.elems(), b.elems()) {
+    match (top_cv(a), top_cv(b)) {
+        (x, y) if stops(x, y) => true,
+        (Top::Set, _) => match (a.elems(), b.elems()) {
             (Ok(xs), Ok(ys)) if xs.len() == ys.len() => parts(xs.into_iter().zip(ys).collect()),
             _ => false,
         },
         // TLC compares functions of one size key by key and value by value, the keys as
         // values in their own right, so keys TLC refuses to compare stop it too
-        (Some(Class::Fn), Some(_)) => match (a.graph(), b.graph()) {
+        (Top::Fcn, _) => match (a.graph(), b.graph()) {
             (Some(xs), Some(ys)) if xs.len() == ys.len() => parts(
                 xs.into_iter()
                     .zip(ys)
@@ -1861,15 +1906,13 @@ fn cv_clash(a: &CV, b: &CV) -> bool {
 }
 
 /// The one class every member of the set `x` may have, if they share one
-fn set_kind(x: &V) -> Option<Class> {
-    match x {
-        V::C(CV::Set(xs)) => Class::of_all(xs.iter()),
-        V::Set(u, _) => Class::of_all(u.list.iter()),
+fn set_kind(x: &V) -> Option<Top> {
+    match untagged(x) {
+        V::C(CV::Set(xs)) => top_of_all(xs.iter()),
+        V::Set(u, _) => top_of_all(u.list.iter()),
         V::Elems(xs) => {
-            let k = Class::of_value(xs.first()?)?;
-            xs.iter()
-                .all(|y| Class::of_value(y) == Some(k))
-                .then_some(k)
+            let k = top(xs.first()?)?;
+            xs.iter().all(|y| top(y) == Some(k)).then_some(k)
         }
         _ => None,
     }
@@ -1881,10 +1924,10 @@ fn set_kind(x: &V) -> Option<Class> {
 /// its field sets, with the record of those fields, and the model values it may be instead
 fn alternatives(x: &V) -> Option<(V, Vec<(CV, V)>)> {
     if let V::E(u, _) = x {
-        // an enum of scalars clashes as one class, which `Class` reads off it
+        // an enum of scalars clashes as one kind, which `top` reads off it
         if u.list
             .iter()
-            .all(|y| Class::of_const(y).is_some_and(Class::is_scalar))
+            .all(|y| matches!(top_cv(y), Top::Bool | Top::Int | Top::Str))
         {
             return None;
         }
@@ -1959,71 +2002,24 @@ fn cmp_fields<'t>(t: &'t Ty, x: &V) -> Option<Vec<CmpField<'t>>> {
     )
 }
 
-/// The classes of value TLC refuses to compare across: a Boolean, an integer, a string, a
-/// set or a function (records and tuples among them) compared with a value of another class
-/// is an error, where a model value compares with anything
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Class {
-    Bool,
-    Int,
-    Str,
-    Set,
-    Fn,
+/// The kind every value of type `t` has, as `top` reads a value's
+fn top_of_type(t: &Ty) -> Option<Top> {
+    match t {
+        Ty::Bool => Some(Top::Bool),
+        Ty::Int { .. } => Some(Top::Int),
+        Ty::Enum(u) => top_of_all(u.list.iter()),
+        Ty::Rec(_) | Ty::Fun(_) | Ty::Seq { .. } | Ty::Var { .. } | Ty::Map { .. } => {
+            Some(Top::Fcn)
+        }
+        Ty::Set(_) | Ty::Sparse { .. } => Some(Top::Set),
+        Ty::Dyn => None,
+    }
 }
 
-impl Class {
-    fn of_const(c: &CV) -> Option<Self> {
-        Some(match c {
-            CV::Bool(_) => Self::Bool,
-            CV::Int(_) => Self::Int,
-            CV::Str(_) => Self::Str,
-            CV::Set(_) | CV::Sym(_) => Self::Set,
-            CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => Self::Fn,
-            CV::Model(_) => return None,
-        })
-    }
-
-    /// Whether values of the class hold no others, whose own classes TLC compares in turn
-    fn is_scalar(self) -> bool {
-        matches!(self, Self::Bool | Self::Int | Self::Str)
-    }
-
-    /// The one class every value of `xs` has, if they share one
-    fn of_all<'c>(mut xs: impl Iterator<Item = &'c CV>) -> Option<Self> {
-        let k = Self::of_const(xs.next()?)?;
-        xs.all(|x| Self::of_const(x) == Some(k)).then_some(k)
-    }
-
-    fn of_value(v: &V) -> Option<Self> {
-        match v {
-            V::B(_) => Some(Self::Bool),
-            V::I(_) => Some(Self::Int),
-            V::C(c) => Self::of_const(c),
-            V::E(u, _) => Self::of_all(u.list.iter()),
-            V::Rec(_)
-            | V::Fun(_)
-            | V::Tup(_)
-            | V::Seq(..)
-            | V::Var(..)
-            | V::RtFun(..)
-            | V::Map { .. } => Some(Self::Fn),
-            V::Set(..) | V::Elems(_) | V::X(_) | V::Sparse(..) => Some(Self::Set),
-            V::H(_) => None,
-        }
-    }
-
-    fn of_type(t: &Ty) -> Option<Self> {
-        match t {
-            Ty::Bool => Some(Self::Bool),
-            Ty::Int { .. } => Some(Self::Int),
-            Ty::Enum(u) => Self::of_all(u.list.iter()),
-            Ty::Rec(_) | Ty::Fun(_) | Ty::Seq { .. } | Ty::Var { .. } | Ty::Map { .. } => {
-                Some(Self::Fn)
-            }
-            Ty::Set(_) | Ty::Sparse { .. } => Some(Self::Set),
-            Ty::Dyn => None,
-        }
-    }
+/// The one kind every value of `xs` has, if they share one
+fn top_of_all<'c>(mut xs: impl Iterator<Item = &'c CV>) -> Option<Top> {
+    let k = top_cv(xs.next()?);
+    xs.all(|x| top_cv(x) == k).then_some(k)
 }
 
 /// The kind of a check that fails where a sparse set outgrows the member slots it is built
