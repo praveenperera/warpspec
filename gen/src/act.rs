@@ -40,6 +40,9 @@ pub enum CfgBinding<'s, 'a> {
     JavaMethod(&'s str),
     /// A spec definition, declared constant, cfg table, or user/built-in `<-` substitution
     Def(&'a Def),
+    /// Defined in the root scope by an unlowered non-Java module (such as `TLAPS` or `Reals`),
+    /// which TLC evaluates as a TLA+ definition but the generator skips
+    Skipped(&'s str),
     /// Not defined in the spec
     Undefined,
 }
@@ -2037,30 +2040,35 @@ impl<'a> Gen<'a> {
 
     /// What TLC's top-level `defns` table holds for a name in the cfg file: a standard Java
     /// method (even when the cfg gives it an expression-level value, or via `x <- StdOp`), a
-    /// spec/substituted definition, or nothing
+    /// spec/substituted definition, a skipped non-Java module definition, or nothing
     pub fn cfg_binding<'s>(&'s self, n: &str) -> CfgBinding<'s, 'a> {
         if let Some(op) = self.java_methods.get(n) {
             return CfgBinding::JavaMethod(op.as_str());
         }
-        match self
-            .subst
-            .get(n)
-            .and_then(|r| self.defs.get(r.as_str()))
-            .or_else(|| self.defs.get(n))
-            .copied()
-        {
-            Some(d) => CfgBinding::Def(d),
-            None => CfgBinding::Undefined,
+        if let Some(r) = self.subst.get(n) {
+            if let Some(d) = self.defs.get(r.as_str()).copied() {
+                return CfgBinding::Def(d);
+            }
+            if let Some(m) = self.skipped_defs.get(r.as_str()) {
+                return CfgBinding::Skipped(m.as_str());
+            }
         }
+        if let Some(d) = self.defs.get(n).copied() {
+            return CfgBinding::Def(d);
+        }
+        if let Some(m) = self.skipped_defs.get(n) {
+            return CfgBinding::Skipped(m.as_str());
+        }
+        CfgBinding::Undefined
     }
 
     /// The definition an INVARIANT, PROPERTY or constraint of the cfg names: the one a `<-`
     /// puts in place of that name, constant or definition, which TLC checks under the name,
-    /// else the definition of that name; none for a standard Java method
+    /// else the definition of that name; none for a standard Java method or skipped module def
     pub fn cfg_def(&self, n: &str) -> Option<&'a Def> {
         match self.cfg_binding(n) {
             CfgBinding::Def(d) => Some(d),
-            CfgBinding::JavaMethod(_) | CfgBinding::Undefined => None,
+            CfgBinding::JavaMethod(_) | CfgBinding::Skipped(_) | CfgBinding::Undefined => None,
         }
     }
 

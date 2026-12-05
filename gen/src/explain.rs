@@ -54,6 +54,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         order,
         tables,
         java_methods,
+        skipped_defs,
         ..
     } = front(args)?;
     let mut g = new_gen(
@@ -64,6 +65,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
             scoped: &scoped_values,
             tables,
             java_methods,
+            skipped_defs,
         },
         cdot,
         order.clone(),

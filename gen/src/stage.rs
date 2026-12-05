@@ -826,6 +826,9 @@ pub struct Gen<'a> {
     /// Names that hold a standard Java method in TLC's top-level cfg `defns` table, mapped
     /// to that method's name (either directly, even with a cfg value override, or via `x <- Op`)
     pub java_methods: HashMap<String, String>,
+    /// Definitions in the root scope owned by an unlowered non-Java module (such as `TLAPS` or
+    /// `Reals`), mapped to that module's name
+    pub skipped_defs: HashMap<String, String>,
     /// The definitions `I!__sub_x` INSTANCE adds for each substituted variable x of a module,
     /// which take a parameterized instance's parameters when x's substitution reads them
     pub abstract_vars: HashSet<String>,
@@ -867,6 +870,8 @@ pub struct Gen<'a> {
     /// The form of a value that carries none, from the forms earlier generations saw
     /// (`Seen::untracked`), fixed for this one
     pub untracked: Repr,
+    /// Whether staging has read `seen.places` or `untracked` during this pass
+    pub read_seen: Cell<bool>,
     /// Per `V::E`/`V::H` temp read from a state variable, the form an empty function it holds
     /// has, where that differs from `untracked_repr`
     pub enum_repr: RefCell<HashMap<String, Repr>>,
@@ -7823,9 +7828,11 @@ impl<'a> Gen<'a> {
     }
 
     /// Whether TLC fails to normalize the constant `c`, as it does when it evaluates a constant
-    /// definition at startup: `c` holds a set with two values TLC cannot compare, such as
-    /// {TRUE, 1} or {<<1>>, <<TRUE>>}. Of a bigger set TLC's sort compares only some pairs,
-    /// so a set whose every failing pair TLC's sort skips is taken as failing too
+    /// definition at startup (`deepNormalize`): `c` holds a set with two values TLC cannot
+    /// compare, such as {TRUE, 1} or {<<1>>, <<TRUE>>}, or a lazy set (`\X`, `[A -> B]`,
+    /// `[a: A]`, `SUBSET`, `\cup`, `\`) whose factor fails `deepNormalize` even when an empty
+    /// sibling makes the set itself enumerate cleanly. Of a bigger set TLC's sort compares only
+    /// some pairs, so a set whose every failing pair TLC's sort skips is taken as failing too
     pub(crate) fn unnormalizable(c: &CV) -> bool {
         match c {
             CV::Tup(xs) => xs.iter().any(Self::unnormalizable),
@@ -7834,16 +7841,23 @@ impl<'a> Gen<'a> {
                 .iter()
                 .any(|(k, x)| Self::unnormalizable(k) || Self::unnormalizable(x)),
             CV::Set(xs) => {
-                if !SortShape::all(xs.iter()).bad() {
-                    return false;
-                }
                 xs.iter().any(Self::unnormalizable)
-                    || xs
-                        .iter()
-                        .enumerate()
-                        .any(|(i, a)| xs[i + 1..].iter().any(|b| Self::tlc_equal(a, b).is_none()))
+                    || (SortShape::all(xs.iter()).bad()
+                        && xs.iter().enumerate().any(|(i, a)| {
+                            xs[i + 1..].iter().any(|b| Self::tlc_equal(a, b).is_none())
+                        }))
             }
-            CV::Sym(_) | CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => false,
+            CV::Sym(s) => match &**s {
+                Sym::Product(xs) | Sym::Cup(xs) => xs.iter().any(Self::unnormalizable),
+                Sym::FuncSet(a, b) | Sym::Diff(a, b) => {
+                    Self::unnormalizable(a) || Self::unnormalizable(b)
+                }
+                Sym::RecSet(fs) => fs.iter().any(|(_, x)| Self::unnormalizable(x)),
+                Sym::Subset(x) | Sym::Perms(x) => Self::unnormalizable(x),
+                // Seq(S) is a TLC UserValue whose deepNormalize does not normalize S
+                Sym::Seq(_) | Sym::Nat | Sym::Int | Sym::Str | Sym::Any => false,
+            },
+            CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => false,
         }
     }
 
@@ -7877,14 +7891,20 @@ impl<'a> Gen<'a> {
     }
 
     /// Whether TLC fingerprints the constant `c` without error
-    fn printable(c: &CV) -> bool {
+    pub(crate) fn printable(c: &CV) -> bool {
         match c {
             CV::Tup(xs) => xs.iter().all(Self::printable),
             CV::Rec(fs) => fs.iter().all(|(_, x)| Self::printable(x)),
             CV::Fun(kv) => kv
                 .iter()
                 .all(|(k, x)| Self::printable(k) && Self::printable(x)),
-            CV::Set(xs) => xs.iter().all(Self::printable) && !mixed(xs.iter().map(cv_kind)),
+            CV::Set(xs) => {
+                xs.iter().all(Self::printable)
+                    && (!SortShape::all(xs.iter()).bad()
+                        || !xs.iter().enumerate().any(|(i, a)| {
+                            xs[i + 1..].iter().any(|b| Self::tlc_equal(a, b).is_none())
+                        }))
+            }
             // a described set TLC lists to fingerprint, as it can when it is finite; one too
             // big to list here is left to `view_ty` to refuse
             CV::Sym(_) => match c.finite() {
@@ -8908,6 +8928,7 @@ impl<'a> Gen<'a> {
 
     /// The form of a value that carries none (see `Seen::untracked`)
     pub(super) fn untracked_repr(&self) -> Repr {
+        self.read_seen.set(true);
         self.untracked.clone()
     }
 
@@ -9199,6 +9220,7 @@ impl<'a> Gen<'a> {
                     .collect(),
             ),
             v => {
+                self.read_seen.set(true);
                 let Some(f) = self.seen.borrow().places.get(p).copied() else {
                     return v;
                 };

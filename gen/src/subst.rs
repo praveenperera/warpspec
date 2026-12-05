@@ -67,7 +67,8 @@ type Scope = Rc<HashMap<String, Sym>>;
 /// The modules the spec loads, as each was written, and the scopes they make
 pub struct Scopes<'a> {
     user: &'a HashMap<String, Result<Module, String>>,
-    standard: &'a HashMap<String, Module>,
+    /// Unlowered `STANDARD` modules with whether TLC overrides their operators in Java
+    standard: &'a HashMap<String, (Module, bool)>,
     root: Scope,
     /// Each module's scope once built, so a module many EXTENDS paths reach is scoped once
     scopes: RefCell<HashMap<String, Option<Scope>>>,
@@ -77,7 +78,7 @@ impl<'a> Scopes<'a> {
     /// The scopes of the modules `user` and `standard` hold, the root being `root`
     pub fn new(
         user: &'a HashMap<String, Result<Module, String>>,
-        standard: &'a HashMap<String, Module>,
+        standard: &'a HashMap<String, (Module, bool)>,
         root: &str,
     ) -> Self {
         let mut s = Self {
@@ -93,7 +94,7 @@ impl<'a> Scopes<'a> {
     fn module(&self, m: &str) -> Option<(&'a Module, bool)> {
         match self.user.get(m) {
             Some(Ok(md)) => Some((md, false)),
-            _ => self.standard.get(m).map(|md| (md, true)),
+            _ => self.standard.get(m).map(|(md, java)| (md, *java)),
         }
     }
 
@@ -279,6 +280,24 @@ impl Scopes<'_> {
     /// TLC does: a LOCAL definition of a module the root extends is out of its reach
     pub fn root_defines(&self, n: &str) -> bool {
         lookup(&self.root, n).is_some_and(|s| s.kind == Kind::Definition)
+    }
+
+    /// Definitions in the root module's scope written in an unlowered non-Java module (such as
+    /// `TLAPS` or `Reals`), mapped to the owning module name
+    pub fn skipped_root_defs(&self) -> HashMap<String, String> {
+        self.root
+            .iter()
+            .filter(|(_, sym)| sym.kind == Kind::Definition && !sym.standard)
+            .filter_map(|(name, sym)| {
+                let origin = match &sym.node {
+                    Node::Written(m) | Node::Copied { from: m, .. } => m,
+                };
+                self.standard
+                    .get(origin)
+                    .is_some_and(|(_, java)| !java)
+                    .then(|| (name.clone(), origin.clone()))
+            })
+            .collect()
     }
 
     /// The first operator the cfg names that only a LOCAL definition of a module the root

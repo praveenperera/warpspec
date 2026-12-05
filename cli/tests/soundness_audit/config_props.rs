@@ -251,3 +251,101 @@ fn a_named_instance_java_method_wins_the_cfg_table() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     assert_verdict(defs, &base(defs), cfg, &[], Verdict::Ok(1, 2));
 }
+
+/// Proof modules (`TLAPS`, etc.) and `Reals` have no Java module overrides in TLC, so their
+/// definitions behave as ordinary TLA+ definitions: a local `SMT == x = 1` beside
+/// `P == INSTANCE TLAPS` is evaluated as an invariant (exit 12, not 151), arity mismatches on
+/// `CONSTANT H <- SMTT` are rejected (exit 151), and direct cfg uses of skipped proof-module
+/// definitions are conservatively refused (exit 1) rather than misreported as Java methods.
+/// Checked against TLC 2.19
+#[test]
+fn non_java_standard_modules_do_not_shadow_cfg_table() {
+    let tlaps = include_str!("../../../gen/modules/tlapm/TLAPS.tla");
+    let pure_shadow = "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nP == INSTANCE TLAPS\nSMT == x = 1\n====\n";
+    assert_verdict(
+        "proof_pure_shadow",
+        pure_shadow,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT SMT\n",
+        &[("TLAPS", tlaps)],
+        Verdict::Violated(12, "SMT"),
+    );
+
+    let reals_shadow = "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nP == INSTANCE Reals\nReal == x = 1\n====\n";
+    assert_verdict(
+        "reals_pure_shadow",
+        reals_shadow,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Real\n",
+        &[],
+        Verdict::Violated(12, "Real"),
+    );
+
+    let ext_tlaps =
+        "---- MODULE M ----\nEXTENDS TLAPS\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n";
+    for (label, cfg) in [
+        ("proof_inv", "INVARIANT SMT\n"),
+        ("proof_prop", "PROPERTY SMT\n"),
+        ("proof_constraint", "CONSTRAINT SMT\n"),
+    ] {
+        let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{cfg}");
+        assert_verdict(
+            label,
+            ext_tlaps,
+            &cfg,
+            &[("TLAPS", tlaps)],
+            Verdict::Refused,
+        );
+    }
+
+    let wrong_arity = "---- MODULE M ----\nEXTENDS TLAPS\nVARIABLE x\nInit == x = 0\nNext == x' = x\nH == FALSE\nInv == x = 0 /\\ H\n====\n";
+    assert_verdict(
+        "proof_wrong_arity",
+        wrong_arity,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\nCONSTANT H <- SMTT\n",
+        &[("TLAPS", tlaps)],
+        Verdict::Error(151),
+    );
+}
+
+/// TLC evaluates a cfg-substituted state-predicate `PROPERTY` (`CONSTANT P <- Bad`) on the
+/// initial states rather than at startup, stopping with exit 75 when it raises an evaluation
+/// error such as `0 \div 0`. Checked against TLC 2.19
+#[test]
+fn cfg_substituted_property_eval_error_stops_at_runtime() {
+    use crate::harness::{json, run};
+    use crate::support::{BACKENDS, arg, assert_verdicts, write_spec};
+
+    let tla = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x\nP == TRUE\nBad == 0 \\div 0 = 0\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTY P\nCONSTANT P <- Bad\n";
+    assert_verdicts(
+        "review_cfg_property",
+        tla,
+        cfg,
+        &[],
+        Verdict::Error(75),
+        Verdict::Ok(1, 2),
+    );
+    // Spilled liveness graph (without --compact) and --no-trace also report exit 75 on both CPU backends
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(dir.path(), "M", tla, cfg);
+    let spill = dir.path().join("spill");
+    for backend in BACKENDS {
+        for (mode, extra) in [
+            ("spill", &["--spill", arg(&spill), "--spill-ram", "0"][..]),
+            ("no-trace", &["--no-trace"][..]),
+        ] {
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ];
+            args.extend_from_slice(extra);
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(75), "{backend} {mode}: {v}");
+        }
+    }
+}

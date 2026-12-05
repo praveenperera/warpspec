@@ -332,6 +332,18 @@ thread_local! {
     static EMPTY_AS: Cell<Option<FcnRepr>> = const { Cell::new(None) };
     /// Whether the evaluation under `in_forms` took the form of some `<<>>`
     static EMPTY_READ: Cell<bool> = const { Cell::new(false) };
+    /// Whether any `FcnRepr::of_cv` call since the last `reset_empty_read` read `<<>>`
+    static ANY_EMPTY_READ: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Clears the pass-wide record of whether `FcnRepr::of_cv` inspected `<<>>`
+pub(crate) fn reset_empty_read() {
+    ANY_EMPTY_READ.with(|c| c.set(false));
+}
+
+/// Whether `FcnRepr::of_cv` has inspected `<<>>` since `reset_empty_read`
+pub(crate) fn empty_was_read() -> bool {
+    ANY_EMPTY_READ.with(Cell::get)
 }
 
 /// Sets the forms a constant `<<>>` may stand for, until the next call
@@ -382,6 +394,7 @@ impl FcnRepr {
         match c {
             CV::Rec(fs) if !fs.is_empty() => Some(Self::Record),
             CV::Tup(xs) if xs.is_empty() => {
+                ANY_EMPTY_READ.with(|c| c.set(true));
                 Some(EMPTY_AS.with(Cell::get).map_or(Self::Tuple, |r| {
                     EMPTY_READ.with(|c| c.set(true));
                     r
@@ -575,12 +588,18 @@ impl CV {
         // a finite base held as a description, such as [a : {1}], is listed first, so equal
         // powersets share one base
         let b = match b {
-            CV::Sym(_) if b.count().is_some_and(|n| n <= MAX_LISTED_BASE) => {
+            CV::Sym(_)
+                if b.count().is_some_and(|n| n <= MAX_LISTED_BASE) && !SortShape::of(&b).bad() =>
+            {
                 b.elems().map(CV::Set).unwrap_or(b)
             }
             b => b,
         };
-        let small = matches!(&b, CV::Set(xs) if xs.len() <= LISTED_SUBSET_BASE);
+        // keep SUBSET b symbolic when b has incomparable members (such as {1, TRUE}): TLC's
+        // SubsetValue tests `{} \in SUBSET {1, TRUE}` by subset (vacuously TRUE) without
+        // normalizing {1, TRUE}, unlike a literal listed set {{}, {TRUE}, {1}, {TRUE, 1}}
+        let small =
+            matches!(&b, CV::Set(xs) if xs.len() <= LISTED_SUBSET_BASE && !SortShape::of(&b).bad());
         let sub = CV::Sym(Box::new(Sym::Subset(b)));
         if !small {
             return sub;

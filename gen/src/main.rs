@@ -228,6 +228,12 @@ const STANDARD: &[&str] = &[
     "Reals",
 ];
 
+/// Modules of `STANDARD` whose operators TLC overrides with Java methods in `tlc2.module.*`:
+/// TLC loads these methods into its top-level `defns` table even for a named INSTANCE and skips
+/// arity checks when one appears on the right of `<-`. Proof modules (`TLAPS`, etc.) and `Reals`
+/// have no Java module in TLC and behave as ordinary TLA+ definitions
+const JAVA_STANDARD: &[&str] = &["Naturals", "Integers", "Sequences", "FiniteSets", "TLC"];
+
 /// Operators of the modules in `STANDARD`, which the generator evaluates itself rather than
 /// from a module's source
 const STANDARD_OPS: &[&str] = &[
@@ -493,9 +499,9 @@ struct Sources {
     names: Vec<String>,
     /// The level SANY gave each definition in the root module's scope
     levels: HashMap<String, Level>,
-    /// The `STANDARD` modules the spec loads, lowered for their names and parameters only:
-    /// their operators are evaluated natively, which a named instance's `I!Op` calls
-    standard: HashMap<String, Module>,
+    /// The `STANDARD` modules the spec loads, lowered for their names and parameters only, with
+    /// whether TLC implements them in Java (`JAVA_STANDARD`)
+    standard: HashMap<String, (Module, bool)>,
 }
 
 /// Parses and checks the spec `args.spec` as SANY does, then lowers each module it loaded,
@@ -554,9 +560,12 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
             Loaded::Lowered => {}
             Loaded::BuiltIn | Loaded::Theorems => {
                 if let Ok(m) = warpspec_syntax::lower::lower(&file.module) {
-                    uses.standard_defs
-                        .extend(m.defs.iter().map(|d| d.name.clone()));
-                    sources.standard.insert(file.name.to_string(), m);
+                    let java = JAVA_STANDARD.contains(&&*file.name);
+                    if java {
+                        uses.standard_defs
+                            .extend(m.defs.iter().map(|d| d.name.clone()));
+                    }
+                    sources.standard.insert(file.name.to_string(), (m, java));
                 }
                 continue;
             }
@@ -1029,7 +1038,7 @@ fn module_has_params(sources: &Sources, module: &str) -> bool {
             continue;
         }
         let m = match (sources.modules.get(&n), sources.standard.get(&n)) {
-            (Some(Ok(m)), _) | (_, Some(m)) => m,
+            (Some(Ok(m)), _) | (_, Some((m, _))) => m,
             _ => continue,
         };
         if !m.constants.is_empty() || !m.variables.is_empty() {
@@ -1053,7 +1062,7 @@ fn standard_reached<'s>(sources: &'s Sources, module: &str) -> Vec<(&'s String, 
             continue;
         }
         let m = match (sources.standard.get_key_value(&n), sources.modules.get(&n)) {
-            (Some((name, m)), _) => {
+            (Some((name, (m, true))), _) => {
                 let local: HashSet<&str> = m
                     .decls
                     .iter()
@@ -1504,6 +1513,9 @@ fn check_invariants(
                     "The invariant of {n} is equal to the Java method {op}"
                 )));
             }
+            act::CfgBinding::Skipped(m) => {
+                bail!("INVARIANT {n}: defined in module {m}, which the generator skips");
+            }
             act::CfgBinding::Undefined => {
                 return Err(config_error(format!(
                     "the INVARIANT {n} named in the cfg is not defined in the spec"
@@ -1541,10 +1553,16 @@ fn check_init_next(g: &Gen, cfg: &cfg::Base, startup: &StartupScope<'_>) -> Resu
         ("NEXT", "next state action", &cfg.next),
     ] {
         let Some(n) = n else { continue };
-        if matches!(g.cfg_binding(n), act::CfgBinding::JavaMethod(_)) {
-            return Err(config_error(format!(
-                "The {kind} {n} cannot be a constant."
-            )));
+        match g.cfg_binding(n) {
+            act::CfgBinding::JavaMethod(_) => {
+                return Err(config_error(format!(
+                    "The {kind} {n} cannot be a constant."
+                )));
+            }
+            act::CfgBinding::Skipped(m) => {
+                bail!("{what} {n}: defined in module {m}, which the generator skips");
+            }
+            act::CfgBinding::Def(_) | act::CfgBinding::Undefined => {}
         }
         let val_target = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
         let given = |x: &str| cfg.constants.iter().any(|(c, _)| c == x);
@@ -1578,10 +1596,16 @@ fn check_init_next(g: &Gen, cfg: &cfg::Base, startup: &StartupScope<'_>) -> Resu
 /// no arguments
 fn check_specification(g: &Gen, cfg: &cfg::Base, startup: &StartupScope<'_>) -> Result<()> {
     let Some(s) = &cfg.spec else { return Ok(()) };
-    if let act::CfgBinding::JavaMethod(op) = g.cfg_binding(s) {
-        return Err(config_error(format!(
-            "The value of {s} is equal to the Java method {op}"
-        )));
+    match g.cfg_binding(s) {
+        act::CfgBinding::JavaMethod(op) => {
+            return Err(config_error(format!(
+                "The value of {s} is equal to the Java method {op}"
+            )));
+        }
+        act::CfgBinding::Skipped(m) => {
+            bail!("SPECIFICATION {s}: defined in module {m}, which the generator skips");
+        }
+        act::CfgBinding::Def(_) | act::CfgBinding::Undefined => {}
     }
     let val_target = g.subst.get(s.as_str()).map_or(s.as_str(), String::as_str);
     if let Some(v) = cfg
@@ -1648,6 +1672,9 @@ fn check_constraints(g: &Gen, cfg: &cfg::Base, startup: &StartupScope<'_>) -> Re
             let d = match g.cfg_binding(n) {
                 act::CfgBinding::JavaMethod(op) => {
                     return Err(has(&format!("the Java method {op}")));
+                }
+                act::CfgBinding::Skipped(m) => {
+                    bail!("{what} {n}: defined in module {m}, which the generator skips");
                 }
                 act::CfgBinding::Def(d) => Some(d),
                 act::CfgBinding::Undefined => None,
@@ -1792,6 +1819,9 @@ fn check_cfg_names(g: &Gen, cfg: &cfg::Base) -> Result<()> {
                     "The {what} {n} is equal to the Java method {op}"
                 )));
             }
+            act::CfgBinding::Skipped(m) => {
+                bail!("{what} {n}: defined in module {m}, which the generator skips");
+            }
             act::CfgBinding::Undefined => {
                 return Err(config_error(format!(
                     "the {what} {n} named in the cfg is not defined in the spec"
@@ -1935,10 +1965,16 @@ fn check_constant_properties<'c>(
         if let Some(v) = held.get(n) {
             return Err(config_error(format!("The property of {n} is equal to {v}")));
         }
-        if let act::CfgBinding::JavaMethod(op) = g.cfg_binding(n) {
-            return Err(config_error(format!(
-                "The property of {n} is equal to the Java method {op}"
-            )));
+        match g.cfg_binding(n) {
+            act::CfgBinding::JavaMethod(op) => {
+                return Err(config_error(format!(
+                    "The property of {n} is equal to the Java method {op}"
+                )));
+            }
+            act::CfgBinding::Skipped(m) => {
+                bail!("PROPERTY {n}: defined in module {m}, which the generator skips");
+            }
+            act::CfgBinding::Def(_) | act::CfgBinding::Undefined => {}
         }
         // TLC checks at startup only a direct constant definition or built-in substitution;
         // a declared constant or a definition supplied via `<-` is checked on states
@@ -2841,21 +2877,24 @@ fn compile(
     let mut seen = stage::Seen::default();
     for pass in 0.. {
         cv::UNDECIDED_ORDER.with(|u| u.take());
+        cv::reset_empty_read();
         stage::SITES.with(|t| *t.borrow_mut() = Default::default());
         stage::reset_word_helpers();
         promoted.clear();
         let staged = Rc::new(RefCell::new(seen.clone()));
-        let res = compile_staged(args, extra, reach, promoted, &staged).map_err(|e| {
-            if promoted.is_empty() {
-                e
-            } else {
-                Promoted {
-                    leaves: promoted.clone(),
-                    cause: e,
+        let mut init_seen = None;
+        let res =
+            compile_staged(args, extra, reach, promoted, &staged, &mut init_seen).map_err(|e| {
+                if promoted.is_empty() {
+                    e
+                } else {
+                    Promoted {
+                        leaves: promoted.clone(),
+                        cause: e,
+                    }
+                    .into()
                 }
-                .into()
-            }
-        });
+            });
         // a set ordered apart from TLC may decide a CHOOSE, the order a set is ranged over, or
         // whether two forms of one set are equal, so neither the model nor an error such as a
         // false ASSUME would be TLC's
@@ -2863,6 +2902,25 @@ fn compile(
             bail!(
                 "TLC orders the sets {pair} by their members, which are too many to list or held in two forms"
             );
+        }
+        // an intermediate widening round, a promoted leaf, or a temporaries-cap retry discards
+        // this pass's result regardless, so skip settling `seen` until the round settles
+        let will_widen = stage::WIDEN.with(|w| {
+            w.borrow()
+                .iter()
+                .any(|(t, x)| !extra.get(t).is_some_and(|s| s.contains(x)))
+        });
+        let will_retry_loops = !args.member_loops
+            && res
+                .as_ref()
+                .is_err_and(|e| format!("{e}").contains("temporaries"));
+        if will_widen || !promoted.is_empty() || will_retry_loops {
+            return res;
+        }
+        // when nothing before Init finished read `seen`, `untracked` or `EMPTY_FORMS`,
+        // Next/invariants/liveness already ran with Init's forms in place
+        if let Some(after_init) = init_seen {
+            seen = after_init;
         }
         // a pass reads each place as holding the forms the one before saw stored there, so
         // its model, or the error it stopped on, is TLC's only once staging sees no form it
@@ -2919,6 +2977,8 @@ struct Front {
     root_overridden: HashSet<String>,
     /// Names that hold a standard Java method in TLC's top-level cfg `defns` table
     java_methods: HashMap<String, String>,
+    /// Definitions in the root scope written in an unlowered non-Java module
+    skipped_defs: HashMap<String, String>,
 }
 
 /// Loads and checks `args.spec` and reads `args.cfg`, refusing what the generator does not
@@ -2997,6 +3057,7 @@ fn front(args: &Args) -> Result<Front> {
     let standard_substs =
         resolve_standard_substitutions(&mut modules, &scopes, &mut cfg, &uses.standard_defs)?;
     let java_methods = java_methods(&uses.standard_defs, standard_substs, &cfg.substitutions);
+    let skipped_defs = scopes.skipped_root_defs();
     // the definition the cfg names (through a `<-`) as its module wrote it, before the
     // module-scoped overrides replace its body
     let written = |n: &String| {
@@ -3209,6 +3270,7 @@ fn front(args: &Args) -> Result<Front> {
         builtin_substs,
         root_overridden,
         java_methods,
+        skipped_defs,
     })
 }
 
@@ -3275,6 +3337,8 @@ struct CfgValues<'c> {
     tables: Vec<(String, CV)>,
     /// Names that hold a standard Java method in TLC's top-level cfg `defns` table
     java_methods: HashMap<String, String>,
+    /// Definitions in the root scope written in an unlowered non-Java module
+    skipped_defs: HashMap<String, String>,
 }
 
 /// The stager over `modules`, with the cfg's constants and substitutions
@@ -3291,6 +3355,7 @@ fn new_gen<'a>(
         scoped: scoped_values,
         tables,
         java_methods,
+        skipped_defs,
     } = values;
     // the arena interns constants in TLC's order of names, which `order` is about to own
     let seeds = std::cell::RefCell::new(stage::dynv::Seeds::new(&order));
@@ -3349,6 +3414,7 @@ fn new_gen<'a>(
             .collect(),
         subst: cfg.substitutions.iter().cloned().collect(),
         java_methods,
+        skipped_defs,
         abstract_vars: std::mem::take(&mut uses.abstract_vars),
         inst_scope,
         memo: Default::default(),
@@ -3366,6 +3432,7 @@ fn new_gen<'a>(
         intervals: Default::default(),
         seen: Default::default(),
         untracked: stage::Repr::Tuple,
+        read_seen: Default::default(),
         enum_repr: Default::default(),
         range_spaces: Default::default(),
         state_reads: Default::default(),
@@ -3416,6 +3483,7 @@ fn compile_staged(
     reach: &BTreeMap<Rc<str>, Reach>,
     promoted: &mut BTreeSet<String>,
     staged: &Rc<RefCell<stage::Seen>>,
+    init_seen: &mut Option<stage::Seen>,
 ) -> Result<(Model, Report)> {
     let int_bits = args.int_bits.unwrap_or(DEFAULT_INT_BITS);
     // a constant `<<>>` stands for any empty function the last pass folded or stored
@@ -3437,6 +3505,7 @@ fn compile_staged(
         builtin_substs,
         root_overridden,
         java_methods,
+        skipped_defs,
     } = front(args)?;
     let named = checked_names(&cfg);
     let mut g = new_gen(
@@ -3447,6 +3516,7 @@ fn compile_staged(
             scoped: &scoped_values,
             tables,
             java_methods,
+            skipped_defs,
         },
         cdot,
         order.clone(),
@@ -3871,6 +3941,9 @@ fn compile_staged(
                         "The view function {n} cannot be a constant."
                     )));
                 }
+                act::CfgBinding::Skipped(m) => {
+                    bail!("VIEW {n}: defined in module {m}, which the generator skips");
+                }
                 act::CfgBinding::Def(d) => d,
                 act::CfgBinding::Undefined => {
                     bail!("VIEW {n}: the view function is not defined in the specification");
@@ -4203,6 +4276,17 @@ fn compile_staged(
                 init.push(words);
             }
         }
+    }
+    // Init has now recorded every empty-function form stored by initial states; if nothing
+    // before this point depended on `seen`, `untracked` or `EMPTY_FORMS`, expose Init's forms
+    // before staging Next, invariants and liveness so the pass settles without a full restage
+    // when Next adds no further form
+    if !g.read_seen.get() && !cv::empty_was_read() && view_def.is_none() && init_pruned.is_empty() {
+        let s = g.seen.borrow().clone();
+        let u = s.untracked();
+        g.untracked = u.repr();
+        cv::set_empty_forms(u);
+        *init_seen = Some(s);
     }
     // TLC never evaluates the branches from the one that raised its error
     let mut init_brs = init_brs;
@@ -5638,6 +5722,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         order,
         tables,
         java_methods,
+        skipped_defs,
         ..
     } = front(args)?;
     let g = new_gen(
@@ -5648,6 +5733,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
             scoped: &scoped_values,
             tables,
             java_methods,
+            skipped_defs,
         },
         cdot,
         order.clone(),
@@ -7465,6 +7551,105 @@ fn failing_view(n: &str, why: &str, notes: &mut Vec<String>) -> Result<(ViewCode
     ))
 }
 
+/// How TLC's startup `deepNormalize()` and runtime `fingerPrint()` treat a constant-level
+/// `VIEW` expression whose lazy set constructors may fold to `{}` during staging
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewNorm {
+    /// TLC's startup `deepNormalize()` succeeds, so TLC rejects the constant VIEW (exit 151)
+    Normalizes,
+    /// `deepNormalize()` fails (so TLC keeps the VIEW as an expression and does not exit 151),
+    /// while runtime `fingerPrint()` still succeeds (e.g. `{FALSE, 1} \X {}`)
+    DeepNormalizeOnly,
+    /// Both `deepNormalize()` and runtime `fingerPrint()` fail (e.g. `{y \in {FALSE, 1} : FALSE}`)
+    FailsFingerprint,
+}
+
+impl ViewNorm {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::FailsFingerprint, _) | (_, Self::FailsFingerprint) => Self::FailsFingerprint,
+            (Self::DeepNormalizeOnly, _) | (_, Self::DeepNormalizeOnly) => Self::DeepNormalizeOnly,
+            (Self::Normalizes, Self::Normalizes) => Self::Normalizes,
+        }
+    }
+}
+
+/// Checks lazy TLC set/composite expressions in a constant-level VIEW `a` whose unnormalizable
+/// operands staging may have eagerly folded away (such as `({FALSE, 1} \X {}) \cup {}`,
+/// `SUBSET ({FALSE, 1} \X {})`, `UNION {{FALSE, 1} \X {}}`, or `{y \in {FALSE, 1} : FALSE}`)
+fn view_lazy_norm<'a>(g: &Gen<'a>, env: &Env<'a>, a: &'a Ast, depth: usize) -> ViewNorm {
+    if depth > 64 {
+        return ViewNorm::Normalizes;
+    }
+    let eval_c = |x: &'a Ast| -> Option<CV> {
+        let mut cx = Cx::on("s");
+        match g.ev(&mut cx, env, x) {
+            Ok(V::C(c)) if cx.checks.is_empty() => Some(c),
+            _ => None,
+        }
+    };
+    let check_lazy_operand = |x: &'a Ast| -> ViewNorm {
+        let from_cv = match eval_c(x) {
+            Some(c) if Gen::unnormalizable(&c) => {
+                if Gen::printable(&c) {
+                    ViewNorm::DeepNormalizeOnly
+                } else {
+                    ViewNorm::FailsFingerprint
+                }
+            }
+            _ => ViewNorm::Normalizes,
+        };
+        from_cv.join(view_lazy_norm(g, env, x, depth + 1))
+    };
+    match a {
+        Ast::Ident(n) => {
+            if let Some(b) = stage::lookup(env, n) {
+                return match b {
+                    stage::Bind::Lazy(body, e2) => view_lazy_norm(g, e2, body, depth + 1),
+                    _ => ViewNorm::Normalizes,
+                };
+            }
+            if g.consts.contains_key(n.as_str()) {
+                return ViewNorm::Normalizes;
+            }
+            let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
+            if g.consts.contains_key(r) {
+                return ViewNorm::Normalizes;
+            }
+            match g.defs.get(r).copied() {
+                Some(d) if d.params.is_empty() => view_lazy_norm(g, &None, &d.body, depth + 1),
+                _ => ViewNorm::Normalizes,
+            }
+        }
+        Ast::If(cond, then_a, else_a) => match eval_c(cond) {
+            Some(CV::Bool(true)) => view_lazy_norm(g, env, then_a, depth + 1),
+            Some(CV::Bool(false)) => view_lazy_norm(g, env, else_a, depth + 1),
+            _ => ViewNorm::Normalizes,
+        },
+        Ast::Let(defs, body) => {
+            let e = g.bind_let(env, defs);
+            view_lazy_norm(g, &e, body, depth + 1)
+        }
+        Ast::Prefix("SUBSET" | "UNION", x) => check_lazy_operand(x),
+        Ast::Bin("\\cup" | "\\", l, r) => check_lazy_operand(l).join(check_lazy_operand(r)),
+        Ast::SetFilter(b, _) => check_lazy_operand(&b.set),
+        Ast::SetEnum(xs) | Ast::Tuple(xs) | Ast::Product(xs) => {
+            xs.iter().fold(ViewNorm::Normalizes, |acc, x| {
+                acc.join(view_lazy_norm(g, env, x, depth + 1))
+            })
+        }
+        Ast::Record(fs) | Ast::RecordSet(fs) => {
+            fs.iter().fold(ViewNorm::Normalizes, |acc, (_, x)| {
+                acc.join(view_lazy_norm(g, env, x, depth + 1))
+            })
+        }
+        Ast::FuncSet(d, c) => {
+            view_lazy_norm(g, env, d, depth + 1).join(view_lazy_norm(g, env, c, depth + 1))
+        }
+        _ => ViewNorm::Normalizes,
+    }
+}
+
 /// The cfg's VIEW `n`, defined as `body`, staged over `s` and packed into words of its own,
 /// with its type's line for the generated file's header. The type is the one `Gen::view_ty`
 /// derives from the staged value, so every view a state can have is encoded and none widens.
@@ -7481,18 +7666,38 @@ fn view_code<'a>(
 ) -> Result<(ViewCode, String)> {
     let mut cx = Cx::on("s");
     let v = match g.ev(&mut cx, &None, body) {
-        // TLC evaluates a constant-level view once, at startup, and rejects it when that
-        // succeeds; one whose evaluation or normalization fails, such as {<<1>>, <<TRUE>>},
-        // stays an expression, failing per state, and `ENABLED` lifts a view above that level
-        Ok(V::C(c)) if Gen::unnormalizable(&c) => {
-            return failing_view(n, "TLC cannot normalize its value", notes);
-        }
-        Ok(V::C(_))
-            if !kept && cx.checks.is_empty() && !above_constant(g, body, &mut HashSet::new()) =>
-        {
-            return Err(config_error(format!(
-                "VIEW {n} is a constant, and TLC rejects such a view (\"The view function {n} cannot be a constant\")"
-            )));
+        // TLC evaluates a constant-level view once at startup (`processConstantDefns`) and calls
+        // `deepNormalize()`; only when that succeeds does TLC replace the definition by its value
+        // and reject it as a constant. When `deepNormalize()` fails (e.g. `{<<1>>, <<TRUE>>}` or
+        // `{FALSE, 1} \X {}`), TLC keeps it as an expression and fingerprints it per state:
+        // `{<<1>>, <<TRUE>>}` fails `fingerprint_fails` (exit 75), while `{FALSE, 1} \X {}`
+        // enumerates to `{}` and passes (exit 0)
+        Ok(V::C(c)) if cx.checks.is_empty() && !above_constant(g, body, &mut HashSet::new()) => {
+            let norm = if Gen::unnormalizable(&c) {
+                if Gen::printable(&c) {
+                    ViewNorm::DeepNormalizeOnly
+                } else {
+                    ViewNorm::FailsFingerprint
+                }
+            } else {
+                view_lazy_norm(g, &None, body, 0)
+            };
+            match norm {
+                ViewNorm::Normalizes if !kept => {
+                    return Err(config_error(format!(
+                        "VIEW {n} is a constant, and TLC rejects such a view (\"The view function {n} cannot be a constant\")"
+                    )));
+                }
+                ViewNorm::FailsFingerprint => {
+                    return failing_view(n, "TLC cannot normalize its value", notes);
+                }
+                ViewNorm::Normalizes | ViewNorm::DeepNormalizeOnly => {
+                    if !Gen::printable(&c) {
+                        return failing_view(n, "TLC cannot fingerprint its value", notes);
+                    }
+                    V::C(c)
+                }
+            }
         }
         Ok(v) if Gen::fingerprint_fails(&v) => {
             return failing_view(n, "TLC cannot fingerprint its value", notes);

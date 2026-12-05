@@ -1526,18 +1526,28 @@ impl<'a> Live<'a> {
             let first = cx.checks.len();
             cx.check_floor = first;
             let lowered = match at.kind {
-                AtomKind::Pred => g.ev(&mut cx, &at.env, at.ast).and_then(|v| {
-                    // a value that is no Boolean is TLC's error evaluating the predicate
-                    if !crate::stage::may_be_bool(&v) {
-                        return Ok(("true".to_string(), vec!["(false)".to_string()]));
+                AtomKind::Pred => match g.ev(&mut cx, &at.env, at.ast) {
+                    Ok(v) => {
+                        // a value that is no Boolean is TLC's error evaluating the predicate
+                        if !crate::stage::may_be_bool(&v) {
+                            Ok(("true".to_string(), vec!["(false)".to_string()]))
+                        } else {
+                            let oks = cx.checks[first..]
+                                .iter()
+                                .filter(|(_, k)| *k != Kind::Constrained)
+                                .map(|(c, _)| format!("({c})"))
+                                .collect();
+                            Ok((code(v)?, oks))
+                        }
                     }
-                    let oks = cx.checks[first..]
-                        .iter()
-                        .filter(|(_, k)| *k != Kind::Constrained)
-                        .map(|(c, _)| format!("({c})"))
-                        .collect();
-                    Ok((code(v)?, oks))
-                }),
+                    // an error TLC raises evaluating the predicate, which stops the run on the
+                    // state where the predicate is evaluated
+                    Err(m) if m.starts_with(EVAL_ERROR) => {
+                        cx.checks.truncate(first);
+                        Ok(("true".to_string(), vec!["(false)".to_string()]))
+                    }
+                    Err(m) => Err(m),
+                },
                 AtomKind::Enabled(v) => {
                     let mut base = Cx::on("s");
                     base.cache = cx.cache.clone();

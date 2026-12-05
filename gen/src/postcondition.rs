@@ -60,6 +60,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         order,
         tables,
         java_methods,
+        skipped_defs,
         ..
     } = front(args)?;
     let g = new_gen(
@@ -70,6 +71,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             scoped: &scoped_values,
             tables,
             java_methods,
+            skipped_defs,
         },
         cdot,
         order.clone(),

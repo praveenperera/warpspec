@@ -303,3 +303,32 @@ fn empty_interval_function_to_rcd_and_to_tuple_match_tlc() {
         Verdict::Refused,
     );
 }
+
+/// TLC tests `{} \in SUBSET {1, TRUE}` via `SubsetValue.member` (vacuously TRUE, exit 0) without
+/// normalizing `{1, TRUE}`, unlike a literal listed set `{{}, {TRUE}, {1}, {TRUE, 1}}` whose
+/// outcome depends on element order. Checked against TLC 2.19
+#[test]
+fn empty_set_in_subset_of_mixed_set_matches_tlc() {
+    let spec = |inv: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == {inv}\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
+    for inv in [
+        r"x = 1 \/ {} \in SUBSET {1, TRUE}",
+        r"{{}} \in SUBSET (SUBSET {1, TRUE})",
+        r"{} \in {{}, {TRUE, 1}}",
+    ] {
+        assert_verdict(inv, &spec(inv), cfg, &[], Verdict::Ok(1, 2));
+    }
+    for inv in [r"{2} \in SUBSET {1, TRUE}", r"{} \in {{TRUE, 1}, {}}"] {
+        assert_verdict(inv, &spec(inv), cfg, &[], Verdict::Error(75));
+    }
+    for inv in [
+        r"LET S == {{}, {TRUE}, {1}, {TRUE, 1}} IN {} \in S",
+        r"{1} \in SUBSET {1, TRUE}",
+    ] {
+        assert_verdict(inv, &spec(inv), cfg, &[], Verdict::Refused);
+    }
+}
