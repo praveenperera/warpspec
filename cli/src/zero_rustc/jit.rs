@@ -434,6 +434,7 @@ fn install_ready(ready: Ready) -> Result<()> {
     }
     let pruned_checks = image_meta.pruned_checks;
     let init_codes = leak_u32s(&image_meta.init_pruned);
+    let init_at = leak_u32s(&image_meta.init_at);
     let compiled = artifact
         .model
         .load_in(&hosts)
@@ -515,6 +516,7 @@ fn install_ready(ready: Ready) -> Result<()> {
                 install: Some(rt_install),
                 start: Some(rt_start),
                 one_worker: rt.one_worker,
+                prints: rt.prints,
             })),
             None => std::ptr::null(),
         },
@@ -545,6 +547,7 @@ fn install_ready(ready: Ready) -> Result<()> {
             std::ptr::null()
         },
         overflow_site: Some(overflow_site),
+        init_at,
     }));
     // a checkpoint is the generated model's, whichever backend compiled it
     let code = ModelCode::Generated(src.as_bytes());

@@ -52,6 +52,8 @@ struct Cuda<'a> {
     cands: u64,
     /// Level-table keys added since it was last cleared
     fill: u64,
+    /// Current level depth (0 for Init)
+    depth: u64,
     threads: usize,
     progress: Option<crate::search::Progress>,
 }
@@ -98,7 +100,7 @@ impl Cuda<'_> {
     /// buffer
     fn check(&self, err: u64) -> Result<()> {
         if err != 0 {
-            bail!("{}", self.meta.stop_message(&Stop { err, inv: 0 }));
+            bail!("{}", self.meta.stop_message(&Stop::new(err, 0)));
         }
         Ok(())
     }
@@ -203,6 +205,10 @@ impl Engine for Cuda<'_> {
         true
     }
 
+    fn begin_level(&mut self, depth: u64) {
+        self.depth = depth;
+    }
+
     fn end_level(&mut self) -> Result<()> {
         self.clear_table()
     }
@@ -283,6 +289,7 @@ pub(crate) fn run(
         frontier,
         cands,
         fill: 0,
+        depth: 0,
         threads,
         progress: opts.progress,
     };
@@ -306,7 +313,7 @@ pub(crate) fn run(
         if err == 0 {
             return Ok(());
         }
-        let s = Stop { err, inv };
+        let s = Stop::new(err, inv);
         let msg = m.stop_message(&s);
         stop.set(Some(s));
         bail!("{msg}")
@@ -340,6 +347,7 @@ pub(crate) fn run(
     match searched {
         Ok((t, spill, _)) => {
             let tot = Totals {
+                init: t.init,
                 gen_all: t.gen_all,
                 gen_in: t.gen_in,
                 distinct: t.distinct,
@@ -351,6 +359,11 @@ pub(crate) fn run(
         }
         Err(e) => match stop.take() {
             Some(s) => {
+                let s = if eng.depth == 0 {
+                    crate::search::resolve_init_stop(&gpu, m, s)?
+                } else {
+                    s
+                };
                 let extra = json!({"level_slots": slots, "candidates": cands, "compact": compact});
                 Ok(finish(
                     Totals::default(),

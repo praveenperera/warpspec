@@ -118,6 +118,24 @@ fn c_model_runs_under_continue_and_dfid() {
     assert_eq!(v["dfid"]["complete"], true);
 }
 
+/// A model library's start sets two registers before its one initial state, whose invariant
+/// reads the second: a version 11 table, whose effect numbers say nothing of Init's order, has
+/// every effect done before the first check, as version 12 has by placing both at Init's start
+#[test]
+fn startup_effects_run_before_the_first_check() {
+    for (name, defines) in [("runtime_start_v11", &["-DABI_V11"][..]), ("runtime_start_v12", &[][..])] {
+        let lib = build_from("runtime_start.c", name, defines);
+        let lib = lib.to_str().unwrap();
+        for extra in [&[][..], &["--continue"][..]] {
+            let mut args = vec!["gen-cpu-bfs", "--lib", lib, "--threads", "1"];
+            args.extend_from_slice(extra);
+            let (ok, v, stderr) = host(&args);
+            assert!(ok, "{name} {extra:?}: {v} {stderr}");
+            assert_eq!(counts(&v), (1, 2, 1), "{name} {extra:?}: {v}");
+        }
+    }
+}
+
 /// A checkpoint of a model library resumes under the same library, with TLC's counts or the
 /// whole trace from Init, and is refused under another library
 #[test]
@@ -155,6 +173,33 @@ fn c_model_checkpoints_resume_under_the_same_library() {
     let (ok, v, stderr) = recover(&plain, &d);
     assert!(ok, "{stderr}");
     assert_eq!(counts(&v), (16, 97, 8));
+    assert_eq!(v["init"].as_u64(), Some(1), "{v}");
+
+    // a v1 checkpoint created before `totals.init` was saved must recover the seed count from
+    // the loaded model instead of reporting 0
+    let manifest_path = d.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["totals"].as_object_mut().unwrap().remove("init");
+    manifest.as_object_mut().unwrap().remove("checksum");
+    fn canonical(v: &Value) -> String {
+        match v {
+            Value::Object(o) => {
+                let mut keys: Vec<&String> = o.keys().collect();
+                keys.sort();
+                let fields: Vec<String> = keys.iter().map(|k| format!("{}:{}", Value::String((*k).clone()), canonical(&o[k.as_str()]))).collect();
+                format!("{{{}}}", fields.join(","))
+            }
+            Value::Array(a) => format!("[{}]", a.iter().map(canonical).collect::<Vec<_>>().join(",")),
+            v => v.to_string(),
+        }
+    }
+    let sum = canonical(&manifest).as_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    manifest["checksum"] = Value::String(format!("{sum:016x}"));
+    std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    let (ok, v, stderr) = recover(&plain, &d);
+    assert!(ok, "legacy v1 recover: {stderr}");
+    assert_eq!(counts(&v), (16, 97, 8));
+    assert_eq!(v["init"].as_u64(), Some(1), "legacy v1 recover must restore init count: {v}");
 
     let d = dir("notsolved");
     pause(&solved, &d);

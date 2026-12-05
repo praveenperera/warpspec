@@ -1010,16 +1010,18 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
         }
     }
 
-    // past an overflow the spill search checks, in a fresh table, successors the others' full
-    // table never took, so it can name another invariant the level fails (TLC: EarlierSeen)
+    // a full table still checks the successors it has no slot for, as the spill search checks
+    // them in a fresh table, so every mode names the invariant the level fails earliest in the
+    // cfg, as a table with room does. TLC, which stops at the first failing state, names
+    // EarlierSeen at 0 -> 2 (docs/architecture.md, counterexample traces)
     let (spec, cfg) = (
         "cli/tests/specs/LaterKept.tla",
         "cli/tests/specs/LaterKept.cfg",
     );
     let small = ["--slots", "4", "--threads", "1"];
     for (mode, name, trace) in [
-        (&[][..], "EarlierSeen", ["0", "2"]),
-        (&["--compact", "4096"][..], "EarlierSeen", ["0", "2"]),
+        (&[][..], "Preferred", ["1", "7"]),
+        (&["--compact", "4096"][..], "Preferred", ["1", "7"]),
         (
             &["--compact", "4096", "--spill", spill][..],
             "Preferred",
@@ -5370,10 +5372,11 @@ Prop == IF Assert(FALSE, \"boom\") THEN <>(x = 0) ELSE <>(x = 1)
         "--json",
     ]);
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(if_out.status.code(), Some(76), "{}", stdout(&if_out));
+    // the atom raises on the initial state, where TLC exits 255 (TLC 2026.11.28)
+    assert_eq!(if_out.status.code(), Some(255), "{}", stdout(&if_out));
     let if_v = json(&if_out);
     assert_eq!(if_v["result"], "error");
-    assert_eq!(if_v["error"]["kind"], "evaluation");
+    assert_eq!(if_v["error"]["kind"], "temporal_evaluation");
 }
 
 /// `--continue` against TLC's `-continue`, whose single-worker logs are in
@@ -5729,9 +5732,11 @@ mod continue_search {
             );
         }
 
-        // Inv1 divides by zero there, so Inv2, which fails too, is never checked
+        // Inv1 divides by zero there, so Inv2, which fails too, is never checked; TLC exits
+        // 75 inside Init with 1 distinct, 1 generated, depth 1
         let (code, v, found) = check("cli/tests/specs/ContinueAllEvalError.tla", backend);
-        assert_eq!(code, Some(76), "{backend}: {v}");
+        assert_eq!(code, Some(75), "{backend}: {v}");
+        assert_eq!(counts(&v), (1, 1, 1), "{backend}: {v}");
         assert_eq!(found, [pair("evaluation", "Inv1")], "{backend}: {v}");
         assert_eq!(v["error"]["invariant"], "Inv1", "{backend}: {v}");
     }
@@ -7602,7 +7607,7 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
     );
 
     // an error evaluating an invariant prints the behavior that leads to it; on an initial
-    // state it is TLC's error computing initial states, 75 (TLC's simulator exits 255)
+    // state TLC's simulator exits 255
     let eval = run(&[
         "check",
         "specs/regress/SearchOrder.tla",
@@ -7613,7 +7618,7 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
         "--cpu",
     ]);
     let text = stdout(&eval);
-    assert_eq!(eval.status.code(), Some(75), "{text}");
+    assert_eq!(eval.status.code(), Some(255), "{text}");
     assert_eq!(
         text.matches("Evaluating invariant InvEmptyBound failed")
             .count(),
@@ -9517,11 +9522,13 @@ fn cpu_backends_agree_on_liveness() {
         (r, "FairScope", "FairScope", &[], "ok", 0),
         (r, "FairScope", "FairScopeArgs", &[], "ok", 0),
         (r, "FairScope", "FairScopeOwn", &[], "violation", 13),
-        (r, "SearchOrder", "SearchOrderLiveFails", &[], "error", 76),
+        // its atom raises on the initial state, where TLC exits 255 (TLC 2026.11.28)
+        (r, "SearchOrder", "SearchOrderLiveFails", &[], "error", 255),
         (t, "MiniLock", "MiniLock", &[], "ok", 0),
         (t, "MiniLock", "MiniLockWeak", &[], "violation", 13),
         (t, "MiniLock", "MiniLockWeak", &["--skip-liveness"], "ok", 0),
-        (t, "LiveAtomErrors", "LiveAtomStateErr", &[], "error", 76),
+        // its atom raises on the initial state, where TLC exits 255 (TLC 2026.11.28)
+        (t, "LiveAtomErrors", "LiveAtomStateErr", &[], "error", 255),
         (
             t,
             "LiveAtomErrors",
@@ -10278,6 +10285,19 @@ fn a_generator_of_another_contract_is_refused() {
             "older",
             "echo '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2".to_string(),
             "names no generator contract".to_string(),
+        ),
+        // a generator of the contract before Init's order (`init_at`) would let a search
+        // report a later initial state's failure before an earlier pruned one's
+        (
+            "earlier",
+            format!(
+                "echo 'contract: {}' >&2\necho '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2",
+                warpspec_trace::GENERATOR_CONTRACT - 1
+            ),
+            format!(
+                "writes generator contract {}",
+                warpspec_trace::GENERATOR_CONTRACT - 1
+            ),
         ),
         (
             "later",

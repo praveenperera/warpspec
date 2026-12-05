@@ -32,7 +32,11 @@
 //! names what an overflowing action's failed check was; an older table loads with no site
 //! named. Version 11 appends `tableau_atoms` to the liveness tables, the state atoms TLC tests
 //! on each successor, and `live_tableau`, which evaluates those alone, both of which a model
-//! with a VIEW gives; an older model runs no temporal check under its VIEW
+//! with a VIEW gives; an older model runs no temporal check under its VIEW. Version 12 appends
+//! `init_at`, the place in Init's order of each initial state and each of Init's pruned
+//! failures, and numbers each effect `runtime.start` does by the place it follows, so the
+//! runner checks Init's states and does its effects in TLC's order; an older table loads with
+//! its kept states first and every effect before them
 //!
 //! A state is `words` 64-bit words. The drivers keep states in fixed-size arrays, so a model of
 //! `words` words runs as `DynamicSpec<W>` for the smallest width in `WIDTHS` that holds it, with
@@ -62,18 +66,18 @@ use std::sync::{Mutex, OnceLock};
 
 use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 
-use crate::generated::{Fault, GenSink, InitStop, LiveCheck, LiveMeta, ModelCode, OverflowAction, Spec, SpecMeta};
+use crate::generated::{Fault, GenSink, InitReplay, InitStop, LiveCheck, LiveMeta, ModelCode, OverflowAction, Spec, SpecMeta};
 use crate::trace;
 
 /// The version of the table layout this runner reads, and a model it builds declares
-pub const ABI_VERSION: u32 = 11;
+pub const ABI_VERSION: u32 = 12;
 /// The oldest table layout this runner reads: version 1 is version 2 without `overflow_slot`,
 /// version 3 is version 2's layout, version 4 is version 3 with `runtime`, version 5 is
 /// version 4 with `pruned`, version 6 is version 5 with `invariant_failed`, version 7 is version
 /// 6 with `intern`, version 8 is version 7 with `overflow_fault`, `action_fault` and
 /// `init_error`, version 9 is version 8 with `successors_batch`, version 10 is version 9
-/// with `overflow_site`, and version 11 is version 10 with the liveness tables' `tableau_atoms`
-/// and `live_tableau`
+/// with `overflow_site`, version 11 is version 10 with the liveness tables' `tableau_atoms`
+/// and `live_tableau`, and version 12 is version 11 with `init_at`
 pub const MIN_ABI_VERSION: u32 = 1;
 /// The symbol a model library exports
 pub const ENTRY_SYMBOL: &str = "warpspec_model_vtable";
@@ -338,6 +342,14 @@ pub struct ModelVTable {
     /// tableaux on a successor whose view another state stands for, so an atom it never
     /// evaluates there must raise no error
     pub live_tableau: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64, out: *mut u64) -> u32>,
+    /// Version 12: the place in Init's order of each state `init` emits, then of each
+    /// `pruned.init_codes` entry: how many initial states Init generated before its state.
+    /// The effects `runtime.start` does carry their place as their number, the `fx` of
+    /// `reg_set` and `pr_begin`: each follows the checks of the states placed before it. Empty
+    /// (len 0) when the places are the states' own indices, kept states first, which the
+    /// effects still carry. An older table's effects are all done before the first check
+    /// ([`InitReplay::AllBeforeFirstCheck`])
+    pub init_at: U32Slice,
 }
 
 /// Where `ModelIntern::export` writes the arena's snapshot, in one or more pieces
@@ -403,6 +415,8 @@ pub struct ModelRuntime {
     pub start: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
     /// The search must run on one worker, as the model writes TLC's registers
     pub one_worker: bool,
+    /// Version 12: the model prints with Print or PrintT, so one worker checks in TLC's order
+    pub prints: bool,
 }
 
 type InitFn = unsafe extern "C" fn(*mut c_void, EmitState, *mut c_void) -> u32;
@@ -681,6 +695,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         8 => std::mem::offset_of!(ModelVTable, successors_batch),
         9 => std::mem::offset_of!(ModelVTable, overflow_site),
         10 => std::mem::offset_of!(ModelVTable, live_tableau),
+        11 => std::mem::offset_of!(ModelVTable, init_at),
         _ => size_of::<ModelVTable>(),
     };
     let mut table = std::mem::MaybeUninit::<ModelVTable>::zeroed();
@@ -746,13 +761,21 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         None
     } else {
         ensure!(vt.runtime.is_aligned(), "the runtime table's pointer is misaligned");
-        // SAFETY: the caller's contract
-        let r = unsafe { *vt.runtime };
+        // a table before version 12 ends before `prints`, so only its own bytes are read,
+        // and a non-register-writing runtime library is conservatively treated as printing
+        let len = if version < 12 { std::mem::offset_of!(ModelRuntime, prints) } else { size_of::<ModelRuntime>() };
+        let mut r = std::mem::MaybeUninit::<ModelRuntime>::zeroed();
+        // SAFETY: the caller's contract, now that the version names this layout and its length
+        let r = unsafe {
+            std::ptr::copy_nonoverlapping(vt.runtime.cast::<u8>(), r.as_mut_ptr().cast::<u8>(), len);
+            r.assume_init()
+        };
         let install = r.install.ok_or_else(|| required("runtime.install"))?;
         let start = r.start.ok_or_else(|| required("runtime.start"))?;
         // SAFETY: the ABI's install contract; the hooks are a static
         unsafe { install(vt.ctx, &crate::rt::HOOKS) };
-        Some((start, r.one_worker))
+        let prints = if version >= 12 { r.prints } else { !r.one_worker };
+        Some((start, r.one_worker, prints))
     };
     let (pruned, init_pruned) = if vt.pruned.is_null() {
         (None, &[][..])
@@ -778,10 +801,30 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         let i = unsafe { *vt.intern };
         Some(InternFns { export: i.export.ok_or_else(|| required("intern.export"))?, install: i.install.ok_or_else(|| required("intern.install"))? })
     };
+    let mut init = InitSink { words: m.words, states: Vec::new(), bad: None };
+    // SAFETY: the ABI's init contract; `init` outlives the call
+    let status = unsafe { init_fn(vt.ctx, init_tramp, (&raw mut init).cast()) };
+    ensure!(status == 0, "init failed with status {status}");
+    if let Some(why) = init.bad {
+        bail!("init emitted {why}");
+    }
+    // an older table numbers its start's effects without regard to Init's order, and promises
+    // them all before its first state is checked
+    let init_replay = if version >= 12 {
+        let kept = init.states.len() / m.words;
+        let n = vt.init_at.len;
+        // the length is checked before the slice is borrowed, which a wrong one need not back
+        ensure!(n == 0 || n == kept + init_pruned.len(), "init_at holds {n} places for {kept} initial states and {} pruned ones", init_pruned.len());
+        // SAFETY: the caller's contract
+        let init_at = unsafe { items(vt.init_at.ptr, n, "init_at")? };
+        InitReplay::Indexed(Vec::leak(init_at.to_vec()))
+    } else {
+        InitReplay::AllBeforeFirstCheck
+    };
     let meta: &'static SpecMeta = Box::leak(Box::new(SpecMeta {
         name,
         code,
-        runtime: runtime.map(|(_, one_worker)| crate::rt::RuntimeMeta { one_worker, start: dynamic_start }),
+        runtime: runtime.map(|(_, one_worker, prints)| crate::rt::RuntimeMeta { one_worker, prints, start: dynamic_start }),
         check_deadlock: m.check_deadlock,
         symmetry: m.has_symmetry,
         init_generated: m.init_generated,
@@ -798,19 +841,13 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         pruned_property: if pruned.is_some() { PRUNED_PROPERTY } else { 0 },
         pruned_truncated: if pruned.is_some() { PRUNED_TRUNCATED } else { 0 },
         init_pruned,
+        init_replay,
         pruned_checks: pruned.is_some(),
         live,
         intern: intern.map(|_| crate::generated::InternHooks { export: dynamic_export, install: dynamic_install }),
         labels_each_copy: version >= 3,
     }));
 
-    let mut init = InitSink { words: m.words, states: Vec::new(), bad: None };
-    // SAFETY: the ABI's init contract; `init` outlives the call
-    let status = unsafe { init_fn(vt.ctx, init_tramp, (&raw mut init).cast()) };
-    ensure!(status == 0, "init failed with status {status}");
-    if let Some(why) = init.bad {
-        bail!("init emitted {why}");
-    }
     Ok(Loaded {
         ctx: vt.ctx,
         words: m.words,
@@ -825,7 +862,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         overflow_slot,
         overflow_fault,
         action_fault,
-        rt_start: runtime.map(|(start, _)| start),
+        rt_start: runtime.map(|(start, _, _)| start),
         pruned,
         intern,
         overflow_site,
@@ -2055,6 +2092,10 @@ mod tests {
                 successors_batch: None,
                 overflow_site: Some(Self::overflow_site),
                 live_tableau: l.on.then_some(Self::live_tableau as LiveTableauFn),
+                init_at: u32s(match m.init_replay {
+                    InitReplay::Indexed(at) => at,
+                    InitReplay::AllBeforeFirstCheck => &[],
+                }),
             }))
         }
     }
@@ -2252,7 +2293,7 @@ mod tests {
     #[test]
     fn view_library_liveness() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        type P = generated::live_unfair::Params;
+        type P = generated::live_loop::Params;
         let spill = SpillArgs { spill: None, spill_ram: None };
         let run = |args: &GenArgs| outcome(generated::cpu_run::<generated::Models>(args, 2, 1 << 16, None, &spill, &CheckpointArgs::default()));
         let want_live = run(&args(Some(P::meta().name), false));
@@ -2355,6 +2396,44 @@ mod tests {
         };
         assert_eq!(interned(6), (false, false));
         assert_eq!(interned(7), (true, true));
+
+        // version 11's table ends before `init_at`, so a stray slice there is never read, and
+        // its start's effects all run before Init's first check; version 12 reads and
+        // validates `init_at`, here backed by 99 live places that are too many
+        let vt = Bridge::<P>::vtable(true).cast_mut();
+        unsafe {
+            (*vt).abi_version = 11;
+            (*vt).init_at = U32Slice { ptr: std::ptr::dangling(), len: 99 };
+        }
+        let loaded = unsafe { parse(vt, None, ModelCode::Library(0)) }.expect("v11 ignores init_at");
+        assert_eq!(loaded.meta.init_replay, InitReplay::AllBeforeFirstCheck);
+        let vt = Bridge::<P>::vtable(true);
+        let loaded = unsafe { parse(vt, None, ModelCode::Library(0)) }.expect("a v12 table");
+        assert!(matches!(loaded.meta.init_replay, InitReplay::Indexed(_)));
+        let many: &'static [u32] = Vec::leak(vec![0u32; 99]);
+        refuse(&|v, _| v.init_at = U32Slice { ptr: many.as_ptr(), len: many.len() }, "init_at holds 99 places");
+
+        // version 11's runtime table ends before `prints`, so a non-writing runtime library is
+        // conservatively treated as printing; version 12 reads `prints` directly
+        unsafe extern "C" fn noop_rt_install(_: *mut c_void, _: *const crate::rt::Hooks) {}
+        unsafe extern "C" fn noop_rt_start(_: *mut c_void) {}
+        let rt_prints = |version: u32, one_worker: bool, prints: bool| {
+            let vt = Bridge::<P>::vtable(true).cast_mut();
+            let rt = Box::leak(Box::new(ModelRuntime { install: Some(noop_rt_install), start: Some(noop_rt_start), one_worker, prints }));
+            unsafe {
+                (*vt).abi_version = version;
+                (*vt).runtime = rt;
+                (*vt).invariant_failed = None;
+                (*vt).successors_batch = None;
+            }
+            let loaded = unsafe { parse(vt, None, ModelCode::Library(0)) }.expect("a runtime table");
+            let r = loaded.meta.runtime.expect("runtime meta");
+            (r.one_worker, r.prints)
+        };
+        assert_eq!(rt_prints(11, false, false), (false, true));
+        assert_eq!(rt_prints(11, true, true), (true, false));
+        assert_eq!(rt_prints(12, false, false), (false, false));
+        assert_eq!(rt_prints(12, false, true), (false, true));
 
         // temporal PROPERTIES under SYMMETRY load: `liveness.rs` checks them over every state
         let vt = Bridge::<generated::live_weak::Params>::vtable(true).cast_mut();

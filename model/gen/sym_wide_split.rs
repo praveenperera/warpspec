@@ -118,6 +118,12 @@ pub const VIEW: bool = false;
 /// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`
 pub const INIT_PRUNED: &[u32] = &[];
 
+/// The place in Init's order of each of `INIT`'s states, then of each `INIT_PRUNED` entry:
+/// how many initial states Init generated before its state, so the run checks them, and runs
+/// the effects `rt_start` numbers by the same places, in the order TLC does. Empty when the
+/// places are the states' own indices
+pub const INIT_AT: &[u32] = &[];
+
 /// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks: a slot with a
 /// `pruned` check or an `INIT_PRUNED` state
 pub const HAS_PRUNED_CHECKS: bool = false;

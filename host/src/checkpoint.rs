@@ -625,8 +625,10 @@ fn try_lock(f: &File) -> std::io::Result<bool> {
     }
 }
 
-/// The checkpoint `dir/manifest.json` names, checked against the model `id` and its files
-fn load(dir: &Path, id: &Value) -> Result<Loaded> {
+/// The checkpoint `dir/manifest.json` names, checked against the model `id` and its files.
+/// Returns whether `totals.init` was absent (a checkpoint written before `init` was recorded),
+/// so `Session::open` can recover it from the loaded model once its arena is restored
+fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
     let bad = |why: &str| eyre!("--recover {}: {why}", dir.display());
     let text = match fs::read(dir.join(MANIFEST)) {
         Ok(t) => t,
@@ -668,10 +670,14 @@ fn load(dir: &Path, id: &Value) -> Result<Loaded> {
         }
     }
 
-    let parse = || -> Option<Loaded> {
+    let parse = || -> Option<(Loaded, bool)> {
         let t = m.get("totals")?;
         let u = |k: &str| t.get(k).and_then(Value::as_u64);
-        let tot = Totals { gen_all: u("generated_all")?, gen_in: u("generated_in_model")?, distinct: u("distinct")?, depth: u("depth")?, widest: u("widest_level")? };
+        let (init, init_missing) = match t.get("init") {
+            Some(v) => (v.as_u64()?, false),
+            None => (0, true),
+        };
+        let tot = Totals { init, gen_all: u("generated_all")?, gen_in: u("generated_in_model")?, distinct: u("distinct")?, depth: u("depth")?, widest: u("widest_level")? };
         let data = m.get("data")?.as_str()?;
         if !ours(data) || data.ends_with(".tmp") {
             return None;
@@ -679,24 +685,27 @@ fn load(dir: &Path, id: &Value) -> Result<Loaded> {
 
         let visited = m.get("visited")?.as_array()?.iter().map(Segment::parse).collect::<Option<Vec<_>>>()?;
         let f = m.get("frontier")?;
-        Some(Loaded {
-            from: dir.to_path_buf(),
-            name: data.to_string(),
-            data: dir.join(data),
-            seq: m.get("seq")?.as_u64()?,
-            tot,
-            visited,
-            frontier: Entry::parse(f)?,
-            states: f.get("states")?.as_u64()?,
-            words: usize::try_from(id.get("state_words")?.as_u64()?).ok().filter(|&w| w > 0)?,
-            seconds: m.get("milliseconds").and_then(Value::as_u64).unwrap_or(0) as f64 / 1000.0,
-            arena: match m.get("intern") {
-                None => None,
-                Some(a) => Some((a.get("bytes")?.as_u64()?, u64::from_str_radix(a.get("fnv")?.as_str()?, 16).ok()?)),
+        Some((
+            Loaded {
+                from: dir.to_path_buf(),
+                name: data.to_string(),
+                data: dir.join(data),
+                seq: m.get("seq")?.as_u64()?,
+                tot,
+                visited,
+                frontier: Entry::parse(f)?,
+                states: f.get("states")?.as_u64()?,
+                words: usize::try_from(id.get("state_words")?.as_u64()?).ok().filter(|&w| w > 0)?,
+                seconds: m.get("milliseconds").and_then(Value::as_u64).unwrap_or(0) as f64 / 1000.0,
+                arena: match m.get("intern") {
+                    None => None,
+                    Some(a) => Some((a.get("bytes")?.as_u64()?, u64::from_str_radix(a.get("fnv")?.as_str()?, 16).ok()?)),
+                },
             },
-        })
+            init_missing,
+        ))
     };
-    let l = parse().ok_or_else(|| bad(&format!("{MANIFEST} is corrupt: a field is missing or malformed")))?;
+    let (l, init_missing) = parse().ok_or_else(|| bad(&format!("{MANIFEST} is corrupt: a field is missing or malformed")))?;
     if l.frontier.words != l.states * id["state_words"].as_u64().unwrap_or(0) {
         return Err(bad(&format!("{MANIFEST} is corrupt: its frontier's length does not match its states")));
     }
@@ -711,7 +720,7 @@ fn load(dir: &Path, id: &Value) -> Result<Loaded> {
         }
     }
 
-    Ok(l)
+    Ok((l, init_missing))
 }
 
 impl Session {
@@ -736,11 +745,15 @@ impl Session {
             locks.push(lock(r, "--recover")?);
         }
 
-        let resume = args.recover.as_deref().map(|d| load(d, &id)).transpose()?;
+        let mut resume = args.recover.as_deref().map(|d| load(d, &id)).transpose()?;
         let intern = P::meta().intern;
-        if let Some(l) = &resume {
+        if let Some((l, init_missing)) = &mut resume {
             restore_arena(l, intern)?;
+            if *init_missing {
+                l.tot.init = crate::init_order::distinct_init::<P>();
+            }
         }
+        let resume = resume.map(|(l, _)| l);
         if !same {
             if dir.join(MANIFEST).exists() {
                 bail!("--checkpoint {}: the directory holds a checkpoint already; resume it with --recover {}, or remove it", dir.display(), dir.display());
@@ -859,7 +872,7 @@ impl Session {
             "data": name,
             "mode": self.mode.name(),
             "identity": self.identity,
-            "totals": {"generated_all": tot.gen_all, "generated_in_model": tot.gen_in, "distinct": tot.distinct, "depth": tot.depth, "widest_level": tot.widest},
+            "totals": {"init": tot.init, "generated_all": tot.gen_all, "generated_in_model": tot.gen_in, "distinct": tot.distinct, "depth": tot.depth, "widest_level": tot.widest},
             "visited": st.visited.iter().map(Segment::to_json).collect::<Vec<_>>(),
             "frontier": fr,
             // a whole number, since a float may not parse back to the bits the checksum saw
@@ -1083,5 +1096,63 @@ mod tests {
         }
         let raised = src.replace("pub const INIT_EVAL_ERROR: &str = \"\";", "pub const INIT_EVAL_ERROR: &str = \"boom\";");
         assert_ne!(source_hash(raised.as_bytes()), source_hash(src.as_bytes()), "INIT_EVAL_ERROR");
+    }
+
+    /// A v1 checkpoint saved before `totals.init` existed must recover the seed count from the
+    /// loaded model rather than defaulting to 0, while a malformed `totals.init` is rejected
+    #[cfg(not(feature = "sweep"))]
+    #[test]
+    fn legacy_v1_checkpoint_without_init_recovers_seed_count() {
+        type P = crate::generated::trace_diehard::Params;
+        let dir = std::env::temp_dir().join(format!("warpspec-v1-ckpt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let data_name = "ckpt-0";
+        let data = dir.join(data_name);
+        fs::create_dir_all(&data).expect("data dir");
+        // one visited key and one frontier state (matching DieHard's 1-word state)
+        let key: u64 = 0x1234_5678_9abc_def0;
+        let state: u64 = 0;
+        let write_words = |path: &Path, words: &[u64]| -> String {
+            let mut sum = Sum::new();
+            sum.add(words);
+            fs::write(path, as_bytes(words)).expect("write words");
+            format!("{:016x}", sum.0)
+        };
+        let v_sum = write_words(&data.join("visited-0.bin"), &[key]);
+        let f_sum = write_words(&data.join("frontier.bin"), &[state]);
+        let id = identity::<P>(true);
+        let write_manifest = |totals: Value| {
+            let mut m = json!({
+                "format": FORMAT,
+                "version": VERSION,
+                "seq": 0,
+                "mode": "plain",
+                "data": data_name,
+                "identity": id,
+                "totals": totals,
+                "visited": [{"kind": "keys", "file": "visited-0.bin", "words": 1, "sum": v_sum}],
+                "frontier": {"file": "frontier.bin", "words": 1, "sum": f_sum, "states": 1},
+                "milliseconds": 10,
+            });
+            let sum = format!("{:016x}", fnv(canonical(&m).as_bytes()));
+            m["checksum"] = Value::String(sum);
+            fs::write(dir.join(MANIFEST), serde_json::to_vec_pretty(&m).expect("json")).expect("write manifest");
+        };
+
+        // missing `init` (v1 checkpoint from base)
+        write_manifest(json!({"generated_all": 1, "generated_in_model": 1, "distinct": 1, "depth": 0, "widest_level": 1}));
+        let args = CheckpointArgs { checkpoint: None, checkpoint_interval: None, recover: Some(dir.clone()) };
+        let mut sess = Session::open::<P>(&args, Mode::Plain, true).expect("open legacy checkpoint").expect("active");
+        let loaded = sess.take_resume().expect("resume");
+        assert_eq!(loaded.tot.init, 1);
+        drop(sess);
+
+        // malformed `init` must be rejected as corrupt
+        write_manifest(json!({"init": "bad", "generated_all": 1, "generated_in_model": 1, "distinct": 1, "depth": 0, "widest_level": 1}));
+        let err = Session::open::<P>(&args, Mode::Plain, true).err().expect("malformed init fails");
+        assert!(format!("{err:#}").contains("corrupt"), "{err:#}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

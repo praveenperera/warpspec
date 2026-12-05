@@ -871,6 +871,12 @@ pub struct Meta {
     /// each as `Sink::pruned` takes it, when the lowering kept the checks
     #[serde(default)]
     pub init_pruned: Vec<u32>,
+    /// The place in Init's order of each of `init`'s states, then of each `init_pruned` entry:
+    /// how many initial states Init generated before its state. Empty when they are the
+    /// kept states' own indices with none pruned, and for a model from a generator before it,
+    /// whose kept states come first
+    #[serde(default)]
+    pub init_at: Vec<u32>,
     /// The flag set in a pruned state's code when it fails a `[][A]_v` or initial `[]P`
     /// property rather than an invariant, when the lowering kept the checks
     #[serde(default)]
@@ -884,6 +890,9 @@ pub struct Meta {
     pub runtime: bool,
     /// Whether the search must run on one worker, as the model writes TLC's registers
     pub one_worker: bool,
+    /// Whether the model prints with Print or PrintT, so one worker checks in TLC's order
+    #[serde(default)]
+    pub prints: bool,
     /// Whether the functions and liveness atoms are [`crate::opt::optimize`]d already
     /// ([`crate::opt::optimize_lowered`]), so a backend compiles them as they are
     #[serde(default)]

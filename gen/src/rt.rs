@@ -143,6 +143,8 @@ pub struct Runtime {
     calls: RefCell<Vec<String>>,
     /// Whether the model writes a register as it runs, which needs one worker
     writes: Cell<bool>,
+    /// Whether the model prints with Print or PrintT, which fixes one-worker check order
+    prints: Cell<bool>,
     /// The last effect number given out; 0 names no effect
     fx: Cell<u64>,
     /// The registers the ASSUMEs set, as the model sets them when a run starts
@@ -230,6 +232,11 @@ impl Runtime {
         self.writes.get()
     }
 
+    /// Whether the model prints with Print or PrintT
+    pub fn prints(&self) -> bool {
+        self.prints.get()
+    }
+
     /// How many register reads have been staged so far
     pub fn reads(&self) -> u64 {
         self.reads.get()
@@ -253,6 +260,7 @@ impl Runtime {
             regs: self.regs.borrow().clone(),
             calls: self.calls.borrow().clone(),
             writes: self.writes.get(),
+            prints: self.prints.get(),
             fx: self.fx.get(),
             reads: self.reads.get(),
             sets: self.sets.get(),
@@ -266,6 +274,7 @@ impl Runtime {
         *self.regs.borrow_mut() = snap.regs.clone();
         *self.calls.borrow_mut() = snap.calls.clone();
         self.writes.set(snap.writes);
+        self.prints.set(snap.prints);
         self.fx.set(snap.fx);
         self.reads.set(snap.reads);
         self.sets.set(snap.sets);
@@ -289,6 +298,7 @@ pub struct RuntimeSnap {
     regs: BTreeMap<i64, i64>,
     calls: Vec<String>,
     writes: bool,
+    prints: bool,
     fx: u64,
     reads: u64,
     sets: u64,
@@ -316,10 +326,13 @@ pub fn names(ops: &[RtOp]) -> String {
 /// What a model that runs TLC's runtime operators needs from the checker
 #[derive(Clone, Debug, Default)]
 pub struct RtModel {
-    /// What Init and the CONSTRAINT on its states printed and set, in order
-    pub start: Vec<Start>,
+    /// What Init and the CONSTRAINT on its states printed and set, in order, each with how
+    /// many initial states Init generated before it, whose checks TLC runs first
+    pub start: Vec<(u32, Start)>,
     /// The search must run on one worker, as registers written as it runs are shared
     pub one_worker: bool,
+    /// The model prints with Print or PrintT, so one worker checks in TLC's order
+    pub prints: bool,
     /// The operators the model runs
     pub ops: Vec<RtOp>,
     /// The residual CONSTRAINT, when it or an invariant runs an operator here, staged on the
@@ -561,6 +574,7 @@ impl<'a> Gen<'a> {
     fn print(&self, cx: &mut Cx, op: &str, vals: &[V]) -> R<()> {
         self.volatile();
         self.rt.note(op);
+        self.rt.prints.set(true);
         if !cx.when.runs() {
             let mut parts = Vec::new();
             for v in vals {

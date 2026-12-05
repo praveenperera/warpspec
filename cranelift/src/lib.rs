@@ -800,6 +800,10 @@ impl bfs::Model for CompiledModel {
         &self.meta.init_pruned
     }
 
+    fn init_at(&self) -> &[u32] {
+        &self.meta.init_at
+    }
+
     #[inline]
     fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32 {
         CompiledModel::successors(self, s, out)

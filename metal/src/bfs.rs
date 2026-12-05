@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use std::collections::VecDeque;
 
-use crate::runtime::{Arg, Batch, Buffer, Gpu, InFlight};
+use crate::runtime::{Arg, Batch, Buffer, Gpu, InFlight, Library};
 use crate::{Model, Stop};
 
 /// How to size and run a search
@@ -85,6 +85,7 @@ pub const ERR_SET_FULL: u64 = 32;
 /// The counts TLC reports
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Totals {
+    pub init: u64,
     pub distinct: u64,
     /// Every successor Next generated, plus Init's states, TLC's "states generated"
     pub gen_all: u64,
@@ -193,7 +194,56 @@ pub(crate) fn read_stats(b: &Buffer) -> Stats {
 pub(crate) fn init_pruned_stop(m: &crate::ModelMeta) -> Stop {
     m.pruned
         .codes()
-        .map_or(Stop { err: 0, inv: 0 }, |c| c.init_failure())
+        .map_or(Stop::new(0, 0), |c| c.init_failure())
+}
+
+/// Resolves a seed-level stop to the first failing initial state in Init's order (`init_at`),
+/// keeping any non-spec capacity bits intact
+pub(crate) fn resolve_init_stop(
+    gpu: &Gpu,
+    lib: &Library,
+    m: &crate::ModelMeta,
+    stop: Stop,
+) -> Result<Stop> {
+    if stop.err & (ERR_INVARIANT | ERR_ENCODING) == 0 {
+        return Ok(stop);
+    }
+    let n = m.init_states();
+    let (fps, codes) = if n == 0 {
+        (Vec::new(), Vec::new())
+    } else {
+        let eval = gpu.kernel(lib, "ws_init_eval")?;
+        let cur = gpu.buffer(state_bytes(n as u64, m.words)?, "Init's states")?;
+        // SAFETY: nothing is queued on `cur`
+        unsafe { cur.slice_mut::<u64>(m.init.len()).copy_from_slice(&m.init) };
+        let fp = gpu.buffer(n * 8, "Init fingerprints")?;
+        let code = gpu.buffer(n * 4, "Init invariant codes")?;
+        let count = n as u64;
+        let mut b = gpu.batch()?;
+        b.dispatch(
+            &eval,
+            &[
+                Arg::Buf(&cur),
+                Arg::Buf(&fp),
+                Arg::Buf(&code),
+                Arg::Bytes(bytes_of(&count)),
+            ],
+            count,
+            eval.max_threads().min(256),
+        );
+        b.finish()?;
+        // SAFETY: the dispatch finished
+        unsafe { (fp.slice::<u64>(n).to_vec(), code.slice::<u32>(n).to_vec()) }
+    };
+    if let Some(first) = m.first_init_failure(&codes, Some(&fps)) {
+        let other = stop.err & !(ERR_INVARIANT | ERR_ENCODING);
+        return Ok(Stop {
+            err: other | first.stop.err,
+            inv: first.stop.inv,
+            init: first.stop.init,
+        });
+    }
+    Ok(stop)
 }
 
 /// The models whose kernels check what TLC checks: one lowered without its checks on pruned
@@ -310,6 +360,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     let mut grows = Vec::new();
     // the level the next segment starts with; a segment runs until the GPU stops or pauses
     let mut first_level = 0u64;
+    let mut init_distinct = u64::from(n_init);
     loop {
         let args = Args {
             n: n_init,
@@ -369,14 +420,26 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         };
 
         let mut b = gpu.batch()?;
-        encode(&mut b, first_level, per_batch);
+        let first_count = if first_level == 0 && model.meta.symmetry {
+            1
+        } else {
+            per_batch
+        };
+        encode(&mut b, first_level, first_count);
         let mut queued: VecDeque<InFlight> = VecDeque::from([b.commit()]);
-        let mut next_level = first_level + per_batch;
+        let mut next_level = first_level + first_count;
+        let mut init_pending = first_level == 0 && model.meta.symmetry;
         let mut progress_due = Instant::now();
         // two command buffers in flight, so the GPU never waits for the host between batches
         while let Some(front_cb) = queued.pop_front() {
             let t_level = Instant::now();
             gpu_s += front_cb.wait()?.gpu_s;
+            if init_pending {
+                // SAFETY: the seed batch finished and no later batch was queued yet
+                let c = unsafe { ctl.slice::<u32>(CTL_WORDS) };
+                init_distinct = u64::from(c[CTL_N]);
+                init_pending = false;
+            }
             if opts.levels {
                 // SAFETY: the only queued command buffer just finished
                 let c = unsafe { ctl.slice::<u32>(CTL_WORDS) };
@@ -480,16 +543,17 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     let c = unsafe { ctl.slice::<u32>(CTL_WORDS) };
     let st = read_stats(&stats);
     let tot = Totals {
+        init: init_distinct,
         distinct: st.added,
         gen_all: st.gen_all + model.meta.init_generated,
         gen_in: st.gen_in,
         depth: u64::from(c[CTL_DEPTH]),
         widest: u64::from(c[CTL_WIDEST]),
     };
-    let stop = (st.err != 0).then_some(Stop {
-        err: st.err,
-        inv: st.inv,
-    });
+    let stop = match (st.err != 0).then_some(Stop::new(st.err, st.inv)) {
+        Some(s) if tot.depth == 0 => Some(resolve_init_stop(&gpu, &lib, &model.meta, s)?),
+        other => other,
+    };
 
     Ok(Outcome {
         totals: tot,
@@ -550,6 +614,7 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
                 liveness: None,
                 runtime: None,
                 pruned: Default::default(),
+                init_at: Vec::new(),
                 symmetry: false,
                 int_bits: 64,
             },
