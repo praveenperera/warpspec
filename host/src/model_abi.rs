@@ -415,6 +415,8 @@ pub struct ModelRuntime {
     pub start: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
     /// The search must run on one worker, as the model writes TLC's registers
     pub one_worker: bool,
+    /// Version 12: the model prints with Print or PrintT, so one worker checks in TLC's order
+    pub prints: bool,
 }
 
 type InitFn = unsafe extern "C" fn(*mut c_void, EmitState, *mut c_void) -> u32;
@@ -759,13 +761,21 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         None
     } else {
         ensure!(vt.runtime.is_aligned(), "the runtime table's pointer is misaligned");
-        // SAFETY: the caller's contract
-        let r = unsafe { *vt.runtime };
+        // a table before version 12 ends before `prints`, so only its own bytes are read,
+        // and a non-register-writing runtime library is conservatively treated as printing
+        let len = if version < 12 { std::mem::offset_of!(ModelRuntime, prints) } else { size_of::<ModelRuntime>() };
+        let mut r = std::mem::MaybeUninit::<ModelRuntime>::zeroed();
+        // SAFETY: the caller's contract, now that the version names this layout and its length
+        let r = unsafe {
+            std::ptr::copy_nonoverlapping(vt.runtime.cast::<u8>(), r.as_mut_ptr().cast::<u8>(), len);
+            r.assume_init()
+        };
         let install = r.install.ok_or_else(|| required("runtime.install"))?;
         let start = r.start.ok_or_else(|| required("runtime.start"))?;
         // SAFETY: the ABI's install contract; the hooks are a static
         unsafe { install(vt.ctx, &crate::rt::HOOKS) };
-        Some((start, r.one_worker))
+        let prints = if version >= 12 { r.prints } else { !r.one_worker };
+        Some((start, r.one_worker, prints))
     };
     let (pruned, init_pruned) = if vt.pruned.is_null() {
         (None, &[][..])
@@ -814,7 +824,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
     let meta: &'static SpecMeta = Box::leak(Box::new(SpecMeta {
         name,
         code,
-        runtime: runtime.map(|(_, one_worker)| crate::rt::RuntimeMeta { one_worker, start: dynamic_start }),
+        runtime: runtime.map(|(_, one_worker, prints)| crate::rt::RuntimeMeta { one_worker, prints, start: dynamic_start }),
         check_deadlock: m.check_deadlock,
         symmetry: m.has_symmetry,
         init_generated: m.init_generated,
@@ -852,7 +862,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         overflow_slot,
         overflow_fault,
         action_fault,
-        rt_start: runtime.map(|(start, _)| start),
+        rt_start: runtime.map(|(start, _, _)| start),
         pruned,
         intern,
         overflow_site,
@@ -2402,6 +2412,28 @@ mod tests {
         assert!(matches!(loaded.meta.init_replay, InitReplay::Indexed(_)));
         let many: &'static [u32] = Vec::leak(vec![0u32; 99]);
         refuse(&|v, _| v.init_at = U32Slice { ptr: many.as_ptr(), len: many.len() }, "init_at holds 99 places");
+
+        // version 11's runtime table ends before `prints`, so a non-writing runtime library is
+        // conservatively treated as printing; version 12 reads `prints` directly
+        unsafe extern "C" fn noop_rt_install(_: *mut c_void, _: *const crate::rt::Hooks) {}
+        unsafe extern "C" fn noop_rt_start(_: *mut c_void) {}
+        let rt_prints = |version: u32, one_worker: bool, prints: bool| {
+            let vt = Bridge::<P>::vtable(true).cast_mut();
+            let rt = Box::leak(Box::new(ModelRuntime { install: Some(noop_rt_install), start: Some(noop_rt_start), one_worker, prints }));
+            unsafe {
+                (*vt).abi_version = version;
+                (*vt).runtime = rt;
+                (*vt).invariant_failed = None;
+                (*vt).successors_batch = None;
+            }
+            let loaded = unsafe { parse(vt, None, ModelCode::Library(0)) }.expect("a runtime table");
+            let r = loaded.meta.runtime.expect("runtime meta");
+            (r.one_worker, r.prints)
+        };
+        assert_eq!(rt_prints(11, false, false), (false, true));
+        assert_eq!(rt_prints(11, true, true), (true, false));
+        assert_eq!(rt_prints(12, false, false), (false, false));
+        assert_eq!(rt_prints(12, false, true), (false, true));
 
         // temporal PROPERTIES under SYMMETRY load: `liveness.rs` checks them over every state
         let vt = Bridge::<generated::live_weak::Params>::vtable(true).cast_mut();

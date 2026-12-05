@@ -1633,3 +1633,156 @@ P == <> (IF x = 0 THEN 1 \\div x = 0 ELSE x = 0)
         "tlc:\n{text}"
     );
 }
+
+/// P0 (r9): a fixed table (`--slots`) must dispatch initial-state PROPERTY checks just like a
+/// growing table, covering kept violations (`FixedInitProp`), pruned violations
+/// (`FixedPrunedProp`), predicate evaluation errors (`InitPropError`), `--no-trace`, tiny
+/// tables that fill during Init, and ordered safety/property precedence across auto, JIT, and
+/// rustc
+#[test]
+fn fixed_table_checks_initial_state_properties() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let kept_tla = "---- MODULE FixedInitProp ----
+EXTENDS Integers
+VARIABLE x
+Init == x \\in 0..1
+Next == UNCHANGED x
+P == x = 0
+====
+";
+    let kept_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTY P\n";
+
+    let pruned_tla = "---- MODULE FixedPrunedProp ----
+EXTENDS Integers
+VARIABLE x
+Init == x \\in 0..1
+Next == UNCHANGED x
+Small == x = 0
+P == x = 0
+====
+";
+    let pruned_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Small\nPROPERTY P\n";
+
+    let err_tla = "---- MODULE InitPropError ----
+EXTENDS Integers
+VARIABLE x
+Init == x \\in 0..3
+Next == UNCHANGED x
+P == IF x = 1 THEN 1 \\div (x - 1) = 0 ELSE TRUE
+====
+";
+    let err_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTY P\n";
+
+    let order_tla = "---- MODULE FixedPropOrder ----
+EXTENDS Integers
+VARIABLE x
+Init == x \\in 0..1
+Next == UNCHANGED x
+P == x # 0
+Inv == x # 1
+====
+";
+    let order_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\nPROPERTY P\n";
+
+    let err_stopped =
+        serde_json::json!({"depth": 1, "generated": 2, "distinct": 2, "queue": 2, "init": null});
+
+    for backend in ["auto", "jit", "rustc"] {
+        let run_case = |name: &str, tla: &str, cfg: &str, extra: &[&str]| {
+            let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--threads",
+                "1",
+                "--json",
+            ];
+            if backend != "auto" {
+                args.extend_from_slice(&["--cpu-backend", backend]);
+            }
+            args.extend_from_slice(extra);
+            let out = run(&args);
+            (out.status.code(), json(&out))
+        };
+
+        // FixedInitProp: TLC exits 13, Property P violated on x = 1
+        for (extra, has_trace) in [
+            (&["--slots", "65536"][..], true),
+            (&["--slots", "65536", "--no-trace"][..], false),
+            (&["--slots", "1"][..], true),
+        ] {
+            let (code, v) = run_case("FixedInitProp", kept_tla, kept_cfg, extra);
+            assert_eq!(code, Some(13), "kept {backend} {extra:?}: {v}");
+            assert_eq!(
+                v["violation"]["kind"], "initial",
+                "kept {backend} {extra:?}: {v}"
+            );
+            assert_eq!(
+                v["violation"]["property"], "P",
+                "kept {backend} {extra:?}: {v}"
+            );
+            if has_trace {
+                assert_eq!(xs(&v), vec![1], "kept {backend} {extra:?}: {v}");
+            } else {
+                assert!(v["trace"].is_null(), "kept {backend} {extra:?}: {v}");
+            }
+        }
+
+        // FixedPrunedProp: TLC exits 13, Property P violated on pruned x = 1
+        for (extra, has_trace) in [
+            (&["--slots", "65536"][..], true),
+            (&["--slots", "65536", "--no-trace"][..], false),
+        ] {
+            let (code, v) = run_case("FixedPrunedProp", pruned_tla, pruned_cfg, extra);
+            assert_eq!(code, Some(13), "pruned {backend} {extra:?}: {v}");
+            assert_eq!(
+                v["violation"]["kind"], "initial",
+                "pruned {backend} {extra:?}: {v}"
+            );
+            assert_eq!(
+                v["violation"]["property"], "P",
+                "pruned {backend} {extra:?}: {v}"
+            );
+            if has_trace {
+                assert_eq!(xs(&v), vec![1], "pruned {backend} {extra:?}: {v}");
+                assert_eq!(
+                    v["trace"][0]["pruned"], true,
+                    "pruned {backend} {extra:?}: {v}"
+                );
+            } else {
+                assert!(v["trace"].is_null(), "pruned {backend} {extra:?}: {v}");
+            }
+        }
+
+        // InitPropError: TLC exits 75 at x = 1 (2 generated, 2 distinct, 2 queued)
+        for extra in [
+            &["--slots", "65536"][..],
+            &["--slots", "65536", "--no-trace"][..],
+        ] {
+            let (code, v) = run_case("InitPropError", err_tla, err_cfg, extra);
+            assert_eq!(code, Some(75), "err {backend} {extra:?}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "evaluation",
+                "err {backend} {extra:?}: {v}"
+            );
+            assert_eq!(
+                v["runner"]["stopped_bfs"], err_stopped,
+                "err {backend} {extra:?}: {v}"
+            );
+        }
+
+        // FixedPropOrder: P failing on x = 0 comes before Inv failing on x = 1
+        let (code, v) = run_case(
+            "FixedPropOrder",
+            order_tla,
+            order_cfg,
+            &["--slots", "65536"],
+        );
+        assert_eq!(code, Some(13), "order {backend}: {v}");
+        assert_eq!(v["violation"]["kind"], "initial", "order {backend}: {v}");
+        assert_eq!(v["violation"]["property"], "P", "order {backend}: {v}");
+        assert_eq!(xs(&v), vec![0], "order {backend}: {v}");
+    }
+}

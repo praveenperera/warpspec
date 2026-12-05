@@ -890,6 +890,9 @@ pub struct Meta {
     pub runtime: bool,
     /// Whether the search must run on one worker, as the model writes TLC's registers
     pub one_worker: bool,
+    /// Whether the model prints with Print or PrintT, so one worker checks in TLC's order
+    #[serde(default)]
+    pub prints: bool,
     /// Whether the functions and liveness atoms are [`crate::opt::optimize`]d already
     /// ([`crate::opt::optimize_lowered`]), so a backend compiles them as they are
     #[serde(default)]

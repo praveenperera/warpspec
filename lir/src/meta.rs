@@ -167,6 +167,9 @@ pub fn first_failure(a: u32, b: u32) -> u32 {
 pub struct Runtime {
     /// The search must run on one worker, as the model writes TLC's registers
     pub one_worker: bool,
+    /// The model prints with Print or PrintT, so one worker checks in TLC's order
+    #[serde(default)]
+    pub prints: bool,
 }
 
 /// The liveness pass of a model whose PROPERTIES need one
@@ -447,6 +450,7 @@ impl ModelMeta {
             int_bits: module.widest_int(),
             runtime: m.runtime.then_some(Runtime {
                 one_worker: m.one_worker,
+                prints: m.prints,
             }),
             pruned: match (m.pruned_checks, m.pruned_lowered) {
                 (false, _) => Pruned::None,

@@ -4076,6 +4076,7 @@ fn compile_staged(
     let rt = (!ops.is_empty() || !start.is_empty()).then(|| rt::RtModel {
         start,
         one_worker: g.rt.writes(),
+        prints: g.rt.prints(),
         ops: ops.clone(),
         constraint: rt_constraint,
         invariants: invariant_effects,

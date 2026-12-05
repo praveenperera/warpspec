@@ -214,7 +214,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
     // even under -continue: no later state is generated, checked or printed
     let mut end = InitEnd::Done;
     for (at, item) in crate::init_order::items::<P>() {
-        crate::rt::start_through(u64::from(at));
+        crate::init_order::start_through::<P>(at);
         let stops = match item {
             Item::Kept(i) => {
                 seed.at = (0, u64::from(at));

@@ -516,6 +516,7 @@ fn install_ready(ready: Ready) -> Result<()> {
                 install: Some(rt_install),
                 start: Some(rt_start),
                 one_worker: rt.one_worker,
+                prints: rt.prints,
             })),
             None => std::ptr::null(),
         },

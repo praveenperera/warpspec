@@ -23,8 +23,9 @@
  * check was. Version 11 appends tableau_atoms to the liveness tables and live_tableau to the
  * table, which a model with a VIEW gives; a runner checks no temporal property under a VIEW
  * for an older model. Version 12 appends init_at, the place in Init's order of each initial
- * state and pruned failure, and numbers each effect runtime.start does by the place it
- * follows. A runner reads all twelve
+ * state and pruned failure, numbers each effect runtime.start does by the place it follows,
+ * and adds prints to ws_model_runtime so read-only runtime queries are not treated as printing.
+ * A runner reads all twelve
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -172,6 +173,8 @@ typedef struct {
     /* required: replays what Init printed and set; called once, before the search */
     void (*start)(void *ctx);
     bool one_worker; /* the search must run on one worker, as the model writes registers */
+    /* version 12: the model prints with Print or PrintT, so one worker checks in TLC's order */
+    bool prints;
 } ws_model_runtime;
 
 /* version 5: what a model that checks the states CONSTRAINT or ACTION_CONSTRAINT prunes gives */

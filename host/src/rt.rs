@@ -33,8 +33,25 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 pub struct RuntimeMeta {
     /// The search must run on one worker, as the model writes TLC's registers
     pub one_worker: bool,
+    /// The model prints with Print or PrintT, so one worker checks in TLC's order
+    pub prints: bool,
     /// Replays what Init printed and set, which the generator evaluated
     pub start: fn(),
+}
+
+/// The highest recorded Init effect number a search may replay before checking an initial state,
+/// produced by [`InitReplay::effects_through`](crate::generated::InitReplay::effects_through)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectCut(u64);
+
+impl EffectCut {
+    /// Every recorded Init effect through `at`
+    pub(crate) const fn through(at: u64) -> Self {
+        Self(at)
+    }
+
+    /// Every recorded Init effect, regardless of its number
+    pub(crate) const ALL: Self = Self(u64::MAX);
 }
 
 /// The level of the states the search expands, for every thread without its own
@@ -295,15 +312,16 @@ pub fn record_start(start: fn()) {
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = done.into();
 }
 
-/// Does Init's recorded effects numbered at most `at`, the place in Init's order of the
-/// initial state the search checks next: TLC does them as it generates that state or those
-/// before it. What is muted is dropped, as a halted search does nothing after its failure
-pub fn start_through(at: u64) {
+/// Does Init's recorded effects numbered at most `cut`, computed from the initial state's place
+/// in Init's order through [`InitReplay::effects_through`](crate::generated::InitReplay::effects_through):
+/// TLC does them as it generates that state or those before it. What is muted is dropped, as a
+/// halted search does nothing after its failure
+pub(crate) fn start_through(cut: EffectCut) {
     loop {
         let next = {
             let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
             match p.front() {
-                Some(&(fx, _)) if fx <= at => p.pop_front(),
+                Some(&(fx, _)) if fx <= cut.0 => p.pop_front(),
                 _ => None,
             }
         };
@@ -325,7 +343,7 @@ pub fn start_through(at: u64) {
 
 /// Does the rest of Init's recorded effects, once the search has checked Init's states
 pub fn start_rest() {
-    start_through(u64::MAX);
+    start_through(EffectCut::ALL);
 }
 
 /// `TLCSet(i, v)` where `on`

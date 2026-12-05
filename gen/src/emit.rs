@@ -653,12 +653,18 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
 
 "#;
 
-/// `rt_start` and `RT_ONE_WORKER`, for a model that runs TLC's runtime operators
+/// `rt_start`, `RT_ONE_WORKER`, and `RT_PRINTS`, for a model that runs TLC's runtime operators
 fn rt_items(o: &mut String, r: &crate::rt::RtModel) {
     writeln!(
         o,
         "/// Whether the search runs on one worker, as a model that writes TLC's registers must\npub const RT_ONE_WORKER: bool = {};\n",
         r.one_worker
+    )
+    .unwrap();
+    writeln!(
+        o,
+        "/// Whether the model prints with Print or PrintT, so one worker checks in TLC's order\npub const RT_PRINTS: bool = {};\n",
+        r.prints
     )
     .unwrap();
     writeln!(

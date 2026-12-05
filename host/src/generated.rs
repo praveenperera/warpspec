@@ -306,10 +306,10 @@ impl InitReplay {
     }
 
     /// The highest effect number a search does before it checks the state at place `at`
-    pub fn effects_through(self, at: u32) -> u64 {
+    pub fn effects_through(self, at: u32) -> crate::rt::EffectCut {
         match self {
-            Self::Indexed(_) => u64::from(at),
-            Self::AllBeforeFirstCheck => u64::MAX,
+            Self::Indexed(_) => crate::rt::EffectCut::through(u64::from(at)),
+            Self::AllBeforeFirstCheck => crate::rt::EffectCut::ALL,
         }
     }
 }
@@ -655,7 +655,7 @@ pub(crate) fn fails_initially<P: Spec>(threads: usize, code: u32) -> bool {
         crate::rt::set_level(0);
         let mut seen = std::collections::HashSet::with_capacity(P::init().len());
         for (at, item) in crate::init_order::items::<P>() {
-            crate::rt::start_through(u64::from(at));
+            crate::init_order::start_through::<P>(at);
             match item {
                 crate::init_order::Item::Kept(i) => {
                     let s = &P::init()[i];
@@ -856,7 +856,7 @@ const PRINTS_IN_ORDER: &str = "the model prints with Print or PrintT on one work
 fn in_order<P: Spec>(threads: usize) -> Option<&'static str> {
     match P::meta().runtime? {
         r if r.one_worker => Some(WRITES_REGISTERS),
-        _ if threads == 1 => Some(PRINTS_IN_ORDER),
+        r if r.prints && threads == 1 => Some(PRINTS_IN_ORDER),
         _ => None,
     }
 }
@@ -1332,6 +1332,7 @@ macro_rules! __runtime_meta {
     ($name:ident runtime) => {
         Some($crate::rt::RuntimeMeta {
             one_worker: $name::RT_ONE_WORKER,
+            prints: $name::RT_PRINTS,
             start: || {
                 $name::rt_start();
             },
@@ -2150,8 +2151,8 @@ impl<'a, P: Spec> CpuSink<'a, P> {
             // a successor left waiting for room would have its CONSTRAINT and invariants
             // checked at the level's end, after every later state's prints and TLCSets, where TLC
             // checks it as Next generates it; a model that writes registers runs on one worker,
-            // and one that only prints does with --threads 1, so its sink grows the table instead
-            (Some(room), Some(_)) if solo => OnFull::Grow(room),
+            // and one that prints does with --threads 1, so its sink grows the table instead
+            (Some(room), Some(_)) if solo && room.order.is_some() => OnFull::Grow(room),
             (Some(_), _) => OnFull::Wait,
         };
         let probes = if matches!(on_full, OnFull::Stop) { MAX_PROBE } else { AUTO_PROBES };
@@ -2782,45 +2783,6 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             tot = std::mem::take(&mut l.tot);
             (checkpoint::restore_states::<P>(&l)?, false)
         }
-        None if auto.is_none() => {
-            // Init's states the CONSTRAINT rejects still count as generated, as in TLC, even
-            // when it rejects them all
-            tot.gen_all += P::meta().init_generated;
-            // fixed table: admit each kept initial state in the same ordered walk that runs
-            // Init's effects and safety checks. Models `full_stops` names (runtime effects,
-            // SYMMETRY, or VIEW) stop immediately on capacity so later states are never
-            // printed, checked, or reported; any other model checks the state that did not
-            // fit and finishes Init so an initial invariant violation still wins over capacity
-            let mut next = Vec::with_capacity(P::init().len());
-            let mut full = false;
-            let stop_on_full = full_stops::<P>(ERR_TABLE_FULL);
-            match crate::init_order::check_and_admit::<P>(|s| {
-                tot.gen_in += 1;
-                match table.insert_within::<P>(P::fingerprint(s), MAX_PROBE).0 {
-                    0 => crate::init_order::Admit::Duplicate,
-                    1 => {
-                        tot.distinct += 1;
-                        next.push(*s);
-                        crate::init_order::Admit::New
-                    }
-                    _ if stop_on_full => crate::init_order::Admit::Full,
-                    _ => {
-                        full = true;
-                        crate::init_order::Admit::New
-                    }
-                }
-            }) {
-                crate::init_order::Checked::Passed => {}
-                crate::init_order::Checked::Failed(stop) => check_init::<P>(stop)?,
-                crate::init_order::Checked::Full => check_err(ERR_TABLE_FULL)?,
-            }
-            if full {
-                check_err(ERR_TABLE_FULL)?;
-            }
-            init_error::<P>()?;
-            tot.init = tot.distinct;
-            (if next.is_empty() { Vec::new() } else { vec![next] }, false)
-        }
         None => {
             // Init's states the CONSTRAINT rejects still count as generated, as in TLC, even
             // when it rejects them all
@@ -2837,13 +2799,54 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     return Err(Report::new(ToLiveness));
                 }
             }
-            // TLC checks each initial state, kept or pruned, as Init generates it, between
-            // Init's prints, and stops at the first that fails; the seed level then admits
-            // them unchecked
-            if let Some(stop) = crate::init_order::check::<P>() {
-                check_init::<P>(stop)?;
+            if auto.is_none() {
+                // fixed table: admit each kept initial state in the same ordered walk that runs
+                // Init's effects and safety checks. Models `full_stops` names (runtime effects,
+                // SYMMETRY, or VIEW) stop immediately on capacity so later states are never
+                // printed, checked, or reported; any other model checks the state that did not
+                // fit and finishes Init so an initial invariant violation still wins over capacity
+                let mut next = Vec::with_capacity(P::init().len());
+                let mut full = false;
+                let stop_on_full = full_stops::<P>(ERR_TABLE_FULL);
+                match crate::init_order::check_and_admit::<P>(|s| {
+                    tot.gen_in += 1;
+                    match table.insert_within::<P>(P::fingerprint(s), MAX_PROBE).0 {
+                        0 => crate::init_order::Admit::Duplicate,
+                        1 => {
+                            tot.distinct += 1;
+                            next.push(*s);
+                            crate::init_order::Admit::New
+                        }
+                        _ if stop_on_full => crate::init_order::Admit::Full,
+                        _ => {
+                            full = true;
+                            crate::init_order::Admit::New
+                        }
+                    }
+                }) {
+                    crate::init_order::Checked::Passed => {}
+                    crate::init_order::Checked::Failed(stop) => check_init::<P>(stop)?,
+                    crate::init_order::Checked::Full if props == Props::Checked => return Err(Report::new(ToLiveness)),
+                    crate::init_order::Checked::Full => check_err(ERR_TABLE_FULL)?,
+                }
+                if full {
+                    if props == Props::Checked {
+                        return Err(Report::new(ToLiveness));
+                    }
+                    check_err(ERR_TABLE_FULL)?;
+                }
+                init_error::<P>()?;
+                tot.init = tot.distinct;
+                (if next.is_empty() { Vec::new() } else { vec![next] }, false)
+            } else {
+                // TLC checks each initial state, kept or pruned, as Init generates it, between
+                // Init's prints, and stops at the first that fails; the seed level then admits
+                // them unchecked
+                if let Some(stop) = crate::init_order::check::<P>() {
+                    check_init::<P>(stop)?;
+                }
+                (vec![P::init().to_vec()], true)
             }
-            (vec![P::init().to_vec()], true)
         }
     };
     let mut paused = false;

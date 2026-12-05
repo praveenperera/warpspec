@@ -704,3 +704,81 @@ Inv == PrintT(<<\"inv\", x>>)
         );
     }
 }
+
+/// P2 (r9): a model that only reads `TLCGet("level")` neither writes registers nor prints, so
+/// `--compact` and `--compact --spill` on one worker must run it instead of refusing it as a
+/// printing model, and still evaluate `TLCGet("level")` at each state's actual depth
+#[test]
+fn read_only_tlcget_runs_under_compact_and_spill_on_one_worker() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ok_tla = "---- MODULE ReadOnlyLevel ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == TLCGet(\"level\") <= 2
+====
+";
+    let fail_tla = "---- MODULE ReadOnlyLevelFail ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\\ x' = x + 1
+Inv == TLCGet(\"level\") <= 2
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
+    let spill = dir.path().join("spill");
+    std::fs::create_dir_all(&spill).expect("spill dir");
+    let compact = ["--compact", "65536", "--slots", "65536"];
+    let spilled = [
+        "--compact",
+        "65536",
+        "--slots",
+        "65536",
+        "--spill",
+        arg(&spill),
+        "--spill-ram",
+        "0",
+    ];
+    for backend in ["auto", "jit", "rustc"] {
+        let run_case = |name: &str, tla: &str, extra: &[&str]| {
+            let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--threads",
+                "1",
+                "--json",
+            ];
+            if backend != "auto" {
+                args.extend_from_slice(&["--cpu-backend", backend]);
+            }
+            args.extend_from_slice(extra);
+            let out = run(&args);
+            (out.status.code(), json(&out))
+        };
+
+        for extra in [&[][..], &compact[..], &spilled[..]] {
+            let (code, v) = run_case("ReadOnlyLevel", ok_tla, extra);
+            assert_eq!(code, Some(0), "ok {backend} {extra:?}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "ok {backend} {extra:?}: {v}");
+
+            let (code, v) = run_case("ReadOnlyLevelFail", fail_tla, extra);
+            assert_eq!(code, Some(12), "fail {backend} {extra:?}: {v}");
+            assert_eq!(
+                v["violation"]["property"], "Inv",
+                "fail {backend} {extra:?}: {v}"
+            );
+            let trace: Vec<i64> = v["trace"]
+                .as_array()
+                .unwrap_or_else(|| panic!("trace for {backend} {extra:?}: {v}"))
+                .iter()
+                .map(|s| s["vars"]["x"].as_i64().expect("x"))
+                .collect();
+            assert_eq!(trace, vec![0, 1, 2], "fail {backend} {extra:?}: {v}");
+        }
+    }
+}
