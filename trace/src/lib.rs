@@ -20,7 +20,7 @@ pub mod search;
 pub mod twopass;
 pub mod value;
 
-pub use lasso::{Lasso, render_action, render_lasso};
+pub use lasso::{Lasso, render_lasso};
 pub use layout::Layout;
 pub use render::{FAULT_ASSERT, FAULT_EVAL, Failure, InvKind, Rendered, render};
 pub use search::{
@@ -30,8 +30,10 @@ pub use search::{
 pub use value::Val;
 
 /// The version of what `tla-gpu-gen` writes for warpspec to read: the generated model's
-/// source and overflow sites, the layout beside a lowering and the LIR. Given `--contract`,
-/// the generator prints it first (`contract: N`), and warpspec refuses a generator that
-/// prints another or none, which would write what warpspec misreads, such as a first state word
-/// that is no overflow site. Bump it with any change that either side reads differently
-pub const GENERATOR_CONTRACT: u32 = 2;
+/// source and action walk, overflow sites, `no-next-action` line and liveness order, the layout
+/// beside a lowering and the LIR. Given `--contract`, the generator prints it first
+/// (`contract: N`), and warpspec refuses a generator that prints another or none, which would
+/// write what warpspec misreads, such as a first state word that is no overflow site. Bump it
+/// with any change that either side reads differently. It moves apart from the model ABI
+/// (`warpspec_abi.h`), whose older versions a `--lib` model may still be built against
+pub const GENERATOR_CONTRACT: u32 = 3;

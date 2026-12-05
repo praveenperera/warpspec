@@ -24,8 +24,8 @@ use serde_json::{Value, json};
 use crate::coverage::Coverage;
 use crate::dump::{DumpWriter, Format};
 use crate::generated::{
-    GenArgs, GenSink, PrunedFail, Spec, Stopped, check, first_failure, init_error, init_pruned_inv,
-    summary,
+    GenArgs, GenSink, LevelRun, PrunedFail, Spec, StopReplay, Stopped, check_init_stop,
+    check_level_stop, first_failure, init_error, init_pruned_inv, run_level, summary,
 };
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
 
@@ -585,7 +585,7 @@ fn search<P: Spec>(
         c.init(P::meta().init_generated, tot.distinct);
     }
 
-    if let Err(e) = check::<P>(err, inv) {
+    if let Err(e) = check_init_stop::<P>(err, inv) {
         return Ok(Ended::Spec(e));
     }
     // where the plain search stops on an error evaluating an initial state's VIEW
@@ -597,7 +597,8 @@ fn search<P: Spec>(
     while !level.is_empty() && bound.levels.is_none_or(|b| tot.depth < b) {
         tot.depth += 1;
         tot.widest = tot.widest.max(level.len() as u64);
-        crate::progress::level(tot.depth, tot.gen_all, tot.distinct, level.len() as u64);
+        let (gen_all0, distinct0) = (tot.gen_all, tot.distinct);
+        crate::progress::level(tot.depth, gen_all0, distinct0, level.len() as u64);
         let action_stop = bound.action && bound.levels == Some(tot.depth);
         let mut next = Vec::new();
         let mut pos = 0;
@@ -685,8 +686,15 @@ fn search<P: Spec>(
 
         tot.distinct += next.len() as u64;
         dump.level()?;
-        // a level's errors stop the run once it is expanded, as in the plain search
-        if let Err(e) = check::<P>(err, inv) {
+        // a level's errors stop the run once it is expanded, replaying in TLC's order as the
+        // plain search does
+        if let Err(e) = check_level_stop::<P>(err, inv, P::meta().invariant_names.len() > 1, || {
+            let new: HashSet<u64> = next.iter().map(P::fingerprint).collect();
+            match run_level::<P>(&level, level.len() as u64, (tot.depth, gen_all0, distinct0), &|fp| new.contains(&fp), false, deadlock) {
+                LevelRun::Stopped(s) => StopReplay::Found(s),
+                LevelRun::Done { .. } => StopReplay::NoFailure,
+            }
+        }) {
             return Ok(Ended::Spec(e));
         }
         level = next;

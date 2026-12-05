@@ -1,4 +1,4 @@
-/* The warpspec model ABI, version 11, for C99 (host/src/model_abi.rs is the reference)
+/* The warpspec model ABI, version 12, for C99 (host/src/model_abi.rs is the reference)
  *
  * A model library exports `warpspec_model_vtable`, returning a table that stays valid while
  * the library is loaded. A state is `words` 64-bit words. Every callback may run on many
@@ -22,7 +22,9 @@
  * call. Version 10 appends overflow_site, which names what an overflowing action's failed
  * check was. Version 11 appends tableau_atoms to the liveness tables and live_tableau to the
  * table, which a model with a VIEW gives; a runner checks no temporal property under a VIEW
- * for an older model. A runner reads all eleven
+ * for an older model. Version 12 appends live_solutions, which gives TLC's liveness solutions
+ * in evaluation order (checkAction, checkState, and ordered tableau node predicates); a runner
+ * reads all twelve
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -31,7 +33,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 11u
+#define WS_ABI_VERSION 12u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -206,6 +208,19 @@ typedef struct {
 } ws_successor_batch;
 
 typedef struct {
+    ws_u32_slice action;
+    ws_u32_slice state;
+    size_t init_nodes;
+    const ws_u32_slice *nodes;
+    size_t n_nodes;
+} ws_live_solution;
+
+typedef struct {
+    const ws_live_solution *solutions;
+    size_t n_solutions;
+} ws_live_solutions;
+
+typedef struct {
     uint32_t abi_version; /* first in every version, so a runner reads it before the rest */
     const ws_model_meta *meta;
     void *ctx;
@@ -255,6 +270,11 @@ typedef struct {
        other atom, and returns as live_state. TLC tests only its tableaux on a successor whose
        view another state stands for, so an atom it never evaluates there raises no error */
     uint32_t (*live_tableau)(void *ctx, const uint64_t *state, uint64_t *out);
+    /* version 12, with liveness: TLC's liveness solutions, in evaluation order, giving each
+       solution's checkAction (atom << 1 | step), checkState (state atoms), and ordered tableau
+       node predicates (first init_nodes initial, each literal atom << 1 | positive). NULL reads
+       as every non-initial state atom found on admission */
+    const ws_live_solutions *live_solutions;
 } ws_model_vtable;
 
 #endif

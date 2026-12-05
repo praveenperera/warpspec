@@ -24,5 +24,5 @@ Constant == [k |-> 1]
 \* ENABLED on each state of the trace
 Enabled == [count |-> count, canDrop |-> ENABLED Drop]
 \* what the generator cannot fold is refused before the search
-Level == [count |-> count, level |-> TLCGet("level")]
+Distinct == [count |-> count, distinct |-> TLCGet("distinct")]
 ====

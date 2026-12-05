@@ -183,7 +183,7 @@ A release whose archive has no `tla-gpu-gen` is installed only if its `warpspec`
 | 14 | An `Assert` whose first argument is FALSE, evaluating an action or a `[][A]_v` property |
 | 75 | An error evaluating Init or an action, or computing a successor, including a value outside its inferred type, or an invariant on an initial state |
 | 76 | An error evaluating an invariant on a later state |
-| 255 | Another error evaluating a `[][A]_v` property, such as a division by zero |
+| 255 | Another error evaluating a `[][A]_v` property, such as a division by zero, or an error in a constant part of a temporal `PROPERTY` or fairness condition, which TLC evaluates once before any state |
 | 150 | A spec SANY rejects, or a missing spec file |
 | 151 | A cfg TLC rejects: malformed, missing, or naming what the spec does not define |
 | 1 | Anything else that stopped the check: a usage error, an unsupported construct, a full table, a build failure |

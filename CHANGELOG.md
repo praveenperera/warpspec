@@ -15,7 +15,7 @@
 - Large CPU models generate and warm-check faster: `model.lir` now holds pre-optimized IR for liveness and `CONSTRAINT`-pruned models, initial-state and `[][A]_v` `PROPERTIES` (without fairness, `SYMMETRY`, or `VIEW`) check on the plain BFS, `successors_inline` is emitted only with `--inline`, and independent `SYMMETRY` permutation groups canonicalize factor by factor (`|A|! + |B|!` instead of `|A|! * |B|!`).
 - The CPU liveness pass spills to disk past its memory budget instead of stopping, and runs its checks on up to `--threads` workers. `--spill DIR` no longer needs `--compact` for it.
 - Removed the C99 CPU backend (`--cpu-backend c`, `WARPSPEC_CPU_BACKEND=c`, `tla-gpu-gen --emit-c`). Use `jit` or `rustc`; a checkpoint saved under `c` resumes under either.
-- Model libraries loaded with the runner's `gen-cpu-bfs --lib PATH` (not `warpspec check --lib DIR`, which adds a module search directory) use model ABI version 11. Versions 1 to 10 still load, but `--dump-dot` and `--coverage` need version 3 or later, and liveness `PROPERTIES` under a `VIEW` need version 11 or later (which lists tableau atoms and provides `live_tableau`) and are refused on pre-11 libraries.
+- Model libraries loaded with the runner's `gen-cpu-bfs --lib PATH` (not `warpspec check --lib DIR`, which adds a module search directory) use model ABI version 12. Versions 1 to 11 still load, but `--dump-dot` and `--coverage` need version 3 or later, liveness `PROPERTIES` under a `VIEW` need version 11 or later (which lists tableau atoms and provides `live_tableau`) and are refused on pre-11 libraries, and version 12 appends `live_solutions` for TLC's liveness solution evaluation order.
 
 ### CLI and tools
 
@@ -42,6 +42,7 @@
 - The generator handles more specs: variables that start as a model value and later hold records, per-key `TypeOK` bounds, Init values of differing shapes, and more.
 - A false `Assert` in an action exits 14, as in TLC, and `--coverage` lists each action where the spec defines it.
 - A malformed cfg gets TLC's own `-tool` message code, and `warpspec tlc -continue` exits 0 after invariant violations, as TLC does.
+- A `SPECIFICATION` is split as TLC splits it, and `\cdot`, liveness `PROPERTIES` and an `ALIAS` reading `TLCGet("level")` follow TLC's levels, counts, errors and evaluation order. 31 more models of TLC's `test-model` suite match TLC.
 - Liveness `PROPERTIES` are checked under a cfg's `VIEW`, as TLC checks them, `[A]_v` and `<<A>>_v` inside an action (MCRealTimeHourClock's `RTnow`) work, and specs with huge Init or constant sets (`CoffeeCan3000Beans`, `MCQuicksort`) or recursion over a state's data (`MCNano`) generate instead of running out of memory.
 
 ### Fixes
@@ -54,6 +55,14 @@
 - Comparing sets of functions or records, and the keys of `@@`, raises TLC's error where TLC does.
 - Prints and file writes in constant definitions and `ASSUME`s happen exactly once under the default backend, and an `ASSUME` that calls a Java operator warpspec cannot compute stops as unsupported (exit 1) instead of failing as false.
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
+- A temporal `PROPERTY` that calls `Print`, `PrintT` or `TLCSet` is refused (exit 1) instead of being checked with its prints dropped.
+- A false `Assert` or an error in a constant part of a temporal `PROPERTY` stops the check before any state with exit 255, as TLC's liveness setup does, instead of being reported later as an invariant violation or a deadlock.
+- A search stopped by a violation, a deadlock or an evaluation error reports TLC's counts at the failure (states generated, distinct, left on the queue, and depth), not the counts at the start of its level, in memory, under `--compact` and `--spill`, in `check --json` and `warpspec tlc`.
+- An earlier initial state's liveness atom error now stops the check before a later initial state's invariant violation when a `CONSTRAINT` prunes that later state, as in TLC.
+- A `PROPERTY` that calls an operator resolving to a state predicate is named after that operator, as TLC names it, and so is an operator's `[]P` nested inside another conjunct (`Prop == (x = 0) /\ Inner`).
+- A model with TLC's runtime operators (`TLCSet`, `Print`), and an ordered liveness search, report TLC's counts at a failure instead of the counts at the start of its level.
+- An error evaluating a temporal `PROPERTY` or fairness condition on a state or step exits 255, as in TLC, instead of 76, with TLC's counts.
+- An error inside `A \cdot B` exits 255, as in TLC, and one in `A` stops before any of `A`'s successors is counted. A successor that leaves a variable unassigned exits 75 with TLC's `Successor state is not completely specified` and counts as generated, as in TLC.
 - Multi-bound action `\E` varies its first bound fastest, and an action's `\A` over a set known only while checking walks its members in TLC's order (first, then the rest last first) when its body forks, raises, or runs effects (`TLCSet`, `Print`/`PrintT`), so the first trace, register values, and the state a `VIEW` keeps match TLC's. That holds for a set of interned values too, which used to stop generation.
 - An action's `\E` over `SUBSET S` tries the subsets in TLC's order, smallest first, and a set of strings is taken in TLC's order, by when TLC interned each string, not alphabetically. Under a `VIEW` the wrong order could keep a different state for a view and pass a property TLC finds violated.
 - Under a `VIEW`, a liveness check stops with an error when any fair accepting component, not only the one it reports, has a step whose concrete replay TLC can fail on, or when multiple incomparable fair accepting components make TLC's counterexample depend on its fingerprint order.

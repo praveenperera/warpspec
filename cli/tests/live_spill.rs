@@ -12,7 +12,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-use harness::{generator, json, repo, run, stdout, target};
+use harness::{counts, generator, json, repo, run, stdout, target};
 
 /// An empty directory for `name` under the test target
 fn fresh_dir(name: &str) -> PathBuf {
@@ -207,6 +207,34 @@ fn forced_spills_match_the_pass_in_memory() {
     assert!(verdicts.iter().any(|v| v.2 == "temporal"), "{verdicts:?}");
     let alias = &verdicts.last().expect("the alias case").0;
     assert!(alias.ends_with("AliasLasso.cfg"));
+}
+
+/// A search in TLC's order checks a successor's invariants only when it is new, which a
+/// state the spilled map moved to a run is not: the cycle back to x = 0 would fail
+/// `TLCGet("level") = 1` there, where TLC finds every invariant holds
+#[test]
+fn an_ordered_search_knows_states_in_spilled_runs() {
+    let dir = fresh_dir("ordered");
+    let d = dir.to_str().expect("utf-8 path");
+    let (spec, cfg) = (
+        "specs/regress/LiveRuntimeReturn.tla",
+        "specs/regress/LiveRuntimeReturn.cfg",
+    );
+    for backend in ["jit", "rustc"] {
+        let out = check(
+            spec,
+            cfg,
+            &["--cpu-backend", backend, "--spill", d, "--spill-ram", "0"],
+        );
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (101, 102, 101), "{backend}: {v}");
+        assert_eq!(
+            v["runner"]["extra"]["liveness"]["spilled"], true,
+            "{backend}: {v}"
+        );
+    }
+    assert_eq!(left_in(&dir), Vec::<String>::new());
 }
 
 #[test]

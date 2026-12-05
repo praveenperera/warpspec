@@ -28,17 +28,18 @@ mod store;
 
 use std::collections::HashMap;
 use std::time::Instant;
+use std::sync::{Mutex, PoisonError};
 
 use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::generated::{
-    Fault, GenSink, PrunedFail, Spec, check, first_failure, init_error, init_pruned_inv,
-    summary,
+    AtomAt, Fault, GenSink, InvFailure, PrunedFail, SafetyStop, Spec, check, first_failure, init_error,
+    init_eval_error, init_pruned_inv, node_reaches, summary,
 };
 use crate::trace::{self, Lasso, PropertyKind, render_action, render_initial_property, render_lasso, render_step_failure};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
-use index::{FpMap, Index};
+use index::{FpMap, FpSet, Index};
 use store::{Arr, Column, Mem};
 pub use store::LiveSpill;
 
@@ -93,19 +94,53 @@ struct Expansion<St> {
     /// the first `[][A]_v` property a step violated or failed to evaluate, with the step's
     /// source id and target
     action: Option<(ActionFail, u32, StepTo<St>)>,
+    /// Where an ordered search halted at its first failure, which is the level's only one
+    halt: Option<Halt>,
+    /// Whether the last event was `generated`, for the successor the next event is about
+    building: bool,
     /// a step atom whose evaluation raised an error (1-based)
     atom_err: u32,
+    /// in an ordered search, the first liveness atom error `(base, code)` TLC's
+    /// `LiveCheck.addNextState` raises while expanding the halted source state
+    ordered_atom: Option<(usize, u32)>,
     /// a state atom whose evaluation on a successor raised an error (1-based)
     succ_err: u32,
+    /// The first error reading the spilled runs, which ends the search
+    io: Option<color_eyre::eyre::Report>,
 }
 
 impl<St> Expansion<St> {
     fn new() -> Self {
-        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), dbits: Vec::new(), chash: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, atom_err: 0, succ_err: 0 }
+        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), dbits: Vec::new(), chash: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, halt: None, building: false, atom_err: 0, ordered_atom: None, succ_err: 0, io: None }
     }
 
     fn bytes(&self) -> usize {
         self.runs.capacity() * size_of::<(u32, usize, usize)>() + (self.fps.capacity() + self.ebits.capacity() + self.dbits.capacity() + self.chash.capacity()) * 8 + self.fresh_ix.capacity() * 4 + self.fresh.capacity() * size_of::<St>()
+    }
+}
+
+/// Where an ordered search halted: the source state whose expansion met the failure, and
+/// whether the failure is a new successor's, which TLC adds to the distinct states before it
+/// checks it but never queues
+#[derive(Clone, Copy)]
+struct Halt {
+    src: u32,
+    new: bool,
+}
+
+impl Halt {
+    /// TLC's totals at this halt in the level of depth `depth` whose `hi` states (the level's
+    /// last state's id plus 1) start with `gen_all0` generated, once the level's expansion
+    /// counted `tot` up to the halt
+    fn at(self, depth: u64, gen_all0: u64, hi: usize, tot: &Totals) -> crate::progress::Stop {
+        let added = tot.distinct.saturating_sub(hi as u64);
+        crate::progress::Stop {
+            start: (depth, gen_all0, hi as u64),
+            depth: depth + u64::from(added > 0),
+            generated: tot.gen_all,
+            distinct: tot.distinct,
+            queue: (hi - 1 - self.src as usize) as u64 + added - u64::from(self.new),
+        }
     }
 }
 
@@ -200,9 +235,22 @@ struct EdgeSink<'a, P: Spec> {
     nodes: Nodes,
     /// Whether the step atoms only `[][A]_v` conjuncts read are evaluated
     safety: bool,
+    /// Whether the search keeps TLC's order, as a model with runtime operators does: each new
+    /// successor's invariants are checked as it is generated, and the search halts at its
+    /// first failure, so nothing after it prints, fails or is recorded (`ordered`)
+    ordered: bool,
     cur: P::St,
     cur_id: u32,
     known: &'a Index,
+    /// The new successors whose invariants an ordered search checked as it met them, across
+    /// every expansion of the chunk, as the map gains them only once the chunk is merged
+    checked: &'a Mutex<FpSet>,
+    /// New successors discovered from `cur` in an ordered search, checked for tableau errors
+    /// once `cur`'s safety and action checks finish
+    ordered_fresh: Vec<P::St>,
+    /// Distinct kept successors of `cur` in generation order (for an ordered search)
+    ordered_next: Vec<P::St>,
+    ordered_next_fps: FpSet,
     out: &'a mut Expansion<P::St>,
     ew: usize,
     /// Words of state atom bits kept per successor: under VIEW with a tableau, whose nodes TLC
@@ -211,24 +259,48 @@ struct EdgeSink<'a, P: Spec> {
     /// Whether each successor's words' hash is kept: under VIEW with temporal checks, so a
     /// lasso can keep to steps that reach the states their views stand for
     hashes: bool,
+    /// Whether the overflow that stopped the search took back the count of the successor it
+    /// was building, which `overflow_counts` may give back
+    uncounted: bool,
 }
 
 impl<P: Spec> EdgeSink<'_, P> {
     /// Records the step to `t`; `real` for a transition Next generated, not the stuttering
     /// step every behavior may take
     fn push(&mut self, t: &P::St, real: bool) {
+        if self.ordered && crate::rt::halted() {
+            return;
+        }
         let fp = self.nodes.fp::<P>(t);
         self.out.fps.push(fp);
         // a spilled map holds only its newest entries, so a state it lacks may be one a run
         // holds; the merge tells them apart
-        if self.known.contains_ram(fp) {
-            self.out.fresh_ix.push(u32::MAX);
-        } else {
+        let fresh = !self.known.contains_ram(fp);
+        if fresh {
             self.out.fresh_ix.push(self.out.fresh.len() as u32);
             self.out.fresh.push(*t);
+        } else {
+            self.out.fresh_ix.push(u32::MAX);
         }
         let at = self.out.ebits.len();
         self.out.ebits.resize(at + self.ew, 0);
+        // TLC checks a new successor's invariants as it generates it, before the `[][A]_v`
+        // conjuncts on the step to it, and stops at the first that fails (Worker.addElement).
+        // A state the map lacks may be one a run holds, which is not new
+        let mut ordered_added = false;
+        if real && self.ordered && fresh && self.unspilled(fp) && self.checked.lock().unwrap_or_else(PoisonError::into_inner).insert(fp) {
+            ordered_added = true;
+            let c = P::invariants_hold(t);
+            if c != 0 {
+                self.out.inv = first_failure(self.out.inv, c);
+                self.halt_on(ERR_INVARIANT, true);
+                return;
+            }
+            self.ordered_fresh.push(*t);
+        }
+        if real && self.ordered && self.ordered_next_fps.insert(if P::meta().view { state_fp(t.as_ref()) } else { fp }) {
+            self.ordered_next.push(*t);
+        }
         let e = P::live_step(&self.cur, t, real && self.safety, &mut self.out.ebits[at..]);
         if e != 0 && self.out.atom_err == 0 {
             self.out.atom_err = e;
@@ -260,27 +332,81 @@ impl<P: Spec> EdgeSink<'_, P> {
                 }
             });
             self.out.action = fail.map(|f| (f, self.cur_id, StepTo::Kept(*t)));
+            if self.out.action.is_some() {
+                self.halt_on(0, ordered_added);
+            }
         }
+    }
+
+    /// Whether no spilled run holds `fp`; an error reading them halts the search
+    fn unspilled(&mut self, fp: u64) -> bool {
+        if !self.known.has_runs() {
+            return true;
+        }
+        match self.known.in_runs(fp) {
+            Ok(held) => !held,
+            Err(e) => {
+                if self.out.io.is_none() {
+                    self.out.io = Some(e);
+                }
+                crate::rt::halt();
+                false
+            }
+        }
+    }
+
+    /// Records a failure of the spec, error bits `bit`, met on no new successor
+    fn fail(&mut self, bit: u64) {
+        self.halt_on(bit, false);
+    }
+
+    /// Records a failure of the spec, error bits `bit`, `new` where a new successor failed; an
+    /// ordered search halts at it, as TLC stops at its first failure, and notes where
+    fn halt_on(&mut self, bit: u64, new: bool) {
+        if self.ordered {
+            if crate::rt::halted() {
+                return;
+            }
+            crate::rt::halt();
+            self.out.halt = Some(Halt { src: self.cur_id, new });
+        }
+        self.out.err |= bit;
     }
 }
 
 impl<P: Spec> GenSink<P::St> for EdgeSink<'_, P> {
     fn generated(&mut self) {
+        // an ordered search that halted generates nothing more, as TLC stops there
+        if self.ordered && crate::rt::halted() {
+            return;
+        }
         self.out.gen_all += 1;
+        self.out.building = true;
     }
 
     fn emit(&mut self, s: &P::St) {
+        self.out.building = false;
+        if self.ordered && crate::rt::halted() {
+            return;
+        }
         self.out.gen_in += 1;
         self.push(s, true);
     }
 
     fn overflow(&mut self) {
-        self.out.err |= ERR_ENCODING;
+        // TLC never generates the successor whose evaluation raised its error, where an
+        // ordered search halts
+        if self.ordered && !crate::rt::halted() && std::mem::take(&mut self.out.building) {
+            self.out.gen_all -= 1;
+            self.uncounted = true;
+        }
+        self.fail(ERR_ENCODING);
     }
 
     fn pruned(&mut self, code: u32) {
+        self.out.building = false;
         // the search by states makes no safety check, which the search by orbits made
-        if !self.safety {
+        if !self.safety || (self.ordered && crate::rt::halted()) {
             return;
         }
         // TLC checks a pruned successor's invariants and the [][A]_v conjuncts on the step to
@@ -298,7 +424,269 @@ impl<P: Spec> GenSink<P::St> for EdgeSink<'_, P> {
             }
             f => f.fold_safety(&mut self.out.err, &mut self.out.inv),
         }
+        // each code is a failure
+        self.fail(0);
     }
+}
+
+/// The first failure of a level, as a one-worker search meets it
+enum Stop<St> {
+    /// A step fails a `[][A]_v` conjunct, from this source id
+    Action(ActionFail, u32, StepTo<St>),
+    /// A new state fails an invariant, a successor leaves the encoding, a pruned successor
+    /// fails a check or a state deadlocks
+    Safety(SafetyStop),
+    /// Evaluating a liveness atom failed on a source state's steps or new successors
+    Atom { base: usize, code: u32 },
+}
+
+/// A level replayed in order up to its first failure, with the counts up to and including it
+struct Replayed<St> {
+    stop: Option<Stop<St>>,
+    gen_all: u64,
+    gen_in: u64,
+    /// New states met, the one that fails included, as TLC adds a state before it checks it
+    distinct: u64,
+    /// States left on the queue when the stop occurred, a new state that fails an invariant
+    /// among them, though TLC never queues it
+    queue: u64,
+    /// Whether the stop is a new state that fails an invariant
+    stop_new: bool,
+}
+
+/// The sink of a level's replay, which notes its first failure and counts up to it
+struct ReplaySink<'a, P: Spec> {
+    nodes: Nodes,
+    cur: P::St,
+    cur_id: u32,
+    /// The level's new states, and those met so far
+    new: &'a FpSet,
+    met: FpSet,
+    bits: Vec<u64>,
+    /// Distinct kept successors of `cur` in generation order (TLC's `liveNextStates`)
+    next: Vec<P::St>,
+    next_fps: FpSet,
+    /// Whether the last event was `generated`, for the successor the next event is about
+    building: bool,
+    /// Whether the overflow that stopped the search took back the count of the successor it
+    /// was building, which `overflow_counts` may give back
+    uncounted: bool,
+    out: Replayed<P::St>,
+}
+
+impl<P: Spec> ReplaySink<'_, P> {
+    fn stop(&mut self, s: Stop<P::St>) {
+        if self.out.stop.is_none() {
+            self.out.stop = Some(s);
+        }
+    }
+}
+
+impl<P: Spec> GenSink<P::St> for ReplaySink<'_, P> {
+    fn generated(&mut self) {
+        if self.out.stop.is_none() {
+            self.out.gen_all += 1;
+            self.building = true;
+        }
+    }
+
+    fn emit(&mut self, t: &P::St) {
+        self.building = false;
+        if self.out.stop.is_some() {
+            return;
+        }
+        self.out.gen_in += 1;
+        // TLC checks a new successor's invariants as it adds it, before the `[][A]_v`
+        // conjuncts on the step to it (Worker.addElement)
+        let fp = self.nodes.fp::<P>(t);
+        let added = self.new.contains(&fp) && self.met.insert(fp);
+        if added {
+            self.out.distinct += 1;
+            let c = P::invariants_hold(t);
+            if c != 0 {
+                self.out.stop_new = true;
+                return self.stop(Stop::Safety(SafetyStop::Invariant(c)));
+            }
+        }
+        self.bits.fill(0);
+        let e = P::live_step(&self.cur, t, true, &mut self.bits);
+        let bits = &self.bits;
+        let fail = P::meta().live.action.iter().enumerate().find_map(|(k, &(_, a))| {
+            if e == a + 1 {
+                Some(ActionFail::Error(k))
+            } else if bits[a as usize / 64] >> (a % 64) & 1 == 0 {
+                Some(ActionFail::Violated(k))
+            } else {
+                None
+            }
+        });
+        if let Some(f) = fail {
+            self.out.stop_new = added;
+            self.stop(Stop::Action(f, self.cur_id, StepTo::Kept(*t)));
+        } else if self.next_fps.insert(if P::meta().view { state_fp(t.as_ref()) } else { fp }) {
+            self.next.push(*t);
+        }
+    }
+
+    fn overflow(&mut self) {
+        // TLC never generates the successor whose evaluation raised its error
+        if self.out.stop.is_none() && std::mem::take(&mut self.building) {
+            self.out.gen_all -= 1;
+            self.uncounted = true;
+        }
+        self.stop(Stop::Safety(SafetyStop::Overflow));
+    }
+
+    fn pruned(&mut self, code: u32) {
+        self.building = false;
+        match PrunedFail::parse::<P>(code) {
+            PrunedFail::Property { k, error } => {
+                let fail = if error.is_some() { ActionFail::Error(k) } else { ActionFail::Violated(k) };
+                self.stop(Stop::Action(fail, self.cur_id, StepTo::Pruned { code, error }));
+            }
+            PrunedFail::Invariant(c) => self.stop(Stop::Safety(SafetyStop::Invariant(c))),
+            PrunedFail::Truncated => self.stop(Stop::Safety(SafetyStop::Overflow)),
+        }
+    }
+}
+
+/// The first liveness atom error TLC's `LiveCheck.addNextState` raises while expanding `s0`
+/// into `next_states` (its distinct kept successors in generation order, then `s0` if not
+/// already among them): each solution's `checkAction` across `next_states`, its `checkState`
+/// on `s0`, and its tableau's nodes across `next_states`, before moving on to the next
+/// solution (`LiveCheck.java:95,121,675`). Returns `(base, code)` with `base` 0 for a state
+/// atom and `live.state_atoms` for a step atom
+pub(crate) fn first_next_state_atom_err<P: Spec>(
+    s0: &P::St,
+    s0_init: bool,
+    next_states: &[P::St],
+) -> Option<(usize, u32)> {
+    let live = &P::meta().live;
+    if live.solutions.is_empty() {
+        return None;
+    }
+    let sw = live.state_atoms.div_ceil(64).max(1);
+    let ew = live.step_atoms.div_ceil(64).max(1);
+    let mut s0_bits = vec![0u64; sw];
+    let s0_err = P::live_state(s0, s0_init, &mut s0_bits);
+    let mut step_errs = Vec::with_capacity(next_states.len());
+    let mut ebits = vec![0u64; ew];
+    for s1 in next_states {
+        ebits.fill(0);
+        step_errs.push(P::live_step(s0, s1, false, &mut ebits));
+    }
+    let mut st_evals: Vec<Option<(u32, Vec<u64>)>> = vec![None; next_states.len()];
+
+    for &(action, state, _, nodes) in live.solutions {
+        // 1. oos.checkAction across each s1 in next_states (LiveCheck.java:122)
+        if !action.is_empty() {
+            for &step_err in &step_errs {
+                for &entry in action {
+                    let atom = entry >> 1;
+                    if entry & 1 == 0 {
+                        if s0_err == atom + 1 {
+                            return Some((0, s0_err));
+                        }
+                    } else if step_err == atom + 1 {
+                        return Some((live.state_atoms, step_err));
+                    }
+                }
+            }
+        }
+        // 2. oos.checkState on s0 (LiveCheck.java:128)
+        for &atom in state {
+            if s0_err == atom + 1 {
+                return Some((0, s0_err));
+            }
+        }
+        // 3. TableauLiveChecker.addNextState: every tableau node across every s1 in
+        // next_states (LiveCheck.java:675), short-circuiting each node at its first false literal
+        for &node in nodes {
+            for sidx in 0..next_states.len() {
+                let (e, bits) = st_evals[sidx].get_or_insert_with(|| {
+                    let mut bits = vec![0u64; sw];
+                    let e = if P::meta().view && live.tableau.is_some() {
+                        P::live_tableau(&next_states[sidx], &mut bits)
+                    } else {
+                        P::live_state(&next_states[sidx], false, &mut bits)
+                    };
+                    (e, bits)
+                });
+                if *e != 0 {
+                    let bit = |a: u32| bits[a as usize / 64] >> (a % 64) & 1 != 0;
+                    if node_reaches(node, *e - 1, &bit) {
+                        return Some((0, *e));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Replays the expansions of states `lo..hi`, the level the graph's states from `hi` on were
+/// found from, in id order on one thread, up to the first failure TLC meets. The model has no
+/// TLC runtime operator, so the replay has no effect
+fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: bool) -> Result<Replayed<P::St>> {
+    const CHUNK: usize = 1 << 16;
+    let mut new = FpSet::default();
+    let mut a = hi;
+    while a < g.states() {
+        let b = (a + CHUNK).min(g.states());
+        let words = g.states.range(a * P::W, b * P::W)?;
+        new.extend(words.chunks_exact(P::W).map(|w| nodes.fp::<P>(&P::load(w))));
+        a = b;
+    }
+    let words = g.states.range(lo * P::W, (lo + 1) * P::W)?;
+    let mut sink = ReplaySink::<P> {
+        nodes,
+        cur: P::load(&words),
+        cur_id: lo as u32,
+        new: &new,
+        met: FpSet::default(),
+        bits: vec![0u64; P::meta().live.step_atoms.div_ceil(64).max(1)],
+        next: Vec::new(),
+        next_fps: FpSet::default(),
+        building: false,
+        uncounted: false,
+        out: Replayed { stop: None, gen_all: 0, gen_in: 0, distinct: 0, queue: 0, stop_new: false },
+    };
+    let mut a = lo;
+    while a < hi && sink.out.stop.is_none() {
+        let b = (a + CHUNK).min(hi);
+        let words = g.states.range(a * P::W, b * P::W)?;
+        for (i, w) in words.chunks_exact(P::W).enumerate() {
+            let s = P::load(w);
+            sink.cur = s;
+            sink.cur_id = (a + i) as u32;
+            sink.next.clear();
+            sink.next_fps.clear();
+            if P::successors(&s, false, &mut sink) == 0 && deadlock {
+                sink.stop(Stop::Safety(SafetyStop::Deadlock));
+            }
+            if std::mem::take(&mut sink.uncounted) && crate::generated::overflow_counts::<P>(&s) {
+                sink.out.gen_all += 1;
+            }
+            // TLC calls LiveCheck.addNextState for this source state before expanding the next
+            // state in the level, keeping each solution's action, source-state and tableau
+            // checks together (`LiveCheck.java:95,121,675`)
+            if sink.out.stop.is_none() {
+                let fp0 = if P::meta().view { state_fp(s.as_ref()) } else { nodes.fp::<P>(&s) };
+                if sink.next_fps.insert(fp0) {
+                    sink.next.push(s);
+                }
+                if let Some((base, code)) = first_next_state_atom_err::<P>(&s, lo == 0, &sink.next) {
+                    sink.stop(Stop::Atom { base, code });
+                }
+            }
+            if sink.out.stop.is_some() {
+                sink.out.queue = (hi - 1 - (a + i)) as u64 + sink.out.distinct;
+                break;
+            }
+        }
+        a = b;
+    }
+    Ok(sink.out)
 }
 
 /// Runs `f` over `lo..hi` on `threads` workers, each with its own state from `init`, in
@@ -356,6 +744,11 @@ struct Violation {
 }
 
 impl Violation {
+    /// PROPERTY `property`'s initial predicate is false on an initial state
+    fn initial(property: &'static str) -> Self {
+        Self { status: "property_violated", kind: "initial", property, lasso: None }
+    }
+
     fn json(&self) -> Value {
         let mut v = json!({"status": self.status, "kind": self.kind, "property": self.property});
         if let Some((stem, cycle)) = self.lasso {
@@ -421,10 +814,6 @@ impl Rec {
         self.eb.flush_if_full(mem)?;
         self.db.flush_if_full(mem)?;
         self.ch.flush_if_full(mem)
-    }
-
-    fn state_bit(&self, s: u32, atom: u32) -> Result<bool> {
-        Ok(self.sb.get(s as usize * self.sbw + atom as usize / 8)? >> (atom % 8) & 1 != 0)
     }
 
     fn finish(self, mem: &Mem) -> Result<Graph> {
@@ -520,32 +909,146 @@ fn step_path<P: Spec>(g: &Graph, property: &'static str, from: u32, to: StepTo<P
     }
 }
 
-/// Splits the state atom error `code` the initial states raised into one in a PROPERTY's
-/// initial predicate, which TLC raises while it computes the initial states, and one in any
-/// other atom, which it raises only once they are all computed
-pub(crate) fn init_atom_errors<P: Spec>(code: u64) -> (u64, u64) {
-    if P::meta().live.init.iter().any(|&(_, a)| u64::from(a) + 1 == code) {
-        (code, 0)
-    } else {
-        (0, code)
+/// The first check an initial state fails, as TLC's `DoInitFunctor` (ModelChecker.java) makes
+/// them: its tableaux' atoms as it adds the state to the liveness graph, its invariants, then
+/// each PROPERTY's initial predicate in turn, stopping at the first that is false or raises
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InitFailure {
+    /// The tableau atom whose state atom has this 1-based code raised an error, before the
+    /// invariants are checked; [`init_atom_error`] gives what TLC reports then
+    Found(u32),
+    /// The invariants fail, with this `invariants_hold` code
+    Invariant(u32),
+    /// The initial predicate whose state atom has this 1-based code raised an error
+    PropertyError(u32),
+    /// The initial predicate of `live.init[k]` is false
+    Property(usize),
+}
+
+impl InitFailure {
+    /// The first failure of an initial state whose `live_state(_, true, _)` gave `atom`, with
+    /// `bit` reading the atoms it set, and whose invariants `inv` checks, giving their
+    /// `invariants_hold` code; `inv` runs only where no tableau atom raised, as TLC checks the
+    /// invariants only then. The model evaluates the tableau atoms, then the initial
+    /// predicates in order, so each one before a predicate that raised has its bit
+    pub(crate) fn of<P: Spec>(atom: u32, inv: impl FnOnce() -> u32, bit: impl Fn(u32) -> bool) -> Option<Self> {
+        let at = P::meta().live.atom_at(atom, true, &bit);
+        if at == Some(AtomAt::Found) {
+            return Some(Self::Found(atom));
+        }
+        let inv = inv();
+        if inv != 0 {
+            return Some(Self::Invariant(inv));
+        }
+        for (k, &(_, a)) in P::meta().live.init.iter().enumerate() {
+            if at == Some(AtomAt::Initial) && atom == a + 1 {
+                return Some(Self::PropertyError(atom));
+            }
+            if !bit(a) {
+                return Some(Self::Property(k));
+            }
+        }
+        None
     }
+}
+
+/// A PROPERTY's initial predicate that fails on a state of Init the CONSTRAINT prunes
+pub(crate) struct PrunedInitProperty {
+    /// The state's index in `SpecMeta::init_pruned`
+    pub j: usize,
+    /// The predicate's index in `live.init`
+    pub k: usize,
+    /// The error evaluating it raised, where it raised one rather than being false
+    pub error: Option<Fault>,
+}
+
+/// The PROPERTY failure on a state of Init the CONSTRAINT prunes. The generator lists one only
+/// where it is the first failure TLC meets among all the initial states, so it comes before
+/// any check of the states the CONSTRAINT keeps
+pub(crate) fn pruned_init_property<P: Spec>(pruned: &[u32]) -> Option<PrunedInitProperty> {
+    pruned.iter().enumerate().find_map(|(j, &c)| match PrunedFail::parse::<P>(c) {
+        PrunedFail::Property { k, error } => Some(PrunedInitProperty { j, k, error }),
+        PrunedFail::Invariant(_) | PrunedFail::Truncated => None,
+    })
 }
 
 /// Stops the run where evaluating the liveness atom `code` names failed, `initial` where an
 /// initial state raised it. TLC reports that in a PROPERTY's initial predicate while computing
-/// the initial states (exit 75), and in any other atom with an exception of its own
+/// the initial states (exit 75), and in any other atom, as it adds a state to the liveness
+/// graph or checks a fairness condition, as its general error (exit 255)
 pub(crate) fn atom_error<P: Spec>(base: usize, code: u32, initial: bool) -> Result<()> {
     if code != 0 {
-        let name = P::meta().live.atom_names
-            .get(base + code as usize - 1)
-            .copied()
-            .unwrap_or("?");
+        let name = atom_name::<P>(base, code);
         let init_pred = P::meta().live.init.iter().any(|&(_, a)| base == 0 && u64::from(a) + 1 == u64::from(code));
         let on = if initial && init_pred { crate::generated::INIT_SUFFIX } else { "" };
         bail!("checker error: error evaluating liveness atom {name}{on}");
     }
 
     Ok(())
+}
+
+/// The name of the liveness atom `code` (1-based) names, past the first `base` atoms
+fn atom_name<P: Spec>(base: usize, code: u32) -> &'static str {
+    P::meta().live.atom_names.get(base + code as usize - 1).copied().unwrap_or("?")
+}
+
+/// Stops the run as TLC stops once the initial state `at` raised the error of tableau atom
+/// `atom` (1-based) as TLC added it to the liveness graph. TLC prints the error, then computes
+/// Init again to find the expression that raised it (`ModelChecker.modelCheck`), checking the
+/// invariants and initial predicates of each state as it comes and adding the states it had
+/// not yet found to the graph. A failed check there ends the replay, and the run stops on the
+/// atom's error (TLC's exit 255); an error there, as a later state's atom or initial predicate
+/// raises or as Init raises after its last state, is the run's error (TLC's exit 75). The
+/// initial predicates of `at` itself, which the model's `live::state` never reaches past the
+/// failed atom, are taken to hold
+pub(crate) fn init_atom_error<P: Spec>(init: &[P::St], at: &P::St, atom: u32) -> Result<()> {
+    let init_gen = P::meta().init_generated;
+    let exact_gen = init.len() as u64 == init_gen;
+    let at_fp = P::fingerprint(at);
+    let mut seen = std::collections::HashSet::new();
+    let mut past = false;
+    let mut bits = vec![0u64; P::meta().live.state_atoms.div_ceil(64).max(1)];
+    let nested = |code: u32| bail!("checker error: {}: error evaluating liveness atom {}", crate::generated::INIT_EVAL_ERROR, atom_name::<P>(0, code));
+    let record = |idx: Option<usize>, distinct: usize| {
+        let generated = match idx {
+            Some(i) if exact_gen => (i + 1) as u64,
+            _ => init_gen,
+        };
+        crate::progress::stopped_in_init(generated, distinct as u64);
+    };
+    for (idx, s) in init.iter().enumerate() {
+        let fp = P::fingerprint(s);
+        if !seen.insert(fp) {
+            continue;
+        }
+        if !past {
+            if fp == at_fp {
+                past = true;
+                if P::invariants_hold(s) != 0 {
+                    record(Some(idx), seen.len());
+                    return atom_error::<P>(0, atom, false);
+                }
+            }
+            continue;
+        }
+        bits.fill(0);
+        let e = P::live_state(s, true, &mut bits);
+        let bit = |a: u32| bits[a as usize / 64] >> (a % 64) & 1 == 1;
+        match InitFailure::of::<P>(e, || P::invariants_hold(s), bit) {
+            None => {}
+            Some(InitFailure::Found(a) | InitFailure::PropertyError(a)) => {
+                record(Some(idx), seen.len());
+                return nested(a);
+            }
+            Some(InitFailure::Invariant(_) | InitFailure::Property(_)) => {
+                record(Some(idx), seen.len());
+                return atom_error::<P>(0, atom, false);
+            }
+        }
+    }
+    record(None, seen.len());
+    init_eval_error::<P>()?;
+    atom_error::<P>(0, atom, false)
 }
 
 /// A temporal check one walked behavior violates: the check's index in the model's liveness
@@ -685,7 +1188,12 @@ fn search<P: Spec>(
         return Ok(reduced);
     }
 
-    let mut full = explore::<P>(Nodes::States, Checks::Temporal, inline, threads, text, deadlock, &mut Totals::default(), mem)?;
+    // the second search expands the states again, so nothing prints a second time
+    let was = crate::rt::mute(crate::rt::Mute::All);
+    crate::rt::set_level(0);
+    let full = explore::<P>(Nodes::States, Checks::Temporal, inline, threads, text, deadlock, &mut Totals::default(), mem);
+    crate::rt::mute(was);
+    let mut full = full?;
     for k in ["distinct", "generated_all", "generated_in_model", "depth", "widest_level"] {
         full[k] = reduced[k].clone();
     }
@@ -756,64 +1264,81 @@ fn explore<P: Spec>(
         start_spilling(&mut g, &mut index, mem)?;
     }
     let safety = checks != Checks::Temporal;
-    let (err, inv, aerr) = admit::<P>(&mut g, 0, threads, safety, sw)?;
-    // an invariant's failure comes before an atom's, as TLC checks invariants first, on the
-    // initial states CONSTRAINT prunes too
+    let ordered = safety && P::meta().runtime.is_some();
+    let got = admit::<P>(&mut g, 0, threads, safety, ordered, sw)?;
+    // the initial states count as distinct once their checks pass or a PROPERTY fails on one;
+    // a failed invariant or an error stops the run before
+    let distinct = g.states() as u64;
     if safety {
-        let pruned = init_pruned_inv::<P>();
-        let err = if pruned != 0 {
-            err | ERR_INVARIANT
-        } else {
-            err
-        };
-        check::<P>(err, first_failure(inv, pruned))?;
-    }
-    let (pred_err, atom_err) = init_atom_errors::<P>(u64::from(aerr));
-    atom_error::<P>(0, pred_err as u32, true)?;
-    tot.distinct = g.states() as u64;
-    // TLC checks a property's state-predicate conjuncts on the initial states before it
-    // explores any
-    for &s in g.init.iter().filter(|_| safety) {
-        for &(name, a) in P::meta().live.init {
-            if !g.state_bit(s, a)? {
-                let v = Violation {
-                    status: "property_violated",
-                    kind: "initial",
-                    property: name,
-                    lasso: None,
-                };
-                let mut out = report::<P>(tot, (g.states(), g.edges()), start, v.json(), None, mem);
-                // the failing state is the trace, as TLC prints it and dumps it
-                if let Some(text) = text {
-                    let words = g.states.range(s as usize * P::W, (s as usize + 1) * P::W)?;
-                    match render_initial_property::<P>(name, &P::load(&words)) {
-                        Ok(r) => {
-                            *text = Some(r.text);
-                            out["trace"] = r.json;
-                        }
-                        Err(e) => eprintln!("no counterexample trace: {e}"),
-                    }
-                }
-                return Ok(out);
-            }
+        // TLC adds each kept initial state to the liveness graph, evaluating its tableau's
+        // atoms, as Init finds it, so an error there stops before any later state's check. The
+        // generator judges the kept states' invariants and initial predicates against the
+        // pruned states' failures, and keeps only the kept states before the first one TLC
+        // meets (gen/src/main.rs `order_init_checks`), so every kept state here precedes the
+        // pruned failures listed
+        if let Some((s, InitFailure::Found(a))) = got.first {
+            // TLC replays Init after the atom error, adding every distinct state up to the
+            // end of Init or the first failure the replay meets; `init_atom_error` records
+            // TLC's totals where that replay stops
+            let words = g.states.range(s as usize * P::W, (s as usize + 1) * P::W)?;
+            init_atom_error::<P>(P::init(), &P::load(&words), a)?;
         }
-    }
-    for &c in P::meta().init_pruned.iter().filter(|_| safety) {
-        if let PrunedFail::Property { k, .. } = PrunedFail::parse::<P>(c) {
-            // the generator refuses a conjunct that is not a constant boolean here, so this one is false
-            let v = Violation {
-                status: "property_violated",
-                kind: "initial",
-                property: P::meta().live.init[k].0,
-                lasso: None,
-            };
-            return Ok(report::<P>(tot, (g.states(), g.edges()), start, v.json(), None, mem));
+        if let Some(p) = pruned_init_property::<P>(P::meta().init_pruned) {
+            if p.error.is_some() {
+                crate::progress::stopped_in_init(tot.gen_all, distinct);
+                atom_error::<P>(0, P::meta().live.init[p.k].1 + 1, true)?;
+            }
+            tot.distinct = distinct;
+            let name = P::meta().live.init[p.k].0;
+            let out = report::<P>(tot, (g.states(), g.edges()), start, Violation::initial(name).json(), None, mem);
+            return Ok(with_initial_trace::<P>(out, name, trace::Initial::Pruned(p.j), text));
+        }
+        // a pruned state's failed invariant is weighed with the kept states' as the safety
+        // search weighs them; the generator lists none where TLC meets a kept state's failed
+        // PROPERTY first
+        let pruned = init_pruned_inv::<P>();
+        if pruned != 0 {
+            let code = first_failure(got.inv, pruned);
+            if matches!(InvFailure::parse::<P>(code), Ok(InvFailure::EvalError(_))) {
+                crate::progress::stopped_in_init(tot.gen_all, distinct);
+            }
+            check::<P>(got.err | ERR_INVARIANT, code)?;
+        }
+        let stop_at = |s: u32| {
+            let d = u64::from(s) + 1;
+            let gen_count = if distinct == tot.gen_all { d } else { tot.gen_all };
+            crate::progress::stopped_in_init(gen_count, d);
+        };
+        match got.first {
+            // handled above
+            None | Some((_, InitFailure::Found(_))) => {}
+            Some((s, InitFailure::Invariant(c))) => {
+                if matches!(InvFailure::parse::<P>(c), Ok(InvFailure::EvalError(_))) {
+                    stop_at(s);
+                }
+                check::<P>(ERR_INVARIANT, c)?;
+            }
+            Some((s, InitFailure::PropertyError(a))) => {
+                stop_at(s);
+                atom_error::<P>(0, a, true)?;
+            }
+            Some((s, InitFailure::Property(k))) => {
+                tot.distinct = distinct;
+                let name = P::meta().live.init[k].0;
+                let out = report::<P>(tot, (g.states(), g.edges()), start, Violation::initial(name).json(), None, mem);
+                let words = g.states.range(s as usize * P::W, (s as usize + 1) * P::W)?;
+                return Ok(with_initial_trace::<P>(out, name, trace::Initial::Kept(&P::load(&words)), text));
+            }
         }
     }
     // where TLC stops computing the initial states, once their invariants and properties are
     // checked, before it evaluates any other atom on them
+    tot.distinct = distinct;
     init_error::<P>()?;
-    atom_error::<P>(0, atom_err as u32, true)?;
+    atom_error::<P>(0, got.atom, false)?;
+    // the first state with an atom TLC evaluates only as it expands the state that raised an
+    // error, which stops the run at that state's expansion unless a failure comes first
+    let mut src_err = got.src;
 
     // the last chunk's bytes per state, which sizes the next level's and, once spilled, its
     // chunks
@@ -821,7 +1346,10 @@ fn explore<P: Spec>(
     let mut lo = 0;
     while lo < g.states() {
         let hi = g.states();
+        // the state of this level, if any, whose expansion raises an error in an atom
+        let src_here = src_err.filter(|&(id, _)| (id as usize) < hi);
         tot.depth += 1;
+        crate::rt::set_level(tot.depth);
         tot.widest = tot.widest.max((hi - lo) as u64);
         crate::progress::level(tot.depth, tot.gen_all, tot.distinct, (hi - lo) as u64);
         // in memory, the level would take about its width times the last chunk's bytes per
@@ -830,43 +1358,91 @@ fn explore<P: Spec>(
             start_spilling(&mut g, &mut index, mem)?;
         }
 
+        // the counts before the level, to which a level that stops adds those up to the stop
+        let (gen_all0, gen_in0) = (tot.gen_all, tot.gen_in);
         let mut err = 0;
         let mut pruned = 0;
         let mut action = None;
+        let mut halt = None;
         let mut atom_err = 0;
+        let mut ordered_atom = None;
         let mut succ_err = 0;
         let (mut ierr, mut iinv, mut iaerr) = (0, 0, 0);
         let mut a = lo;
         while a < hi {
             // a spilled level goes a chunk at a time, of about a fifth of the budget
             let b = if mem.spilling() { (a + (budget / 5 / per_state.max(64)).max(16)).min(hi) } else { hi };
-            let parts = {
+            let checked = Mutex::new(FpSet::default());
+            let mut parts = {
                 let words = g.states.range(a * P::W, b * P::W)?;
                 let known = &index;
+                let checked = &checked;
                 par_range(
                     0,
                     b - a,
-                    threads,
+                    if ordered { 1 } else { threads },
                     Expansion::<P::St>::new,
                     |out, i| {
                         let s = P::load(&words[i * P::W..(i + 1) * P::W]);
                         let id = (a + i) as u32;
                         let first = out.fps.len();
+                        if ordered && crate::rt::halted() {
+                            out.runs.push((id, first, 0));
+                            return;
+                        }
                         let mut sink = EdgeSink::<P> {
                             nodes,
                             safety,
+                            ordered,
                             cur: s,
                             cur_id: id,
                             known,
+                            checked,
+                            ordered_fresh: Vec::new(),
+                            ordered_next: Vec::new(),
+                            ordered_next_fps: FpSet::default(),
                             out,
                             ew,
                             dw,
                             hashes,
+                            uncounted: false,
                         };
                         // the stuttering step, which every behavior may take
                         sink.push(&s, false);
                         if P::successors(&s, inline, &mut sink) == 0 && deadlock {
-                            sink.out.err |= ERR_DEADLOCK;
+                            sink.fail(ERR_DEADLOCK);
+                        }
+                        if sink.uncounted && crate::generated::overflow_counts::<P>(&s) {
+                            sink.out.gen_all += 1;
+                        }
+                        // in an ordered search, finish this source state's atom checks before
+                        // moving on to the next source state in the level, keeping each
+                        // solution's action, source-state and tableau checks together
+                        if ordered && !crate::rt::halted() {
+                            let mut fresh_found = false;
+                            if sink.out.atom_err == 0 && src_here.is_none() && !sink.ordered_fresh.is_empty() {
+                                let mut sbits = vec![0u64; sw];
+                                for t in &sink.ordered_fresh {
+                                    sbits.fill(0);
+                                    let e = P::live_state(t, false, &mut sbits);
+                                    let bit = |a: u32| sbits[a as usize / 64] >> (a % 64) & 1 == 1;
+                                    if P::meta().live.atom_at(e, false, bit) == Some(AtomAt::Found) {
+                                        fresh_found = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if sink.out.atom_err != 0 || sink.out.succ_err != 0 || src_here.is_some() || fresh_found {
+                                let fp0 = if P::meta().view { state_fp(s.as_ref()) } else { nodes.fp::<P>(&s) };
+                                if sink.ordered_next_fps.insert(fp0) {
+                                    sink.ordered_next.push(s);
+                                }
+                                if let Some(err) = first_next_state_atom_err::<P>(&s, lo == 0, &sink.ordered_next) {
+                                    sink.out.ordered_atom = Some(err);
+                                    crate::rt::halt();
+                                    sink.out.halt = Some(Halt { src: id, new: false });
+                                }
+                            }
                         }
 
                         let n = out.fps.len() - first;
@@ -882,15 +1458,22 @@ fn explore<P: Spec>(
                 start_spilling(&mut g, &mut index, mem)?;
             }
 
+            for (_, p) in &mut parts {
+                if let Some(e) = p.io.take() {
+                    return Err(e);
+                }
+            }
             for (_, p) in &parts {
                 err |= p.err;
                 pruned = first_failure(pruned, p.inv);
                 tot.gen_all += p.gen_all;
                 tot.gen_in += p.gen_in;
                 action = action.or(p.action);
+                halt = halt.or(p.halt);
                 if atom_err == 0 {
                     atom_err = p.atom_err;
                 }
+                ordered_atom = ordered_atom.or(p.ordered_atom);
                 if succ_err == 0 {
                     succ_err = p.succ_err;
                 }
@@ -982,26 +1565,73 @@ fn explore<P: Spec>(
                 }
             }
 
-            let (e, i, x) = admit::<P>(&mut g, from, threads, safety, sw)?;
-            ierr |= e;
-            iinv = first_failure(iinv, i);
+            // an ordered search checked the new states' invariants as it met them
+            let got = admit::<P>(&mut g, from, threads, safety && !ordered, false, sw)?;
+            ierr |= got.err;
+            iinv = first_failure(iinv, got.inv);
             if iaerr == 0 {
-                iaerr = x;
+                iaerr = got.atom;
             }
+            src_err = src_err.or(got.src);
             if mem.spilling() {
                 g.flush_if_full(mem)?;
             }
             a = b;
         }
 
-        if safety {
+        tot.distinct = g.states() as u64;
+        let mut action_stop = None;
+        let mut action_depth = None;
+        if safety && !ordered && (err | ierr != 0 || action.is_some() || atom_err != 0 || iaerr != 0 || succ_err != 0 || src_here.is_some()) {
+            // TLC stops at the first failure it meets, in the order one worker generates the
+            // level, finishing each source state's temporal graph checks before expanding the
+            // next source state, and counts the states up to it
+            let r = replay_level::<P>(&g, nodes, lo, hi, deadlock)?;
+            tot.gen_all = gen_all0 + r.gen_all;
+            tot.gen_in = gen_in0 + r.gen_in;
+            tot.distinct = (hi as u64) + r.distinct;
+            let depth = tot.depth + u64::from(r.distinct > 0);
+            let at = crate::progress::Stop {
+                start: (tot.depth, gen_all0, hi as u64),
+                depth,
+                generated: tot.gen_all,
+                distinct: tot.distinct,
+                queue: r.queue - u64::from(r.stop_new),
+            };
+            match r.stop {
+                Some(Stop::Safety(stop)) => {
+                    crate::progress::stopped(Some(at));
+                    stop.check::<P>(err | ierr, first_failure(iinv, pruned))?
+                }
+                Some(Stop::Action(f, from, to)) => {
+                    action_depth = Some(depth);
+                    crate::progress::stopped(Some(at));
+                    action_stop = crate::progress::last_level();
+                    action = Some((f, from, to));
+                }
+                Some(Stop::Atom { base, code }) => {
+                    crate::progress::stopped(Some(at));
+                    atom_error::<P>(base, code, false)?;
+                }
+                None => bail!("checker error: the level at depth {} failed where its replay in order did not", tot.depth),
+            }
+        } else if safety {
+            // an ordered search halted at its first failure, the level's only one, having
+            // counted up to it: TLC's totals there, recorded before any failure stops the run
+            if let Some(h) = halt {
+                let at = h.at(tot.depth, gen_all0, hi, tot);
+                crate::progress::stopped(Some(at));
+                if action.is_some() {
+                    action_depth = Some(at.depth);
+                    action_stop = crate::progress::last_level();
+                }
+            }
             check::<P>(err | ierr, first_failure(iinv, pruned))?;
         } else {
             // an error generating a successor (an overflow, say) leaves the graph without a
             // step; the invariants' verdicts and deadlock are the search by orbits'
             check::<P>(err & !ERR_DEADLOCK, 0)?;
         }
-        tot.distinct = g.states() as u64;
         // TLC checks a [][A]_v conjunct on each transition as it generates it, before it
         // evaluates any liveness predicate on the states reached
         match action.filter(|_| safety) {
@@ -1013,7 +1643,13 @@ fn explore<P: Spec>(
                     property,
                     lasso: None,
                 };
-                let mut out = report::<P>(tot, (g.states(), g.edges()), start, v.json(), None, mem);
+                // keep `tot.depth` at the expanded level for `run_counted`'s caller (`explore`),
+                // while reporting TLC's state-graph depth at the stop
+                let reported = Totals { depth: action_depth.unwrap_or(tot.depth), ..*tot };
+                let mut out = report::<P>(&reported, (g.states(), g.edges()), start, v.json(), None, mem);
+                if let Some(at) = action_stop {
+                    out["stopped_bfs"] = at;
+                }
                 if let Some(text) = text {
                     // the trace goes to stderr as TLC prints it and into the JSON
                     let g = g.finish(mem)?;
@@ -1047,14 +1683,18 @@ fn explore<P: Spec>(
                         return atom_error::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1, false).map(|()| unreachable!("a nonzero code is an error"));
                     }
                 };
+                let reported = Totals { depth: action_depth.unwrap_or(tot.depth), ..*tot };
                 let mut out = report::<P>(
-                    tot,
+                    &reported,
                     counts,
                     start,
                     json!({"status": "property_error", "kind": "action", "property": property, "raised": raised}),
                     None,
                     mem,
                 );
+                if let Some(at) = action_stop {
+                    out["stopped_bfs"] = at;
+                }
                 out["violation"] = json!({"kind": "action property error", "name": property});
                 if let Some(text) = text {
                     let mut head = format!("Error: Evaluating action property {property} failed.");
@@ -1073,7 +1713,15 @@ fn explore<P: Spec>(
             }
             None => {}
         }
+        if let Some((base, code)) = ordered_atom {
+            atom_error::<P>(base, code, false)?;
+        }
         atom_error::<P>(P::meta().live.state_atoms, atom_err, false)?;
+        // a search for the temporal checks alone keeps no order within the level; an ordered
+        // one stopped at the state's expansion already
+        if let Some((_, e)) = src_here.filter(|_| !safety) {
+            atom_error::<P>(0, e, false)?;
+        }
         atom_error::<P>(0, iaerr, false)?;
         // TLC tests the tableau on a level's successors after it evaluates the atoms of the
         // states it expands
@@ -1178,6 +1826,22 @@ fn explore<P: Spec>(
         Some(Checked { search_s, check_s: t_live.elapsed().as_secs_f64(), product_nodes, workers }),
         mem,
     ))
+}
+
+/// `out`, the report of a run stopped where PROPERTY `name`'s initial predicate is false on
+/// `state`, with that state as its trace, as TLC prints it and dumps it
+fn with_initial_trace<P: Spec>(mut out: Value, name: &str, state: trace::Initial<'_, P::St>, text: Option<&mut Option<String>>) -> Value {
+    if let Some(text) = text {
+        match render_initial_property::<P>(name, state) {
+            Ok(r) => {
+                *text = Some(r.text);
+                out["trace"] = r.json;
+            }
+            Err(e) => eprintln!("no counterexample trace: {e}"),
+        }
+    }
+
+    out
 }
 
 /// Concrete `(node, state)` pairs a VIEW replay fixpoint explores before refusing
@@ -1360,53 +2024,98 @@ fn check_view_stem_replay<P: Spec>(
     Ok(entries)
 }
 
-/// Checks the invariants of states `from..`, unless `safety` is unset, and records their state
-/// atoms; returns the error bits and the first failed invariant's code, as the safety driver's
-/// sink would, and the first state atom whose evaluation failed (1-based), which the caller
-/// reports in TLC's order
-fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, sw: usize) -> Result<(u64, u32, u32)> {
+/// Checks the invariants of the states from `from` on, unless `safety` is unset, and evaluates
+/// their state atoms. Returns the error bits and the lowest failed invariant's code, as the
+/// safety driver's sink would, the first tableau atom whose evaluation failed (1-based), the
+/// first state with an atom TLC evaluates only as it expands the state that failed, and, for
+/// the initial states, the first that fails a check and how, in TLC's order. An `ordered`
+/// search checks them one at a time in id order and halts at the first failure, as TLC stops
+/// at the first initial state that fails, evaluating none after it
+fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, ordered: bool, sw: usize) -> Result<Admitted> {
     let n = g.states();
+    let initial = from == 0 && safety;
     let parts = {
         let words = g.states.range(from * P::W, n * P::W)?;
         par_range(
             0,
             n - from,
-            threads,
-            || (Vec::<u64>::new(), 0u64, 0u32, 0u32),
-            |(bits, err, inv, aerr), i| {
+            if ordered { 1 } else { threads },
+            || (Vec::<u64>::new(), 0u64, 0u32, 0u32, None, None),
+            |(bits, err, inv, aerr, first, src), i| {
                 let s = P::load(&words[i * P::W..(i + 1) * P::W]);
-                // a search for the temporal checks alone evaluates no invariant, and no atom only
-                // an initial-state conjunct reads, which could fail on a state the search by
-                // orbits never kept
-                let c = if safety { P::invariants_hold(&s) } else { 0 };
+                let at = bits.len();
+                bits.resize(at + sw, 0);
+                // only the first call admits the initial states; a search for the temporal
+                // checks alone evaluates no atom only an initial-state conjunct reads, which
+                // could fail on a state the search by orbits never kept
+                let e = P::live_state(&s, initial, &mut bits[at..]);
+                let bit = |a: u32| bits[at + a as usize / 64] >> (a % 64) & 1 == 1;
+                let when = P::meta().live.atom_at(e, initial, bit);
+                // TLC adds a new initial state to the liveness graph, evaluating its tableaux'
+                // atoms, before it checks the state's invariants; a search for the temporal
+                // checks alone evaluates no invariant
+                let found = initial && when == Some(AtomAt::Found);
+                let c = if safety && !found && !(ordered && crate::rt::halted()) { P::invariants_hold(&s) } else { 0 };
                 if c != 0 {
                     *err |= ERR_INVARIANT;
                     *inv = first_failure(*inv, c);
+                    if ordered {
+                        crate::rt::halt();
+                    }
                 }
-
-                let at = bits.len();
-                bits.resize(at + sw, 0);
-                // only the first call admits the initial states
-                let e = P::live_state(&s, from == 0 && safety, &mut bits[at..]);
-                if e != 0 && *aerr == 0 {
-                    *aerr = e;
+                match when {
+                    // TLC meets it only as it expands the state, once the states before it
+                    // and the state's own successors are checked
+                    Some(AtomAt::Expanded) if src.is_none() => *src = Some(((from + i) as u32, e)),
+                    Some(AtomAt::Found) if !initial && *aerr == 0 => *aerr = e,
+                    _ => {}
+                }
+                // TLC checks an initial state's properties right after its invariants, and
+                // stops at the first that fails before it checks the next state
+                if initial && first.is_none() {
+                    let bit = |a: u32| bits[at + a as usize / 64] >> (a % 64) & 1 == 1;
+                    if let Some(f) = InitFailure::of::<P>(e, || c, bit) {
+                        *first = Some(((from + i) as u32, f));
+                        if ordered {
+                            crate::rt::halt();
+                        }
+                    }
                 }
             },
         )
     };
-    let (mut err, mut inv, mut aerr) = (0, 0, 0);
-    for (_, (bits, e, i, a)) in parts {
+    let mut out = Admitted { err: 0, inv: 0, atom: 0, src: None, first: None };
+    for (_, (bits, e, i, a, f, src)) in parts {
         for s in bits.chunks_exact(sw) {
             pack(s, g.sbw, &mut g.sb);
         }
-        err |= e;
-        inv = first_failure(inv, i);
-        if aerr == 0 {
-            aerr = a;
+        out.err |= e;
+        out.inv = first_failure(out.inv, i);
+        if out.atom == 0 {
+            out.atom = a;
         }
+        if out.first.is_none() {
+            out.first = f;
+        }
+        out.src = out.src.or(src);
     }
 
-    Ok((err, inv, aerr))
+    Ok(out)
+}
+
+/// What [`admit`] found on the states it admitted
+struct Admitted {
+    /// The safety driver's error bits
+    err: u64,
+    /// The lowest failed invariant's code, or 0
+    inv: u32,
+    /// The first tableau atom whose evaluation failed (1-based), or 0
+    atom: u32,
+    /// The first state, by id, with an atom TLC evaluates only as it expands the state whose
+    /// evaluation failed, and that atom's 1-based code
+    src: Option<(u32, u32)>,
+    /// For the initial states, the first that fails a check, by id, and its first failure
+    first: Option<(u32, InitFailure)>,
 }
 
 /// How the checks over the graph ran
@@ -1457,7 +2166,7 @@ mod tests {
 
     use super::*;
     use crate::generated::{
-        live_action_order, live_anglestutter, live_counter, live_counter_action, live_counter_init, live_eachdone, live_ewd998_atd, live_idle, live_loop, live_review_enabled, live_review_mixed, live_stayslow, live_strong, live_strong_only, live_term, live_unfair, live_weak,
+        live_action_order, live_anglestutter, live_counter, live_counter_action, live_counter_init, live_eachdone, live_ewd998_atd, live_idle, live_loop, live_pure_order, live_review_enabled, live_review_mixed, live_stayslow, live_strong, live_strong_only, live_term, live_unfair, live_weak,
         pruned_seq_guard_elem, pruned_seq_guard_fold, pruned_seq_guard_fork, pruned_seq_prop,
     };
     use crate::trace::tests::{TlcLoop, canon, tlc_lasso};
@@ -1586,6 +2295,14 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_step_comes_before_a_later_successors_error() {
+        // TLC meets First's step, which violates Prop, before Bad divides by zero; spilled,
+        // the pass agrees (`spilled_pass_matches_the_pass_in_memory`)
+        let out = quiet::<live_pure_order::Params>(&in_memory()).unwrap();
+        assert_eq!((out["status"].as_str(), out["property"].as_str()), (Some("property_violated"), Some("Prop")), "{out}");
+    }
+
+    #[test]
     fn spilled_pass_matches_the_pass_in_memory() {
         // weak and strong fairness, properties that hold and ones that fail on a cycle, on a
         // step or at an initial state
@@ -1599,6 +2316,7 @@ mod tests {
             same_spilled::<live_counter_action::Params>(),
             same_spilled::<live_counter_init::Params>(),
             same_spilled::<live_action_order::Params>(),
+            same_spilled::<live_pure_order::Params>(),
             same_spilled::<live_ewd998_atd::Params>(),
             same_spilled::<live_weak::Params>(),
             same_spilled::<live_unfair::Params>(),

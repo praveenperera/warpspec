@@ -19,7 +19,9 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use warpspec_cuda::live::LiveKernels;
-use warpspec_cuda::search::{Options, SearchError, Searched, SpillConfig};
+use warpspec_cuda::search::{
+    ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Options, SearchError, Searched, SpillConfig,
+};
 use warpspec_cuda::sim::{CHUNK, Options as SimOptions, Simulator};
 use warpspec_cuda::trace::Tracer;
 use warpspec_cuda::{CompileError, Model, ModelMeta, Program};
@@ -142,6 +144,30 @@ impl Found {
         }
         Ok((verdict, notes))
     }
+}
+
+/// Whether a GPU level stop `err` can hold multiple failures whose TLC order the GPU cannot
+/// decide (a deadlock beside an invariant/overflow, or an invariant failure when multiple
+/// invariants are configured and the GPU only records the lowest failing code)
+pub(crate) fn ambiguous_gpu_stop(meta: &ModelMeta, err: u64) -> bool {
+    let multi_kind = (err & ERR_DEADLOCK != 0) && (err & (ERR_INVARIANT | ERR_ENCODING) != 0);
+    let multi_inv = (err & ERR_INVARIANT != 0) && meta.invariant_names.len() > 1;
+    multi_kind || multi_inv
+}
+
+/// Every failure the GPU's failing level could settle to on the CPU in TLC's order
+pub(crate) fn level_verdicts(meta: &ModelMeta, stderr: &str, err: u64) -> Vec<Verdict> {
+    let mut out = level_failures(stderr);
+    if err & ERR_INVARIANT != 0 && meta.invariant_names.len() > 1 {
+        for name in &meta.invariant_names {
+            out.push(Verdict::Violated {
+                property: name.clone(),
+            });
+            out.push(Verdict::Error(EvalError::Invariant(name.clone())));
+            out.push(Verdict::Error(EvalError::InitInvariant(name.clone())));
+        }
+    }
+    out
 }
 
 /// Whether the CPU runner's verdict `cpu` is the failure `gpu` the search reported: the same,
@@ -671,6 +697,7 @@ fn search(
     }
     report.runner_log = parsed.log;
     report.runner = parsed.raw.or(ran.stopped);
+    report.init_generated = parsed.init_generated;
     let violation = matches!(
         parsed.verdict,
         Verdict::Violated { .. }
@@ -691,22 +718,30 @@ fn search(
         parsed.verdict,
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { .. }))
     );
-    if !violation || !opts.traces(overflow) {
+    let ambiguous = ran
+        .stop
+        .as_ref()
+        .is_some_and(|stop| ambiguous_gpu_stop(&model.meta, stop.err));
+    if !violation || (!opts.traces(overflow) && !ambiguous) {
         report.level_overflow = level_overflow;
         return Ok(Ok(Stage::Done(parsed.verdict)));
     }
     let mut verdict = parsed.verdict;
+    let stop_err = ran.stop.as_ref().map_or(0, |s| s.err);
     let to_cpu_trace = |verdict: Verdict| {
         Stage::Then(
             Backend::Cpu,
             Some(Found {
                 gpu: Gpu::Cuda,
-                level: level_failures(&ran.stderr),
+                level: level_verdicts(&model.meta, &ran.stderr, stop_err),
                 verdict,
                 replay: None,
             }),
         )
     };
+    if ambiguous {
+        return Ok(Ok(to_cpu_trace(verdict)));
+    }
     let failure = ran
         .stop
         .as_ref()
@@ -961,7 +996,7 @@ impl Ran {
         let secs = s.seconds.max(1e-9);
         let summary = json!({
             "spec": meta.name, "mode": "gpu", "generated_model": true,
-            "state_bytes": meta.words * 8, "init": meta.init_states(), "distinct": t.distinct,
+            "state_bytes": meta.words * 8, "init": meta.init_states(), "init_generated": meta.init_generated, "distinct": t.distinct,
             "generated_all": t.gen_all, "generated_in_model": t.gen_in,
             "depth": t.depth, "widest_level": t.widest, "seconds": s.seconds,
             "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,

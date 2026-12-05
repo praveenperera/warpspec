@@ -52,6 +52,12 @@ pub struct GenFlags {
     pub skip_liveness: bool,
     /// Keep every initial state, not one per VIEW (`--all-init`), as `warpspec conform` does
     pub all_init: bool,
+    /// Walk Next's conjuncts as actions once every variable is assigned
+    /// (`--no-assigned-shortcut`), as TLC does under -nowarning
+    pub no_assigned_shortcut: bool,
+    /// Keep every initial state's failure (`--continue`), for a search that goes on past a
+    /// failed invariant, rather than only TLC's first
+    pub continue_search: bool,
 }
 
 /// What one generator run does with the effects of evaluating the constants: TLC's prints, the
@@ -232,6 +238,10 @@ pub struct Generated {
     /// older than them
     #[serde(default)]
     pub sites: Vec<crate::widen::Site>,
+    /// The SPECIFICATION has no `[][Next]_v` (the `no-next-action` line), so any error the
+    /// search raises computing a successor is TLC's TLC_STATES_AND_NO_NEXT_ACTION
+    #[serde(default)]
+    pub no_next_action: bool,
     /// Time the generator took; zero for a recorded generation
     #[serde(skip)]
     pub seconds: f64,
@@ -613,6 +623,12 @@ fn run(
     if flags.all_init {
         cmd.arg("--all-init");
     }
+    if flags.no_assigned_shortcut {
+        cmd.arg("--no-assigned-shortcut");
+    }
+    if flags.continue_search {
+        cmd.arg("--continue");
+    }
     let record = match effects {
         EffectMode::Perform => None,
         EffectMode::Record(r) => {
@@ -728,6 +744,7 @@ fn run(
         .map(crate::widen::Site::parse)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| Stop::new(StopKind::Generation, e))?;
+    let no_next_action = text.lines().any(|l| l == "no-next-action");
     Ok(Generated {
         digest: hex(&Sha256::digest(&source)),
         notes,
@@ -739,6 +756,7 @@ fn run(
         actions,
         under_symmetry,
         sites,
+        no_next_action,
         seconds,
         io_record: record.filter(|r| r.is_file()).map(Path::to_path_buf),
     })
@@ -1024,8 +1042,14 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {:?} {} {} {}",
-            flags.ints, flags.seq_words, flags.seq_cap_room, flags.skip_liveness, flags.all_init
+            "{:?} {:?} {} {} {} {} {}",
+            flags.ints,
+            flags.seq_words,
+            flags.seq_cap_room,
+            flags.skip_liveness,
+            flags.all_init,
+            flags.no_assigned_shortcut,
+            flags.continue_search
         )
         .as_bytes(),
     );

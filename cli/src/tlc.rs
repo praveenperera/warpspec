@@ -36,6 +36,9 @@ use crate::trace_dump::{ModuleName, TraceDump, TraceFormat, TraceOutput};
 const CODE_BAD_COMMAND_LINE: u16 = 1102;
 /// TLC's code for a message with no code of its own (`EC.GENERAL`)
 const CODE_GENERAL: u16 = 1000;
+/// TLC's code for a successor that leaves a variable unassigned
+/// (`EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_NEXT`)
+const CODE_INCOMPLETE: u16 = 2109;
 /// TLC's code for a numeral outside its integers (`EC.TLC_NUMBER_TOO_BIG`)
 const CODE_NUMBER_TOO_BIG: u16 = 2265;
 /// TLC's code for a cfg it cannot read (`EC.CFG_ERROR_READING_FILE`)
@@ -75,7 +78,8 @@ Options:
   -recover DIR        resume the search a checkpoint in DIR saved
   -metadir DIR        where -checkpoint saves [default: SPEC's directory/states/TIME]
   -tool               frame each message for tools, as TLC's -tool does
-  -nowarning          print no warnings
+  -nowarning          print no warnings, and, as TLC then does, walk the conjuncts of Next
+                      left once every variable is assigned as actions, not as Booleans
   -coverage MIN       report each action's coverage once the search ends (warpspec reports
                       it once, not every MIN minutes)
   -dump FILE          write every distinct state to FILE (.dump added)
@@ -689,6 +693,9 @@ impl Invocation {
                 ints: Ints::Tlc,
                 libs: self.libs.clone(),
                 lib_first: self.lib_first.clone(),
+                // TLC takes its shortcut through assigned conjuncts only where it warns
+                no_assigned_shortcut: self.no_warning,
+                continue_search: self.continue_search,
                 ..GenFlags::default()
             },
             dfid: self.dfid,
@@ -826,17 +833,31 @@ pub struct Live {
     pub init: bool,
 }
 
-/// TLC's message that the initial states are computed
-fn init_done(init: u64, at: SystemTime) -> Msg {
-    Msg::new(
-        2190,
-        Class::Info,
-        format!(
-            "Finished computing initial states: {init} distinct state{} generated at {}.",
-            if init == 1 { "" } else { "s" },
-            timestamp(at, ' ')
-        ),
-    )
+/// TLC's message that the initial states are computed: 2190 when every generated state is
+/// distinct, 2191 when duplicates or a CONSTRAINT/VIEW/SYMMETRY left fewer distinct
+fn init_done(init: u64, init_generated: Option<u64>, at: SystemTime) -> Msg {
+    let generated = init_generated.unwrap_or(init);
+    if generated != init {
+        Msg::new(
+            2191,
+            Class::Info,
+            format!(
+                "Finished computing initial states: {generated} state{} generated, with {init} of them distinct at {}.",
+                if generated == 1 { "" } else { "s" },
+                timestamp(at, ' ')
+            ),
+        )
+    } else {
+        Msg::new(
+            2190,
+            Class::Info,
+            format!(
+                "Finished computing initial states: {init} distinct state{} generated at {}.",
+                if init == 1 { "" } else { "s" },
+                timestamp(at, ' ')
+            ),
+        )
+    }
 }
 
 /// TLC's message that a depth-first search computed its initial states, which TLC prints
@@ -875,8 +896,15 @@ impl progress::Render for Progress {
             live.prints = header.prints.len();
         }
         match (live.init, snap) {
-            (false, progress::Snapshot::Bfs { init: Some(n), .. }) => {
-                out.push(init_done(*n, SystemTime::now()));
+            (
+                false,
+                progress::Snapshot::Bfs {
+                    init: Some(n),
+                    init_generated,
+                    ..
+                },
+            ) => {
+                out.push(init_done(*n, *init_generated, SystemTime::now()));
                 live.init = true;
             }
             (false, progress::Snapshot::Dfid { init: Some(n), .. }) => {
@@ -1274,10 +1302,12 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         }
     }
     let now = timestamp(clock.finished, ' ');
-    // TLC checks the ASSUMEs before it computes any state
+    // TLC checks the ASSUMEs, and sets up the liveness checks, before it computes any state
     let searched = !matches!(
         verdict,
-        Verdict::Stopped(_) | Verdict::Built | Verdict::Error(EvalError::Assumption(_))
+        Verdict::Stopped(_)
+            | Verdict::Built
+            | Verdict::Error(EvalError::Assumption(_) | EvalError::LivenessSetup(_))
     );
     let dfid = draft.mode == Mode::Dfid;
     // TLC stops inside Init on a PROPERTY an initial state breaks, as on such an INVARIANT,
@@ -1306,11 +1336,10 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 found_failure(out, f, dfid, report.overflow_cause(), &draft.notes);
             }
         }
-        if let (false, Some(init)) = (
-            live.init,
-            closing(verdict, draft, searched).and_then(|s| s.init),
-        ) {
-            out.push(init_done(init, clock.finished));
+        if let (false, Some(s)) = (live.init, closing(verdict, draft, searched))
+            && let Some(init) = s.init
+        {
+            out.push(init_done(init, s.init_generated, clock.finished));
         }
     }
     // the states of a trace the ALIAS could not rewrite print as they are; a condition on
@@ -1470,7 +1499,11 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 s.generated, s.distinct
             ),
         ));
-    } else if let Some(s) = closing(verdict, draft, searched) {
+    } else if let Some(s) = closing(verdict, draft, searched)
+        // with no next-state action TLC stops on the first state it would expand, before its
+        // search counts one
+        && !matches!(verdict, Verdict::Error(EvalError::NoNextAction))
+    {
         if inv.tool {
             // TLC's final report counts its rates over the whole run
             let minutes = clock
@@ -1553,6 +1586,12 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBf
     if matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "initial") {
         return None;
     }
+    // an action-property stop ends BFS mid-level with states still left on the queue
+    if matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "action")
+        && let Some(stopped) = draft.stopped_bfs
+    {
+        return Some(stopped);
+    }
     match verdict.stats() {
         Some(s) => Some(StoppedBfs {
             depth: s.depth,
@@ -1560,6 +1599,7 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBf
             distinct: s.distinct,
             queue: 0,
             init: Some(s.search.init),
+            init_generated: draft.init_generated,
         }),
         None if searched && draft.mode == Mode::Exhaustive => draft.stopped_bfs,
         None => None,
@@ -1840,8 +1880,24 @@ fn failure(
                     2113,
                     format!("Evaluating action property {property} failed."),
                 ),
-                // TLC raises these while it computes a state, as a general error
-                EvalError::EncodingOverflow(OverflowSite::Next { .. })
+                // TLC's EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_NEXT
+                EvalError::Incomplete { .. } => {
+                    let text = report::describe(v);
+                    error(
+                        CODE_INCOMPLETE,
+                        text.strip_prefix("Error: ").unwrap_or(&text).to_string(),
+                    )
+                }
+                EvalError::NoNextAction => error(
+                    2115,
+                    "No next state actions defined to generate successor states from.".into(),
+                ),
+                // TLC raises these while it computes a state, or sets up the liveness checks,
+                // as a general error
+                EvalError::LivenessSetup(_)
+                | EvalError::LivenessAtom(_)
+                | EvalError::Composed { .. }
+                | EvalError::EncodingOverflow(OverflowSite::Next { .. })
                 | EvalError::Next { .. }
                 | EvalError::Init(_)
                 | EvalError::InitInvariant(_)
@@ -1855,14 +1911,19 @@ fn failure(
                 msg.text.push_str(&format!("\nhint: {h}"));
             }
             out.push(msg);
-            if !steps.is_empty() {
+            // TLC prints no behavior trace when evaluating an invariant or property fails
+            // on an initial state
+            if !steps.is_empty() && !matches!(e, EvalError::InitInvariant(_)) {
                 out.push(behavior());
             }
         }
         other => out.push(error(CODE_GENERAL, report::describe(other))),
     }
-    // the initial state of an invariant violated there is in its message
-    if matches!(v, Verdict::Violated { .. }) && steps.len() == 1 {
+    // the initial state of an invariant violated there is in its message, and an initial
+    // invariant evaluation error prints no behavior trace in TLC
+    if (matches!(v, Verdict::Violated { .. }) && steps.len() == 1)
+        || matches!(v, Verdict::Error(EvalError::InitInvariant(_)))
+    {
         return;
     }
     for step in steps {

@@ -482,6 +482,41 @@ fn trace_kernels_name_a_cut_before_a_later_error() {
     assert!(got.kept.is_empty(), "{got:?}");
 }
 
+/// cdot_sites from each initial state: the composition's first action divides by zero from
+/// x = 0, y = 0, which leaves the generator's composition site, and Part leaves y unassigned
+/// from x = 1, which leaves its incomplete site. The kernels name each site as the slot
+/// functions do, so the host tells TLC's general error and its incomplete successor apart
+/// from the rest of Next's errors
+#[test]
+fn trace_kernels_name_a_composition_error_and_an_incomplete_successor() {
+    // the host's `generated::INCOMPLETE_SITE` and `generated::COMPOSED_SITE`
+    const INCOMPLETE_SITE: u64 = u64::MAX - 3;
+    const COMPOSED_SITE: u64 = u64::MAX - 4;
+    let m = model("cdot_sites");
+    let it = Interp::new(&m).expect("an interpreter");
+    let p = ptx(&m);
+    let w = m.meta.words as usize;
+    let mut seen = Vec::new();
+    for s in m.meta.init.chunks_exact(w) {
+        let (x, y) = (s[0] & 31, s[0] >> 5 & 31);
+        let got = ptx_traced(&p, m.meta.words, 1, s).expect("no trap");
+        assert_eq!(
+            Some(&got),
+            interp_traced(&m, &it, s).as_ref(),
+            "x = {x}, y = {y}"
+        );
+        let want = match (x, y) {
+            (0, 0) => (0, COMPOSED_SITE),
+            (0, _) => (u32::MAX, NO_SITE),
+            _ => (3, INCOMPLETE_SITE),
+        };
+        assert_eq!((got.over, got.site), want, "x = {x}, y = {y}: {got:?}");
+        seen.push((x, y));
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, [(0, 0), (0, 1), (1, 0), (1, 1)]);
+}
+
 // ---- the simulation kernels
 
 const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;

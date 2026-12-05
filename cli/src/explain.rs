@@ -29,6 +29,7 @@ pub fn apply(run: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) -> Resu
     let site = match &*verdict {
         Verdict::Error(
             EvalError::EncodingOverflow(OverflowSite::Next { action, .. })
+            | EvalError::Composed { action }
             | EvalError::Next {
                 action,
                 raised: Raised::Error,
