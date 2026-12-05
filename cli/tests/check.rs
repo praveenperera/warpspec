@@ -7436,6 +7436,14 @@ fn interned_specs_check_on_cranelift_without_a_rust_toolchain() {
         "InternLivePost",
         "InternLiveDeadlock",
         "InternLivePruned",
+        "InternEnabledSome",
+        "InternEnabledNone",
+        "InternEnabledOr",
+        "InternEnabledStay",
+        "InternEnabledStrong",
+        "InternEnabledWeak",
+        "InternEnabledMerge",
+        "InternEnabledMergeSF",
     ];
     for name in models {
         let (spec, cfg, result, want) = regress_verdict(name);
@@ -10720,6 +10728,9 @@ fn cpu_backends_agree_on_liveness() {
         (r, "FairScope", "FairScopeOwn", &[], "violation", 13),
         // its atom raises on the initial state, where TLC exits 255 (TLC 2026.11.28)
         (r, "SearchOrder", "SearchOrderLiveFails", &[], "error", 255),
+        // ENABLED <<A>>_v over an interned set reaches an error past a stuttering member on the
+        // initial state, where TLC exits 255
+        (r, "InternEnabled", "InternEnabledBad", &[], "error", 255),
         (t, "MiniLock", "MiniLock", &[], "ok", 0),
         (t, "MiniLock", "MiniLockWeak", &[], "violation", 13),
         (t, "MiniLock", "MiniLockWeak", &["--skip-liveness"], "ok", 0),

@@ -1,0 +1,52 @@
+TLC2 Version 2026.12.04.215226 (rev: faafd17)
+Running breadth-first search Model-Checking with fp 64 and seed 9157328346034350787 with 1 worker on 40 cores with 27305MB heap and 64MB offheap memory [pid: 3544909] (Linux 5.4.0-228-generic amd64, Private Build 14.0.2 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file <repo>/specs/regress/InternEnabled.tla
+Parsing file /tmp/tlc-14935612584922028589/Naturals.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-14935612584922028589/Sequences.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-14935612584922028589/_TLCTrace.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-14935612584922028589/TLC.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-14935612584922028589/TLCExt.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file /tmp/tlc-14935612584922028589/FiniteSets.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-14935612584922028589/Integers.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module Integers
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module InternEnabled
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module InternEnabled
+Starting... (2026-12-05 09:32:53)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-05 09:32:54.
+Error: The error occurred when TLC was evaluating the nested
+expressions at the following positions:
+0. Line 52, column 64 to line 52, column 85 in InternEnabled
+1. Line 52, column 80 to line 52, column 85 in InternEnabled
+2. Line 36, column 11 to line 36, column 69 in InternEnabled
+3. Line 36, column 11 to line 36, column 47 in InternEnabled
+4. Line 36, column 17 to line 36, column 46 in InternEnabled
+5. Line 36, column 36 to line 36, column 39 in InternEnabled
+
+
+Error: TLC threw an unexpected exception.
+This was probably caused by an error in the spec or model.
+See the User Output or TLC Console for clues to what happened.
+The exception was a java.lang.RuntimeException
+: Attempted to apply function:
+(0 :> 0 @@ 1 :> 1)
+to argument 2, which is not in the domain of the function.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ q = <<<<1>>, <<2, 2>>>>
+/\ x = 0
+/\ y = 0
+
+3 states generated, 1 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 1.
+The average outdegree of the complete state graph is 0 (minimum is 0, the maximum 0 and the 95th percentile is 0).
+Finished in 00s at (2026-12-05 09:32:54)
