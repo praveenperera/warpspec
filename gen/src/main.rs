@@ -2734,8 +2734,10 @@ fn init_values<'b>(g: &Gen, brs: &'b [Cx]) -> HashMap<&'b str, Vec<Cow<'b, CV>>>
                 m.entry(n).or_default().push(c);
             }
         }
-        if let Some((v, ms)) = &b.init_members {
-            m.entry(v).or_default().extend(ms.iter().map(Cow::Borrowed));
+        if let Some(im) = &b.init_members {
+            m.entry(&im.var)
+                .or_default()
+                .extend(im.members.iter().map(Cow::Borrowed));
         }
     }
     m
@@ -3350,10 +3352,12 @@ fn compile_staged(
         }
         for assigns in b.init_states() {
             let mut words = vec![0u64; lay.words];
+            // TLC evaluates an initial state's CONSTRAINT before it fingerprints the state
             let mut cx = Cx {
                 init: true,
                 when: rt::When::InitState,
                 assigns: assigns.clone().into_owned(),
+                pre_fingerprint: true,
                 ..Default::default()
             };
             let mut ok = true;
@@ -3388,10 +3392,12 @@ fn compile_staged(
                 // whether the check fails on the state: Some(true) where evaluating it raises
                 // TLC's error, which a value that is no Boolean is too
                 let mut fails = |what: &str, env: &Env, p: &Ast| -> Result<Option<bool>> {
+                    // TLC does not fingerprint an initial state the CONSTRAINT prunes
                     let mut cx = Cx {
                         init: true,
                         when: rt::When::InitState,
                         assigns: assigns.clone().into_owned(),
+                        pre_fingerprint: true,
                         ..Default::default()
                     };
                     let held = g.ev(&mut cx, env, p);

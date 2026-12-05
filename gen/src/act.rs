@@ -10,12 +10,17 @@
 
 use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::{
-    Bind, Cx, Env, FAMILY_COPY_BYTES, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh, Gen, Kind,
-    SetX, V, WITNESS_ELEMS, bind, bound_before_enabled, is_fresh, lookup,
+    Bind, CacheId, Cx, Env, FAMILY_COPY_BYTES, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh, Gen,
+    Kind, SetX, V, ViewNorm, WITNESS_ELEMS, bind, bound_before_enabled, is_fresh, lookup,
 };
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound, Def};
+
+/// `origins` with each binding marked as reached only under some condition
+fn maybe(origins: &[(CacheId, bool)]) -> Vec<(CacheId, bool)> {
+    origins.iter().map(|(id, _)| (id.clone(), true)).collect()
+}
 
 /// Above this many members, an action-level `\E` over a constant set in a model that holds
 /// interned values walks the set in one family slot rather than a slot per member
@@ -651,10 +656,21 @@ impl<'a> Gen<'a> {
     /// for any other set. Kept out of `enumerate`, whose frame every nested call of an action
     /// stacks
     #[inline(never)]
-    fn pick_sparse(&self, b0: &mut Cx, v: &str, s: &V) -> R<Option<Vec<Cx>>> {
+    fn pick_sparse(
+        &self,
+        b0: &mut Cx,
+        v: &str,
+        env: &Env<'a>,
+        rhs: &'a Ast,
+        s: &V,
+        s_orig: &[(CacheId, bool)],
+    ) -> R<Option<Vec<Cx>>> {
         let Some(members) = self.sparse_members(b0, s)? else {
             return Ok(None);
         };
+        // which runtime member holds a cached function is not known
+        self.record_fn_norm(b0, &maybe(s_orig))?;
+        self.record_stored(b0, v, &maybe(s_orig))?;
         b0.act.fixed = true;
         let mut out = Vec::new();
         for (i, (x, g)) in members.into_iter().enumerate() {
@@ -662,6 +678,7 @@ impl<'a> Gen<'a> {
                 continue;
             };
             b.label.push(format!("{v}'=<member {i}>"));
+            let x = self.stored_member(v, env, rhs, x);
             b.assigns.insert(v.to_string(), x);
             out.push(b);
         }
@@ -721,14 +738,7 @@ impl<'a> Gen<'a> {
                         b.keeps.insert(v.clone());
                     }
                     let rhs_orig = std::mem::take(&mut b.fn_origins);
-                    if self.view_norm(&v) != crate::stage::ViewNorm::Never && !rhs_orig.is_empty() {
-                        let norm_orig = if self.view_norm(&v) == crate::stage::ViewNorm::Maybe {
-                            rhs_orig.into_iter().map(|(id, _)| (id, true)).collect()
-                        } else {
-                            rhs_orig
-                        };
-                        self.record_fn_norm(&mut b, &norm_orig)?;
-                    }
+                    self.record_stored(&mut b, &v, &rhs_orig)?;
                     let val = self.stored_value(&v, env, rhs, val);
                     b.assigns.insert(v, val);
                     return Ok(vec![b]);
@@ -1377,6 +1387,21 @@ impl<'a> Gen<'a> {
         self.guard_expr(br, env, e).map(|b| b.into_iter().collect())
     }
 
+    /// Records that branch `b` stores a value holding the cached function bindings
+    /// `origins` in state variable `v`, which TLC normalizes when it fingerprints the state,
+    /// or under a VIEW only as far as the view fingerprints `v`
+    fn record_stored(&self, b: &mut Cx, v: &str, origins: &[(CacheId, bool)]) -> R<()> {
+        match self.view_norm(v) {
+            ViewNorm::Never => Ok(()),
+            ViewNorm::Maybe => {
+                let maybe: Vec<(CacheId, bool)> =
+                    origins.iter().map(|(id, _)| (id.clone(), true)).collect();
+                self.record_store_norm(b, &maybe)
+            }
+            ViewNorm::Always => self.record_store_norm(b, origins),
+        }
+    }
+
     /// `lhs \\in rhs`: one fork per member when it assigns a primed variable, else a guard
     fn enumerate_member(
         &self,
@@ -1393,11 +1418,15 @@ impl<'a> Gen<'a> {
             let Some(s) = self.ev_branch(&mut b0, env, rhs)? else {
                 return Ok(vec![b0]);
             };
+            let s_orig = std::mem::take(&mut b0.fn_origins);
             if let V::H(h) = &s {
+                // which interned member holds a cached function is not known
+                self.record_fn_norm(&mut b0, &maybe(&s_orig))?;
+                self.record_stored(&mut b0, &v, &maybe(&s_orig))?;
                 return self.assign_h_member(e, b0, &v, h);
             }
             let mark = (b0.checks.len(), b0.err_at.len());
-            if let Some(out) = self.pick_sparse(&mut b0, &v, &s)? {
+            if let Some(out) = self.pick_sparse(&mut b0, &v, env, rhs, &s, &s_orig)? {
                 return Ok(out);
             }
             // a listed set's members are taken as they are, not copied, unless TLC lists them
@@ -1409,7 +1438,8 @@ impl<'a> Gen<'a> {
                         None => xs,
                         Some(order) => order.into_iter().map(|i| xs[i].clone()).collect(),
                     };
-                    return Ok(vec![Self::init_members(b0, v, xs)]);
+                    self.record_members_stored(&mut b0, &v, env, rhs, &s_orig, &xs)?;
+                    return Ok(vec![self.init_members(b0, v, env, rhs, xs)]);
                 }
                 s => s,
             };
@@ -1436,16 +1466,23 @@ impl<'a> Gen<'a> {
                 && dom.len() > 1
                 && dom.iter().all(|(_, g)| matches!(g, V::C(CV::Bool(true))))
             {
-                let members = dom.into_iter().map(|(x, _)| x).collect();
-                return Ok(vec![Self::init_members(b0, v, members)]);
+                let members: Vec<CV> = dom.into_iter().map(|(x, _)| x).collect();
+                self.record_members_stored(&mut b0, &v, env, rhs, &s_orig, &members)?;
+                return Ok(vec![self.init_members(b0, v, env, rhs, members)]);
             }
+            let members: Vec<Option<CV>> = dom.iter().map(|(x, _)| Some(x.clone())).collect();
+            let held = self.member_fn_origins(&b0, env, rhs, &s_orig, &members);
+            // TLC sorts the set as it ranges over it, before any member's state exists
+            self.record_fn_norm(&mut b0, &held.sorted)?;
+            self.record_fn_norm(&mut b0, &held.maybe)?;
             let mut out = Vec::new();
-            for (x, g) in dom {
+            for ((x, g), origins) in dom.into_iter().zip(held.per) {
                 let Some(mut b) = self.guard(b0.clone(), g)? else {
                     continue;
                 };
+                self.record_stored(&mut b, &v, &origins)?;
                 b.label.push(format!("{v}'={x}"));
-                let x = self.stored_member(&v, env, rhs, x);
+                let x = self.stored_member(&v, env, rhs, V::C(x));
                 b.assigns.insert(v.clone(), x);
                 out.push(b);
             }
@@ -1454,13 +1491,62 @@ impl<'a> Gen<'a> {
         self.guard_expr(br, env, e).map(|b| b.into_iter().collect())
     }
 
+    /// For the one branch `b0` standing for an initial state per member of `members`, the
+    /// members of `rhs` that `v \\in rhs` stores: what TLC's sort of the set normalizes, then
+    /// what every member's state stores, which only a binding each member holds is
+    /// normalized by in every state, and any other only in some
+    fn record_members_stored(
+        &self,
+        b0: &mut Cx,
+        v: &str,
+        env: &Env<'a>,
+        rhs: &'a Ast,
+        s_orig: &[(CacheId, bool)],
+        members: &[CV],
+    ) -> R<()> {
+        if s_orig.is_empty() {
+            return Ok(());
+        }
+        let ms: Vec<Option<CV>> = members.iter().cloned().map(Some).collect();
+        let held = self.member_fn_origins(b0, env, rhs, s_orig, &ms);
+        self.record_fn_norm(b0, &held.sorted)?;
+        self.record_fn_norm(b0, &held.maybe)?;
+        let mut all: Vec<(CacheId, bool)> = Vec::new();
+        for per in &held.per {
+            for (id, cond) in per {
+                let everywhere = !cond
+                    && held
+                        .per
+                        .iter()
+                        .all(|p| p.iter().any(|(pid, pc)| pid == id && !pc));
+                if !all.iter().any(|(a, _)| a == id) {
+                    all.push((id.clone(), !everywhere));
+                }
+            }
+        }
+        self.record_stored(b0, v, &all)
+    }
+
     /// The one branch Init's last conjunct `v \\in S` over a constant set S with `members`
     /// leaves: every member's branch would be `b0` with `v` assigned, so it stays one branch
     /// listing them rather than a copy per member, which millions of initial states could not
-    /// hold (`Cx::init_states`)
-    fn init_members(mut b0: Cx, v: String, members: Vec<CV>) -> Cx {
+    /// hold (`Cx::init_states`). How TLC holds the sets among the members, which no member's
+    /// value carries, is kept beside them for `Gen::branch_set_reps`
+    fn init_members(
+        &self,
+        mut b0: Cx,
+        v: String,
+        env: &Env<'a>,
+        rhs: &'a Ast,
+        members: Vec<CV>,
+    ) -> Cx {
         b0.label.push(format!("{v}'=<{} members>", members.len()));
-        b0.init_members = Some((v, Rc::new(members)));
+        let rep = self.members_set_rep(&v, env, rhs, &members);
+        b0.init_members = Some(crate::stage::InitMembers {
+            var: v,
+            members: Rc::new(members),
+            rep,
+        });
         b0
     }
 

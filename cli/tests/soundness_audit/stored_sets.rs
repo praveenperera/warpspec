@@ -5,7 +5,7 @@
 //! one (a false pass), took an equality in an invariant for a write and lost a set field in
 //! a sparse membership (a false violation), and kept a stored filter lazy (a false error)
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::harness::counts;
 use crate::support::check_all_modes;
@@ -309,4 +309,76 @@ Inv == IF v = 0 THEN TRUE ELSE DOMAIN [[i \in ((0..v) \cup Empty) |-> i] EXCEPT 
             holds(at, code, v, (2, 3, 2));
         });
     }
+}
+
+/// A set `s \in S` or `s' \in S` stores is held as TLC holds that member of `S`: an interval
+/// for a member written `1..2`, listed for one written `{1, 2}`. Init's last conjunct over a
+/// constant set of sets once stored every member as listed, so `s \in {1..2, 1..3}` passed
+/// where TLC's EXCEPT of a function over the interval `s` tests the model value `m` against
+/// it and errs. A variable whose states hold both an interval and a listed set (the members
+/// of `{1..2, {1, 2, 3}}`, or `1..2` from Init and a listed set from Next) has no one
+/// representation the run could read, so it stops where it reads one as an overflow rather
+/// than guess. TLC 2.19's answers, from `tla2tools.jar`
+#[test]
+fn a_member_a_variable_stores_keeps_tlc_set_representation() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let module = |name: &str, init: &str, next: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nCONSTANT m\nVARIABLES v, s\nInit == v = 0 /\\ {init}\nNext == v = 0 /\\ v' = 1 /\\ {next}\nInv == IF v = 0 THEN TRUE ELSE LET F == [i \\in s |-> i] IN F = F /\\ [F EXCEPT ![m] = 0][1] = 1\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    // the invariant errs at v = 1 with s = 1..2, TLC's first failing state
+    let errs_at_first_interval = |at: &str, code: Option<i32>, v: &Value, kind: &str| {
+        assert_eq!(code, Some(76), "{at}: {v}");
+        assert_eq!(v["result"], "error", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        let trace = v["trace"].as_array().expect("trace");
+        assert_eq!(trace.len(), 2, "{at}: {v}");
+        assert_eq!(trace[0]["vars"], json!({"v": 0, "s": [1, 2]}), "{at}: {v}");
+        assert_eq!(trace[1]["vars"], json!({"v": 1, "s": [1, 2]}), "{at}: {v}");
+    };
+    // TLC exits 76: every member is an interval
+    for (name, init, next) in [
+        ("MemberIntervals", r"s \in {1..2, 1..3}", "UNCHANGED s"),
+        ("NextMemberOneInterval", "s = 1..2", r"s' \in {1..2}"),
+    ] {
+        check_all_modes(
+            dir.path(),
+            name,
+            &module(name, init, next),
+            cfg,
+            |at, code, v| errs_at_first_interval(at, code, v, "evaluation"),
+        );
+    }
+    // TLC exits 0 (4 distinct, 4 generated, depth 2): every member is listed
+    let name = "MemberEnums";
+    let tla = module(name, r"s \in {{1, 2}, {1, 2, 3}}", "UNCHANGED s");
+    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+        holds(at, code, v, (4, 4, 2))
+    });
+    // TLC exits 76 on MemberMixed and NextMemberMixed and 0 on NextMemberEnums: `s` is an
+    // interval in one state and listed in another, so the run stops where it reads it
+    for (name, init, next) in [
+        ("MemberMixed", r"s \in {1..2, {1, 2, 3}}", "UNCHANGED s"),
+        ("NextMemberMixed", "s = 1..2", r"s' \in {1..2, {1, 2, 3}}"),
+        ("NextMemberEnums", "s = 1..2", r"s' \in {{1, 2}, {1, 2, 3}}"),
+    ] {
+        check_all_modes(
+            dir.path(),
+            name,
+            &module(name, init, next),
+            cfg,
+            |at, code, v| errs_at_first_interval(at, code, v, "encoding_overflow"),
+        );
+    }
+    // both successors of the initial state fail the invariant, which TLC reports with exit 75
+    // as its second failure stops it while it fingerprints; the run stops at the first, as
+    // TLC's error and trace, with the exit of an invariant's error
+    let name = "NextMemberIntervals";
+    let tla = module(name, "s = 1..2", r"s' \in {1..2, 1..3}");
+    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+        errs_at_first_interval(at, code, v, "evaluation")
+    });
 }

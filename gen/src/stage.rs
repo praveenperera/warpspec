@@ -455,10 +455,23 @@ pub struct Cx {
     pub(crate) fn_origins: FnOrigins,
     /// Cached function bindings for `@` while evaluating an EXCEPT replacement
     pub(crate) at_origins: FnOrigins,
+    /// Cached function bindings the values staged by the `ev`s directly inside the one in
+    /// progress reached, so a node whose value the origin tracking does not follow still
+    /// reports what may be inside it (`Gen::untracked_origins`)
+    pub(crate) touched_origins: FnOrigins,
     /// Cached function bindings normalized along the current staging path, mapped to the
     /// guard prefixes (`conds`) under which each normalization is guaranteed to have run;
     /// copy-on-write so `Cx::clone` stays O(1) across deep recursion and branch forks
     pub(crate) fn_norms: Option<Rc<HashMap<CacheId, Vec<Vec<String>>>>>,
+    /// Cached function bindings a state variable this branch assigns holds unconditionally,
+    /// which TLC normalizes only when it fingerprints the state the branch builds, after the
+    /// action (and the CONSTRAINT) finished, so no later conjunct of the branch sees them
+    /// normalized (`Gen::record_store_norm`)
+    pub(crate) stored_fn_norms: Vec<CacheId>,
+    /// Evaluating on a state TLC has not fingerprinted yet (the CONSTRAINT on an initial
+    /// state), where a constant function only an initial state's fingerprint normalizes
+    /// (`GlobalNorm::Fingerprinted`) is still unnormalized on the first initial state
+    pub(crate) pre_fingerprint: bool,
     pub init: bool,
     /// Each check as `!(guard) || (ok)`: it must hold when the guard does. Raise them with
     /// `Gen::check`, which merges checks of one condition into one with the guards OR-ed
@@ -580,7 +593,20 @@ pub struct Cx {
     /// In Init, the variable Init's last conjunct `v \in S` assigns and the members of the
     /// constant set S, kept as this one branch rather than one per member: the branch stands
     /// for one initial state per member (`Cx::init_states`)
-    pub init_members: Option<(String, Rc<Vec<CV>>)>,
+    pub init_members: Option<InitMembers>,
+}
+
+/// The initial states one Init branch stands for when its last conjunct `var \in S` ranges
+/// over a constant set: one per member, with how TLC holds the members it stores
+#[derive(Clone, Debug)]
+pub struct InitMembers {
+    /// The variable the conjunct assigns
+    pub var: String,
+    /// The members of S, in TLC's order
+    pub members: Rc<Vec<CV>>,
+    /// How TLC holds the sets among the members once the variable stores them, joined over
+    /// every member (`Gen::members_set_rep`)
+    pub(crate) rep: VarSetRep,
 }
 
 /// The overflow site a failed check of kind `k` leaves in `t[0]`: its entry in the site
@@ -655,7 +681,7 @@ impl Cx {
 
     /// How many initial states this Init branch stands for
     pub fn init_count(&self) -> usize {
-        self.init_members.as_ref().map_or(1, |(_, ms)| ms.len())
+        self.init_members.as_ref().map_or(1, |im| im.members.len())
     }
 
     /// The assignments of each initial state this Init branch stands for, in order: its own,
@@ -665,10 +691,10 @@ impl Cx {
             .init_members
             .is_none()
             .then_some(Cow::Borrowed(&self.assigns));
-        let each = self.init_members.iter().flat_map(move |(v, ms)| {
-            ms.iter().map(move |m| {
+        let each = self.init_members.iter().flat_map(move |im| {
+            im.members.iter().map(move |m| {
                 let mut a = self.assigns.clone();
-                a.insert(v.clone(), V::C(m.clone()));
+                a.insert(im.var.clone(), V::C(m.clone()));
                 Cow::Owned(a)
             })
         });
@@ -781,8 +807,12 @@ impl CacheId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GlobalNorm {
     /// Always normalized before any use (startup-materialized reducible-domain constant,
-    /// or unconditionally normalized in ASSUME / every Init state)
+    /// or unconditionally normalized in ASSUME or by every Init branch's own evaluation)
     Always,
+    /// Normalized by fingerprinting every initial state, since each stores it: normalized
+    /// wherever a fingerprinted state is evaluated (invariants, Next, a successor's
+    /// CONSTRAINT), but not yet on the first initial state's CONSTRAINT
+    Fingerprinted,
     /// Normalized only under some runtime condition or in some branch
     Conditional,
 }
@@ -831,6 +861,60 @@ fn merge_branch_origins(a: Vec<(CacheId, bool)>, b: Vec<(CacheId, bool)>) -> Vec
         }
     }
     out
+}
+
+/// Cached function bindings TLC reaches while ranging over a set whose value reached them
+/// (`Gen::member_fn_origins`): what sorting the set normalizes, and what each member holds
+#[derive(Default)]
+pub(crate) struct MemberOrigins {
+    /// Normalized when TLC sorts a set of two or more members (`SetEnumValue.normalize`)
+    /// before ranging over it: each cached function that is itself a member, which every
+    /// comparison of it converts (`toFcnRcd`)
+    pub(crate) sorted: FnOrigins,
+    /// Normalized by the sort only if comparing two members reaches them, as one nested in
+    /// a member may be: each marked conditional
+    pub(crate) maybe: FnOrigins,
+    /// What each member holds, in the order of the members asked about; marked conditional
+    /// where which member holds them is not known
+    pub(crate) per: Vec<FnOrigins>,
+}
+
+/// Whether `ev` follows which cached function bindings the value of node `e` holds, as its
+/// own staging sets `Cx::fn_origins`; any other node's value takes those of the values
+/// staged inside it (`Gen::untracked_origins`)
+fn tracks_origins(e: &Ast) -> bool {
+    matches!(
+        e,
+        Ast::Ident(_)
+            | Ast::Let(..)
+            | Ast::Apply(..)
+            | Ast::If(..)
+            | Ast::Case(..)
+            | Ast::At
+            | Ast::FuncCons(..)
+            | Ast::Tuple(..)
+            | Ast::Record(..)
+            | Ast::SetEnum(..)
+            | Ast::Except(..)
+            | Ast::Field(..)
+            | Ast::App(..)
+            | Ast::Choose(..)
+            | Ast::Bin(":>" | "\\cup", ..)
+            | Ast::Prefix("DOMAIN", _)
+    )
+}
+
+/// Whether a staged value is a scalar, which holds no function
+fn holds_no_fn(v: &V) -> bool {
+    matches!(
+        v,
+        V::C(CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_)) | V::I(_) | V::B(_)
+    )
+}
+
+/// `origins` with each binding marked as reached only under some condition
+fn conditional_origins(origins: &[(CacheId, bool)]) -> FnOrigins {
+    origins.iter().map(|(id, _)| (id.clone(), true)).collect()
 }
 
 /// Whether `v` may represent a TLA+ function constructor (whose cached `FcnLambdaValue`
@@ -9839,27 +9923,36 @@ impl<'a> Gen<'a> {
     }
 
     /// Promotes any global cached constant definition normalized unconditionally in every
-    /// live branch of `Init` to `GlobalNorm::Always`
+    /// live branch of `Init`: to `GlobalNorm::Always` where each branch's own evaluation
+    /// normalizes it, and to `GlobalNorm::Fingerprinted` where some branch normalizes it only
+    /// by storing it in a state TLC then fingerprints
     pub(crate) fn promote_init_fn_norms(&self, brs: &[Cx]) {
         let live: Vec<&Cx> = brs.iter().filter(|b| !b.dead).collect();
-        let Some((first, rest)) = live.split_first() else {
+        let Some(first) = live.first() else {
             return;
         };
-        let Some(first_norms) = first.fn_norms.as_deref() else {
-            return;
+        let evaluated = |b: &Cx, id: &CacheId| {
+            b.fn_norms
+                .as_deref()
+                .and_then(|m| m.get(id))
+                .is_some_and(|ps| ps.iter().any(|p| p.is_empty()))
         };
+        let stored = |b: &Cx, id: &CacheId| b.stored_fn_norms.contains(id);
+        let mut ids: Vec<&CacheId> = first
+            .fn_norms
+            .as_deref()
+            .map(|m| m.keys().collect())
+            .unwrap_or_default();
+        ids.extend(&first.stored_fn_norms);
         let mut g = self.global_fn_norms.borrow_mut();
-        for (id, prefixes) in first_norms {
-            if id.is_global()
-                && prefixes.iter().any(|p| p.is_empty())
-                && rest.iter().all(|b| {
-                    b.fn_norms
-                        .as_deref()
-                        .and_then(|m| m.get(id))
-                        .is_some_and(|ps| ps.iter().any(|p| p.is_empty()))
-                })
-            {
+        for id in ids {
+            if !id.is_global() || g.get(id) == Some(&GlobalNorm::Always) {
+                continue;
+            }
+            if live.iter().all(|b| evaluated(b, id)) {
                 g.insert(id.clone(), GlobalNorm::Always);
+            } else if live.iter().all(|b| evaluated(b, id) || stored(b, id)) {
+                g.insert(id.clone(), GlobalNorm::Fingerprinted);
             }
         }
     }
@@ -9875,6 +9968,8 @@ impl<'a> Gen<'a> {
         if id.is_global() {
             return match self.global_fn_norms.borrow().get(id) {
                 Some(GlobalNorm::Always) => NormStatus::Normalized,
+                Some(GlobalNorm::Fingerprinted) if cx.pre_fingerprint => NormStatus::Ambiguous,
+                Some(GlobalNorm::Fingerprinted) => NormStatus::Normalized,
                 Some(GlobalNorm::Conditional) => NormStatus::Ambiguous,
                 None => NormStatus::Lazy,
             };
@@ -9929,20 +10024,47 @@ impl<'a> Gen<'a> {
                     entry.push(to_add);
                 }
             }
-            if id.is_global() && !self.rt.probing() {
-                if self.global_fn_norms.borrow().get(id) == Some(&GlobalNorm::Always) {
-                    continue;
-                }
-                if self.global_fn_lazy_used.borrow().contains(id) {
-                    return Err(format!(
-                        "{} is normalized after being applied lazily; dynamic normalization order across states or branches is not supported",
-                        id.label()
-                    ));
-                }
-                self.global_fn_norms
-                    .borrow_mut()
-                    .insert(id.clone(), GlobalNorm::Conditional);
+            self.record_global_fn_norm(id)?;
+        }
+        Ok(())
+    }
+
+    /// Records that a global cached constant definition `id` is normalized somewhere in the
+    /// run, refusing if it was already applied through an unnormalized lazy path whose
+    /// behavior can differ; a no-op for a local binding or while probing
+    fn record_global_fn_norm(&self, id: &CacheId) -> R<()> {
+        if !id.is_global() || self.rt.probing() {
+            return Ok(());
+        }
+        if matches!(
+            self.global_fn_norms.borrow().get(id),
+            Some(GlobalNorm::Always | GlobalNorm::Fingerprinted)
+        ) {
+            return Ok(());
+        }
+        if self.global_fn_lazy_used.borrow().contains(id) {
+            return Err(format!(
+                "{} is normalized after being applied lazily; dynamic normalization order across states or branches is not supported",
+                id.label()
+            ));
+        }
+        self.global_fn_norms
+            .borrow_mut()
+            .insert(id.clone(), GlobalNorm::Conditional);
+        Ok(())
+    }
+
+    /// Records that the state branch `cx` builds stores the cached bindings `origins` in a
+    /// state variable, which TLC normalizes when it fingerprints that state: after the
+    /// action finished, so unlike `record_fn_norm` no later conjunct on this path sees them
+    /// normalized. A global one counts as normalized somewhere in the run at once, as other
+    /// branches and states may run after this state's fingerprint
+    pub(crate) fn record_store_norm(&self, cx: &mut Cx, origins: &[(CacheId, bool)]) -> R<()> {
+        for (id, conditional) in origins {
+            if !*conditional && !cx.stored_fn_norms.contains(id) {
+                cx.stored_fn_norms.push(id.clone());
             }
+            self.record_global_fn_norm(id)?;
         }
         Ok(())
     }
@@ -10457,19 +10579,60 @@ impl<'a> Gen<'a> {
 
     /// The member `x` of `s` that `var' \in s` stores, tagged as `stored_value` tags a value
     /// where TLC holds the members of `s` as intervals or lazily
-    pub(crate) fn stored_member(&self, var: &str, env: &Env<'a>, s: &'a Ast, x: CV) -> V {
-        if !matches!(x, CV::Set(_)) {
-            return V::C(x);
+    pub(crate) fn stored_member(&self, var: &str, env: &Env<'a>, s: &'a Ast, x: V) -> V {
+        if !matches!(
+            x,
+            V::C(CV::Set(_)) | V::Set(..) | V::Elems(_) | V::Sparse(..)
+        ) {
+            return x;
         }
         let rep = match self.member_rep(var, env, s, MEMBER_REP_DEPTH) {
-            Some(SetRep::Enum) => return V::C(x),
+            Some(SetRep::Enum) => return x,
             Some(SetRep::Interval) => TaggedSet::Interval,
             Some(SetRep::Lazy) | None => TaggedSet::Unknown,
         };
         V::X(Box::new(SetX::Tagged {
-            set: Box::new(V::C(x)),
+            set: Box::new(x),
             rep,
         }))
+    }
+
+    /// How TLC holds the sets among `members`, the members of `s` that `var \in s` stores
+    /// one per initial state, joined over every member as `branch_set_reps` joins stored
+    /// values: one `member_rep` for the sets among them, so a set of millions is not walked
+    /// member by member through `stored_member`
+    pub(crate) fn members_set_rep(
+        &self,
+        var: &str,
+        env: &Env<'a>,
+        s: &'a Ast,
+        members: &[CV],
+    ) -> VarSetRep {
+        let mut sets = members.iter().filter_map(|m| match m {
+            CV::Set(xs) => Some(xs.is_empty()),
+            _ => None,
+        });
+        let Some(first_empty) = sets.next() else {
+            return VarSetRep::Enum;
+        };
+        let rep = self.member_rep(var, env, s, MEMBER_REP_DEPTH);
+        let any_set_rep = |empty: bool| match rep {
+            Some(SetRep::Enum) if empty => VarSetRep::Empty,
+            Some(SetRep::Enum) => VarSetRep::Enum,
+            Some(SetRep::Interval) => VarSetRep::Interval,
+            Some(SetRep::Lazy) | None => VarSetRep::Unknown,
+        };
+        let mut out = any_set_rep(first_empty);
+        if members.iter().any(|m| !matches!(m, CV::Set(_))) {
+            out = out.join(VarSetRep::Enum);
+        }
+        for empty in sets {
+            if matches!(out, VarSetRep::Unknown) {
+                break;
+            }
+            out = out.join(any_set_rep(empty));
+        }
+        out
     }
 
     /// How TLC holds every member of set expression `s` that is itself a set: listed for
@@ -10540,6 +10703,13 @@ impl<'a> Gen<'a> {
                     None => r,
                 };
                 out.insert(n.clone(), r);
+            }
+            if let Some(im) = &b.init_members {
+                let r = match out.remove(&im.var) {
+                    Some(o) => o.join(im.rep.clone()),
+                    None => im.rep.clone(),
+                };
+                out.insert(im.var.clone(), r);
             }
         }
         out
@@ -13122,12 +13292,20 @@ impl<'a> Gen<'a> {
                 }
             }
         };
-        if seq_propagate && res.is_ok() {
+        if let Ok(v) = &res {
             let mut out_orig = Vec::new();
             for orig in arg_origs {
                 merge_origins(&mut out_orig, orig);
             }
-            cx.fn_origins = out_orig;
+            // a sequence operator keeps its argument's values; any other result that may
+            // hold a function may hold one of them
+            cx.fn_origins = if seq_propagate {
+                out_orig
+            } else if holds_no_fn(v) {
+                Vec::new()
+            } else {
+                conditional_origins(&out_orig)
+            };
         }
         res
     }
@@ -13599,10 +13777,11 @@ impl<'a> Gen<'a> {
             }
             let dom = self.domain_vals_of(cx, s, search)?;
             // TLC sorts sets with 2+ elements before iterating (`SetEnumValue.normalize`),
-            // normalizing every cached function element inside the set
-            if !s_orig.is_empty() && (dom.len() >= 2 || !matches!(s, V::C(_))) {
-                self.record_fn_norm(cx, s_orig)?;
-            }
+            // normalizing the cached functions its comparisons convert
+            let members: Vec<Option<CV>> = dom.iter().map(|(x, _)| self.const_cv(x)).collect();
+            let held = self.member_fn_origins(cx, env, &b.set, s_orig, &members);
+            self.record_fn_norm(cx, &held.sorted)?;
+            self.record_fn_norm(cx, &held.maybe)?;
             for gi in 0..groups {
                 if out.is_empty() {
                     break;
@@ -13620,7 +13799,7 @@ impl<'a> Gen<'a> {
                             i,
                             x.clone(),
                             Some(&mut l2),
-                            s_orig,
+                            &held.per[i],
                         )?;
                         let g2 = self.and(cx, g.clone(), gx.clone())?;
                         next.push((e2, g2, l2, p2));
@@ -13632,6 +13811,81 @@ impl<'a> Gen<'a> {
         // TLC's enumeration varies the first bound fastest
         out.sort_by_key(|(_, _, _, pos)| pos.iter().rev().copied().collect::<Vec<_>>());
         Ok(out.into_iter().map(|(e, g, l, _)| (e, g, l)).collect())
+    }
+
+    /// Which cached function bindings each of `members` holds, members of the set `set`
+    /// staged in `env` whose value reached `s_orig`, and which TLC's sort of the set before
+    /// ranging over it normalizes. A set of one member gives it every binding; a literal's
+    /// members are matched with its elements by value, each staged apart without effects;
+    /// any other set leaves which member holds what, and what its sort reaches, conditional.
+    /// A member `None` is one known only at run time
+    pub(crate) fn member_fn_origins(
+        &self,
+        cx: &Cx,
+        env: &Env<'a>,
+        set: &'a Ast,
+        s_orig: &[(CacheId, bool)],
+        members: &[Option<CV>],
+    ) -> MemberOrigins {
+        let n = members.len();
+        if s_orig.is_empty() || n == 0 {
+            return MemberOrigins {
+                per: vec![Vec::new(); n],
+                ..Default::default()
+            };
+        }
+        if n == 1 {
+            return MemberOrigins {
+                per: vec![s_orig.to_vec()],
+                ..Default::default()
+            };
+        }
+        let unsure = || MemberOrigins {
+            sorted: Vec::new(),
+            maybe: conditional_origins(s_orig),
+            per: vec![conditional_origins(s_orig); n],
+        };
+        let Some((Ast::SetEnum(xs), senv)) = self.set_form_env(env, set) else {
+            return unsure();
+        };
+        // each element's value, the bindings it reaches, and whether it is itself one
+        // unnormalized cached function
+        let mut elems = Vec::with_capacity(xs.len());
+        for x in xs {
+            let mut probe = cx.clone();
+            probe.fn_origins.clear();
+            probe.lazy_dom = None;
+            let (r, _) = self.rt.probe(|| self.ev(&mut probe, &senv, x));
+            let Some(c) = r.ok().and_then(|v| self.const_cv(&v)) else {
+                return unsure();
+            };
+            let origins = std::mem::take(&mut probe.fn_origins);
+            let whole = origins.len() == 1
+                && !origins[0].1
+                && matches!(probe.lazy_dom, Some(LazyDom::Lambda { .. }));
+            elems.push((c, origins, whole));
+        }
+        let mut out = MemberOrigins::default();
+        for (_, origins, whole) in &elems {
+            if *whole {
+                merge_origins(&mut out.sorted, origins.clone());
+            } else {
+                merge_origins(&mut out.maybe, conditional_origins(origins));
+            }
+        }
+        for m in members {
+            let Some(m) = m else {
+                return unsure();
+            };
+            let mut held = Vec::new();
+            for (c, origins, _) in &elems {
+                if c == m {
+                    merge_origins(&mut held, origins.clone());
+                }
+            }
+            out.per.push(held);
+        }
+        out
     }
 
     /// `env` with the `i`th member `x` of the bound `b` bound to its name `gi`, or taken apart
@@ -15332,6 +15586,33 @@ impl<'a> Gen<'a> {
 
     #[inline(always)]
     fn ev_at(&self, cx: &mut Cx, env: &Env<'a>, e: &'a Ast) -> R<V> {
+        // the values staged inside `e` report to `e`, and `e`'s own value to what encloses it
+        let outer = std::mem::take(&mut cx.touched_origins);
+        let r = self.ev_node_origins(cx, env, e);
+        cx.touched_origins = outer;
+        let v = r?;
+        if !cx.fn_origins.is_empty() {
+            merge_origins(&mut cx.touched_origins, cx.fn_origins.clone());
+        }
+        Ok(v)
+    }
+
+    /// Sets the origins of the value `v` a node outside the origin tracking (`tracks_origins`)
+    /// staged: none for a value that holds no function, else every cached function binding
+    /// the values staged inside it reached, each conditional, as the node may or may not keep
+    /// them in its value
+    fn untracked_origins(cx: &mut Cx, v: &V) {
+        if holds_no_fn(v) {
+            cx.fn_origins.clear();
+            return;
+        }
+        let mut reached = cx.touched_origins.clone();
+        merge_origins(&mut reached, std::mem::take(&mut cx.fn_origins));
+        cx.fn_origins = conditional_origins(&reached);
+    }
+
+    #[inline(always)]
+    fn ev_node_origins(&self, cx: &mut Cx, env: &Env<'a>, e: &'a Ast) -> R<V> {
         // staging unrolls quantifiers and set operations, so a spec over large runtime
         // sets can grow without end; stop it with an error instead
         if self.over_temps() {
@@ -15372,25 +15653,8 @@ impl<'a> Gen<'a> {
             ) {
                 cx.lazy_dom = None;
             }
-            if !matches!(
-                e,
-                Ast::Ident(_)
-                    | Ast::Let(..)
-                    | Ast::Apply(..)
-                    | Ast::If(..)
-                    | Ast::Case(..)
-                    | Ast::At
-                    | Ast::FuncCons(..)
-                    | Ast::Tuple(..)
-                    | Ast::Record(..)
-                    | Ast::SetEnum(..)
-                    | Ast::Except(..)
-                    | Ast::Field(..)
-                    | Ast::App(..)
-                    | Ast::Choose(..)
-                    | Ast::Bin(":>" | "\\cup", ..)
-            ) {
-                cx.fn_origins.clear();
+            if !tracks_origins(e) {
+                Self::untracked_origins(cx, &v);
             }
             return Ok(v);
         }
@@ -15420,8 +15684,8 @@ impl<'a> Gen<'a> {
         if !matches!(e, Ast::FuncCons(..)) {
             cx.lazy_dom = None;
         }
-        if !matches!(e, Ast::FuncCons(..) | Ast::Choose(..)) {
-            cx.fn_origins.clear();
+        if !tracks_origins(e) {
+            Self::untracked_origins(cx, &v);
         }
         if let V::C(c) = &v
             && self.state_reads.get() == before
@@ -15463,12 +15727,50 @@ impl<'a> Gen<'a> {
         true
     }
 
+    /// The cached binding expression `x` in `env` names, as `lazy_fn` keys it, looking through
+    /// an EXCEPT to the function it updates, whose keys it keeps; None for any other form
+    fn own_cache_id(&self, env: &Env<'a>, x: &'a Ast) -> Option<CacheId> {
+        let mut x = x;
+        while let Ast::Except(f, _) = x {
+            x = f;
+        }
+        let Ast::Ident(n) = x else {
+            return None;
+        };
+        if let Some(fr) = lookup_frame(env, n) {
+            return match &fr.b {
+                Bind::Lazy(a, e) => Some(CacheId::Local(*a as *const Ast as usize, frame_id(e))),
+                _ => None,
+            };
+        }
+        let r = self.resolve_subst(n)?;
+        if self.defs.get(r).is_none_or(|d| !d.params.is_empty()) {
+            return None;
+        }
+        Some(
+            if r != n && !self.builtins.drew(r) && self.builtins.draws_via(r) {
+                CacheId::SubstDef(format!("{n} <- {r}"))
+            } else {
+                CacheId::ConstDef(r.to_string())
+            },
+        )
+    }
+
     /// `SUBSET`, `UNION` or `DOMAIN` of `x`; apart from `ev_node` so its frame stays small for
     /// deep recursion
     fn ev_prefix(&self, cx: &mut Cx, env: &Env<'a>, op: &str, x: &'a Ast) -> R<V> {
         use V::C;
         let v = self.ev(cx, env, x)?;
-        Ok(match (op, v) {
+        // a domain holds the function's keys, never the function itself
+        let keys: Option<FnOrigins> = (op == "DOMAIN").then(|| {
+            let own = self.own_cache_id(env, x);
+            let held: FnOrigins = std::mem::take(&mut cx.fn_origins)
+                .into_iter()
+                .filter(|(id, _)| Some(id) != own.as_ref())
+                .collect();
+            conditional_origins(&held)
+        });
+        let out = match (op, v) {
             ("SUBSET", C(c)) => self.mk_powerset(c),
             ("SUBSET", v @ (V::Set(..) | V::Elems(_) | V::H(_))) => V::X(Box::new(SetX::Subset(v))),
             // a lazy or described set: constant base stays lazy like C(c); runtime base lifts
@@ -15514,7 +15816,11 @@ impl<'a> Gen<'a> {
                 )),
             },
             (op, v) => Err(format!("{op} of {v:?}"))?,
-        })
+        };
+        if let Some(keys) = keys {
+            cx.fn_origins = keys;
+        }
+        Ok(out)
     }
 
     fn ev_node(&self, cx: &mut Cx, env: &Env<'a>, e: &'a Ast) -> R<V> {
@@ -15670,9 +15976,9 @@ impl<'a> Gen<'a> {
                                 unordered = ms.len() > 1;
                                 // TLC sorts the set before it ranges over it
                                 self.guarded_norm(cx, ms, true)?;
-                                if !s_orig.is_empty() && ms.len() >= 2 {
-                                    self.record_fn_norm(cx, &s_orig)?;
-                                }
+                                // which runtime member holds a cached function, and whether
+                                // the sort reaches it, is not known
+                                self.record_fn_norm(cx, &conditional_origins(&s_orig))?;
                                 self.guarded_bindings(env, &b.names[0], ms)
                             }
                             // a set literal holding maps, each element always present
@@ -15681,25 +15987,27 @@ impl<'a> Gen<'a> {
                                     xs.iter().map(|x| (x.clone(), C(CV::Bool(true)))).collect();
                                 unordered = ms.len() > 1;
                                 self.guarded_norm(cx, &ms, true)?;
-                                if !s_orig.is_empty() && ms.len() >= 2 {
-                                    self.record_fn_norm(cx, &s_orig)?;
-                                }
+                                self.record_fn_norm(cx, &conditional_origins(&s_orig))?;
                                 self.guarded_bindings(env, &b.names[0], &ms)
                             }
                             // a sparse set's slots are already in value order
                             _ => {
                                 let dom = self.domain_vals_of(cx, &s, true)?;
-                                if !s_orig.is_empty() && (dom.len() >= 2 || !matches!(s, V::C(_))) {
-                                    self.record_fn_norm(cx, &s_orig)?;
-                                }
+                                let members: Vec<Option<CV>> =
+                                    dom.iter().map(|(x, _)| self.const_cv(x)).collect();
+                                let held =
+                                    self.member_fn_origins(cx, env, &b.set, &s_orig, &members);
+                                self.record_fn_norm(cx, &held.sorted)?;
+                                self.record_fn_norm(cx, &held.maybe)?;
                                 dom.into_iter()
-                                    .map(|(x, g)| {
+                                    .zip(held.per)
+                                    .map(|((x, g), origins)| {
                                         (
                                             bind_with_origins(
                                                 env,
                                                 &b.names[0],
                                                 Bind::Val(x),
-                                                s_orig.clone(),
+                                                origins,
                                             ),
                                             g,
                                         )
@@ -16103,6 +16411,8 @@ impl<'a> Gen<'a> {
                     merge_origins(&mut out_orig, rhs_orig);
                 }
                 cx.lazy_dom = lazy;
+                // the base's other values stay in the result, which TLC may build afresh
+                merge_origins(&mut out_orig, conditional_origins(&base_orig));
                 cx.fn_origins = out_orig;
                 v
             }

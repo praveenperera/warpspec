@@ -567,3 +567,142 @@ Inv == IF v = 0 THEN F = F ELSE [F EXCEPT ![m] = 1][{}] = 0",
         assert_eq!(v["result"], "stopped", "cond refusal {b}: {v}");
     }
 }
+
+/// TLC normalizes a cached `FcnLambdaValue` a state variable holds when it fingerprints the
+/// state, however the action stored it: by `f = F` or by `f \in S`, directly or nested in a
+/// tuple, and a set of two or more members it ranges over is sorted first, converting each
+/// member that is itself such a function. The generator once tracked only `f = F`, so
+/// `f \in {F}` left `F` lazy for the invariant (TLC 2.19's answers, from `tla2tools.jar`):
+/// - `F == [i \in SUBSET {1}, j \in {1} |-> 0]` stored by `f \in {F}`, `f \in {F, <<>>}` or
+///   `f \in {<<F>>}`, then `F[<<{}, 1, 2>>]` at `v = 1`: exit 76, as the normalized `F`
+///   lacks the key
+/// - `F == [i \in SUBSET {1} |-> 0]` stored by `f \in {F}`, then `[F EXCEPT ![m] = 1][{}]`
+///   at `v = 1`: exit 0 (2 distinct, 2 generated, depth 2), as the normalized `F` lists its
+///   domain
+#[test]
+fn a_member_a_state_stores_is_normalized_when_the_state_is_fingerprinted() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    let module = |name: &str, init: &str, inv: &str, f_def: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nCONSTANT m\nVARIABLES v, f\n{f_def}\nInit == v = 0 /\\ {init}\nNext == v = 0 /\\ v' = 1 /\\ UNCHANGED f\nInv == IF v = 0 THEN TRUE ELSE {inv}\n====\n"
+        )
+    };
+    let two = r"F == [i \in SUBSET {1}, j \in {1} |-> 0]";
+    let fv = "(<<{}, 1>> :> 0 @@ <<{1}, 1>> :> 0)";
+    let errs = [
+        ("GlobalKeepMember", r"f \in {F}", fv.to_string()),
+        (
+            "GlobalMemberEnriched",
+            r"f \in {F, <<>>}",
+            "<<>>".to_string(),
+        ),
+        ("GlobalMemberTuple", r"f \in {<<F>>}", format!("<<{fv}>>")),
+    ];
+    for (name, init, f0) in errs {
+        let tla = module(name, init, r"F[<<{}, 1, 2>>] = 0", two);
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(trace[0]["tla"]["v"], json!("0"), "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["f"], json!(f0), "{at}: {v}");
+        });
+    }
+    let name = "ExceptAfterMemberFingerprint";
+    let tla = module(
+        name,
+        r"f \in {F}",
+        r"[F EXCEPT ![m] = 1][{}] = 0",
+        r"F == [i \in SUBSET {1} |-> 0]",
+    );
+    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(0), "{at}: {v}");
+        assert_eq!(v["result"], "ok", "{at}: {v}");
+        assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
+    });
+}
+
+/// A state's fingerprint normalizes what it stores only once the action that built it and
+/// the CONSTRAINT on it finished, so a conjunct after the store, or the CONSTRAINT, still
+/// applies the lazy `F`, while a later state or branch of the same run sees it normalized.
+/// Which of those a use sees depends on TLC's order across states, so the generator stops
+/// (exit 1) rather than answer; TLC 2.19 gives exit 0, 75 or 255 on these
+#[test]
+fn a_use_before_the_fingerprint_of_a_store_is_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let module = |name: &str, defs: &str, init: &str, next: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nCONSTANT m\nVARIABLES v, f\n{defs}\nInit == {init}\nNext == {next}\nInv == TRUE\n====\n"
+        )
+    };
+    let two = r"F == [i \in SUBSET {1}, j \in {1} |-> 0]";
+    let one = r"F == [i \in SUBSET {1} |-> 0]";
+    let keep = r"v = 0 /\ v' = 1 /\ UNCHANGED f";
+    let cases = [
+        // TLC exits 0: the lazy F applies at a key it lacks once normalized
+        (
+            "PreFingerprintInit",
+            two.to_string(),
+            r"v = 0 /\ f = F /\ F[<<{}, 1, 2>>] = 0",
+            keep,
+            "",
+        ),
+        (
+            "PreFingerprintNext",
+            two.to_string(),
+            r"v = 0 /\ f = <<>>",
+            r"v = 0 /\ v' = 1 /\ f' = <<F>> /\ F[<<{}, 1, 2>>] = 0",
+            "",
+        ),
+        // TLC exits 75: the EXCEPT of the lazy F tests the model value against its domain
+        (
+            "ExceptBeforeFingerprint",
+            one.to_string(),
+            r"v = 0 /\ f = F /\ [F EXCEPT ![m] = 1][{}] = 0",
+            keep,
+            "",
+        ),
+        (
+            "ExceptBeforeNextFingerprint",
+            one.to_string(),
+            r"v = 0 /\ f = <<>>",
+            r"v = 0 /\ v' = 1 /\ f' = <<F>> /\ [F EXCEPT ![m] = 1][{}] = 0",
+            "",
+        ),
+        // TLC exits 255: the first initial state's CONSTRAINT runs before its fingerprint
+        (
+            "ExceptBeforeConstraintFingerprint",
+            format!("{one}\nKeep == [F EXCEPT ![m] = 1][{{}}] = 0"),
+            r"v = 0 /\ f = F",
+            keep,
+            "CONSTRAINT Keep\n",
+        ),
+    ];
+    for (name, defs, init, next, extra) in cases {
+        let cfg = format!(
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n{extra}"
+        );
+        let (spec, conf) = write_spec(dir.path(), name, &module(name, &defs, init, next), &cfg);
+        for b in BACKENDS {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{name} {b}: {v}");
+            assert_eq!(v["result"], "stopped", "{name} {b}: {v}");
+            let msg = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(msg.contains("constant function F"), "{name} {b}: {v}");
+        }
+    }
+}
