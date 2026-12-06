@@ -542,7 +542,10 @@ impl<'p> Machine<'p> {
                 }
                 let mut out = Vec::new();
                 let mut idx: Vec<usize> = (0..n).collect();
+                // up to 9! functions, so the deadline is checked as each is built
+                let budget = self.budget();
                 permute(&mut idx, 0, &mut |p| {
+                    budget.tick()?;
                     out.push(value::fun_sorted(
                         s.iter()
                             .zip(p)
@@ -550,7 +553,8 @@ impl<'p> Machine<'p> {
                             .collect(),
                         Dom::Listed,
                     ));
-                });
+                    Ok(())
+                })?;
                 Value::set(out, self.budget(), false)
             }
             Bi::SortSeq => {
@@ -626,16 +630,17 @@ fn floor_div(a: i64, b: i64) -> i64 {
     }
 }
 
-fn permute(idx: &mut Vec<usize>, k: usize, f: &mut dyn FnMut(&[usize])) {
+fn permute(idx: &mut Vec<usize>, k: usize, f: &mut dyn FnMut(&[usize]) -> R<()>) -> R<()> {
     if k == idx.len() {
-        f(idx);
-        return;
+        return f(idx);
     }
     for i in k..idx.len() {
         idx.swap(k, i);
-        permute(idx, k + 1, f);
+        let r = permute(idx, k + 1, f);
         idx.swap(k, i);
+        r?;
     }
+    Ok(())
 }
 
 /// `TLCEval(v)` as TLC forces it: a set it holds lazily is listed, an interval too, and `Nat`,

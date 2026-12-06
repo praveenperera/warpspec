@@ -154,6 +154,9 @@ enum Raised {
     /// A standard module's error, such as `x \div 0`, or a failed `Assert`, which those
     /// operations never raise, as their operands are values already
     Module,
+    /// An invariant whose value is no Boolean, which TLC finds testing the value it got, past
+    /// any operation that could raise a `FingerprintException`
+    NotBoolean,
 }
 
 impl Raised {
@@ -171,7 +174,7 @@ impl Raised {
     /// `all` initial states, none when the interpreter could not compute them all
     fn totals(self, k: u64, all: Option<u64>) -> InitTotals {
         match (self, all) {
-            (Raised::Module, _) => InitTotals::SoFar,
+            (Raised::Module | Raised::NotBoolean, _) => InitTotals::SoFar,
             (Raised::Sourced, Some(n)) => InitTotals::Replayed(n),
             // either reading gives the same count when the error is on the last state
             (Raised::Tlc, Some(n)) if n == k => InitTotals::SoFar,
@@ -181,7 +184,7 @@ impl Raised {
 
     /// Whether TLC's totals for this error may count the initial states past it
     fn counts_past(self) -> bool {
-        !matches!(self, Raised::Module)
+        !matches!(self, Raised::Module | Raised::NotBoolean)
     }
 }
 
@@ -794,7 +797,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         self.prog.invariants[k].0,
                         v.describe()
                     ),
-                    raised: Raised::Tlc,
+                    raised: Raised::NotBoolean,
                 },
                 Err(f) => match Raised::of(&f) {
                     Some(raised) => Breach::Error {

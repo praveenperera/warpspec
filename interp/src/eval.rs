@@ -963,6 +963,10 @@ impl<'p> Machine<'p> {
             },
             _ => return Ok(None),
         };
+        // TLC builds the constructor, its bounds' sets included, before it evaluates the
+        // argument, so an error in a bound comes first; each set is in the scope around the
+        // constructor, as building it reads them
+        let sets = self.bind_sets(binds, &fenv, cx)?;
         let key = if args.len() == 1 {
             self.eval(&args[0], env, cx)?
         } else {
@@ -979,8 +983,6 @@ impl<'p> Machine<'p> {
             (n, Value::Seq(xs, _)) if xs.len() == n => xs.to_vec(),
             _ => return Ok(None),
         };
-        // each bound's set is in the scope around the constructor, as building it reads them
-        let sets = self.bind_sets(binds, &fenv, cx)?;
         let mut inner = fenv;
         for ((b, part), set) in binds.iter().zip(&parts).zip(&sets) {
             if !value::member(part, set, self.budget())? {
@@ -1323,6 +1325,8 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Env<'p>> {
+        // TLC builds the constructor, its bounds' sets included, before the argument
+        let sets = self.bind_sets(binds, fenv, cx)?;
         let arg = match args {
             [a] => self.eval(a, env, cx)?,
             _ => Value::seq(
@@ -1332,7 +1336,6 @@ impl<'p> Machine<'p> {
                 self.budget(),
             )?,
         };
-        let sets = self.bind_sets(binds, fenv, cx)?;
         let keys: Vec<Value> = match (binds.len(), &arg) {
             (1, _) => vec![arg.clone()],
             (n, Value::Seq(xs, _)) if xs.len() == n => xs.to_vec(),

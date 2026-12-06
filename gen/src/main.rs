@@ -2684,11 +2684,17 @@ fn front(args: &Args) -> Result<Front> {
                 return true;
             }
             match cfg.constants.iter().find(|(c, _)| c == n) {
-                Some((_, cfg::Value::Bool(true))) => false,
+                Some((_, cfg::Value::Bool(true))) => {
+                    if deferred {
+                        properties.valued.insert(n.clone(), CfgValued::True);
+                    }
+                    false
+                }
                 Some((_, v)) if deferred => {
-                    properties
-                        .valued
-                        .insert(n.clone(), format!("The {what} of {n} is equal to {v}"));
+                    properties.valued.insert(
+                        n.clone(),
+                        CfgValued::Refused(format!("The {what} of {n} is equal to {v}")),
+                    );
                     false
                 }
                 Some((_, v)) => {
@@ -2758,17 +2764,27 @@ fn front(args: &Args) -> Result<Front> {
 struct Properties {
     /// Every PROPERTY the cfg names, in its order
     order: Vec<String>,
-    /// TLC's refusal of each PROPERTY the cfg gives a value other than TRUE, by name; these
-    /// are gone from the cfg's properties
-    valued: HashMap<String, String>,
+    /// Each PROPERTY the cfg gives a value, by name; these are gone from the cfg's properties
+    /// and need no definition
+    valued: HashMap<String, CfgValued>,
+}
+
+/// A cfg value for a PROPERTY that names a declared constant or a definition
+enum CfgValued {
+    /// TLC checks nothing for TRUE
+    True,
+    /// TLC's refusal of any other value
+    Refused(String),
 }
 
 impl Properties {
     /// TLC's refusal of the first PROPERTY it cannot check, if any
     fn check(&self, g: &Gen, hidden: &HashSet<String>) -> Result<()> {
         for n in &self.order {
-            if let Some(m) = self.valued.get(n) {
-                return Err(config_error(m.clone()));
+            match self.valued.get(n) {
+                Some(CfgValued::True) => continue,
+                Some(CfgValued::Refused(m)) => return Err(config_error(m.clone())),
+                None => {}
             }
             if hidden.contains(n.as_str()) || g.cfg_def(n).is_none() {
                 return Err(config_error(format!(

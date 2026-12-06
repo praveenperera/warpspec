@@ -4,6 +4,9 @@
 //! a state listed an interval TLC keeps as written, and a cold check passed on the compiled
 //! tier a spec whose evaluation error tier 0 had found. The generator once raised TLC's
 //! evaluation error testing `\subseteq` on an interval past the set bound, which TLC walks
+//! member by member. Tier 0 once took the first true arm of a disjunct inside ENABLED once
+//! every variable was assigned, evaluated an application's argument before the constructor's
+//! domain, and dropped TLC's totals for a non-Boolean invariant on an initial state
 
 use serde_json::json;
 
@@ -235,4 +238,57 @@ fn let_aliases_assign_variables_identically_across_every_cpu_run() {
             compact: Tlc::Refused,
         },
     );
+}
+
+#[test]
+fn enabled_walks_each_disjunct_once_every_variable_is_assigned() {
+    // TLC's ENABLED has no allAssigned shortcut: once FALSE rejects the first arm's witness
+    // it tries the second arm and raises its Assert (exit 75), and a first arm that is a
+    // witness never reaches it, so x = 0 violates Inv
+    assert_every_run("EnabledLaterArm", &[], &Expect::everywhere(Tlc::Evaluation));
+    let init = [json!({ "x": 0 })];
+    assert_every_run(
+        "EnabledFirstArm",
+        &[],
+        &Expect::everywhere(Tlc::Violated("Inv", &init)),
+    );
+}
+
+#[test]
+fn a_function_constructor_builds_its_domain_before_its_argument() {
+    // TLC builds `[i \in D |-> e]` before it evaluates the argument, so D's Assert (exit
+    // 14) comes before `1 \div x` divides by zero, written in place or named
+    let init = [json!({ "x": 0 })];
+    let domain_first = Tlc::Successor(14, "assert", &init);
+    for module in ["ApplyNextDomainFirst", "ApplyNextDomainFirstNamed"] {
+        assert_every_run(module, &[], &Expect::everywhere(domain_first));
+    }
+    // applied as an action, which the generator refuses
+    for module in ["ApplyActionDomainFirst", "ApplyActionDomainFirstNamed"] {
+        assert_every_run(
+            module,
+            &[],
+            &Expect {
+                tier0: domain_first,
+                compiled: Tlc::Refused,
+                compact: Tlc::Refused,
+            },
+        );
+    }
+}
+
+#[test]
+fn a_non_boolean_invariant_on_an_initial_state_keeps_tlcs_totals() {
+    // TLC stops at x = 0, the first of Init's three states, with 1 generated, 1 distinct
+    // and 1 on the queue at depth 1; the generator refuses the invariant
+    for backend in ["interp", "auto"] {
+        let v = assert_tlc("InitSourceCount", backend, &Tlc::Evaluation);
+        let bfs = &v["stopped_bfs"];
+        let totals = ["generated", "distinct", "queue", "depth"].map(|k| bfs[k].clone());
+        assert_eq!(
+            totals,
+            [json!(1), json!(1), json!(1), json!(1)],
+            "{backend}: {v}"
+        );
+    }
 }

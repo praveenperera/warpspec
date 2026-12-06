@@ -491,8 +491,11 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         // `x' = x /\ (TRUE \/ TRUE)` one successor, and a disjunct after one that holds is
         // never evaluated (with no variables TLC gives no initial state at all). Under
         // -nowarning Next keeps walking, so that action generates two successors
-        // (Tool.java getInitStates and getNextStates0, allAssigned)
-        let tests = self.init || self.witness || self.m.prog.after_assigned == AfterAssigned::Test;
+        // (Tool.java getInitStates and getNextStates0, allAssigned). ENABLED keeps walking
+        // too, so a disjunct whose witness a later conjunct rejects gives way to the next
+        // (Tool.java enabled has no allAssigned)
+        let tests =
+            self.init || (!self.witness && self.m.prog.after_assigned == AfterAssigned::Test);
         if tests && !self.next.is_empty() && self.next.iter().all(Option::is_some) {
             return self.guard(e, env, k, act);
         }
