@@ -158,6 +158,8 @@ mod effect_order;
 
 #[path = "soundness_audit/init_tlc_order.rs"]
 mod init_tlc_order;
+#[path = "soundness_audit/intern_order.rs"]
+mod intern_order;
 
 #[path = "soundness_audit/emitted_stop.rs"]
 mod emitted_stop;
