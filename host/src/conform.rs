@@ -452,15 +452,25 @@ impl<P: Spec> Engine<'_, P> {
                 (Via::Init, _) if !self.checks.init.is_empty() => {
                     state_bits.fill(0);
                     at_level(0);
-                    // the state atoms are evaluated in order up to the first error, which
-                    // leaves the atoms after it unknown: TLC stops on an error in any property,
-                    // so the run does too, rather than leave an initial-state property unchecked
                     let failed = P::live_state(&n.state, true, &mut state_bits);
-                    if failed != 0 {
-                        return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.init, failed - 1) }));
-                    }
-                    if let Some((p, _)) = self.checks.init.iter().find(|(_, a)| !holds(&state_bits, *a)) {
-                        return Ok(Some(Failed { node: id, kind: "initial-state property", name: p.to_string() }));
+                    // initial-predicate atoms are ordered first in cfg order; check them up to
+                    // the first false result or error so neither an error in a later initial
+                    // predicate nor one in a temporal property's atom masks an earlier false
+                    // initial predicate
+                    match crate::init_order::check_init_props(self.checks.init, &state_bits, failed) {
+                        // conform runs no liveness pass after Init, so an error in a temporal
+                        // property's state atom, evaluated after the initial predicates, still
+                        // stops the run once they all hold
+                        crate::init_order::InitPropCheck::Holds if failed != 0 => {
+                            return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.init, failed - 1) }));
+                        }
+                        crate::init_order::InitPropCheck::Holds => {}
+                        crate::init_order::InitPropCheck::Violated(k) => {
+                            return Ok(Some(Failed { node: id, kind: "initial-state property", name: self.checks.init[k].0.to_string() }));
+                        }
+                        crate::init_order::InitPropCheck::Error(code) => {
+                            return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.init, code - 1) }));
+                        }
                     }
                 }
                 (Via::Slot(_), Some(parent)) if !self.checks.action.is_empty() => {
@@ -687,7 +697,7 @@ pub fn run<P: Spec>(args: &GenArgs, c: &ConformArgs) -> Result<Value> {
     // TLC's runtime as the search starts: the ASSUMEs' and Init's register writes done, their
     // prints muted, as conform reports only its verdict
     let _runtime = Runtime(crate::rt::mute(crate::rt::Mute::Prints));
-    rt_begin::<P>(1, false)?;
+    rt_begin::<P>(1, crate::generated::InitEffects::Upfront)?;
     if writes_registers::<P>() {
         notes.push("the model writes TLC's registers with TLCSet as it steps, so a register it reads holds what conform's own order of steps left there, which need not be the order of the system's or of TLC's search".to_string());
     }

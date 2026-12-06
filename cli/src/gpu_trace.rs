@@ -91,6 +91,7 @@ pub fn failure(meta: &ModelMeta, verdict: &Verdict, stop: &KernelStop) -> Option
             EvalError::Invariant(_)
             | EvalError::InitInvariant(_)
             | EvalError::PrunedInvariant { .. }
+            | EvalError::SimInitInvariant(_)
             | EvalError::EncodingOverflow(OverflowSite::Invariant(_)),
         ) => invariant(meta, stop.inv),
         Verdict::Deadlock => Some(Failure::Deadlock),
@@ -289,11 +290,6 @@ pub fn search<X: Expand>(
             };
             let first = warpspec_trace::reconstruct_first_invariant(x, &is_invariant, limit)
                 .map_err(|e| no_trace(e, "GPU trace"))?;
-            if !first.ordered {
-                return Err(NoTrace::Final(
-                    "Init holds a kept state and a state CONSTRAINT prunes that fail different invariants, and the model keeps no order between them".into(),
-                ));
-            }
             let found = invariant(meta, first.code).ok_or_else(|| {
                 NoTrace::Gpu(format!(
                     "no invariant has code {:#x}, a bug in the GPU trace",

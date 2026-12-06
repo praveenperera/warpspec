@@ -69,10 +69,7 @@ impl Faults {
         if self.err == 0 {
             return Ok(());
         }
-        Err(Halt::Stop(Stop {
-            err: self.err,
-            inv: self.inv,
-        }))
+        Err(Halt::Stop(Stop::new(self.err, self.inv)))
     }
 }
 
@@ -1002,8 +999,9 @@ pub(crate) enum Searched {
         /// `[depth, states, new states, ms]` per level, when asked for
         levels: Vec<Value>,
     },
-    /// The spec failed: a violated invariant, a deadlock, an encoding overflow
-    Stopped(Stop),
+    /// The spec failed: a violated invariant, a deadlock, an encoding overflow; `initial` is
+    /// true when the failure stopped the seed level (depth 0)
+    Stopped { stop: Stop, initial: bool },
 }
 
 /// Whether more of a level's misses may follow a batch
@@ -1095,7 +1093,12 @@ pub(crate) fn search<E: Engine>(
     let mut tot = Totals::default();
     match s.run(shape, &mut tot) {
         Ok(()) => {}
-        Err(Halt::Stop(stop)) => return Ok(Searched::Stopped(stop)),
+        Err(Halt::Stop(stop)) => {
+            return Ok(Searched::Stopped {
+                stop,
+                initial: s.depth == 0,
+            });
+        }
         Err(Halt::Fail(e)) => return Err(e),
     }
 
@@ -1123,6 +1126,7 @@ impl<E: Engine> Search<'_, E> {
         // Init's states the CONSTRAINT rejects still count as generated, as in TLC
         tot.gen_all += shape.init_generated;
         tot.gen_in += c.gen_in;
+        tot.init = cur.states;
         tot.distinct += cur.states;
         while cur.states > 0 {
             tot.depth += 1;
@@ -1694,7 +1698,7 @@ mod tests {
         eng.failing_writes = true;
         let cfg = spill_to("blind");
         let searched = search(&mut eng, &shape(&init, true), Some(&cfg), 2, false).expect("search");
-        let Searched::Stopped(stop) = searched else {
+        let Searched::Stopped { stop, .. } = searched else {
             panic!("the search should stop on the invariant");
         };
         assert_eq!((stop.err, stop.inv), (ERR_INVARIANT, 5));
@@ -1771,7 +1775,7 @@ mod tests {
             false,
         )
         .expect("search");
-        let Searched::Stopped(stop) = searched else {
+        let Searched::Stopped { stop, .. } = searched else {
             panic!("the search should stop on the deadlock");
         };
         assert_eq!(stop.err, ERR_DEADLOCK);
@@ -1805,7 +1809,7 @@ mod tests {
         let cfg = spill_to("last-batch");
         let searched =
             search(&mut eng, &shape(&[1 << 8 | 5], true), Some(&cfg), 2, false).expect("search");
-        let Searched::Stopped(stop) = searched else {
+        let Searched::Stopped { stop, .. } = searched else {
             panic!("the search should stop on the invariant");
         };
         assert_eq!((stop.err, stop.inv), (ERR_INVARIANT, 5));

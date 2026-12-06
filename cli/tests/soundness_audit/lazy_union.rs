@@ -1408,6 +1408,21 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
                 ];
                 args.extend(mode.iter().map(String::as_str));
                 let out = run(&args);
+                // on one worker --compact and --spill check a level's successors out of TLC's
+                // order, so they refuse a model that prints as it searches
+                if !mode.is_empty() {
+                    let said = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    assert_eq!(out.status.code(), Some(1), "{what}: {said}");
+                    assert!(
+                        said.contains("Print or PrintT as it searches on one worker"),
+                        "{what}: {said}"
+                    );
+                    continue;
+                }
                 assert_eq!(out.status.code(), Some(0), "{what}");
                 let printed: Vec<&str> = std::str::from_utf8(&out.stdout)
                     .unwrap()

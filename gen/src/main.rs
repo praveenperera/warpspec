@@ -93,10 +93,16 @@ struct Args {
     /// lowered for the liveness pass; the model's header and the generator's output name them
     #[arg(long)]
     skip_liveness: bool,
-    /// Keep every initial state, not only the first with each VIEW, so that a conformance
-    /// check (`warpspec conform`) can match any state Init allows
+    /// Evaluate no VIEW on the initial states, so that a conformance check (`warpspec
+    /// conform`), which fingerprints none, can match any state Init allows even past one whose
+    /// VIEW raises
     #[arg(long)]
     all_init: bool,
+    /// Keep every state Init emits, in Init's order: a state two branches emit twice, and each
+    /// state of a VIEW, as TLC's simulator checks each emission's invariants and picks a
+    /// behavior's first state among them (`warpspec check --simulate`)
+    #[arg(long, conflicts_with = "all_init")]
+    emitted_init: bool,
     /// Also lower the model to MSL for the Metal backend: writes this .metal file and its
     /// metadata beside it as .json, unless the lowering refuses the model, which
     /// --gpu-eligibility then says why
@@ -1869,13 +1875,30 @@ pub enum InitFail {
     Property { at: usize, error: bool },
 }
 
+/// An initial state the CONSTRAINT prunes that fails a check TLC makes on it
+#[derive(Clone, Debug)]
+pub struct InitPruned {
+    pub fail: InitFail,
+    /// Its place in Init's order: how many initial states Init generated before it
+    pub at: u32,
+    /// The state's values in layout order, for the counterexample trace
+    pub vals: Vec<CV>,
+}
+
 pub struct Model {
     pub layout: Layout,
     pub init: Vec<Vec<u64>>,
+    /// The place in Init's order of each of `init`'s states: how many distinct states Init
+    /// generated before it, which orders them with `init_pruned` and Init's effects as TLC
+    /// checks them
+    pub init_at: Vec<u32>,
     pub init_generated: usize,
-    /// The initial states the CONSTRAINT prunes that fail a check TLC makes on them: which
-    /// check, and the state's values in layout order, for the counterexample trace
-    pub init_pruned: Vec<(InitFail, Vec<CV>)>,
+    /// The distinct views among `init`'s states under the cfg's VIEW, which the search keeps
+    /// one state of each; `init.len()` without one
+    pub init_views: usize,
+    /// The initial states the CONSTRAINT prunes that fail a check TLC makes on them. A state
+    /// failing several invariants has one entry for each, its first failure first
+    pub init_pruned: Vec<InitPruned>,
     pub slots: Vec<Slot>,
     pub invariants: Invariants,
     /// The cfg's CONSTRAINT and ACTION_CONSTRAINT operators, in its order, each with its
@@ -2757,6 +2780,36 @@ fn init_values(brs: &[Cx]) -> HashMap<&str, Vec<&CV>> {
     m
 }
 
+/// Which of Init's states the model lists, by the run that reads them. Each lists every state
+/// Init emits up to the branch that raises TLC's error, whatever a pruned state fails: each
+/// driver stops where its TLC mode does, BFS at the first failure in Init's order, `-dfid`
+/// once all of Init is computed, and a conformance check never
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitStream {
+    /// Each distinct state once, for the exhaustive searches: TLC fingerprints a kept state, so
+    /// the VIEW is evaluated on it and Init stops where that raises. A model with temporal
+    /// PROPERTIES lists every state that shares a view, as TLC's second pass over Init after a
+    /// temporal atom's error checks each, and the search keeps the first of each view as it
+    /// admits them; any other lists only that first state, so a run never holds the others
+    Search,
+    /// Each distinct state once with no VIEW evaluated (`--all-init`), as a conformance check
+    /// fingerprints none
+    All,
+    /// Every emission in Init's order, repeats included (`--emitted-init`), as TLC's simulator
+    /// checks each and picks a behavior's first state among them
+    Emitted,
+}
+
+impl InitStream {
+    fn of(args: &Args) -> Self {
+        match (args.all_init, args.emitted_init) {
+            (_, true) => Self::Emitted,
+            (true, false) => Self::All,
+            (false, false) => Self::Search,
+        }
+    }
+}
+
 fn compile_staged(
     args: &Args,
     extra: &BTreeMap<String, BTreeSet<CV>>,
@@ -3317,20 +3370,28 @@ fn compile_staged(
         .map_err(|m| init_failed("", m))?;
     // what Init printed and set, each once though branches share it, then what the CONSTRAINT
     // and invariants evaluated on its states did, which the model replays as a run starts
-    let mut start: Vec<rt::Start> = Vec::new();
+    let mut start: Vec<(u32, rt::Start)> = Vec::new();
     let mut started = BTreeSet::new();
     let mut init = Vec::new();
+    let mut init_at = Vec::new();
     let mut init_pruned = Vec::new();
+    // monotonic count of states Init has emitted so far (including equal states from
+    // separate branches, as TLC increments its generated count for every Init emission), which
+    // gives each kept state, pruned failure and Init effect its place in Init's order
+    let mut emitted: u64 = 0;
     // Init's branches can repeat a state, and Init is a set of states: kept once, in the
-    // order first reached, so the search finds the same levels and a simulation picks each
-    // initial state as often as any other. One branch repeats none, as the members of the set
-    // its last conjunct ranges over are distinct, so a set of millions is not held twice
+    // order first reached, so the search finds the same levels. One branch repeats none, as
+    // the members of the set its last conjunct ranges over are distinct, so a set of millions
+    // is not held twice. TLC's simulator keeps each emission instead ([`InitStream::Emitted`])
+    let stream = InitStream::of(args);
     let mut seen = HashSet::new();
     let one_branch = init_brs.iter().filter(|b| !b.dead).count() == 1;
     let lay = g.layout.as_ref().unwrap();
-    // the packed views of the initial states kept so far, and whether TLC stops on the view
-    // of the state after them
+    // the packed views of the initial states listed so far
     let mut init_views: HashSet<Vec<u64>> = HashSet::new();
+    // whether Init lists the states that share an earlier state's view: only TLC's second pass
+    // over Init, after a temporal atom raises on an initial state, checks them
+    let view_copies = !live.state.is_empty();
     let mut init_error = None;
     let init_reads = g.rt.reads() > reads_before_init;
     let sets_before_checks = g.rt.sets();
@@ -3339,14 +3400,20 @@ fn compile_staged(
     g.rt.restart();
     // the Init branch that raises TLC's error after the states before it
     let mut cut = None;
+    let mut kept_after_pruned_fail = false;
+    let mut pruned_init_reads = false;
+    let mut init_constraint_reads = false;
+    let mut init_view_reads = false;
     'brs: for (i, b) in init_brs.iter().enumerate() {
         if !b.pre.is_empty() || !b.post.is_empty() {
             bail!("Init has a guard that is not constant");
         }
+        // the branch's effects run once TLC has checked the states emitted before it
+        let fx_at = emitted.min(u32::MAX as u64) as u32;
         for x in b.effects.start() {
             if started.insert(x.id) {
                 g.rt.replay(x);
-                start.push(x.clone());
+                start.push((fx_at, x.clone()));
             }
         }
         // an Init that fails an Assert or a range check is a TLC error, not a state; Init is
@@ -3367,7 +3434,7 @@ fn compile_staged(
             let Some(why) = raised else {
                 bail!("Init raises a check that may fail: {c}");
             };
-            if init.is_empty() && init_pruned.is_empty() {
+            if emitted == 0 {
                 return Err(init_eval_error(why));
             }
             // TLC checks each initial state as Init finds it, so the run checks the states
@@ -3378,7 +3445,7 @@ fn compile_staged(
             );
             init_error = Some(InitStop::Eval(format!("{INIT_FAILED}{why}")));
             cut = Some(i);
-            break;
+            break 'brs;
         }
         // a branch false after its effects ran is no state, though TLC ran them
         if b.dead {
@@ -3406,7 +3473,10 @@ fn compile_staged(
                 assigns: assigns.clone().into_owned(),
                 ..Default::default()
             };
+            let at = emitted.min(u32::MAX as u64) as u32;
+            emitted = emitted.saturating_add(1);
             let mut ok = true;
+            let reads = g.rt.reads();
             for c in &cfg.constraints {
                 // TLC stops at the first CONSTRAINT that is false, so the ones after it never
                 // fail
@@ -3421,10 +3491,13 @@ fn compile_staged(
                     v => bail!("constraint {c} on an initial state is not constant: {v:?}"),
                 }
             }
+            if g.rt.reads() > reads && !init.is_empty() {
+                init_constraint_reads = true;
+            }
             if let Some((c, _)) = cx.checks.first() {
                 bail!("a CONSTRAINT on an initial state raises a check that may fail: {c}");
             }
-            start.append(&mut cx.effects.take_start());
+            start.extend(cx.effects.take_start().into_iter().map(|x| (at, x)));
             // TLC fingerprints an initial state the CONSTRAINT keeps, which evaluates any lazy
             // \cap or \ it holds; one it prunes keeps them lazy for the invariants it still checks
             let mut lazy_raises = false;
@@ -3444,14 +3517,14 @@ fn compile_staged(
                         "an initial state the CONSTRAINT keeps holds a lazy \\cap or \\ that raises TLC's error when evaluated ({why}), which TLC under the VIEW stores unevaluated"
                     ),
                     Ok(Some(why)) if ok => {
-                        if init.is_empty() && init_pruned.is_empty() {
+                        if at == 0 {
                             return Err(init_eval_error(&why));
                         }
                         notes.push(
                             "Init raises TLC's error after its first initial states, so the run checks those and then stops on it, as TLC does".to_string(),
                         );
                         init_error = Some(InitStop::Eval(format!("{INIT_FAILED}{why}")));
-                        cut = Some(i);
+                        cut = Some(i + 1);
                         break 'brs;
                     }
                     Err(m) if ok => return Err(init_failed("", m)),
@@ -3470,7 +3543,9 @@ fn compile_staged(
             }
             // an initial state the CONSTRAINT prunes need not fit bounds the CONSTRAINT set,
             // but TLC still checks the invariants and the PROPERTIES' initial-state conjuncts
-            // on it, so the first that fails is recorded for the run to report
+            // on it, so what fails is recorded for the run to report: every false invariant up
+            // to the first that raises, as TLC's -continue reports each on an initial state,
+            // else the first PROPERTY conjunct that fails
             if !ok {
                 // whether the check fails on the state: Some(true) where evaluating it raises
                 // TLC's error, which a value that is no Boolean is too
@@ -3481,8 +3556,18 @@ fn compile_staged(
                         assigns: assigns.clone().into_owned(),
                         ..Default::default()
                     };
+                    let reads = g.rt.reads();
                     let held = g.ev(&mut cx, env, p);
-                    start.append(&mut cx.effects.take_start());
+                    if !cx.effects.take_start().is_empty() {
+                        bail!(
+                            "{what} runs TLC's TLCSet, Print or PrintT on an initial state the \
+                             CONSTRAINT prunes: TLC runs those effects in Init's order and stops on \
+                             a failing invariant unless -continue is set, which is not supported"
+                        );
+                    }
+                    if g.rt.reads() > reads && !init.is_empty() {
+                        pruned_init_reads = true;
+                    }
                     // the state's values are constants, so a check that is simply false, such
                     // as a failed Assert's, is one TLC raises evaluating it
                     let raised = cx.checks.iter().any(|(c, k)| c == "false" && k.raises());
@@ -3499,29 +3584,32 @@ fn compile_staged(
                         ),
                     }
                 };
-                let mut fail = None;
-                for (i, (n, p, env)) in inv_list.iter().enumerate() {
+                // the state's first failure comes first, so a run that stops reports it alone
+                let mut failed = Vec::new();
+                for (j, (n, p, env)) in inv_list.iter().enumerate() {
                     if let Some(error) = fails(&format!("invariant {n}"), env, p)? {
-                        fail = Some(InitFail::Invariant { at: i, error });
-                        break;
-                    }
-                }
-                if fail.is_none() {
-                    for (k, (n, a)) in live.inits.iter().enumerate() {
-                        let at = &live.state[*a];
-                        if let Some(error) = fails(&format!("PROPERTY {n}"), &at.env, at.ast)? {
-                            fail = Some(InitFail::Property { at: k, error });
+                        failed.push(InitFail::Invariant { at: j, error });
+                        if error {
                             break;
                         }
                     }
                 }
-                if let Some(f) = fail {
+                if failed.is_empty() {
+                    for (k, (n, a)) in live.inits.iter().enumerate() {
+                        let at = &live.state[*a];
+                        if let Some(error) = fails(&format!("PROPERTY {n}"), &at.env, at.ast)? {
+                            failed.push(InitFail::Property { at: k, error });
+                            break;
+                        }
+                    }
+                }
+                if !failed.is_empty() {
                     if lazy_raises {
                         bail!(
                             "an invariant fails on an initial state the CONSTRAINT prunes that holds a lazy \\cap or \\ TLC cannot evaluate, which TLC evaluates printing the state"
                         );
                     }
-                    let vals = lay
+                    let vals: Vec<CV> = lay
                         .vars
                         .iter()
                         .map(|(n, _)| match assigns.get(n) {
@@ -3529,14 +3617,21 @@ fn compile_staged(
                             _ => unreachable!("checked constant above"),
                         })
                         .collect();
-                    init_pruned.push((f, vals));
+                    init_pruned.extend(failed.into_iter().map(|fail| InitPruned {
+                        fail,
+                        at,
+                        vals: vals.clone(),
+                    }));
                 }
+                // TLC's exhaustive search stops Init at an initial state whose invariant raises
+                // an error, even under -continue, but `-dfid` computes all of Init first and a
+                // conformance check stops nowhere, so the later states stay listed and the
+                // search stops at this one in Init's order
                 continue;
             }
             // TLC fingerprints an initial state the CONSTRAINT keeps, so it evaluates the view
-            // there, and keeps only the first state found with each view; `--all-init` keeps
-            // them all, as a log may start in any of them
-            if let (Some((n, body, _)), Some(vc), false) = (view_def, &view, args.all_init) {
+            // there and stops where that raises; the search keeps the first state of each view
+            if let (Some((n, body, _)), Some(vc), InitStream::Search) = (view_def, &view, stream) {
                 let mut cx = Cx {
                     init: true,
                     assigns: assigns.clone().into_owned(),
@@ -3544,6 +3639,7 @@ fn compile_staged(
                 };
                 // on an initial state every check is constant, so one left is one that fails,
                 // such as a false Assert
+                let reads = g.rt.reads();
                 let ev = match g.ev(&mut cx, &None, body) {
                     _ if vc.ok == "false" => Err(cv::eval_error("it fails on every state".into())),
                     Ok(V::C(_)) if !cx.checks.is_empty() => {
@@ -3551,12 +3647,17 @@ fn compile_staged(
                     }
                     r => r,
                 };
+                if g.rt.reads() > reads && !init.is_empty() {
+                    init_view_reads = true;
+                }
                 match ev {
                     Ok(V::C(v)) => {
                         let mut vw = vec![0u64; vc.words];
                         g.pack_const(&vc.lay, &v, &mut vw)
                             .map_err(|m| eyre!("VIEW {n} of an initial state: {m}"))?;
-                        if !init_views.insert(vw) {
+                        // TLC checks nothing more of a state whose view it has seen; its
+                        // emission is counted and its effects keep their place
+                        if !init_views.insert(vw) && !view_copies {
                             continue;
                         }
                     }
@@ -3566,6 +3667,7 @@ fn compile_staged(
                             "VIEW {n}: evaluating it on an initial state fails ({m}), so the run stops there, as TLC does"
                         ));
                         init_error = Some(InitStop::View);
+                        cut = Some(i + 1);
                         break 'brs;
                     }
                     Err(m) => bail!("VIEW {n} of an initial state: {m}"),
@@ -3578,8 +3680,12 @@ fn compile_staged(
                 };
                 g.pack_const(l, v, &mut words).map_err(e)?;
             }
-            if one_branch || seen.insert(words.clone()) {
+            if stream == InitStream::Emitted || one_branch || seen.insert(words.clone()) {
+                if !init_pruned.is_empty() {
+                    kept_after_pruned_fail = true;
+                }
                 init.push(words);
+                init_at.push(at);
             }
         }
     }
@@ -3624,7 +3730,7 @@ fn compile_staged(
     }
     let init_sets = start
         .iter()
-        .any(|x| matches!(x.what, rt::StartKind::Set(..)));
+        .any(|(_, x)| matches!(x.what, rt::StartKind::Set(..)));
 
     // which invariants run TLC's operators on a successor, which its slot's checks of a pruned
     // successor cannot, and whether the CONSTRAINT or one of them does, so the residual
@@ -4205,6 +4311,40 @@ fn compile_staged(
              finds the next, which is not supported"
         );
     }
+    if kept_after_pruned_fail
+        && let Some((i, _)) = each
+            .iter()
+            .zip(&invariant_effects)
+            .find(|(_, fx)| !fx.is_empty())
+    {
+        bail!(
+            "invariant {} runs TLC's TLCSet, Print or PrintT on a later initial state after an \
+             initial state the CONSTRAINT prunes failed: TLC stops before checking the later \
+             initial state unless -continue is set, which is not supported",
+            i.name
+        );
+    }
+    if pruned_init_reads && g.rt.sets() > sets_before_invariants {
+        bail!(
+            "an invariant reads a register on an initial state the CONSTRAINT prunes while an \
+             invariant writes one on an earlier initial state: TLC checks each initial state's \
+             invariants in Init's order, which is not supported"
+        );
+    }
+    if init_constraint_reads && g.rt.sets() > sets_before_invariants {
+        bail!(
+            "a CONSTRAINT reads a register on an initial state while an invariant writes one on \
+             an earlier initial state: TLC checks each initial state's invariants before the next \
+             state's CONSTRAINT, which is not supported"
+        );
+    }
+    if init_view_reads && g.rt.sets() > sets_before_invariants {
+        bail!(
+            "a VIEW reads a register on an initial state while an invariant writes one on an \
+             earlier initial state: TLC checks each initial state's invariants before the next \
+             state's VIEW, which is not supported"
+        );
+    }
     // a successor the CONSTRAINT or ACTION_CONSTRAINT prunes has its invariants checked over
     // the values its slot computes, which leaves out one that runs TLC's operators there; so
     // one that runs them and may fail is refused
@@ -4285,11 +4425,12 @@ fn compile_staged(
     let ops = g.rt.ops();
     // a model that reads the registers as it runs starts from what the ASSUMEs set
     if !ops.is_empty() {
-        start.splice(0..0, g.rt.seeded());
+        start.splice(0..0, g.rt.seeded().into_iter().map(|x| (0, x)));
     }
     let rt = (!ops.is_empty() || !start.is_empty()).then(|| rt::RtModel {
         start,
         one_worker: g.rt.writes(),
+        prints: g.rt.prints(),
         ops: ops.clone(),
         constraint: rt_constraint,
         invariants: invariant_effects,
@@ -4308,9 +4449,14 @@ fn compile_staged(
         ));
     }
 
-    // TLC counts every initial state getInitStates produces (including repeats from
-    // overlapping disjuncts or lazy unions), before deduplicating into the fingerprint set
-    let init_generated: usize = init_brs.iter().map(Cx::init_count).sum();
+    // TLC counts every state Init emits as generated, including equal states emitted by
+    // separate branches, before deduplicating into the fingerprint set
+    let init_generated = usize::try_from(emitted).unwrap_or(usize::MAX);
+    let init_views = if view.is_some() && stream == InitStream::Search {
+        init_views.len()
+    } else {
+        init.len()
+    };
     let pruned_slots = slots.iter().filter(|s| s.pruned.is_some()).count();
     if pruned_slots > 0 {
         notes.push(format!(
@@ -4395,8 +4541,10 @@ fn compile_staged(
         interned,
         layout,
         init,
+        init_at,
         init_pruned,
         init_generated,
+        init_views,
         slots,
         invariants,
         constraints: (cfg.constraints.iter().map(|c| ("CONSTRAINT", c.clone())))
@@ -6574,6 +6722,8 @@ mod tests {
         )
         .expect("InitDup generates");
         std::fs::remove_dir_all(&dir).unwrap();
+        // TLC reports "4 states generated, with 3 of them distinct" on InitDup: Init keeps each
+        // distinct state once while counting every generated initial state
         assert_eq!((model.init.len(), model.init_generated), (3, 4));
         assert_eq!(
             model
@@ -6938,8 +7088,10 @@ mod tests {
     type CfgCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
 
     /// TLC fingerprints a state by its VIEW: the view is hashed in `fingerprint` from words of
-    /// its own, so the state keeps the words it has without a VIEW, Init keeps the first state
-    /// with each view, and an error evaluating the view stops the run where TLC stops
+    /// its own, so the state keeps the words it has without a VIEW, Init lists the first state
+    /// with each view (every state, for a model with temporal PROPERTIES, whose search keeps
+    /// the first with each view), and an error evaluating the view stops the run where TLC
+    /// stops
     #[test]
     fn view_fingerprints_the_view_without_state_words() {
         let main = "EXTENDS Naturals, Sequences\nVARIABLES x, tag, hist\nInit == x \\in 0..2 /\\ tag \\in {\"a\", \"b\"} /\\ hist = <<>>\nNext == x < 3 /\\ x' = x + 1 /\\ UNCHANGED tag /\\ hist' = Append(hist, x)\nW == [i \\in 0..2 |-> i * 10]\nPlain == x\nPicky == W[x]\nPair == <<x, {x, 3 - x}, [k |-> tag]>>";
@@ -6968,12 +7120,14 @@ mod tests {
                 r.notes.iter().any(|n| n.contains("exploration order")),
                 "{v}"
             );
-            // six initial states, three views
+            // six initial states, three views: with no temporal PROPERTY, Init lists the first
+            // state of each view alone, and counts all six as generated
             assert_eq!((base.init.len(), base.init_generated), (6, 6));
             let kept = if v == "Pair" { 6 } else { 3 };
+            assert_eq!(m.init.len(), kept, "{v}");
             assert_eq!(
                 (
-                    m.init.len(),
+                    m.init_views,
                     m.init_generated,
                     m.init_error == Some(crate::InitStop::View)
                 ),
@@ -6993,8 +7147,19 @@ mod tests {
         let (m, _) =
             compile_model("view-init", &[("Main", &init_fail)], &cfg("VIEW Picky\n")).unwrap();
         assert_eq!(m.init_error, Some(crate::InitStop::View));
-        // the set is enumerated in value order, so x = 0, 1 and 2 come before x = 3
-        assert_eq!(m.init.len(), 3);
+        // the set is enumerated in value order, so x = 0, 1 and 2 come before x = 3, the first
+        // tag of each listed for its view
+        assert_eq!((m.init.len(), m.init_views), (3, 3));
+        // a temporal PROPERTY lists both tags of each, for TLC's second pass over Init after a
+        // temporal atom's error, at the places Init generated them
+        let live = format!("{init_fail}\nLive == <>(x = 2)");
+        let (m, _) = compile_model(
+            "view-init-live",
+            &[("Main", &live)],
+            &cfg("VIEW Picky\nPROPERTY Live\n"),
+        )
+        .unwrap();
+        assert_eq!((m.init.len(), m.init_views), (6, 3));
         // and in TLC's value order, which takes strings by when TLC interned each, so a VIEW
         // every state shares keeps the first written, whatever its text
         let strings = "VARIABLE x\nInit == x \\in {\"zz_kept\", \"aa_dropped\"}\nNext == UNCHANGED x\nV == 0\nInv == x # \"aa_dropped\"";
@@ -7011,7 +7176,26 @@ mod tests {
         // is 0 and "zz_kept" 1
         assert_eq!(all.init, [[1], [0]], "x = \"zz_kept\" comes first");
         assert_eq!(m.init_generated, 2);
+        // the first listed for the one view, at its place in Init's order
         assert_eq!(m.init, [[1]], "the VIEW keeps x = \"zz_kept\"");
+        assert_eq!((m.init_at.as_slice(), m.init_views), (&[0][..], 1));
+        // a view shared by a later state leaves that state's place counted
+        let later = strings
+            .replace(
+                "{\"zz_kept\", \"aa_dropped\"}",
+                "{\"zz_kept\", \"aa_dropped\", \"mm_new\"}",
+            )
+            .replace("V == 0", "V == x = \"mm_new\"");
+        let (m, _) = compile_model(
+            "view-init-places",
+            &[("Main", &later)],
+            &format!("{cfg_strings}VIEW V\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            (m.init.len(), m.init_at.as_slice(), m.init_generated),
+            (2, &[0, 2][..], 3)
+        );
     }
 
     /// The view TLC evaluates is the cfg's substitute for it, and one that fails, or that TLC
@@ -7102,7 +7286,7 @@ mod tests {
         let kept = |rest: &str| {
             let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW ViewOp\n{rest}");
             let (m, _) = compile_model("scoped", &[("Main", main), ("Sub", sub)], &cfg).unwrap();
-            m.init.len()
+            m.init_views
         };
         // TLC's view stays x past a module-scoped override, and takes Rep through `<-`
         assert_eq!(kept("CONSTANT ViewOp <-[Sub] Rep\n"), 3);
@@ -7127,7 +7311,7 @@ mod tests {
                 .unwrap()
                 .0
         };
-        // (cfg, initial states kept, init error, the view fails everywhere)
+        // (cfg, distinct views among the initial states, init error, the view fails everywhere)
         let cases = [
             ("VIEW Zero\nCONSTANT Zero <- Pass\n", 3, false, false),
             // TLC keeps a numeral or string literal a definition, so every state has one view
@@ -7163,7 +7347,7 @@ mod tests {
             let vc = m.view.as_ref().expect("a VIEW model has view code");
             assert_eq!(
                 (
-                    m.init.len(),
+                    m.init_views,
                     m.init_error == Some(crate::InitStop::View),
                     vc.ok == "false"
                 ),
@@ -8631,7 +8815,11 @@ ASSUME (SUBSET (1..13)) \in SUBSET {E \in SUBSET (1..21) : \A e \in E : e <= 13}
             }
         }
         let m = warpspec_lir::lower(&emit::file(model, report)).expect("the model lowers");
-        let it = Interp::new(&m).expect("an interpreter");
+        // the callers run on a thread of GEN_STACK, where an unoptimized build's frames for a
+        // large model's nested successors pass the interpreter's default budget
+        let it = Interp::new(&m)
+            .expect("an interpreter")
+            .with_stack_budget(crate::GEN_STACK / 2);
         let mut seen = std::collections::HashSet::new();
         let mut queue: std::collections::VecDeque<Vec<u64>> = model.init.iter().cloned().collect();
         let mut out = Vec::new();

@@ -44,6 +44,7 @@ pub struct Tracer {
     init: Vec<u64>,
     /// Init's pruned states' invariant codes, 0 for any other check they fail
     init_pruned: Vec<u32>,
+    init_at: Vec<u32>,
     cursor_words: usize,
     check_deadlock: bool,
     max_run: usize,
@@ -103,6 +104,7 @@ impl Tracer {
                     })
                     .collect()
             }),
+            init_at: model.meta.init_at.clone(),
             cursor_words: codes.map_or(1, |c| c.cursor_words.max(1)),
             check_deadlock: model.meta.check_deadlock,
             max_run: max_run.clamp(1, MAX_RUN),
@@ -163,6 +165,10 @@ impl Expand for Tracer {
 
     fn init_pruned(&self) -> &[u32] {
         &self.init_pruned
+    }
+
+    fn init_at(&self) -> &[u32] {
+        &self.init_at
     }
 
     fn init(&mut self) -> R<States> {

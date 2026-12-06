@@ -6,10 +6,11 @@
 
 use serde_json::{Value, json};
 use warpspec_lir::gpu::{Blocker, Kind, Location, SubjectKind};
-use warpspec_lir::meta::{Liveness, ModelMeta, PrunedFail, Stop as KernelStop};
+use warpspec_lir::meta::{
+    InitCutoff, InitItem, Liveness, ModelMeta, PrunedFail, Stop as KernelStop,
+};
 
 use crate::check::CheckOptions;
-use crate::outcome::{Stop, StopKind};
 use crate::runner::Simulate;
 
 /// The kernels' error bits, as host/src/generated.rs numbers them
@@ -81,18 +82,9 @@ impl Cause {
 
     fn stop(self) -> KernelStop {
         match self {
-            Self::Deadlock => KernelStop {
-                err: ERR_DEADLOCK,
-                inv: 0,
-            },
-            Self::Invariant(code) => KernelStop {
-                err: ERR_INVARIANT,
-                inv: code,
-            },
-            Self::Overflow => KernelStop {
-                err: ERR_ENCODING,
-                inv: 0,
-            },
+            Self::Deadlock => KernelStop::new(ERR_DEADLOCK, 0),
+            Self::Invariant(code) => KernelStop::new(ERR_INVARIANT, code),
+            Self::Overflow => KernelStop::new(ERR_ENCODING, 0),
         }
     }
 }
@@ -179,41 +171,37 @@ pub fn oxide_blocker() -> Blocker {
     .about(SubjectKind::Env, "WARPSPEC_CUDA_BACKEND")
 }
 
-/// The first of Init's states that fails an invariant, `codes` holding each kept one's, which
-/// fails the run before any walk, as TLC checks every initial state first, in Init's order: the
-/// first kept one, else the first the CONSTRAINT prunes, as the CPU runner takes them
-/// (`first_init_failure` in host/src/generated.rs). The model keeps no order between the kept
-/// and the pruned ones, so where one of each fails a different invariant the check stops
-pub fn init_failure(codes: &[u32], meta: &ModelMeta) -> Result<Option<Ended>, Stop> {
-    let kept = codes
-        .iter()
-        .enumerate()
-        .find(|&(_, &c)| c != 0)
-        .map(|(i, &code)| (InitAt::Kept(i), code));
-    let mut pruned = meta.pruned.codes().into_iter().flat_map(|p| {
-        p.init
-            .iter()
-            .enumerate()
-            .filter(|&(_, &c)| c != 0)
-            .filter_map(move |(j, &c)| match p.parse(c) {
-                PrunedFail::Invariant(c) => Some((InitAt::Pruned(j), c)),
-                PrunedFail::Property | PrunedFail::Truncated => None,
-            })
-    });
-    let first = match kept {
-        Some((_, k)) if pruned.any(|(_, c)| c != k) => {
-            return Err(Stop::new(
-                StopKind::Runner,
-                format!(
-                    "an initial state and one CONSTRAINT prunes fail different invariants; {}",
-                    tla_gpu_host::generated::INIT_ORDER_UNKNOWN
-                ),
-            ));
+/// The first initial state in Init's order (`init_at`) with a nonzero invariant code, `codes`
+/// holding each kept one's, which fails the run before any walk, as TLC checks every initial
+/// state first (kept and CONSTRAINT-pruned alike)
+pub fn init_failure(codes: &[u32], meta: &ModelMeta) -> Option<Ended> {
+    let pruned = meta.pruned.codes();
+    for (_, item) in meta.init_items() {
+        match item {
+            InitItem::Kept(i) => {
+                let code = codes.get(i).copied().unwrap_or(0);
+                if code != 0 {
+                    return Some(Ended::Init {
+                        at: InitAt::Kept(i),
+                        code,
+                    });
+                }
+            }
+            InitItem::Pruned(j) => {
+                let Some(p) = pruned else { continue };
+                let c = p.init.get(j).copied().unwrap_or(0);
+                if c != 0
+                    && let PrunedFail::Invariant(code) = p.parse(c)
+                {
+                    return Some(Ended::Init {
+                        at: InitAt::Pruned(j),
+                        code,
+                    });
+                }
+            }
         }
-        Some(k) => Some(k),
-        None => pruned.next(),
-    };
-    Ok(first.map(|(at, code)| Ended::Init { at, code }))
+    }
+    None
 }
 
 /// A finished GPU simulation in the runner's output formats
@@ -256,17 +244,28 @@ pub fn ran(
         },
         "extra": extra,
     });
-    let cause = match ended {
-        Ended::Passed => None,
-        Ended::Failed { err, code, .. } => Cause::of(err, code),
-        Ended::Init { code, .. } => Some(Cause::Invariant(code)),
+    let (cause, stop) = match ended {
+        Ended::Passed => (None, None),
+        Ended::Failed { err, code, .. } => {
+            let c = Cause::of(err, code);
+            (c, c.map(Cause::stop))
+        }
+        Ended::Init { code, .. } => (
+            Some(Cause::Invariant(code)),
+            Some(KernelStop::in_init(
+                ERR_INVARIANT,
+                code,
+                InitCutoff {
+                    generated: meta.init_generated,
+                    distinct: 0,
+                },
+            )),
+        ),
     };
     Ran {
         success: cause.is_none(),
         stdout: summary.to_string(),
-        stderr: cause.map_or_else(String::new, |c| {
-            format!("Error: {}", meta.stop_message(&c.stop()))
-        }),
+        stderr: stop.map_or_else(String::new, |s| format!("Error: {}", meta.stop_message(&s))),
         cause,
     }
 }
@@ -291,6 +290,7 @@ mod tests {
             int_bits: 64,
             runtime: None,
             pruned: Default::default(),
+            init_at: Vec::new(),
         }
     }
 
@@ -359,53 +359,54 @@ mod tests {
     }
 
     #[test]
-    fn init_failure_is_the_first_failing_state_in_inits_order() {
-        let m = meta();
-        assert_eq!(init_failure(&[0, 0], &m).ok(), Some(None));
-        // the first failing state wins, not the lowest code
+    fn init_failure_follows_init_order() {
+        let mut m = meta();
+        m.init = vec![0, 1, 2, 3];
+        assert_eq!(init_failure(&[0, 0, 0, 0], &m), None);
+        // earlier Init state failing code 2 beats a later Init state failing code 1
         assert_eq!(
-            init_failure(&[0, 2, 1, 1], &m).ok(),
-            Some(Some(Ended::Init {
+            init_failure(&[0, 2, 1, 1], &m),
+            Some(Ended::Init {
                 at: InitAt::Kept(1),
                 code: 2
-            }))
+            })
         );
-        // a pruned initial state fails too; a property's code and a sequence cut short are no
-        // invariant's
-        let pruned = |init: Vec<u32>| ModelMeta {
+        // a pruned initial state fails too, ordered with kept states by `init_at`; a property's
+        // code and a sequence cut short are no invariant's
+        let pruned = |init: Vec<u32>, init_at: Vec<u32>| ModelMeta {
             pruned: warpspec_lir::meta::Pruned::Checked(warpspec_lir::meta::PrunedCodes {
                 init,
                 property: 1 << 28,
                 truncated: 1 << 27,
                 cursor_words: 1,
             }),
+            init_at,
             ..meta()
         };
-        let m = pruned(vec![1 << 28 | 1, 1 << 27, 2]);
+        let m = pruned(vec![1 << 28 | 1, 1 << 27, 2], Vec::new());
         assert_eq!(
-            init_failure(&[0, 0], &m).ok(),
-            Some(Some(Ended::Init {
+            init_failure(&[0, 0], &m),
+            Some(Ended::Init {
                 at: InitAt::Pruned(2),
                 code: 2
-            }))
+            })
         );
-        // a kept and a pruned state failing the same invariant: the kept one, which a trace
-        // reaches the same way
+        // without init_at, kept states come before pruned states
         assert_eq!(
-            init_failure(&[0, 2], &m).ok(),
-            Some(Some(Ended::Init {
+            init_failure(&[0, 2], &m),
+            Some(Ended::Init {
                 at: InitAt::Kept(1),
                 code: 2
-            }))
+            })
         );
-        // failing different invariants, whose order the model does not keep, stops the check
-        let stop = init_failure(&[0, 2], &pruned(vec![0, 1])).expect_err("an unknown order");
-        assert_eq!(stop.kind, StopKind::Runner);
-        assert!(
-            stop.message
-                .contains("keeps no order between Init's kept and pruned"),
-            "{}",
-            stop.message
+        // with init_at placing a pruned failure before a kept failure, the pruned one wins
+        let m = pruned(vec![0, 2], vec![1, 2, 0, 0]);
+        assert_eq!(
+            init_failure(&[0, 1], &m),
+            Some(Ended::Init {
+                at: InitAt::Pruned(1),
+                code: 2
+            })
         );
     }
 }

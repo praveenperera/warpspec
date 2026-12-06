@@ -105,11 +105,11 @@ fn the_first_failing_successor_wins_whatever_its_invariant() {
     }
 }
 
-/// Init's kept and pruned states keep no order between them in the model, so where a kept
-/// initial state and a pruned one fail different invariants every search stops with an error
-/// rather than guess which TLC meets first (TLC 2026.12.01 reports Second on the pruned x = 1)
+/// Init's kept and pruned states fail in Init's order, the model listing each one's place, so
+/// where a kept initial state and a pruned one fail different invariants every search reports
+/// the one Init emits first: TLC 2026.12.01 reports Second on the pruned x = 1
 #[test]
-fn init_states_failing_different_invariants_stop_the_check() {
+fn init_states_failing_different_invariants_fail_in_inits_order() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let (tla, cfg) = write_spec(
         dir.path(),
@@ -124,13 +124,13 @@ fn init_states_failing_different_invariants_stop_the_check() {
         for mode in &runs {
             let (code, v) = check(&tla, &cfg, backend, mode);
             let what = format!("{backend} {mode:?}: {v}");
-            assert_eq!(code, Some(1), "{what}");
-            assert!(
-                v["error"]["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("keeps no order between Init's kept and pruned")),
-                "{what}"
-            );
+            assert_eq!(code, Some(12), "{what}");
+            assert_eq!(v["violation"]["property"], "Second", "{what}");
+            let trace = v["trace"]
+                .as_array()
+                .unwrap_or_else(|| panic!("a trace: {what}"));
+            let xs: Vec<_> = trace.iter().map(|s| s["tla"]["x"].clone()).collect();
+            assert_eq!(xs, ["1"], "{what}");
         }
     }
 }

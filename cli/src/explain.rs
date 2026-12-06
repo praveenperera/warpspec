@@ -128,12 +128,12 @@ pub fn apply(
         ) if tlc_ints => Site::Next {
             action: action.clone(),
         },
-        Verdict::Error(EvalError::Invariant(n) | EvalError::InitInvariant(n)) if tlc_ints => {
-            Site::Invariant {
-                name: n.clone(),
-                pruned: false,
-            }
-        }
+        Verdict::Error(
+            EvalError::Invariant(n) | EvalError::InitInvariant(n) | EvalError::SimInitInvariant(n),
+        ) if tlc_ints => Site::Invariant {
+            name: n.clone(),
+            pruned: false,
+        },
         Verdict::Error(EvalError::PrunedInvariant { name, .. }) => Site::Invariant {
             name: name.clone(),
             pruned: true,

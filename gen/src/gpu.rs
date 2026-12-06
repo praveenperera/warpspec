@@ -227,17 +227,12 @@ fn pruned_checks(skips: &str, b: Blocker, model: &Model, src: Option<&Source>) -
         let invs = p.invs.iter().map(|i| i.name.as_str());
         invs.chain((0..p.actions.len()).filter_map(action))
     });
-    let on_init = model
-        .init_pruned
-        .iter()
-        .filter_map(|(fail, _)| match *fail {
-            crate::InitFail::Invariant { at, .. } => {
-                model.invariants.each.get(at).map(|v| v.name.as_str())
-            }
-            crate::InitFail::Property { at, .. } => {
-                model.live.inits.get(at).map(|(n, _)| n.as_str())
-            }
-        });
+    let on_init = model.init_pruned.iter().filter_map(|p| match p.fail {
+        crate::InitFail::Invariant { at, .. } => {
+            model.invariants.each.get(at).map(|v| v.name.as_str())
+        }
+        crate::InitFail::Property { at, .. } => model.live.inits.get(at).map(|(n, _)| n.as_str()),
+    });
     let mut checks: Vec<&str> = Vec::new();
     for n in on_successors.chain(on_init) {
         if !checks.contains(&n) {

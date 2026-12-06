@@ -30,7 +30,7 @@ use std::time::Instant;
 use color_eyre::eyre::{Report, Result};
 use serde_json::{Value, json};
 
-use crate::generated::{Cause, GenSink, InitFailure, InvFailure, PrunedFail, RaisedOn, Spec, Stopped, summary};
+use crate::generated::{Cause, GenSink, InvFailure, PrunedFail, RaisedOn, Spec, Stopped, summary};
 use crate::trace::{self, Target};
 use crate::Totals;
 
@@ -333,30 +333,33 @@ impl<P: Spec> Search<P> {
 
     /// Checks Init, then runs iterations `1..max_depth`; whether a last iteration found no
     /// state, so every reachable state was checked, and how many iterations ran
-    /// `init_failure` is the first initial state that fails an invariant, kept or pruned
-    fn run(&mut self, max_depth: u32, init_failure: Option<InitFailure>) -> Result<(bool, u32), Failure<P::St>> {
+    fn run(&mut self, max_depth: u32) -> Result<(bool, u32), Failure<P::St>> {
         // Init's states the CONSTRAINT rejects still count as generated, as in TLC
         self.tot.gen_all += P::meta().init_generated;
         let mut roots = Vec::new();
-        for (i, s) in P::init().iter().enumerate() {
-            self.tot.gen_in += 1;
-            let fp = P::fingerprint(s);
-            if self.discover(fp, 0).1 {
-                if let Some(InitFailure::Kept { index, code }) = init_failure
-                    && index == i
-                {
-                    return Err(Failure::Invariant { code, states: vec![*s], beside: false });
+        for (_, item) in crate::init_order::items::<P>() {
+            match item {
+                crate::init_order::Item::Kept(i) => {
+                    let s = &P::init()[i];
+                    self.tot.gen_in += 1;
+                    let fp = P::fingerprint(s);
+                    if self.discover(fp, 0).1 {
+                        let code = P::invariants_hold(s);
+                        if code != 0 {
+                            return Err(Failure::Invariant { code, states: vec![*s], beside: false });
+                        }
+                        roots.push((*s, fp));
+                    }
                 }
-
-                roots.push((*s, fp));
+                crate::init_order::Item::Pruned(j) => {
+                    if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(P::meta().init_pruned[j]) {
+                        return Err(Failure::PrunedInit(c, j));
+                    }
+                }
             }
         }
 
-        // Init's states the CONSTRAINT prunes are checked too, as TLC checks them
-        if let Some(InitFailure::Pruned { index, code }) = init_failure {
-            return Err(Failure::PrunedInit(code, index));
-        }
-
+        self.tot.init = roots.len() as u64;
         if roots.is_empty() {
             return Ok((true, 0));
         }
@@ -389,8 +392,7 @@ pub fn run<P: Spec>(inline: bool, max_depth: u32, trace: bool, deadlock: bool) -
     let start = Instant::now();
     let mut search = Search::<P>::new(inline, deadlock);
     crate::rt::set_thread_level(Some(0));
-    let init_failure = crate::generated::first_init_failure::<P>(|c| PrunedFail::parse::<P>(c).invariant() != 0)?;
-    let run = search.run(max_depth, init_failure);
+    let run = search.run(max_depth);
     let secs = start.elapsed().as_secs_f64();
     let mut tot = search.tot;
     tot.depth = search.widths.len() as u64;
@@ -463,7 +465,7 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
     // an overflow beside the failed invariant is named, as the breadth-first search names one
     // in its level, so `warpspec check` settles it with a wider layout
     let other = if beside { crate::ERR_ENCODING } else { 0 };
-    let mut stop = Stopped { cause, other, trace: None, fault, summary: Some(counted), raised_on, pruned_state: None };
+    let mut stop = Stopped { cause, other, trace: None, fault, summary: Some(counted), raised_on, pruned_state: None, init_item: None, cutoff: None };
     if trace {
         let path = match end {
             End::Kept => trace::path_through::<P>(target, states, None),

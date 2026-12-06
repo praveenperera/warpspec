@@ -111,6 +111,12 @@ pub trait Expand {
     /// The checks Init's states the CONSTRAINT prunes fail, each 0 or its invariant code, in
     /// the order of the model's `init_pruned`
     fn init_pruned(&self) -> &[u32];
+
+    /// The place in Init's order of each kept initial state, then each `init_pruned` entry;
+    /// empty when the places are the entries' own indices
+    fn init_at(&self) -> &[u32] {
+        &[]
+    }
 }
 
 /// A state the CONSTRAINT prunes that a path ends in, which no level of the search holds
@@ -363,9 +369,6 @@ pub fn reconstruct<X: Expand>(
 pub struct FirstInvariant {
     pub path: Path,
     pub code: u32,
-    /// False when Init holds a kept state and a pruned state failing with different codes,
-    /// whose order the model does not record, so TLC may meet either first
-    pub ordered: bool,
 }
 
 /// `reconstruct` for the first failure of any invariant in TLC's order, whatever its code:
@@ -380,11 +383,7 @@ pub fn reconstruct_first_invariant<X: Expand>(
     let want = |code: u32| code != 0 && is_invariant(code);
     let s = search(x, Goal::Invariant(&want), limit)?;
     let code = s.code.expect("an invariant search ends at a failing state");
-    Ok(FirstInvariant {
-        path: s.path,
-        code,
-        ordered: s.ordered,
-    })
+    Ok(FirstInvariant { path: s.path, code })
 }
 
 /// What a search looks for
@@ -400,7 +399,6 @@ enum Goal<'a> {
 struct Searched {
     path: Path,
     code: Option<u32>,
-    ordered: bool,
 }
 
 fn search<X: Expand>(x: &mut X, goal: Goal<'_>, limit: u64) -> Result<Searched, Error<X::Error>> {
@@ -413,18 +411,40 @@ fn search<X: Expand>(x: &mut X, goal: Goal<'_>, limit: u64) -> Result<Searched, 
     let mut levels: Vec<Level> = Vec::new();
 
     let init = x.init().map_err(Error::Expand)?;
+    let pruned = x.init_pruned();
+    let init_at = x.init_at();
+    let kept = init.len();
+    let mut order: Vec<(u32, bool, usize)> = Vec::with_capacity(kept + pruned.len());
+    for i in 0..kept {
+        order.push((init_at.get(i).copied().unwrap_or(i as u32), false, i));
+    }
+    for j in 0..pruned.len() {
+        order.push((
+            init_at.get(kept + j).copied().unwrap_or((kept + j) as u32),
+            true,
+            j,
+        ));
+    }
+    order.sort_by_key(|&(at, _, _)| at);
     let mut first = Level::default();
     let mut bad = None;
     let mut code = None;
-    for i in 0..init.len() {
-        if seen.insert(init.fingerprints[i]) {
-            if bad.is_none() && hit(init.codes[i]) {
+    let mut bad_pruned = None;
+    for (_, is_pruned, idx) in order {
+        if is_pruned {
+            if bad.is_none() && bad_pruned.is_none() && hit(pruned[idx]) {
+                bad_pruned = Some(idx);
+            }
+            continue;
+        }
+        if seen.insert(init.fingerprints[idx]) {
+            if bad.is_none() && bad_pruned.is_none() && hit(init.codes[idx]) {
                 bad = Some(first.len(w));
-                code = Some(init.codes[i]);
+                code = Some(init.codes[idx]);
             }
             first
                 .words
-                .extend_from_slice(&init.words[i * w..(i + 1) * w]);
+                .extend_from_slice(&init.words[idx * w..(idx + 1) * w]);
             first.parents.push(usize::MAX);
             first.slots.push(u32::MAX);
         }
@@ -434,20 +454,12 @@ fn search<X: Expand>(x: &mut X, goal: Goal<'_>, limit: u64) -> Result<Searched, 
         return Err(Error::Limit(limit));
     }
     levels.push(first);
-    // TLC checks Init's pruned states with the rest, so a kept one failing the same way
-    // makes as short a trace
-    if bad.is_none()
-        && let Some(j) = x.init_pruned().iter().position(|&c| hit(c))
-    {
+    if let Some(j) = bad_pruned {
         return Ok(Searched {
             path: pruned_init(j),
-            code: Some(x.init_pruned()[j]),
-            ordered: true,
+            code: Some(pruned[j]),
         });
     }
-    // the model keeps no order between Init's kept and pruned states, so a pruned one that
-    // fails otherwise than the first kept one may come first in TLC's
-    let ordered = code.is_none_or(|c| x.init_pruned().iter().all(|&p| !hit(p) || p == c));
 
     let found = loop {
         let d = levels.len() - 1;
@@ -588,7 +600,6 @@ fn search<X: Expand>(x: &mut X, goal: Goal<'_>, limit: u64) -> Result<Searched, 
     Ok(Searched {
         path: Path { states, slots, end },
         code,
-        ordered,
     })
 }
 
@@ -611,6 +622,7 @@ mod tests {
         /// The state whose slot 1 overflows
         over: Option<u64>,
         init_pruned: Vec<u32>,
+        init_at: Vec<u32>,
     }
 
     impl Expand for Counter {
@@ -686,6 +698,10 @@ mod tests {
         fn init_pruned(&self) -> &[u32] {
             &self.init_pruned
         }
+
+        fn init_at(&self) -> &[u32] {
+            &self.init_at
+        }
     }
 
     fn counter(init: &[u64], top: u64, bad: u64, run: usize) -> Counter {
@@ -699,6 +715,7 @@ mod tests {
             prune: None,
             over: None,
             init_pruned: Vec::new(),
+            init_at: Vec::new(),
         }
     }
 
@@ -764,6 +781,14 @@ mod tests {
         };
         let p = reconstruct(&mut c, Target::Invariant(1), 100).unwrap();
         assert_eq!((p.states, p.end), (states(&[3]), End::Last));
+        // when init_at places the pruned initial failure before the kept one, the pruned one wins
+        let mut c = Counter {
+            init_pruned: vec![1],
+            init_at: vec![1, 2, 0],
+            ..counter(&[0, 3], 9, 3, 2)
+        };
+        let p = reconstruct(&mut c, Target::Invariant(1), 100).unwrap();
+        assert_eq!(p, pruned_init(0));
     }
 
     #[test]
@@ -1023,8 +1048,8 @@ mod tests {
         assert_eq!(low.states, vec![vec![0], vec![2]]);
         let f = reconstruct_first_invariant(&mut kept, &any, 100).unwrap();
         assert_eq!(
-            (f.code, f.ordered, f.path.states, f.path.slots, f.path.end),
-            (2, true, vec![vec![0], vec![1]], vec![1], End::Last)
+            (f.code, f.path.states, f.path.slots, f.path.end),
+            (2, vec![vec![0], vec![1]], vec![1], End::Last)
         );
 
         let mut pruned = MixedCodes {
@@ -1048,27 +1073,21 @@ mod tests {
         let f = reconstruct_first_invariant(&mut pruned, &|c| c != 7, 100).unwrap();
         assert_eq!((f.code, f.path.states), (2, vec![vec![0], vec![1]]));
 
-        // Init's kept and pruned states keep no order between them
+        // without `init_at`, Init's kept states come before its pruned ones
         let mut init = MixedCodes {
             pruned_first: false,
             init_code: 1,
             init_pruned: vec![0, 2],
         };
         let f = reconstruct_first_invariant(&mut init, &any, 100).unwrap();
-        assert_eq!(
-            (f.code, f.ordered, f.path.states),
-            (1, false, vec![vec![0]])
-        );
+        assert_eq!((f.code, f.path.states), (1, vec![vec![0]]));
         init.init_pruned = vec![1];
         let f = reconstruct_first_invariant(&mut init, &any, 100).unwrap();
-        assert_eq!((f.code, f.ordered), (1, true));
+        assert_eq!((f.code, f.path.states), (1, vec![vec![0]]));
         init.init_code = 0;
         init.init_pruned = vec![0, 2, 1];
         let f = reconstruct_first_invariant(&mut init, &any, 100).unwrap();
-        assert_eq!(
-            (f.code, f.ordered, f.path.end),
-            (2, true, End::Pruned(PrunedEnd::Init(1)))
-        );
+        assert_eq!((f.code, f.path.end), (2, End::Pruned(PrunedEnd::Init(1))));
     }
 
     #[test]

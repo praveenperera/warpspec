@@ -133,11 +133,26 @@ pub struct Shape<'a> {
     /// Whether a fingerprint stands for several states, a SYMMETRY orbit or a VIEW's, so that a
     /// state sharing a visited state's fingerprint may fail an invariant the visited one holds
     pub orbits: bool,
+    /// Whether Init's level checks its new states' invariants or a walk over Init before the
+    /// search did, with their prints
+    pub seed_checks: SeedChecks,
+}
+
+/// Who checks the invariants of the initial states a search seeds its visited set with
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeedChecks {
+    /// The seed level checks them, as any level checks its new states
+    Check,
+    /// A walk over Init in TLC's order checked them before the search, doing their prints and
+    /// register writes, so the seed level inserts them unchecked: checking again would do
+    /// those effects twice
+    Checked,
 }
 
 /// The totals a search reached, as the summaries and checkpoints report them
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpillTotals {
+    pub init: u64,
     pub gen_all: u64,
     pub gen_in: u64,
     pub distinct: u64,
@@ -181,6 +196,10 @@ pub struct Counts {
     pub expand: Faults,
     /// Found checking the states the expansion reached that the hot tier lacks
     pub reached: Faults,
+    /// The first failure found past a lone state's overflow, which counts only where the
+    /// level found none before it: on one worker every state checked before the table filled
+    /// precedes it in Next's order, as TLC meets them
+    pub late: Faults,
 }
 
 impl Counts {
@@ -189,6 +208,7 @@ impl Counts {
         self.gen_in += c.gen_in;
         self.expand.add(c.expand);
         self.reached.add(c.reached);
+        self.late.add(c.late);
     }
 }
 
@@ -201,7 +221,18 @@ pub enum Expanded {
     /// found, which a span of one state, unable to run again, reports before the overflow.
     /// Misses it appended stay only for such a span, whose kept successors the tier then
     /// checks as new states
-    Overflow(Faults),
+    Overflow(Overflowed),
+}
+
+/// The spec's errors a chunk's expansion found before it overflowed, and the first one a lone
+/// state's expansion found past that point, whose successors had no room. Every successor
+/// before it precedes it in Next's order, the kept ones the tier checks later included, so it
+/// counts only where none of them failed. An engine that keeps no order among a state's
+/// successors (a GPU kernel) reports every error as `before`
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Overflowed {
+    pub before: Faults,
+    pub after: Faults,
 }
 
 /// Candidates the hot tier lacks, packed W words a state, with their fingerprints
@@ -1051,6 +1082,11 @@ struct Search<'e, E: Engine + ?Sized> {
     init_faults: Faults,
     /// `Shape::orbits`
     orbits: bool,
+    /// `Shape::seed_checks`
+    seed_checks: SeedChecks,
+    /// Whether the level being searched is Init's and its states were checked before it
+    /// (`SeedChecks::Checked`), so `sift` leaves its new states' invariants alone
+    seed_checked: bool,
     store: Store,
     /// Keys the hot tier may hold: an upper bound, as an insert that ran out of entries may
     /// have added part of its batch
@@ -1092,6 +1128,9 @@ pub struct Handover<'a> {
     /// Successors found so far that may be new or not, whose invariants are checked once the
     /// runs show which are new
     pub pending: Misses,
+    /// Successors found so far that no run holds, each the first with its fingerprint, whose
+    /// invariants were checked: they join the next level with no second check
+    pub checked: Misses,
     /// What expanding the level's states before `cur` counted
     pub acc: Counts,
 }
@@ -1134,6 +1173,7 @@ pub fn search<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, cfg: &Config, thre
             // Init's states the CONSTRAINT rejects still count as generated, as in TLC
             tot.gen_all += shape.init_generated;
             tot.gen_in += c.gen_in;
+            tot.init = cur.states;
             tot.distinct += cur.states;
             (tot, cur)
         }
@@ -1155,11 +1195,16 @@ pub fn resume<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, store: Store, ram:
     // is dropped as a duplicate
     let mut next = Frontier::new(w, s.chunk);
     (h.next)(&mut Filling { f: &mut next, store: &mut s.store })?;
+    // the successors checked new are visited from now on, checked once
+    s.commit(h.checked, &mut next)?;
     // the waiting successors are misses of the empty hot tier
     let (c, cur) = s.level(cur, next, h.pending, h.acc, h.seed, tot.depth)?;
     // `h.tot` counts Init's generated states already, and the seed level's engine counts none
     tot.gen_all += c.gen_all;
     tot.gen_in += c.gen_in;
+    if h.seed {
+        tot.init = cur.states;
+    }
     tot.distinct += cur.states;
     // the search that hands over here never checkpoints
     let (tot, report, _) = s.finish(tot, cur, None)?;
@@ -1179,6 +1224,8 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             table_full: shape.table_full,
             init_faults: shape.init_faults,
             orbits: shape.orbits,
+            seed_checks: shape.seed_checks,
+            seed_checked: false,
             store,
             held: 0,
             limit: ((g.nb * g.per as u64) as f64 * FLUSH_LOAD).max(1.0) as u64,
@@ -1246,6 +1293,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             // from the plain search may hold them already, which adding again leaves unchanged
             acc.expand.add(self.init_faults);
         }
+        self.seed_checked = seed && self.seed_checks == SeedChecks::Checked;
         let mut full = false;
         while let Some(words) = cur.pop(&mut self.store)? {
             self.expand(&words, seed, &mut misses, &mut acc, &mut next, &mut full)?;
@@ -1292,6 +1340,15 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             let b = (a + self.span).min(n);
             let kept = out.fps.len();
             match self.eng.expand(&words[a * w..b * w], seed, out)? {
+                // under a SYMMETRY or VIEW a miss past the overflow may be a copy of a
+                // successor it dropped, which TLC never checks, so such a level keeps only its
+                // states' own faults, as below, and its misses are dropped unchecked
+                Expanded::Done(c) if *full && !self.orbits => {
+                    acc.gen_all += c.gen_all;
+                    acc.gen_in += c.gen_in;
+                    self.past_overflow(Overflowed { before: c.expand, after: Faults::default() }, out, kept, acc)?;
+                    a = b;
+                }
                 Expanded::Done(c) => {
                     acc.add(c);
                     a = b;
@@ -1308,11 +1365,19 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                     self.store.stats.reruns += 1;
                     self.streak = 0;
                 }
-                Expanded::Overflow(f) if b - a == 1 => {
+                Expanded::Overflow(o) if b - a == 1 && *full && !self.orbits => {
+                    self.past_overflow(o, out, kept, acc)?;
+                    a = b;
+                }
+                Expanded::Overflow(o) if b - a == 1 => {
                     // a state of the level that deadlocks or fails an invariant outranks the
                     // full table, as in the plain search; this state's successors the engine
-                    // did not keep as misses are dropped
-                    acc.expand.add(f);
+                    // did not keep as misses are dropped, and the first failure it found past
+                    // them counts only where none before did
+                    acc.expand.add(o.before);
+                    if !self.orbits && self.failed(o.after) {
+                        acc.late = o.after;
+                    }
                     *full = true;
                     a = b;
                     self.spanned(out, acc, next, *full)?;
@@ -1344,11 +1409,45 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         Ok(())
     }
 
-    /// The errors a level found so far, `full` when one state's successors overflowed
+    /// Weighs a span that ran past the level's first overflow, which stops the run once the
+    /// level ends. Every state checked before that overflow precedes the span in Next's order,
+    /// and so does every earlier span past it, so the span's failures count, as the level's
+    /// `late` one, only where none of theirs failed. Its misses are checked here and dropped,
+    /// as no next level needs them
+    fn past_overflow(&mut self, o: Overflowed, out: &mut Misses, kept: usize, acc: &mut Counts) -> Result<()> {
+        let mut span = Misses { words: out.words.split_off(kept * self.w), fps: out.fps.split_off(kept) };
+        if self.failed(acc.late) {
+            return Ok(());
+        }
+
+        let mut found = Counts { expand: o.before, ..Counts::default() };
+        self.sift(&mut span, &mut found)?;
+        let mut f = found.expand;
+        f.add(found.reached);
+        // a lone state's failure past its own overflow follows every kept successor of it
+        if !self.failed(f) {
+            f = o.after;
+        }
+        if self.failed(f) {
+            acc.late = f;
+        }
+        Ok(())
+    }
+
+    /// Whether `f` holds a failure that stops the run
+    fn failed(&self, f: Faults) -> bool {
+        f.err != 0 && (self.check)(f.err, f.inv).is_err()
+    }
+
+    /// The errors a level found so far, `full` when one state's successors overflowed: those
+    /// found before it, or, where none of them fails, the first found past it (`Counts::late`)
     fn faults(&self, acc: &Counts, full: bool) -> Faults {
         let mut f = acc.expand;
         f.add(acc.reached);
         if full {
+            if !self.failed(f) {
+                f.add(acc.late);
+            }
             f.err |= self.table_full;
         }
         f
@@ -1431,7 +1530,9 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
 
         m.words.clear();
         m.fps.clear();
-        acc.reached.add(self.eng.check_new(&out.words)?);
+        if !self.seed_checked {
+            acc.reached.add(self.eng.check_new(&out.words)?);
+        }
         Ok(out)
     }
 
@@ -1570,7 +1671,7 @@ mod tests {
             }
             Ok(())
         };
-        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
+        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
         let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the invariant fails");
         assert_eq!(err.to_string(), "checker error: invariant 1 violated");
     }
@@ -1645,7 +1746,7 @@ mod tests {
             }
             Ok(())
         };
-        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
+        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
         let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the invariant fails");
         assert_eq!(err.to_string(), "checker error: invariant 1 violated");
     }
@@ -1682,7 +1783,7 @@ mod tests {
                     out.fps.push(next.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
                 }
             }
-            Ok(Expanded::Overflow(Faults::default()))
+            Ok(Expanded::Overflow(Overflowed::default()))
         }
 
         fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
@@ -1721,7 +1822,7 @@ mod tests {
             Ok(())
         };
         let init: Vec<u64> = (1..=40).collect();
-        let shape = Shape { w: 1, init: &init, init_generated: 40, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
+        let shape = Shape { w: 1, init: &init, init_generated: 40, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
         let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the table is full");
         assert_eq!(err.to_string(), "checker error: table full");
         assert!(eng.most <= MIN_BATCH + MIN_BATCH / 4, "{} misses gathered", eng.most);
@@ -1815,7 +1916,7 @@ mod tests {
             }
             Ok(())
         };
-        let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
+        let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
         let mut s = Search::new(&mut eng, &shape, Store::new(&cfg, 1).unwrap(), cfg.ram, 1);
         let mut cur = Frontier::new(1, s.chunk);
         cur.push(&mut s.store, &(1..=40).collect::<Vec<u64>>()).unwrap();
@@ -1866,7 +1967,7 @@ mod tests {
                 if let Some(d) = self.lose_on_overflow.take() {
                     std::fs::remove_dir_all(d)?;
                 }
-                return Ok(Expanded::Overflow(Faults::default()));
+                return Ok(Expanded::Overflow(Overflowed::default()));
             }
             let expand = Faults { err: if succ.is_empty() { 16 } else { 0 }, inv: 0 };
             Ok(Expanded::Done(Counts { gen_all: 1, gen_in: 1, expand, ..Counts::default() }))
@@ -1905,7 +2006,8 @@ mod tests {
     /// any order, so the copy may come before the overflow as well as after: no miss of the
     /// level is checked or written once a state's successors were dropped, and the run stops on
     /// the full buffer, or on a deadlock the expansion found, which a disk lost just then
-    /// cannot replace. Without orbits the copy is a state of its own, which TLC checks too
+    /// cannot replace. Without orbits the copy is a state of its own, which TLC checks too, and
+    /// its failure past the overflow counts as none before it failed
     #[test]
     fn an_overflow_never_checks_a_copy_of_a_dropped_successor() {
         let check = |err: u64, inv: u32| -> Result<()> {
@@ -1935,12 +2037,14 @@ mod tests {
             case("orbit-drop", true, [1, 2], false, "checker error: table full", &[]),
             case("orbit-drop-late", true, [2, 1], false, "checker error: table full", &[]),
             case("orbit-drop-lost-disk", true, [1, 3], true, "checker error: deadlock", &[]),
-            case("orbit-drop-plain", false, [1, 2], false, "checker error: invariant 2 violated", &[3]),
+            // state 2's span runs past the overflow and is weighed alone, before the level
+            // checks state 1's kept misses
+            case("orbit-drop-plain", false, [1, 2], false, "checker error: invariant 2 violated", &[1, 2]),
         ];
         for Case { name, orbits, states, lose, want, checked } in cases {
             let cfg = Config { dir: dir(name), ram: 0 };
             let mut eng = OrbitDrop { hot: HashSet::new(), checked: Vec::new(), lose_on_overflow: lose.then(|| cfg.dir.clone()) };
-            let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits };
+            let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits, seed_checks: SeedChecks::Check };
             let mut s = Search::new(&mut eng, &shape, Store::new(&cfg, 1).unwrap(), cfg.ram, 1);
             let mut cur = Frontier::new(1, s.chunk);
             cur.push(&mut s.store, &states).unwrap();

@@ -648,16 +648,29 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
     // TLCGet("level") evaluates as the search did: at each level's depth, on every worker
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
-    for s in P::init() {
-        if seen.insert(P::fingerprint(s)) {
-            // an initial state ends a trace for each invariant it fails, as `--continue` notes
-            // every one there
-            let i = first.len();
-            P::invariant_failures(s, &mut |code| failing.push((code, i)));
+    // the place in Init's order of each of `first`'s states, and the pruned initial states'
+    // codes with their places, as (code, index into `init_pruned`, place)
+    let mut first_at = Vec::new();
+    let mut pruned_at = Vec::new();
+    for (at, item) in crate::init_order::items::<P>() {
+        crate::init_order::start_through::<P>(at);
+        match item {
+            crate::init_order::Item::Kept(k) => {
+                let s = &P::init()[k];
+                if seen.insert(P::fingerprint(s)) {
+                    // an initial state ends a trace for each invariant it fails, as `--continue`
+                    // notes every one there
+                    let i = first.len();
+                    P::invariant_failures(s, &mut |code| failing.push((code, i)));
 
-            first.push((*s, usize::MAX));
+                    first.push((*s, usize::MAX));
+                    first_at.push(at);
+                }
+            }
+            crate::init_order::Item::Pruned(j) => pruned_at.push((P::meta().init_pruned[j], j, at)),
         }
     }
+    crate::rt::start_rest();
 
     levels.push(first);
     let mut total = levels[0].len() as u64;
@@ -667,18 +680,26 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
             break 'search Some(over());
         }
 
-        hit(&mut ends, 0, &failing);
-        // TLC checks Init's pruned states with the rest, so a kept one failing the same way
-        // makes as short a trace
+        // TLC checks Init's pruned states with the rest, in Init's order, and stops at the
+        // first that fails: a pruned one ends the trace when it comes before every kept one
+        // failing the same way
         for want in open_pruned(&ends) {
-            if let Some(j) = P::meta().init_pruned.iter().position(|&c| c == want) {
+            let kept = failing.iter().find(|(c, _)| *c == want).map(|&(_, i)| first_at[i]);
+            if let Some(&(_, j, at)) = pruned_at.iter().find(|(c, ..)| *c == want) {
                 for (t, end) in targets.iter().zip(ends.iter_mut()) {
-                    if end.is_none() && matches!(t.inv_filter(), Some((c, _, true)) if c == want) {
+                    // a target that admits a kept state takes the pruned one only where Init
+                    // emits it before every kept one failing the same way
+                    if end.is_none()
+                        && let Some((c, allow_kept, true)) = t.inv_filter()
+                        && c == want
+                        && (!allow_kept || kept.is_none_or(|kept| at < kept))
+                    {
                         *end = Some(End::PrunedInit(j));
                     }
                 }
             }
         }
+        hit(&mut ends, 0, &failing);
 
         loop {
             if ends.iter().all(Option::is_some) {
@@ -791,6 +812,7 @@ pub fn overflow_fault<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<F
     let mut seen = FpSet::default();
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
+    crate::rt::start_rest();
     let mut level: Vec<(P::St, usize)> = P::init().iter().filter(|s| seen.insert(P::fingerprint(s))).map(|s| (*s, usize::MAX)).collect();
     let mut d = 0u64;
     while !level.is_empty() {
@@ -852,9 +874,10 @@ pub(crate) fn first_inv_event<P: Spec>(checks: PrunedChecks, threads: usize) -> 
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     let want = if checks == PrunedChecks::Checked { PrunedWant::AnyInvariant } else { PrunedWant::Codes(&[]) };
-    if let Some(first) = crate::generated::first_init_failure::<P>(|c| want.wants::<P>(c))? {
-        return Ok(Some(FirstInv::Initial(first.code())));
+    if let Some(code) = crate::generated::first_init_failure::<P>(|c| want.wants::<P>(c)) {
+        return Ok(Some(FirstInv::Initial(code)));
     }
+    crate::rt::start_rest();
     let mut level = Vec::new();
     for s in P::init() {
         if seen.insert(P::fingerprint(s)) {
@@ -1510,13 +1533,28 @@ pub fn render_step_failure<P: Spec>(head: &str, path: &Path<P::St>) -> Result<Re
     Ok(Rendered { text, json: Value::Array(steps) })
 }
 
-/// The initial state `state` that falsifies the state-predicate conjunct of PROPERTY
-/// `property`, as TLC prints it inside its message, and its one-state trace
-pub fn render_initial_property<P: Spec>(property: &str, state: &P::St) -> Result<Rendered> {
+/// The initial state `item` (kept or pruned) that falsifies the state-predicate conjunct of
+/// PROPERTY `property`, as TLC prints it inside its message, and its one-state trace
+pub fn render_initial_property<P: Spec>(property: &str, item: crate::init_order::Item) -> Result<Rendered> {
+    render_initial::<P>(&format!("Property {property}"), item)
+}
+
+/// The one-state counterexample of an initial state, kept or pruned, that fails the invariant
+/// `name`, as TLC prints it where it reports that failure beside another error
+pub fn render_initial_invariant<P: Spec>(name: &str, item: crate::init_order::Item) -> Result<Rendered> {
+    render_initial::<P>(&format!("Invariant {name}"), item)
+}
+
+/// The one-state counterexample of an initial state, kept or pruned, that `what` (`Property P`
+/// or `Invariant I`) says it violates
+fn render_initial<P: Spec>(what: &str, item: crate::init_order::Item) -> Result<Rendered> {
     crate::progress::pause();
-    let shown = Shown::Kept(state);
+    let shown = match item {
+        crate::init_order::Item::Kept(i) => Shown::Kept(&P::init()[i]),
+        crate::init_order::Item::Pruned(j) => Shown::Init(j),
+    };
     let text = format!(
-        "Error: Property {property} is violated by the initial state:\n{}\n\n",
+        "Error: {what} is violated by the initial state:\n{}\n\n",
         shown.text::<P>()?
     );
     let step = step_json::<P>(&shown, 1, "Initial predicate", None)?;

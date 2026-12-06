@@ -700,7 +700,7 @@ fn main() -> ExitCode {
                 libs: args.generator.libs,
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
-                all_init: false,
+                init: generator::InitStates::Distinct,
                 // `-D` properties come only from a `java` command line (`warpspec java`)
                 jvm_properties: generator::JvmProperties::default(),
             };
@@ -1009,7 +1009,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             libs: args.generator.libs,
             lib_first: Vec::new(),
             skip_liveness: args.generator.skip_liveness,
-            all_init: false,
+            init: generator::InitStates::Distinct,
             // `-D` properties come only from a `java` command line (`warpspec java`)
             jvm_properties: generator::JvmProperties::default(),
         },
@@ -1056,7 +1056,7 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 libs: args.generator.libs,
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
-                all_init: true,
+                init: generator::InitStates::All,
                 // `-D` properties come only from a `java` command line (`warpspec java`)
                 jvm_properties: generator::JvmProperties::default(),
             },
