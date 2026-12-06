@@ -8200,10 +8200,6 @@ fn check_substitutes(g: &Gen, subs: &[(String, String)], constants: &HashSet<&st
     Ok(())
 }
 
-/// The operators TLC implements in Java and levels above constant whatever their arguments,
-/// as they read the checker's state: TLC's `TLCGet` and TLCExt's `Trace` and `CounterExample`
-const STATE_LEVEL_JAVA: &[&str] = &["TLCGet", "Trace", "CounterExample"];
-
 /// Whether `a` is above SANY's constant level, through the definitions it names: it reads a
 /// variable, or primes, `UNCHANGED`, `[A]_v`, `\cdot`, `ENABLED` or a temporal operator raise
 /// it. TLC evaluates a constant-level definition once at startup and leaves the others be
@@ -8231,7 +8227,7 @@ fn above_constant_in(g: &Gen, a: &Ast, seen: &mut HashSet<usize>, local: &mut Ve
         // the Java operators TLC gives a level above constant (`minLevel = 1`), as they read
         // the checker's state; a spec's own definition of the name is no such operator
         Ast::Ident(n) | Ast::Apply(n, _)
-            if STATE_LEVEL_JAVA.contains(&n.as_str())
+            if level::STATE_LEVEL_JAVA.contains(&n.as_str())
                 && !shadowed(local, n)
                 && !g.defs.contains_key(n.as_str()) =>
         {
