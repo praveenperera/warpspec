@@ -682,6 +682,22 @@ impl<'a> Gen<'a> {
         {
             return Ok(brs);
         }
+        // once Init has assigned every state variable, TLC evaluates remaining disjuncts,
+        // existentials, implications and IF/CASE as boolean predicates rather than forking
+        // extra initial states
+        if br.init
+            && self.all_assigned(&br)
+            && matches!(
+                e,
+                Ast::Or(_)
+                    | Ast::Quant(false, ..)
+                    | Ast::Bin("=>", ..)
+                    | Ast::If(..)
+                    | Ast::Case(..)
+            )
+        {
+            return self.guard_expr(br, env, e).map(|b| b.into_iter().collect());
+        }
         match e {
             Ast::And(xs) => self.enumerate_and(xs, env, br),
             Ast::Bin(op, a, b) if *op == CDOT && self.cdot => self.enumerate_cdot(a, b, env, br),

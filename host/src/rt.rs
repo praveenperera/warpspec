@@ -10,6 +10,11 @@
 //! [`begin`] readies the registers for a search, and [`replay_from_start`] for exploring its
 //! states again in the same order
 //!
+//! Init's effects, which the generator evaluated, the model does again as a run starts
+//! (`rt_start`), each numbered by its place in Init's order. [`record_start`] keeps them
+//! instead, and a search does them as TLC does, each once the initial states generated before
+//! it are checked ([`start_through`]), and the rest once Init is checked ([`start_rest`])
+//!
 //! A print is built a piece at a time, `pr_begin`, then text and integers, then `pr_end`,
 //! which pretty-prints each value as TLC does (`tlc2.pprint`, 80 columns) and writes the line
 //! to stdout as `print: <line>`, one per line of the text, so the line is whole whatever the
@@ -18,18 +23,35 @@
 //! prefix that several of Next's branches share is done once per state, as TLC does it
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 
 /// What a driver reads about a model that runs TLC's runtime operators
 #[derive(Clone, Copy, Debug)]
 pub struct RuntimeMeta {
     /// The search must run on one worker, as the model writes TLC's registers
     pub one_worker: bool,
+    /// The model prints with Print or PrintT, so one worker checks in TLC's order
+    pub prints: bool,
     /// Replays what Init printed and set, which the generator evaluated
     pub start: fn(),
+}
+
+/// The highest recorded Init effect number a search may replay before checking an initial state,
+/// produced by [`InitReplay::effects_through`](crate::generated::InitReplay::effects_through)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectCut(u64);
+
+impl EffectCut {
+    /// Every recorded Init effect through `at`
+    pub(crate) const fn through(at: u64) -> Self {
+        Self(at)
+    }
+
+    /// Every recorded Init effect, regardless of its number
+    pub(crate) const ALL: Self = Self(u64::MAX);
 }
 
 /// The level of the states the search expands, for every thread without its own
@@ -40,6 +62,23 @@ static MUTED: AtomicU8 = AtomicU8::new(Mute::Off as u8);
 static REGS: Mutex<BTreeMap<i64, i64>> = Mutex::new(BTreeMap::new());
 /// The registers as the search started, once Init had set them
 static START: Mutex<BTreeMap<i64, i64>> = Mutex::new(BTreeMap::new());
+/// Init's effects [`record_start`] kept, preserved so a replay from Init can step through them
+/// again in Init's order even when Init halted on a failure
+static INIT_EFFECTS: Mutex<Vec<(u64, Effect)>> = Mutex::new(Vec::new());
+/// Whether this run applies Init's effects in Init's order rather than upfront before checking
+static INIT_IN_ORDER: AtomicBool = AtomicBool::new(false);
+/// Init's effects [`record_start`] kept and the search has yet to do, in order, each with its
+/// place in Init's order
+static PENDING: Mutex<VecDeque<(u64, Effect)>> = Mutex::new(VecDeque::new());
+
+/// An effect of Init the model's start does
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Effect {
+    /// A print's line
+    Print(String),
+    /// `TLCSet(i, v)`
+    Set(i64, i64),
+}
 
 /// Which effects happen while the drivers explore states again
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,12 +101,17 @@ thread_local! {
     /// The register reads already made while expanding the current state, by number
     static READS: RefCell<Vec<(u64, Option<i64>)>> = const { RefCell::new(Vec::new()) };
     /// The print being built
-    static PRINT: RefCell<Print> = const { RefCell::new(Print { on: false, parts: Vec::new(), cur: Vec::new() }) };
+    static PRINT: RefCell<Print> = const { RefCell::new(Print { on: false, fx: 0, parts: Vec::new(), cur: Vec::new() }) };
+    /// Init's effects as [`record_start`] runs the model's start, which it keeps rather than
+    /// does
+    static RECORDING: RefCell<Option<Vec<(u64, Effect)>>> = const { RefCell::new(None) };
 }
 
 struct Print {
     /// Whether the print happens
     on: bool,
+    /// Its number, the place in Init's order of a print the model's start records
+    fx: u64,
     /// The values done so far, as TLC's one-line text
     parts: Vec<String>,
     /// The value being built
@@ -123,7 +167,17 @@ fn regs() -> std::sync::MutexGuard<'static, BTreeMap<i64, i64>> {
 /// [`replay_from_start`]
 pub fn begin() {
     regs().clear();
+    START.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    INIT_IN_ORDER.store(false, Ordering::Relaxed);
     mute(Mute::Off);
+}
+
+/// Records whether the search runs Init's effects in Init's order (`start_through`), so
+/// [`replay_from_init`] replays them from the beginning of Init rather than restoring `START`
+pub fn set_init_in_order(in_order: bool) {
+    INIT_IN_ORDER.store(in_order, Ordering::Relaxed);
 }
 
 /// Records the registers as the search starts, after the model's start ran
@@ -135,6 +189,20 @@ pub fn started() {
 /// order with register writes on ([`Mute::Prints`])
 pub fn replay_from_start() {
     *regs() = START.lock().unwrap_or_else(|e| e.into_inner()).clone();
+}
+
+/// Puts the registers back to the beginning of a trace replay: before Init's effects when the
+/// search applied them in Init's order (reloading [`PENDING`] so `start_through` steps through
+/// them again), else at `START`
+pub fn replay_from_init() {
+    if INIT_IN_ORDER.load(Ordering::Relaxed) {
+        regs().clear();
+        let saved = INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = saved.into();
+    } else {
+        replay_from_start();
+        PENDING.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 /// The registers now, to put back with [`restore`]
@@ -191,19 +259,35 @@ pub fn expand_begin() -> u64 {
 /// the slots that share it see alike, and afresh for 0
 fn read(fx: u64, i: i64) -> Option<i64> {
     if fx == 0 {
-        return regs().get(&i).copied();
+        return current(i);
     }
     READS.with(|r| {
         let mut r = r.borrow_mut();
         match r.iter().find(|(f, _)| *f == fx) {
             Some(&(_, v)) => v,
             None => {
-                let v = regs().get(&i).copied();
+                let v = current(i);
                 r.push((fx, v));
                 v
             }
         }
     })
+}
+
+/// Register `i` now. While [`record_start`] keeps the model's start's writes for the search
+/// to do later, the start reads the last value it wrote to `i` itself: TLC evaluates the
+/// ASSUMEs and Init in order, so a read after a write sees it, and a value the start computes
+/// from it is the one recorded, which a replay of the recorded writes cannot fix afterwards
+fn current(i: i64) -> Option<i64> {
+    let written = RECORDING.with(|r| {
+        r.borrow().as_ref().and_then(|kept| {
+            kept.iter().rev().find_map(|(_, e)| match *e {
+                Effect::Set(j, v) if j == i => Some(v),
+                _ => None,
+            })
+        })
+    });
+    written.or_else(|| regs().get(&i).copied())
 }
 
 /// Whether register `i` is set, as read `fx`
@@ -217,9 +301,70 @@ pub fn reg_get(fx: u64, i: i64) -> i64 {
     read(fx, i).unwrap_or(0)
 }
 
+/// Keeps `e`, numbered `fx`, when [`record_start`] runs the model's start; else gives it back
+/// to do now
+fn record(fx: u64, e: Effect) -> Option<Effect> {
+    RECORDING.with(|r| match r.borrow_mut().as_mut() {
+        Some(r) => {
+            r.push((fx, e));
+            None
+        }
+        None => Some(e),
+    })
+}
+
+/// Whether [`record_start`] is running the model's start on this thread
+fn recording() -> bool {
+    RECORDING.with(|r| r.borrow().is_some())
+}
+
+/// Runs the model's start, `start`, keeping Init's effects rather than doing them, for the
+/// search to do in Init's order with [`start_through`] and [`start_rest`]
+pub fn record_start(start: fn()) {
+    RECORDING.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    start();
+    let done = RECORDING.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    *INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()) = done.clone();
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = done.into();
+}
+
+/// Does Init's recorded effects numbered at most `cut`, computed from the initial state's place
+/// in Init's order through [`InitReplay::effects_through`](crate::generated::InitReplay::effects_through):
+/// TLC does them as it generates that state or those before it. What is muted is dropped, as a
+/// halted search does nothing after its failure
+pub(crate) fn start_through(cut: EffectCut) {
+    loop {
+        let next = {
+            let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            match p.front() {
+                Some(&(fx, _)) if fx <= cut.0 => p.pop_front(),
+                _ => None,
+            }
+        };
+        match next {
+            Some((_, Effect::Print(line))) => {
+                if muted() == Mute::Off {
+                    print_line(&line);
+                }
+            }
+            Some((_, Effect::Set(i, v))) => {
+                if muted() != Mute::All {
+                    regs().insert(i, v);
+                }
+            }
+            None => return,
+        }
+    }
+}
+
+/// Does the rest of Init's recorded effects, once the search has checked Init's states
+pub fn start_rest() {
+    start_through(EffectCut::ALL);
+}
+
 /// `TLCSet(i, v)` where `on`
 pub fn reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64 {
-    if on && muted() != Mute::All && fresh(fx) {
+    if on && record(fx, Effect::Set(i, v)).is_some() && muted() != Mute::All && fresh(fx) {
         regs().insert(i, v);
     }
     0
@@ -227,11 +372,13 @@ pub fn reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64 {
 
 /// Starts a print, which happens where `on`
 pub fn pr_begin(on: bool, fx: u64) -> u64 {
-    // checked last, as `fresh` records the effect done
-    let on = on && muted() == Mute::Off && fresh(fx);
+    // checked last, as `fresh` records the effect done; the model's start keeps every print
+    // it reaches, muted or not, as the search does them later
+    let on = on && (recording() || (muted() == Mute::Off && fresh(fx)));
     PRINT.with(|p| {
         let mut p = p.borrow_mut();
         p.on = on;
+        p.fx = fx;
         p.parts.clear();
         p.cur.clear();
     });
@@ -284,14 +431,17 @@ pub fn pr_end(_tok: u64, _on: bool) -> u64 {
         let on = std::mem::replace(&mut p.on, false);
         let parts = std::mem::take(&mut p.parts);
         on.then(|| {
-            parts
+            let line = parts
                 .iter()
                 .map(|v| ppr(v))
                 .collect::<Vec<_>>()
-                .join("  ")
+                .join("  ");
+            (p.fx, line)
         })
     });
-    if let Some(line) = line {
+    if let Some((fx, line)) = line
+        && let Some(Effect::Print(line)) = record(fx, Effect::Print(line))
+    {
         print_line(&line);
     }
     TOK

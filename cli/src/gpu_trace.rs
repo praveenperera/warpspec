@@ -12,7 +12,6 @@ use warpspec_lir::meta::{InvFailure, ModelMeta, Stop as KernelStop};
 use warpspec_trace::search::Error as SearchError;
 use warpspec_trace::{
     End, Expand, Failure, InvKind, Layout, Path as TracePath, PrunedEnd, Rendered, Val,
-    first_init_failure,
 };
 
 use crate::outcome::{EvalError, OverflowSite, Verdict};
@@ -91,6 +90,7 @@ pub fn failure(meta: &ModelMeta, verdict: &Verdict, stop: &KernelStop) -> Option
         | Verdict::Error(
             EvalError::Invariant(_)
             | EvalError::InitInvariant(_)
+            | EvalError::SimInitInvariant(_)
             | EvalError::EncodingOverflow(OverflowSite::Invariant(_)),
         ) => invariant(meta, stop.inv),
         Verdict::Deadlock => Some(Failure::Deadlock),
@@ -98,47 +98,6 @@ pub fn failure(meta: &ModelMeta, verdict: &Verdict, stop: &KernelStop) -> Option
             Some(Failure::Overflow)
         }
         _ => None,
-    }
-}
-
-/// Where a GPU search that stopped on a failed invariant stopped, placed by the order TLC
-/// checks Init's states in
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InitPlaced {
-    /// No initial state fails with the stop's code, so it stopped past Init, and the stop
-    /// stands
-    Later,
-    /// It stopped at Init, where TLC stops on this: the first of Init's states, kept or
-    /// pruned, to fail in Init's order, which the batch's lowest code need not be
-    Init(KernelStop),
-    /// The CPU runner, which checks Init's states in TLC's order, settles the stop: the model
-    /// cannot order its kept and pruned failures, or the batch failed an initial state that an
-    /// earlier one of its fingerprint stands for, which TLC never checks
-    Cpu,
-}
-
-/// Places `stop`, the stop of a GPU search that checked Init's states as a batch, by the
-/// codes the trace kernels `x` give Init's states. The seed reports the lowest code among
-/// Init's failures, where TLC checks each initial state as Init finds it, skips one whose
-/// fingerprint an earlier one has, and stops on the first that fails
-pub fn init_order<X: Expand>(x: &mut X, stop: &KernelStop) -> Result<InitPlaced, String>
-where
-    X::Error: std::fmt::Display,
-{
-    if stop.err & warpspec_lir::meta::ERR_INVARIANT == 0 {
-        return Ok(InitPlaced::Later);
-    }
-    let init = x.init().map_err(|e| format!("{e:#}"))?;
-    let mut seen = std::collections::HashSet::new();
-    let kept = (0..init.len())
-        .filter(|&i| seen.insert(init.fingerprints[i]))
-        .map(|i| (i, init.codes[i]));
-    match first_init_failure(kept, x.init_pruned(), x.init_pruned_places()) {
-        Ok(Some(f)) => Ok(InitPlaced::Init(KernelStop::invariant(f.code()))),
-        Err(_) => Ok(InitPlaced::Cpu),
-        // a state the batch may have kept for its fingerprint in place of the first
-        Ok(None) if init.codes.contains(&stop.inv) => Ok(InitPlaced::Cpu),
-        Ok(None) => Ok(InitPlaced::Later),
     }
 }
 

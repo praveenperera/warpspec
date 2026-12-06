@@ -191,9 +191,12 @@ pub const VIEW: bool = false;
 /// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one
 /// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`
 pub const INIT_PRUNED: &[u32] = &[];
-/// For each of `INIT_PRUNED`, how many of `INIT` Init lists before it, as TLC checks the
-/// initial states in Init's order and stops on the first that fails
-pub const INIT_PRUNED_AT: &[u32] = &[];
+
+/// The place in Init's order of each of `INIT`'s states, then of each `INIT_PRUNED` entry:
+/// how many initial states Init generated before its state, so the run checks them, and runs
+/// the effects `rt_start` numbers by the same places, in the order TLC does. Empty when the
+/// places are the states' own indices
+pub const INIT_AT: &[u32] = &[];
 
 /// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks: a slot with a
 /// `pruned` check or an `INIT_PRUNED` state

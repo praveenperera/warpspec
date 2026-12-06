@@ -99,7 +99,22 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         pruned_checks: m.pruned_checks,
         pruned_lowered: keep_pruned,
         init_pruned: m.init_pruned.clone(),
-        init_pruned_at: m.init_pruned_at.clone(),
+        // the places of the pruned entries go with their codes, which a lowering that leaves
+        // the checks out drops
+        init_at: {
+            let kept = m.init.len() / usize::try_from(m.words.max(1)).unwrap_or(1);
+            let n = kept + m.init_pruned.len();
+            if m.init_at.is_empty() {
+                Vec::new()
+            } else if m.init_at.len() < n {
+                return Err(format!(
+                    "INIT_AT has {} places for {n} entries",
+                    m.init_at.len()
+                ));
+            } else {
+                m.init_at[..n].to_vec()
+            }
+        },
         pruned_property: if keep_pruned && m.consts.contains_key("PRUNED_PROPERTY") {
             u32_of("PRUNED_PROPERTY")?
         } else {
@@ -113,6 +128,7 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         // the generator writes `rt_start` only in a model that calls the checker's runtime
         runtime: m.fns.contains_key("rt_start"),
         one_worker: m.consts.contains_key("RT_ONE_WORKER") && m.int_const("RT_ONE_WORKER")? != 0,
+        prints: m.consts.contains_key("RT_PRINTS") && m.int_const("RT_PRINTS")? != 0,
         optimized: false,
         init_error: m.init_error.clone(),
     };
@@ -517,12 +533,7 @@ const SKIP_FNS: &[&str] = &["load", "store", "successors_inline", "slot_of"];
 fn pruned_check(name: &str) -> bool {
     matches!(
         name,
-        "pruned"
-            | "INIT_PRUNED"
-            | "INIT_PRUNED_AT"
-            | "PRUNED_PROPERTY"
-            | "PRUNED_TRUNCATED"
-            | "HAS_PRUNED_CHECKS"
+        "pruned" | "INIT_PRUNED" | "PRUNED_PROPERTY" | "PRUNED_TRUNCATED" | "HAS_PRUNED_CHECKS"
     ) || pruned_slot(name)
 }
 
@@ -560,8 +571,8 @@ struct ModuleCx {
     keep_pruned: bool,
     /// `INIT_PRUNED`'s codes, when the lowering keeps the checks
     init_pruned: Vec<u32>,
-    /// `INIT_PRUNED_AT`, when the lowering keeps the checks and the model has it
-    init_pruned_at: Option<Vec<u32>>,
+    /// `INIT_AT`: the places in Init's order of `INIT`'s states, then of `INIT_PRUNED`'s
+    init_at: Vec<u32>,
     /// The `trace` module's items, when the lowering keeps the checks
     trace_items: Option<Vec<Item>>,
     /// Set while the trace module's decoders lower: their visitor `v` is dropped like
@@ -828,7 +839,6 @@ impl ModuleCx {
     fn collect(&mut self, file: &syn::File) -> R<()> {
         let mut live_items = None;
         let mut init_pruned = None;
-        let mut init_pruned_at = None;
         for item in &file.items {
             match item {
                 Item::Mod(md) if md.ident == "live" => {
@@ -851,7 +861,6 @@ impl ModuleCx {
                     self.pruned_checks |= !matches!(&*c.expr, SynExpr::Reference(r) if matches!(&*r.expr, SynExpr::Array(a) if a.elems.is_empty()));
                     init_pruned = Some(&*c.expr);
                 }
-                Item::Const(c) if c.ident == "INIT_PRUNED_AT" => init_pruned_at = Some(&*c.expr),
                 Item::Fn(f) if pruned_slot(&f.sig.ident.to_string()) => {
                     self.pruned_checks = true;
                     if self.keep_pruned {
@@ -894,39 +903,21 @@ impl ModuleCx {
         if self.keep_pruned
             && let Some(e) = init_pruned
         {
-            self.init_pruned = self.u32_slice(e, "INIT_PRUNED")?;
-            if let Some(e) = init_pruned_at {
-                let at = self.u32_slice(e, "INIT_PRUNED_AT")?;
-                if at.len() != self.init_pruned.len() {
-                    return Err(format!(
-                        "INIT_PRUNED_AT places {} of INIT_PRUNED's {} states",
-                        at.len(),
-                        self.init_pruned.len()
-                    ));
-                }
-                self.init_pruned_at = Some(at);
+            let SynExpr::Reference(r) = e else {
+                return Err("INIT_PRUNED is not a slice".into());
+            };
+            let SynExpr::Array(a) = &*r.expr else {
+                return Err("INIT_PRUNED is not a slice".into());
+            };
+            for c in &a.elems {
+                let v = self.eval(c, &T::Int(Int::U32))?;
+                self.init_pruned
+                    .push(u32::try_from(v).map_err(|_| "an INIT_PRUNED code out of range")?);
             }
         }
         // after the constants and W, which the atoms' signatures and code read
         self.live = live_items.map(|items| LiveCode::collect(self, &items));
         Ok(())
-    }
-
-    /// The values of `e`, a constant slice of `u32`s named `what`
-    fn u32_slice(&self, e: &SynExpr, what: &str) -> R<Vec<u32>> {
-        let SynExpr::Reference(r) = e else {
-            return Err(format!("{what} is not a slice"));
-        };
-        let SynExpr::Array(a) = &*r.expr else {
-            return Err(format!("{what} is not a slice"));
-        };
-        a.elems
-            .iter()
-            .map(|c| {
-                let v = self.eval(c, &T::Int(Int::U32))?;
-                u32::try_from(v).map_err(|_| format!("a value of {what} out of range"))
-            })
-            .collect()
     }
 
     fn collect_const(&mut self, c: &ItemConst) -> R<()> {
@@ -983,6 +974,20 @@ impl ModuleCx {
                     _ => return Err("INIT is not an array".into()),
                 }
                 self.init.extend(init);
+                return Ok(());
+            }
+            "INIT_AT" => {
+                let SynExpr::Reference(r) = &*c.expr else {
+                    return Err("INIT_AT is not a slice".into());
+                };
+                let SynExpr::Array(a) = &*r.expr else {
+                    return Err("INIT_AT is not a slice".into());
+                };
+                for e in &a.elems {
+                    let v = self.eval(e, &T::Int(Int::U32))?;
+                    self.init_at
+                        .push(u32::try_from(v).map_err(|_| "an INIT_AT place out of range")?);
+                }
                 return Ok(());
             }
             "INIT_EVAL_ERROR" => {

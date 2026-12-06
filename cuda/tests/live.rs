@@ -14,7 +14,7 @@ use warpspec_cuda::{Model, ModelMeta};
 use warpspec_lir::Dialect;
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::Int;
-use warpspec_lir::meta::Liveness;
+use warpspec_lir::meta::{AtomError, AtomPhase, InitCutoff, Liveness};
 use warpspec_ptx::Target;
 use warpspec_ptx::host::{Machine, Program};
 
@@ -155,6 +155,7 @@ fn safety(meta: &ModelMeta, src: &str) -> (Totals, u64) {
         .map(<[u64]>::to_vec)
         .collect();
     let mut tot = Totals {
+        init: level.len() as u64,
         gen_all: meta.init_generated,
         gen_in: meta.init_states() as u64,
         ..Totals::default()
@@ -462,4 +463,174 @@ fn launch_parameter_counts_are_the_kernels() {
             assert_eq!(list.matches(".param").count(), params, "{name} {kernel}");
         }
     }
+}
+
+/// The CUDA liveness pass checks initial invariants and initial-state PROPERTY predicates in
+/// Init's generation order (`init_at`), matching TLC on PropOrder, UnseenAtomError,
+/// KeptPropError, PropCounts, PropPruned, and InitOrderLive (on warpspec-ptx's host simulator)
+#[test]
+fn init_order_and_initial_properties_match_tlc() {
+    let run_fixture = |name: &str| {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../ptx/fixtures/live/{name}.rs"));
+        let src = std::fs::read_to_string(&path).expect("read fixture");
+        let model = lowered(name, &src);
+        let m = warpspec_lir::lower(&src).expect("the module");
+        let prog = Program::live(&m, Target::new(89).expect("sm_89"))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let sim = Sim(RefCell::new(prog.machine()));
+        let opts = Options {
+            states: model.meta.init_states().max(4) as u64,
+            edges: 16,
+            deadlock: model.meta.check_deadlock,
+            device: 0,
+        };
+        live::run(&sim, &model, &opts).unwrap_or_else(|e| panic!("{name}: {e}"))
+    };
+
+    // PropOrder: P's false initial predicate beats Q's later erroring initial predicate
+    assert_eq!(
+        run_fixture("prop_order").verdict,
+        Verdict::PropertyViolated {
+            kind: live::PropertyKind::Initial,
+            property: "P".into(),
+        }
+    );
+
+    // UnseenAtomError: P's erroring temporal atom does not falsely trip Q's true init predicate,
+    // and its error on the initial state hands off to the CPU, which checks Init again as TLC
+    // does before exiting 255
+    assert_eq!(
+        run_fixture("unseen_atom_error").verdict,
+        Verdict::AtomError(AtomError {
+            atom: "P: state predicate 0".into(),
+            phase: AtomPhase::Initial,
+        })
+    );
+
+    // KeptPropError: P's initial predicate divides by zero on the kept x = 1, which stops TLC
+    // inside Init (exit 75), so the error carries Init's phase and cutoff counts
+    let kept_prop_err = run_fixture("kept_prop_error");
+    assert_eq!(
+        kept_prop_err.verdict,
+        Verdict::AtomError(AtomError {
+            atom: "P: initial predicate".into(),
+            phase: AtomPhase::Init(InitCutoff {
+                generated: 2,
+                distinct: 2,
+            }),
+        })
+    );
+    assert_eq!(
+        (
+            kept_prop_err.totals.gen_all,
+            kept_prop_err.totals.distinct,
+            kept_prop_err.totals.depth,
+        ),
+        (2, 2, 1)
+    );
+
+    // PropCounts: x = 1, Init's second state, is the first P's initial predicate is false on,
+    // so CUDA liveness reports TLC's cutoff counts (2 generated, 2 distinct, depth 1)
+    let prop_counts = run_fixture("prop_counts");
+    assert_eq!(
+        prop_counts.verdict,
+        Verdict::PropertyViolated {
+            kind: live::PropertyKind::Initial,
+            property: "P".into(),
+        }
+    );
+    assert_eq!(
+        (
+            prop_counts.totals.gen_all,
+            prop_counts.totals.distinct,
+            prop_counts.totals.depth,
+        ),
+        (2, 2, 1)
+    );
+
+    // PropPruned: CUDA liveness refuses models whose CONSTRAINT prunes states checked against
+    // PROPERTIES, routing them to the CPU liveness pass instead
+    let prop_pruned = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../ptx/fixtures/live/prop_pruned.rs"),
+    )
+    .expect("read prop_pruned");
+    let err = warpspec_lir::lower_model(&prop_pruned, "prop_pruned", Dialect::Cuda)
+        .expect_err("GPU lowering refuses pruned property checks");
+    assert_eq!(err.kind, warpspec_lir::gpu::Kind::PrunedChecks);
+
+    // InitOrderLive: x = 0 fails B (code 2) before x = 1 fails A (code 1), with Init cutoff
+    let init_order = run_fixture("init_order_live");
+    assert_eq!(
+        init_order.verdict,
+        Verdict::Stopped(warpspec_cuda::Stop::in_init(
+            warpspec_cuda::search::ERR_INVARIANT,
+            2,
+            InitCutoff {
+                generated: 1,
+                distinct: 1,
+            },
+        ))
+    );
+    assert_eq!(
+        (
+            init_order.totals.gen_all,
+            init_order.totals.distinct,
+            init_order.totals.depth,
+        ),
+        (1, 1, 1)
+    );
+
+    // InitInvError: invariant A divides by zero on the 2nd initial state (x = 1); CUDA liveness
+    // preserves the Init phase and cutoff (2 generated, 2 distinct, depth 1) so CLI maps to exit 75
+    let init_inv_err = run_fixture("init_inv_error");
+    match init_inv_err.verdict {
+        Verdict::Stopped(stop) => {
+            assert_eq!(stop.err, warpspec_cuda::search::ERR_INVARIANT);
+            assert_eq!(
+                stop.init,
+                Some(InitCutoff {
+                    generated: 2,
+                    distinct: 2,
+                })
+            );
+            assert_eq!(stop.inv & 1, 1);
+            assert_ne!(stop.inv & !1, 0, "eval error bit set: {stop:?}");
+        }
+        other => panic!("expected init invariant eval error stop, got {other:?}"),
+    }
+    assert_eq!(
+        (
+            init_inv_err.totals.gen_all,
+            init_inv_err.totals.distinct,
+            init_inv_err.totals.depth,
+        ),
+        (2, 2, 1)
+    );
+
+    // TemporalBeforeSafety: temporal state atom divides by zero at x = 0 while invariant Inv
+    // fails at x = 1; CUDA liveness stops on the earlier temporal atom error rather than Inv and
+    // hands it to the CPU, which checks Init again and reports Inv as TLC does (exit 255)
+    let temporal_before = run_fixture("temporal_before_safety");
+    assert_eq!(
+        temporal_before.verdict,
+        Verdict::AtomError(AtomError {
+            atom: "P: state predicate 0".into(),
+            phase: AtomPhase::Initial,
+        })
+    );
+
+    // GpuHiddenAtom: P == x = 1 (false at x = 0), Q == 1 \div x = 1 (initial predicate error,
+    // code 2), R == <>(1 \div (x * 2) = 1) (temporal atom error, code 3). Because `lv_seed`
+    // evaluates temporal atoms (`live_state(s, false)`) separately from initial predicates, the
+    // temporal atom error on R is not masked by Q's earlier code and hands off to CPU replay
+    // (exit 255 with R's error + P violated at x = 0, 1 generated, 1 distinct)
+    let hidden = run_fixture("gpu_hidden_atom");
+    assert_eq!(
+        hidden.verdict,
+        Verdict::AtomError(AtomError {
+            atom: "R: state predicate 2".into(),
+            phase: AtomPhase::Initial,
+        })
+    );
 }

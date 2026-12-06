@@ -23,8 +23,9 @@ use serde_json::{Value, json};
 
 use crate::coverage::Coverage;
 use crate::dump::{DumpWriter, Format};
+use crate::trace::PrunedChecks;
 use crate::generated::{
-    GenArgs, GenSink, PrunedFail, Spec, Stopped, check, first_failure, init_error, init_pruned_first, init_unordered,
+    GenArgs, GenSink, PrunedFail, Spec, Stopped, check, first_failure, init_error,
     summary,
 };
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
@@ -544,19 +545,7 @@ fn search<P: Spec>(
     let mut tot = Totals::default();
     let (mut err, mut inv) = (0, 0);
     let mut level = Vec::new();
-    // the initial states the CONSTRAINT prunes still have their invariants checked, as in TLC,
-    // each in its place in Init's order
-    let mut pruned = init_pruned_first::<P>();
-    for (i, s) in P::init().iter().enumerate() {
-        if let Some((Some(at), c)) = pruned
-            && at <= i
-        {
-            err |= ERR_INVARIANT;
-            inv = c;
-            pruned = None;
-            dump.stopped = true;
-            break;
-        }
+    for s in P::init() {
         tot.gen_in += 1;
         let fp = P::fingerprint(s);
         if !seen.insert(fp) {
@@ -564,26 +553,13 @@ fn search<P: Spec>(
         }
 
         level.push(*s);
-        let c = P::invariants_hold(s);
-        // TLC checks each initial state as Init finds it and stops on the first that fails
-        if c != 0 {
-            err |= ERR_INVARIANT;
-            inv = c;
-            dump.stopped = true;
-            break;
-        }
     }
 
-    // one Init lists after its kept states, or one a model library cannot place, whose order
-    // with a kept state's failure is unknown
-    match pruned {
-        Some((None, _)) if inv != 0 => return Err(init_unordered::<P>()),
-        Some((_, c)) if inv == 0 => {
-            err |= ERR_INVARIANT;
-            inv = c;
-            dump.stopped = true;
-        }
-        _ => {}
+    // TLC checks each initial state, kept or pruned, as Init generates it and stops at the
+    // first that fails
+    let init_stop = crate::init_order::first_failure::<P>(PrunedChecks::Checked, crate::init_order::Candidates::Distinct);
+    if init_stop.is_some() {
+        dump.stopped = true;
     }
 
     // TLC writes Init's states once they all pass the invariants and, when the liveness pass
@@ -598,12 +574,15 @@ fn search<P: Spec>(
 
     // Init's states the CONSTRAINT rejects still count as generated, as in TLC
     tot.gen_all += P::meta().init_generated;
-    tot.distinct = level.len() as u64;
+    tot.init = level.len() as u64;
+    tot.distinct = tot.init;
     if let Some(c) = cov.as_deref_mut() {
         c.init(P::meta().init_generated, tot.distinct);
     }
 
-    if let Err(e) = check::<P>(err, inv) {
+    if let Some(stop) = init_stop
+        && let Err(e) = crate::generated::check_init::<P>(stop)
+    {
         return Ok(Ended::Spec(e));
     }
     // where the plain search stops on an error evaluating an initial state's VIEW

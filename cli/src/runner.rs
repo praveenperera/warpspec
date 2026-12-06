@@ -657,17 +657,20 @@ fn run_in_process(exe: &Exe, plan: &RunPlan, cmd: &Command) -> Option<RunOutput>
         let deferred = crate::proc::Deferred::start();
         let done = std::sync::atomic::AtomicBool::new(false);
         let out = std::thread::scope(|s| {
-            s.spawn(|| {
+            let watcher = s.spawn(|| {
                 while !done.load(std::sync::atomic::Ordering::SeqCst) {
                     if deferred.signalled() {
                         remove_spill_dirs(&spills, pid);
                         deferred.end();
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    // the signal handler only sets a flag, so this polls it; the run's end
+                    // unparks the wait, so the scope never waits out a poll
+                    std::thread::park_timeout(std::time::Duration::from_millis(20));
                 }
             });
             let out = run();
             done.store(true, std::sync::atomic::Ordering::SeqCst);
+            watcher.thread().unpark();
             out
         });
         remove_spill_dirs(&spills, pid);

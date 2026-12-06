@@ -439,7 +439,7 @@ fn install_ready(ready: Ready) -> Result<()> {
     }
     let pruned_checks = image_meta.pruned_checks;
     let init_codes = leak_u32s(&image_meta.init_pruned);
-    let init_pruned_at = image_meta.init_pruned_at.as_deref();
+    let init_at = leak_u32s(&image_meta.init_at);
     let compiled = artifact
         .model
         .load_in(&hosts)
@@ -528,6 +528,7 @@ fn install_ready(ready: Ready) -> Result<()> {
                 install: Some(rt_install),
                 start: Some(rt_start),
                 one_worker: rt.one_worker,
+                prints: rt.prints,
             })),
             None => std::ptr::null(),
         },
@@ -558,15 +559,13 @@ fn install_ready(ready: Ready) -> Result<()> {
             std::ptr::null()
         },
         overflow_site: Some(overflow_site),
+        init_at,
     }));
     // a checkpoint is the generated model's, whichever backend compiled it
     let code = ModelCode::Generated(src.as_bytes());
     // SAFETY: the table, its names and the code it points at are leaked, so they live as long
     // as the process, and the callbacks below keep the ABI's contract
-    let extra = model_abi::Extra {
-        init_error,
-        init_pruned_at: init_pruned_at.map(|at| &*Vec::leak(at.to_vec())),
-    };
+    let extra = model_abi::Extra { init_error };
     unsafe { model_abi::install_with(vt, None, code, extra) }
 }
 

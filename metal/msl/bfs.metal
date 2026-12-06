@@ -411,3 +411,19 @@ kernel void ws_zero(
         p[tid] = uint4(0u);
     }
 }
+
+/// Evaluates `fingerprint` and `invariants_hold` on each state of `cur`, so the host can
+/// resolve a depth-0 failure to the first failing initial state in Init's order
+kernel void ws_init_eval(
+    device const ulong* cur [[buffer(0)]],
+    device ulong* fp [[buffer(1)]],
+    device uint* code [[buffer(2)]],
+    constant ulong& n [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (ulong(tid) < n) {
+        State s = ws_load(cur + ulong(tid) * WS_W);
+        fp[tid] = fingerprint(s);
+        code[tid] = invariants_hold(s);
+    }
+}

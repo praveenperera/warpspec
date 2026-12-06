@@ -612,7 +612,14 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
             spill,
             levels,
         } => (totals, spill, levels, None),
-        Searched::Stopped(stop) => (Totals::default(), None, Vec::new(), Some(stop)),
+        Searched::Stopped { stop, initial } => {
+            let stop = if initial {
+                crate::bfs::resolve_init_stop(&gpu, &lib, &model.meta, stop)?
+            } else {
+                stop
+            };
+            (Totals::default(), None, Vec::new(), Some(stop))
+        }
     };
     Ok(Outcome {
         totals,
@@ -654,6 +661,7 @@ mod tests {
                 liveness: None,
                 runtime: None,
                 pruned: Default::default(),
+                init_at: Vec::new(),
                 symmetry: false,
                 view: false,
                 view_init_error: false,

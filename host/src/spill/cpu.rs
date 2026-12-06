@@ -8,10 +8,10 @@ use std::time::Instant;
 use color_eyre::eyre::Result;
 use serde_json::{Value, json};
 
-use super::{Config, Counts, Engine, Expanded, Faults, Handed, MIN_PIECE, Misses, Store, decode, par_sort, search};
+use super::{Config, Counts, Engine, Expanded, Faults, Handed, MIN_PIECE, Misses, Overflowed, Store, decode, par_sort, search};
 use crate::checkpoint::{CheckpointArgs, Mode, Session};
 use crate::cset;
-use crate::generated::{Auto, CSet, FpTable, GenSink, LevelSink, Spec, init_in_order, par_over, peak_rss, summary};
+use crate::generated::{Auto, CSet, FpTable, GenSink, LevelSink, Spec, par_over, peak_rss, summary};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE};
 
 /// Probes after which a level-table insert overflows the span; linear probing at half load
@@ -65,6 +65,7 @@ impl<P: Spec> Cpu<P> {
             c.gen_in += s.gen_in;
             // a successor CONSTRAINT pruned failed an invariant TLC still checks on it
             c.expand.add(Faults { err: s.err, inv: s.inv });
+            c.late.add(s.late);
             cands.extend(s.cand.0);
         }
 
@@ -83,8 +84,10 @@ impl<P: Spec> Cpu<P> {
                 }
             }
 
-            // a pruned successor is never a miss, so the invariant it failed rides along here
-            return Ok((Expanded::Overflow(Faults { err: c.expand.err & (ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT), inv: c.expand.inv }), Vec::new()));
+            // a pruned successor is never a miss, so the invariant it failed rides along here,
+            // and the first failure past the full table after every kept successor's
+            let spec = ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT;
+            return Ok((Expanded::Overflow(Overflowed { before: Faults { err: c.expand.err & spec, inv: c.expand.inv }, after: Faults { err: c.late.err & spec, inv: c.late.inv } }), Vec::new()));
         }
 
         // the misses' invariants are checked once the runs show which are new, in `check_new`.
@@ -130,7 +133,7 @@ impl<P: Spec> Engine for Cpu<P> {
         let inline = self.inline;
         let (e, _) = self.expand_by(words, seed, out, |sink, (), s| {
             if P::successors(s, inline, sink) == 0 && P::meta().check_deadlock {
-                sink.err |= ERR_DEADLOCK;
+                sink.deadlock();
             }
         })?;
         Ok(e)
@@ -241,12 +244,6 @@ pub(crate) fn tier_extra<P: Spec>(eng: &Cpu<P>, spill: Value, extra: &mut Value)
 /// when the search began, and `extra` its summary's extra fields so far
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: Handed<P>, a: &Auto, start: Instant, mut extra: Value, mut ck: Option<Session>) -> Result<Value> {
-    // the plain search checked Init's states before the hand-off in order, and the tier would
-    // check the rest as a batch, so TLC's first failure among them stops it first; `--continue`
-    // hands off through its own engine and keeps every failure
-    if r.seed {
-        init_in_order::<P>(true)?;
-    }
     let (store, ram, runs_s) = runs_of(table, a, threads)?;
     let (_, mut eng) = auto_engine::<P>(inline, threads, a)?;
     if let Some(ck) = &mut ck {
@@ -293,22 +290,34 @@ pub(crate) fn recover<P: Spec>(inline: bool, threads: usize, a: &Auto, mut ck: S
     let (depth, held) = ck.resuming().map_or((0, 0), |l| (l.tot.depth, l.tot.distinct));
     let (cfg, mut eng) = auto_engine::<P>(inline, threads, a)?;
     let start = Instant::now();
-    let (tot, spill, paused) = search::<P, _>(&mut eng, &cfg, threads, false, Some(&mut ck), deadlock, true)?;
+    // the checkpointed run checked Init's states and did their effects before it was saved
+    let gate = crate::init_order::Gate::Muted(crate::trace::PrunedChecks::Checked);
+    let (tot, spill, paused) = search::<P, _>(&mut eng, &cfg, threads, false, Some(&mut ck), deadlock, gate)?;
     let secs = start.elapsed().as_secs_f64();
     let mut extra = json!({"threads": threads, "slots": 0, "alloc_s": 0.0, "inline": inline, "auto": {"start_slots": a.start, "grows": 0, "grow_s": 0.0, "ram_budget": a.ram, "spilled": true, "spill_depth": depth, "spill_states": held}});
     tier_extra(&eng, spill, &mut extra);
     Ok(crate::checkpoint::reported(Some(ck), summary::<P>("cpu", &tot, secs, extra), paused))
 }
 
-/// `gen-cpu-bfs --compact <nb> --spill`: the hot tier holds `nb` buckets and the level table
-/// `slots` slots, and a frontier chunk `slots / 8` states, fewer for a wide state (`chunk_len`)
-pub(crate) fn run<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, cfg: &Config, ck: &CheckpointArgs, deadlock: bool) -> Result<Value> {
+/// The sizes of the spill tier's tables
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tables {
+    /// The level table's slots, a frontier chunk holding an eighth as many states, fewer for
+    /// a wide state (`chunk_len`)
+    pub slots: u64,
+    /// The hot tier's buckets (`--compact <nb>`)
+    pub buckets: u64,
+}
+
+/// `gen-cpu-bfs --compact <nb> --spill`, its tables sized by `tables`
+pub(crate) fn run<P: Spec>(inline: bool, threads: usize, tables: Tables, cfg: &Config, ck: &CheckpointArgs, deadlock: bool, gate: crate::init_order::Gate) -> Result<Value> {
+    let Tables { slots, buckets: nb } = tables;
     let mut ck = Session::open::<P>(ck, Mode::Spill, deadlock)?;
     let t_alloc = Instant::now();
     let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: chunk_len::<P>(slots), grow: false, _p: PhantomData };
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
-    let (tot, spill, paused) = search::<P, _>(&mut eng, cfg, threads, false, ck.as_mut(), deadlock, true)?;
+    let (tot, spill, paused) = search::<P, _>(&mut eng, cfg, threads, false, ck.as_mut(), deadlock, gate)?;
     let secs = start.elapsed().as_secs_f64();
     let g = eng.hot.g;
     let out = summary::<P>("cpu", &tot, secs, json!({"threads": threads, "level_slots": slots, "alloc_s": alloc_s, "inline": inline, "compact": {"buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes()}, "spill": spill, "peak_rss": peak_rss()}));
@@ -329,7 +338,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         let cfg = Config { dir, ram: 1 << 30 };
         let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(1 << 16)?, threads: 4, inline: false, chunk: 1024, grow, _p: PhantomData };
-        let (t, _, _) = search::<P, _>(&mut eng, &cfg, 4, false, None, P::meta().check_deadlock, true)?;
+        let (t, _, _) = search::<P, _>(&mut eng, &cfg, 4, false, None, P::meta().check_deadlock, crate::init_order::Gate::Muted(crate::trace::PrunedChecks::Checked))?;
         Ok((t.distinct, t.gen_all, t.depth))
     }
 

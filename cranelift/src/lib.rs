@@ -800,8 +800,8 @@ impl bfs::Model for CompiledModel {
         &self.meta.init_pruned
     }
 
-    fn init_pruned_at(&self) -> Option<&[u32]> {
-        self.meta.init_pruned_at.as_deref()
+    fn init_at(&self) -> &[u32] {
+        &self.meta.init_at
     }
 
     #[inline]

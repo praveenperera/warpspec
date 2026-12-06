@@ -5,7 +5,6 @@
 //! - [`value`]: those values, printed as TLC prints them and as the runner's JSON
 //! - [`search`]: the shortest-trace search, over any backend's successor function
 //!   ([`search::Expand`]), and the actions along a path a random walk found ([`label`])
-//! - [`init_order`]: the first of Init's states to fail in Init's order, where TLC stops
 //! - [`twopass`]: the host side of a GPU expansion in a count pass and an emit pass
 //! - [`render`]: a found path as TLC's counterexample text and the runner's trace JSON
 //! - [`lasso`]: a liveness counterexample as TLC's text and the runner's JSON, each step's
@@ -14,7 +13,6 @@
 //! The output matches the CPU runner's (host/src/trace.rs), which compiles the same decoders
 //! into each generated model
 
-pub mod init_order;
 pub mod lasso;
 pub mod layout;
 pub mod render;
@@ -22,13 +20,12 @@ pub mod search;
 pub mod twopass;
 pub mod value;
 
-pub use init_order::{InitFailure, PrunedPlaces, Unordered, first_init_failure};
-pub use lasso::{Lasso, render_action, render_lasso};
+pub use lasso::{Lasso, render_action, render_initial, render_lasso};
 pub use layout::Layout;
 pub use render::{FAULT_ASSERT, FAULT_EVAL, Failure, InvKind, Rendered, render};
 pub use search::{
-    DEFAULT_LIMIT, End, Expand, Expansion, InitError, Path, PrunedEnd, PrunedKid, States, Target,
-    first_initial_failure, label, pruned_init, reconstruct,
+    DEFAULT_LIMIT, End, Expand, Expansion, Path, PrunedEnd, PrunedKid, States, Target, label,
+    pruned_init, reconstruct,
 };
 pub use value::Val;
 
@@ -37,4 +34,9 @@ pub use value::Val;
 /// the generator prints it first (`contract: N`), and warpspec refuses a generator that
 /// prints another or none, which would write what warpspec misreads, such as a first state word
 /// that is no overflow site. Bump it with any change that either side reads differently
+///
+/// - 2: liveness tables list `TABLEAU_ATOMS` and models emit `live::tableau` for VIEW liveness
+/// - 3: each initial state's place in Init's order (`init_at`), which a model without it
+///   lists kept states first, so a search reports a later state's failure before an earlier
+///   pruned one's; and `--emitted-init`, which keeps every state Init emits for simulation
 pub const GENERATOR_CONTRACT: u32 = 3;

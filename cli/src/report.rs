@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use crate::alias::AliasReport;
 use crate::eligibility::Ineligible;
 use crate::outcome::{
-    Diagnostics, EvalError, Failure, Found, IntError, OverflowAt, OverflowSite, Raised, SimRun,
-    Stats, StoppedBfs, Verdict,
+    Diagnostics, EvalError, Failure, Found, InitReported, IntError, OverflowAt, OverflowSite,
+    Raised, SimRun, Stats, StoppedBfs, Verdict,
 };
 use crate::postcondition::PostconditionReport;
 use crate::runner::Simulate;
@@ -222,9 +222,9 @@ impl Report {
             Verdict::Error(e) => {
                 let (kind, invariant) = match e {
                     EvalError::Assumption(_) => ("assumption", None),
-                    EvalError::Invariant(n) | EvalError::InitInvariant(n) => {
-                        ("evaluation", Some(n.clone()))
-                    }
+                    EvalError::Invariant(n)
+                    | EvalError::InitInvariant(n)
+                    | EvalError::SimInitInvariant(n) => ("evaluation", Some(n.clone())),
                     EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => {
                         ("encoding_overflow", Some(n.clone()))
                     }
@@ -249,6 +249,10 @@ impl Report {
                     } => ("action_property_evaluation", None),
                     EvalError::Init(_) => ("init_evaluation", None),
                     EvalError::InitView => ("view_evaluation", None),
+                    EvalError::InitAtom(_) => ("property_evaluation", None),
+                    EvalError::InitTemporal { atom, .. } => {
+                        ("temporal_evaluation", Some(atom.clone()))
+                    }
                     EvalError::NumberTooBig { .. } => ("number_too_big", None),
                     EvalError::Int { at, error } => (
                         match error {
@@ -276,8 +280,21 @@ impl Report {
                     EvalError::ActionProperty { property, .. } => {
                         error["property"] = json!(property)
                     }
+                    EvalError::InitAtom(atom) => error["property"] = json!(atom),
                     _ => {}
                 }
+                // the false check TLC reported with its state beside the atom's error
+                let violation = match e {
+                    EvalError::InitTemporal {
+                        reported: Some(InitReported::Invariant(n)),
+                        ..
+                    } => json!({ "property": n }),
+                    EvalError::InitTemporal {
+                        reported: Some(InitReported::Property(n)),
+                        ..
+                    } => json!({ "kind": "initial", "property": n }),
+                    _ => Value::Null,
+                };
                 if let EvalError::NumberTooBig { numeral, in_cfg } = e {
                     error["numeral"] = json!(numeral);
                     error["site"] = json!(if *in_cfg { "cfg" } else { "spec" });
@@ -292,7 +309,7 @@ impl Report {
                         OverflowAt::Invariant { .. } => "invariant",
                     });
                 }
-                (Value::Null, error)
+                (violation, error)
             }
             Verdict::Stopped(s) => (
                 Value::Null,
@@ -687,7 +704,7 @@ fn found_line(f: &Found) -> String {
     let n = f.states;
     let what = match &f.failure {
         Failure::Invariant(name) => format!("Invariant {name} is violated in"),
-        Failure::Evaluation(name) => format!("Evaluating invariant {name} failed in"),
+        Failure::Evaluation { name, .. } => format!("Evaluating invariant {name} failed in"),
         Failure::EncodingOverflow(Some(name)) => {
             format!("Encoding overflow while evaluating invariant {name} in")
         }
@@ -939,10 +956,19 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::PostconditionFailed { message, .. } => format!("Error: {message}"),
         Verdict::Error(EvalError::Assumption(m)) => format!("Error: {m}."),
         Verdict::Error(EvalError::Invariant(n)) => format!("Error: Evaluating invariant {n} failed."),
-        Verdict::Error(EvalError::InitInvariant(n)) => format!("Error: Evaluating invariant {n} failed on an initial state."),
+        Verdict::Error(EvalError::InitInvariant(n) | EvalError::SimInitInvariant(n)) => format!("Error: Evaluating invariant {n} failed on an initial state."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(n))) => format!("Error: Encoding overflow while evaluating invariant {n}."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: None, .. })) => "Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action or the cfg's VIEW failed.".to_string(),
         Verdict::Error(EvalError::InitView) => "Error: Evaluating the cfg's VIEW on an initial state failed.".to_string(),
+        Verdict::Error(EvalError::InitAtom(atom)) => format!("Error: Evaluating the property's predicate {atom} failed on an initial state."),
+        Verdict::Error(EvalError::InitTemporal { atom, reported }) => {
+            let then = match reported {
+                Some(InitReported::Invariant(n)) => format!("; checking Init again, invariant {n} is violated by an initial state"),
+                Some(InitReported::Property(n)) => format!("; checking Init again, property {n} is violated by an initial state"),
+                None => String::new(),
+            };
+            format!("Error: Evaluating the temporal property's state predicate {atom} failed on an initial state{then}.")
+        }
         Verdict::Error(EvalError::Next { action, raised }) => {
             let with = action.as_ref().map(|a| format!(" with action {a}")).unwrap_or_default();
             match raised {
@@ -993,11 +1019,20 @@ pub fn eval_hint(
             )
         }
         (EvalError::EncodingOverflow(_), _) => Some(overflow_hint(notes)),
-        (EvalError::Invariant(_) | EvalError::InitInvariant(_), _) => Some(
+        (
+            EvalError::Invariant(_) | EvalError::InitInvariant(_) | EvalError::SimInitInvariant(_),
+            _,
+        ) => Some(
             "TLC reports an error evaluating this invariant too, such as a failed Assert or a function applied outside its domain".to_string(),
         ),
         (EvalError::InitView, _) => Some(
             "TLC stops with this error too, such as a function the view applies outside its domain".to_string(),
+        ),
+        (EvalError::InitAtom(_), _) => Some(
+            "TLC stops with this error too as it computes the initial states, such as a division by zero or a function applied outside its domain".to_string(),
+        ),
+        (EvalError::InitTemporal { .. }, _) => Some(
+            "TLC raises this error too as it adds the initial state to its liveness graph, such as a division by zero or a function applied outside its domain".to_string(),
         ),
         (EvalError::Init(_), _) => Some(
             "TLC stops computing the initial states with this error too; fix the expression Init evaluates".to_string(),

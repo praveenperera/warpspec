@@ -34,6 +34,15 @@ Next == UNCHANGED x
 "#;
 const PRINT_INIT_CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
 
+/// Init and Next both print: TLC prints "Init effect" and then "step" for each successor
+const PRINT_STEP_TLA: &str = r#"---- MODULE PrintStep ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0 /\ PrintT("Init effect")
+Next == PrintT("step") /\ UNCHANGED x
+====
+"#;
+
 /// Next prints each successor and Inv each state it checks: TLC 2026.11.28 with one worker
 /// prints check 0, then emit i and check i in turn up to 16, where Inv fails (exit 12)
 const PRINT_ROOM_TLA: &str = r#"---- MODULE PrintRoom ----
@@ -142,10 +151,14 @@ fn the_first_failing_initial_state_in_inits_order_wins() {
     }
 }
 
+/// A model whose only print is Init's runs under `--compact` and `--spill` on one worker,
+/// printing it once as TLC does, while one that prints as it searches is refused before Init
+/// runs, so the refused run has printed nothing
 #[test]
-fn a_refused_compact_or_spill_run_prints_nothing() {
+fn init_prints_run_compact_and_spill_and_a_refusal_prints_nothing() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (tla, cfg) = write_spec(dir.path(), "PrintInit", PRINT_INIT_TLA, PRINT_INIT_CFG);
+    let (step_tla, step_cfg) = write_spec(dir.path(), "PrintStep", PRINT_STEP_TLA, PRINT_INIT_CFG);
     let spill = dir.path().join("spill");
     let modes: [&[&str]; 2] = [
         &["--compact", "64"],
@@ -175,9 +188,31 @@ fn a_refused_compact_or_spill_run_prints_nothing() {
         assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
         assert_eq!(prints(&v), ["\"Init effect\""], "{backend}: {v}");
 
-        // the refusal comes before Init runs, so a refused run has printed nothing
+        // Init's print is done in Init's order before the compact set or the spill tier
+        // takes the states, once
         for mode in modes {
+            let _ = std::fs::remove_dir_all(&spill);
             let out = run(&[&base[..], mode].concat());
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{backend} {mode:?}: {v}");
+            assert_eq!(prints(&v), ["\"Init effect\""], "{backend} {mode:?}: {v}");
+        }
+
+        // the refusal comes before Init runs, so a refused run has printed nothing
+        let step = [
+            "check",
+            arg(&step_tla),
+            arg(&step_cfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ];
+        for mode in modes {
+            let _ = std::fs::remove_dir_all(&spill);
+            let out = run(&[&step[..], mode].concat());
             let v = json(&out);
             assert_eq!(out.status.code(), Some(1), "{backend} {mode:?}: {v}");
             assert!(

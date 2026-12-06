@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 
 use super::{ERR_TABLE_FULL, Totals, check_err};
 use crate::cset;
-use crate::generated::{Auto, FpTable, GenSink, InitStop, InvFailure, Level, NoRoom, Owed, PrunedFail, RUNTIME_OPERATORS, Room, Sizing, Spec, TableRef, TraceArgs, WRITES_REGISTERS, Worker, chunks_of, expand_from_at, grown, human_bytes, par_over, summary, writes_registers};
+use crate::generated::{Auto, FpTable, GenSink, InitStop, InvFailure, Level, NoRoom, Owed, PrunedFail, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, expand_from_at, grown, human_bytes, in_order, par_over, summary};
+use crate::init_order::Item;
 use crate::spill::cpu::Cpu;
 use crate::spill::{Counts, Engine, Expanded, Faults, Handed, Misses};
 use crate::trace::{self, FpSet, PrunedChecks, Target};
@@ -243,7 +244,15 @@ impl<'a, P: Spec> Sink<'a, P> {
                         return;
                     }
                     match self.room {
-                        NoRoom::Stop => self.full = true,
+                        // a full table stops the run on capacity: a model with runtime
+                        // operators halts here, so no later state of the level prints or
+                        // writes a register
+                        NoRoom::Stop => {
+                            self.full = true;
+                            if P::meta().runtime.is_some() {
+                                crate::rt::halt();
+                            }
+                        }
                         NoRoom::Wait => self.pending.push((*s, self.at)),
                         NoRoom::Owe => {
                             if self.owed.take(s, fp) {
@@ -257,10 +266,13 @@ impl<'a, P: Spec> Sink<'a, P> {
         }
     }
 
-    /// Counts the new state `s`, notes its invariants and keeps it for the next level
+    /// Counts the new state `s`, notes its invariants and keeps it for the next level; the walk
+    /// over Init ([`walk_init`]) noted the initial states'
     fn fresh(&mut self, s: &P::St) {
         self.added += 1;
-        note_invariants::<P>(&mut self.found, s, self.depth, self.at);
+        if self.depth > 1 {
+            note_invariants::<P>(&mut self.found, s, self.depth, self.at);
+        }
         self.next.push(*s);
     }
 }
@@ -275,7 +287,8 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
         self.admit(s);
     }
 
-    // `Noting` takes a successor's overflow and pruned failures, and Init's states have none
+    // `Noting` takes a successor's overflow and pruned failures, and the walk over Init takes
+    // Init's
     fn overflow(&mut self) {}
 
     fn pruned(&mut self, _: u32) {}
@@ -335,6 +348,21 @@ impl<P: Spec> Part<P> {
     }
 }
 
+/// How the walk over Init's states ends under -continue
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitEnd {
+    /// Every state is generated and checked, and the search goes on from the kept ones
+    Done,
+    /// An error evaluating an invariant on the state at this place in Init's order stops
+    /// Init there: no later state or branch of Init is generated
+    Fatal(u32),
+    /// Every state is generated and checked, then a later branch of Init raises this error
+    Raised(&'static str),
+    /// The fixed table had no slot for the state at this place in Init's order, so the run
+    /// stops there on capacity, with nothing after it generated, printed or written
+    Full(u32),
+}
+
 /// Where a kind of failure goes in the report, which is also its weight for the exit code:
 /// false invariants in the cfg's order, then errors evaluating one, then overflows while
 /// evaluating one, then successors outside the encoding, then deadlocks
@@ -362,7 +390,7 @@ fn rank<P: Spec>(f: Failure) -> (u8, u32) {
 /// compact set and the spill tier, noting failures there as here
 pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs, deadlock: bool) -> Result<Value> {
     let start = Instant::now();
-    let (tot, found, extra) = search::<P>(inline, threads, sizing, deadlock)?;
+    let (tot, found, extra, end) = search::<P>(inline, threads, sizing, deadlock)?;
     let secs = start.elapsed().as_secs_f64();
     let kinds = kinds::<P>(found)?;
     let mut violations = report::<P>(&kinds, threads, t);
@@ -380,7 +408,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
     let mut out = summary::<P>("cpu", &tot, secs, extra);
     out["status"] = json!(if kinds.is_empty() { "ok" } else { "violations" });
     out["violations"] = Value::Array(violations);
-    if let Some(m) = init_eval_error::<P>() {
+    if let InitEnd::Raised(m) = end {
         out["status"] = json!("violations");
         out["init_error"] = json!(m);
     }
@@ -494,7 +522,7 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64) -> Option<
             let stop = stop.or((n == 0 && deadlock).then_some(Failure::Deadlock));
             if let Some(failure) = stop {
                 let queue = (cur.len() - p - 1 + next.len()) as u64;
-                let totals = json!({"depth": depth, "generated": generated, "distinct": seen.len(), "queue": queue, "init": init});
+                let totals = json!({"depth": depth, "generated": generated, "distinct": seen.len(), "queue": queue, "init": init, "init_generated": P::meta().init_generated});
                 return Some(StopTotals { failure, totals });
             }
             if seen.len() as u64 > limit {
@@ -516,9 +544,93 @@ fn init_eval_error<P: Spec>() -> Option<&'static str> {
     }
 }
 
-/// The search `run` reports: the totals, the failures and the summary's extra fields. The
-/// table's memory goes back before it returns, as the trace search keeps states of its own
-fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool) -> Result<(Totals, Found, Value)> {
+/// What the walk over Init's states found
+struct InitWalk<St> {
+    end: InitEnd,
+    /// Init's distinct kept states up to where the walk ended, in Init's order
+    kept: Vec<St>,
+    /// Init's kept states the walk generated, repeats too
+    gen_in: u64,
+    found: Found,
+}
+
+/// Walks Init's states in TLC's order ([`crate::init_order`]): TLC checks each initial state
+/// as Init generates it, kept or pruned, between Init's prints, and notes each failure, but an
+/// error evaluating an invariant stops Init there even under -continue, so no later state is
+/// generated, checked or printed. A fixed `table` takes the kept states as the walk meets
+/// them, so one with no room for a state stops Init there; an auto-sized search (None) takes
+/// them as Init's level once the walk has checked them, as its table may grow or spill
+fn walk_init<P: Spec>(table: Option<&FpTable>) -> InitWalk<P::St> {
+    let fatal = P::meta().inv_eval_error | P::meta().inv_overflow;
+    let mut seen = FpSet::default();
+    let mut w = InitWalk { end: InitEnd::Done, kept: Vec::new(), gen_in: 0, found: Found::default() };
+    for (at, item) in crate::init_order::items::<P>() {
+        crate::init_order::start_through::<P>(at);
+        let met = Met::at(0, u64::from(at));
+        let stops = match item {
+            Item::Kept(i) => {
+                let s = &P::init()[i];
+                w.gen_in += 1;
+                let fp = P::fingerprint(s);
+                let new = match table {
+                    None => seen.insert(fp),
+                    Some(t) => match t.insert::<P>(fp) {
+                        0 => false,
+                        1 => true,
+                        _ => {
+                            w.end = InitEnd::Full(at);
+                            break;
+                        }
+                    },
+                };
+                if !new {
+                    continue;
+                }
+                w.kept.push(*s);
+                // TLC's -continue checks every invariant on an initial state
+                let (found, mut stops) = (&mut w.found, false);
+                P::invariant_failures(s, &mut |code| {
+                    found.note(Failure::Invariant(code), 1, met);
+                    stops |= code & fatal != 0;
+                });
+                stops
+            }
+            Item::Pruned(j) => match PrunedFail::parse::<P>(P::meta().init_pruned[j]) {
+                PrunedFail::Invariant(c) => {
+                    w.found.note(Failure::Invariant(c), 1, met);
+                    c & fatal != 0
+                }
+                PrunedFail::Truncated | PrunedFail::Property { .. } => false,
+            },
+        };
+        if stops {
+            w.end = InitEnd::Fatal(at);
+            break;
+        }
+    }
+    // a later branch of Init that raises stops TLC inside Init after the violations before it
+    // are reported, but only when the walk gets past every state before it: a fatal error on
+    // one of those stops Init before that branch is generated
+    if w.end == InitEnd::Done
+        && let Some(m) = init_eval_error::<P>()
+    {
+        w.end = InitEnd::Raised(m);
+    }
+    match w.end {
+        InitEnd::Fatal(_) | InitEnd::Full(_) if P::meta().runtime.is_some() => crate::rt::halt(),
+        InitEnd::Fatal(_) | InitEnd::Full(_) => {}
+        InitEnd::Done | InitEnd::Raised(_) => {
+            crate::rt::start_rest();
+            crate::rt::started();
+        }
+    }
+    w
+}
+
+/// The search `run` reports: the totals, the failures, the summary's extra fields and how
+/// Init ended. The table's memory goes back before it returns, as the trace search keeps
+/// states of its own
+fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool) -> Result<(Totals, Found, Value, InitEnd)> {
     let (slots, auto) = match sizing {
         Sizing::Fixed(s) => (*s, None),
         Sizing::Auto(a) => (a.start, Some(a)),
@@ -538,19 +650,38 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
     };
 
     let mut tot = Totals::default();
-    let mut found = Found::default();
-    // Init's states the CONSTRAINT prunes are checked too, as TLC checks them
-    for &code in P::meta().init_pruned {
-        if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(code) {
-            found.note(Failure::Invariant(c), 1, Met::at(0, u64::MAX));
-        }
+    let walk = walk_init::<P>(auto.is_none().then_some(&table));
+    if let InitEnd::Full(_) = walk.end {
+        check_err(ERR_TABLE_FULL)?;
     }
-
-    // Init's states the CONSTRAINT rejects still count as generated, as in TLC, and they go
-    // through the emit site as level 0, whose new states are at depth 1
-    tot.gen_all += P::meta().init_generated;
-    let mut cur: Vec<Vec<P::St>> = vec![P::init().to_vec()];
-    let mut seed = true;
+    // Init's states the CONSTRAINT rejects still count as generated, as in TLC; an error that
+    // stopped Init leaves those after it ungenerated
+    tot.gen_all += match walk.end {
+        InitEnd::Fatal(at) | InitEnd::Full(at) => (u64::from(at) + 1).min(P::meta().init_generated),
+        InitEnd::Done | InitEnd::Raised(_) => P::meta().init_generated,
+    };
+    tot.gen_in += walk.gen_in;
+    let (end, mut found) = (walk.end, walk.found);
+    let (mut cur, mut seed): (Vec<Vec<P::St>>, bool) = match end {
+        // TLC stops inside Init, with its states counted and none expanded
+        InitEnd::Fatal(_) | InitEnd::Raised(_) | InitEnd::Full(_) => {
+            tot.init = walk.kept.len() as u64;
+            tot.distinct = tot.init;
+            if tot.gen_all > 0 {
+                tot.depth = 1;
+            }
+            (Vec::new(), false)
+        }
+        // a fixed table holds Init's states already, so the search goes on from them
+        InitEnd::Done if auto.is_none() => {
+            tot.init = walk.kept.len() as u64;
+            tot.distinct = tot.init;
+            (vec![walk.kept], false)
+        }
+        // an auto-sized table takes them as level 0, put through the emit site, whose new
+        // states are at depth 1, as it may grow or spill on the way
+        InitEnd::Done => (vec![walk.kept], true),
+    };
     loop {
         let width: u64 = cur.iter().map(|v| v.len() as u64).sum();
         if width == 0 {
@@ -583,17 +714,8 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                 let held = tot.distinct + part.added;
                 match Room::of(a, &table, held, frontier, part.waiting(), st_bytes) {
                     Room::Spill(why) => {
-                        if writes_registers::<P>() {
-                            bail!("checker error: {why} the {} memory budget at depth {} with {held} states; {WRITES_REGISTERS}, which the compact set and spilling do not, so the search stops here", human_bytes(a.ram), tot.depth);
-                        }
-
-                        if P::meta().runtime.is_some() {
-                            bail!("checker error: {why} the {} memory budget at depth {} with {held} states; {RUNTIME_OPERATORS}, which the compact set and spilling do not run in TLC's order, so the search stops here", human_bytes(a.ram), tot.depth);
-                        }
-
-                        // the spill tier expands on past Init, where TLC stops on the error
-                        if seed && init_eval_error::<P>().is_some() {
-                            bail!("checker error: {why} the {} memory budget among Init's {held} states, and Init raises an error after them, which the spill tier does not stop at; raise --auto-ram", human_bytes(a.ram));
+                        if let Some(order) = in_order::<P>(threads) {
+                            bail!("checker error: {why} the {} memory budget at depth {} with {held} states; {order}, which the compact set and spilling do not, so the search stops here", human_bytes(a.ram), tot.depth);
                         }
 
                         eprintln!("{why} the {} memory budget at depth {} with {held} states; moving to the compact set and spilling to {}", human_bytes(a.ram), tot.depth, a.dir.display());
@@ -604,10 +726,12 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         found.merge(part.found);
                         let at = if single { cursor } else { chunks.get(from).copied().unwrap_or((cur.len(), 0)) };
                         let acc = Counts { gen_all: part.gen_all, gen_in: part.gen_in, ..Default::default() };
-                        let r = Handed::<P> { tot, seed, cur, at, next: part.next, pending: part.pending.into_iter().map(|(s, _)| s).collect(), acc, deadlock };
+                        // the walk over Init noted Init's states, and a growth notes the
+                        // waiting successors, so none waits here noted
+                        let r = Handed::<P> { tot, seed, cur, at, next: part.next, pending: part.pending.into_iter().map(|(s, _)| s).collect(), checked: Vec::new(), acc, deadlock };
                         let (tot, notes) = spilled::<P>(inline, threads, table, r, a, deadlock, &mut x)?;
                         found.merge(notes);
-                        return Ok((tot, found, x));
+                        return Ok((tot, found, x, end));
                     }
                     Room::Grow => {
                         let t = Instant::now();
@@ -643,8 +767,9 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                     while j < seg.len() {
                         let s = &seg[j];
                         if seed {
+                            // the walk over Init counted and noted them
                             sink.at = Met::at(0, place);
-                            sink.emit(s);
+                            sink.admit(s);
                         } else {
                             sink.at = Met::at(depth, place);
                             let notes = expand_noting::<P, _>(s, inline, deadlock, depth, sink.at, &mut sink);
@@ -689,14 +814,15 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
         tot.gen_in += part.gen_in;
         tot.distinct += part.added;
         found.merge(part.found);
-        // a later branch of Init that raises stops TLC once the states before it are checked,
-        // after the violations they report
-        cur = if seed && init_eval_error::<P>().is_some() { Vec::new() } else { part.next };
+        if seed {
+            tot.init = part.added;
+        }
+        cur = part.next;
         seed = false;
     }
 
     let x = extra(&table, grows, grow_s);
-    Ok((tot, found, x))
+    Ok((tot, found, x, end))
 }
 
 /// The spill tier's CPU engine for `--continue`: the plain engine, noting the failures of

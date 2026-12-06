@@ -177,10 +177,10 @@ fn a_checkpointed_run_grows_its_table() {
 fn continued(v: &Value) -> Value {
     let mut violations = v["violations"].clone();
     for f in violations.as_array_mut().into_iter().flatten() {
-        f.as_object_mut().map(|o| {
+        if let Some(o) = f.as_object_mut() {
             o.remove("first");
             o.remove("stopped_bfs");
-        });
+        }
     }
     serde_json::json!({"counts": [v["distinct"], v["generated_all"], v["depth"]], "status": v["status"], "violations": violations})
 }
