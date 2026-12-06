@@ -854,7 +854,7 @@ impl<'a> Live<'a> {
                         Some(Bind::Lazy(b, e, _)) | Some(Bind::Op(_, _, b, e)) => {
                             Some((*b, e.clone()))
                         }
-                        Some(Bind::Val(_)) => None,
+                        Some(Bind::Val(_) | Bind::AtBranches(_)) => None,
                         None if g.vars.contains(n) => None,
                         None => g
                             .defs

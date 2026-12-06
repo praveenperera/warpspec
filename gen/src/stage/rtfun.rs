@@ -8,25 +8,24 @@
 use super::*;
 
 impl<'a> Gen<'a> {
-    /// `[x \in S |-> e]` for one bound over a set known only at run time; None when the
-    /// bound's domain is constant, which the constant-domain path stages
+    /// `[x \in S |-> e]` for one bound over a set known only at run time, reusing the already
+    /// evaluated bound set `sets` and enumerated `combos`; None when the bound's domain is
+    /// constant or every member is constant and surely in the domain, which the constant-domain
+    /// path stages
     pub(super) fn rtfun_cons(
         &self,
         cx: &mut Cx,
-        env: &Env<'a>,
         bounds: &'a [Bound],
+        sets: &[V],
+        combos: &[(Env<'a>, V, Vec<String>)],
         body: &'a Ast,
     ) -> R<Option<V>> {
-        let [b] = bounds else { return Ok(None) };
-        if b.tuple || b.names.len() != 1 {
+        let ([b], [dom]) = (bounds, sets) else {
+            return Ok(None);
+        };
+        if b.tuple || b.names.len() != 1 || matches!(dom, V::C(_)) {
             return Ok(None);
         }
-        let dom = self.ev(cx, env, &b.set)?;
-        if matches!(dom, V::C(_)) {
-            return Ok(None);
-        }
-        let dom = self.materialize(cx, &dom)?;
-        let combos = self.bindings(cx, env, bounds)?;
         // every member constant and surely in the domain: the constant-domain path
         if combos.iter().all(|(e2, g, _)| {
             matches!(g, V::C(CV::Bool(true)))
@@ -34,18 +33,19 @@ impl<'a> Gen<'a> {
         }) {
             return Ok(None);
         }
+        let dom = self.materialize(cx, dom)?;
         let mut entries = Vec::new();
         for (e2, g, _) in combos {
             if matches!(g, V::C(CV::Bool(false))) {
                 continue;
             }
-            let Some(Bind::Val(key)) = lookup(&e2, &b.names[0]) else {
+            let Some(Bind::Val(key)) = lookup(e2, &b.names[0]) else {
                 unreachable!()
             };
             let key = key.clone();
             // a member TLC could not evaluate the body on is its error where it is one
-            if let Some(v) = self.member_ev(cx, &e2, &g, body)? {
-                entries.push((key, g, v));
+            if let Some(v) = self.member_ev(cx, e2, g, body)? {
+                entries.push((key, g.clone(), v));
             }
         }
         Ok(Some(V::RtFun(Box::new(dom), entries)))
@@ -54,7 +54,7 @@ impl<'a> Gen<'a> {
     /// `f[k]` for a function over a runtime domain
     pub(super) fn rtfun_apply(&self, cx: &mut Cx, f: &V, k: &V) -> R<V> {
         let V::RtFun(dom, es) = f else { unreachable!() };
-        let inside = self.mem(cx, k, dom)?;
+        let inside = self.holds(cx, k, dom)?;
         match &inside {
             V::C(CV::Bool(true)) => {}
             V::C(CV::Bool(false)) => {
@@ -139,7 +139,7 @@ impl<'a> Gen<'a> {
             // the other function is applied only at a member of both domains, so a constant
             // function is never applied, at generation time, outside its own
             let reach = self.and(cx, same.clone(), g.clone())?;
-            let inside = self.mem(cx, key, &od)?;
+            let inside = self.holds(cx, key, &od)?;
             let reach = self.and(cx, reach, inside)?;
             let w = match &reach {
                 V::C(CV::Bool(false)) => continue,

@@ -73,6 +73,56 @@ pub type R<T> = Result<T, String>;
 /// TLC's default `-maxSetSize` bound (`TLCGlobals.setBound`) on constructed enumerated sets
 pub const DEFAULT_MAX_SET_SIZE: u64 = 1_000_000;
 
+/// How TLC holds a set, which the value alone does not show: a listed set may be a
+/// `SetEnumValue`, an `IntervalValue`, or a set TLC keeps lazily and the generator lists,
+/// such as a small SUBSET. It decides how `\cup` joins two sets (`OPCODE_cup`) and how a
+/// function built on the set looks a key up (`FcnRcdValue` on an interval or listed)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetRep {
+    /// `a..b`, an `IntervalValue`
+    Interval,
+    /// A literal, a set map, a filter or a `\cap` or `\` of a reducible set, or a union
+    /// of two reducible sets: a `SetEnumValue`
+    Enum,
+    /// Any other set, such as SUBSET, a product, a function or record set or a union with
+    /// a lazy part, which TLC tests with the set's own membership test
+    Lazy,
+}
+
+impl SetRep {
+    /// The representation a constant's form gives it where the expression that built it
+    /// is not known: a listed set as a literal, a described one lazy
+    pub fn of(c: &CV) -> SetRep {
+        match c {
+            CV::Sym(s) if matches!(**s, Sym::Perms(_)) => SetRep::Enum,
+            // an interval past -maxSetSize the generator describes rather than lists
+            CV::Sym(s) if matches!(**s, Sym::Interval(..)) => SetRep::Interval,
+            CV::Sym(_) => SetRep::Lazy,
+            _ => SetRep::Enum,
+        }
+    }
+
+    /// Whether TLC merges this set with another reducible one in a union (`Reducible`)
+    pub fn reducible(self) -> bool {
+        matches!(self, SetRep::Interval | SetRep::Enum)
+    }
+
+    /// The representation of `a \cup b`: TLC merges two reducible sets into a literal,
+    /// unless the left one is empty, which gives the right one itself, and holds a union
+    /// with a lazy operand lazily (an empty reducible operand gives the lazy one itself).
+    /// None where an operand's representation, or whether a reducible left one is empty
+    /// beside an interval right one, is not known
+    pub fn cup(a: Option<SetRep>, a_empty: Option<bool>, b: Option<SetRep>) -> Option<SetRep> {
+        match (a?, b?) {
+            (a, SetRep::Enum) if a.reducible() => Some(SetRep::Enum),
+            (a, b) if a.reducible() && b.reducible() => {
+                Some(if a_empty? { b } else { SetRep::Enum })
+            }
+            _ => Some(SetRep::Lazy),
+        }
+    }
+}
+
 /// The most elements a set may have for its SUBSET to be listed
 pub const MAX_SUBSET_BASE: usize = 20;
 
@@ -559,10 +609,16 @@ impl CV {
                 _ => return Err(format!("union of a non-set {s}")),
             }
         }
-        if parts.len() == 1 {
-            return Ok(parts.pop().unwrap());
+        let mut deduped = Vec::with_capacity(parts.len());
+        for p in parts {
+            if !deduped.contains(&p) {
+                deduped.push(p);
+            }
         }
-        Ok(CV::Sym(Box::new(Sym::Cup(parts))))
+        if deduped.len() == 1 {
+            return Ok(deduped.pop().unwrap());
+        }
+        Ok(CV::Sym(Box::new(Sym::Cup(deduped))))
     }
 
     pub fn rec(mut fs: Vec<(String, CV)>) -> CV {
@@ -1043,6 +1099,136 @@ impl CV {
         self.member_in(s, None)
     }
 
+    /// Whether the value equals a member of `s`, as a test whose stops are raised
+    /// elsewhere sees it: a member of another kind is unequal rather than an error
+    pub fn member_quiet(&self, s: &CV) -> R<bool> {
+        match s {
+            // TLC compares the value with the members, which stops on Any on either side
+            CV::Set(xs) if !xs.is_empty() && (self.is_any() || xs.iter().any(CV::is_any)) => {
+                Err(eval_error(format!(
+                    "Attempted to compare ANY with the value\n{}",
+                    if self.is_any() { &xs[0] } else { self }
+                )))
+            }
+            CV::Set(xs) => Ok(xs.binary_search(self).is_ok()),
+            CV::Sym(sym) => match &**sym {
+                Sym::Any => Ok(true),
+                Sym::Unlisted(x) => self.member_quiet(x),
+                Sym::Interval(lo, hi) => match self {
+                    CV::Int(i) => Ok(*lo <= *i && *i <= *hi),
+                    CV::Model(m) if model_type(m).is_none() => Ok(false),
+                    _ if hi < lo => Ok(false),
+                    _ => Err(eval_error(format!(
+                        "{self} compared with the members of {s}"
+                    ))),
+                },
+                // TLC compares a model value with anything, and stops on any other value of
+                // the wrong kind
+                Sym::Nat | Sym::Int | Sym::Str => match (&**sym, self) {
+                    (Sym::Nat, CV::Int(i)) => Ok(*i >= 0),
+                    (Sym::Int, CV::Int(_)) | (Sym::Str, CV::Str(_)) => Ok(true),
+                    (_, CV::Model(_)) => Ok(false),
+                    _ => Err(eval_error(format!(
+                        "{self} compared with the members of {s}"
+                    ))),
+                },
+                Sym::Seq(e) => match self {
+                    CV::Tup(xs) => {
+                        for x in xs {
+                            if !x.member_quiet(e)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    _ => Ok(false),
+                },
+                Sym::FuncSet(d, c) => {
+                    let Some(g) = self.graph() else {
+                        return self.outside_fn_set();
+                    };
+                    let dom = CV::set(g.iter().map(|(k, _)| k.clone()).collect());
+                    if !set_eq(&dom, d)? {
+                        return Ok(false);
+                    }
+                    for (_, v) in &g {
+                        if !v.member_quiet(c)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                Sym::Subset(b) => match self {
+                    CV::Set(xs) => {
+                        for x in xs {
+                            if !x.member_quiet(b)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    // a described set, such as SUBSET (1..13), by its members, refused when it
+                    // has too many to list
+                    CV::Sym(_) => {
+                        for x in self.elems()? {
+                            if !x.member_quiet(b)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    _ => Ok(false),
+                },
+                Sym::RecSet(fs) => match self {
+                    CV::Rec(rf) => {
+                        if rf.len() != fs.len() {
+                            return Ok(false);
+                        }
+                        let mut sorted = fs.clone();
+                        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+                        for ((n, v), (m, s)) in rf.iter().zip(&sorted) {
+                            if n != m || !v.member_quiet(s)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    _ => Ok(false),
+                },
+                Sym::Cup(ss) => {
+                    for s in ss {
+                        if self.member_quiet(s)? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
+                Sym::Diff(a, b) => Ok(self.member_quiet(a)? && !self.member_quiet(b)?),
+                // a bijection on b: its domain is b and its values are b, each once
+                Sym::Perms(b) => {
+                    let Some(g) = self.graph() else {
+                        return Ok(false);
+                    };
+                    let dom = CV::set(g.iter().map(|(k, _)| k.clone()).collect());
+                    let range = CV::set(g.iter().map(|(_, v)| v.clone()).collect());
+                    Ok(set_eq(&dom, b)? && set_eq(&range, b)?)
+                }
+                Sym::Product(ss) => match self {
+                    CV::Tup(xs) if xs.len() == ss.len() => {
+                        for (x, s) in xs.iter().zip(ss) {
+                            if !x.member_quiet(s)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    _ => Ok(false),
+                },
+            },
+            _ => Err(format!("membership in a non-set {s}")),
+        }
+    }
+
     /// [`CV::member`] with TLC's field-name interning order for record sets
     pub fn member_in(&self, s: &CV, ord: Option<&TlcOrder>) -> R<bool> {
         // TLC compares the value with the members it searches, and an interval of more than
@@ -1392,8 +1578,9 @@ impl PartialOrd for CV {
 }
 
 /// A value's kind, as TLC's equality tells kinds apart: tuples, records and functions are all
-/// functions to it, and a model value is typed by `model_type`
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// functions to it, and a model value is typed by `model_type`. Every comparison the
+/// generator stages, maps' and sparse sets' included, tells TLC's errors by it ([`clash`])
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Top {
     Int,
     Bool,

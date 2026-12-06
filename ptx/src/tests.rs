@@ -1487,3 +1487,62 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
         "{name}: every successor counted: {st:?}"
     );
 }
+
+/// `ptx/fixtures/membership_guards.rs` exercises runtime subset-order, powerset, listed
+/// EXCEPT, infinite union, and lazy apply guards: TLC passes `v = 0` and stops on `v = 2`
+/// with invariant evaluation error `INV_EVAL_ERROR | 1` (`0x4000_0001`). Both the LIR
+/// interpreter and the direct PTX search kernels agree on the levels, counts, and error code
+#[test]
+fn membership_guards_match_tlc_on_interp_and_ptx() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/membership_guards.rs");
+    let src = std::fs::read_to_string(&path).expect("read membership_guards fixture");
+    let m = warpspec_lir::lower(&src).expect("membership_guards lowers");
+    let it = Interp::new(&m).expect("interpreter");
+    let p = ptx(&m);
+
+    let want = interp_search(&m, &it, 16, false);
+    let got = ptx_search(&m, &p, 16, 0, u64::MAX);
+    assert_eq!(got, want, "PTX and LIR interpreter must match");
+
+    // level 0 (init): v = 0 passes; level 1 (depth 2): v = 2 fails with INV_EVAL_ERROR | 1
+    assert_eq!(got.len(), 2, "two BFS levels: {got:?}");
+    let (init_st, _) = got[0].as_ref().expect("initial level stats");
+    assert_eq!(init_st[3], 0, "v = 0 passes Inv: {init_st:?}");
+    let (step_st, _) = got[1].as_ref().expect("step level stats");
+    assert_eq!(step_st[3], ERR_INVARIANT, "v = 2 fails Inv: {step_st:?}");
+    let inv_eval_err = (1u64 << 30) | 1;
+    assert_eq!(
+        step_st[4],
+        0xffff_ffff - inv_eval_err,
+        "Inv evaluation error code: {step_st:?}"
+    );
+}
+
+/// `ptx/fixtures/normalized_fn.rs` exercises cached function normalization (both multi-bound
+/// application and lazy-domain EXCEPT) plus runtime interval union with `{}`: TLC passes
+/// `v = 0` and stops on `v = 1` with `INV_EVAL_ERROR | 1` (`0x4000_0001`). Both the LIR
+/// interpreter and the direct PTX search kernels agree on the levels, counts, and error code
+#[test]
+fn normalized_fn_matches_tlc_on_interp_and_ptx() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/normalized_fn.rs");
+    let src = std::fs::read_to_string(&path).expect("read normalized_fn fixture");
+    let m = warpspec_lir::lower(&src).expect("normalized_fn lowers");
+    let it = Interp::new(&m).expect("interpreter");
+    let p = ptx(&m);
+
+    let want = interp_search(&m, &it, 16, false);
+    let got = ptx_search(&m, &p, 16, 0, u64::MAX);
+    assert_eq!(got, want, "PTX and LIR interpreter must match");
+
+    assert_eq!(got.len(), 2, "two BFS levels: {got:?}");
+    let (init_st, _) = got[0].as_ref().expect("initial level stats");
+    assert_eq!(init_st[3], 0, "v = 0 passes Inv: {init_st:?}");
+    let (step_st, _) = got[1].as_ref().expect("step level stats");
+    assert_eq!(step_st[3], ERR_INVARIANT, "v = 1 fails Inv: {step_st:?}");
+    let inv_eval_err = (1u64 << 30) | 1;
+    assert_eq!(
+        step_st[4],
+        0xffff_ffff - inv_eval_err,
+        "Inv evaluation error code: {step_st:?}"
+    );
+}

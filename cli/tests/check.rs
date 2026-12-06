@@ -12652,12 +12652,28 @@ fn variant_records_and_set_folds_match_tlc() {
         assert_eq!(v["error"]["kind"], "evaluation", "{spec}: {v}");
         assert_eq!(v["error"]["invariant"], "Inv", "{spec}: {v}");
     }
-    // an untyped model value as a sequence's EXCEPT key is TLC's error on the tuple <<0>>
-    // but leaves `[i \in {1} |-> 0]` as it is, which a packed sequence does not tell apart,
-    // so the run stops as unsure on both rather than answer for one
-    for spec in ["SeqFunctionModelKey", "RuntimeTupleModelKey"] {
+    // a model value as a sequence's EXCEPT key is TLC's error on a tuple but leaves
+    // `[i \in {1} |-> 0]` as it is, which a packed sequence does not tell apart: a variable
+    // every function the spec stores into is built alike follows that build, as TLC does
+    let v = check("SeqFunctionModelKey");
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(counts(&v), (2, 3, 2), "{v}");
+    let v = check("RuntimeTupleModelKey");
+    assert_eq!(v["result"], "error", "{v}");
+    assert_eq!(v["exit_code"], 75, "{v}");
+    assert_eq!(v["error"]["kind"], "evaluation", "{v}");
+    assert_eq!(v["error"]["invariant"], "Inv", "{v}");
+    // a tuple stored through an operator's parameter, an INSTANCE's substitution or another
+    // variable may be what the EXCEPT updates, where TLC stops (exit 76): the run stops as
+    // unsure rather than read the variable as the listed function Init gives it
+    for spec in [
+        "ParamStoreModelKey",
+        "InstStoreModelKey",
+        "VarCycleModelKey",
+    ] {
         let v = check(spec);
         assert_eq!(v["result"], "error", "{spec}: {v}");
+        assert_eq!(v["exit_code"], 76, "{spec}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{spec}: {v}");
         assert_eq!(v["error"]["invariant"], "Inv", "{spec}: {v}");
     }

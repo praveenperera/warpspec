@@ -89,6 +89,15 @@ mod tlc_module_errors;
 #[path = "soundness_audit/domain_forms.rs"]
 mod domain_forms;
 
+#[path = "soundness_audit/membership.rs"]
+mod membership;
+
+#[path = "soundness_audit/lazy_apply.rs"]
+mod lazy_apply;
+
+#[path = "soundness_audit/stored_sets.rs"]
+mod stored_sets;
+
 #[path = "soundness_audit/print_order.rs"]
 mod print_order;
 

@@ -142,11 +142,12 @@ fn enabled_level_singleton_range_set_limits_and_warm_parity_match_tlc() {
     );
     assert_every_run("UnionMixedHit", &[], &Expect::everywhere(Tlc::Evaluation));
     assert_every_run("UnionLeftLarge", &[], &Expect::everywhere(Tlc::Evaluation));
-    // deferred operand checks match TLC passes everywhere (tier0_only where gen refuses)
+    // `[{} -> Nat \ Nat]` holds one function whatever its codomain, which every tier now
+    // sees without asking whether `Nat \ Nat` is finite, as TLC does
     assert_every_run(
         "FinitenessUnknownEmpty",
         &[],
-        &tier0_only(Tlc::Passed((1, 2, 1))),
+        &Expect::everywhere(Tlc::Passed((1, 2, 1))),
     );
     // TLC counts `{} \X 7` and `[a : {}, b : 7]` at their empty first part, as the generator
     // now does too
