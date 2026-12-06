@@ -1948,9 +1948,9 @@ fn an_error_checking_an_initial_state_closes_with_tlcs_totals() {
     assert!(v["stopped_bfs"].is_null(), "{v}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_search_past_the_memory_it_may_hold_stops_with_a_report() {
-    use std::os::unix::process::CommandExt;
     // InitFan's Init has a billion states; under a 1.5 GiB address-space limit the
     // interpreter once allocated until the allocator aborted the process (exit 134, no JSON)
     let check = |backend: &str| {
@@ -1963,17 +1963,7 @@ fn a_search_past_the_memory_it_may_hold_stops_with_a_report() {
             "--cpu-backend",
             backend,
         ]);
-        // SAFETY: setrlimit is a plain system call, safe between fork and exec
-        unsafe {
-            cmd.pre_exec(|| {
-                let limit = libc::rlimit {
-                    rlim_cur: 1536 << 20,
-                    rlim_max: 1536 << 20,
-                };
-                libc::setrlimit(libc::RLIMIT_AS, &limit);
-                Ok(())
-            });
-        }
+        harness::limit_address_space(&mut cmd, 1536 << 20);
         let out = cmd.output().expect("run warpspec");
         (out.status.code(), json(&out))
     };
@@ -1991,6 +1981,68 @@ fn a_search_past_the_memory_it_may_hold_stops_with_a_report() {
     assert_eq!(outcome(&v), "refused", "{v}");
     let reason = v["tier0"]["reason"].as_str().expect("a reason");
     assert!(reason.contains("near its limit of 1536 MiB"), "{v}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_value_past_the_memory_it_may_hold_stops_with_a_report() {
+    use std::os::unix::process::ExitStatusExt;
+    // TLC 2026.11.28: OneBig's one state of a million entries passes with 1 distinct state,
+    // 2 generated, depth 1 and none queued
+    let out = cold("OneBig", &[]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(counts(&v), (1, 2, 1), "{v}");
+    let s = spec("OneBig");
+    let check = |backend: &str, mib: u64| {
+        let mut cmd = tier0(&[
+            "check",
+            &s,
+            "--cpu",
+            "--no-cache",
+            "--json",
+            "--cpu-backend",
+            backend,
+        ]);
+        harness::limit_address_space(&mut cmd, mib << 20);
+        let out = cmd.output().expect("run warpspec");
+        let at = format!("{backend} under {mib} MiB");
+        // building the value once aborted the process (exit 134, no JSON) before the search
+        // measured what it held, with the interpreter's 256 MiB stack taking most of the limit
+        assert_eq!(out.status.signal(), None, "{at}: {out:?}");
+        (at, out.status.code(), json(&out))
+    };
+    for backend in ["interp", "auto"] {
+        // with room for its stack and the value, the check passes as TLC's does; with less
+        // (an unoptimized binary holds more), it stops with a report and no totals
+        for mib in [320, 350] {
+            match check(backend, mib) {
+                (at, Some(0), v) => assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}"),
+                (at, Some(1), v) => {
+                    assert_eq!(v["result"], "stopped", "{at}: {v}");
+                    assert!(v["stopped_bfs"].is_null(), "{at}: {v}");
+                }
+                (at, code, v) => panic!("{at}: exit {code:?}: {v}"),
+            }
+        }
+        // with no room for the value, it stops short of the limit
+        let (at, code, v) = check(backend, 160);
+        assert_eq!(code, Some(1), "{at}: {v}");
+        assert_eq!(v["result"], "stopped", "{at}: {v}");
+        assert!(v["stopped_bfs"].is_null(), "{at}: {v}");
+        let tier0 = match backend {
+            "interp" => {
+                assert_eq!(v["error"]["kind"], "capacity", "{at}: {v}");
+                v["error"]["message"].as_str()
+            }
+            _ => v["tier0"]["reason"].as_str(),
+        };
+        assert!(
+            tier0.is_some_and(|m| m.contains("near its limit of 160 MiB")),
+            "{at}: {v}"
+        );
+    }
 }
 
 /// Tier 0 raises an interval TLC cannot size, an unset or negative `TLCGet` register and an

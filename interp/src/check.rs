@@ -28,8 +28,9 @@ pub struct Limits {
 }
 
 /// The memory a search may hold, checked against what the process holds as the search keeps
-/// states (on Linux; elsewhere the search has no memory bound), so that a search too large
-/// for it stops before an allocation fails and aborts the process
+/// states and as evaluation builds a large value (on Linux; elsewhere the search has no
+/// memory bound), so that a search too large for it stops before an allocation fails and
+/// aborts the process
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryLimit {
     /// The most address space the process may hold, as an address-space limit (`RLIMIT_AS`,
@@ -327,8 +328,9 @@ pub enum Stop {
     /// The search kept more distinct states than `--slots` allows, where a fixed fingerprint
     /// table of that many slots fills
     TableFull,
-    /// The search would pass the memory its [`MemoryLimit`] lets it hold, or an allocation
-    /// for its tables failed
+    /// The search, or a value evaluation builds, would pass the memory its [`MemoryLimit`]
+    /// lets it hold, or an allocation for either failed, or the interpreter's thread could not
+    /// get its stack
     Memory(String),
 }
 
@@ -413,12 +415,8 @@ struct Search<'m, 'p> {
     /// Whether the search kept a distinct state past the `--slots` bound, which it checks as
     /// TLC does to the level's end before it stops with `table full` ([`OnFull::EndOfLevel`])
     past_slots: bool,
-    /// What the process held in its resident set as the search started
-    resident_base: u64,
     /// States kept since the memory the process holds was last read
     since_measured: u32,
-    /// Why the search stopped short of the memory it may hold
-    out_of_memory: Option<String>,
     /// Every initial state Init gives, counted past an error checking one where TLC's totals
     /// may count them, none until counted or where Init could not be computed to the end
     all_initial: Option<u64>,
@@ -435,11 +433,20 @@ fn node_id(index: usize) -> R<u32> {
     })
 }
 
-/// Checks `prog`, giving up past `limits`
-pub fn run(prog: &Program, limits: Limits) -> Result<Report, Stop> {
-    let m = Machine::with_deadline(prog, limits.max_elapsed.map(|d| Instant::now() + d));
+/// Checks `prog` on a thread whose stack is `stack` bytes deep, giving up past `limits`
+pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop> {
+    let deadline = limits.max_elapsed.map(|d| Instant::now() + d);
+    let m = Machine::with_limits(prog, deadline, limits.memory, stack);
+    let r = run_with(&m, prog, limits);
+    // evaluation that stopped short of the memory it may hold stopped for it, whatever it
+    // was evaluating and whatever caught the fault on the way out
+    if let Some(why) = m.memory.stopped()
+        && !matches!(r, Err(Stop::TableFull))
+    {
+        return Err(Stop::Memory(why));
+    }
     // evaluation that gives up at the deadline passed the limit, whatever it was evaluating
-    let (verdict, stats, trace) = run_with(&m, prog, limits).map_err(|e| match e {
+    let (verdict, stats, trace) = r.map_err(|e| match e {
         Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => Stop::Limit(format!(
             "longer than {} ms",
             limits.max_elapsed.unwrap_or_default().as_millis()
@@ -627,9 +634,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         limit: None,
         full: false,
         past_slots: false,
-        resident_base: crate::memory::held().map_or(0, |h| h.resident),
         since_measured: 0,
-        out_of_memory: None,
         all_initial: None,
     };
     let r = s.search();
@@ -637,9 +642,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
     if s.full {
         return Err(Stop::TableFull);
     }
-    if let Some(why) = s.out_of_memory.take() {
-        return Err(Stop::Memory(why));
-    }
+    // `run` reports a stop short of the memory the search may hold
     if let Some(why) = s.limit.take() {
         return Err(Stop::Limit(why));
     }
@@ -1060,63 +1063,23 @@ impl<'m, 'p> Search<'m, 'p> {
             growth += (q.capacity().max(8) * 2 * size_of::<u32>()) as u64;
         }
         self.since_measured += 1;
+        let kept = self.nodes.len();
         if growth > 0 || self.since_measured >= MEASURE_EVERY {
             self.since_measured = 0;
-            self.within_memory(growth)?;
+            self.m
+                .memory
+                .admit(growth, || format!("{kept} distinct states kept"))?;
         }
         if self.nodes.try_reserve(1).is_err()
             || self.seen.try_reserve(1).is_err()
             || queue.as_mut().is_some_and(|q| q.try_reserve(1).is_err())
         {
-            return self.stop_memory(format!(
+            return Err(self.m.memory.refuse(format!(
                 "allocating its tables for {} distinct states failed",
-                self.nodes.len() + 1
-            ));
+                kept + 1
+            )));
         }
         Ok(())
-    }
-
-    /// Stops the search when the process, with `growth` more bytes for its tables, would come
-    /// within an eighth of the memory the search may hold
-    fn within_memory(&mut self, growth: u64) -> R<()> {
-        let limit = self.limits.memory;
-        if limit == MemoryLimit::default() {
-            return Ok(());
-        }
-        let Some(held) = crate::memory::held() else {
-            return Ok(());
-        };
-        let near = |used: u64, max: u64| used.saturating_add(growth) > max - max / 8;
-        let mib = |b: u64| b >> 20;
-        if let Some(max) = limit.address_space
-            && near(held.address_space, max)
-        {
-            return self.stop_memory(format!(
-                "the process held {} MiB of address space, near its limit of {} MiB, with {} \
-                 distinct states kept",
-                mib(held.address_space),
-                mib(max),
-                self.nodes.len()
-            ));
-        }
-        let grown = held.resident.saturating_sub(self.resident_base);
-        if let Some(max) = limit.resident_growth
-            && near(grown, max)
-        {
-            return self.stop_memory(format!(
-                "the search held {} MiB more resident memory than it started with, near the \
-                 {} MiB it may add, with {} distinct states kept",
-                mib(grown),
-                mib(max),
-                self.nodes.len()
-            ));
-        }
-        Ok(())
-    }
-
-    fn stop_memory(&mut self, why: String) -> R<()> {
-        self.out_of_memory = Some(why.clone());
-        Err(Fault::Unsupported(why))
     }
 
     /// The depth TLC reports: 0 when nothing was generated, else the level of the last state

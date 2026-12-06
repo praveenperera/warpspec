@@ -68,18 +68,11 @@ fn constant_constraints_match_tlc_on_every_run() {
 #[test]
 fn the_spec_is_read_before_a_cfg_valued_or_undefined_property() {
     // TLC reads the SPECIFICATION's constant conjuncts before the PROPERTY's value, and
-    // before it looks a PROPERTY up
+    // before it looks a PROPERTY up; the generator reads them first too, so every run stops
+    // with TLC's cfg error
     let want = Tlc::Config("The spec is trivially false because FALSE is false.");
     for module in ["StartupCfgOrder", "StartupCfgUndefined"] {
-        assert_every_run(
-            module,
-            &[],
-            &Expect {
-                tier0: want,
-                compiled: Tlc::Refused,
-                compact: Tlc::Refused,
-            },
-        );
+        assert_every_run(module, &[], &Expect::everywhere(want));
         assert_promoted(module, &want);
     }
 }

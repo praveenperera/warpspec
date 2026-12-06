@@ -6,9 +6,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 
+use crate::check::MemoryLimit;
 use crate::error::{Fault, R};
 use crate::ir::{Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot};
 use crate::load::Program;
+use crate::memory::Gate;
 use crate::value::{self, Dom, Lazy, Listed, Origin, Value};
 
 /// The frames of local names, innermost first
@@ -233,9 +235,26 @@ const MAX_DEPTH: u32 = 20_000;
 /// recursion, as TLC's does
 pub(crate) const STACK: usize = 256 << 20;
 
-/// The stack evaluation may use before the interpreter gives up rather than overflow: a
-/// frame count alone cannot bound it, as an unoptimized build's frames are many times larger
-const STACK_BUDGET: usize = STACK / 4 * 3;
+/// The least stack the interpreter's thread runs on under an address-space limit
+const MIN_STACK: usize = 16 << 20;
+
+/// The stack the interpreter's thread runs on under an address-space limit of
+/// `address_space` (`RLIMIT_AS`), which holds a thread's whole stack from the start: an
+/// eighth of the limit, between [`MIN_STACK`] and [`STACK`], so a tight limit leaves room for
+/// the values a search builds; evaluation that recurses past it gives up as unsupported
+pub(crate) fn stack_for(address_space: Option<u64>) -> usize {
+    match address_space {
+        Some(max) => usize::try_from(max / 8).map_or(STACK, |s| s.clamp(MIN_STACK, STACK)),
+        None => STACK,
+    }
+}
+
+/// The stack evaluation may use of a thread's `stack` before the interpreter gives up rather
+/// than overflow: a frame count alone cannot bound it, as an unoptimized build's frames are
+/// many times larger
+fn stack_budget(stack: usize) -> usize {
+    stack / 4 * 3
+}
 
 /// Where the stack is now, as an address
 fn stack_here() -> usize {
@@ -261,6 +280,11 @@ pub(crate) struct Machine<'p> {
     expired: Cell<bool>,
     /// Where the stack was when the machine was made, which evaluation's use is measured from
     stack_base: usize,
+    /// The stack evaluation may use from `stack_base`
+    stack_budget: usize,
+    /// What the check may hold in memory, which the search's tables and the large values
+    /// evaluation builds are admitted against
+    pub(crate) memory: Gate,
     /// Whether a builtin with an effect or a varying value may run where it is evaluated
     pub effects: Cell<Effects>,
 }
@@ -282,6 +306,10 @@ pub enum Effects {
 /// How many evaluation steps pass between looks at the clock
 pub(crate) const TICKS_PER_CLOCK: u32 = 4096;
 
+/// How many evaluation steps pass between readings of the memory the process holds, which
+/// bound what many small values built between two readings can hold
+pub(crate) const TICKS_PER_MEMORY: u32 = TICKS_PER_CLOCK * 16;
+
 /// Looks a slot up: its binding and the frame holding it
 pub(crate) fn lookup<'e, 'p>(env: &'e Env<'p>, s: Slot) -> (&'e Binding<'p>, &'e Rc<Frame<'p>>) {
     let mut f = env.as_ref().expect("a compiled slot is in scope");
@@ -299,36 +327,38 @@ pub(crate) fn push<'p>(env: &Env<'p>, slots: Vec<Binding<'p>>) -> Env<'p> {
 }
 
 impl<'p> Machine<'p> {
-    pub fn new(prog: &'p Program) -> Self {
+    /// The machine on a thread whose stack is `stack` bytes deep, giving up once `deadline`
+    /// passes and short of the memory `memory` lets the check hold
+    pub fn with_limits(
+        prog: &'p Program,
+        deadline: Option<Instant>,
+        memory: MemoryLimit,
+        stack: usize,
+    ) -> Self {
         Machine {
             prog,
             prints: RefCell::new(Vec::new()),
             regs: RefCell::new(HashMap::new()),
             level: Cell::new(0),
             depth: Cell::new(0),
-            deadline: None,
+            deadline,
             ticks: Cell::new(0),
             expired: Cell::new(false),
             stack_base: stack_here(),
+            stack_budget: stack_budget(stack),
+            memory: Gate::new(memory),
             effects: Cell::new(Effects::Run),
         }
     }
 
-    /// The machine, giving up once `deadline` passes
-    pub fn with_deadline(prog: &'p Program, deadline: Option<Instant>) -> Self {
-        Machine {
-            deadline,
-            ..Machine::new(prog)
-        }
-    }
-
-    /// Time and set-size limits for this machine
+    /// Time, set-size and memory limits for this machine
     pub(crate) fn budget(&self) -> value::Budget<'_> {
         value::Budget::new(
             self.deadline,
             &self.ticks,
             &self.expired,
             self.prog.max_set_size,
+            &self.memory,
         )
     }
 
@@ -348,11 +378,16 @@ impl<'p> Machine<'p> {
     pub(crate) fn enter(&self) -> R<DepthGuard<'_>> {
         let t = self.ticks.get().wrapping_add(1);
         self.ticks.set(t);
-        if t.is_multiple_of(TICKS_PER_CLOCK) && self.past_deadline() {
-            return Err(Fault::unsupported("evaluation passed the time limit"));
+        if t.is_multiple_of(TICKS_PER_CLOCK) {
+            if self.past_deadline() {
+                return Err(Fault::unsupported("evaluation passed the time limit"));
+            }
+            if t.is_multiple_of(TICKS_PER_MEMORY) {
+                self.memory.admit(0, || "a state being evaluated".into())?;
+            }
         }
         let d = self.depth.get() + 1;
-        if d > MAX_DEPTH || self.stack_base.abs_diff(stack_here()) > STACK_BUDGET {
+        if d > MAX_DEPTH || self.stack_base.abs_diff(stack_here()) > self.stack_budget {
             return Err(Fault::unsupported(
                 "evaluation recursed deeper than the interpreter allows",
             ));
@@ -556,7 +591,7 @@ impl<'p> Machine<'p> {
                     let x = members.get(i);
                     let env2 = push(env, bind_slots(b, &x)?);
                     if lazily(self.bool(body, &env2, cx), "{x \\in S : P}'s P")? {
-                        out.push(x);
+                        budget.push(&mut out, x)?;
                         if reducible {
                             budget.check_set_size(out.len() as u64)?;
                         }
@@ -573,7 +608,7 @@ impl<'p> Machine<'p> {
                 let mut out = Vec::new();
                 self.each_binding(binds, &sets, env, &mut |env| {
                     budget.tick()?;
-                    out.push(self.eval(body, env, cx)?);
+                    budget.push(&mut out, self.eval(body, env, cx)?)?;
                     // TLC's SetOfAll pushes every image into `new ValueVec()` before dedup
                     budget.check_set_size(out.len() as u64)?;
                     Ok(true)
@@ -598,7 +633,8 @@ impl<'p> Machine<'p> {
                     }
                     let v = self.eval(body, env, cx);
                     self.effects.set(was);
-                    kv.push((k, lazily(v, "[x \\in S |-> e]'s e")?));
+                    let entry = (k, lazily(v, "[x \\in S |-> e]'s e")?);
+                    self.budget().push(&mut kv, entry)?;
                     Ok(true)
                 })?;
                 // TLC keeps the domain it built the function on: one interval as written, and

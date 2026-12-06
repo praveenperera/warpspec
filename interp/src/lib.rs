@@ -41,28 +41,49 @@ pub use check::{
 pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, Options};
 
 /// Loads and checks the spec `spec` under the cfg `cfg`, on a thread of its own with a stack
-/// deep enough for recursive definitions
+/// deep enough for recursive definitions, or as deep as the address-space limit in `limits`
+/// leaves room for
 pub fn check(spec: &Path, cfg: &Path, opts: &Options, limits: Limits) -> Result<Report, Stop> {
     let (spec, cfg, opts): (PathBuf, PathBuf, Options) =
         (spec.to_path_buf(), cfg.to_path_buf(), opts.clone());
+    let stack = eval::stack_for(limits.memory.address_space);
+    // the thread's stack is the one allocation a check makes before it can admit any, and
+    // loading the spec allocates before the search measures anything: both need room
+    let gate = memory::Gate::new(limits.memory);
+    if gate
+        .admit(stack as u64, || {
+            format!("no room for the interpreter's {} MiB stack", stack >> 20)
+        })
+        .is_err()
+        && let Some(why) = gate.stopped()
+    {
+        return Err(Stop::Memory(why));
+    }
     let worker = std::thread::Builder::new()
         .name("warpspec-interp".into())
-        .stack_size(eval::STACK)
-        .spawn(move || check_here(&spec, &cfg, &opts, limits));
+        .stack_size(stack)
+        .spawn(move || check_here(&spec, &cfg, &opts, limits, stack));
     match worker {
         Ok(h) => h.join().unwrap_or_else(|_| {
             Err(Stop::Unsupported(
                 "the interpreter panicked, which is a bug in it".into(),
             ))
         }),
-        Err(e) => Err(Stop::Unsupported(format!(
-            "the interpreter's thread did not start: {e}"
+        Err(e) => Err(Stop::Memory(format!(
+            "the interpreter's thread did not get its {} MiB stack: {e}",
+            stack >> 20
         ))),
     }
 }
 
-/// [`check`] on the calling thread, whose stack must be [`eval::STACK`] deep
-fn check_here(spec: &Path, cfg: &Path, opts: &Options, limits: Limits) -> Result<Report, Stop> {
+/// [`check`] on the calling thread, whose stack is `stack` bytes deep
+fn check_here(
+    spec: &Path,
+    cfg: &Path,
+    opts: &Options,
+    limits: Limits,
+    stack: usize,
+) -> Result<Report, Stop> {
     let prog = load::load(spec, cfg, opts)?;
-    check::run(&prog, limits)
+    check::run(&prog, limits, stack)
 }

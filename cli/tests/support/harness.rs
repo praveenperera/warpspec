@@ -108,6 +108,33 @@ pub fn tier0(args: &[&str]) -> Command {
     cmd
 }
 
+/// Runs `cmd` under an address-space limit (`RLIMIT_AS`) of `bytes`, so a test can check
+/// that a search too large for it stops with a report; only Linux, where the interpreter
+/// reads the memory the process holds, bounds its search by it
+#[cfg(target_os = "linux")]
+pub fn limit_address_space(cmd: &mut Command, bytes: u64) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setrlimit is a plain system call, safe between fork and exec
+    unsafe {
+        cmd.pre_exec(move || {
+            let limit = libc::rlimit {
+                rlim_cur: bytes,
+                rlim_max: bytes,
+            };
+            if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // no core dump, should the process abort under the limit
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            libc::setrlimit(libc::RLIMIT_CORE, &none);
+            Ok(())
+        })
+    }
+}
+
 pub fn run(args: &[&str]) -> Output {
     warpspec(args).output().expect("run warpspec")
 }

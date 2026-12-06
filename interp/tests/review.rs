@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value as Json, json};
 
 use warpspec_interp::{
-    AfterAssigned, InitCount, InitStep, InitTotals, InvariantErrorAt, Limits, MemoryLimit,
-    NextCause, Options, PropertyKind, Replay, Report, Stop, Verdict, check,
+    AfterAssigned, InitCount, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, Options,
+    PropertyKind, Replay, Report, Stop, Verdict, check,
 };
 
 fn spec(name: &str) -> PathBuf {
@@ -229,6 +229,7 @@ fn the_limits_hold_inside_init_and_a_wide_fanout() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_search_stops_short_of_the_memory_it_may_hold() {
+    use warpspec_interp::MemoryLimit;
     // InitFan's billion initial states pass the 64 MiB the search may add to its resident set
     let limits = Limits {
         memory: MemoryLimit {

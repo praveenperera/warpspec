@@ -255,7 +255,7 @@ impl<'p> Machine<'p> {
                     let mut xs = Vec::with_capacity(ma.len().saturating_add(mb.len()).min(16_384));
                     for i in 0..ma.len() {
                         budget.tick()?;
-                        xs.push(ma.get(i));
+                        budget.push(&mut xs, ma.get(i))?;
                     }
                     for i in 0..mb.len() {
                         budget.tick()?;
@@ -263,7 +263,7 @@ impl<'p> Machine<'p> {
                         // TLC's Reducible.cup checks `!this.member(elem)` before adding,
                         // raising cross-kind comparison errors when both sides are nonempty
                         if !value::member(&x, &a, budget).map_err(Fault::demote_module)? {
-                            xs.push(x);
+                            budget.push(&mut xs, x)?;
                             budget.check_set_size(xs.len() as u64)?;
                         }
                     }
@@ -313,7 +313,7 @@ impl<'p> Machine<'p> {
                     let x = ms.get(i);
                     let r = value::member(&x, &other, budget).map_err(Fault::demote_module);
                     if listing(r, reducible, "S \\cap T")? {
-                        out.push(x);
+                        budget.push(&mut out, x)?;
                         if reducible {
                             budget.check_set_size(out.len() as u64)?;
                         }
@@ -347,7 +347,7 @@ impl<'p> Machine<'p> {
                     let x = ma.get(i);
                     let r = value::member(&x, &b, budget).map_err(Fault::demote_module);
                     if !listing(r, reducible, "S \\ T")? {
-                        out.push(x);
+                        budget.push(&mut out, x)?;
                         if reducible {
                             budget.check_set_size(out.len() as u64)?;
                         }
@@ -387,7 +387,7 @@ impl<'p> Machine<'p> {
                     }
                     for j in 0..mm.len() {
                         budget.tick()?;
-                        xs.push(mm.get(j));
+                        budget.push(&mut xs, mm.get(j))?;
                     }
                 }
                 if !combine {

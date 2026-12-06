@@ -8,13 +8,10 @@
 //! every successor first and kept the states past its memory and state limits, so a replay
 //! too large for them aborted the process
 
-use std::os::unix::process::CommandExt;
-
 use serde_json::json;
 
-use crate::harness::{json, tier0};
 use crate::support::{
-    Expect, TIER0_SPECS, Tlc, assert_every_run, assert_promoted, assert_tlc, check_fixture_env,
+    Expect, Tlc, assert_every_run, assert_promoted, assert_tlc, check_fixture_env,
 };
 
 #[test]
@@ -63,8 +60,11 @@ fn the_replay_keeps_states_within_the_searchs_limits() {
     assert_eq!(v["tier0"]["outcome"], "fallback", "{v}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_replay_past_the_memory_limit_stops_with_a_report() {
+    use crate::harness::{json, tier0};
+    use crate::support::TIER0_SPECS;
     // ten million successors, which tier 0's replay has no room for under 1.5 GiB of
     // address space: it once listed them all and the allocator aborted the process
     let check = |backend: &str| {
@@ -80,17 +80,7 @@ fn a_replay_past_the_memory_limit_stops_with_a_report() {
             "--cpu-backend",
             backend,
         ]);
-        // SAFETY: setrlimit is a plain system call, safe between fork and exec
-        unsafe {
-            cmd.pre_exec(|| {
-                let limit = libc::rlimit {
-                    rlim_cur: 1536 << 20,
-                    rlim_max: 1536 << 20,
-                };
-                libc::setrlimit(libc::RLIMIT_AS, &limit);
-                Ok(())
-            });
-        }
+        crate::harness::limit_address_space(&mut cmd, 1536 << 20);
         let out = cmd.output().expect("run warpspec");
         (out.status.code(), json(&out))
     };

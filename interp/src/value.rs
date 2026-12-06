@@ -27,6 +27,7 @@ use std::time::Instant;
 use serde_json::{Value as Json, json};
 
 use crate::error::{Fault, R};
+use crate::memory::{ADMIT_FROM, Gate};
 
 /// The most members a lazy set may list
 pub const LIST_LIMIT: u64 = 1 << 22;
@@ -38,6 +39,8 @@ pub(crate) struct Budget<'a> {
     ticks: Option<&'a Cell<u32>>,
     expired: Option<&'a Cell<bool>>,
     pub max_set_size: u64,
+    /// What the check may hold in memory, which a large value is admitted against
+    memory: Option<&'a Gate>,
 }
 
 impl<'a> Budget<'a> {
@@ -50,6 +53,7 @@ impl<'a> Budget<'a> {
         ticks: None,
         expired: None,
         max_set_size: crate::load::DEFAULT_MAX_SET_SIZE,
+        memory: None,
     };
 
     pub fn new(
@@ -57,25 +61,35 @@ impl<'a> Budget<'a> {
         ticks: &'a Cell<u32>,
         expired: &'a Cell<bool>,
         max_set_size: u64,
+        memory: &'a Gate,
     ) -> Self {
         Budget {
             deadline,
             ticks: Some(ticks),
             expired: Some(expired),
             max_set_size,
+            memory: Some(memory),
         }
     }
 
     #[inline]
     pub fn tick(&self) -> R<()> {
-        let (Some(deadline), Some(ticks), Some(expired)) =
-            (self.deadline, self.ticks, self.expired)
-        else {
+        let Some(ticks) = self.ticks else {
             return Ok(());
         };
         let t = ticks.get().wrapping_add(1);
         ticks.set(t);
         if t.is_multiple_of(crate::eval::TICKS_PER_CLOCK) {
+            self.clock(t)?;
+        }
+        Ok(())
+    }
+
+    /// Gives up past the deadline, and every [`crate::eval::TICKS_PER_MEMORY`] steps short
+    /// of the memory the check may hold
+    #[cold]
+    fn clock(&self, t: u32) -> R<()> {
+        if let (Some(deadline), Some(expired)) = (self.deadline, self.expired) {
             if Instant::now() > deadline {
                 expired.set(true);
             }
@@ -83,7 +97,77 @@ impl<'a> Budget<'a> {
                 return Err(Fault::unsupported("evaluation passed the time limit"));
             }
         }
+        if t.is_multiple_of(crate::eval::TICKS_PER_MEMORY)
+            && let Some(gate) = self.memory
+        {
+            gate.admit(0, || "a state being evaluated".into())?;
+        }
         Ok(())
+    }
+
+    /// Admits `bytes` more for a value being built, at or past [`ADMIT_FROM`], against the
+    /// memory the check may hold
+    pub fn admit(&self, bytes: u64) -> R<()> {
+        match self.memory {
+            Some(gate) if bytes >= ADMIT_FROM => gate.admit(bytes, || {
+                format!("a value of {} MiB being built", bytes >> 20)
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Admits `n` values of type `T` for a value being built, as [`Budget::admit`] does
+    pub fn admit_items<T>(&self, n: usize) -> R<()> {
+        self.admit((n as u64).saturating_mul(size_of::<T>() as u64))
+    }
+
+    /// Pushes `x` onto `v`, a value being built, admitting each time `v` grows: the growth
+    /// is admitted against the memory the check may hold, and an allocation that fails stops
+    /// the check rather than abort the process
+    #[inline]
+    pub fn push<T>(&self, v: &mut Vec<T>, x: T) -> R<()> {
+        if v.len() == v.capacity() {
+            self.grow(v)?;
+        }
+        v.push(x);
+        Ok(())
+    }
+
+    #[cold]
+    fn grow<T>(&self, v: &mut Vec<T>) -> R<()> {
+        let want = v.capacity().saturating_mul(2).max(8);
+        self.admit_items::<T>(want)?;
+        v.try_reserve_exact(want - v.len())
+            .map_err(|_| self.failed::<T>(want))
+    }
+
+    /// An empty vector with room for `n` values of a value being built, admitted as
+    /// [`Budget::push`] admits a growth
+    pub fn vec<T>(&self, n: usize) -> R<Vec<T>> {
+        self.admit_items::<T>(n)?;
+        let mut v = Vec::new();
+        v.try_reserve_exact(n).map_err(|_| self.failed::<T>(n))?;
+        Ok(v)
+    }
+
+    /// `xs` as the shared slice a value holds, which copies them: the copy is admitted as
+    /// [`Budget::push`] admits a growth
+    pub fn shared<T>(&self, xs: Vec<T>) -> R<Rc<[T]>> {
+        self.admit_items::<T>(xs.len())?;
+        Ok(Rc::from(xs))
+    }
+
+    /// Stops the check where allocating `n` values of type `T` failed
+    #[cold]
+    fn failed<T>(&self, n: usize) -> Fault {
+        let why = format!(
+            "allocating {} MiB for a value being built failed",
+            (n as u64).saturating_mul(size_of::<T>() as u64) >> 20
+        );
+        match self.memory {
+            Some(gate) => gate.refuse(why),
+            None => Fault::Unsupported(why),
+        }
     }
 
     /// TLC's `ValueVec` starts at capacity 10 and checks `TLCGlobals.setBound` (`-maxSetSize`)
@@ -461,7 +545,7 @@ impl Value {
         } else {
             unsorted(r, "a set")?;
         }
-        Ok(Value::Set(Rc::from(xs)))
+        Ok(Value::Set(budget.shared(xs)?))
     }
 
     /// A set from members already sorted and deduplicated
@@ -474,7 +558,7 @@ impl Value {
         for x in &mut xs {
             normalize_in_place(x, budget)?;
         }
-        Ok(Value::tuple(xs))
+        Ok(Value::tuple(budget.shared(xs)?))
     }
 
     /// A function from its graph, keys in any order and distinct, in its canonical form, its
@@ -488,6 +572,8 @@ impl Value {
             try_sort_by(&mut kv, budget, |a, b| cmp(&a.0, &b.0, budget)),
             "a function's keys",
         )?;
+        // its canonical form copies the graph once more
+        budget.admit_items::<(Value, Value)>(kv.len())?;
         Ok(fun_sorted(kv, dom))
     }
 
@@ -2285,7 +2371,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 "listing a set of {total} members, more than the interpreter lists"
             )));
         }
-        let mut xs = Vec::with_capacity(total as usize);
+        let mut xs = budget.vec(total as usize)?;
         for x in ma.iter() {
             budget.tick()?;
             xs.push(x.clone());
@@ -2320,22 +2406,22 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
     }
     match l {
         Lazy::Interval(a, b) => {
-            let mut out = Vec::with_capacity(interval_len(*a, *b) as usize);
+            let mut out = budget.vec(interval_len(*a, *b) as usize)?;
             for i in *a..=*b {
                 budget.tick()?;
                 out.push(Value::Int(i));
             }
-            Ok(Value::set_sorted(out))
+            Ok(Value::Set(budget.shared(out)?))
         }
         Lazy::Subset(s) => {
             let base = s.members_for_enum(budget)?;
             let n = 1u64 << base.len();
-            let mut out = Vec::with_capacity(n as usize);
+            let mut out = budget.vec(n as usize)?;
             for i in 0..n {
                 budget.tick()?;
                 out.push(subset_at(&base, i));
             }
-            Ok(Value::set_sorted(out))
+            Ok(Value::Set(budget.shared(out)?))
         }
         // the one function on an empty domain, whatever the range
         Lazy::FunSet(d, _) if is_empty(d) => {
@@ -2357,7 +2443,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                     .map(|(k, &i)| (k.clone(), rng[i].clone()))
                     .collect();
                 // TLC builds each function on the domain as the set of functions holds it
-                out.push(fun_sorted(kv, Dom::of(d)));
+                budget.push(&mut out, fun_sorted(kv, Dom::of(d)))?;
                 // the last key changes fastest
                 let mut j = dom.len();
                 loop {
@@ -2393,7 +2479,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                     .map(|(((a, _), &i), s)| (a.clone(), s[i].clone()))
                     .collect();
                 rec.sort_by(|a, b| a.0.cmp(&b.0));
-                out.push(Value::Rec(Rc::from(rec)));
+                budget.push(&mut out, Value::Rec(Rc::from(rec)))?;
                 let mut j = fs.len();
                 loop {
                     if j == 0 {
@@ -2421,12 +2507,13 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
             let mut idx = vec![0usize; ss.len()];
             loop {
                 budget.tick()?;
-                out.push(Value::tuple(
+                let tuple = Value::tuple(
                     idx.iter()
                         .zip(&sets)
                         .map(|(&i, s)| s[i].clone())
                         .collect::<Vec<_>>(),
-                ));
+                );
+                budget.push(&mut out, tuple)?;
                 let mut j = ss.len();
                 loop {
                     if j == 0 {
