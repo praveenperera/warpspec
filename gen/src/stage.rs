@@ -2643,15 +2643,53 @@ impl Mult {
     }
 }
 
+/// How a TLC Java override takes an integer argument, which picks the exception a value that
+/// is no integer raises there, and so TLC's exit code where a pruned successor's invariant
+/// replays it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntArg {
+    /// A `Value` the method checks itself, as `Integers.LT` and `Sequences.SubSeq` do, or
+    /// one Bitwise.tla's `&`, `|` and `^^` compare before their overrides run: a module
+    /// `EvalException` (exit 255)
+    Checked,
+    /// An `IntValue` parameter, as `Integers.Plus`, `DotDot`, `Bitwise.shiftR` and
+    /// `Bitwise.NotR` take: the reflective call fails its cast before the method runs, a core
+    /// error (exit 75)
+    Cast,
+}
+
+impl IntArg {
+    /// How `op`'s override takes its arguments: Integers' comparisons take `Value`s, and its
+    /// arithmetic `IntValue`s
+    fn of_op(op: &str) -> Self {
+        match op {
+            "<" | "<=" | "=<" | "\\leq" | ">" | ">=" | "\\geq" => Self::Checked,
+            _ => Self::Cast,
+        }
+    }
+
+    /// The evaluation error for `what`, a value that is no integer
+    fn error(self, what: String) -> String {
+        match self {
+            Self::Checked => crate::cv::module_eval_error(what),
+            Self::Cast => crate::cv::eval_error(what),
+        }
+    }
+}
+
+/// An integer operand of an override that checks its `Value` arguments
 fn iv(v: &V) -> R<String> {
+    int_arg(v, IntArg::Checked)
+}
+
+/// An integer operand taken as `arg` says
+fn int_arg(v: &V, arg: IntArg) -> R<String> {
     match v {
         V::C(CV::Int(i)) => Ok(int_lit(*i)),
         V::I(c) => Ok(c.clone()),
         // TLC stops on a constant or Boolean that is no integer where it needs one, as in
         // `TRUE + 1`
-        V::C(_) | V::B(_) => Err(crate::cv::module_eval_error(format!(
-            "expected an integer, got {v:?}"
-        ))),
+        V::C(_) | V::B(_) => Err(arg.error(format!("expected an integer, got {v:?}"))),
         _ => Err(format!("expected an integer, got {v:?}")),
     }
 }
@@ -4769,7 +4807,8 @@ impl<'a> Gen<'a> {
                 _ => return Err(format!("unknown integer operator {op}")),
             }));
         }
-        let (x, y) = (iv(&a)?, iv(&b)?);
+        let arg = IntArg::of_op(op);
+        let (x, y) = (int_arg(&a, arg)?, int_arg(&b, arg)?);
         // a temp compared with itself, such as SubSeq(s, m, Len(s))'s n <= Len(s)
         if x == y {
             match op {
@@ -17518,7 +17557,7 @@ impl<'a> Gen<'a> {
             Some((lo, hi)) if lo >= 0 => (0, hi),
             _ => (i32::MIN as i64, i32::MAX as i64),
         };
-        let (ns, ks) = (iv(&n)?, iv(&k)?);
+        let (ns, ks) = (int_arg(&n, IntArg::Cast)?, int_arg(&k, IntArg::Cast)?);
         Ok(self.ti(
             cx,
             format!("((({ns}) as i32 as u32) >> (({ks}) as i32 as u32 & 31)) as i32 as i64"),
@@ -17542,7 +17581,7 @@ impl<'a> Gen<'a> {
             Some((lo, hi)) if lo >= 0 && hi > 0 => (u64::MAX >> (hi as u64).leading_zeros()) as i64,
             _ => i32::MAX as i64,
         };
-        let ns = iv(&n)?;
+        let ns = int_arg(&n, IntArg::Cast)?;
         Ok(self.ti(
             cx,
             format!(
@@ -22573,6 +22612,7 @@ impl<'a> Gen<'a> {
                     _ => p | q,
                 })));
             }
+            // Bitwise.tla compares the operands (`x >= y`) before its override runs
             let (xs, ys) = (iv(&x)?, iv(&y)?);
             let hi = match (self.irange(&x), self.irange(&y)) {
                 (Some((l1, h1)), Some((l2, h2))) if l1 >= 0 && l2 >= 0 => {
@@ -23037,9 +23077,8 @@ impl<'a> Gen<'a> {
             if let C(c) = v
                 && !matches!(c, CV::Int(_))
             {
-                return Err(crate::cv::module_eval_error(format!(
-                    "a range bound {c} is not an integer"
-                )));
+                // `Integers.DotDot` takes `IntValue`s
+                return Err(IntArg::Cast.error(format!("a range bound {c} is not an integer")));
             }
         }
         if let (C(CV::Int(lo)), C(CV::Int(hi))) = (x, y) {
@@ -23052,7 +23091,16 @@ impl<'a> Gen<'a> {
     fn runtime_range(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
         let (Some((alo, _)), Some((_, bhi))) = (self.irange(a), self.irange(b)) else {
             if self.interned() {
-                let h = self.h_call(cx, "u32", "interval", &format!("{}, {}", iv(a)?, iv(b)?));
+                let h = self.h_call(
+                    cx,
+                    "u32",
+                    "interval",
+                    &format!(
+                        "{}, {}",
+                        int_arg(a, IntArg::Cast)?,
+                        int_arg(b, IntArg::Cast)?
+                    ),
+                );
                 return Ok(V::H(h));
             }
             return Err("a..b with runtime bounds whose ranges are unknown".into());
@@ -23062,7 +23110,16 @@ impl<'a> Gen<'a> {
         }
         if bhi - alo >= MAX_POSSIBLE as i64 && self.interned() {
             // too wide to unroll: the arena lists it, and a binder over it loops at run time
-            let h = self.h_call(cx, "u32", "interval", &format!("{}, {}", iv(a)?, iv(b)?));
+            let h = self.h_call(
+                cx,
+                "u32",
+                "interval",
+                &format!(
+                    "{}, {}",
+                    int_arg(a, IntArg::Cast)?,
+                    int_arg(b, IntArg::Cast)?
+                ),
+            );
             return Ok(V::H(h));
         }
         if bhi - alo >= MAX_POSSIBLE as i64 {

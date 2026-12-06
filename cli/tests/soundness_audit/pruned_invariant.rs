@@ -251,6 +251,64 @@ fn pruned_invariant_preserves_tlc_error_cause_and_search_mode_exits() {
     }
 }
 
+/// A pruned successor's invariant that passes a non-integer where a TLC Java override wants
+/// one exits as TLC 2026.11.28 classifies the failure: an override taking `IntValue`s
+/// (`Integers`' arithmetic, `..` and unary `-`, Bitwise's `shiftR` and `Not`) fails its
+/// argument cast before the method runs, a core error (75), while one taking `Value`s and
+/// checking them (`Integers`' comparisons) raises a module `EvalException` (255), as does
+/// Bitwise's `&`, `|` and `^^`, whose TLA+ definitions compare the operands first
+#[test]
+fn a_non_integer_override_argument_exits_as_tlc_classifies_it() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cases = [
+        ("CastRange", "(1..TRUE) = {}", 75),
+        ("CastPlus", "TRUE + 1 = 0", 75),
+        ("CastMinus", "TRUE - 1 = 0", 75),
+        ("CastNeg", "-TRUE = 0", 75),
+        ("CastTimes", "TRUE * 2 = 0", 75),
+        ("CastDiv", "TRUE \\div 1 = 0", 75),
+        ("CastMod", "TRUE % 2 = 0", 75),
+        ("CastPow", "TRUE ^ 2 = 0", 75),
+        ("CastShift", "shiftR(1, TRUE) = 0", 75),
+        ("CastNot", "Not(TRUE) = 0", 75),
+        ("CheckedLt", "TRUE < 1", 255),
+        ("CheckedGeq", "TRUE >= 1", 255),
+        ("CheckedAnd", "(1 & TRUE) = 0", 255),
+        ("CheckedXor", "(TRUE ^^ 1) = 0", 255),
+    ];
+    for (name, bad, want) in cases {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Integers, Bitwise\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nKeep == x = 0\nInv == x = 0 \\/ ({bad})\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        let mut runs = modes(dir.path(), name).to_vec();
+        runs.push(vec!["--no-trace".into()]);
+        runs.push(vec!["--continue".into()]);
+        for backend in BACKENDS {
+            for mode in &runs {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                let what = format!("{name} {mode:?} {backend}: {v}");
+                assert_eq!(code, Some(want), "{what}");
+                assert_eq!(v["error"]["invariant"], "Inv", "{what}");
+                if mode.iter().any(|a| a == "--no-trace") {
+                    continue;
+                }
+                let xs: Vec<_> = v["trace"]
+                    .as_array()
+                    .expect("a trace")
+                    .iter()
+                    .map(|s| s["tla"]["x"].clone())
+                    .collect();
+                assert_eq!(xs, ["0", "1"], "{what}");
+            }
+        }
+    }
+}
+
 /// The error a pruned successor raises in an invariant is classified on the invariant the
 /// model checks, on any state the run can name, and as the exception Java throws, as TLC
 /// 2026.12.01 exits: `OverridePruned` checks `Inv`, which the cfg replaces with `Alt`, whose
