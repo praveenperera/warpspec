@@ -1327,7 +1327,13 @@ fn simulate(
             Err(e) => return sim_off_gpu(opts, report, e),
         },
     };
-    let init_failure = gpu_sim::init_failure(&codes, &model.meta);
+    let init_failure = match gpu_sim::init_failure(&codes, &model.meta) {
+        gpu_sim::InitCheck::Clear => None,
+        gpu_sim::InitCheck::Failed(e) => Some(e),
+        gpu_sim::InitCheck::Ambiguous => {
+            return Err(Stop::new(StopKind::Runner, gpu_sim::AMBIGUOUS_INIT_ORDER));
+        }
+    };
     // the runner's own words, which parse to the same stop
     if init_failure.is_none() && model.init_states() == 0 {
         let msg = "Error: no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk";

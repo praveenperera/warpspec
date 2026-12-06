@@ -7610,7 +7610,7 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
         run(&[&base[..], if json { &["--json"][..] } else { &[] }].concat())
     };
     let out = error(true);
-    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(255), "{}", stdout(&out));
     let v = json(&out);
     assert_eq!(v["result"], "error");
     assert_eq!(v["error"]["kind"], "next_evaluation");
@@ -12164,5 +12164,34 @@ fn review_rejections_exit_as_tlc_does() {
             .output()
             .expect("run warpspec");
         assert_eq!(out.status.code(), Some(10), "{assume}: {}", stdout(&out));
+    }
+}
+
+/// `warpspec check --simulate --seed N` passes explicit seed provenance to the generator, so a
+/// fixed-seed `RandomElement` draw is refused identically to `warpspec tlc -simulate -seed N`
+#[test]
+fn check_simulate_seed_refuses_fixed_seed_random_element() {
+    for backend in ["jit", "rustc"] {
+        let out = run(&[
+            "check",
+            "cli/tests/specs/tlc/SeedVerdict.tla",
+            "--simulate",
+            "--seed",
+            "1",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("RandomElement under -seed 1"),
+            "{backend}: {v}"
+        );
     }
 }

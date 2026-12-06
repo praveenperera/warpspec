@@ -167,9 +167,9 @@ pub struct CheckOptions {
     pub simulate: Option<Simulate>,
     /// `--replay N`: walk behavior N of the simulation alone, on the CPU
     pub replay: Option<u64>,
-    /// TLC's `-seed`, given on `warpspec tlc`'s command line to a search or a simulation:
-    /// `TLCGet("config").seed` reports it, but TLC's draws for it are its own, so the generator
-    /// refuses a draw on constants under it
+    /// An explicit `-seed` or `--seed` on the command line: `TLCGet("config").seed` reports
+    /// it, but TLC's draws for it are its own, so the generator refuses a draw on constants
+    /// under it
     pub seed: Option<u64>,
     pub threads: Threads,
     pub slots: Option<u64>,
@@ -554,15 +554,26 @@ fn unsettled_level(opts: &CheckOptions, draft: &mut Draft, verdict: &mut Verdict
     );
 }
 
-/// Refuses a breadth-first stop when warpspec cannot match TLC's stop or give TLC's totals at
-/// it, before trace formatting, trace dumps, or postconditions run on a verdict TLC does not
-/// make
+/// Refuses a breadth-first stop when warpspec cannot match TLC's stop, cannot give TLC's
+/// totals at it, or cannot tell whether TLC fails rebuilding its counterexample's last step,
+/// before trace formatting, trace dumps, or postconditions run on a verdict TLC does not make
 fn resolve_unknown_stop(draft: &mut Draft, verdict: &mut Verdict) {
-    let Some(StopTotals::Unknown(why)) = &draft.stopped_bfs else {
+    let unknown_rebuild = draft
+        .rebuild
+        .as_ref()
+        .is_some_and(|r| r.kind == crate::outcome::TraceRebuild::Unknown);
+    let why = match &draft.stopped_bfs {
+        Some(StopTotals::Unknown(why)) => Some(why.clone()),
+        _ if unknown_rebuild => Some(
+            "whether TLC fails rebuilding the counterexample's last step is not known".to_string(),
+        ),
+        _ => None,
+    };
+    let Some(why) = why else {
         return;
     };
     let action_prop = matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "action");
-    if (verdict.stats().is_some() && !action_prop)
+    if (!unknown_rebuild && verdict.stats().is_some() && !action_prop)
         || draft.mode != Mode::Exhaustive
         || matches!(
             verdict,
@@ -573,10 +584,14 @@ fn resolve_unknown_stop(draft: &mut Draft, verdict: &mut Verdict) {
     }
     let found = crate::report::describe(verdict);
     let found = found.strip_prefix("Error: ").unwrap_or(&found);
-    let message = format!(
-        "{}, but warpspec cannot give TLC's totals where its search stopped: {why}",
-        found.trim_end_matches('.')
-    );
+    let message = if unknown_rebuild {
+        format!("{}: {why}", found.trim_end_matches('.'))
+    } else {
+        format!(
+            "{}, but warpspec cannot give TLC's totals where its search stopped: {why}",
+            found.trim_end_matches('.')
+        )
+    };
     draft.trace = None;
     draft.lasso_trace = None;
     draft.trace_text = None;
@@ -2155,5 +2170,32 @@ mod tests {
             runner::cache_key(&arm, "digest", host_dir),
             runner::cache_key(&x64, "digest", host_dir)
         );
+    }
+
+    #[test]
+    fn unknown_trace_rebuild_refuses_stop() {
+        let mut draft = Draft::new(None);
+        draft.mode = Mode::Exhaustive;
+        draft.trace = Some(serde_json::json!([{"state": 1}]));
+        draft.trace_text = Some("State 1: <Initial predicate>\nx = 0\n".into());
+        draft.rebuild = Some(crate::report::Rebuild::of(
+            crate::outcome::TraceRebuild::Unknown,
+        ));
+        let mut verdict = Verdict::Violated {
+            property: "Inv".into(),
+        };
+        resolve_unknown_stop(&mut draft, &mut verdict);
+        assert!(
+            matches!(
+                verdict,
+                Verdict::Stopped(ref s)
+                    if s.kind == StopKind::Runner
+                        && s.message.contains("rebuilding the counterexample's last step is not known")
+            ),
+            "{verdict:?}"
+        );
+        assert!(draft.trace.is_none());
+        assert!(draft.trace_text.is_none());
+        assert!(draft.rebuild.is_none());
     }
 }

@@ -129,8 +129,12 @@ pub trait Spec: 'static {
     /// The first action from `s` that fails in Next itself ([`Stage::Next`]), skipping any
     /// build whose check failed only in CONSTRAINT or ACTION_CONSTRAINT, which TLC does not
     /// evaluate when rebuilding a trace's last step
-    fn next_overflow_action(s: &Self::St, checks: crate::trace::PrunedChecks) -> Option<OverflowAction> {
-        Self::overflow_action(s, checks).filter(|a| !matches!(a, OverflowAction::Slot { stage, .. } if stage.is_pruning()))
+    fn next_overflow_action(s: &Self::St, checks: crate::trace::PrunedChecks) -> NextOverflow {
+        match Self::overflow_action(s, checks) {
+            None => NextOverflow::None,
+            Some(OverflowAction::Slot { stage, .. }) if stage.is_pruning() => NextOverflow::Unknown,
+            Some(a) => NextOverflow::Action(a),
+        }
     }
     /// Variable `i` of the successor whose CONSTRAINT or ACTION_CONSTRAINT check stopped the
     /// build `overflow_action` names from `s`, which Next had built
@@ -307,6 +311,44 @@ impl Failed {
 /// short, which the CONSTRAINT bounding the sequence sizes, so no layout flag widens it; no
 /// entry of the generator's `site:` table
 pub const TRUNCATED_SITE: u64 = u64::MAX - 1;
+
+/// Whether Next itself fails from a state, skipping CONSTRAINT and ACTION_CONSTRAINT checks
+/// that TLC does not evaluate when rebuilding a trace's last step
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextOverflow {
+    /// Every failing build from the state was a pruning check, or none failed
+    None,
+    /// A build failed in Next itself
+    Action(OverflowAction),
+    /// A pruning fault occurred and the model provides no `overflow_next` callback to check
+    /// whether a later build in Next also fails
+    Unknown,
+}
+
+/// Why TLC fails (or may fail) rebuilding the counterexample trace's last step
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceRebuild {
+    /// A later successor in the stop's action raises an error TLC raises too
+    Raised(Raised),
+    /// An action reached rebuilding the trace's last step generates more successors than
+    /// TLC's `StateVec` cap (`1_000_000`)
+    TooManyNextStates,
+    /// Whether TLC can rebuild the trace's last step is unknown (e.g., an ABI model omitted
+    /// `overflow_next` after a pruning fault, or pruned successors across multiple actions
+    /// could pass TLC's trace-rebuild cap)
+    Unknown,
+}
+
+impl TraceRebuild {
+    /// Its JSON name in `trace_rebuild`
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Raised(r) => r.name(),
+            Self::TooManyNextStates => "too_many_next_states",
+            Self::Unknown => "unknown",
+        }
+    }
+}
 
 /// The overflow site a model names for a build whose primeless `\E` and `\/` fork one
 /// successor past `MULT_MAX` copies, more than a run counts, which no check of the slot's
@@ -725,10 +767,10 @@ pub struct Stopped {
     /// Whether an initial state raised the invariant's evaluation error, which TLC reports as
     /// an error computing the initial states (exit 75) rather than evaluating the invariant
     pub initial: bool,
-    /// The error TLC raises as it prints the trace, rebuilding its last step from the state
-    /// before it action by action, when the search placed one there: TLC keeps its verdict,
-    /// prints the states up to that one, then fails with it
-    pub rebuild: Option<Raised>,
+    /// Why TLC fails (or may fail) rebuilding the counterexample trace's last step from the
+    /// state before it action by action: TLC keeps its verdict, prints the states up to that
+    /// one, then stops before postconditions and `-dumpTrace`
+    pub rebuild: Option<TraceRebuild>,
 }
 
 impl std::fmt::Display for Stopped {
@@ -1249,7 +1291,7 @@ macro_rules! models {
                     first.map(|(slot, fault, site, stage)| $crate::generated::OverflowAction::Slot { slot, fault, site, stage })
                 }
 
-                fn next_overflow_action(s: &Self::St, checks: $crate::trace::PrunedChecks) -> Option<$crate::generated::OverflowAction> {
+                fn next_overflow_action(s: &Self::St, checks: $crate::trace::PrunedChecks) -> $crate::generated::NextOverflow {
                     let mut first: Option<(u32, $crate::generated::Fault, Option<u64>)> = None;
                     let cuts = checks == $crate::trace::PrunedChecks::Checked;
                     $name::trace::overflows(s, cuts, |slot, code, site, _| {
@@ -1260,7 +1302,15 @@ macro_rules! models {
                         let site = (site != u64::MAX).then_some(site);
                         first.get_or_insert((slot, fault, site));
                     });
-                    first.map(|(slot, fault, site)| $crate::generated::OverflowAction::Slot { slot, fault, site, stage: $crate::generated::Stage::Next })
+                    match first {
+                        Some((slot, fault, site)) => $crate::generated::NextOverflow::Action($crate::generated::OverflowAction::Slot {
+                            slot,
+                            fault,
+                            site,
+                            stage: $crate::generated::Stage::Next,
+                        }),
+                        None => $crate::generated::NextOverflow::None,
+                    }
                 }
 
                 fn decode_overflow_var(s: &Self::St, checks: $crate::trace::PrunedChecks, i: usize) -> $crate::ModelResult<$crate::trace::Val> {

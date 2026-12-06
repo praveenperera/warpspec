@@ -766,14 +766,15 @@ fn simulation_replays_a_fault_from_the_registers_before_its_step() {
         let args = ["-simulate", "num=5", "-depth", "5", "-seed", "1", spec];
         let out = tlc(&args);
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(14), "{spec}: {text}");
+        assert_eq!(out.status.code(), Some(255), "{spec}: {text}");
         assert!(
-            text.contains("The first argument of Assert evaluated to FALSE"),
+            text.contains("TLC threw an unexpected exception.")
+                && text.contains("The first argument of Assert evaluated to FALSE"),
             "{spec}: {text}"
         );
 
         let out = check(&args);
-        assert_eq!(out.status.code(), Some(14), "{spec}: {}", stdout(&out));
+        assert_eq!(out.status.code(), Some(255), "{spec}: {}", stdout(&out));
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args([
                 "check",
@@ -792,7 +793,7 @@ fn simulation_replays_a_fault_from_the_registers_before_its_step() {
             .output()
             .expect("run warpspec check");
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(14), "{spec}: {text}");
+        assert_eq!(out.status.code(), Some(255), "{spec}: {text}");
         assert!(text.contains("Assert evaluated to FALSE"), "{spec}: {text}");
     }
 }
@@ -4217,16 +4218,68 @@ fn an_initial_state_s_possible_failure_comes_before_its_checks() {
             "{backend}: {text}"
         );
         assert!(
+            text.contains("1 states generated, 0 distinct states found, 0 states left on queue.")
+                && text.contains("The depth of the complete state graph search is 1.")
+                && !text.contains("Finished computing initial states"),
+            "{backend}: {text}"
+        );
+        assert!(
             !text.contains("The behavior up to this point"),
             "{backend}: {text}"
         );
         assert!(!text.contains("Invariant Inv"), "{backend}: {text}");
+
+        // `-tool` emits Progress(1) plus the same 1 generated / 0 distinct / 0 queued totals
+        let (code, tool_text) = one_worker(backend, "BeforeInitInv", &["-tool"]);
+        assert_eq!(code, Some(75), "{backend} tool: {tool_text}");
+        assert!(
+            tool_text.contains("@!@!@STARTMSG 2200:0 @!@!@\nProgress(1) at ")
+                && tool_text.contains("1 states generated (")
+                && tool_text.contains("0 distinct states found (")
+                && tool_text.contains("0 states left on queue.")
+                && tool_text.contains("@!@!@STARTMSG 2199:0 @!@!@\n1 states generated, 0 distinct states found, 0 states left on queue.\n@!@!@ENDMSG 2199 @!@!@")
+                && tool_text.contains("@!@!@STARTMSG 2194:0 @!@!@\nThe depth of the complete state graph search is 1.\n@!@!@ENDMSG 2194 @!@!@"),
+            "{backend} tool: {tool_text}"
+        );
 
         let (code, text) = one_worker(backend, "InitErrOrder", &[]);
         assert_eq!(code, Some(1), "{backend}: {text}");
         assert!(
             text.contains("_POSSIBLE Seen: which of Init's states TLC computed is not known"),
             "{backend}: {text}"
+        );
+
+        // when only one of multiple initial states fails _POSSIBLE, TLC's init order and
+        // generated/distinct counts at the stop are unknown, so warpspec refuses
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join("PartialInitPossible.tla"),
+            "\
+---- MODULE PartialInitPossible ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \\in 0..1
+Next == UNCHANGED x
+Seen == IF x = 1 THEN Assert(FALSE, \"second-init\") ELSE TRUE
+====
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("PartialInitPossible.cfg"),
+            "INIT Init\nNEXT Next\n_POSSIBLE Seen\n",
+        )
+        .unwrap();
+        let out = tlc_on(
+            backend,
+            dir.path(),
+            &["-workers", "1", "PartialInitPossible"],
+        );
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend} partial: {text}");
+        assert!(
+            text.contains("which initial states TLC computed before it is not known"),
+            "{backend} partial: {text}"
         );
     }
     // the JIT refuses a VIEW

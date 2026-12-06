@@ -115,29 +115,42 @@ pub struct ViewError {
     pub message: String,
 }
 
-/// The error TLC raises as it prints a counterexample, rebuilding its last step from the
-/// state before it action by action: TLC keeps its verdict, prints the states before that
-/// step, then stops with the error, before its postconditions and `-dumpTrace` files
+/// The error TLC raises (or may raise) as it prints a counterexample, rebuilding its last step
+/// from the state before it action by action: TLC keeps its verdict, prints the states before
+/// that step, then stops with the error, before its postconditions and `-dumpTrace` files
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rebuild {
-    pub raised: crate::outcome::Raised,
+    pub kind: crate::outcome::TraceRebuild,
+    /// The Java exception class TLC names for this rebuild error
+    pub exception: &'static str,
     /// TLC's error, or how warpspec describes it where it does not know TLC's text
     pub message: String,
 }
 
 impl Rebuild {
     /// The failure the runner names, described in warpspec's words until TLC's are known
-    pub fn of(raised: crate::outcome::Raised) -> Self {
-        let message = match raised {
-            crate::outcome::Raised::Assert => {
-                "The first argument of Assert evaluated to FALSE rebuilding the trace's last step."
-            }
-            crate::outcome::Raised::Error => {
-                "Evaluating the action of the trace's last step failed rebuilding that step."
-            }
+    pub fn of(kind: crate::outcome::TraceRebuild) -> Self {
+        let (exception, message) = match kind {
+            crate::outcome::TraceRebuild::Raised(crate::outcome::Raised::Assert) => (
+                "tlc2.tool.EvalException",
+                "The first argument of Assert evaluated to FALSE rebuilding the trace's last step.",
+            ),
+            crate::outcome::TraceRebuild::Raised(crate::outcome::Raised::Error) => (
+                "tlc2.tool.EvalException",
+                "Evaluating the action of the trace's last step failed rebuilding that step.",
+            ),
+            crate::outcome::TraceRebuild::TooManyNextStates => (
+                "java.lang.RuntimeException",
+                "Too many possible next states for the last state in the trace.",
+            ),
+            crate::outcome::TraceRebuild::Unknown => (
+                "tlc2.tool.EvalException",
+                "Whether TLC fails rebuilding the trace's last step is not known.",
+            ),
         };
         Self {
-            raised,
+            kind,
+            exception,
             message: message.to_string(),
         }
     }
@@ -262,11 +275,11 @@ impl Draft {
 }
 
 impl Report {
-    /// TLC's exit code for this report, accounting for search mode (DFID exits 255 on
-    /// Next/constraint assertions and constraint errors, and simulation exits 151 on a
+    /// TLC's exit code for this report, accounting for search mode (DFID and simulation exit
+    /// 255 on Next/constraint assertions and constraint errors, and simulation exits 151 on a
     /// constant cfg POSTCONDITION)
     pub fn exit_code(&self) -> u8 {
-        if self.draft.mode == Mode::Dfid
+        if matches!(self.draft.mode, Mode::Dfid | Mode::Simulate)
             && matches!(
                 self.verdict,
                 Verdict::Error(

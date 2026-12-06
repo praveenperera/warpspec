@@ -813,3 +813,380 @@ P == x' = 0
         }
     }
 }
+
+/// `warpspec check --simulate --seed 1` preserves explicit seed provenance and refuses fixed-seed
+/// `RandomElement` draws identically to `warpspec tlc -simulate -seed 1` (TLC 2026.11.28:
+/// `SeedVerdict` with `-seed 1` draws 731 and exits 12)
+#[test]
+fn check_simulate_preserves_explicit_seed_provenance() {
+    let spec = "cli/tests/specs/tlc/SeedVerdict.tla";
+    for b in BACKENDS {
+        let out = run(&[
+            "check",
+            "--json",
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--simulate",
+            "--seed",
+            "1",
+            "--threads",
+            "1",
+            spec,
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{b}: {v}");
+        assert_eq!(v["result"], "stopped", "{b}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("RandomElement under -seed 1"),
+            "{b}: {v}"
+        );
+        // without --seed, warpspec picks a random seed and is not refused
+        let out = run(&[
+            "check",
+            "--json",
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--simulate",
+            "--threads",
+            "1",
+            spec,
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+    }
+}
+
+/// Simulation refuses when both a kept initial state and a CONSTRAINT-pruned initial state fail
+/// an invariant because their relative order in Init is unknown (TLC 2026.11.28 checks `x = 0`
+/// first and reports `IA`)
+#[test]
+fn simulation_refuses_ambiguous_kept_and_pruned_init_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let tla = d.join("ReviewSimInit.tla");
+    let cfg = d.join("ReviewSimInit.cfg");
+    std::fs::write(
+        &tla,
+        "\
+---- MODULE ReviewSimInit ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \\in 0..1
+Next == x' = x
+C == x = 1
+IA == x # 0
+IB == x # 1
+====
+",
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANTS IA IB\n",
+    )
+    .unwrap();
+    for b in BACKENDS {
+        let out = run(&[
+            "check",
+            "--json",
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--simulate",
+            "--seed",
+            "1",
+            "--threads",
+            "1",
+            arg(&tla),
+            arg(&cfg),
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "check {b}: {v}");
+        assert_eq!(v["result"], "stopped", "check {b}: {v}");
+        assert!(
+            v.to_string().contains(
+                "both a kept initial state and one the CONSTRAINT prunes fail an invariant"
+            ),
+            "check {b}: {v}"
+        );
+
+        let (code, text) =
+            crate::support::tlc(d, b, &["-simulate", "num=1", "-seed", "1", "ReviewSimInit"]);
+        assert_eq!(code, Some(1), "tlc {b}: {text}");
+        assert!(
+            text.contains(
+                "both a kept initial state and one the CONSTRAINT prunes fail an invariant"
+            ) && !text.contains("Invariant IB is violated"),
+            "tlc {b}: {text}"
+        );
+    }
+}
+
+/// Simulation checks invariants and `[][A]_v` action properties per successor in generation order
+/// (TLC 2026.11.28: `ReviewOrder` reports `Prop` on `x = 1`, exit 13, 2 generated; `SimAssert`
+/// exits 255 with 2 generated and `State 1: x = 0`)
+#[test]
+fn simulation_checks_successors_in_generation_order_and_constraint_assert_exits_255() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let tla = d.join("ReviewOrder.tla");
+    let order_cfg = d.join("ReviewOrder.cfg");
+    let assert_cfg = d.join("SimAssert.cfg");
+    std::fs::write(
+        &tla,
+        "\
+---- MODULE ReviewOrder ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' \\in 1..2
+Inv == x # 2
+Prop == [][x' # 1]_x
+C == IF x = 1 THEN Assert(FALSE, \"constraint fails\") ELSE TRUE
+====
+",
+    )
+    .unwrap();
+    std::fs::write(
+        &order_cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n",
+    )
+    .unwrap();
+    std::fs::write(&assert_cfg, "INIT Init\nNEXT Next\nCONSTRAINT C\n").unwrap();
+
+    for b in BACKENDS {
+        // ReviewOrder: Prop on x = 1 precedes Inv on x = 2 -> exit 13, 2 generated
+        let out = run(&[
+            "check",
+            "--json",
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--simulate",
+            "--seed",
+            "1",
+            "--threads",
+            "1",
+            arg(&tla),
+            arg(&order_cfg),
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(13), "order check {b}: {v}");
+        assert_eq!(v["result"], "violation", "order check {b}: {v}");
+        assert_eq!(v["violation"]["kind"], "action", "order check {b}: {v}");
+        assert_eq!(v["violation"]["property"], "Prop", "order check {b}: {v}");
+        assert_eq!(v["trace"][1]["vars"]["x"], 1, "order check {b}: {v}");
+        assert_eq!(
+            v["simulation"]["states_generated"], 2,
+            "order check {b}: {v}"
+        );
+
+        let (code, text) =
+            crate::support::tlc(d, b, &["-simulate", "num=1", "-seed", "1", "ReviewOrder"]);
+        assert_eq!(code, Some(13), "order tlc {b}: {text}");
+        assert!(
+            text.contains("Action property Prop is violated.")
+                && text.contains("x = 1")
+                && text.contains("The number of states generated: 2"),
+            "order tlc {b}: {text}"
+        );
+
+        // SimAssert: constraint Assert with no successor invariants/properties -> exit 255, 2 gen
+        let out = run(&[
+            "check",
+            "--json",
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--simulate",
+            "--seed",
+            "1",
+            "--threads",
+            "1",
+            arg(&tla),
+            arg(&assert_cfg),
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(255), "assert check {b}: {v}");
+        assert_eq!(
+            v["simulation"]["states_generated"], 2,
+            "assert check {b}: {v}"
+        );
+        assert_eq!(
+            v["trace"].as_array().map(Vec::len),
+            Some(1),
+            "assert check {b}: {v}"
+        );
+        assert_eq!(v["trace"][0]["vars"]["x"], 0, "assert check {b}: {v}");
+
+        let (code, text) = crate::support::tlc(
+            d,
+            b,
+            &[
+                "-simulate",
+                "num=1",
+                "-seed",
+                "1",
+                "-config",
+                "SimAssert.cfg",
+                "ReviewOrder",
+            ],
+        );
+        assert_eq!(code, Some(255), "assert tlc {b}: {text}");
+        assert!(
+            text.contains("TLC threw an unexpected exception.")
+                && text.contains("The number of states generated: 2")
+                && !text.contains("State 2:"),
+            "assert tlc {b}: {text}"
+        );
+    }
+}
+
+/// An action generating > 1,000,000 copies of a successor hits TLC's `StateVec` trace-rebuild
+/// cap (`Too many possible next states for the last state in the trace.`), printing only the
+/// states before that step and skipping `POSTCONDITION` and `-dumpTrace`; 1,000,000 copies stays
+/// clean (TLC 2026.11.28: `ReviewTraceCap` with `N = 1024` vs `N = 1000`)
+#[test]
+fn wide_action_hitting_tlc_trace_rebuild_cap_skips_finalizers() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let tla = d.join("ReviewTraceCap.tla");
+    let cfg_over = d.join("ReviewTraceCap1024.cfg");
+    let cfg_exact = d.join("ReviewTraceCap1000.cfg");
+    std::fs::write(
+        &tla,
+        "\
+---- MODULE ReviewTraceCap ----
+EXTENDS Naturals, TLC
+CONSTANT N
+VARIABLE x
+Init == x = 0
+Next == /\\ x = 0
+        /\\ \\E i \\in 1..N : TRUE
+        /\\ \\E j \\in 1..N : TRUE
+        /\\ x' = 1
+Inv == x = 0
+After == PrintT(<<\"POST-AFTER-FAILED-TRACE\", TLCGet(\"level\")>>)
+====
+",
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg_over,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT N = 1024\nPOSTCONDITION After\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg_exact,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT N = 1000\nPOSTCONDITION After\n",
+    )
+    .unwrap();
+
+    for b in BACKENDS {
+        let dump_over = d.join(format!("cap-over-{b}.json"));
+        let (code, text) = crate::support::tlc(
+            d,
+            b,
+            &[
+                "-config",
+                "ReviewTraceCap1024.cfg",
+                "-dumpTrace",
+                "json",
+                arg(&dump_over),
+                "ReviewTraceCap",
+            ],
+        );
+        assert_eq!(code, Some(12), "over tlc {b}: {text}");
+        assert!(
+            text.contains("State 1: <Initial predicate>\nx = 0")
+                && !text.contains("State 2:")
+                && text.contains("The exception was a java.lang.RuntimeException\n: Too many possible next states for the last state in the trace.")
+                && text.contains("2 states generated, 2 distinct states found, 0 states left on queue.")
+                && !text.contains("POST-AFTER-FAILED-TRACE"),
+            "over tlc {b}: {text}"
+        );
+        assert!(!dump_over.exists(), "over tlc {b} must not write dump");
+
+        let dump_check = d.join(format!("cap-check-{b}.json"));
+        let out = run(&[
+            "check",
+            "--json",
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--threads",
+            "1",
+            "--dump-trace-json",
+            arg(&dump_check),
+            arg(&tla),
+            arg(&cfg_over),
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "over check {b}: {v}");
+        assert_eq!(
+            v["runner"]["trace_rebuild"], "too_many_next_states",
+            "over check {b}: {v}"
+        );
+        assert_eq!(v["postcondition"], Value::Null, "over check {b}: {v}");
+        assert!(!dump_check.exists(), "over check {b} must not write dump");
+
+        // right at the 1,000,000 cap (1000 * 1000), TLC rebuilds cleanly and runs finalizers
+        let dump_exact = d.join(format!("cap-exact-{b}.json"));
+        let (code, text) = crate::support::tlc(
+            d,
+            b,
+            &[
+                "-config",
+                "ReviewTraceCap1000.cfg",
+                "-dumpTrace",
+                "json",
+                arg(&dump_exact),
+                "ReviewTraceCap",
+            ],
+        );
+        assert_eq!(code, Some(12), "exact tlc {b}: {text}");
+        assert!(
+            text.contains("State 2: <Next>\nx = 1")
+                && text.contains("POST-AFTER-FAILED-TRACE")
+                && !text.contains("Too many possible next states"),
+            "exact tlc {b}: {text}"
+        );
+        assert!(dump_exact.exists(), "exact tlc {b} must write dump");
+    }
+
+    // verify --compact and --spill storage-mode parity on the 1,048,576-copy cap case
+    for (mode, extra) in [
+        ("compact", vec!["--compact", "64"]),
+        (
+            "spill",
+            vec!["--compact", "64", "--spill", arg(d), "--spill-ram", "16M"],
+        ),
+    ] {
+        let mut args = vec![
+            "check",
+            "--json",
+            "--cpu",
+            "--cpu-backend",
+            "rustc",
+            "--threads",
+            "1",
+        ];
+        args.extend(extra);
+        args.push(arg(&tla));
+        args.push(arg(&cfg_over));
+        let out = run(&args);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{mode}: {v}");
+        assert_eq!(
+            v["runner"]["trace_rebuild"], "too_many_next_states",
+            "{mode}: {v}"
+        );
+        assert_eq!(v["postcondition"], Value::Null, "{mode}: {v}");
+    }
+}

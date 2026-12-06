@@ -1522,7 +1522,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         // -continue reports an initial state's failure as Init finds it, before its total
         if let Verdict::Violations { found, .. } = verdict {
             for f in found.tlc_reported().into_iter().filter(|f| at_init(f)) {
-                found_failure(out, f, dfid, report.overflow_cause(), &draft.notes);
+                found_failure(out, f, draft.mode, report.overflow_cause(), &draft.notes);
             }
         }
         if let (false, Some(init)) = (
@@ -1595,7 +1595,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         Verdict::Violations { found, .. } => {
             let init = searched && !dfid && draft.mode != Mode::Simulate;
             for f in found.tlc_reported().into_iter().filter(|f| !(init && at_init(f))) {
-                found_failure(out, f, dfid, report.overflow_cause(), &draft.notes);
+                found_failure(out, f, draft.mode, report.overflow_cause(), &draft.notes);
             }
             // TLC's -continue claims no error once the search ends past its violations
             if verdict.continued_exit_code() == 0 && draft.mode != Mode::Simulate {
@@ -1645,7 +1645,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 view_error: draft.view_error.as_ref(),
                 rebuild: draft.rebuild.as_ref(),
             },
-            dfid,
+            draft.mode,
             report.overflow_cause(),
             &draft.notes,
         ),
@@ -1785,10 +1785,8 @@ fn coverage(out: &mut Lines, draft: &Draft, clock: &Clock) {
 fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBfs> {
     // TLC stops inside Init on a PROPERTY an initial state breaks, as on such an INVARIANT,
     // so it prints neither Init's total nor the search's; on a _POSSIBLE predicate that fails
-    // there too, after however many initial states it computed first, which is not known
-    if matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "initial")
-        || matches!(verdict, Verdict::Error(EvalError::InitPossible { .. }))
-    {
+    // at a placed Init stop, `draft.stopped_bfs` carries TLC's exact totals (1 gen, 0 distinct)
+    if matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "initial") {
         return None;
     }
     // the labeled search gives TLC's totals at a [][A]_v step it placed
@@ -1924,7 +1922,7 @@ fn at_init(f: &Found) -> bool {
 fn found_failure(
     out: &mut Lines,
     f: &Found,
-    dfid: bool,
+    mode: Mode,
     cause: Option<&crate::widen::Cause>,
     notes: &[String],
 ) {
@@ -1938,7 +1936,7 @@ fn found_failure(
             view_error: None,
             rebuild: None,
         },
-        dfid,
+        mode,
         cause,
         notes,
     );
@@ -1969,10 +1967,12 @@ fn failure(
     out: &mut Lines,
     v: &Verdict,
     trace: Trace,
-    dfid: bool,
+    mode: Mode,
     cause: Option<&crate::widen::Cause>,
     notes: &[String],
 ) {
+    let dfid = mode == Mode::Dfid;
+    let unexpected_next = matches!(mode, Mode::Dfid | Mode::Simulate);
     let Trace {
         text: trace_text,
         bare_end,
@@ -2099,8 +2099,9 @@ fn failure(
                         "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.NumberFormatException\n: For input string: \"{numeral}\""
                     ),
                 ),
-                // TLC's DFIDWorker reports Next/constraint assertions and constraint errors as
-                // an unexpected exception (exit 255, EC.GENERAL) rather than BFS's exit 14
+                // TLC's DFIDWorker and Simulator report Next/constraint assertions and
+                // constraint errors as an unexpected exception (exit 255, EC.GENERAL) rather
+                // than BFS's exit 14
                 EvalError::Next {
                     raised: Raised::Assert,
                     ..
@@ -2110,7 +2111,7 @@ fn failure(
                         crate::outcome::CheckStage::Constraint
                         | crate::outcome::CheckStage::ActionConstraint,
                     ..
-                } if dfid => {
+                } if unexpected_next => {
                     let text = report::describe(v);
                     let detail = text.strip_prefix("Error: ").unwrap_or(&text);
                     error(
@@ -2216,14 +2217,14 @@ fn failure(
         });
     }
     let thrown = view_error
-        .map(|e| &e.message)
-        .or(rebuild.map(|r| &r.message));
-    if let Some(message) = thrown {
+        .map(|e| ("tlc2.tool.EvalException", e.message.as_str()))
+        .or(rebuild.map(|r| (r.exception, r.message.as_str())));
+    if let Some((exception, message)) = thrown {
         out.push(Msg::new(
             CODE_GENERAL,
             Class::Error,
             format!(
-                "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: {message}"
+                "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a {exception}\n: {message}"
             ),
         ));
     }

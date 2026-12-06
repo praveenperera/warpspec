@@ -615,10 +615,23 @@ fn clear_later_result(dumps: &mut Vec<Rendered>, draft: &mut Draft) {
 }
 
 /// TLC stops computing the initial states with error `e`, before anything the check found
-/// after them: no counterexample is printed or dumped
+/// after them: no counterexample is printed or dumped; `gen/src/possible.rs` emits `InitFails`
+/// only when every initial state fails with the same error and none are pruned, so TLC always
+/// stops at the first initial state (`depth 1, 1 generated, 0 distinct, 0 queued`)
 fn fail_at_init(e: EvalError, dumps: &mut Vec<Rendered>, draft: &mut Draft, verdict: &mut Verdict) {
     *verdict = Verdict::Error(e);
     clear_later_result(dumps, draft);
+    if draft.mode == Mode::Exhaustive {
+        draft.stopped_bfs = Some(crate::outcome::StopTotals::Exact(
+            crate::outcome::StoppedBfs {
+                depth: 1,
+                generated: 1,
+                distinct: 0,
+                queue: 0,
+                init: None,
+            },
+        ));
+    }
 }
 
 /// TLC may stop on a `_POSSIBLE` predicate before what the check found, for `why`, so the

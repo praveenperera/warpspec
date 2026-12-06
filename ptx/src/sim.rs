@@ -142,9 +142,20 @@ struct SimSink {
     rng: Reg,
     kept: Reg,
     generated: Reg,
+    stop_gen: Reg,
     code: Reg,
     ovf: Reg,
     pruned: PrunedCodes,
+}
+
+impl SimSink {
+    /// Predicate true while no earlier successor in this step has failed an invariant or
+    /// overflowed
+    fn clear(&self, b: &mut Body) -> Reg {
+        let no_code = b.setp(Cmp::Eq, It::U32, self.code, 0);
+        let no_ovf = b.pnot(self.ovf);
+        b.plogic(PLogic::And, no_code, no_ovf)
+    }
 }
 
 impl Sink for SimSink {
@@ -153,16 +164,24 @@ impl Sink for SimSink {
     }
 
     fn overflow(&self, b: &mut Body) {
-        mov(b, self.ovf, 1);
+        let clear = self.clear(b);
+        let sg = b.selp(It::U32, self.generated, self.stop_gen, clear);
+        mov(b, self.stop_gen, sg);
+        let ovf = b.plogic(PLogic::Or, self.ovf, clear);
+        mov(b, self.ovf, ovf);
     }
 
     fn emit(&self, b: &mut Body, state: Vec<Reg>) {
+        let clear = self.clear(b);
         let c = b
             .call(INVARIANTS_FN, Some(Class::B32), state.clone())
             .expect("a return register");
-        let zero = b.setp(Cmp::Eq, It::U32, self.code, 0);
-        let next = b.selp(It::U32, c, self.code, zero);
+        let hit = b.setp(Cmp::Ne, It::U32, c, 0);
+        let take_inv = b.plogic(PLogic::And, clear, hit);
+        let next = b.selp(It::U32, c, self.code, take_inv);
         mov(b, self.code, next);
+        let sg = b.selp(It::U32, self.generated, self.stop_gen, take_inv);
+        mov(b, self.stop_gen, sg);
         update(b, Op2::Add, It::U32, self.kept, 1);
         let (take, done) = (b.label(), b.label());
         let first = b.setp(Cmp::Eq, It::U32, self.kept, 1);
@@ -180,13 +199,17 @@ impl Sink for SimSink {
     }
 
     fn pruned(&self, b: &mut Body, code: Reg) {
+        let clear = self.clear(b);
         let (truncated, inv) = self.pruned.classify(b, code);
-        let ovf = b.plogic(PLogic::Or, self.ovf, truncated);
+        let take_ovf = b.plogic(PLogic::And, clear, truncated);
+        let ovf = b.plogic(PLogic::Or, self.ovf, take_ovf);
         mov(b, self.ovf, ovf);
-        let c = b.selp(It::U32, code, 0, inv);
-        let zero = b.setp(Cmp::Eq, It::U32, self.code, 0);
-        let next = b.selp(It::U32, c, self.code, zero);
+        let take_inv = b.plogic(PLogic::And, clear, inv);
+        let next = b.selp(It::U32, code, self.code, take_inv);
         mov(b, self.code, next);
+        let hit = b.plogic(PLogic::Or, take_ovf, take_inv);
+        let sg = b.selp(It::U32, self.generated, self.stop_gen, hit);
+        mov(b, self.stop_gen, sg);
     }
 }
 
@@ -211,6 +234,7 @@ fn step_fn(k: &Kernels, data: &mut DataSet) -> R<Function> {
         rng: b.copy(rng),
         kept: b.imm(Class::B32, 0),
         generated: b.imm(Class::B32, 0),
+        stop_gen: b.imm(Class::B32, 0),
         code: b.imm(Class::B32, 0),
         ovf: b.imm(Class::Pred, 0),
         pruned: k.pruned,
@@ -221,12 +245,14 @@ fn step_fn(k: &Kernels, data: &mut DataSet) -> R<Function> {
         Val::S(n) => n,
         _ => return Err("successors returns no count".into()),
     };
-    let gen64 = b.cvt(It::U64, It::U32, sink.generated);
-    let generated = b.op2(Op2::Add, It::U64, generated, gen64);
     let code = sink.code;
+    let inv_failed = b.setp(Cmp::Ne, It::U32, code, 0);
+    let any_fail = b.plogic(PLogic::Or, sink.ovf, inv_failed);
+    let step_gen = b.selp(It::U32, sink.stop_gen, sink.generated, any_fail);
+    let gen64 = b.cvt(It::U64, It::U32, step_gen);
+    let generated = b.op2(Op2::Add, It::U64, generated, gen64);
 
     let err = b.selp(It::U64, ERR_ENCODING, 0, sink.ovf);
-    let inv_failed = b.setp(Cmp::Ne, It::U32, code, 0);
     let e = b.selp(It::U64, ERR_INVARIANT, 0, inv_failed);
     update(b, Op2::Or, It::U64, err, e);
     // a successor that failed to evaluate leaves the expansion unknown, so no successor kept

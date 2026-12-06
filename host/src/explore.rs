@@ -25,7 +25,7 @@ use crate::coverage::Coverage;
 use crate::dump::{DumpWriter, Format};
 use crate::witness::WitnessLog;
 use crate::generated::{
-    Fault, GenArgs, GenSink, OverflowAction, PrunedFail, Raised, Spec, Stage, Stopped, check, first_failure, init_error,
+    Fault, GenArgs, GenSink, NextOverflow, OverflowAction, PrunedFail, Raised, Spec, Stage, Stopped, TraceRebuild, check, first_failure, init_error,
     init_pruned_inv, summary,
 };
 use crate::liveness::{ActionFail, StepTo};
@@ -474,9 +474,14 @@ enum Failure<St> {
     Raised,
 }
 
+/// TLC's `StateVec` growth cap (`TLCGlobals.setBound`), past which `Tool.getState` throws
+/// `Too many possible next states for the last state in the trace.` rebuilding a trace step
+const TLC_TRACE_REBUILD_CAP: u64 = 1_000_000;
+
 /// What TLC meets after its stop as it prints the trace to it: it rebuilds the trace's last
 /// step from the state before it action by action, so it meets a failure of a later
-/// successor of that state again when that is in the stop's own action
+/// successor of that state again when that is in the stop's own action, or hits `StateVec`'s
+/// cap when an action reached rebuilding that step generates more than `1_000_000` copies
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rebuild {
     /// Nothing: TLC prints the whole trace
@@ -488,6 +493,56 @@ enum Rebuild {
     /// A later successor in the stop's own action raised this error TLC raises too: TLC keeps
     /// its verdict, prints the states up to the step's source, then fails with it
     Raised(Raised),
+    /// An action reached rebuilding the step generates more than `TLC_TRACE_REBUILD_CAP`
+    /// copies: TLC keeps its verdict, prints the states before that step, throws
+    /// `Too many possible next states`, and skips postconditions and `-dumpTrace`
+    TooManyNextStates,
+    /// Whether TLC can rebuild the trace's last step cleanly is unknown (e.g., an ABI model
+    /// omitted `overflow_next` after a pruning fault, or pruned copies across multiple actions
+    /// could pass `TLC_TRACE_REBUILD_CAP`)
+    Unknown,
+}
+
+/// Whether TLC hits its `StateVec` cap (`1_000_000` copies in one action) rebuilding the step
+/// from `e` to `stop_slot`
+fn rebuild_cap<St: Copy>(names: &[&str], succs: &[Succ<St>], e: &Expanded, stop_slot: Option<u32>) -> Rebuild {
+    if e.gen_all <= TLC_TRACE_REBUILD_CAP {
+        return Rebuild::Clean;
+    }
+    let reached = |slot: u32| match stop_slot {
+        Some(k) => slot <= k || names.get(slot as usize) == names.get(k as usize),
+        None => true,
+    };
+    let mut by_action: Vec<(&str, u64)> = Vec::new();
+    for s in succs {
+        if !reached(s.slot) {
+            continue;
+        }
+        let name = names.get(s.slot as usize).copied().unwrap_or("");
+        if let Some((_, count)) = by_action.iter_mut().find(|(n, _)| *n == name) {
+            *count = count.saturating_add(u64::from(s.mult));
+        } else {
+            by_action.push((name, u64::from(s.mult)));
+        }
+    }
+    let max_kept = by_action.iter().map(|(_, c)| *c).max().unwrap_or(0);
+    if max_kept > TLC_TRACE_REBUILD_CAP {
+        return Rebuild::TooManyNextStates;
+    }
+    // `Tool.getNextStates(action, s)` runs without constraints, so pruned copies also enter
+    // `StateVec`
+    let non_failed = e.gen_all.saturating_sub(e.failed);
+    if non_failed > TLC_TRACE_REBUILD_CAP {
+        let single_action = names.first().is_some_and(|first| names.iter().all(|n| n == first));
+        if single_action {
+            return Rebuild::TooManyNextStates;
+        }
+        let pruned = non_failed.saturating_sub(e.gen_in);
+        if max_kept.saturating_add(pruned) > TLC_TRACE_REBUILD_CAP {
+            return Rebuild::Unknown;
+        }
+    }
+    Rebuild::Clean
 }
 
 /// Where one-worker TLC stops in a level, which the search places among the successors in
@@ -532,7 +587,7 @@ impl<St> FirstStop<St> {
     fn reported(&self, err: u64, inv: u32) -> (u64, u32) {
         let beside = |s: &Stop<St>| match s.rebuild {
             Rebuild::Encoding => ERR_ENCODING,
-            Rebuild::Clean | Rebuild::Raised(_) => 0,
+            Rebuild::Clean | Rebuild::Raised(_) | Rebuild::TooManyNextStates | Rebuild::Unknown => 0,
         };
         match self {
             Self::Init(code) => (ERR_INVARIANT, *code),
@@ -543,15 +598,17 @@ impl<St> FirstStop<St> {
         }
     }
 
-    /// `e`, the run's stop at this, with the error TLC raises printing its trace
+    /// `e`, the run's stop at this, with why TLC fails (or may fail) printing its trace
     fn with_rebuild(&self, e: Report) -> Report {
-        let raised = match self {
-            Self::Placed(Stop { rebuild: Rebuild::Raised(r), .. }) => *r,
+        let rebuild = match self {
+            Self::Placed(Stop { rebuild: Rebuild::Raised(r), .. }) => TraceRebuild::Raised(*r),
+            Self::Placed(Stop { rebuild: Rebuild::TooManyNextStates, .. }) => TraceRebuild::TooManyNextStates,
+            Self::Placed(Stop { rebuild: Rebuild::Unknown, .. }) => TraceRebuild::Unknown,
             _ => return e,
         };
         match e.downcast::<Stopped>() {
             Ok(mut s) => {
-                s.rebuild = Some(raised);
+                s.rebuild = Some(rebuild);
                 Report::new(s)
             }
             Err(e) => e,
@@ -1172,13 +1229,14 @@ fn search<P: Spec>(
                     if tail && let FirstStop::Placed(stop) = &mut dump.first {
                         // TLC rebuilds the trace's last step action by action using Next alone
                         // (without running CONSTRAINT or ACTION_CONSTRAINT), so only a failing
-                        // build in Stage::Next can be reached during trace reconstruction
+                        // build in Stage::Next can be reached during trace reconstruction; if
+                        // `overflow_next` is absent after a pruning fault, that is unknown
                         let next_failed = P::next_overflow_action(from, PrunedChecks::Checked);
                         match stop.failure {
                             // TLC meets a Next failure again printing the trace to the step,
                             // which the search cannot show
                             Failure::Action { .. } => {
-                                if next_failed.is_some() {
+                                if !matches!(next_failed, NextOverflow::None) {
                                     dump.first = FirstStop::Unplaced;
                                     if let Some(w) = dump.witness.as_mut() {
                                         w.inexact("a successor after the step that fails a [][A]_v conjunct fails to evaluate, and how TLC prints the step's trace is not known")?;
@@ -1193,8 +1251,9 @@ fn search<P: Spec>(
                             Failure::Deadlock | Failure::Invariant(_) => {
                                 let names = P::meta().slot_names;
                                 stop.rebuild = match (stop_slot, next_failed) {
-                                    (_, None) => Rebuild::Clean,
-                                    (Some(k), Some(OverflowAction::Slot { slot, fault, .. })) => {
+                                    (_, NextOverflow::None) => Rebuild::Clean,
+                                    (_, NextOverflow::Unknown) => Rebuild::Unknown,
+                                    (Some(k), NextOverflow::Action(OverflowAction::Slot { slot, fault, .. })) => {
                                         let same = slot <= k || names.get(slot as usize) == names.get(k as usize);
                                         match (same, Raised::of(Some(fault))) {
                                             (false, _) => Rebuild::Clean,
@@ -1207,6 +1266,28 @@ fn search<P: Spec>(
                             }
                             // TLC stops at the error, with the trace to the state it expanded
                             Failure::Raised => {}
+                        }
+                    }
+                    // TLC's trace reconstruction collects every successor of each action up to
+                    // the stop's action into a `StateVec` capped at 1,000,000 copies
+                    if here
+                        && e.gen_all > TLC_TRACE_REBUILD_CAP
+                        && let FirstStop::Placed(stop) = &mut dump.first
+                        && stop.rebuild == Rebuild::Clean
+                        && matches!(stop.failure, Failure::Invariant(_) | Failure::Action { .. })
+                    {
+                        let cap = rebuild_cap(P::meta().slot_names, &chunk.succ[e.first..e.first + e.len], e, stop_slot);
+                        if cap != Rebuild::Clean {
+                            match stop.failure {
+                                Failure::Invariant(_) => stop.rebuild = cap,
+                                Failure::Action { .. } => {
+                                    dump.first = FirstStop::Unplaced;
+                                    if let Some(w) = dump.witness.as_mut() {
+                                        w.inexact("an action rebuilding the step that fails a [][A]_v conjunct passes TLC's trace-rebuild next-state cap")?;
+                                    }
+                                }
+                                Failure::Deadlock | Failure::Raised => {}
+                            }
                         }
                     }
                 }

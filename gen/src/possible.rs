@@ -287,13 +287,15 @@ pub fn count(
 }
 
 /// Whether each predicate holds on each copy of Init's states TLC evaluates it on, all of
-/// which TLC computes before its search. One that fails to evaluate on any of them is TLC's
-/// error there, given when every copy that fails gives the same error, as which copy TLC
-/// computes first is not known
+/// which TLC computes before its search. One that fails to evaluate on every initial state
+/// (with no CONSTRAINT-pruned initial states) is TLC's placed error on the first initial state
+/// (1 generated, 0 distinct, 0 queued); otherwise which initial states TLC computed before it
+/// is not known
 fn init_held(g: &Gen, cfg: &Base, preds: &[Pred]) -> Result<Vec<Vec<Option<bool>>>, Uncounted> {
+    let copies = init_copies(g, cfg)?;
     let mut held = Vec::new();
     let mut failed: Option<Stop> = None;
-    for vals in init_copies(g, cfg)?.kept {
+    for vals in copies.kept {
         let mut s = State {
             assigns: (*vals).clone(),
             vals,
@@ -319,7 +321,10 @@ fn init_held(g: &Gen, cfg: &Base, preds: &[Pred]) -> Result<Vec<Vec<Option<bool>
         }
     }
     match failed {
-        Some(e) => Err(Uncounted::Stops(e)),
+        Some(e) if held.is_empty() && !copies.pruned => Err(Uncounted::Stops(e)),
+        Some(_) => Err(Uncounted::Inexact(
+            "a _POSSIBLE predicate fails to evaluate on an initial state, and which initial states TLC computed before it is not known".into(),
+        )),
         None => Ok(held),
     }
 }

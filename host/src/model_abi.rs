@@ -1618,22 +1618,26 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         decode_with(l, i, |user| unsafe { f(l.ctx, s.as_ptr(), i, &VISITOR, user) })
     }
 
-    fn next_overflow_action(s: &[u64; W], checks: crate::trace::PrunedChecks) -> Option<OverflowAction> {
+    fn next_overflow_action(s: &[u64; W], checks: crate::trace::PrunedChecks) -> crate::generated::NextOverflow {
         let l = model::<W>();
         let Some(next) = l.overflow_next else {
-            return Self::overflow_action(s, checks).filter(|a| !matches!(a, OverflowAction::Slot { stage, .. } if stage.is_pruning()));
+            return match Self::overflow_action(s, checks) {
+                None => crate::generated::NextOverflow::None,
+                Some(OverflowAction::Slot { stage, .. }) if stage.is_pruning() => crate::generated::NextOverflow::Unknown,
+                Some(a) => crate::generated::NextOverflow::Action(a),
+            };
         };
         let mut slot = 0u32;
         // SAFETY: the ABI's overflow_next contract
         let code = unsafe { next(l.ctx, s.as_ptr(), &mut slot) };
         if code == 0 {
-            return None;
+            return crate::generated::NextOverflow::None;
         }
         if slot as usize >= l.meta.slot_names.len() {
             fault(l, format_args!("overflow_next named slot {slot} of {}", l.meta.slot_names.len()));
         }
         let fault = Fault::from_code(code).unwrap_or(Fault::Overflow);
-        Some(OverflowAction::Slot { slot, fault, site: None, stage: crate::generated::Stage::Next })
+        crate::generated::NextOverflow::Action(OverflowAction::Slot { slot, fault, site: None, stage: crate::generated::Stage::Next })
     }
 
     fn overflow_action(s: &[u64; W], checks: crate::trace::PrunedChecks) -> Option<OverflowAction> {
@@ -1953,12 +1957,12 @@ mod tests {
         unsafe extern "C" fn overflow_next(_: *mut c_void, s: *const u64, slot_out: *mut u32) -> u32 {
             enter();
             match P::next_overflow_action(&Self::state(s), crate::trace::PrunedChecks::Checked) {
-                Some(OverflowAction::Slot { slot, fault, .. }) => {
+                crate::generated::NextOverflow::Action(OverflowAction::Slot { slot, fault, .. }) => {
                     // SAFETY: the ABI's overflow_next contract passes a writable slot_out
                     unsafe { *slot_out = slot };
                     fault.code()
                 }
-                Some(OverflowAction::Unnamed) | None => 0,
+                _ => 0,
             }
         }
 
@@ -2597,5 +2601,112 @@ mod tests {
             D::fingerprint(&[0]);
         });
         assert!(msg.contains("past the 1 words this driver runs"), "{msg}");
+    }
+
+    /// An ABI v12 model that emits a kept invariant failure followed by a pruning fault and a
+    /// Next Assert: with `overflow_next` present, `explore::run` records
+    /// `TraceRebuild::Raised(Raised::Assert)`; with `overflow_next` omitted, `explore::run`
+    /// records `TraceRebuild::Unknown` rather than claiming a clean trace rebuild
+    #[test]
+    fn v12_absent_overflow_next_marks_trace_rebuild_unknown() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
+        unsafe extern "C" fn init(_: *mut c_void, emit: EmitState, user: *mut c_void) -> u32 {
+            let x = 0u64;
+            unsafe { emit(user, &x) };
+            0
+        }
+        unsafe extern "C" fn successors(_: *mut c_void, _: *const u64, emit: EmitSuccessor, user: *mut c_void) -> u32 {
+            let one = 1u64;
+            unsafe {
+                emit(user, SUCC_KEPT, &one);
+                emit(user, SUCC_OVERFLOW, std::ptr::null());
+                emit(user, SUCC_OVERFLOW, std::ptr::null());
+            }
+            0
+        }
+        unsafe extern "C" fn traced(_: *mut c_void, _: *const u64, emit: EmitTraced, user: *mut c_void) -> u32 {
+            let one = 1u64;
+            unsafe { emit(user, 0, &one) };
+            0
+        }
+        unsafe extern "C" fn invariant(_: *mut c_void, s: *const u64) -> u32 {
+            u32::from(unsafe { *s } == 1)
+        }
+        unsafe extern "C" fn decode(_: *mut c_void, s: *const u64, _: usize, v: *const ValueVisitor, user: *mut c_void) -> u32 {
+            unsafe { ((*v).int)(user, *s as i64) };
+            0
+        }
+        unsafe extern "C" fn decode_overflow(_: *mut c_void, _: *const u64, _: usize, v: *const ValueVisitor, user: *mut c_void) -> u32 {
+            unsafe { ((*v).int)(user, 2) };
+            0
+        }
+        unsafe extern "C" fn overflow_slot(_: *mut c_void, _: *const u64) -> u32 {
+            2
+        }
+        unsafe extern "C" fn overflow_fault(_: *mut c_void, _: *const u64) -> u32 {
+            crate::generated::FAULT_CONSTRAINT | 3
+        }
+        unsafe extern "C" fn overflow_next(_: *mut c_void, _: *const u64, out: *mut u32) -> u32 {
+            unsafe { *out = 2 };
+            3
+        }
+
+        let vars = [StrRef::from_str("x")];
+        let slots = [StrRef::from_str("Next"), StrRef::from_str("Next"), StrRef::from_str("Next")];
+        let invs = [StrRef::from_str("Inv")];
+        let meta = ModelAbiMeta {
+            words: 1,
+            name: StrRef::from_str("Rebuild"),
+            check_deadlock: true,
+            has_symmetry: false,
+            has_view: false,
+            init_generated: 1,
+            var_names: vars.as_ptr(),
+            n_vars: vars.len(),
+            slot_names: slots.as_ptr(),
+            n_slots: slots.len(),
+            invariant_names: invs.as_ptr(),
+            n_invariants: invs.len(),
+            liveness: std::ptr::null(),
+        };
+        let run_case = |with_next: bool| {
+            let vt = ModelVTable {
+                abi_version: ABI_VERSION,
+                ctx: std::ptr::null_mut(),
+                meta: &meta,
+                init: Some(init),
+                successors: Some(successors),
+                traced_successors: Some(traced),
+                invariants_hold: Some(invariant),
+                decode_var: Some(decode),
+                fingerprint: None,
+                canonicalize: None,
+                live_state: None,
+                live_step: None,
+                overflow_slot: Some(overflow_slot),
+                runtime: std::ptr::null(),
+                pruned: std::ptr::null(),
+                invariant_failed: None,
+                intern: std::ptr::null(),
+                overflow_fault: Some(overflow_fault),
+                action_fault: None,
+                init_error: StrRef::from_str(""),
+                successors_batch: None,
+                overflow_site: None,
+                live_tableau: None,
+                decode_overflow_var: Some(decode_overflow),
+                overflow_next: with_next.then_some(overflow_next),
+            };
+            unsafe { install(&vt, None, ModelCode::Library(0)) }.unwrap();
+            let diag = crate::explore::DiagArgs { coverage: true, ..Default::default() };
+            let err = crate::explore::run::<DynamicSpec<1>>(&args(None, true), 1, &diag, &|| crate::liveness::LiveSpill::auto(None))
+                .expect_err("must stop on invariant Inv");
+            let stopped = err.downcast::<crate::generated::Stopped>().expect("Stopped error");
+            stopped.rebuild
+        };
+
+        assert_eq!(run_case(true), Some(crate::generated::TraceRebuild::Raised(crate::generated::Raised::Assert)));
+        assert_eq!(run_case(false), Some(crate::generated::TraceRebuild::Unknown));
     }
 }

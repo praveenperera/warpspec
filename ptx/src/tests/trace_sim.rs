@@ -586,39 +586,51 @@ fn interp_walk(
     while e.steps < depth {
         let mut rec = Rec::default();
         let n = interp_call(it, "successors", &s, Some(&mut rec)).expect("no panic");
-        e.generated += rec.generated;
         let (mut code, mut kept, mut pick) = (0, 0u64, None);
-        let mut ovf = rec.overflow;
-        let mut next_pruned = 0;
-        for (j, t) in rec.emitted.iter().enumerate() {
-            while next_pruned < rec.pruned_at.len() && rec.pruned_at[next_pruned].0 <= j {
-                let c = rec.pruned_at[next_pruned].1;
-                if trunc != 0 && c == trunc {
-                    ovf = true;
-                } else if c & prop == 0 && code == 0 && c != 0 {
-                    code = c;
+        let mut ovf = false;
+        let mut stop_gen = 0u64;
+        for &ev in &rec.events {
+            match ev {
+                RecEvent::Overflow { at_gen } => {
+                    if !ovf && code == 0 {
+                        ovf = true;
+                        stop_gen = at_gen;
+                    }
                 }
-                next_pruned += 1;
-            }
-            if code == 0 {
-                let c =
-                    scalar(&interp_call(it, "invariants_hold", t, None).expect("no panic")) as u32;
-                if c != 0 {
-                    code = c;
+                RecEvent::Pruned { code: c, at_gen } => {
+                    if !ovf && code == 0 {
+                        if trunc != 0 && c == trunc {
+                            ovf = true;
+                            stop_gen = at_gen;
+                        } else if c & prop == 0 && c != 0 {
+                            code = c;
+                            stop_gen = at_gen;
+                        }
+                    }
                 }
-            }
-            kept += 1;
-            if kept == 1 || below(&mut rng, kept) == 0 {
-                pick = Some(t.clone());
+                RecEvent::Emit { idx, at_gen } => {
+                    let t = &rec.emitted[idx];
+                    if !ovf && code == 0 {
+                        let c =
+                            scalar(&interp_call(it, "invariants_hold", t, None).expect("no panic"))
+                                as u32;
+                        if c != 0 {
+                            code = c;
+                            stop_gen = at_gen;
+                        }
+                    }
+                    kept += 1;
+                    if kept == 1 || below(&mut rng, kept) == 0 {
+                        pick = Some(t.clone());
+                    }
+                }
             }
         }
-        for &(_, c) in &rec.pruned_at[next_pruned..] {
-            if trunc != 0 && c == trunc {
-                ovf = true;
-            } else if c & prop == 0 && code == 0 && c != 0 {
-                code = c;
-            }
-        }
+        e.generated += if ovf || code != 0 {
+            stop_gen
+        } else {
+            rec.generated
+        };
         let mut err = 0;
         if ovf {
             err |= ERR_ENCODING as u32;

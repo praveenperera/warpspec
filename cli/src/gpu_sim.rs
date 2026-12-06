@@ -178,18 +178,35 @@ pub fn oxide_blocker() -> Blocker {
     .about(SubjectKind::Env, "WARPSPEC_CUDA_BACKEND")
 }
 
+/// Result of checking Init's kept and pruned initial states before any walk
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitCheck {
+    /// Every initial state passed the invariants
+    Clear,
+    /// Unambiguously the first failing initial state
+    Failed(Ended),
+    /// Both a kept initial state and one the CONSTRAINT prunes failed an invariant, so which
+    /// TLC checks first is not known
+    Ambiguous,
+}
+
+/// The runner stop message when both a kept and a pruned initial state fail an invariant
+pub const AMBIGUOUS_INIT_ORDER: &str = "both a kept initial state and one the CONSTRAINT prunes fail an invariant, and which of them TLC checks first is not known";
+
 /// Init's first state with a nonzero invariant code, `codes` holding each kept one's, which
-/// fails the run before any walk, as TLC checks initial states in order; a state the
-/// CONSTRAINT prunes counts too, after the kept ones, as the CPU runner checks them
-/// (host/src/simulate.rs)
-pub fn init_failure(codes: &[u32], meta: &ModelMeta) -> Option<Ended> {
-    if let Some((i, &code)) = codes.iter().enumerate().find(|&(_, &c)| c != 0) {
-        return Some(Ended::Init {
+/// fails the run before any walk, as TLC checks initial states in order; kept and pruned
+/// initial states are stored separately, so when both fail their relative order is unknown
+/// (matching host/src/simulate.rs)
+pub fn init_failure(codes: &[u32], meta: &ModelMeta) -> InitCheck {
+    let kept = codes
+        .iter()
+        .enumerate()
+        .find(|&(_, &c)| c != 0)
+        .map(|(i, &code)| Ended::Init {
             at: InitAt::Kept(i),
             code,
         });
-    }
-    meta.pruned.codes().into_iter().find_map(|p| {
+    let pruned = meta.pruned.codes().into_iter().find_map(|p| {
         p.init
             .iter()
             .enumerate()
@@ -201,7 +218,12 @@ pub fn init_failure(codes: &[u32], meta: &ModelMeta) -> Option<Ended> {
                 }),
                 PrunedFail::Property | PrunedFail::Truncated => None,
             })
-    })
+    });
+    match (kept, pruned) {
+        (Some(_), Some(_)) => InitCheck::Ambiguous,
+        (Some(e), None) | (None, Some(e)) => InitCheck::Failed(e),
+        (None, None) => InitCheck::Clear,
+    }
 }
 
 /// A finished GPU simulation in the runner's output formats
@@ -350,16 +372,17 @@ mod tests {
     #[test]
     fn init_failure_is_the_first_failing_state() {
         let m = meta();
-        assert_eq!(init_failure(&[0, 0], &m), None);
+        assert_eq!(init_failure(&[0, 0], &m), InitCheck::Clear);
         assert_eq!(
             init_failure(&[0, 2, 1, 1], &m),
-            Some(Ended::Init {
+            InitCheck::Failed(Ended::Init {
                 at: InitAt::Kept(1),
                 code: 2
             })
         );
-        // a pruned initial state fails too, after kept ones; a property's code and a sequence
-        // cut short are no invariant's
+        // a pruned initial state fails too when no kept initial state fails; a property's code
+        // and a sequence cut short are no invariant's; when both kept and pruned fail, the
+        // order TLC checks them in is unknown
         let pruned = |init: Vec<u32>| ModelMeta {
             pruned: warpspec_lir::meta::Pruned::Checked(warpspec_lir::meta::PrunedCodes {
                 init,
@@ -372,21 +395,19 @@ mod tests {
         let m = pruned(vec![1 << 28 | 1, 1 << 27, 2]);
         assert_eq!(
             init_failure(&[0, 0], &m),
-            Some(Ended::Init {
+            InitCheck::Failed(Ended::Init {
                 at: InitAt::Pruned(2),
                 code: 2
             })
         );
-        assert_eq!(
-            init_failure(&[0, 2], &m),
-            Some(Ended::Init {
-                at: InitAt::Kept(1),
-                code: 2
-            })
-        );
+        assert_eq!(init_failure(&[0, 2], &m), InitCheck::Ambiguous);
         assert_eq!(
             init_failure(&[0, 2], &pruned(vec![0, 1])),
-            Some(Ended::Init {
+            InitCheck::Ambiguous
+        );
+        assert_eq!(
+            init_failure(&[0, 2], &pruned(vec![1 << 28 | 1, 1 << 27])),
+            InitCheck::Failed(Ended::Init {
                 at: InitAt::Kept(1),
                 code: 2
             })

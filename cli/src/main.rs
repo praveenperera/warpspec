@@ -951,7 +951,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             )
         }),
         replay: args.replay,
-        seed: None,
+        seed: args.seed,
         threads: args.threads,
         slots: args.slots,
         compact: args.compact,
@@ -1195,11 +1195,12 @@ mod tests {
             };
             Ok::<_, clap::Error>(check_options(*args, CpuBackendChoice::Auto))
         };
-        // TLC's four workers each walk a quarter of the behaviors
-        let sim = opts(&["--simulate", "--seed", "5", "--threads", "4"])
-            .expect("the arguments parse")
-            .simulate
-            .expect("a simulation");
+        // TLC's four workers each walk a quarter of the behaviors, and an explicit --seed
+        // keeps its provenance on opts.seed
+        let given =
+            opts(&["--simulate", "--seed", "5", "--threads", "4"]).expect("the arguments parse");
+        assert_eq!(given.seed, Some(5));
+        let sim = given.simulate.expect("a simulation");
         assert_eq!(
             sim,
             runner::Simulate {
@@ -1211,6 +1212,7 @@ mod tests {
         );
         // no TLC run walks 10,000 behaviors on three workers
         let odd = opts(&["--simulate", "--threads", "3"]).expect("the arguments parse");
+        assert_eq!(odd.seed, None);
         assert_eq!(
             odd.simulate.map(|s| (s.traces, s.num)),
             Some((10_000, None))

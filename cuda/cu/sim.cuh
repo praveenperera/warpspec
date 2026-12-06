@@ -85,28 +85,39 @@ struct WsSimSink {
     ws_u64 rng;
     ws_u32 kept;
     ws_u32 gen;
+    ws_u32 stop_gen;
     ws_u32 code;
     bool ovf;
 
     WS_FN void generated() { gen += 1; }
 
-    WS_FN void overflow() { ovf = true; }
+    WS_FN void overflow() {
+        if (!ovf && code == 0) {
+            ovf = true;
+            stop_gen = gen;
+        }
+    }
 
     // TLC's simulator checks the successors the CONSTRAINT prunes too, in generation order; a
     // sequence cut short there holds no value to check, which stops the walk as an overflow
     WS_FN void pruned(ws_u32 c) {
-        if (PRUNED_TRUNCATED != 0u && c == PRUNED_TRUNCATED) {
-            ovf = true;
-        } else if ((c & PRUNED_PROPERTY) == 0u && code == 0 && c != 0) {
-            code = c;
+        if (!ovf && code == 0) {
+            if (PRUNED_TRUNCATED != 0u && c == PRUNED_TRUNCATED) {
+                ovf = true;
+                stop_gen = gen;
+            } else if ((c & PRUNED_PROPERTY) == 0u && c != 0) {
+                code = c;
+                stop_gen = gen;
+            }
         }
     }
 
     WS_FN void emit(const State& t) {
-        if (code == 0) {
+        if (!ovf && code == 0) {
             ws_u32 c = invariants_hold(t);
             if (c != 0) {
                 code = c;
+                stop_gen = gen;
             }
         }
         kept += 1;
@@ -122,12 +133,13 @@ WS_FN ws_u32 ws_sim_step(State& s, WsWalk& w, bool deadlock) {
     k.rng = w.rng;
     k.kept = 0;
     k.gen = 0;
+    k.stop_gen = 0;
     k.code = 0;
     k.ovf = false;
     ws_u32 n = successors(s, k);
     w.rng = k.rng;
-    w.generated += (ws_u64)k.gen;
     ws_u32 code = k.code;
+    w.generated += (ws_u64)((k.ovf || code != 0) ? k.stop_gen : k.gen);
     ws_u32 err = 0;
     if (k.ovf) {
         err |= WS_SIM_ERR_ENCODING;

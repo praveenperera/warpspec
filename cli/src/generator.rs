@@ -141,11 +141,11 @@ pub enum RunSeed {
     /// constants is one TLC's random seed could give
     #[default]
     Random,
-    /// warpspec picked it for a run whose seed TLC would pick, or `warpspec check --seed`
-    /// gave its own: it is reported, and a draw on constants comes from it
+    /// warpspec picked it for a run whose seed TLC would pick: it is reported, and a draw on
+    /// constants comes from it
     Picked(u64),
-    /// `warpspec tlc -seed N` gave TLC's: it is reported, but a draw on constants is refused,
-    /// as TLC draws from its own Java sequence for it
+    /// An explicit `-seed N` or `--seed N` on the command line: it is reported, but a draw on
+    /// constants is refused, as TLC draws from its own Java sequence for it
     Given(u64),
 }
 

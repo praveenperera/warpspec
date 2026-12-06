@@ -317,6 +317,28 @@ impl Raised {
     }
 }
 
+/// Why TLC fails (or may fail) rebuilding the counterexample trace's last step
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceRebuild {
+    /// A later successor in the stop's action raises an error TLC raises too
+    Raised(Raised),
+    /// An action reached rebuilding the trace's last step passes TLC's `StateVec` cap
+    TooManyNextStates,
+    /// Whether TLC can rebuild the trace's last step cleanly is not known
+    Unknown,
+}
+
+impl TraceRebuild {
+    /// Parses the runner's `trace_rebuild` JSON string
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "too_many_next_states" => Some(Self::TooManyNextStates),
+            "unknown" => Some(Self::Unknown),
+            other => Raised::parse(other).map(Self::Raised),
+        }
+    }
+}
+
 /// Where an encoding overflow happened
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverflowSite {
@@ -921,9 +943,8 @@ pub struct RunnerOutcome {
     pub stopped_bfs: Option<StopTotals>,
     /// What Print and PrintT printed as the search ran, one line each
     pub prints: Vec<String>,
-    /// The error TLC raises rebuilding the trace's last step, after the states before it,
-    /// which the labeled search found in that step's own action
-    pub trace_rebuild: Option<Raised>,
+    /// Why TLC fails (or may fail) rebuilding the trace's last step, after the states before it
+    pub trace_rebuild: Option<TraceRebuild>,
 }
 
 /// TLC's totals where a failure stopped a breadth-first search, as the runner gives them
@@ -1189,7 +1210,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
     let trace_rebuild = raw
         .as_ref()
         .and_then(|v| v["trace_rebuild"].as_str())
-        .and_then(Raised::parse);
+        .and_then(TraceRebuild::parse);
     RunnerOutcome {
         verdict,
         raw,

@@ -7,9 +7,8 @@
 use crate::support::{BACKENDS, tlc, write_spec};
 
 /// TLC (2026.12.05) under `-simulate num=1 -depth 3`: x = 1 breaks Inv before C or A raise
-/// their Assert (exit 12); with an invariant that holds the Assert is an unexpected exception
-/// (exit 255). With no invariant TLC meets the Assert first too, which warpspec reports as its
-/// search does (exit 14), its known difference from TLC's 255
+/// their Assert (exit 12); with an invariant that holds or with no invariant the Assert is an
+/// unexpected exception (exit 255)
 const SPEC: &str = "---- MODULE SimOrder ----
 EXTENDS Naturals, TLC
 VARIABLE x
@@ -72,9 +71,10 @@ fn a_simulated_constraint_error_is_refused() {
                 b,
                 &["-simulate", "num=1", "-depth", "3", "-seed", "1", name],
             );
-            assert_eq!(code, Some(14), "{name} {b}: {text}");
+            assert_eq!(code, Some(255), "{name} {b}: {text}");
             assert!(
-                text.contains("The first argument of Assert evaluated to FALSE")
+                text.contains("TLC threw an unexpected exception.")
+                    && text.contains("The first argument of Assert evaluated to FALSE")
                     && text.contains("The behavior up to this point is")
                     && !text.contains("cannot answer as TLC does"),
                 "{name} {b}: {text}"
