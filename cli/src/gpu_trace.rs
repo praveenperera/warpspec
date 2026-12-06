@@ -90,6 +90,7 @@ pub fn failure(meta: &ModelMeta, verdict: &Verdict, stop: &KernelStop) -> Option
         | Verdict::Error(
             EvalError::Invariant(_)
             | EvalError::InitInvariant(_)
+            | EvalError::SimInitInvariant(_)
             | EvalError::EncodingOverflow(OverflowSite::Invariant(_)),
         ) => invariant(meta, stop.inv),
         Verdict::Deadlock => Some(Failure::Deadlock),

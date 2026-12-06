@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::fairstep::{At, Desc, Flags, LiveModel, Need, PrunedCodes, Rec, Sweep, Tally, ctl};
 use crate::generated::{
-    Fault, GenSink, LiveCheck, PrunedFail, Spec, check, first_failure, init_pruned_inv, mask_deadlock, summary,
+    Fault, GenSink, LiveCheck, PrunedFail, Spec, check, mask_deadlock, summary,
 };
 use crate::trace::PrunedChecks;
 use crate::{ERR_ENCODING, Totals};
@@ -512,6 +512,7 @@ pub fn run<P: Spec, D: Dev>(
     mode: &str,
     caps: &LiveCaps,
     slots: u64,
+    decode: bool,
     deadlock: bool,
     device: Value,
 ) -> Result<Value> {
@@ -520,26 +521,13 @@ pub fn run<P: Spec, D: Dev>(
     let init = P::init();
     // Init's pruned states are the host's to check, as the recording's successors are its own
     let checks = dev.pruned_checks();
-    let init_pruned = match checks {
-        PrunedChecks::Checked => P::meta().init_pruned,
-        PrunedChecks::Unchecked => &[],
-    };
     dev.seed()?;
     let c = dev.ctl()?;
     check_room(c[ctl::ERR], caps, slots)?;
     tot.gen_in = init.len() as u64;
     tot.gen_all = P::meta().init_generated;
-    // an invariant's failure comes before an atom's, as TLC checks invariants first, on the
-    // initial states CONSTRAINT prunes too
-    let pruned = if init_pruned.is_empty() { 0 } else { init_pruned_inv::<P>() };
-    let err = if pruned != 0 { c[ctl::ERR] | crate::fairstep::ERR_INVARIANT } else { c[ctl::ERR] };
-    check::<P>(mask_deadlock(err, deadlock), first_failure(inv_code(c[ctl::INV]), pruned))?;
-    let (pred_err, atom_err) = match c[ctl::STATE_ERR] {
-        ctl::NONE => (0, 0),
-        _ => crate::liveness::init_atom_errors::<P>(firsts::<P>(0, checks).state),
-    };
-    atom_error::<P>(0, pred_err, true)?;
-    tot.distinct = c[ctl::STATES];
+    tot.init = c[ctl::STATES];
+    tot.distinct = tot.init;
     let report = |tot: &Totals, status: Value, edges: u64, live: Option<(f64, f64, u64, Value)>| {
         let mut extra = json!({"device": device, "liveness": {"engine": "coloring", "states": tot.distinct, "edges": edges, "checks": P::meta().live.checks.len(), "fairness": P::meta().live.fair.len()}});
         if let Some((search_s, check_s, nodes, steps)) = live {
@@ -555,29 +543,28 @@ pub fn run<P: Spec, D: Dev>(
         out
     };
 
-    // TLC checks a property's state-predicate conjuncts on the initial states, in their
-    // order, before it explores any; the host has them, so it checks them here
-    let mut seen = HashSet::new();
-    let mut bits = vec![0u64; words(P::meta().live.state_atoms)];
-    for s in init {
-        if !seen.insert(P::fingerprint(s)) {
-            continue;
-        }
-        bits.fill(0);
-        P::live_state(s, true, &mut bits);
-        if let Some(&(name, _)) = P::meta().live.init
-            .iter()
-            .find(|&&(_, a)| bits[a as usize / 64] >> (a % 64) & 1 == 0)
-        {
-            return Ok(report(&tot, violation("initial", name), 0, None));
-        }
+    // TLC checks each initial state as Init generates it, kept or pruned, its invariants and
+    // then each PROPERTY's state-predicate conjuncts, and stops at the first that fails or
+    // fails to evaluate; the host has them, so it checks them here
+    let end = crate::init_order::live_init::<P>(checks, crate::init_order::Candidates::Distinct);
+    let mut text = None;
+    let out = crate::liveness::init_end::<P>(end, decode.then_some(&mut text), |cut, status| {
+        // the counts TLC has when it stops inside Init, not all of Init's
+        let at_stop = Totals { gen_all: cut.generated, distinct: cut.distinct, depth: 1, ..Totals::default() };
+        report(&at_stop, status, 0, None)
+    })?;
+    if let Some(text) = text {
+        eprint!("{text}");
     }
-    for &code in init_pruned {
-        if let PrunedFail::Property { k, .. } = PrunedFail::parse::<P>(code) {
-            // the generator refuses a conjunct that is not a constant boolean here, so this one is false
-            return Ok(report(&tot, violation("initial", P::meta().live.init[k].0), 0, None));
-        }
+    if let Some(out) = out {
+        return Ok(out);
     }
+    // Init's walk found no failure, which the device's checks of the kept states agree with
+    check::<P>(mask_deadlock(c[ctl::ERR], deadlock), inv_code(c[ctl::INV]))?;
+    let atom_err = match c[ctl::STATE_ERR] {
+        ctl::NONE => 0,
+        _ => crate::liveness::init_atom_errors::<P>(firsts::<P>(0, checks).state).1,
+    };
     // where TLC stops computing the initial states, once their invariants and properties are
     // checked, before it evaluates any other atom on them
     crate::generated::init_error::<P>()?;
@@ -1308,6 +1295,7 @@ pub fn cpu<P: Spec>(
     threads: usize,
     slots: u64,
     caps: &LiveCaps,
+    decode: bool,
     deadlock: bool,
 ) -> Result<Value> {
     let mut dev = CpuDev::<P>::new(threads, inline, slots, caps)?;
@@ -1316,6 +1304,7 @@ pub fn cpu<P: Spec>(
         "cpu-coloring-liveness",
         caps,
         slots,
+        decode,
         deadlock,
         json!("cpu"),
     )
@@ -1335,7 +1324,7 @@ pub fn cross<P: Spec>(
 ) -> Result<Value> {
     // the coloring pass refuses a SYMMETRY with temporal PROPERTIES, so the mode is moot
     let a = crate::liveness::run::<P>(inline, threads, decode, deadlock, live, Default::default());
-    let b = cpu::<P>(inline, threads, slots, caps, deadlock);
+    let b = cpu::<P>(inline, threads, slots, caps, false, deadlock);
     const SAME: [&str; 8] = [
         "status",
         "kind",
@@ -1749,7 +1738,7 @@ pub mod gpu {
 
     /// `gen-gpu-bfs --liveness-engine coloring`; `generated::gpu_liveness` has refused the
     /// arguments it cannot run
-    pub fn run<P: Spec>(ptx: Ptx, slots: u64, caps: &LiveCaps, deadlock: bool) -> Result<Value> {
+    pub fn run<P: Spec>(ptx: Ptx, slots: u64, caps: &LiveCaps, decode: bool, deadlock: bool) -> Result<Value> {
         let t_setup = Instant::now();
         let ctx = CudaContext::new(0)?;
         let mut dev = GpuDev::<P>::new(&ctx, ptx, slots, caps)?;
@@ -1760,6 +1749,7 @@ pub mod gpu {
             "gpu-coloring-liveness",
             caps,
             slots,
+            decode,
             deadlock,
             json!(ctx.name()?),
         )?;
@@ -1775,13 +1765,29 @@ mod tests {
         live_action_order, live_counter, live_counter_action, live_counter_init,
         live_unfair, live_ewd998_atd, live_review_enabled, live_review_mixed, live_strong,
         live_strong_only, live_term, live_eachdone, live_weak, pruned_seq_guard_elem,
-        pruned_seq_guard_fold, pruned_seq_guard_fork, pruned_seq_prop,
+        pruned_seq_guard_fold, pruned_seq_guard_fork, pruned_seq_prop, init_prop_error,
+        init_prop_error_pruned,
     };
+    use crate::init_order::{Cutoff, PropertyError};
 
     const CAPS: LiveCaps = LiveCaps {
         live_states: 1 << 16,
         live_edges: 1 << 20,
     };
+
+    /// The coloring pass stops inside Init on P's division by zero at x = 1 with what TLC
+    /// (2026.12.01, -workers 1) counted there: 2 generated and 2 distinct when x = 1 is kept,
+    /// 2 generated and 1 distinct when the CONSTRAINT prunes it
+    #[test]
+    fn an_initial_predicate_error_keeps_init_cutoff() {
+        fn stop<P: Spec>() -> (&'static str, Cutoff) {
+            let e = cpu::<P>(false, 1, 1 << 16, &CAPS, false, P::meta().check_deadlock).unwrap_err();
+            let p = e.downcast_ref::<PropertyError>().unwrap_or_else(|| panic!("an initial predicate's error: {e}"));
+            (p.atom, p.cutoff)
+        }
+        assert_eq!(stop::<init_prop_error::Params>(), ("P: initial predicate", Cutoff { generated: 2, distinct: 2 }));
+        assert_eq!(stop::<init_prop_error_pruned::Params>(), ("P: initial predicate", Cutoff { generated: 2, distinct: 1 }));
+    }
 
     /// Runs both passes through `cross` and returns the agreed status, property and counts
     fn agree<P: Spec>(threads: usize) -> (String, Option<String>, u64, u64) {
@@ -1824,6 +1830,21 @@ mod tests {
             agree::<live_counter_init::Params>(1),
             failed("property_violated", "StartsHigh", 1, 1)
         );
+        // coloring renders the initial-property counterexample trace when decode is enabled
+        let v = cpu::<live_counter_init::Params>(
+            false,
+            1,
+            1 << 16,
+            &CAPS,
+            true,
+            live_counter_init::Params::meta().check_deadlock,
+        )
+        .unwrap();
+        assert_eq!(v["status"], json!("property_violated"));
+        assert_eq!(v["kind"], json!("initial"));
+        assert_eq!(v["property"], json!("StartsHigh"));
+        assert_eq!(v["trace"][0]["action"], json!("Initial predicate"));
+        assert_eq!(v["trace"][0]["vars"]["x"], json!(0));
         // strong fairness holds only once the toggling cycle is pruned
         assert_eq!(agree::<live_strong::Params>(1), ok(3, 4));
         assert_eq!(
@@ -1985,7 +2006,7 @@ mod tests {
     /// that holds the graph
     fn lasso_of<P: Spec>() -> (CpuDev<P>, Tableau, Lasso) {
         let mut dev = CpuDev::<P>::new(1, false, 1 << 16, &CAPS).unwrap();
-        let v = run::<P, _>(&mut dev, "test", &CAPS, 1 << 16, true, json!("cpu")).unwrap();
+        let v = run::<P, _>(&mut dev, "test", &CAPS, 1 << 16, false, true, json!("cpu")).unwrap();
         assert_eq!(v["status"], json!("liveness_violated"));
         let t = Tableau::of(&P::meta().live.checks[0]);
         let (n, m, ni) = (dev.d.n_states, dev.d.n_edges, dev.d.n_init);
