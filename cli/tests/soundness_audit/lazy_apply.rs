@@ -706,3 +706,185 @@ fn a_use_before_the_fingerprint_of_a_store_is_refused() {
         }
     }
 }
+
+/// Short-circuiting comparisons, membership, subset tests, and `Print`/`PrintT` leave a
+/// nested or returned cached `FcnLambdaValue` unnormalized when TLC never compares it:
+/// - `<<f>> # <<f, 0>>` (differing tuple length) and `<<0, f>> # <<1, f>>` (earlier mismatch)
+/// - `[a |-> f] # [b |-> f]` (differing fields) and `[a |-> 0, b |-> f] # [a |-> 1, b |-> f]`
+/// - `0 \in {0, f}` (first literal member matches)
+/// - `{} \subseteq {f}` (empty left set) and `{0} \subseteq {0, f}` (first member matches)
+/// - `[i \in {0} |-> f] # [i \in {1} |-> f]` (differing outer domains)
+/// - `Print(TRUE, f)[{}] = 0` and `PrintT(f)` (`toString` does not normalize `f`)
+///
+/// TLC 2.19 exits 76 on all of these when `[f EXCEPT ![m] = 1][{}] = 0` follows, whereas a
+/// 2+-element set `{f, f}` normalized by `PrintT({f, f})` or `\E x \in {f, f} : TRUE`
+/// normalizes `f` and exits 0 (2 distinct, 2 generated, depth 2)
+#[test]
+fn short_circuit_ops_and_print_keep_unreached_functions_lazy() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    let module = |name: &str, first: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC, FiniteSets\nCONSTANT m\nVARIABLE v\nInit == v = 0\nNext == v = 0 /\\ v' = 1\nInv == IF v = 0 THEN TRUE ELSE\n  LET f == [i \\in SUBSET {{1}} |-> 0]\n  IN ({first}) /\\ [f EXCEPT ![m] = 1][{{}}] = 0\n====\n"
+        )
+    };
+    let stay_lazy = [
+        ("TupleLengthNorm", r"<<f>> # <<f, 0>>"),
+        ("TupleFirstDiffNorm", r"<<0, f>> # <<1, f>>"),
+        ("RecordFieldsNorm", r"[a |-> f] # [b |-> f]"),
+        (
+            "RecordFirstDiffNorm",
+            r"[a |-> 0, b |-> f] # [a |-> 1, b |-> f]",
+        ),
+        ("ShortMemberNorm", r"0 \in {0, f}"),
+        ("SubsetEmptyNorm", r"{} \subseteq {f}"),
+        ("SubsetFirstHitNorm", r"{0} \subseteq {0, f}"),
+        ("FuncDomainNorm", r"[i \in {0} |-> f] # [i \in {1} |-> f]"),
+        ("PrintReturn", r"Print(TRUE, f)[{}] = 0"),
+        ("PrintTArgLazy", r"PrintT(f)"),
+    ];
+    for (name, first) in stay_lazy {
+        check_all_modes(
+            dir.path(),
+            name,
+            &module(name, first),
+            cfg,
+            |at, code, v| {
+                assert_eq!(code, Some(76), "{at}: {v}");
+                assert_eq!(v["result"], "error", "{at}: {v}");
+                assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+                assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+                let trace = v["trace"].as_array().expect("trace");
+                assert_eq!(trace.len(), 2, "{at}: {v}");
+                assert_eq!(trace[0]["tla"]["v"], json!("0"), "{at}: {v}");
+                assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
+            },
+        );
+    }
+    // duplicate 2-element set literals `{f, f}` still trigger `SetEnumValue.normalize` in TLC
+    for (name, first) in [
+        ("DupSetEqNorm", r"{f, f} # {}"),
+        ("DupSetQuantNorm", r"\E x \in {f, f} : TRUE"),
+        ("DupSetPrintTNorm", r"PrintT({f, f})"),
+    ] {
+        check_all_modes(
+            dir.path(),
+            name,
+            &module(name, first),
+            cfg,
+            |at, code, v| {
+                assert_eq!(code, Some(0), "{at}: {v}");
+                assert_eq!(v["result"], "ok", "{at}: {v}");
+                assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
+            },
+        );
+    }
+}
+
+/// Projecting or overwriting a container drops cached functions held only in discarded
+/// fields/slots/elements so storing the result does not mark them normalized, while a
+/// `VIEW` that directly contains a cached function normalizes it when fingerprinting the
+/// initial state. TLC 2.19 answers:
+/// - dropped functions (`RecordDropsFunction`, `TupleDropsFunction`, `TupleBoundDropsFunction`,
+///   `ExceptDropsFunction`, `SetFilterRejectsFunction`, `SetMapDropsFunction`,
+///   `FunctionDropsFunction`, `ViewDropsFunction`): exit 0 (2 distinct, 2 generated, depth 2)
+/// - `ViewDirectFunction` (`View == <<v, F>>`) and `ViewFilterWithFunction` (`View == <<v, {F}>>`):
+///   exit 76 evaluation error at `v = 1`
+#[test]
+fn container_projections_drop_unused_origins_and_view_normalizes_direct_functions() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    let module = |name: &str, defs: &str, init: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nCONSTANT m\nVARIABLES v, f\nF == [i \\in SUBSET {{1}}, j \\in {{1}} |-> 0]\n{defs}\nInit == {init}\nNext == v = 0 /\\ v' = 1 /\\ UNCHANGED f\nInv == IF v = 0 THEN TRUE ELSE F[<<{{}}, 1, 2>>] = 0\n====\n"
+        )
+    };
+    let dropped = [
+        (
+            "RecordDropsFunction",
+            r"v = 0 /\ f = [kept |-> 0, dropped |-> F].kept",
+        ),
+        ("TupleDropsFunction", r"v = 0 /\ f = <<F, 0>>[2]"),
+        (
+            "TupleBoundDropsFunction",
+            r"v = 0 /\ (\E <<a, b>> \in {<<F, 0>>} : f = b)",
+        ),
+        (
+            "FunctionDropsFunction",
+            r"v = 0 /\ f = [i \in {1, 2} |-> IF i = 1 THEN F ELSE 0][2]",
+        ),
+        (
+            "ExceptDropsFunction",
+            r"v = 0 /\ f = [[a |-> F] EXCEPT !.a = 0]",
+        ),
+        (
+            "SetFilterRejectsFunction",
+            r"v = 0 /\ f = {x \in {F} : FALSE}",
+        ),
+        ("SetMapDropsFunction", r"v = 0 /\ f = {0 : x \in {F}}"),
+    ];
+    for (name, init) in dropped {
+        check_all_modes(
+            dir.path(),
+            name,
+            &module(name, "", init),
+            cfg,
+            |at, code, v| {
+                assert_eq!(code, Some(0), "{at}: {v}");
+                assert_eq!(v["result"], "ok", "{at}: {v}");
+                assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
+            },
+        );
+    }
+
+    let view_cfg = format!("{cfg}VIEW View\n");
+    for (name, view_def) in [
+        ("ViewDirectFunction", "View == <<v, F>>"),
+        ("ViewFilterWithFunction", "View == <<v, {F}>>"),
+    ] {
+        let (spec, conf) = write_spec(
+            dir.path(),
+            name,
+            &module(name, view_def, "v = 0 /\\ f = 0"),
+            &view_cfg,
+        );
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            "rustc",
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(76), "{name}: {v}");
+        assert_eq!(v["result"], "error", "{name}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{name}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{name}: {v}");
+    }
+
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "ViewDropsFunction",
+        &module("ViewDropsFunction", "View == <<v, 0>>", "v = 0 /\\ f = F"),
+        &view_cfg,
+    );
+    let out = run(&[
+        "check",
+        arg(&spec),
+        arg(&conf),
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--threads",
+        "1",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "ViewDropsFunction: {v}");
+    assert_eq!(v["result"], "ok", "ViewDropsFunction: {v}");
+    assert_eq!(counts(&v), (2, 2, 2), "ViewDropsFunction: {v}");
+}

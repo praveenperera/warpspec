@@ -85,15 +85,29 @@ pub enum V {
     RtFun(Box<V>, Vec<(V, V, V)>),
 }
 
+/// A homogeneous scalar value kind whose members are always mutually comparable in TLC
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarKind {
+    Int,
+    Bool,
+    Str,
+    TypedModel(char),
+}
+
 /// How TLC holds a set read from a state variable whose representation is not plain `SetEnumValue`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaggedSet {
     /// Always an `IntervalValue`
     Interval,
+    /// Either a listed `SetEnumValue` (including `{}`) or an `IntervalValue`
+    EnumOrInterval,
     /// Always a `SubsetValue`
     Subset,
     /// Either `{}` (`SetEnumValue`) or a `SubsetValue` (non-empty bits imply `SubsetValue`)
     EmptyOrSubset,
+    /// Either a `SetEnumValue` or a `SubsetValue`-derived set (`SUBSET B`, or `\cap`/`\cup`/`\`
+    /// of them) whose base elements all have homogeneous scalar kind `ScalarKind`
+    EnumOrSubset(ScalarKind),
     /// Mixed or unknown TLC set representation
     Unknown,
 }
@@ -124,14 +138,72 @@ pub(crate) enum VarSetRep {
     Enum,
     /// Every stored value is an `IntervalValue`
     Interval,
+    /// Every stored value is either a listed `SetEnumValue` (including `{}`) or an `IntervalValue`
+    EnumOrInterval,
     /// Every stored value is a `SubsetValue`
     Subset,
     /// Every stored value is either `{}` or a `SubsetValue`
     EmptyOrSubset,
+    /// Every stored value is either a `SetEnumValue` or a `SubsetValue`-derived set over
+    /// homogeneous scalar base elements of kind `ScalarKind`
+    EnumOrSubset(ScalarKind),
     /// Every stored value is this one constant lazy set (e.g. `{m} \cup SUBSET {1}`)
     ConstLazy(Box<V>),
     /// Mixed or unknown TLC set representation
     Unknown,
+}
+
+fn scalar_kind_cv(c: &CV) -> Option<ScalarKind> {
+    match c {
+        CV::Int(_) => Some(ScalarKind::Int),
+        CV::Bool(_) => Some(ScalarKind::Bool),
+        CV::Str(_) => Some(ScalarKind::Str),
+        CV::Model(m) => model_type(m).map(ScalarKind::TypedModel),
+        _ => None,
+    }
+}
+
+fn scalar_set_kind(s: &V) -> Option<ScalarKind> {
+    let mut kind = None;
+    let mut check = |c: &CV| -> bool {
+        let Some(k) = scalar_kind_cv(c) else {
+            return false;
+        };
+        match kind {
+            None => {
+                kind = Some(k);
+                true
+            }
+            Some(prev) => prev == k,
+        }
+    };
+    match s {
+        V::C(CV::Set(xs)) if !xs.is_empty() => xs.iter().all(&mut check).then_some(kind?),
+        V::Set(u, _) if !u.list.is_empty() => u.list.iter().all(&mut check).then_some(kind?),
+        _ => None,
+    }
+}
+
+/// Homogeneous scalar element kind of the base sets of a `SubsetValue`-derived lazy set
+/// (`SUBSET B`, or `\cap`/`\cup`/`\` of such sets), or `None` for any other lazy set
+fn subset_base_kind(v: &V) -> Option<ScalarKind> {
+    match v {
+        V::C(CV::Sym(s)) => match &**s {
+            Sym::Subset(base) => scalar_set_kind(&V::C(base.clone())),
+            _ => None,
+        },
+        V::X(sx) => match &**sx {
+            SetX::Subset(base) => scalar_set_kind(base),
+            SetX::Cap(a, b) | SetX::Diff(a, b) | SetX::Cup(a, b) => {
+                match (subset_base_kind(a), subset_base_kind(b)) {
+                    (Some(ka), Some(kb)) if ka == kb => Some(ka),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 impl VarSetRep {
@@ -143,9 +215,30 @@ impl VarSetRep {
             (Empty, Empty) => Empty,
             (Empty | Enum, Empty | Enum) => Enum,
             (Interval, Interval) => Interval,
+            (
+                Empty | Enum | Interval | EnumOrInterval,
+                Empty | Enum | Interval | EnumOrInterval,
+            ) => EnumOrInterval,
             (Subset, Subset) => Subset,
             (Empty | Subset | EmptyOrSubset, Empty | Subset | EmptyOrSubset) => EmptyOrSubset,
             (ConstLazy(a), ConstLazy(b)) if same_const_set(&a, &b) => ConstLazy(a),
+            (ConstLazy(a), ConstLazy(b)) => match (subset_base_kind(&a), subset_base_kind(&b)) {
+                (Some(ka), Some(kb)) if ka == kb => EnumOrSubset(ka),
+                _ => Unknown,
+            },
+            (EnumOrSubset(k), Empty | Enum) | (Empty | Enum, EnumOrSubset(k)) => EnumOrSubset(k),
+            (EnumOrSubset(ka), EnumOrSubset(kb)) if ka == kb => EnumOrSubset(ka),
+            (ConstLazy(a), Empty | Enum) | (Empty | Enum, ConstLazy(a)) => {
+                match subset_base_kind(&a) {
+                    Some(k) => EnumOrSubset(k),
+                    None => Unknown,
+                }
+            }
+            (ConstLazy(a), EnumOrSubset(k)) | (EnumOrSubset(k), ConstLazy(a))
+                if subset_base_kind(&a) == Some(k) =>
+            {
+                EnumOrSubset(k)
+            }
             _ => Unknown,
         }
     }
@@ -157,9 +250,11 @@ impl VarSetRep {
         match (self, other) {
             (Empty | Enum, Empty | Enum)
             | (Interval, Interval)
+            | (EnumOrInterval, EnumOrInterval)
             | (Subset, Subset)
             | (EmptyOrSubset, EmptyOrSubset)
             | (Unknown, Unknown) => true,
+            (EnumOrSubset(a), EnumOrSubset(b)) => a == b,
             (ConstLazy(a), ConstLazy(b)) => same_const_set(a, b),
             _ => false,
         }
@@ -169,8 +264,10 @@ impl VarSetRep {
     fn tag(&self) -> Option<TaggedSet> {
         match self {
             VarSetRep::Interval => Some(TaggedSet::Interval),
+            VarSetRep::EnumOrInterval => Some(TaggedSet::EnumOrInterval),
             VarSetRep::Subset => Some(TaggedSet::Subset),
             VarSetRep::EmptyOrSubset => Some(TaggedSet::EmptyOrSubset),
+            VarSetRep::EnumOrSubset(k) => Some(TaggedSet::EnumOrSubset(*k)),
             VarSetRep::Unknown => Some(TaggedSet::Unknown),
             VarSetRep::Empty | VarSetRep::Enum | VarSetRep::ConstLazy(_) => None,
         }
@@ -450,19 +547,21 @@ pub struct Cx {
     pub at_lazy: Option<LazyDom>,
     /// Result of evaluating an EXCEPT leaf replacement: `Some(ld)` when the leaf ran
     pub except_rhs_lazy: Option<Option<LazyDom>>,
-    /// Cached function bindings reachable in the value `ev` just returned, with whether
-    /// reaching each binding depends on a runtime condition (`IF`/`CASE` arm)
-    pub(crate) fn_origins: FnOrigins,
+    /// Result of evaluating an EXCEPT leaf replacement's origins: `Some(orig)` when the leaf ran
+    pub(crate) except_rhs_orig: Option<OriginTree>,
+    /// Cached function bindings reachable in the value `ev` just returned, structured by key
+    /// and element position so projections and short-circuit ops drop untouched bindings
+    pub(crate) fn_origins: OriginTree,
     /// Cached function bindings for `@` while evaluating an EXCEPT replacement
-    pub(crate) at_origins: FnOrigins,
+    pub(crate) at_origins: OriginTree,
     /// Cached function bindings the values staged by the `ev`s directly inside the one in
     /// progress reached, so a node whose value the origin tracking does not follow still
     /// reports what may be inside it (`Gen::untracked_origins`)
     pub(crate) touched_origins: FnOrigins,
-    /// Cached function bindings normalized along the current staging path, mapped to the
-    /// guard prefixes (`conds`) under which each normalization is guaranteed to have run;
-    /// copy-on-write so `Cx::clone` stays O(1) across deep recursion and branch forks
-    pub(crate) fn_norms: Option<Rc<HashMap<CacheId, Vec<Vec<String>>>>>,
+    /// Cached function bindings normalized along the current staging path, tracking both
+    /// guaranteed (`sure`) and conditional (`maybe`) guard prefixes; copy-on-write so
+    /// `Cx::clone` stays O(1) across deep recursion and branch forks
+    pub(crate) fn_norms: Option<Rc<HashMap<CacheId, LocalNorm>>>,
     /// Cached function bindings a state variable this branch assigns holds unconditionally,
     /// which TLC normalizes only when it fingerprints the state the branch builds, after the
     /// action (and the CONSTRAINT) finished, so no later conjunct of the branch sees them
@@ -770,12 +869,221 @@ pub struct Memo {
     /// evaluated lazy-constructor domain metadata attached to `v`, if any
     lazy_dom: Option<LazyDom>,
     /// cached function bindings reachable in `v`
-    fn_origins: FnOrigins,
+    fn_origins: OriginTree,
 }
 
 /// Cached function bindings reachable in a staged value, paired with whether reaching each
 /// binding depended on a runtime condition (`IF`/`CASE` arm)
 pub(crate) type FnOrigins = Vec<(CacheId, bool)>;
+
+/// Per-path normalization record for a cached function binding: guard prefixes where
+/// normalization definitely ran (`sure`) and where it may have run (`maybe`)
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LocalNorm {
+    pub(crate) sure: Vec<Vec<String>>,
+    pub(crate) maybe: Vec<Vec<String>>,
+}
+
+/// Tree of cached function bindings reachable in a staged value:
+/// - `direct`: cached function bindings that this value itself may be (`f`, `IF c THEN f ELSE g`)
+/// - `entries`: bindings held at constant keys of a record (`CV::Str`), tuple (`CV::Int(1..)`),
+///   or function (`CV`)
+/// - `elems`: bindings held by elements of a set literal/enumeration, in written order
+/// - `other`: bindings held at unknown or unkeyed positions (runtime-keyed maps, unions, etc.)
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OriginTree {
+    pub(crate) direct: FnOrigins,
+    pub(crate) entries: Vec<(CV, OriginTree)>,
+    pub(crate) elems: Vec<(Option<CV>, OriginTree)>,
+    pub(crate) other: FnOrigins,
+}
+
+impl OriginTree {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.direct.is_empty()
+            && self.entries.is_empty()
+            && self.elems.is_empty()
+            && self.other.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.direct.clear();
+        self.entries.clear();
+        self.elems.clear();
+        self.other.clear();
+    }
+
+    pub(crate) fn from_other(other: FnOrigins) -> Self {
+        Self {
+            other,
+            ..Default::default()
+        }
+    }
+
+    /// Flattens every reachable binding in this tree into a single `FnOrigins` list
+    pub(crate) fn flatten(&self) -> FnOrigins {
+        let mut out = self.direct.clone();
+        merge_origins(&mut out, self.other.clone());
+        for (_, sub) in &self.entries {
+            merge_origins(&mut out, sub.flatten());
+        }
+        for (_, sub) in &self.elems {
+            merge_origins(&mut out, sub.flatten());
+        }
+        out
+    }
+
+    /// Flattens every reachable binding in this tree, marking each conditional
+    pub(crate) fn flatten_conditional(&self) -> FnOrigins {
+        conditional_origins(&self.flatten())
+    }
+
+    /// Flattens every nested binding (excluding `direct`), marking each conditional
+    pub(crate) fn nested_conditional(&self) -> FnOrigins {
+        let mut out = conditional_origins(&self.other);
+        for (_, sub) in &self.entries {
+            merge_origins(&mut out, sub.flatten_conditional());
+        }
+        for (_, sub) in &self.elems {
+            merge_origins(&mut out, sub.flatten_conditional());
+        }
+        out
+    }
+
+    /// Marks every binding in this tree conditional
+    pub(crate) fn make_conditional(mut self) -> Self {
+        for (_, c) in &mut self.direct {
+            *c = true;
+        }
+        for (_, sub) in &mut self.entries {
+            *sub = std::mem::take(sub).make_conditional();
+        }
+        for (_, sub) in &mut self.elems {
+            *sub = std::mem::take(sub).make_conditional();
+        }
+        for (_, c) in &mut self.other {
+            *c = true;
+        }
+        self
+    }
+
+    /// Projects this tree at constant key `k` (record field, tuple index, or function key)
+    pub(crate) fn at(&self, k: &CV) -> Self {
+        let mut out = self
+            .entries
+            .iter()
+            .find(|(ek, _)| ek == k)
+            .map(|(_, sub)| sub.clone())
+            .unwrap_or_default();
+        if !self.other.is_empty() {
+            merge_origins(&mut out.other, conditional_origins(&self.other));
+        }
+        out
+    }
+
+    /// Projects this tree along a path of keys; stops at a runtime key with conditional origins
+    pub(crate) fn at_path(&self, keys: &[V]) -> Self {
+        let mut cur = self.clone();
+        for key in keys {
+            let V::C(k) = key else {
+                return cur.at_any();
+            };
+            cur = cur.at(k);
+        }
+        cur
+    }
+
+    /// Projects this tree at an unknown/runtime key: any entry or unkeyed binding may be returned
+    pub(crate) fn at_any(&self) -> Self {
+        Self::from_other(self.nested_conditional())
+    }
+
+    /// Updates this tree along `keys` after an `EXCEPT` sets the leaf to `rhs`
+    pub(crate) fn set_path(&mut self, keys: &[V], rhs: OriginTree) {
+        let Some((key, rest)) = keys.split_first() else {
+            *self = rhs;
+            return;
+        };
+        // EXCEPT makes a fresh copy rather than returning the cached base function itself
+        self.direct.clear();
+        let V::C(k) = key else {
+            // a runtime key may overwrite any entry, so existing entries become conditional
+            let mut prev = std::mem::take(&mut self.other);
+            for (_, sub) in std::mem::take(&mut self.entries) {
+                merge_origins(&mut prev, sub.flatten());
+            }
+            merge_origins(&mut prev, rhs.flatten());
+            self.other = conditional_origins(&prev);
+            return;
+        };
+        if rest.is_empty() {
+            if let Some(pos) = self.entries.iter().position(|(ek, _)| ek == k) {
+                if rhs.is_empty() {
+                    self.entries.remove(pos);
+                } else {
+                    self.entries[pos].1 = rhs;
+                }
+            } else if !rhs.is_empty() {
+                self.entries.push((k.clone(), rhs));
+            }
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(ek, _)| ek == k) {
+            self.entries[pos].1.set_path(rest, rhs);
+            if self.entries[pos].1.is_empty() {
+                self.entries.remove(pos);
+            }
+        } else if !rhs.is_empty() {
+            let mut sub = OriginTree::default();
+            sub.set_path(rest, rhs);
+            if !sub.is_empty() {
+                self.entries.push((k.clone(), sub));
+            }
+        }
+    }
+
+    /// Merges two runtime conditional arms (`IF`/`CASE`)
+    pub(crate) fn branch(a: Self, b: Self) -> Self {
+        let direct = merge_branch_origins(a.direct, b.direct);
+        let mut entries = Vec::new();
+        for (k, av) in a.entries {
+            if let Some((_, bv)) = b.entries.iter().find(|(bk, _)| *bk == k) {
+                let merged = Self::branch(av, bv.clone());
+                if !merged.is_empty() {
+                    entries.push((k, merged));
+                }
+            } else {
+                let cond = av.make_conditional();
+                if !cond.is_empty() {
+                    entries.push((k, cond));
+                }
+            }
+        }
+        for (k, bv) in b.entries {
+            if !entries.iter().any(|(ek, _)| *ek == k) {
+                let cond = bv.make_conditional();
+                if !cond.is_empty() {
+                    entries.push((k, cond));
+                }
+            }
+        }
+        let mut a_rest = a.other;
+        for (_, sub) in a.elems {
+            merge_origins(&mut a_rest, sub.flatten());
+        }
+        let mut b_rest = b.other;
+        for (_, sub) in b.elems {
+            merge_origins(&mut b_rest, sub.flatten());
+        }
+        let other = merge_branch_origins(a_rest, b_rest);
+        Self {
+            direct,
+            entries,
+            elems: Vec::new(),
+            other,
+        }
+    }
+}
 
 /// Identity of a binding whose evaluated value TLC caches and shares across uses, so
 /// normalizing a `FcnLambdaValue` inside it mutates the shared object in place
@@ -876,7 +1184,7 @@ pub(crate) struct MemberOrigins {
     pub(crate) maybe: FnOrigins,
     /// What each member holds, in the order of the members asked about; marked conditional
     /// where which member holds them is not known
-    pub(crate) per: Vec<FnOrigins>,
+    pub(crate) per: Vec<OriginTree>,
 }
 
 /// Whether `ev` follows which cached function bindings the value of node `e` holds, as its
@@ -895,21 +1203,37 @@ fn tracks_origins(e: &Ast) -> bool {
             | Ast::Tuple(..)
             | Ast::Record(..)
             | Ast::SetEnum(..)
+            | Ast::SetFilter(..)
+            | Ast::SetMap(..)
             | Ast::Except(..)
             | Ast::Field(..)
             | Ast::App(..)
             | Ast::Choose(..)
-            | Ast::Bin(":>" | "\\cup", ..)
+            | Ast::Bin(":>" | "@@" | "\\cup" | "\\cap" | "\\", ..)
             | Ast::Prefix("DOMAIN", _)
     )
 }
 
-/// Whether a staged value is a scalar, which holds no function
+/// Whether a constant value cannot contain any cached lazy function (`FcnLambdaValue`)
+fn cv_holds_no_fn(c: &CV) -> bool {
+    match c {
+        CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => true,
+        CV::Set(xs) => xs.iter().all(cv_holds_no_fn),
+        CV::Rec(fs) => fs.iter().all(|(_, v)| cv_holds_no_fn(v)),
+        CV::Tup(_) | CV::Fun(_) | CV::Sym(_) => false,
+    }
+}
+
+/// Whether a staged value cannot hold a cached function
 fn holds_no_fn(v: &V) -> bool {
-    matches!(
-        v,
-        V::C(CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_)) | V::I(_) | V::B(_)
-    )
+    match v {
+        V::C(c) => cv_holds_no_fn(c),
+        V::I(_) | V::B(_) => true,
+        V::Set(u, _) => u.list.iter().all(cv_holds_no_fn),
+        V::Elems(xs) => xs.iter().all(holds_no_fn),
+        V::Rec(fs) => fs.iter().all(|(_, x)| holds_no_fn(x)),
+        _ => false,
+    }
 }
 
 /// `origins` with each binding marked as reached only under some condition
@@ -959,7 +1283,9 @@ pub struct Frame<'a> {
     /// Unique for the run, so a memo key naming a scope never names a later one
     id: u64,
     /// Cached function bindings reachable in a `Bind::Val` value
-    origins: Vec<(CacheId, bool)>,
+    origins: OriginTree,
+    /// Known TLC set representation of a `Bind::Val` set binding, if any
+    set_rep: Option<SetRep>,
 }
 
 pub type Env<'a> = Option<Rc<Frame<'a>>>;
@@ -1250,14 +1576,19 @@ thread_local! {
 }
 
 pub fn bind<'a>(env: &Env<'a>, name: &str, b: Bind<'a>) -> Env<'a> {
-    bind_with_origins(env, name, b, Vec::new())
+    bind_with_meta(env, name, b, OriginTree::default(), None)
 }
 
-fn bind_with_origins<'a>(
+fn bind_with_origins<'a>(env: &Env<'a>, name: &str, b: Bind<'a>, origins: OriginTree) -> Env<'a> {
+    bind_with_meta(env, name, b, origins, None)
+}
+
+fn bind_with_meta<'a>(
     env: &Env<'a>,
     name: &str,
     b: Bind<'a>,
-    origins: Vec<(CacheId, bool)>,
+    origins: OriginTree,
+    set_rep: Option<SetRep>,
 ) -> Env<'a> {
     let id = FRAMES.with(|n| {
         n.set(n.get() + 1);
@@ -1269,6 +1600,7 @@ fn bind_with_origins<'a>(
         up: env.clone(),
         id,
         origins,
+        set_rep,
     }))
 }
 
@@ -1412,7 +1744,7 @@ pub struct Gen<'a> {
     /// Lazy-constructor domain metadata for pure constant entries cached in `self.memo`
     pub memo_lazy: RefCell<HashMap<String, LazyDom>>,
     /// Cached function origins for pure constant entries cached in `self.memo`
-    pub(crate) memo_origins: RefCell<HashMap<String, Vec<(CacheId, bool)>>>,
+    pub(crate) memo_origins: RefCell<HashMap<String, OriginTree>>,
     /// Global constant definitions normalized by TLC (startup, ASSUME/Init, or conditionally)
     pub(crate) global_fn_norms: RefCell<HashMap<CacheId, GlobalNorm>>,
     /// Global constant definitions already used via an unnormalized `FcnLambdaValue` path
@@ -5593,6 +5925,45 @@ impl<'a> Gen<'a> {
                     {
                         TaggedSet::EmptyOrSubset
                     }
+                    (X(p), o) | (o, X(p))
+                        if matches!(
+                            &**p,
+                            SetX::Tagged {
+                                rep: TaggedSet::Interval | TaggedSet::EnumOrInterval,
+                                ..
+                            }
+                        ) && (matches!(
+                            o,
+                            C(CV::Set(_)) | V::Set(..) | V::Elems(_) | V::Sparse(..)
+                        ) || matches!(
+                            o,
+                            X(sx) if matches!(
+                                &**sx,
+                                SetX::Tagged {
+                                    rep: TaggedSet::Interval | TaggedSet::EnumOrInterval,
+                                    ..
+                                }
+                            )
+                        )) =>
+                    {
+                        if matches!(
+                            (&a, &b),
+                            (
+                                X(p),
+                                X(q)
+                            ) if matches!(
+                                (&**p, &**q),
+                                (
+                                    SetX::Tagged { rep: TaggedSet::Interval, .. },
+                                    SetX::Tagged { rep: TaggedSet::Interval, .. }
+                                )
+                            )
+                        ) {
+                            TaggedSet::Interval
+                        } else {
+                            TaggedSet::EnumOrInterval
+                        }
+                    }
                     _ => TaggedSet::Unknown,
                 };
                 let am = self.materialize(cx, &a)?;
@@ -6425,9 +6796,11 @@ impl<'a> Gen<'a> {
                 SetX::Guarded(_) => SetRep::Enum,
                 SetX::Tagged { rep, .. } => match rep {
                     TaggedSet::Interval => SetRep::Interval,
-                    TaggedSet::Subset | TaggedSet::EmptyOrSubset | TaggedSet::Unknown => {
-                        SetRep::Lazy
-                    }
+                    TaggedSet::EnumOrInterval => SetRep::Enum,
+                    TaggedSet::Subset
+                    | TaggedSet::EmptyOrSubset
+                    | TaggedSet::EnumOrSubset(_)
+                    | TaggedSet::Unknown => SetRep::Lazy,
                 },
                 SetX::Subset(_)
                 | SetX::Cup(..)
@@ -7518,7 +7891,7 @@ impl<'a> Gen<'a> {
             return self.holds(cx, x, set);
         }
         match rep {
-            TaggedSet::Interval => self.mem(cx, x, set),
+            TaggedSet::Interval | TaggedSet::EnumOrInterval => self.mem(cx, x, set),
             TaggedSet::Subset => {
                 if !surely_set(x) {
                     return Ok(self.non_set(cx));
@@ -7541,37 +7914,49 @@ impl<'a> Gen<'a> {
                 })?;
                 self.mem(cx, x, set)
             }
-            TaggedSet::Unknown => {
-                if !surely_set(x) {
-                    if matches!(x, C(xc) if member::untyped(xc))
-                        || matches!(top(x), Some(Top::Model(None)))
-                    {
-                        self.check(
-                            cx,
-                            "false".into(),
-                            overflow(
-                                Why::Value,
-                                "\\in",
-                                "a set whose TLC representation is not known",
-                            ),
-                        );
-                        return Ok(C(CV::Bool(false)));
-                    }
-                    let non_empty = self.set_non_empty(cx, set)?;
-                    if !matches!(non_empty, C(CV::Bool(true))) {
-                        self.check(
-                            cx,
-                            bv(&non_empty)?,
-                            overflow(
-                                Why::Value,
-                                "\\in",
-                                "a set whose TLC representation is not known",
-                            ),
-                        );
-                    }
+            TaggedSet::EnumOrSubset(kind) => {
+                // a set whose elements all have homogeneous scalar kind `kind` (or `{}`)
+                // is always sortable and compares identically against `SetEnumValue` and
+                // `SubsetValue`-derived sets over base elements of kind `kind`
+                let ok_query = match x {
+                    V::C(CV::Set(xs)) => xs.iter().all(|c| scalar_kind_cv(c) == Some(kind)),
+                    V::Set(u, _) => u.list.iter().all(|c| scalar_kind_cv(c) == Some(kind)),
+                    V::Elems(xs) => xs.iter().all(|e| match e {
+                        V::C(c) => scalar_kind_cv(c) == Some(kind),
+                        V::I(_) => kind == ScalarKind::Int,
+                        V::B(_) => kind == ScalarKind::Bool,
+                        _ => false,
+                    }),
+                    _ => false,
+                };
+                if ok_query {
                     return self.mem(cx, x, set);
                 }
-                self.mem(cx, x, set)
+                self.check(
+                    cx,
+                    "false".into(),
+                    overflow(
+                        Why::Value,
+                        "\\in",
+                        "a set whose TLC representation is not known",
+                    ),
+                );
+                Ok(C(CV::Bool(false)))
+            }
+            // an unknown set form may be a listed set, empty or nonempty lazy product, set
+            // of functions or records, subset, or filter; those disagree on errors for both
+            // set-valued and non-set queries, so never fall through to plain listed membership
+            TaggedSet::Unknown => {
+                self.check(
+                    cx,
+                    "false".into(),
+                    overflow(
+                        Why::Value,
+                        "\\in",
+                        "a set whose TLC representation is not known",
+                    ),
+                );
+                Ok(C(CV::Bool(false)))
             }
         }
     }
@@ -7689,12 +8074,26 @@ impl<'a> Gen<'a> {
         x: &'a Ast,
         bounds: &'a [Bound],
     ) -> R<Vec<(V, V)>> {
-        let mut picked: Vec<(V, V)> = Vec::new();
+        self.map_images_with_origins(cx, env, x, bounds)
+            .map(|xs| xs.into_iter().map(|(v, g, _)| (v, g)).collect())
+    }
+
+    /// Like `map_images`, also returning each image's cached function origins
+    fn map_images_with_origins(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        x: &'a Ast,
+        bounds: &'a [Bound],
+    ) -> R<Vec<(V, V, OriginTree)>> {
+        let mut picked: Vec<(V, V, OriginTree)> = Vec::new();
         for (e2, g, _) in self.bindings(cx, env, bounds)? {
+            cx.fn_origins.clear();
             let Some(v) = self.member_ev(cx, &e2, &g, x)? else {
                 continue;
             };
-            picked.push((v, g));
+            let orig = std::mem::take(&mut cx.fn_origins);
+            picked.push((v, g, orig));
         }
         Ok(picked)
     }
@@ -9915,11 +10314,37 @@ impl<'a> Gen<'a> {
             return;
         };
         let mut g = self.global_fn_norms.borrow_mut();
-        for (id, prefixes) in norms {
-            if id.is_global() && prefixes.iter().any(|p| p.is_empty()) {
+        for (id, rec) in norms {
+            if id.is_global() && rec.sure.iter().any(|p| p.is_empty()) {
                 g.insert(id.clone(), GlobalNorm::Always);
             }
         }
+    }
+
+    /// Promotes global cached constant definitions normalized by fingerprinting the VIEW of
+    /// kept initial states: unconditional VIEW normalizations become `GlobalNorm::Fingerprinted`
+    /// (normalized on every fingerprinted state), while conditional ones become
+    /// `GlobalNorm::Conditional`
+    pub(crate) fn promote_view_fn_norms(
+        &self,
+        always: &[CacheId],
+        conditional: &[CacheId],
+        fingerprinted_any: bool,
+    ) -> R<()> {
+        if !fingerprinted_any {
+            return Ok(());
+        }
+        let mut g = self.global_fn_norms.borrow_mut();
+        for id in always {
+            if id.is_global() && g.get(id) != Some(&GlobalNorm::Always) {
+                g.insert(id.clone(), GlobalNorm::Fingerprinted);
+            }
+        }
+        drop(g);
+        for id in conditional {
+            self.record_global_fn_norm(id)?;
+        }
+        Ok(())
     }
 
     /// Promotes any global cached constant definition normalized unconditionally in every
@@ -9935,7 +10360,7 @@ impl<'a> Gen<'a> {
             b.fn_norms
                 .as_deref()
                 .and_then(|m| m.get(id))
-                .is_some_and(|ps| ps.iter().any(|p| p.is_empty()))
+                .is_some_and(|rec| rec.sure.iter().any(|p| p.is_empty()))
         };
         let stored = |b: &Cx, id: &CacheId| b.stored_fn_norms.contains(id);
         let mut ids: Vec<&CacheId> = first
@@ -9959,9 +10384,9 @@ impl<'a> Gen<'a> {
 
     /// Normalization status of cached binding `id` at the current staging point `cx`
     fn fn_norm_status(&self, cx: &Cx, id: &CacheId) -> NormStatus {
-        let prefixes = cx.fn_norms.as_deref().and_then(|m| m.get(id));
-        if let Some(prefixes) = prefixes
-            && prefixes.iter().any(|p| cx.conds.starts_with(p))
+        let rec = cx.fn_norms.as_deref().and_then(|m| m.get(id));
+        if let Some(rec) = rec
+            && rec.sure.iter().any(|p| cx.conds.starts_with(p))
         {
             return NormStatus::Normalized;
         }
@@ -9974,8 +10399,10 @@ impl<'a> Gen<'a> {
                 None => NormStatus::Lazy,
             };
         }
-        if let Some(prefixes) = prefixes {
-            if prefixes.iter().all(|p| conds_disjoint(p, &cx.conds)) {
+        if let Some(rec) = rec {
+            let all_disjoint = rec.sure.iter().all(|p| conds_disjoint(p, &cx.conds))
+                && rec.maybe.iter().all(|p| conds_disjoint(p, &cx.conds));
+            if all_disjoint {
                 NormStatus::Lazy
             } else {
                 NormStatus::Ambiguous
@@ -9986,26 +10413,27 @@ impl<'a> Gen<'a> {
     }
 
     /// Records that an operation in `cx` normalized every cached binding in `origins`
-    /// (`toFcnRcd` in TLC): updates `cx.fn_norms` for dominated paths and `global_fn_norms`
-    /// for global constant definitions, refusing if a global definition was already staged
-    /// through an unnormalized lazy path whose behavior can differ
+    /// (`toFcnRcd` in TLC): updates `cx.fn_norms` for dominated (`sure`) and conditional
+    /// (`maybe`) paths and `global_fn_norms` for global constant definitions, refusing if a
+    /// global definition was already staged through an unnormalized lazy path whose behavior
+    /// can differ
     pub(crate) fn record_fn_norm(&self, cx: &mut Cx, origins: &[(CacheId, bool)]) -> R<()> {
         if origins.is_empty() {
             return Ok(());
         }
         for (id, conditional) in origins {
+            let map = Rc::make_mut(cx.fn_norms.get_or_insert_with(|| Rc::new(HashMap::new())));
+            let rec = map.entry(id.clone()).or_default();
+            let conds = cx.conds.clone();
             if !*conditional {
-                let map = Rc::make_mut(cx.fn_norms.get_or_insert_with(|| Rc::new(HashMap::new())));
-                let entry = map.entry(id.clone()).or_default();
-                let conds = cx.conds.clone();
-                if !entry.iter().any(|p| conds.starts_with(p)) {
+                if !rec.sure.iter().any(|p| conds.starts_with(p)) {
                     // merge complementary guards `p ++ [x]` and `p ++ [!x]` into `p`
                     let merged = if let Some((last, parent)) = conds.split_last() {
                         let neg = last
                             .strip_prefix('!')
                             .map(str::to_string)
                             .unwrap_or_else(|| format!("!{last}"));
-                        entry
+                        rec.sure
                             .iter()
                             .position(|p| {
                                 p.len() == conds.len()
@@ -10013,20 +10441,518 @@ impl<'a> Gen<'a> {
                                     && p[parent.len()] == neg
                             })
                             .map(|ix| {
-                                entry.remove(ix);
+                                rec.sure.remove(ix);
                                 parent.to_vec()
                             })
                     } else {
                         None
                     };
                     let to_add = merged.unwrap_or(conds);
-                    entry.retain(|p| !p.starts_with(&to_add));
-                    entry.push(to_add);
+                    rec.sure.retain(|p| !p.starts_with(&to_add));
+                    rec.sure.push(to_add);
                 }
+            } else if !rec.sure.iter().any(|p| conds.starts_with(p))
+                && !rec.maybe.iter().any(|p| conds.starts_with(p))
+            {
+                rec.maybe.retain(|p| !p.starts_with(&conds));
+                rec.maybe.push(conds);
             }
             self.record_global_fn_norm(id)?;
         }
         Ok(())
+    }
+
+    /// Static TLC equality result for two staged values when both are constant: `Some(true)`
+    /// if equal, `Some(false)` if unequal or if TLC stops comparing them with a type error
+    /// (never advancing to later elements), and `None` if runtime
+    fn const_val_eq(&self, a: &V, b: &V) -> Option<bool> {
+        let (ac, bc) = (self.const_cv(a)?, self.const_cv(b)?);
+        match cv_tlc_eq(&ac, &bc, &self.order) {
+            Ok(eq) => Some(eq),
+            Err(_) => Some(false),
+        }
+    }
+
+    /// Static TLC membership result for `e \in y` when both are constant (`None` if runtime
+    /// or order-dependent)
+    fn const_val_mem(&self, e: &V, y: &V, search: Search) -> Option<bool> {
+        let (ec, yc) = (self.const_cv(e)?, self.const_cv(y)?);
+        let m = Members::searched(&yc, search);
+        match m.test(&ec, &self.order) {
+            Ok(opt) => opt,
+            Err(_) => Some(false),
+        }
+    }
+
+    /// Records normalization caused by sorting a multi-element `SetEnumValue`
+    fn record_set_elem_norms(&self, cx: &mut Cx, orig: &OriginTree) -> R<()> {
+        if orig.is_empty() {
+            return Ok(());
+        }
+        if !orig.elems.is_empty() && orig.other.is_empty() {
+            for (_, eo) in &orig.elems {
+                self.record_fn_norm(cx, &eo.direct)?;
+                self.record_fn_norm(cx, &eo.nested_conditional())?;
+            }
+        } else {
+            self.record_fn_norm(cx, &orig.flatten_conditional())?;
+        }
+        Ok(())
+    }
+
+    /// Records normalization caused when TLC calls `SetEnumValue.normalize()` on `s`: a 0- or
+    /// 1-element set performs no comparisons and leaves its elements lazy; a 2+-element set
+    /// sorts its elements, converting top-level function elements and possibly nested ones
+    fn record_set_sort_norm(&self, cx: &mut Cx, s: &V, orig: &OriginTree) -> R<()> {
+        if orig.is_empty() {
+            return Ok(());
+        }
+        match s {
+            V::C(CV::Set(xs)) if xs.len() <= 1 && orig.elems.len() <= 1 => Ok(()),
+            V::Elems(xs) if xs.len() <= 1 && orig.elems.len() <= 1 => Ok(()),
+            V::C(CV::Set(_)) | V::Elems(_) => self.record_set_elem_norms(cx, orig),
+            _ => self.record_fn_norm(cx, &orig.flatten_conditional()),
+        }
+    }
+
+    /// Records normalization caused by `Print`/`PrintT` formatting `v`: TLC's
+    /// `FcnLambdaValue.toString` does not mutate the cached function, whereas
+    /// `SetEnumValue.toString` normalizes sets with 2+ elements before printing them
+    pub(crate) fn record_print_norm(&self, cx: &mut Cx, v: &V, orig: &OriginTree) -> R<()> {
+        if orig.is_empty() {
+            return Ok(());
+        }
+        match v {
+            V::C(CV::Set(_)) | V::Elems(_) | V::Set(..) | V::Sparse(..) => {
+                self.record_set_sort_norm(cx, v, orig)?;
+                if !orig.elems.is_empty() {
+                    for (c, eo) in &orig.elems {
+                        if let Some(cv) = c {
+                            self.record_print_norm(cx, &V::C(cv.clone()), eo)?;
+                        } else if !eo.is_empty() {
+                            self.record_fn_norm(cx, &eo.nested_conditional())?;
+                        }
+                    }
+                }
+            }
+            V::Tup(xs) => {
+                for (i, x) in xs.iter().enumerate() {
+                    let eo = orig.at(&CV::Int(i as i64 + 1));
+                    self.record_print_norm(cx, x, &eo)?;
+                }
+            }
+            V::C(CV::Tup(xs)) => {
+                for (i, x) in xs.iter().enumerate() {
+                    let eo = orig.at(&CV::Int(i as i64 + 1));
+                    self.record_print_norm(cx, &V::C(x.clone()), &eo)?;
+                }
+            }
+            _ if let Some(fs) = rec_fields(v) => {
+                for (k, val) in fs {
+                    let eo = orig.at(&CV::Str(k));
+                    self.record_print_norm(cx, &val, &eo)?;
+                }
+            }
+            _ if let Some(g) = graph(v) => {
+                for (k, val) in g {
+                    let eo = orig.at(&k);
+                    self.record_print_norm(cx, &val, &eo)?;
+                }
+            }
+            _ if !orig.other.is_empty() => {
+                self.record_fn_norm(cx, &conditional_origins(&orig.other))?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Extracts `(element_value, element_origin)` pairs for a constant or literal set in
+    /// written order when available
+    fn set_elem_pairs(&self, s: &V, orig: &OriginTree) -> Option<Vec<(V, OriginTree)>> {
+        if !orig.elems.is_empty() && orig.other.is_empty() {
+            if let V::Elems(xs) = s
+                && xs.len() == orig.elems.len()
+            {
+                return Some(
+                    xs.iter()
+                        .cloned()
+                        .zip(orig.elems.iter().map(|(_, eo)| eo.clone()))
+                        .collect(),
+                );
+            }
+            if orig.elems.iter().all(|(c, _)| c.is_some()) {
+                return Some(
+                    orig.elems
+                        .iter()
+                        .map(|(c, eo)| (V::C(c.clone().unwrap()), eo.clone()))
+                        .collect(),
+                );
+            }
+        }
+        match s {
+            V::C(CV::Set(xs)) => {
+                let fallback = if orig.is_empty() {
+                    OriginTree::default()
+                } else if xs.len() == 1 {
+                    orig.clone()
+                } else {
+                    OriginTree::from_other(orig.flatten_conditional())
+                };
+                Some(
+                    xs.iter()
+                        .cloned()
+                        .map(|c| (V::C(c), fallback.clone()))
+                        .collect(),
+                )
+            }
+            V::Elems(xs) => {
+                let fallback = if orig.is_empty() {
+                    OriginTree::default()
+                } else if xs.len() == 1 {
+                    orig.clone()
+                } else {
+                    OriginTree::from_other(orig.flatten_conditional())
+                };
+                Some(xs.iter().cloned().map(|v| (v, fallback.clone())).collect())
+            }
+            _ => None,
+        }
+    }
+
+    /// Records normalization for `x = y` / `x # y` following TLC's short-circuit order:
+    /// differing tuple lengths, record field sets, function domains, set sizes, or earlier
+    /// mismatching elements stop before reaching nested cached functions
+    fn record_eq_norm(
+        &self,
+        cx: &mut Cx,
+        x: &V,
+        x_orig: &OriginTree,
+        y: &V,
+        y_orig: &OriginTree,
+    ) -> R<()> {
+        if x_orig.is_empty() && y_orig.is_empty() {
+            return Ok(());
+        }
+        // top-level `FcnLambdaValue.equals` normalizes itself before checking the other operand
+        self.record_fn_norm(cx, &x_orig.direct)?;
+        self.record_fn_norm(cx, &y_orig.direct)?;
+        if x_orig.entries.is_empty()
+            && x_orig.elems.is_empty()
+            && x_orig.other.is_empty()
+            && y_orig.entries.is_empty()
+            && y_orig.elems.is_empty()
+            && y_orig.other.is_empty()
+        {
+            return Ok(());
+        }
+        // both tuples: short-circuit on differing length, then element by element in index order
+        if matches!(x, V::Tup(_) | V::C(CV::Tup(_))) && matches!(y, V::Tup(_) | V::C(CV::Tup(_))) {
+            let xs: Vec<V> = match x {
+                V::Tup(v) => v.clone(),
+                V::C(CV::Tup(v)) => v.iter().cloned().map(V::C).collect(),
+                _ => unreachable!(),
+            };
+            let ys: Vec<V> = match y {
+                V::Tup(v) => v.clone(),
+                V::C(CV::Tup(v)) => v.iter().cloned().map(V::C).collect(),
+                _ => unreachable!(),
+            };
+            if xs.len() != ys.len() {
+                return Ok(());
+            }
+            let mut cond = false;
+            for i in 0..xs.len() {
+                let k = CV::Int(i as i64 + 1);
+                let mut xo = x_orig.at(&k);
+                let mut yo = y_orig.at(&k);
+                if cond {
+                    xo = xo.make_conditional();
+                    yo = yo.make_conditional();
+                }
+                self.record_eq_norm(cx, &xs[i], &xo, &ys[i], &yo)?;
+                match self.const_val_eq(&xs[i], &ys[i]) {
+                    Some(false) => break,
+                    Some(true) => {}
+                    None => cond = true,
+                }
+            }
+            return Ok(());
+        }
+        // both records: short-circuit on differing field names, then field by field in TLC order
+        if let (Some(xf), Some(yf)) = (rec_fields(x), rec_fields(y)) {
+            if xf.len() != yf.len() || xf.iter().zip(&yf).any(|((a, _), (b, _))| a != b) {
+                return Ok(());
+            }
+            let keys: Vec<CV> = xf.iter().map(|(k, _)| CV::Str(k.clone())).collect();
+            let key_refs: Vec<&CV> = keys.iter().collect();
+            if let Some(order) = self.order.members(&key_refs) {
+                let mut cond = false;
+                for i in order {
+                    let k = &keys[i];
+                    let mut xo = x_orig.at(k);
+                    let mut yo = y_orig.at(k);
+                    if cond {
+                        xo = xo.make_conditional();
+                        yo = yo.make_conditional();
+                    }
+                    self.record_eq_norm(cx, &xf[i].1, &xo, &yf[i].1, &yo)?;
+                    match self.const_val_eq(&xf[i].1, &yf[i].1) {
+                        Some(false) => break,
+                        Some(true) => {}
+                        None => cond = true,
+                    }
+                }
+            } else {
+                let all_eq = xf
+                    .iter()
+                    .zip(&yf)
+                    .all(|((_, xv), (_, yv))| self.const_val_eq(xv, yv) == Some(true));
+                for (i, ((_, xv), (_, yv))) in xf.iter().zip(&yf).enumerate() {
+                    let mut xo = x_orig.at(&keys[i]);
+                    let mut yo = y_orig.at(&keys[i]);
+                    if !all_eq {
+                        xo = xo.make_conditional();
+                        yo = yo.make_conditional();
+                    }
+                    self.record_eq_norm(cx, xv, &xo, yv, &yo)?;
+                }
+            }
+            return Ok(());
+        }
+        // both functions (including tuple/record compared with function): short-circuit on domain
+        if let (Some(xg), Some(yg)) = (graph(x), graph(y)) {
+            if xg.len() != yg.len() || xg.iter().zip(&yg).any(|((a, _), (b, _))| a != b) {
+                return Ok(());
+            }
+            let key_refs: Vec<&CV> = xg.iter().map(|(k, _)| k).collect();
+            if let Some(order) = self.order.members(&key_refs) {
+                let mut cond = false;
+                for i in order {
+                    let k = &xg[i].0;
+                    let mut xo = x_orig.at(k);
+                    let mut yo = y_orig.at(k);
+                    if cond {
+                        xo = xo.make_conditional();
+                        yo = yo.make_conditional();
+                    }
+                    self.record_eq_norm(cx, &xg[i].1, &xo, &yg[i].1, &yo)?;
+                    match self.const_val_eq(&xg[i].1, &yg[i].1) {
+                        Some(false) => break,
+                        Some(true) => {}
+                        None => cond = true,
+                    }
+                }
+            } else {
+                let all_eq = xg
+                    .iter()
+                    .zip(&yg)
+                    .all(|((_, xv), (_, yv))| self.const_val_eq(xv, yv) == Some(true));
+                for ((k, xv), (_, yv)) in xg.iter().zip(&yg) {
+                    let mut xo = x_orig.at(k);
+                    let mut yo = y_orig.at(k);
+                    if !all_eq {
+                        xo = xo.make_conditional();
+                        yo = yo.make_conditional();
+                    }
+                    self.record_eq_norm(cx, xv, &xo, yv, &yo)?;
+                }
+            }
+            return Ok(());
+        }
+        // both sets: TLC sorts any 2+-element set first, then checks size before comparing members
+        if surely_set(x) && surely_set(y) {
+            self.record_set_sort_norm(cx, x, x_orig)?;
+            self.record_set_sort_norm(cx, y, y_orig)?;
+            if let (V::C(CV::Set(xs)), V::C(CV::Set(ys))) = (x, y) {
+                if xs.len() != ys.len() || xs.is_empty() {
+                    return Ok(());
+                }
+                if xs.len() == 1 {
+                    let x0 = self
+                        .set_elem_pairs(x, x_orig)
+                        .and_then(|mut v| (v.len() == 1).then(|| v.pop().unwrap().1))
+                        .unwrap_or_else(|| OriginTree::from_other(x_orig.flatten_conditional()));
+                    let y0 = self
+                        .set_elem_pairs(y, y_orig)
+                        .and_then(|mut v| (v.len() == 1).then(|| v.pop().unwrap().1))
+                        .unwrap_or_else(|| OriginTree::from_other(y_orig.flatten_conditional()));
+                    return self.record_eq_norm(
+                        cx,
+                        &V::C(xs[0].clone()),
+                        &x0,
+                        &V::C(ys[0].clone()),
+                        &y0,
+                    );
+                }
+            }
+            self.record_fn_norm(cx, &x_orig.nested_conditional())?;
+            self.record_fn_norm(cx, &y_orig.nested_conditional())?;
+            return Ok(());
+        }
+        // scalar or mismatched top-level kind: TLC stops without comparing nested elements
+        let incompatible = holds_no_fn(x)
+            || holds_no_fn(y)
+            || (surely_set(x) != surely_set(y)
+                && !matches!(x, V::E(..) | V::H(_) | V::Var(..))
+                && !matches!(y, V::E(..) | V::H(_) | V::Var(..)));
+        if incompatible {
+            return Ok(());
+        }
+        // runtime or unknown container shape: record nested origins conditionally
+        self.record_fn_norm(cx, &x_orig.nested_conditional())?;
+        self.record_fn_norm(cx, &y_orig.nested_conditional())
+    }
+
+    /// Records normalization for `x \in y` / `x \notin y`: an empty right-hand set or an
+    /// earlier matching element in an unnormalized literal stops before reaching later elements
+    fn record_mem_norm(
+        &self,
+        cx: &mut Cx,
+        x: &V,
+        x_orig: &OriginTree,
+        y: &V,
+        y_orig: &OriginTree,
+        search: Search,
+    ) -> R<()> {
+        if x_orig.is_empty() && y_orig.is_empty() {
+            return Ok(());
+        }
+        if self.is_const_empty(y) {
+            return Ok(());
+        }
+        match y {
+            V::C(CV::Sym(s)) => match &**s {
+                Sym::Subset(base) => {
+                    if surely_set(x) {
+                        let base_orig = OriginTree::from_other(y_orig.flatten_conditional());
+                        self.record_subseteq_norm(
+                            cx,
+                            x,
+                            x_orig,
+                            &V::C(base.clone()),
+                            &base_orig,
+                            Search::Either,
+                        )?;
+                    }
+                    return Ok(());
+                }
+                Sym::FuncSet(..) | Sym::Product(_) | Sym::RecSet(_) => {
+                    self.record_fn_norm(cx, &x_orig.direct)?;
+                    self.record_fn_norm(cx, &x_orig.nested_conditional())?;
+                    self.record_fn_norm(cx, &y_orig.flatten_conditional())?;
+                    return Ok(());
+                }
+                _ => {}
+            },
+            V::X(sx) => match &**sx {
+                SetX::Subset(base) => {
+                    if surely_set(x) {
+                        let base_orig = OriginTree::from_other(y_orig.flatten_conditional());
+                        self.record_subseteq_norm(cx, x, x_orig, base, &base_orig, Search::Either)?;
+                    }
+                    return Ok(());
+                }
+                SetX::FuncSet(..) | SetX::Product(_) | SetX::RecSet(_) => {
+                    self.record_fn_norm(cx, &x_orig.direct)?;
+                    self.record_fn_norm(cx, &x_orig.nested_conditional())?;
+                    self.record_fn_norm(cx, &y_orig.flatten_conditional())?;
+                    return Ok(());
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        if let Some(elems) = self.set_elem_pairs(y, y_orig) {
+            if elems.is_empty() {
+                return Ok(());
+            }
+            if search == Search::AsBuilt || elems.len() == 1 {
+                let mut cond = false;
+                for (ev, eo) in elems {
+                    let xo = if cond {
+                        x_orig.clone().make_conditional()
+                    } else {
+                        x_orig.clone()
+                    };
+                    let eo = if cond { eo.make_conditional() } else { eo };
+                    self.record_eq_norm(cx, x, &xo, &ev, &eo)?;
+                    match self.const_val_eq(x, &ev) {
+                        Some(true) => break,
+                        Some(false) => {}
+                        None => cond = true,
+                    }
+                }
+                return Ok(());
+            }
+            // Search::Either on a 2+-element set: TLC compares `x` against at least one member
+            // (normalizing top-level `x`), while which members are reached depends on order
+            self.record_fn_norm(cx, &x_orig.direct)?;
+            self.record_fn_norm(cx, &x_orig.nested_conditional())?;
+            self.record_fn_norm(cx, &y_orig.flatten_conditional())?;
+            return Ok(());
+        }
+        self.record_fn_norm(cx, &x_orig.flatten_conditional())?;
+        self.record_fn_norm(cx, &y_orig.flatten_conditional())
+    }
+
+    /// Records normalization for `x \subseteq y`: an empty `x` tests no members and normalizes
+    /// nothing; otherwise TLC sorts `x` (if 2+ elements) and tests each member in order up to
+    /// the first outside `y`
+    fn record_subseteq_norm(
+        &self,
+        cx: &mut Cx,
+        x: &V,
+        x_orig: &OriginTree,
+        y: &V,
+        y_orig: &OriginTree,
+        y_search: Search,
+    ) -> R<()> {
+        if x_orig.is_empty() && y_orig.is_empty() {
+            return Ok(());
+        }
+        if self.is_const_empty(x) {
+            return Ok(());
+        }
+        self.record_set_sort_norm(cx, x, x_orig)?;
+        if let Some(elems) = self.set_elem_pairs(x, x_orig) {
+            if elems.is_empty() {
+                return Ok(());
+            }
+            if elems.len() == 1 {
+                let (e0, e0_orig) = &elems[0];
+                return self.record_mem_norm(cx, e0, e0_orig, y, y_orig, y_search);
+            }
+            let const_keys: Option<Vec<CV>> = elems.iter().map(|(v, _)| self.const_cv(v)).collect();
+            if let Some(keys) = const_keys {
+                let key_refs: Vec<&CV> = keys.iter().collect();
+                if let Some(order) = self.order.members(&key_refs) {
+                    let mut cond = false;
+                    for i in order {
+                        let (ev, eo) = &elems[i];
+                        let eo = if cond {
+                            eo.clone().make_conditional()
+                        } else {
+                            eo.clone()
+                        };
+                        let yo = if cond {
+                            y_orig.clone().make_conditional()
+                        } else {
+                            y_orig.clone()
+                        };
+                        self.record_mem_norm(cx, ev, &eo, y, &yo, y_search)?;
+                        match self.const_val_mem(ev, y, y_search) {
+                            Some(false) => break,
+                            Some(true) => {}
+                            None => cond = true,
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        self.record_fn_norm(cx, &x_orig.flatten_conditional())?;
+        self.record_fn_norm(cx, &y_orig.flatten_conditional())
     }
 
     /// Records that a global cached constant definition `id` is normalized somewhere in the
@@ -10209,7 +11135,7 @@ impl<'a> Gen<'a> {
                             .insert(name.to_string(), ld.clone());
                     }
                     let mut origs = probe.fn_origins;
-                    merge_origins(&mut origs, vec![(id.clone(), false)]);
+                    merge_origins(&mut origs.direct, vec![(id.clone(), false)]);
                     self.memo_origins
                         .borrow_mut()
                         .insert(name.to_string(), origs);
@@ -10533,8 +11459,10 @@ impl<'a> Gen<'a> {
                 SetX::Subset(_) => VarSetRep::Subset,
                 SetX::Tagged { rep, .. } => match rep {
                     TaggedSet::Interval => VarSetRep::Interval,
+                    TaggedSet::EnumOrInterval => VarSetRep::EnumOrInterval,
                     TaggedSet::Subset => VarSetRep::Subset,
                     TaggedSet::EmptyOrSubset => VarSetRep::EmptyOrSubset,
+                    TaggedSet::EnumOrSubset(k) => VarSetRep::EnumOrSubset(*k),
                     TaggedSet::Unknown => VarSetRep::Unknown,
                 },
                 _ if self.const_cv(v).is_some() => VarSetRep::ConstLazy(Box::new(v.clone())),
@@ -10568,8 +11496,8 @@ impl<'a> Gen<'a> {
         };
         let rep = match rep {
             Some(SetRep::Interval) => TaggedSet::Interval,
-            Some(SetRep::Lazy) => TaggedSet::Unknown,
-            Some(SetRep::Enum) | None => return v,
+            Some(SetRep::Lazy) | None => TaggedSet::Unknown,
+            Some(SetRep::Enum) => return v,
         };
         V::X(Box::new(SetX::Tagged {
             set: Box::new(v),
@@ -10586,7 +11514,7 @@ impl<'a> Gen<'a> {
         ) {
             return x;
         }
-        let rep = match self.member_rep(var, env, s, MEMBER_REP_DEPTH) {
+        let rep = match self.member_rep(Some(var), env, s, MEMBER_REP_DEPTH) {
             Some(SetRep::Enum) => return x,
             Some(SetRep::Interval) => TaggedSet::Interval,
             Some(SetRep::Lazy) | None => TaggedSet::Unknown,
@@ -10615,7 +11543,7 @@ impl<'a> Gen<'a> {
         let Some(first_empty) = sets.next() else {
             return VarSetRep::Enum;
         };
-        let rep = self.member_rep(var, env, s, MEMBER_REP_DEPTH);
+        let rep = self.member_rep(Some(var), env, s, MEMBER_REP_DEPTH);
         let any_set_rep = |empty: bool| match rep {
             Some(SetRep::Enum) if empty => VarSetRep::Empty,
             Some(SetRep::Enum) => VarSetRep::Enum,
@@ -10638,7 +11566,13 @@ impl<'a> Gen<'a> {
     /// How TLC holds every member of set expression `s` that is itself a set: listed for
     /// the members of a SUBSET or of a cfg's set, and as the written sets of a literal; None
     /// where the members differ or `s` does not show it
-    fn member_rep(&self, var: &str, env: &Env<'a>, s: &'a Ast, depth: u32) -> Option<SetRep> {
+    fn member_rep(
+        &self,
+        var: Option<&str>,
+        env: &Env<'a>,
+        s: &'a Ast,
+        depth: u32,
+    ) -> Option<SetRep> {
         let depth = depth.checked_sub(1)?;
         let Some((s, env)) = self.set_form_env(env, s) else {
             // a cfg's set of sets lists them
@@ -10655,8 +11589,8 @@ impl<'a> Gen<'a> {
             Ast::SetEnum(xs) => {
                 let mut out: Option<SetRep> = None;
                 for x in xs {
-                    let r = match self.set_form(&env, x) {
-                        Some(Ast::SetFilter(..)) => match self.view_norm(var) {
+                    let r = match (self.set_form(&env, x), var) {
+                        (Some(Ast::SetFilter(..)), Some(var)) => match self.view_norm(var) {
                             ViewNorm::Always => SetRep::Enum,
                             ViewNorm::Never => self.set_rep(&env, x)?,
                             ViewNorm::Maybe => match self.set_rep(&env, x) {
@@ -11032,10 +11966,10 @@ impl<'a> Gen<'a> {
                 let (out, origs) = match (x, y) {
                     (Some(x), Some(y)) => (
                         self.select(cx, &cv, x, y)?,
-                        merge_branch_origins(x_orig, y_orig),
+                        OriginTree::branch(x_orig, y_orig),
                     ),
-                    (Some(v), None) => (v, x_orig.into_iter().map(|(id, _)| (id, true)).collect()),
-                    (None, Some(v)) => (v, y_orig.into_iter().map(|(id, _)| (id, true)).collect()),
+                    (Some(v), None) => (v, x_orig.make_conditional()),
+                    (None, Some(v)) => (v, y_orig.make_conditional()),
                     (None, None) => {
                         return Err(crate::cv::eval_error("both arms of an IF fail".into()));
                     }
@@ -11086,7 +12020,7 @@ impl<'a> Gen<'a> {
             v: V,
             read_of: Option<String>,
             lazy_dom: Option<LazyDom>,
-            origins: FnOrigins,
+            origins: OriginTree,
             sure: bool,
         }
         let mut acc: Option<CaseAcc> = match other {
@@ -11135,7 +12069,7 @@ impl<'a> Gen<'a> {
                     v: self.select(cx, &c, v, rest.v)?,
                     read_of: None,
                     lazy_dom: None,
-                    origins: merge_branch_origins(origins, rest.origins),
+                    origins: OriginTree::branch(origins, rest.origins),
                     sure: false,
                 },
             });
@@ -11149,7 +12083,7 @@ impl<'a> Gen<'a> {
                 } else {
                     cx.read_of = None;
                     cx.lazy_dom = None;
-                    cx.fn_origins = a.origins.into_iter().map(|(id, _)| (id, true)).collect();
+                    cx.fn_origins = a.origins.make_conditional();
                 }
                 a.v
             }
@@ -11566,7 +12500,9 @@ impl<'a> Gen<'a> {
                 {
                     if let Some(ld) = &cx.lazy_dom {
                         self.memo_lazy.borrow_mut().insert(key.clone(), ld.clone());
-                        merge_origins(&mut cx.fn_origins, vec![(cid.clone(), false)]);
+                        if matches!(ld, LazyDom::Lambda { .. }) {
+                            merge_origins(&mut cx.fn_origins.direct, vec![(cid.clone(), false)]);
+                        }
                     }
                     if !cx.fn_origins.is_empty() {
                         self.memo_origins
@@ -11611,8 +12547,8 @@ impl<'a> Gen<'a> {
                     if may_be_fn(&v) && !matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. })) {
                         self.record_fn_norm(cx, &[(cid.clone(), false)])?;
                     }
-                    if cx.lazy_dom.is_some() {
-                        merge_origins(&mut cx.fn_origins, vec![(cid, false)]);
+                    if matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. })) {
+                        merge_origins(&mut cx.fn_origins.direct, vec![(cid, false)]);
                     }
                     Ok(v)
                 }
@@ -11625,8 +12561,8 @@ impl<'a> Gen<'a> {
                     if may_be_fn(&v) && !matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. })) {
                         self.record_fn_norm(cx, &[(cid.clone(), false)])?;
                     }
-                    if cx.lazy_dom.is_some() {
-                        merge_origins(&mut cx.fn_origins, vec![(cid, false)]);
+                    if matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. })) {
+                        merge_origins(&mut cx.fn_origins.direct, vec![(cid, false)]);
                     }
                     Ok(v)
                 }
@@ -11720,7 +12656,9 @@ impl<'a> Gen<'a> {
                     self.memo_lazy
                         .borrow_mut()
                         .insert(n.to_string(), ld.clone());
-                    merge_origins(&mut cx.fn_origins, vec![(cid.clone(), false)]);
+                    if matches!(ld, LazyDom::Lambda { .. }) {
+                        merge_origins(&mut cx.fn_origins.direct, vec![(cid.clone(), false)]);
+                    }
                 }
                 if !cx.fn_origins.is_empty() {
                     self.memo_origins
@@ -12670,7 +13608,9 @@ impl<'a> Gen<'a> {
         if let Some(n) = n.strip_prefix(STANDARD) {
             let v = self.apply_standard(cx, env, n, args)?;
             cx.read_of = None;
-            cx.lazy_dom = None;
+            if n != "Print" {
+                cx.lazy_dom = None;
+            }
             return Ok(v);
         }
         // TLC primes a substituted variable under an instance's ENABLED as a variable of its
@@ -12712,7 +13652,9 @@ impl<'a> Gen<'a> {
         }
         let v = self.apply_standard(cx, env, n, args)?;
         cx.read_of = None;
-        cx.lazy_dom = None;
+        if n != "Print" {
+            cx.lazy_dom = None;
+        }
         Ok(v)
     }
 
@@ -12727,23 +13669,22 @@ impl<'a> Gen<'a> {
             return self.bin(cx, env, n, x, y);
         }
         let mut a = Vec::new();
-        let mut arg_origs: Vec<Vec<(CacheId, bool)>> = Vec::new();
-        let ev_args =
-            |cx: &mut Cx, a: &mut Vec<V>, arg_origs: &mut Vec<Vec<(CacheId, bool)>>| -> R<()> {
-                let trim = matches!(n, "Tail" | "SubSeq" | "Head");
-                if trim {
-                    TRIM.with(|t| t.set(t.get() + 1));
-                }
-                let r = args.iter().try_for_each(|x| {
-                    a.push(self.ev(cx, env, x)?);
-                    arg_origs.push(std::mem::take(&mut cx.fn_origins));
-                    Ok(())
-                });
-                if trim {
-                    TRIM.with(|t| t.set(t.get() - 1));
-                }
-                r
-            };
+        let mut arg_origs: Vec<OriginTree> = Vec::new();
+        let ev_args = |cx: &mut Cx, a: &mut Vec<V>, arg_origs: &mut Vec<OriginTree>| -> R<()> {
+            let trim = matches!(n, "Tail" | "SubSeq" | "Head");
+            if trim {
+                TRIM.with(|t| t.set(t.get() + 1));
+            }
+            let r = args.iter().try_for_each(|x| {
+                a.push(self.ev(cx, env, x)?);
+                arg_origs.push(std::mem::take(&mut cx.fn_origins));
+                Ok(())
+            });
+            if trim {
+                TRIM.with(|t| t.set(t.get() - 1));
+            }
+            r
+        };
         // TLC's operators that read or change the checker's state as it explores
         if let Some(r) = self.runtime_op(cx, env, n, args) {
             return r;
@@ -12766,7 +13707,7 @@ impl<'a> Gen<'a> {
                 for p in params {
                     args.push(self.ev(cx, env, p)?);
                     let orig = std::mem::take(&mut cx.fn_origins);
-                    self.record_fn_norm(cx, &orig)?;
+                    self.record_fn_norm(cx, &orig.flatten_conditional())?;
                 }
                 // which arguments TLC holds as functions, which some Java takes only as a
                 // tuple or record, though they are equal values
@@ -12809,7 +13750,7 @@ impl<'a> Gen<'a> {
             "PrintT" if args.len() == 1 => {
                 let v = self.ev(cx, env, &args[0])?;
                 let v_orig = std::mem::take(&mut cx.fn_origins);
-                self.record_fn_norm(cx, &v_orig)?;
+                self.record_print_norm(cx, &v, &v_orig)?;
                 if !self.builtins.prints_here() {
                     self.builtins.print_skipped("PrintT");
                     return Ok(V::C(CV::Bool(true)));
@@ -12825,27 +13766,33 @@ impl<'a> Gen<'a> {
             "Print" if args.len() == 2 => {
                 let out = self.ev(cx, env, &args[0])?;
                 let out_orig = std::mem::take(&mut cx.fn_origins);
+                self.record_print_norm(cx, &out, &out_orig)?;
                 let v = self.ev(cx, env, &args[1])?;
                 let v_orig = std::mem::take(&mut cx.fn_origins);
-                self.record_fn_norm(cx, &out_orig)?;
-                self.record_fn_norm(cx, &v_orig)?;
-                if !self.builtins.prints_here() {
+                let v_lazy = cx.lazy_dom.take();
+                let res = if !self.builtins.prints_here() {
                     self.builtins.print_skipped("Print");
-                    return Ok(v);
-                }
-                return match (self.const_cv(&out), self.const_cv(&v)) {
-                    (Some(out), Some(v)) => Ok(V::C(self.builtins.print2(&out, &v))),
-                    _ => {
-                        self.builtins.print_skipped("Print");
-                        Ok(v)
+                    v
+                } else {
+                    match (self.const_cv(&out), self.const_cv(&v)) {
+                        (Some(out), Some(vc)) => V::C(self.builtins.print2(&out, &vc)),
+                        _ => {
+                            self.builtins.print_skipped("Print");
+                            v
+                        }
                     }
                 };
+                cx.fn_origins = v_orig;
+                cx.lazy_dom = v_lazy;
+                return Ok(res);
             }
             // TLC's Java sorts a constant sequence by insertion, calling Op on two elements
             "SortSeq" if args.len() == 2 => {
                 let s = self.ev(cx, env, &args[0])?;
                 let s_orig = std::mem::take(&mut cx.fn_origins);
-                self.record_fn_norm(cx, &s_orig)?;
+                if !matches!(&s, V::C(CV::Tup(xs)) if xs.len() < 2) {
+                    self.record_fn_norm(cx, &s_orig.flatten_conditional())?;
+                }
                 let op = self.op_arg(env, &args[1])?;
                 let Some(c) = self.const_cv(&s) else {
                     return self.sort_seq(cx, &s, &op);
@@ -12923,16 +13870,19 @@ impl<'a> Gen<'a> {
             _ => {}
         }
         ev_args(cx, &mut a, &mut arg_origs)?;
-        if matches!(n, "ToString" | "TLCEval" | "TLCSet") {
+        if n == "ToString" {
+            for (v, orig) in a.iter().zip(&arg_origs) {
+                self.record_print_norm(cx, v, orig)?;
+            }
+        } else if matches!(n, "TLCEval" | "TLCSet") {
             for orig in &arg_origs {
-                self.record_fn_norm(cx, orig)?;
+                self.record_fn_norm(cx, &orig.flatten())?;
             }
         } else if n == "Cardinality"
             && let [s] = a.as_slice()
-            && !matches!(s, V::C(CV::Set(xs)) if xs.len() <= 1)
             && let Some(orig) = arg_origs.first()
         {
-            self.record_fn_norm(cx, orig)?;
+            self.record_set_sort_norm(cx, s, orig)?;
         }
         let seq_propagate = matches!(n, "Head" | "Tail" | "SubSeq" | "Append");
         // a sequence held as one of a set of constant tuples, such as a variable typed by
@@ -13295,16 +14245,16 @@ impl<'a> Gen<'a> {
         if let Ok(v) = &res {
             let mut out_orig = Vec::new();
             for orig in arg_origs {
-                merge_origins(&mut out_orig, orig);
+                merge_origins(&mut out_orig, orig.flatten());
             }
             // a sequence operator keeps its argument's values; any other result that may
             // hold a function may hold one of them
-            cx.fn_origins = if seq_propagate {
-                out_orig
-            } else if holds_no_fn(v) {
-                Vec::new()
+            cx.fn_origins = if holds_no_fn(v) {
+                OriginTree::default()
+            } else if seq_propagate {
+                OriginTree::from_other(out_orig)
             } else {
-                conditional_origins(&out_orig)
+                OriginTree::from_other(conditional_origins(&out_orig))
             };
         }
         res
@@ -13725,7 +14675,7 @@ impl<'a> Gen<'a> {
                     Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => return Err(m),
                     _ => {
                         sets.push(V::C(CV::Set(vec![])));
-                        origs.push(Vec::new());
+                        origs.push(OriginTree::default());
                     }
                 }
                 continue;
@@ -13759,16 +14709,17 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         bounds: &'a [Bound],
         sets: &[V],
-        origs: Option<&[Vec<(CacheId, bool)>]>,
+        origs: Option<&[OriginTree]>,
         search: bool,
     ) -> R<Vec<(Env<'a>, V, Vec<String>)>> {
         // each combination with its element's position in each bound
         let mut out = vec![(env.clone(), V::C(CV::Bool(true)), vec![], vec![])];
+        let empty_orig = OriginTree::default();
         for (bi, (b, s)) in bounds.iter().zip(sets).enumerate() {
-            let s_orig: &[(CacheId, bool)] =
-                origs.and_then(|os| os.get(bi)).map_or(&[], Vec::as_slice);
+            let s_orig: &OriginTree = origs.and_then(|os| os.get(bi)).unwrap_or(&empty_orig);
             let names: Vec<&String> = b.names.iter().collect();
             let groups = if b.tuple { 1 } else { names.len() };
+            let mrep = self.member_rep(None, env, &b.set, MEMBER_REP_DEPTH);
             if out.is_empty() {
                 match self.domain_of(cx, s) {
                     Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => return Err(m),
@@ -13800,6 +14751,7 @@ impl<'a> Gen<'a> {
                             x.clone(),
                             Some(&mut l2),
                             &held.per[i],
+                            if b.tuple { None } else { mrep },
                         )?;
                         let g2 = self.and(cx, g.clone(), gx.clone())?;
                         next.push((e2, g2, l2, p2));
@@ -13824,32 +14776,70 @@ impl<'a> Gen<'a> {
         cx: &Cx,
         env: &Env<'a>,
         set: &'a Ast,
-        s_orig: &[(CacheId, bool)],
+        s_orig: &OriginTree,
         members: &[Option<CV>],
     ) -> MemberOrigins {
         let n = members.len();
         if s_orig.is_empty() || n == 0 {
             return MemberOrigins {
-                per: vec![Vec::new(); n],
+                per: vec![OriginTree::default(); n],
                 ..Default::default()
             };
         }
-        if n == 1 {
+        if n == 1 && s_orig.elems.len() <= 1 {
+            let one = if s_orig.elems.len() == 1 && s_orig.other.is_empty() {
+                s_orig.elems[0].1.clone()
+            } else {
+                s_orig.clone()
+            };
             return MemberOrigins {
-                per: vec![s_orig.to_vec()],
+                per: vec![one],
                 ..Default::default()
             };
         }
+        let flat_cond = s_orig.flatten_conditional();
         let unsure = || MemberOrigins {
             sorted: Vec::new(),
-            maybe: conditional_origins(s_orig),
-            per: vec![conditional_origins(s_orig); n],
+            maybe: flat_cond.clone(),
+            per: vec![OriginTree::from_other(flat_cond.clone()); n],
         };
+        // use structured element origins when the set was built directly as a literal
+        if !s_orig.elems.is_empty()
+            && s_orig.other.is_empty()
+            && s_orig.elems.iter().all(|(k, _)| k.is_some())
+        {
+            let mut out = MemberOrigins::default();
+            for (_, eo) in &s_orig.elems {
+                merge_origins(&mut out.sorted, eo.direct.clone());
+                merge_origins(&mut out.maybe, eo.nested_conditional());
+            }
+            for m in members {
+                let Some(m) = m else {
+                    return unsure();
+                };
+                let mut matched: Vec<&OriginTree> = s_orig
+                    .elems
+                    .iter()
+                    .filter_map(|(c, eo)| (c.as_ref() == Some(m)).then_some(eo))
+                    .collect();
+                let held = match matched.len() {
+                    0 => OriginTree::default(),
+                    1 => matched.pop().unwrap().clone(),
+                    _ => {
+                        let mut acc = OriginTree::default();
+                        for eo in matched {
+                            merge_origins(&mut acc.other, eo.flatten_conditional());
+                        }
+                        acc
+                    }
+                };
+                out.per.push(held);
+            }
+            return out;
+        }
         let Some((Ast::SetEnum(xs), senv)) = self.set_form_env(env, set) else {
             return unsure();
         };
-        // each element's value, the bindings it reaches, and whether it is itself one
-        // unnormalized cached function
         let mut elems = Vec::with_capacity(xs.len());
         for x in xs {
             let mut probe = cx.clone();
@@ -13860,48 +14850,38 @@ impl<'a> Gen<'a> {
                 return unsure();
             };
             let origins = std::mem::take(&mut probe.fn_origins);
-            let whole = origins.len() == 1
-                && !origins[0].1
-                && matches!(probe.lazy_dom, Some(LazyDom::Lambda { .. }));
-            elems.push((c, origins, whole));
+            elems.push((c, origins));
         }
         let mut out = MemberOrigins::default();
-        for (_, origins, whole) in &elems {
-            if *whole {
-                merge_origins(&mut out.sorted, origins.clone());
-            } else {
-                merge_origins(&mut out.maybe, conditional_origins(origins));
-            }
+        for (_, origins) in &elems {
+            merge_origins(&mut out.sorted, origins.direct.clone());
+            merge_origins(&mut out.maybe, origins.nested_conditional());
         }
         for m in members {
             let Some(m) = m else {
                 return unsure();
             };
-            let mut held = Vec::new();
-            for (c, origins, _) in &elems {
-                if c == m {
-                    merge_origins(&mut held, origins.clone());
+            let mut matched: Vec<&OriginTree> = elems
+                .iter()
+                .filter_map(|(c, eo)| (c == m).then_some(eo))
+                .collect();
+            let held = match matched.len() {
+                0 => OriginTree::default(),
+                1 => matched.pop().unwrap().clone(),
+                _ => {
+                    let mut acc = OriginTree::default();
+                    for eo in matched {
+                        merge_origins(&mut acc.other, eo.flatten_conditional());
+                    }
+                    acc
                 }
-            }
+            };
             out.per.push(held);
         }
         out
     }
 
-    /// `env` with the `i`th member `x` of the bound `b` bound to its name `gi`, or taken apart
-    /// into its names for a tuple bound; with `lab`, each binding's `name=value` label
-    /// pushed onto it
-    fn bind_member(
-        env: &Env<'a>,
-        b: &'a Bound,
-        gi: usize,
-        i: usize,
-        x: V,
-        lab: Option<&mut Vec<String>>,
-    ) -> R<Env<'a>> {
-        Self::bind_member_with_origins(env, b, gi, i, x, lab, &[])
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn bind_member_with_origins(
         env: &Env<'a>,
         b: &'a Bound,
@@ -13909,7 +14889,8 @@ impl<'a> Gen<'a> {
         i: usize,
         x: V,
         mut lab: Option<&mut Vec<String>>,
-        origins: &[(CacheId, bool)],
+        origins: &OriginTree,
+        set_rep: Option<SetRep>,
     ) -> R<Env<'a>> {
         // a runtime member is named by its slot, as its value is not known
         let shown = |v: &V| match v {
@@ -13930,17 +14911,27 @@ impl<'a> Gen<'a> {
             if parts.len() != b.names.len() {
                 return Err("tuple bound over tuples of another length".into());
             }
-            for (n, p) in b.names.iter().zip(parts) {
+            for (j, (n, p)) in b.names.iter().zip(parts).enumerate() {
                 if let Some(l) = lab.as_deref_mut() {
                     l.push(format!("{n}={}", shown(&p)));
                 }
-                e2 = bind_with_origins(&e2, n, Bind::Val(p), origins.to_vec());
+                let p_orig = if holds_no_fn(&p) {
+                    OriginTree::default()
+                } else {
+                    origins.at(&CV::Int(j as i64 + 1))
+                };
+                e2 = bind_with_origins(&e2, n, Bind::Val(p), p_orig);
             }
         } else {
             if let Some(l) = lab {
                 l.push(format!("{}={}", b.names[gi], shown(&x)));
             }
-            e2 = bind_with_origins(&e2, &b.names[gi], Bind::Val(x), origins.to_vec());
+            let x_orig = if holds_no_fn(&x) {
+                OriginTree::default()
+            } else {
+                origins.clone()
+            };
+            e2 = bind_with_meta(&e2, &b.names[gi], Bind::Val(x), x_orig, set_rep);
         }
         Ok(e2)
     }
@@ -15232,12 +16223,12 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         v: V,
         mut lazy: Option<LazyDom>,
-        base_orig: &[(CacheId, bool)],
+        mut orig: OriginTree,
         base: &'a Ast,
         prev_ups: &'a [(Vec<PathEl>, Ast)],
         path: &'a [PathEl],
         e: &'a Ast,
-    ) -> R<(V, Option<LazyDom>, FnOrigins)> {
+    ) -> R<(V, Option<LazyDom>, OriginTree)> {
         let mut keys = Vec::with_capacity(path.len());
         for el in path {
             keys.push(match el {
@@ -15257,28 +16248,36 @@ impl<'a> Gen<'a> {
         }
         let doms = self.except_doms(env, base, prev_ups, &keys, lazy.as_ref());
         let leaf_lazy = lazy.as_ref().and_then(|l| l.at_path(&keys)).cloned();
+        let leaf_orig = orig.at_path(&keys);
         let prev_at = std::mem::replace(&mut cx.at_lazy, leaf_lazy);
-        let prev_at_orig = std::mem::replace(&mut cx.at_origins, base_orig.to_vec());
+        let prev_at_orig = std::mem::replace(&mut cx.at_origins, leaf_orig);
         let prev_rhs = cx.except_rhs_lazy.take();
+        let prev_rhs_orig = cx.except_rhs_orig.take();
         let raised_before = cx.raised;
         let res = self.except_at(cx, env, v, &keys, e, &doms);
-        let rhs_orig = std::mem::take(&mut cx.fn_origins);
         cx.at_lazy = prev_at;
         cx.at_origins = prev_at_orig;
         let rhs_lazy = std::mem::replace(&mut cx.except_rhs_lazy, prev_rhs);
+        let rhs_orig = std::mem::replace(&mut cx.except_rhs_orig, prev_rhs_orig);
         let v = res?;
         if cx.raised != raised_before && doms.iter().any(|d| matches!(d, ExceptDom::Lazy(_))) {
-            let globals: Vec<CacheId> = base_orig
-                .iter()
+            let globals: Vec<CacheId> = orig
+                .flatten()
+                .into_iter()
                 .filter(|(id, _)| id.is_global())
-                .map(|(id, _)| id.clone())
+                .map(|(id, _)| id)
                 .collect();
             self.record_global_lazy_use(&globals)?;
         }
         if let Some(ld) = rhs_lazy {
             LazyDom::set_path(&mut lazy, &keys, ld);
         }
-        Ok((v, lazy, rhs_orig))
+        if let Some(ro) = rhs_orig {
+            orig.set_path(&keys, ro);
+        } else {
+            orig.direct.clear();
+        }
+        Ok((v, lazy, orig))
     }
 
     /// Checks `key` against an unmaterialized `FcnLambdaValue`'s already-evaluated domain
@@ -15324,6 +16323,7 @@ impl<'a> Gen<'a> {
             let env2 = bind(env, "@", Bind::Val(v));
             let out = self.ev(cx, &env2, e)?;
             cx.except_rhs_lazy = Some(cx.lazy_dom.take());
+            cx.except_rhs_orig = Some(std::mem::take(&mut cx.fn_origins));
             return Ok(out);
         };
         let rest_doms = doms.get(1..).unwrap_or(&[]);
@@ -15592,7 +16592,7 @@ impl<'a> Gen<'a> {
         cx.touched_origins = outer;
         let v = r?;
         if !cx.fn_origins.is_empty() {
-            merge_origins(&mut cx.touched_origins, cx.fn_origins.clone());
+            merge_origins(&mut cx.touched_origins, cx.fn_origins.flatten());
         }
         Ok(v)
     }
@@ -15607,8 +16607,8 @@ impl<'a> Gen<'a> {
             return;
         }
         let mut reached = cx.touched_origins.clone();
-        merge_origins(&mut reached, std::mem::take(&mut cx.fn_origins));
-        cx.fn_origins = conditional_origins(&reached);
+        merge_origins(&mut reached, std::mem::take(&mut cx.fn_origins).flatten());
+        cx.fn_origins = OriginTree::from_other(conditional_origins(&reached));
     }
 
     #[inline(always)]
@@ -15762,13 +16762,12 @@ impl<'a> Gen<'a> {
         use V::C;
         let v = self.ev(cx, env, x)?;
         // a domain holds the function's keys, never the function itself
-        let keys: Option<FnOrigins> = (op == "DOMAIN").then(|| {
+        let keys: Option<OriginTree> = (op == "DOMAIN").then(|| {
             let own = self.own_cache_id(env, x);
-            let held: FnOrigins = std::mem::take(&mut cx.fn_origins)
-                .into_iter()
-                .filter(|(id, _)| Some(id) != own.as_ref())
-                .collect();
-            conditional_origins(&held)
+            let mut orig = std::mem::take(&mut cx.fn_origins);
+            orig.direct.retain(|(id, _)| Some(id) != own.as_ref());
+            let held = orig.flatten_conditional();
+            OriginTree::from_other(held)
         });
         let out = match (op, v) {
             ("SUBSET", C(c)) => self.mk_powerset(c),
@@ -15818,7 +16817,11 @@ impl<'a> Gen<'a> {
             (op, v) => Err(format!("{op} of {v:?}"))?,
         };
         if let Some(keys) = keys {
-            cx.fn_origins = keys;
+            cx.fn_origins = if holds_no_fn(&out) {
+                OriginTree::default()
+            } else {
+                keys
+            };
         }
         Ok(out)
     }
@@ -15978,7 +16981,7 @@ impl<'a> Gen<'a> {
                                 self.guarded_norm(cx, ms, true)?;
                                 // which runtime member holds a cached function, and whether
                                 // the sort reaches it, is not known
-                                self.record_fn_norm(cx, &conditional_origins(&s_orig))?;
+                                self.record_fn_norm(cx, &s_orig.flatten_conditional())?;
                                 self.guarded_bindings(env, &b.names[0], ms)
                             }
                             // a set literal holding maps, each element always present
@@ -15987,11 +16990,12 @@ impl<'a> Gen<'a> {
                                     xs.iter().map(|x| (x.clone(), C(CV::Bool(true)))).collect();
                                 unordered = ms.len() > 1;
                                 self.guarded_norm(cx, &ms, true)?;
-                                self.record_fn_norm(cx, &conditional_origins(&s_orig))?;
+                                self.record_fn_norm(cx, &s_orig.flatten_conditional())?;
                                 self.guarded_bindings(env, &b.names[0], &ms)
                             }
                             // a sparse set's slots are already in value order
                             _ => {
+                                let mrep = self.member_rep(None, env, &b.set, MEMBER_REP_DEPTH);
                                 let dom = self.domain_vals_of(cx, &s, true)?;
                                 let members: Vec<Option<CV>> =
                                     dom.iter().map(|(x, _)| self.const_cv(x)).collect();
@@ -16003,11 +17007,12 @@ impl<'a> Gen<'a> {
                                     .zip(held.per)
                                     .map(|((x, g), origins)| {
                                         (
-                                            bind_with_origins(
+                                            bind_with_meta(
                                                 env,
                                                 &b.names[0],
                                                 Bind::Val(x),
                                                 origins,
+                                                mrep,
                                             ),
                                             g,
                                         )
@@ -16082,7 +17087,7 @@ impl<'a> Gen<'a> {
                 // TLC stops at the first element that satisfies the body, so a later one is
                 // evaluated only where no earlier one did
                 let mut open = C(CV::Bool(true));
-                let mut choose_orig = Vec::new();
+                let mut choose_orig = OriginTree::default();
                 for (e2, g, _) in self.search_bindings(cx, env, std::slice::from_ref(&**b))? {
                     if choose_orig.is_empty()
                         && let Some(first_name) = b.names.first()
@@ -16141,27 +17146,48 @@ impl<'a> Gen<'a> {
                         Some(rest) => self.select(cx, &ok, x, rest)?,
                     });
                 }
-                cx.fn_origins = choose_orig;
-                acc.expect("a CHOOSE with candidates has a value")
+                let out = acc.expect("a CHOOSE with candidates has a value");
+                cx.fn_origins = if holds_no_fn(&out) {
+                    OriginTree::default()
+                } else {
+                    choose_orig
+                };
+                out
             }
             Ast::SetEnum(xs) => {
                 let mut vs = Vec::new();
-                let mut origs = Vec::new();
+                let mut elems = Vec::new();
+                let mut any_orig = false;
                 for x in xs {
-                    vs.push(self.ev(cx, env, x)?);
-                    merge_origins(&mut origs, std::mem::take(&mut cx.fn_origins));
+                    let v = self.ev(cx, env, x)?;
+                    let eo = std::mem::take(&mut cx.fn_origins);
+                    if !eo.is_empty() {
+                        any_orig = true;
+                    }
+                    elems.push((self.const_cv(&v), eo));
+                    vs.push(v);
                 }
-                cx.fn_origins = origs;
+                cx.fn_origins = if any_orig {
+                    OriginTree {
+                        elems,
+                        ..Default::default()
+                    }
+                } else {
+                    OriginTree::default()
+                };
                 norm(V::Elems(vs))
             }
             Ast::SetFilter(b, pred) => {
                 if let Some(v) = self.subset_filter(cx, env, b, pred)? {
+                    cx.fn_origins.clear();
                     return Ok(v);
                 }
                 if let Some(v) = self.fn_filter_split(cx, env, e, b)? {
+                    cx.fn_origins.clear();
                     return Ok(v);
                 }
                 let s = self.ev(cx, env, &b.set)?;
+                let s_orig = std::mem::take(&mut cx.fn_origins);
                 let lazy_base = !self.v_set_rep(&s).reducible();
                 let s = self.wide_elems(cx, &s)?.unwrap_or(s);
                 // over a sparse set, each slot's member is kept where it satisfies P
@@ -16173,48 +17199,126 @@ impl<'a> Gen<'a> {
                             None => C(CV::Bool(false)),
                         });
                     }
-                    return self.sp_keep(cx, &s, keep);
+                    let out = self.sp_keep(cx, &s, keep)?;
+                    cx.fn_origins = if holds_no_fn(&out) {
+                        OriginTree::default()
+                    } else {
+                        OriginTree::from_other(s_orig.flatten_conditional())
+                    };
+                    return Ok(out);
                 }
                 let (mut picked, mut kept) = (Vec::new(), Vec::new());
-                // each member bound only while P is evaluated on it, rather than every binding
-                // made first as `bindings` makes them, and a constant set's members built one
-                // at a time: a filter over a constant set of millions of records, as an Init
-                // may range over, would otherwise hold them all, several times over
-                let dom: Box<dyn Iterator<Item = (V, V)>> = match self.ev(cx, env, &b.set)? {
-                    C(c @ (CV::Set(_) | CV::Sym(_))) => {
-                        Box::new(c.members()?.map(|x| (C(x), C(CV::Bool(true)))))
-                    }
-                    s => Box::new(self.domain_vals_of(cx, &s, false)?.into_iter()),
-                };
-                for (i, (x, gx)) in dom.enumerate() {
-                    let e2 = Self::bind_member(env, b, 0, i, x, None)?;
-                    let g = self.and(cx, C(CV::Bool(true)), gx)?;
-                    let Some(v) = self.member_ev(cx, &e2, &g, pred)? else {
-                        continue;
-                    };
-                    let ok = self.and(cx, g, v)?;
-                    // a member P never keeps sets no bit, over a universe that is the set's own
-                    // rather than the members picked (`set_from_bits`)
-                    if matches!(ok, C(CV::Bool(false))) && matches!(s, C(_) | V::Set(..)) {
-                        continue;
-                    }
-                    // the element a bound names, or the tuple a tuple bound takes apart
-                    let mut parts = Vec::new();
-                    for n in &b.names {
-                        let Some(Bind::Val(V::C(x))) = lookup(&e2, n) else {
-                            unreachable!()
+                let mut kept_elems: Vec<(Option<CV>, OriginTree)> = Vec::new();
+                let mut any_kept_orig = false;
+                let mrep = self.member_rep(None, env, &b.set, MEMBER_REP_DEPTH);
+                // when `s_orig` is non-empty, TLC sorts a 2+-element domain before filtering and
+                // each bound member carries its own origins into `pred` and the kept set
+                if !s_orig.is_empty() {
+                    let dom = self.domain_vals_of(cx, &s, false)?;
+                    let members: Vec<Option<CV>> =
+                        dom.iter().map(|(x, _)| self.const_cv(x)).collect();
+                    let held = self.member_fn_origins(cx, env, &b.set, &s_orig, &members);
+                    self.record_fn_norm(cx, &held.sorted)?;
+                    self.record_fn_norm(cx, &held.maybe)?;
+                    for (i, ((x, gx), orig)) in dom.into_iter().zip(held.per).enumerate() {
+                        let e2 = Self::bind_member_with_origins(
+                            env,
+                            b,
+                            0,
+                            i,
+                            x,
+                            None,
+                            &orig,
+                            if b.tuple { None } else { mrep },
+                        )?;
+                        let g = self.and(cx, C(CV::Bool(true)), gx)?;
+                        let Some(v) = self.member_ev(cx, &e2, &g, pred)? else {
+                            continue;
                         };
-                        parts.push(x.clone());
+                        let ok = self.and(cx, g, v)?;
+                        if matches!(ok, C(CV::Bool(false))) && matches!(s, C(_) | V::Set(..)) {
+                            continue;
+                        }
+                        let mut parts = Vec::new();
+                        for n in &b.names {
+                            let Some(Bind::Val(V::C(x))) = lookup(&e2, n) else {
+                                unreachable!()
+                            };
+                            parts.push(x.clone());
+                        }
+                        let x = if b.tuple {
+                            CV::Tup(parts)
+                        } else {
+                            parts.swap_remove(0)
+                        };
+                        match ok {
+                            C(CV::Bool(true)) => {
+                                if !orig.is_empty() {
+                                    any_kept_orig = true;
+                                }
+                                kept_elems.push((Some(x.clone()), orig));
+                                kept.push(x);
+                            }
+                            C(CV::Bool(false)) => {}
+                            ok => {
+                                if !orig.is_empty() {
+                                    any_kept_orig = true;
+                                }
+                                kept_elems.push((Some(x.clone()), orig.make_conditional()));
+                                picked.push((x, ok));
+                            }
+                        }
                     }
-                    let x = if b.tuple {
-                        CV::Tup(parts)
-                    } else {
-                        parts.swap_remove(0)
+                } else {
+                    // each member bound only while P is evaluated on it, rather than every binding
+                    // made first as `bindings` makes them, and a constant set's members built one
+                    // at a time: a filter over a constant set of millions of records, as an Init
+                    // may range over, would otherwise hold them all, several times over
+                    let dom: Box<dyn Iterator<Item = (V, V)>> = match &s {
+                        C(c @ (CV::Set(_) | CV::Sym(_))) => {
+                            Box::new(c.members()?.map(|x| (C(x), C(CV::Bool(true)))))
+                        }
+                        s => Box::new(self.domain_vals_of(cx, s, false)?.into_iter()),
                     };
-                    // a member surely kept is held without its guard
-                    match ok {
-                        C(CV::Bool(true)) => kept.push(x),
-                        ok => picked.push((x, ok)),
+                    for (i, (x, gx)) in dom.enumerate() {
+                        let e2 = Self::bind_member_with_origins(
+                            env,
+                            b,
+                            0,
+                            i,
+                            x,
+                            None,
+                            &OriginTree::default(),
+                            if b.tuple { None } else { mrep },
+                        )?;
+                        let g = self.and(cx, C(CV::Bool(true)), gx)?;
+                        let Some(v) = self.member_ev(cx, &e2, &g, pred)? else {
+                            continue;
+                        };
+                        let ok = self.and(cx, g, v)?;
+                        // a member P never keeps sets no bit, over a universe that is the set's own
+                        // rather than the members picked (`set_from_bits`)
+                        if matches!(ok, C(CV::Bool(false))) && matches!(s, C(_) | V::Set(..)) {
+                            continue;
+                        }
+                        // the element a bound names, or the tuple a tuple bound takes apart
+                        let mut parts = Vec::new();
+                        for n in &b.names {
+                            let Some(Bind::Val(V::C(x))) = lookup(&e2, n) else {
+                                unreachable!()
+                            };
+                            parts.push(x.clone());
+                        }
+                        let x = if b.tuple {
+                            CV::Tup(parts)
+                        } else {
+                            parts.swap_remove(0)
+                        };
+                        // a member surely kept is held without its guard
+                        match ok {
+                            C(CV::Bool(true)) => kept.push(x),
+                            ok => picked.push((x, ok)),
+                        }
                     }
                 }
                 let filtered = if picked.is_empty() {
@@ -16223,15 +17327,48 @@ impl<'a> Gen<'a> {
                     picked.extend(kept.into_iter().map(|x| (x, C(CV::Bool(true)))));
                     self.set_from_bits(cx, &s, picked)?
                 };
-                if lazy_base {
+                let out = if lazy_base {
                     V::X(Box::new(SetX::Filter(Box::new(s), Box::new(filtered))))
                 } else {
                     filtered
-                }
+                };
+                cx.fn_origins = if holds_no_fn(&out) || !any_kept_orig {
+                    OriginTree::default()
+                } else {
+                    OriginTree {
+                        elems: kept_elems,
+                        ..Default::default()
+                    }
+                };
+                out
             }
             Ast::SetMap(x, bounds) => {
-                let picked = self.map_images(cx, env, x, bounds)?;
-                self.set_of_picked(cx, picked)?
+                let picked_all = self.map_images_with_origins(cx, env, x, bounds)?;
+                let mut picked = Vec::with_capacity(picked_all.len());
+                let mut elems = Vec::new();
+                let mut any_orig = false;
+                for (v, g, orig) in picked_all {
+                    let orig = if matches!(g, C(CV::Bool(true))) {
+                        orig
+                    } else {
+                        orig.make_conditional()
+                    };
+                    if !orig.is_empty() {
+                        any_orig = true;
+                    }
+                    elems.push((self.const_cv(&v), orig));
+                    picked.push((v, g));
+                }
+                let out = self.set_of_picked(cx, picked)?;
+                cx.fn_origins = if holds_no_fn(&out) || !any_orig {
+                    OriginTree::default()
+                } else {
+                    OriginTree {
+                        elems,
+                        ..Default::default()
+                    }
+                };
+                out
             }
             Ast::FuncCons(bounds, body) => {
                 // evaluate every bound's domain set once, reusing it for sequence construction,
@@ -16317,14 +17454,17 @@ impl<'a> Gen<'a> {
                     return Err("function over a runtime domain".into());
                 }
                 let mut nested = Vec::new();
-                let mut origs = Vec::new();
+                let mut entries = Vec::new();
                 for (e2, _, _) in combos {
                     let k = self.bound_key(&e2, bounds);
                     let val = self.ev(cx, &e2, body)?;
                     if let Some(ld) = cx.lazy_dom.take() {
                         nested.push((k.clone(), ld));
                     }
-                    merge_origins(&mut origs, std::mem::take(&mut cx.fn_origins));
+                    let vo = std::mem::take(&mut cx.fn_origins);
+                    if !vo.is_empty() {
+                        entries.push((k.clone(), vo));
+                    }
                     kv.push((k, val));
                 }
                 kv.sort_by(|a, b| a.0.cmp(&b.0));
@@ -16350,7 +17490,10 @@ impl<'a> Gen<'a> {
                 } else {
                     None
                 };
-                cx.fn_origins = origs;
+                cx.fn_origins = OriginTree {
+                    entries,
+                    ..Default::default()
+                };
                 regraph(&like, kv)
             }
             Ast::FuncSet(d, c) => match (self.ev(cx, env, d)?, self.ev(cx, env, c)?) {
@@ -16367,18 +17510,24 @@ impl<'a> Gen<'a> {
             Ast::Record(fs) => {
                 let mut out = Vec::new();
                 let mut nested = Vec::new();
-                let mut origs = Vec::new();
+                let mut entries = Vec::new();
                 for (n, x) in fs {
                     let v = self.ev(cx, env, x)?;
                     if let Some(ld) = cx.lazy_dom.take() {
                         nested.push((CV::Str(n.clone()), ld));
                     }
-                    merge_origins(&mut origs, std::mem::take(&mut cx.fn_origins));
+                    let vo = std::mem::take(&mut cx.fn_origins);
+                    if !vo.is_empty() {
+                        entries.push((CV::Str(n.clone()), vo));
+                    }
                     out.push((n.clone(), v));
                 }
                 out.sort_by(|a, b| a.0.cmp(&b.0));
                 cx.lazy_dom = (!nested.is_empty()).then_some(LazyDom::Nested(nested));
-                cx.fn_origins = origs;
+                cx.fn_origins = OriginTree {
+                    entries,
+                    ..Default::default()
+                };
                 norm(V::Rec(out))
             }
             Ast::RecordSet(fs) => {
@@ -16401,19 +17550,20 @@ impl<'a> Gen<'a> {
             Ast::Except(f, ups) => {
                 let mut v = self.ev(cx, env, f)?;
                 let mut lazy = cx.lazy_dom.take();
-                let base_orig = std::mem::take(&mut cx.fn_origins);
-                let mut out_orig = Vec::new();
+                let mut orig = std::mem::take(&mut cx.fn_origins);
                 for (i, (path, x)) in ups.iter().enumerate() {
-                    let (v2, l2, rhs_orig) =
-                        self.except(cx, env, v, lazy, &base_orig, f, &ups[..i], path, x)?;
+                    let (v2, l2, o2) =
+                        self.except(cx, env, v, lazy, orig, f, &ups[..i], path, x)?;
                     v = v2;
                     lazy = l2;
-                    merge_origins(&mut out_orig, rhs_orig);
+                    orig = o2;
                 }
                 cx.lazy_dom = lazy;
-                // the base's other values stay in the result, which TLC may build afresh
-                merge_origins(&mut out_orig, conditional_origins(&base_orig));
-                cx.fn_origins = out_orig;
+                cx.fn_origins = if holds_no_fn(&v) {
+                    OriginTree::default()
+                } else {
+                    orig
+                };
                 v
             }
             Ast::App(f, args) => {
@@ -16448,23 +17598,33 @@ impl<'a> Gen<'a> {
                 let r_orig = std::mem::take(&mut cx.fn_origins);
                 let out = self.field(cx, &rv, f)?;
                 cx.lazy_dom = r_lazy.and_then(|l| l.at(&CV::Str(f.clone())).cloned());
-                cx.fn_origins = r_orig;
+                cx.fn_origins = if holds_no_fn(&out) {
+                    OriginTree::default()
+                } else {
+                    r_orig.at(&CV::Str(f.clone()))
+                };
                 out
             }
             Ast::Tuple(xs) => {
                 let mut vs = Vec::new();
                 let mut nested = Vec::new();
-                let mut origs = Vec::new();
+                let mut entries = Vec::new();
                 for (i, x) in xs.iter().enumerate() {
                     let v = self.ev(cx, env, x)?;
                     if let Some(ld) = cx.lazy_dom.take() {
                         nested.push((CV::Int(i as i64 + 1), ld));
                     }
-                    merge_origins(&mut origs, std::mem::take(&mut cx.fn_origins));
+                    let vo = std::mem::take(&mut cx.fn_origins);
+                    if !vo.is_empty() {
+                        entries.push((CV::Int(i as i64 + 1), vo));
+                    }
                     vs.push(v);
                 }
                 cx.lazy_dom = (!nested.is_empty()).then_some(LazyDom::Nested(nested));
-                cx.fn_origins = origs;
+                cx.fn_origins = OriginTree {
+                    entries,
+                    ..Default::default()
+                };
                 norm(V::Tup(vs))
             }
             Ast::Lambda(..) => return Err("LAMBDA as a value".into()),
@@ -16553,9 +17713,9 @@ impl<'a> Gen<'a> {
         let Some((lenv, lazy, hops, global_ids)) = self.lazy_fn(cx, fenv, f, 0)? else {
             let fv = self.ev(cx, fenv, f)?;
             let fv_orig = std::mem::take(&mut cx.fn_origins);
-            let v = self.apply_args(cx, env, &fv, args)?;
-            let out = self.apply_rest(cx, v, then)?;
-            cx.fn_origins = fv_orig;
+            let (v, orig) = self.apply_args_with_orig(cx, env, &fv, args, &fv_orig)?;
+            let (out, orig) = self.apply_rest_with_orig(cx, v, then, orig)?;
+            cx.fn_origins = orig;
             return Ok(out);
         };
         let d = self.depth.get();
@@ -16593,6 +17753,49 @@ impl<'a> Gen<'a> {
             v = self.apply_args(cx, aenv, &v, args)?;
         }
         Ok(v)
+    }
+
+    fn apply_rest_with_orig(
+        &self,
+        cx: &mut Cx,
+        mut v: V,
+        then: Then<'_, 'a>,
+        mut orig: OriginTree,
+    ) -> R<(V, OriginTree)> {
+        for (aenv, args) in then {
+            let (next_v, next_orig) = self.apply_args_with_orig(cx, aenv, &v, args, &orig)?;
+            v = next_v;
+            orig = next_orig;
+        }
+        Ok((v, orig))
+    }
+
+    fn apply_args_with_orig(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        fv: &V,
+        args: &'a [Ast],
+        orig: &OriginTree,
+    ) -> R<(V, OriginTree)> {
+        let mut ks = Vec::new();
+        for a in args {
+            ks.push(self.ev(cx, env, a)?);
+        }
+        let k = if ks.len() == 1 {
+            ks.pop().unwrap()
+        } else {
+            norm(V::Tup(ks))
+        };
+        let out = self.apply(cx, fv, &k)?;
+        let out_orig = if holds_no_fn(&out) {
+            OriginTree::default()
+        } else if let V::C(kc) = &k {
+            orig.at(kc)
+        } else {
+            orig.at_any()
+        };
+        Ok((out, out_orig))
     }
 
     /// Constructor `body` at a key, its names bound in `env`, where `g` holds: its value,
@@ -17691,6 +18894,61 @@ impl<'a> Gen<'a> {
                 (p, q) if p == q => p,
                 _ => return None,
             },
+            Ast::Let(defs, body) => {
+                let e2 = self.bind_let(&env, defs);
+                return self.set_rep_at(&e2, body, depth);
+            }
+            Ast::Case(arms, other) => {
+                let mut out: Option<SetRep> = None;
+                for (_, body) in arms {
+                    let r = rep(body)?;
+                    match out {
+                        Some(o) if o != r => return None,
+                        _ => out = Some(r),
+                    }
+                }
+                if let Some(o) = other {
+                    let r = rep(o)?;
+                    match out {
+                        Some(prev) if prev != r => return None,
+                        _ => out = Some(r),
+                    }
+                }
+                out?
+            }
+            Ast::Apply(n, args) => {
+                if let Ok(Some((body, call_env))) = self.user_call(&env, n, args) {
+                    return self.set_rep_at(&call_env, body, depth);
+                }
+                if n.strip_prefix(STANDARD).unwrap_or(n) == "Permutations" && args.len() == 1 {
+                    SetRep::Enum
+                } else {
+                    return None;
+                }
+            }
+            Ast::App(f, args) => match self.set_form_env(&env, f)? {
+                (Ast::FuncCons(bounds, body), mut fenv) => {
+                    // shadow bound names so body's set rep cannot accidentally resolve an outer name
+                    for b in bounds {
+                        for name in &b.names {
+                            fenv = bind(&fenv, name, Bind::Val(V::C(CV::Bool(false))));
+                        }
+                    }
+                    return self.set_rep_at(&fenv, body, depth);
+                }
+                (Ast::Tuple(xs), tenv) if let [Ast::Num(k)] = args.as_slice() => {
+                    let idx = usize::try_from(*k - 1).ok()?;
+                    return self.set_rep_at(&tenv, xs.get(idx)?, depth);
+                }
+                _ => return None,
+            },
+            Ast::Field(r, field) => match self.set_form_env(&env, r)? {
+                (Ast::Record(fs), renv) => {
+                    let (_, rhs) = fs.iter().find(|(n, _)| n == field)?;
+                    return self.set_rep_at(&renv, rhs, depth);
+                }
+                _ => return None,
+            },
             _ => return None,
         })
     }
@@ -17715,14 +18973,21 @@ impl<'a> Gen<'a> {
             let Ast::Ident(n) = s else {
                 return None;
             };
-            if lookup_frame(&env, n).is_none() {
+            if let Some(fr) = lookup_frame(&env, n) {
+                if matches!(fr.b, Bind::Val(_)) {
+                    return fr.set_rep;
+                }
+            } else {
                 let r = self.resolve_subst(n)?;
                 if self.vars.iter().any(|v| v == r) {
                     return match self.var_set_rep(r) {
                         VarSetRep::Empty | VarSetRep::Enum => Some(SetRep::Enum),
                         VarSetRep::Interval => Some(SetRep::Interval),
                         VarSetRep::Subset | VarSetRep::ConstLazy(_) => Some(SetRep::Lazy),
-                        VarSetRep::EmptyOrSubset | VarSetRep::Unknown => None,
+                        VarSetRep::EnumOrInterval
+                        | VarSetRep::EmptyOrSubset
+                        | VarSetRep::EnumOrSubset(_)
+                        | VarSetRep::Unknown => None,
                     };
                 }
                 if matches!(self.consts.get(r), Some(CV::Set(_))) {
@@ -18042,7 +19307,13 @@ impl<'a> Gen<'a> {
         };
         let r = self.mem_through(cx, env, &x, s)?;
         if r.is_some() && !x_orig.is_empty() {
-            self.record_fn_norm(cx, &x_orig)?;
+            let is_empty_set = matches!(&x, V::C(CV::Set(xs)) if xs.is_empty())
+                || matches!(&x, V::Elems(xs) if xs.is_empty());
+            let is_subset = matches!(self.set_form(env, s), Some(Ast::Prefix("SUBSET", _)));
+            if !(is_subset && is_empty_set) {
+                self.record_fn_norm(cx, &x_orig.direct)?;
+                self.record_fn_norm(cx, &x_orig.nested_conditional())?;
+            }
         }
         Ok(r)
     }
@@ -18056,7 +19327,7 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         a: &'a Ast,
         s: &'a Ast,
-    ) -> R<Option<(V, FnOrigins)>> {
+    ) -> R<Option<(V, OriginTree)>> {
         let mut probe = cx.clone();
         if self.rt.probe(|| self.ev(&mut probe, env, s)).0.is_ok() {
             return Ok(None);
@@ -18191,8 +19462,9 @@ impl<'a> Gen<'a> {
             None => return Ok(None),
         };
         let r = self.all_inside(cx, &x, |cx, e| self.mem_through(cx, env, e, s))?;
-        if r.is_some() && !x_orig.is_empty() {
-            self.record_fn_norm(cx, &x_orig)?;
+        if r.is_some() && !x_orig.is_empty() && !self.is_const_empty(&x) {
+            self.record_set_sort_norm(cx, &x, &x_orig)?;
+            self.record_fn_norm(cx, &x_orig.flatten_conditional())?;
         }
         Ok(r)
     }
@@ -18484,8 +19756,10 @@ impl<'a> Gen<'a> {
             let x_orig = std::mem::take(&mut cx.fn_origins);
             let yv = self.ev(cx, &senv, y)?;
             let y_orig = std::mem::take(&mut cx.fn_origins);
-            self.record_fn_norm(cx, &x_orig)?;
-            self.record_fn_norm(cx, &y_orig)?;
+            let y_search = self.search_of(&senv, y, &yv);
+            if surely_set(&x) {
+                self.record_subseteq_norm(cx, &x, &x_orig, &yv, &y_orig, y_search)?;
+            }
             let sv = match yv {
                 C(yc) => C(CV::Sym(Box::new(Sym::Subset(yc)))),
                 v @ (V::Set(..) | V::Elems(_) | V::H(_) | V::Sparse(..) | V::X(_)) => {
@@ -18549,31 +19823,23 @@ impl<'a> Gen<'a> {
         let y_orig = std::mem::take(&mut cx.fn_origins);
         match op {
             "=" => {
-                self.record_fn_norm(cx, &x_orig)?;
-                self.record_fn_norm(cx, &y_orig)?;
+                self.record_eq_norm(cx, &x, &x_orig, &y, &y_orig)?;
                 self.tlc_eq(cx, &x, &y)
             }
             "#" | "/=" => {
-                self.record_fn_norm(cx, &x_orig)?;
-                self.record_fn_norm(cx, &y_orig)?;
+                self.record_eq_norm(cx, &x, &x_orig, &y, &y_orig)?;
                 let e = self.tlc_eq(cx, &x, &y)?;
                 self.not(cx, e)
             }
             "<=>" | "\\equiv" => self.eq(cx, &x, &y),
             "\\in" => {
-                if !matches!(&y, V::C(CV::Set(xs)) if xs.is_empty()) {
-                    self.record_fn_norm(cx, &x_orig)?;
-                    self.record_fn_norm(cx, &y_orig)?;
-                }
                 let search = self.search_of(env, b, &y);
+                self.record_mem_norm(cx, &x, &x_orig, &y, &y_orig, search)?;
                 self.mem_by(cx, &x, &y, search)
             }
             "\\notin" => {
-                if !matches!(&y, V::C(CV::Set(xs)) if xs.is_empty()) {
-                    self.record_fn_norm(cx, &x_orig)?;
-                    self.record_fn_norm(cx, &y_orig)?;
-                }
                 let search = self.search_of(env, b, &y);
+                self.record_mem_norm(cx, &x, &x_orig, &y, &y_orig, search)?;
                 let m = self.mem_by(cx, &x, &y, search)?;
                 self.not(cx, m)
             }
@@ -18581,33 +19847,88 @@ impl<'a> Gen<'a> {
             | "\\geq" => self.arith(cx, op, x, y),
             ".." => self.range(cx, &x, &y),
             "\\cup" | "\\cap" | "\\" => {
-                let normalizes = op != "\\cup"
-                    || (self.v_set_rep(&x).reducible() && self.v_set_rep(&y).reducible());
-                if normalizes {
-                    self.record_fn_norm(cx, &x_orig)?;
-                    self.record_fn_norm(cx, &y_orig)?;
+                let x_empty = self.is_const_empty(&x);
+                let y_empty = self.is_const_empty(&y);
+                let both_reducible =
+                    self.v_set_rep(&x).reducible() && self.v_set_rep(&y).reducible();
+                let mut out_orig = OriginTree::default();
+                match op {
+                    "\\cup" => {
+                        if !both_reducible {
+                            // lazy SetCupValue: neither operand is normalized now
+                            let mut merged = x_orig.flatten();
+                            merge_origins(&mut merged, y_orig.flatten());
+                            out_orig = OriginTree::from_other(merged);
+                        } else if x_empty {
+                            out_orig = y_orig;
+                        } else if y_empty {
+                            out_orig = x_orig;
+                        } else {
+                            let x_non_empty = matches!(&x, V::C(CV::Set(xs)) if !xs.is_empty());
+                            let y_non_empty = matches!(&y, V::C(CV::Set(ys)) if !ys.is_empty());
+                            if x_non_empty && y_non_empty {
+                                // reducible union of two nonempty sets builds and normalizes a SetEnumValue
+                                self.record_set_elem_norms(cx, &x_orig)?;
+                                self.record_set_elem_norms(cx, &y_orig)?;
+                            } else {
+                                self.record_fn_norm(cx, &x_orig.flatten_conditional())?;
+                                self.record_fn_norm(cx, &y_orig.flatten_conditional())?;
+                            }
+                            let mut merged = x_orig.flatten();
+                            merge_origins(&mut merged, y_orig.flatten());
+                            out_orig = OriginTree::from_other(merged);
+                        }
+                    }
+                    "\\cap" => {
+                        if !x_empty && !y_empty {
+                            self.record_fn_norm(cx, &x_orig.flatten_conditional())?;
+                            self.record_fn_norm(cx, &y_orig.flatten_conditional())?;
+                            let mut merged = x_orig.flatten_conditional();
+                            merge_origins(&mut merged, y_orig.flatten_conditional());
+                            out_orig = OriginTree::from_other(merged);
+                        }
+                    }
+                    "\\" => {
+                        if x_empty {
+                            // empty left set stays empty without comparing anything
+                        } else if y_empty {
+                            out_orig = x_orig;
+                        } else {
+                            self.record_fn_norm(cx, &x_orig.flatten_conditional())?;
+                            self.record_fn_norm(cx, &y_orig.flatten_conditional())?;
+                            out_orig = x_orig.make_conditional();
+                        }
+                    }
+                    _ => unreachable!(),
                 }
                 let v = self.set_op(cx, op, x, y)?;
-                if !normalizes {
-                    let mut orig = x_orig;
-                    merge_origins(&mut orig, y_orig);
-                    cx.fn_origins = orig;
-                }
+                cx.fn_origins = if holds_no_fn(&v) {
+                    OriginTree::default()
+                } else {
+                    out_orig
+                };
                 Ok(v)
             }
             "\\subseteq" => {
-                self.record_fn_norm(cx, &x_orig)?;
-                self.record_fn_norm(cx, &y_orig)?;
+                let search = self.search_of(env, b, &y);
+                self.record_subseteq_norm(cx, &x, &x_orig, &y, &y_orig, search)?;
                 self.subseteq(cx, &x, &y)
             }
             "\\supseteq" => {
-                self.record_fn_norm(cx, &x_orig)?;
-                self.record_fn_norm(cx, &y_orig)?;
+                let search = self.search_of(env, a, &x);
+                self.record_subseteq_norm(cx, &y, &y_orig, &x, &x_orig, search)?;
                 self.subseteq(cx, &y, &x)
             }
             "\\subset" => {
-                self.record_fn_norm(cx, &x_orig)?;
-                self.record_fn_norm(cx, &y_orig)?;
+                let search = self.search_of(env, b, &y);
+                self.record_subseteq_norm(cx, &x, &x_orig, &y, &y_orig, search)?;
+                self.record_eq_norm(
+                    cx,
+                    &x,
+                    &x_orig.make_conditional(),
+                    &y,
+                    &y_orig.make_conditional(),
+                )?;
                 let sub = self.subseteq(cx, &x, &y)?;
                 let same = self.eq(cx, &x, &y)?;
                 let differ = self.not(cx, same)?;
@@ -18615,39 +19936,75 @@ impl<'a> Gen<'a> {
             }
             "\\o" => self.concat(cx, x, y),
             ":>" => {
-                let mut orig = x_orig;
-                merge_origins(&mut orig, y_orig);
-                let out = match x {
+                let (out, orig) = match x {
                     C(k) => {
                         if let Some(ld) = y_lazy {
                             cx.lazy_dom = Some(LazyDom::Nested(vec![(k.clone(), ld)]));
                         }
-                        norm(V::Fun(vec![(k, y)]))
+                        let mut orig = OriginTree::default();
+                        if !y_orig.is_empty() {
+                            orig.entries.push((k.clone(), y_orig));
+                        }
+                        merge_origins(&mut orig.other, x_orig.flatten_conditional());
+                        (norm(V::Fun(vec![(k, y)])), orig)
                     }
-                    k => self
-                        .map_single(cx, &k, y)?
-                        .ok_or_else(|| ":> with a runtime key of too many values".to_string())?,
+                    k => {
+                        let out = self.map_single(cx, &k, y)?.ok_or_else(|| {
+                            ":> with a runtime key of too many values".to_string()
+                        })?;
+                        let mut other = x_orig.flatten_conditional();
+                        merge_origins(&mut other, y_orig.flatten());
+                        (out, OriginTree::from_other(other))
+                    }
                 };
                 cx.fn_origins = orig;
                 Ok(out)
             }
             "@@" => {
-                self.record_fn_norm(cx, &x_orig)?;
-                self.record_fn_norm(cx, &y_orig)?;
+                // `@@` converts the two outer functions to `FcnRcdValue` without normalizing
+                // their stored values
+                self.record_fn_norm(cx, &x_orig.direct)?;
+                self.record_fn_norm(cx, &y_orig.direct)?;
                 let (Some(g), Some(h)) = (graph(&x), graph(&y)) else {
-                    return self
+                    let out = self
                         .map_merge(cx, &x, &y)?
-                        .ok_or_else(|| "@@ of non-functions".into());
+                        .ok_or_else(|| "@@ of non-functions".to_string())?;
+                    let mut other = x_orig.nested_conditional();
+                    merge_origins(&mut other, y_orig.nested_conditional());
+                    cx.fn_origins = if holds_no_fn(&out) {
+                        OriginTree::default()
+                    } else {
+                        OriginTree::from_other(other)
+                    };
+                    return Ok(out);
                 };
                 let keys = |kv: &[(CV, V)]| kv.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
                 self.graph_merge_clash(cx, &keys(&g), &keys(&h))?;
+                let mut entries = Vec::new();
+                let mut other = x_orig.other.clone();
+                merge_origins(&mut other, y_orig.other.clone());
                 let mut kv = g;
+                for (k, _) in &kv {
+                    let eo = x_orig.at(k);
+                    if !eo.is_empty() {
+                        entries.push((k.clone(), eo));
+                    }
+                }
                 for (k, v) in h {
                     if !kv.iter().any(|(d, _)| *d == k) {
+                        let eo = y_orig.at(&k);
+                        if !eo.is_empty() {
+                            entries.push((k.clone(), eo));
+                        }
                         kv.push((k, v));
                     }
                 }
                 kv.sort_by(|a, b| a.0.cmp(&b.0));
+                cx.fn_origins = OriginTree {
+                    entries,
+                    other,
+                    ..Default::default()
+                };
                 Ok(norm(V::Fun(kv)))
             }
             op if op == crate::act::CDOT && self.cdot => Err("\\cdot outside an action".into()),

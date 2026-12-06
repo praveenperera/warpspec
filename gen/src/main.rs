@@ -1931,6 +1931,10 @@ pub struct ViewCode {
     /// bijection that never gives 0, as for a one-word state
     pub one_word: bool,
     pub lay: ty::Lay,
+    /// Global cached functions unconditionally normalized whenever this VIEW is fingerprinted
+    pub(crate) fn_always: Vec<stage::CacheId>,
+    /// Global cached functions conditionally normalized by this VIEW
+    pub(crate) fn_cond: Vec<stage::CacheId>,
 }
 
 /// The cfg's INVARIANTs, then its `[]P` PROPERTIES, staged over `s`: the shared statements,
@@ -3470,6 +3474,27 @@ fn compile_staged(
                         let mut vw = vec![0u64; vc.words];
                         g.pack_const(&vc.lay, &v, &mut vw)
                             .map_err(|m| eyre!("VIEW {n} of an initial state: {m}"))?;
+                        // fingerprinting the initial state's view normalizes any cached function
+                        // returned in its value before invariants or later states run
+                        let mut always = Vec::new();
+                        let mut cond = Vec::new();
+                        for (id, c) in cx.fn_origins.flatten() {
+                            if c {
+                                cond.push(id);
+                            } else {
+                                always.push(id);
+                            }
+                        }
+                        if let Some(norms) = cx.fn_norms.as_deref() {
+                            for (id, rec) in norms {
+                                if rec.sure.iter().any(|p| p.is_empty()) {
+                                    always.push(id.clone());
+                                } else {
+                                    cond.push(id.clone());
+                                }
+                            }
+                        }
+                        g.promote_view_fn_norms(&always, &cond, true).map_err(e)?;
                         if !init_views.insert(vw) {
                             unpacked = true;
                             continue;
@@ -3503,6 +3528,10 @@ fn compile_staged(
     let mut init_brs = init_brs;
     if let Some(i) = cut {
         init_brs.truncate(i);
+    }
+    if let Some(vc) = &view {
+        g.promote_view_fn_norms(&vc.fn_always, &vc.fn_cond, !init.is_empty())
+            .map_err(e)?;
     }
 
     // Init is evaluated whole before the checks of its states, where TLC evaluates the
@@ -6099,6 +6128,8 @@ fn failing_view(n: &str, why: &str, notes: &mut Vec<String>) -> Result<(ViewCode
             words: 1,
             one_word: true,
             lay,
+            fn_always: Vec::new(),
+            fn_cond: Vec::new(),
         },
         line,
     ))
@@ -6118,8 +6149,13 @@ fn view_code<'a>(
     (int_bits, seq_words): (u32, Option<u32>),
     notes: &mut Vec<String>,
 ) -> Result<(ViewCode, String)> {
+    // keep global normalization state untouched while staging VIEW before Init runs; the
+    // bindings VIEW normalizes are promoted once Init actually fingerprints a state
+    let fn_snap = g.snap_fn_norms();
     let mut cx = Cx::on("s");
-    let v = match g.ev(&mut cx, &None, body) {
+    let ev = g.ev(&mut cx, &None, body);
+    g.restore_fn_norms(fn_snap);
+    let v = match ev {
         // TLC evaluates a constant-level view once, at startup, and rejects it when that
         // succeeds; one whose evaluation or normalization fails, such as {<<1>>, <<TRUE>>},
         // stays an expression, failing per state, and `ENABLED` lifts a view above that level
@@ -6172,6 +6208,26 @@ fn view_code<'a>(
     let mut writes = Vec::new();
     g.write_lay(&mut cx, &lay, &v, &mut writes)
         .map_err(|m| eyre!("VIEW {n}: {m}"))?;
+    // cached functions returned in the VIEW value or normalized while evaluating it are
+    // normalized whenever TLC fingerprints a state under this VIEW
+    let mut fn_always = Vec::new();
+    let mut fn_cond = Vec::new();
+    for (id, c) in cx.fn_origins.flatten() {
+        if c {
+            fn_cond.push(id);
+        } else {
+            fn_always.push(id);
+        }
+    }
+    if let Some(norms) = cx.fn_norms.as_deref() {
+        for (id, rec) in norms {
+            if rec.sure.iter().any(|p| p.is_empty()) {
+                fn_always.push(id.clone());
+            } else {
+                fn_cond.push(id.clone());
+            }
+        }
+    }
     // any check failing is an error TLC raises evaluating the view, or a value its encoding
     // cannot hold; either stops the run
     let ok: Vec<String> = cx.checks.iter().map(|(c, _)| format!("({c})")).collect();
@@ -6188,6 +6244,8 @@ fn view_code<'a>(
             words,
             one_word,
             lay,
+            fn_always,
+            fn_cond,
         },
         line,
     ))

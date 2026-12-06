@@ -382,3 +382,87 @@ fn a_member_a_variable_stores_keeps_tlc_set_representation() {
         errs_at_first_interval(at, code, v, "evaluation")
     });
 }
+
+/// A variable whose stored set representations join to `TaggedSet::Unknown` (such as `{}`
+/// joined with an empty product `{} \X {}`, empty function set `[{1} -> {}]`, empty record
+/// set `[a : {}]`, or `{<<1, 1>>}` joined with `{1} \X {1}`) must never fall through to
+/// listed membership, including for set-valued queries (`{} \notin f`) and non-tuple queries
+/// (`[a |-> 1] \notin f`). TLC 2.19 exits 76 on each of these; warpspec stops with an
+/// encoding overflow rather than giving a false pass. A set returned by applying a function
+/// constructor (`[i \in {0} |-> 1..2][0]`) keeps its `Interval` representation (exit 76)
+/// while `[i \in {0} |-> {1, 2}][0]` stays listed (exit 0)
+#[test]
+fn unknown_stored_set_forms_refuse_and_function_stored_intervals_keep_rep() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let unknown_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let unknown_cases = [
+        (
+            "EmptyProductStored",
+            "f = {}",
+            r"f' = ({} \X {})",
+            r"{} \notin f",
+        ),
+        (
+            "EmptyProductMember",
+            r"f \in {{}}",
+            r"f' = ({} \X {})",
+            r"{} \notin f",
+        ),
+        (
+            "EmptyFuncSetStored",
+            "f = {}",
+            r"f' = [{1} -> {}]",
+            r"{} \notin f",
+        ),
+        (
+            "EmptyRecSetStored",
+            "f = {}",
+            r"f' = [a : {}]",
+            r"{} \notin f",
+        ),
+        (
+            "NonEmptyProdVsEnumRecQuery",
+            "f = {<<1, 1>>}",
+            r"f' = ({1} \X {1})",
+            r"[a |-> 1] \notin f",
+        ),
+    ];
+    for (name, init_f, next_f, inv) in unknown_cases {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC, FiniteSets\nVARIABLES v, f\nInit == v = 0 /\\ {init_f}\nNext == v = 0 /\\ v' = 1 /\\ {next_f}\nInv == IF v = 0 THEN TRUE ELSE {inv}\n====\n"
+        );
+        check_all_modes(dir.path(), name, &tla, unknown_cfg, |at, code, v| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        });
+    }
+
+    // function application returning an interval vs a listed set
+    let fn_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    let fn_tla = |name: &str, rhs: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nCONSTANT m\nVARIABLES v, f\nInit == v = 0 /\\ f = {rhs}\nNext == v = 0 /\\ v' = 1 /\\ UNCHANGED f\nInv == IF v = 0 THEN TRUE ELSE LET G == [i \\in f |-> i] IN G = G /\\ [G EXCEPT ![m] = 0][1] = 1\n====\n"
+        )
+    };
+    check_all_modes(
+        dir.path(),
+        "FunctionStoresInterval",
+        &fn_tla("FunctionStoresInterval", r"[i \in {0} |-> 1..2][0]"),
+        fn_cfg,
+        |at, code, v| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        },
+    );
+    check_all_modes(
+        dir.path(),
+        "FunctionStoresEnum",
+        &fn_tla("FunctionStoresEnum", r"[i \in {0} |-> {1, 2}][0]"),
+        fn_cfg,
+        |at, code, v| holds(at, code, v, (2, 2, 2)),
+    );
+}

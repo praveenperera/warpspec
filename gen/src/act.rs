@@ -11,16 +11,12 @@
 use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::{
     Bind, CacheId, Cx, Env, FAMILY_COPY_BYTES, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh, Gen,
-    Kind, SetX, V, ViewNorm, WITNESS_ELEMS, bind, bound_before_enabled, is_fresh, lookup,
+    Kind, OriginTree, SetX, V, ViewNorm, WITNESS_ELEMS, bind, bound_before_enabled, is_fresh,
+    lookup,
 };
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound, Def};
-
-/// `origins` with each binding marked as reached only under some condition
-fn maybe(origins: &[(CacheId, bool)]) -> Vec<(CacheId, bool)> {
-    origins.iter().map(|(id, _)| (id.clone(), true)).collect()
-}
 
 /// Above this many members, an action-level `\E` over a constant set in a model that holds
 /// interned values walks the set in one family slot rather than a slot per member
@@ -663,14 +659,15 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         rhs: &'a Ast,
         s: &V,
-        s_orig: &[(CacheId, bool)],
+        s_orig: &OriginTree,
     ) -> R<Option<Vec<Cx>>> {
         let Some(members) = self.sparse_members(b0, s)? else {
             return Ok(None);
         };
         // which runtime member holds a cached function is not known
-        self.record_fn_norm(b0, &maybe(s_orig))?;
-        self.record_stored(b0, v, &maybe(s_orig))?;
+        let cond = s_orig.flatten_conditional();
+        self.record_fn_norm(b0, &cond)?;
+        self.record_stored(b0, v, &cond)?;
         b0.act.fixed = true;
         let mut out = Vec::new();
         for (i, (x, g)) in members.into_iter().enumerate() {
@@ -738,7 +735,7 @@ impl<'a> Gen<'a> {
                         b.keeps.insert(v.clone());
                     }
                     let rhs_orig = std::mem::take(&mut b.fn_origins);
-                    self.record_stored(&mut b, &v, &rhs_orig)?;
+                    self.record_stored(&mut b, &v, &rhs_orig.flatten())?;
                     let val = self.stored_value(&v, env, rhs, val);
                     b.assigns.insert(v, val);
                     return Ok(vec![b]);
@@ -1421,8 +1418,9 @@ impl<'a> Gen<'a> {
             let s_orig = std::mem::take(&mut b0.fn_origins);
             if let V::H(h) = &s {
                 // which interned member holds a cached function is not known
-                self.record_fn_norm(&mut b0, &maybe(&s_orig))?;
-                self.record_stored(&mut b0, &v, &maybe(&s_orig))?;
+                let cond = s_orig.flatten_conditional();
+                self.record_fn_norm(&mut b0, &cond)?;
+                self.record_stored(&mut b0, &v, &cond)?;
                 return self.assign_h_member(e, b0, &v, h);
             }
             let mark = (b0.checks.len(), b0.err_at.len());
@@ -1480,7 +1478,7 @@ impl<'a> Gen<'a> {
                 let Some(mut b) = self.guard(b0.clone(), g)? else {
                     continue;
                 };
-                self.record_stored(&mut b, &v, &origins)?;
+                self.record_stored(&mut b, &v, &origins.flatten())?;
                 b.label.push(format!("{v}'={x}"));
                 let x = self.stored_member(&v, env, rhs, V::C(x));
                 b.assigns.insert(v.clone(), x);
@@ -1501,7 +1499,7 @@ impl<'a> Gen<'a> {
         v: &str,
         env: &Env<'a>,
         rhs: &'a Ast,
-        s_orig: &[(CacheId, bool)],
+        s_orig: &OriginTree,
         members: &[CV],
     ) -> R<()> {
         if s_orig.is_empty() {
@@ -1511,12 +1509,13 @@ impl<'a> Gen<'a> {
         let held = self.member_fn_origins(b0, env, rhs, s_orig, &ms);
         self.record_fn_norm(b0, &held.sorted)?;
         self.record_fn_norm(b0, &held.maybe)?;
+        let per_flat: Vec<Vec<(CacheId, bool)>> =
+            held.per.iter().map(OriginTree::flatten).collect();
         let mut all: Vec<(CacheId, bool)> = Vec::new();
-        for per in &held.per {
+        for per in &per_flat {
             for (id, cond) in per {
                 let everywhere = !cond
-                    && held
-                        .per
+                    && per_flat
                         .iter()
                         .all(|p| p.iter().any(|(pid, pc)| pid == id && !pc));
                 if !all.iter().any(|(a, _)| a == id) {

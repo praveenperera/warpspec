@@ -404,18 +404,20 @@ impl<'a> Gen<'a> {
             ("PrintT", [x]) => Some((|| {
                 let x = self.ev(cx, env, x)?;
                 let x_orig = std::mem::take(&mut cx.fn_origins);
-                self.record_fn_norm(cx, &x_orig)?;
+                self.record_print_norm(cx, &x, &x_orig)?;
                 self.print(cx, "PrintT", &[x])?;
                 Ok(V::C(CV::Bool(true)))
             })()),
             ("Print", [o, x]) => Some((|| {
                 let o = self.ev(cx, env, o)?;
                 let o_orig = std::mem::take(&mut cx.fn_origins);
+                self.record_print_norm(cx, &o, &o_orig)?;
                 let x = self.ev(cx, env, x)?;
                 let x_orig = std::mem::take(&mut cx.fn_origins);
-                self.record_fn_norm(cx, &o_orig)?;
-                self.record_fn_norm(cx, &x_orig)?;
+                let x_lazy = cx.lazy_dom.take();
                 self.print(cx, "Print", &[o, x.clone()])?;
+                cx.fn_origins = x_orig;
+                cx.lazy_dom = x_lazy;
                 Ok(x)
             })()),
             _ => None,
