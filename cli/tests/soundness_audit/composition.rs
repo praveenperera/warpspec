@@ -9,7 +9,7 @@
 use serde_json::{Value, json};
 
 use crate::harness::{json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, arg, check_modes, write_spec};
 
 /// A Next over x and y, and TLC 2.19's answer with one worker and
 /// `-Dtlc2.tool.impl.Tool.cdot=true`: exit code, error kind, (generated, distinct, queue,
@@ -412,5 +412,168 @@ Next == x' = 0 /\ (A \cdot B)
         assert_eq!(v["stats"]["generated"], 2, "{at}");
         assert_eq!(v["stats"]["distinct"], 1, "{at}");
         assert_eq!(v["prints"], json!(["\"first half\""]), "{at}");
+    }
+}
+
+/// `A \cdot B` after Next has assigned every variable is a test of that successor (Tool.java
+/// getNextStatesAllAssigned, then eval's OPCODE_cdot): TLC collects every successor of A from
+/// the current state into an empty one, running A's prints and register writes in A's order,
+/// then evaluates B from each until one holds. warpspec once evaluated A and B as Booleans
+/// over the step before composing them, which ran B's `TLCSet` and print an extra time and
+/// dropped A's prints, so register invariants passed or failed where TLC's did not. Each case
+/// is TLC 2026.11.28 with one worker and `-Dtlc2.tool.impl.Tool.cdot=true`
+#[test]
+fn a_composition_after_every_variable_is_assigned_runs_b_until_one_holds() {
+    struct AssignedCase {
+        name: &'static str,
+        defs: &'static str,
+        inv: &'static str,
+        exit: i32,
+        /// generated, distinct, queue, depth
+        totals: (u64, u64, u64, u64),
+        trace_x: &'static [i64],
+        prints: &'static [&'static str],
+    }
+
+    let ab = r"A == (x' = 0) \/ (x' = 1)";
+    let cases = [
+        // A builds x = 0 then x = 1, and B holds on x = 0 so it sets register 0 once
+        AssignedCase {
+            name: "CdotReachesBOnce",
+            defs: r"B == TLCSet(0, TLCGet(0) + 1)
+Next == x' = 1 /\ (A \cdot B)",
+            inv: "x = 0 \\/ TLCGet(0) = 2",
+            exit: 12,
+            totals: (2, 2, 0, 2),
+            trace_x: &[0, 1],
+            prints: &[],
+        },
+        AssignedCase {
+            name: "CdotRegRepeat",
+            defs: r"B == TLCSet(0, TLCGet(0) + 1) /\ (x = 0)
+Next == x = 0 /\ x' = 1 /\ (A \cdot B)",
+            inv: "x = 0 \\/ TLCGet(0) = 1",
+            exit: 0,
+            totals: (2, 2, 0, 2),
+            trace_x: &[],
+            prints: &[],
+        },
+        AssignedCase {
+            name: "CdotRegRepeatPass",
+            defs: r"B == TLCSet(0, TLCGet(0) + 1) /\ (x = 0)
+Next == x = 0 /\ x' = 1 /\ (A \cdot B)",
+            inv: "x = 0 \\/ TLCGet(0) = 2",
+            exit: 12,
+            totals: (2, 2, 0, 2),
+            trace_x: &[0, 1],
+            prints: &[],
+        },
+        AssignedCase {
+            name: "CdotRegRepeatClean",
+            defs: r"B == TLCSet(0, TLCGet(0) + 1)
+Next == x = 0 /\ x' = 1 /\ (A \cdot B)",
+            inv: "x = 0 \\/ TLCGet(0) = 2",
+            exit: 12,
+            totals: (2, 2, 0, 2),
+            trace_x: &[0, 1],
+            prints: &[],
+        },
+        // A builds x = 1 first, on which B already holds
+        AssignedCase {
+            name: "CdotRegRepeatReversed",
+            defs: r"AR == (x' = 1) \/ (x' = 0)
+B == TLCSet(0, TLCGet(0) + 1) /\ (x \in 0..1)
+Next == x = 0 /\ x' = 1 /\ (AR \cdot B)",
+            inv: "x = 0 \\/ TLCGet(0) = 2",
+            exit: 12,
+            totals: (2, 2, 0, 2),
+            trace_x: &[0, 1],
+            prints: &[],
+        },
+        // the register B set once enables Bad, after Step from the same state. TLC finds the
+        // violation with these totals but fails to print its trace, as replaying Next reads
+        // the register again; the only path to x = 2 is Bad from the initial state
+        AssignedCase {
+            name: "CdotRegFalseStep",
+            defs: r"B == TLCSet(0, TLCGet(0) + 1) /\ (x = 0)
+Step == x = 0 /\ x' = 1 /\ (A \cdot B)
+Bad == x = 0 /\ x' = 2 /\ TLCGet(0) = 1
+Next == Step \/ Bad",
+            inv: "x # 2",
+            exit: 12,
+            totals: (3, 3, 1, 2),
+            trace_x: &[0, 2],
+            prints: &[],
+        },
+        // both of A's prints run as TLC collects A, then B's once, as B holds on x = 0
+        AssignedCase {
+            name: "CdotShortPrint",
+            defs: r#"AP == (x' = 0 /\ PrintT("A first")) \/ (x' = 1 /\ PrintT("A later"))
+B == PrintT("B") /\ (x = 0)
+Next == x' = x /\ (AP \cdot B)"#,
+            inv: "TRUE",
+            exit: 0,
+            totals: (2, 1, 0, 1),
+            trace_x: &[],
+            prints: &["\"A first\"", "\"A later\"", "\"B\""],
+        },
+        // A's print runs only where the guard before the composition holds, and its
+        // disjunction stops at the first print, as A has assigned x by then
+        AssignedCase {
+            name: "CdotPrimelessA",
+            defs: r#"AP == (x' = 0) /\ (PrintT("A first") \/ PrintT("A later"))
+B == TRUE
+Next == x = 0 /\ x' = 1 /\ (AP \cdot B)"#,
+            inv: "x >= 0",
+            exit: 0,
+            totals: (2, 2, 0, 2),
+            trace_x: &[],
+            prints: &["\"A first\""],
+        },
+    ];
+
+    for c in &cases {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\nASSUME TLCSet(0, 0)\nInit == x = 0\n{ab}\n{}\nInv == {}\n====\n",
+            c.defs, c.inv
+        );
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
+        for b in BACKENDS {
+            for (mode, (code, v)) in check_modes(&tla, cfg, &[], b) {
+                let at = format!("{} on {mode}: {v}", c.name);
+                // `--compact` and `--spill` check successors out of TLC's order, so they
+                // refuse a model that writes TLC's registers rather than answer
+                if !mode.ends_with("exact") && c.defs.contains("TLCSet") {
+                    assert_eq!(code, Some(1), "{at}");
+                    assert_eq!(v["error"]["kind"], "runner", "{at}");
+                    continue;
+                }
+                assert_eq!(code, Some(c.exit), "{at}");
+                let totals = if c.exit == 0 {
+                    assert_eq!(v["result"], "ok", "{at}");
+                    (
+                        v["stats"]["generated"].as_u64().expect("generated"),
+                        v["stats"]["distinct"].as_u64().expect("distinct"),
+                        0,
+                        v["stats"]["depth"].as_u64().expect("depth"),
+                    )
+                } else {
+                    assert_eq!(v["result"], "violation", "{at}");
+                    assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                    stopped(&v)
+                };
+                assert_eq!(totals, c.totals, "{at}");
+                assert_eq!(v["prints"], json!(c.prints), "{at}");
+                if !c.trace_x.is_empty() {
+                    let got: Vec<i64> = v["trace"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("a trace: {at}"))
+                        .iter()
+                        .map(|s| s["vars"]["x"].as_i64().expect("x"))
+                        .collect();
+                    assert_eq!(got, c.trace_x, "{at}");
+                }
+            }
+        }
     }
 }

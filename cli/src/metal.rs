@@ -1620,11 +1620,11 @@ mod tests {
         let layout = TraceLayout::Ready(
             warpspec_trace::Layout::new(1, vec![x], vec!["Next".into()], vec![]).expect("a layout"),
         );
-        let at = live::Violated::Initial(InitItem::Kept(1));
+        let at = InitItem::Kept(1);
         let summary = json!({
             "init": 3, "distinct": 2, "generated_all": 2, "depth": 1, "widest_level": 0,
             "seconds": 0.01, "distinct_per_s": 200.0, "generated_per_s": 200.0,
-            "status": "property_violated", "kind": at.kind(), "property": "P",
+            "status": "property_violated", "kind": "initial", "property": "P",
         });
         let verdict = parse_runner(false, &summary.to_string(), "").verdict;
         assert_eq!(verdict.exit_code(), 13);
@@ -1632,10 +1632,7 @@ mod tests {
             matches!(&verdict, Verdict::PropertyViolated { kind, property, .. } if kind == "initial" && property == "P"),
             "{verdict:?}"
         );
-        let live::Violated::Initial(item) = at else {
-            unreachable!("an initial state")
-        };
-        let r = initial_trace(&model, &layout, "P", item).expect("a trace");
+        let r = initial_trace(&model, &layout, "P", at).expect("a trace");
         assert_eq!(
             r.text,
             "Error: Property P is violated by the initial state:\nx = 1\n\n"

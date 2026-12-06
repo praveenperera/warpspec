@@ -115,6 +115,25 @@ impl Effects {
         }
     }
 
+    /// Appends the effects `other` staged that these do not hold yet, in `other`'s order, as
+    /// where code evaluated on a branch of its own runs on this one too
+    pub fn absorb(&mut self, other: &Effects) {
+        let Some(o) = &other.0 else {
+            return;
+        };
+        let e = self.get();
+        for t in &o.run {
+            if !e.run.contains(t) {
+                e.run.push(t.clone());
+            }
+        }
+        for x in &o.start {
+            if !e.start.contains(x) {
+                e.start.push(x.clone());
+            }
+        }
+    }
+
     /// Takes the effects the model runs
     pub fn take_run(&mut self) -> Vec<String> {
         self.0

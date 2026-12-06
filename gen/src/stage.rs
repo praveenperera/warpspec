@@ -21128,7 +21128,15 @@ impl<'a> Gen<'a> {
                 .filter(|(_, m)| !m.used_prime)
                 .map(|(k, m)| (k.clone(), m.clone()))
                 .collect(),
-            conds: cx.conds.clone(),
+            // A runs only where the step reaches the composition, so its effects are under the
+            // guards before it as well as the conditions it is under
+            conds: cx
+                .conds
+                .iter()
+                .chain(&cx.pre)
+                .chain(&cx.post)
+                .cloned()
+                .collect(),
             no_family: true,
             witness: true,
             // A's effects happen where the composition is evaluated: in Next as Next's, and
@@ -21161,6 +21169,8 @@ impl<'a> Gen<'a> {
                     cx.stmts.push(st.clone());
                 }
             }
+            // A's prints and register writes run as TLC collects A, whatever B gives
+            cx.effects.absorb(&br.effects);
             let mut g = V::C(CV::Bool(true));
             for c in br.pre.iter().chain(&br.post) {
                 g = self.and(cx, g, V::B(c.clone()))?;
@@ -22386,6 +22396,12 @@ impl<'a> Gen<'a> {
         {
             return Ok(r);
         }
+        // an action composition evaluates its actions itself, A into fresh states and B from
+        // each until one holds, so neither may first be evaluated here as a Boolean over the
+        // step, which would run their effects and raise their errors where TLC does not
+        if op == crate::act::CDOT && self.cdot {
+            return self.ev_cdot(cx, env, a, b);
+        }
         // short-circuit forms first: TLC evaluates `=>` lazily
         if op == "=>" {
             let x = self.ev(cx, env, a)?;
@@ -22602,7 +22618,6 @@ impl<'a> Gen<'a> {
                     Ok(norm(V::Fun(kv)))
                 }
             }
-            op if op == crate::act::CDOT && self.cdot => self.ev_cdot(cx, env, a, b),
             _ => Err(format!("unsupported operator {op}")),
         }
     }

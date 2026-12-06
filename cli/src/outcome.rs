@@ -1799,7 +1799,8 @@ enum CheckerError {
 
 /// The checker error a GPU liveness pass reports for `e`, in the CPU runner's words, which
 /// [`parse_errors`] reads back: an initial predicate's error carries Init's phase, as TLC
-/// stops inside Init on it (exit 75), and any other atom's is an error of the search (exit 76)
+/// stops inside Init on it (exit 75), and any other atom's is TLC's general error as the
+/// search adds a state to the liveness graph (exit 255)
 pub fn liveness_atom_error(e: &warpspec_lir::meta::AtomError) -> String {
     let on = match e.phase {
         warpspec_lir::meta::AtomPhase::Init(_) => tla_gpu_host::generated::INIT_SUFFIX,
@@ -2101,13 +2102,14 @@ mod tests {
             "{init:?}"
         );
         assert_eq!(init.exit_code(), 75);
-        // any other atom's is an error of the search, exit 76
+        // any other atom's is raised as TLC's search adds a state to the liveness graph, its
+        // general error (exit 255), with no behavior where the GPU pass cannot tell what it raised
         let search = parsed(AtomPhase::Search);
         assert!(
-            matches!(&search, Verdict::Error(EvalError::Invariant(n)) if n == "P: initial predicate"),
+            matches!(&search, Verdict::Error(EvalError::LivenessAtom { atom, raised: None }) if atom == "P: initial predicate"),
             "{search:?}"
         );
-        assert_eq!(search.exit_code(), 76);
+        assert_eq!(search.exit_code(), 255);
     }
 
     #[test]
