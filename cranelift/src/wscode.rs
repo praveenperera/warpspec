@@ -29,7 +29,9 @@ use crate::{LiveImage, ModelImage};
 /// and imports, takes a new one
 pub const FORMAT: u32 = 3;
 
-const MAGIC: &[u8; 8] = b"WSCODE\0\n";
+/// The bytes every `.wscode` file starts with, which tell a compiled model apart from a file
+/// warpspec did not write
+pub const MAGIC: &[u8; 8] = b"WSCODE\0\n";
 
 /// What a `.wscode` file holds: the compiled search and, when the PROPERTIES need it, the
 /// compiled liveness atoms

@@ -66,7 +66,7 @@ impl Tracer {
     pub fn with_run(model: &Model, max_run: usize) -> Result<Self> {
         let gpu = Gpu::new()?;
         let t = Instant::now();
-        let lib = gpu.compile_cached(&model.trace_source(), model.pipeline_cache.as_deref())?;
+        let lib = gpu.compile_cached(&model.trace_source(), model.pipeline_cache.as_ref())?;
         let count = gpu.kernel(&lib, "ws_tr_count")?;
         let emit = gpu.kernel(&lib, "ws_tr_emit")?;
         let eval = gpu.kernel(&lib, "ws_tr_eval")?;

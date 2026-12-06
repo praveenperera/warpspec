@@ -169,17 +169,25 @@ enum CacheCmd {
     /// downloaded NVRTC: models/ and inputs/ (generated models and runners), code/ (the
     /// native code Cranelift compiled for them), targets/,
     /// target-oxide/ and target/ (build directories), runtime/ and bundled/, ptx/ and cuda/
-    /// (GPU kernels), and tmp/, spill/ and digests/. Area flags pick only those areas, and
-    /// --all adds nvrtc/. Only entries named as warpspec names them are removed: lock files
-    /// and anything else in those directories are kept, and a missing cache directory is not
-    /// an error. Refuses, exiting 1, while any warpspec process is using the cache
+    /// (GPU kernels), and tmp/, spill/ and digests/, both in the cache's layout (v1/) and
+    /// where releases before it wrote them, directly in the cache directory. Area flags pick
+    /// only those areas, --legacy only what older releases wrote, and --all adds nvrtc/. Only
+    /// entries named as warpspec names them are removed: lock files and anything else in
+    /// those directories are kept, and a missing cache directory is not an error. Refuses,
+    /// exiting 1, while any warpspec process is using the cache, and keeps what older releases
+    /// wrote while one of them is building; releases 0.2 and earlier take no lock while they
+    /// read the cache, so stop them first
     Clean(CacheCleanArgs),
-    /// Remove generated models (models/<key>/) and their compiled code (code/*.wscode), least
-    /// recently used first, until the rest are within --max-age or --max-bytes. A model's last
-    /// use is the newest modification time under its directory, which every check that uses it
-    /// updates; compiled code's is its file's, which a check that loads it touches hourly.
-    /// Refuses, exiting 1, while any warpspec process is using the cache
-    #[command(group(ArgGroup::new("limit").required(true).args(["max_age", "max_bytes"])))]
+    /// Remove managed entries of the cache's layout (models/, code/, inputs/, ptx/, cuda/,
+    /// digests/, build directories, and stale runtime/bundled versions under v1/), stale
+    /// versions first, then for a byte limit any entry larger than it by itself, then least
+    /// recently used first, until the rest fit --max-age, --max-bytes, or
+    /// the configured cache cap ($WARPSPEC_CACHE_MAX, default 128 MiB). Stale versions and the
+    /// partial files dead writers left go whatever the limit. Never touches nvrtc/,
+    /// active runtime/bundled trees, tmp/, spill/, locks, foreign files, or what releases before
+    /// the layout wrote (`warpspec cache clean --legacy` removes that). Refuses, exiting 1, while
+    /// any warpspec process is using the cache
+    #[command(group(ArgGroup::new("limit").args(["max_age", "max_bytes"])))]
     Prune(CachePruneArgs),
 }
 
@@ -215,8 +223,12 @@ struct CacheCleanArgs {
     /// Remove the NVRTC `warpspec install-nvrtc` or `check --install-nvrtc` downloaded (nvrtc/)
     #[arg(long)]
     nvrtc: bool,
+    /// Remove only what releases before the cache's layout (v1/) wrote directly in the cache
+    /// directory, of the areas picked or of every area but nvrtc/
+    #[arg(long, conflicts_with = "nvrtc")]
+    legacy: bool,
     /// Remove every area, NVRTC included
-    #[arg(long, conflicts_with_all = ["models", "code", "target", "nvrtc"])]
+    #[arg(long, conflicts_with_all = ["models", "code", "target", "nvrtc", "legacy"])]
     all: bool,
 }
 
@@ -224,12 +236,13 @@ struct CacheCleanArgs {
 struct CachePruneArgs {
     #[command(flatten)]
     common: CacheDirArgs,
-    /// Remove models last used more than DAYS days ago
-    #[arg(long, value_name = "DAYS", value_parser = cache_cmd::parse_days)]
+    /// Remove managed entries last used more than DAYS days ago
+    #[arg(long, value_name = "DAYS", allow_hyphen_values = true, value_parser = cache_cmd::parse_days)]
     max_age: Option<cache_cmd::MaxAge>,
-    /// Remove the least recently used models until the rest take at most BYTES (a number, or
-    /// one with K, M, G or T for powers of 1024, such as 2G)
-    #[arg(long, value_name = "BYTES", value_parser = cache_cmd::parse_bytes)]
+    /// Remove stale versions and the least recently used managed entries until the rest take at
+    /// most BYTES (a number, or one with K, M, G or T for powers of 1024, such as 128M or 2G;
+    /// defaults to $WARPSPEC_CACHE_MAX or 128M when neither --max-age nor --max-bytes is given)
+    #[arg(long, value_name = "BYTES", allow_hyphen_values = true, value_parser = cache_cmd::parse_bytes)]
     max_bytes: Option<u64>,
     /// Only list what would be removed
     #[arg(long)]
@@ -516,6 +529,11 @@ struct CheckArgs {
     /// or %LOCALAPPDATA%\warpspec on Windows]
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
+    /// Maximum total size of managed cache areas (models, code, inputs, GPU kernels, build
+    /// directories and digests), such as 128M, 2G, 0 or unlimited [default: $WARPSPEC_CACHE_MAX,
+    /// else 128M]
+    #[arg(long, value_name = "BYTES|unlimited", allow_hyphen_values = true, value_parser = cache::parse_limit)]
+    cache_max: Option<cache::CacheLimit>,
     /// Regenerate and recompile the model in a scratch directory instead of reusing or
     /// storing a cached runner (dependencies stay cached)
     #[arg(long)]
@@ -568,6 +586,10 @@ struct ConformArgs {
     /// user cache directory]
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
+    /// Maximum total size of managed cache areas, such as 128M, 2G, 0 or unlimited
+    /// [default: $WARPSPEC_CACHE_MAX, else 128M]
+    #[arg(long, value_name = "BYTES|unlimited", allow_hyphen_values = true, value_parser = cache::parse_limit)]
+    cache_max: Option<cache::CacheLimit>,
     /// Build in scratch space and leave the cache untouched
     #[arg(long)]
     no_cache: bool,
@@ -764,9 +786,10 @@ fn cache_command(cmd: CacheCmd) -> ExitCode {
                 code: a.code,
                 target: a.target,
                 nvrtc: a.nvrtc,
+                legacy: a.legacy,
                 all: a.all,
             };
-            let c = match cache_cmd::clean(&root, &selection.areas()) {
+            let c = match cache_cmd::clean(&root, &selection.plan()) {
                 Ok(c) => c,
                 Err(e) => return unreadable(e),
             };
@@ -782,7 +805,16 @@ fn cache_command(cmd: CacheCmd) -> ExitCode {
             let limit = match (a.max_age, a.max_bytes) {
                 (Some(age), _) => cache_cmd::Limit::MaxAge(age),
                 (None, Some(bytes)) => cache_cmd::Limit::MaxBytes(bytes),
-                (None, None) => unreachable!("clap requires --max-age or --max-bytes"),
+                (None, None) => match cache::CachePolicy::resolve_total(None) {
+                    Ok(cache::CacheLimit::Bytes(bytes)) => cache_cmd::Limit::MaxBytes(bytes),
+                    Ok(cache::CacheLimit::Unlimited) => {
+                        return fail(format!(
+                            "{} is unlimited; pass --max-bytes or --max-age to prune",
+                            cache::ENV_MAX
+                        ));
+                    }
+                    Err(e) => return fail(e),
+                },
             };
             match cache_cmd::prune(&root, limit, a.dry_run, std::time::SystemTime::now()) {
                 Ok(p) => {
@@ -817,7 +849,7 @@ fn install_nvrtc(args: &InstallNvrtcArgs) -> ExitCode {
     };
     let arch = backend::gpu_arch(0);
     let version = |n: &warpspec_cuda::nvrtc::Nvrtc| format!("{}.{}", n.version.0, n.version.1);
-    let done = match nvrtc_install::install_command(&cache.root, arch.as_deref(), args.force) {
+    let done = match nvrtc_install::install_command(&cache.base, arch.as_deref(), args.force) {
         Ok(nvrtc_install::InstallOutcome::Installed(d)) => d,
         Ok(nvrtc_install::InstallOutcome::Usable(l)) => {
             let n = &l.nvrtc;
@@ -980,6 +1012,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         trace_limit: args.trace_limit,
         continue_search: args.continue_search,
         cache_dir: args.cache_dir,
+        cache_max: args.cache_max,
         no_cache: args.no_cache,
         build_only: args.build_only,
         install_nvrtc: args.install_nvrtc,
@@ -1018,6 +1051,7 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 all_init: true,
             },
             cache_dir: args.cache_dir,
+            cache_max: args.cache_max,
             no_cache: args.no_cache,
             progress: !json,
         }),

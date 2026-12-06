@@ -49,7 +49,7 @@ fn main() {
             std::fs::write(
                 out_dir.join("runtime_files.rs"),
                 format!(
-                    "/// No files: this build had no repository to embed them from\npub const FILES: &[(&str, &str)] = &[];\n/// Names the empty runtime by the crate's version\npub const HASH: &str = \"packaged-{}\";\n/// Whether the runtime sources were embedded\npub const EMBEDDED: bool = false;\n",
+                    "/// No files: this build had no repository to embed them from\npub const FILES: &[(&str, &str)] = &[];\n/// No bundled modules either\npub const BUNDLED_FILES: &[(&str, &str)] = &[];\n/// Names the empty runtime by the crate's version\npub const HASH: &str = \"packaged-{}\";\n/// Whether the runtime sources were embedded\npub const EMBEDDED: bool = false;\n",
                     std::env::var("CARGO_PKG_VERSION").unwrap_or_default()
                 ),
             )
@@ -117,6 +117,28 @@ fn runtime_files(root: &Path, out_dir: &Path) {
         .expect("write to a String");
     }
     out.push_str("];\n");
+    // the bundled modules are one run of the sorted list, so a warm check can verify its
+    // bundled tree without touching every embedded path, each beside its contents in rodata
+    let bundled: Vec<usize> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, rel)| rel.starts_with("gen/modules"))
+        .map(|(i, _)| i)
+        .collect();
+    let (first, end) = match (bundled.first(), bundled.last()) {
+        (Some(&first), Some(&last)) => (first, last + 1),
+        _ => (0, 0),
+    };
+    assert_eq!(
+        end - first,
+        bundled.len(),
+        "bundled modules are not contiguous"
+    );
+    writeln!(
+        out,
+        "/// The bundled modules, the `gen/modules/` run of `FILES`\npub const BUNDLED_FILES: &[(&str, &str)] = FILES.split_at({end}).0.split_at({first}).1;"
+    )
+    .expect("write to a String");
     let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
     writeln!(
         out,
