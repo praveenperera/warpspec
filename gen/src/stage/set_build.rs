@@ -96,6 +96,8 @@ impl<'a> Gen<'a> {
     pub(super) fn held_value(v: &V) -> Held {
         match v {
             V::C(CV::Sym(s)) if matches!(**s, Sym::Interval(..)) => Held::Interval,
+            // TLC's Permutations lists its functions into a SetEnumValue, as `SetRep::of` says
+            V::C(CV::Sym(s)) if matches!(**s, Sym::Perms(_)) => Held::Enum,
             V::C(CV::Sym(_)) => Held::Lazy,
             _ => Held::Unknown,
         }

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, lookup};
 use crate::ir::{Bi, Expr};
-use crate::value::{self, Dom, Lazy, Value, is_empty_reducible, is_reducible, is_unlisted};
+use crate::value::{self, Dom, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted};
 
 /// TLC's integers are 32-bit, and leaving that range raises TLC's module `EvalException`
 fn int(n: i64, what: &str) -> R<Value> {
@@ -257,6 +257,7 @@ impl<'p> Machine<'p> {
                 // a Reducible operand lists the intersection into a ValueVec, which
                 // -maxSetSize bounds; without one TLC keeps a lazy SetCapValue
                 let reducible = is_reducible(&a) || is_reducible(&b);
+                let origin = (!reducible).then(|| Origin::Cap(a.clone(), b.clone()));
                 let (small, other) = if is_reducible(&a) {
                     (a, b)
                 } else if is_reducible(&b) {
@@ -281,10 +282,10 @@ impl<'p> Machine<'p> {
                         }
                     }
                 }
-                if reducible {
-                    return ms.subset(out, budget);
+                match origin {
+                    Some(origin) => Ok(ms.unreduced(out, origin)),
+                    None => ms.subset(out, budget),
                 }
-                Ok(ms.unreduced(out))
             }
             Bi::SetMinus => {
                 let (a, b) = (ev(0)?, ev(1)?);
@@ -310,7 +311,7 @@ impl<'p> Machine<'p> {
                 if reducible {
                     return ma.subset(out, budget);
                 }
-                Ok(ma.unreduced(out))
+                Ok(ma.unreduced(out, Origin::Diff(a, b)))
             }
             Bi::Subseteq => {
                 let (a, b) = (ev(0)?, ev(1)?);
@@ -345,7 +346,7 @@ impl<'p> Machine<'p> {
                     // a lazy UnionValue walks each member's members in turn, repeats and all,
                     // and lists that walk to normalize it
                     let sorted = value::strictly_sorted(&xs, budget)?;
-                    return Ok(Value::unreduced_walk(xs, sorted));
+                    return Ok(Value::unreduced_walk(xs, sorted, Origin::Union(s)));
                 }
                 let union = Value::set_unsized(xs, budget, nonempty_sets >= 2)?;
                 if let Value::Set(u) = &union {
@@ -577,7 +578,9 @@ impl<'p> Machine<'p> {
                     ));
                     Ok(())
                 })?;
-                Value::set(out, self.budget(), false)
+                // TLC's Permutations pre-sizes `new ValueVec(n!)`, which -maxSetSize never
+                // bounds
+                Value::set_unsized(out, budget, false)
             }
             Bi::SortSeq => {
                 let xs = seq_of(&ev(0)?, "SortSeq")?;

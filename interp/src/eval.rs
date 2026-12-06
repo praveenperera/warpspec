@@ -9,7 +9,7 @@ use std::time::Instant;
 use crate::error::{Fault, R};
 use crate::ir::{Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot};
 use crate::load::Program;
-use crate::value::{self, Dom, Lazy, Value};
+use crate::value::{self, Dom, Lazy, Listed, Origin, Value};
 
 /// The frames of local names, innermost first
 pub(crate) type Env<'p> = Option<Rc<Frame<'p>>>;
@@ -555,7 +555,7 @@ impl<'p> Machine<'p> {
                 if reducible {
                     return members.subset(out, budget);
                 }
-                Ok(members.unreduced(out))
+                Ok(members.unreduced(out, Origin::Filter(set, Listed::default())))
             }
             Expr::SetMap(body, binds) => {
                 let sets = self.bind_sets(binds, env, cx)?;
@@ -1410,7 +1410,9 @@ impl Members {
                     let mb = Self::of(b, budget)?;
                     return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
                 }
-                Lazy::Unreduced(xs, value::Walk::Elements) => return Ok(Self::Walk(xs.clone())),
+                Lazy::Unreduced(xs, value::Walk::Elements, _) => {
+                    return Ok(Self::Walk(xs.clone()));
+                }
                 _ => {}
             }
         }
@@ -1439,10 +1441,10 @@ impl Members {
         Value::set_unsized(picked, budget, false)
     }
 
-    /// The set TLC keeps lazy of `picked`, members taken from these in order, which keeps
-    /// the order these were met in where they are unsorted
-    pub(crate) fn unreduced(&self, picked: Vec<Value>) -> Value {
-        Value::unreduced_walk(picked, self.sorted())
+    /// The set TLC keeps lazy of `picked`, members taken from these in order, built from
+    /// `origin`, which keeps the order these were met in where they are unsorted
+    pub(crate) fn unreduced(&self, picked: Vec<Value>, origin: Origin) -> Value {
+        Value::unreduced_walk(picked, self.sorted(), origin)
     }
 
     /// Whether the members are in TLC's order without repeats

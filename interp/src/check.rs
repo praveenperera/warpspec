@@ -14,7 +14,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine};
 use crate::ir::Expr;
 use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant};
-use crate::value::{Atom, Budget, Lazy, Value};
+use crate::value::{self, Atom, Budget, Lazy, Value};
 
 /// When the interpreter gives a search up for the compiled pipeline
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -713,7 +713,12 @@ fn permute(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> 
         )?,
         // an interval holds no model value, and a state keeps it as written
         Value::Lazy(l) if matches!(**l, Lazy::Interval(..)) => v.clone(),
-        Value::Lazy(_) => permute(&v.clone().normalized(budget)?, p, budget)?,
+        // TLC permutes the set enumeration it lists any other set to
+        Value::Lazy(_) => {
+            let listed = v.clone().normalized(budget)?;
+            let xs = listed.listed().expect("a set kept in a state is listed");
+            permute(&Value::set_sorted(xs.to_vec()), p, budget)?
+        }
     })
 }
 
@@ -771,18 +776,24 @@ enum InModel {
 
 impl<'m, 'p> Search<'m, 'p> {
     /// The key state `t`, at TLC level `level`, is told apart by: its VIEW, which reads that
-    /// level, or under SYMMETRY the least of its permutations
+    /// level, or under SYMMETRY the least of its permutations. TLC fingerprints the value
+    /// the key is taken from, listing the filters it holds
     fn key(&self, t: &Rc<[Value]>, level: u64) -> R<Value> {
         if let Some(v) = &self.prog.view {
             if !self.perms.is_empty() {
                 return Err(Fault::unsupported("a VIEW together with a SYMMETRY"));
             }
             self.m.level.set(level);
-            return self
+            let key = self
                 .m
                 .eval(v, &None, &Ctx::state(t))?
-                .normalized(self.m.budget());
+                .normalized(self.m.budget())?;
+            value::fingerprinted(&key);
+            return Ok(key);
         }
+        // TLC fingerprints the state, or permutes each value under SYMMETRY, either of
+        // which lists the filters it holds
+        t.iter().for_each(value::fingerprinted);
         let plain = Value::tuple(t.clone());
         if self.perms.is_empty() {
             return Ok(plain);

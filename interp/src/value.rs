@@ -11,8 +11,10 @@
 //! `[i \in {1, 2} |-> 0]` as `{1, 2}` and that of the equal `<<0, 0>>` as `1..2`
 //!
 //! Sets too large or infinite to list, such as `Nat`, `SUBSET S` or `[S -> T]`, are
-//! [`Value::Lazy`] until something needs their members. A lazy value is never a member of
-//! another value or part of a state: building a set, function or state lists it first
+//! [`Value::Lazy`] until something needs their members. Inside another value or a state a
+//! lazy set is either an interval, kept as written, or [`Lazy::Held`]: listed, so it equals,
+//! orders and hashes as that listing, while keeping the set TLC holds there, which is no set
+//! enumeration and which TLC tests a member against
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -252,9 +254,61 @@ pub enum Lazy {
     /// A set TLC keeps lazy until it must normalize it (`{x \in S : P}` over an `S` that is
     /// no set enumeration or interval, `S \cap T` with neither one, `S \ T` with `S` no
     /// one, and `UNION S` unless `S` enumerates set enumerations), listed as the interpreter
-    /// built it, in the order [`Walk`] says. TLC's `-maxSetSize` bounds it only where TLC
-    /// normalizes it, never in a membership test or an `x' \in` walk
-    Unreduced(Rc<[Value]>, Walk),
+    /// built it, in the order [`Walk`] says, with the sets TLC built it from. TLC's
+    /// `-maxSetSize` bounds it only where TLC normalizes it, never in a membership test or an
+    /// `x' \in` walk
+    Unreduced(Rc<[Value]>, Walk, Origin),
+    /// A lazy set other than an interval kept inside a value or a state, listed sorted and
+    /// without repeats, and the set TLC holds there, the second value. TLC holds no set
+    /// enumeration there, so the set is never `Reducible`, and TLC tests a member against
+    /// the set it holds rather than the listing. Listing it settled `-maxSetSize`, which
+    /// bounds the same count wherever it is listed again
+    Held(Rc<[Value]>, Value),
+}
+
+/// The sets TLC built a [`Lazy::Unreduced`] set from, which it tests a member against
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum Origin {
+    /// `{x \in S : P}`, holding S: TLC tests `x \in S` and then `P(x)` until it lists the
+    /// filter, and the listing after
+    Filter(Value, Listed),
+    /// `S \cap T`, which TLC tests as `x \in S /\ x \in T`
+    Cap(Value, Value),
+    /// `S \ T`, which TLC tests as `x \in S /\ x \notin T`
+    Diff(Value, Value),
+    /// `UNION S`, holding S, whose members TLC tests in turn
+    Union(Value),
+}
+
+/// Whether TLC has listed a filter (`SetPredValue.convertAndCache`), which it does to
+/// fingerprint, compare, size or permute it, and after which it tests a member against the
+/// listing. It is shared by every copy of the filter, as TLC shares the one object, and is
+/// set only where the interpreter knows TLC listed the filter: fingerprinting a state that
+/// holds it. Equality, order and hashing ignore it
+#[derive(Clone, Default)]
+pub struct Listed(Rc<Cell<bool>>);
+
+impl Listed {
+    /// Whether TLC is known to have listed the filter
+    fn known(&self) -> bool {
+        self.0.get()
+    }
+
+    fn set(&self) {
+        self.0.set(true);
+    }
+}
+
+impl PartialEq for Listed {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Listed {}
+
+impl Hash for Listed {
+    fn hash<H: Hasher>(&self, _: &mut H) {}
 }
 
 /// The order the members of a [`Lazy::Unreduced`] set are held in
@@ -355,12 +409,12 @@ impl Value {
     }
 
     /// A set TLC keeps lazy (a filter, intersection, difference or union it normalizes only
-    /// when it must), whose members, `xs`, the interpreter met in TLC's `elements()` order:
-    /// sorted and without repeats where `sorted` says the walk was. It is kept apart from a
-    /// listed set so `-maxSetSize` bounds it only where TLC normalizes it
-    pub(crate) fn unreduced_walk(xs: Vec<Value>, sorted: bool) -> Value {
+    /// when it must) built from `origin`, whose members, `xs`, the interpreter met in TLC's
+    /// `elements()` order: sorted and without repeats where `sorted` says the walk was. It is
+    /// kept apart from a listed set so `-maxSetSize` bounds it only where TLC normalizes it
+    pub(crate) fn unreduced_walk(xs: Vec<Value>, sorted: bool, origin: Origin) -> Value {
         let walk = if sorted { Walk::Sorted } else { Walk::Elements };
-        Value::Lazy(Rc::new(Lazy::Unreduced(Rc::from(xs), walk)))
+        Value::Lazy(Rc::new(Lazy::Unreduced(Rc::from(xs), walk, origin)))
     }
 
     /// A set from members in any order, sorted and deduplicated in TLC's order under `budget`,
@@ -465,6 +519,19 @@ impl Value {
     pub(crate) fn normalized(mut self, budget: Budget<'_>) -> R<Value> {
         normalize_in_place(&mut self, budget)?;
         Ok(self)
+    }
+
+    /// The members of a listed set: a set enumeration, or a set TLC holds lazily that the
+    /// interpreter listed to keep inside a value or state, which equals its listing
+    pub(crate) fn listed(&self) -> Option<&Rc<[Value]>> {
+        match self {
+            Value::Set(xs) => Some(xs),
+            Value::Lazy(l) => match &**l {
+                Lazy::Held(xs, _) => Some(xs),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// The ends of an interval
@@ -749,8 +816,8 @@ impl fmt::Debug for Value {
 }
 
 // Structural equality and hashing, which on canonical (listed) values is TLA+ equality. An
-// interval, which a value or state keeps as written, equals and hashes as its listed set, so
-// a state's identity never depends on how its sets were built
+// interval, which a value or state keeps as written, and a held set equal and hash as their
+// listed sets, so a state's identity never depends on how its sets were built
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         if matches!(self, Value::Lazy(_)) || matches!(other, Value::Lazy(_)) {
@@ -759,6 +826,9 @@ impl PartialEq for Value {
                 (Some((a, b)), None) => return lists_interval(other, a, b),
                 (None, Some((c, d))) => return lists_interval(self, c, d),
                 (None, None) => {}
+            }
+            if let (Some(a), Some(b)) = (self.listed(), other.listed()) {
+                return Rc::ptr_eq(a, b) || a[..] == b[..];
             }
         }
         match (self, other) {
@@ -828,13 +898,20 @@ impl Hash for Value {
                     v.hash(state);
                 }
             }
-            Value::Lazy(l) => match **l {
+            Value::Lazy(l) => match &**l {
                 // as the set it lists, which equals it
-                Lazy::Interval(a, b) => {
+                &Lazy::Interval(a, b) => {
                     state.write_u8(4);
                     state.write_usize(interval_len(a, b) as usize);
                     for i in a..=b {
                         Value::Int(i).hash(state);
+                    }
+                }
+                Lazy::Held(xs, _) => {
+                    state.write_u8(4);
+                    state.write_usize(xs.len());
+                    for x in xs.iter() {
+                        x.hash(state);
                     }
                 }
                 _ => {
@@ -857,15 +934,15 @@ fn interval_len(a: i64, b: i64) -> u64 {
 
 /// Whether `v` is the listed set of the members of `a..b`
 fn lists_interval(v: &Value, a: i64, b: i64) -> bool {
-    match v {
-        Value::Set(xs) => {
+    match v.listed() {
+        Some(xs) => {
             xs.len() as u64 == interval_len(a, b)
                 && xs
                     .iter()
                     .zip(a..=b)
                     .all(|(x, i)| matches!(x, Value::Int(n) if *n == i))
         }
-        _ => false,
+        None => false,
     }
 }
 
@@ -1216,7 +1293,7 @@ pub fn is_unlisted(l: &Lazy) -> bool {
         Lazy::Product(ss) => ss.iter().any(unlisted) && !ss.iter().any(is_empty),
         Lazy::Cup(a, b) => !a.is_set() || !b.is_set() || unlisted(a) || unlisted(b),
         Lazy::Diff(..) => true,
-        Lazy::Unreduced(..) => false,
+        Lazy::Unreduced(..) | Lazy::Held(..) => false,
     }
 }
 
@@ -1293,7 +1370,7 @@ pub(crate) fn finite(l: &Lazy, budget: Budget<'_>) -> R<bool> {
             every
         }
         Lazy::Cup(a, b) => finite_val(a, budget)? && finite_val(b, budget)?,
-        Lazy::Unreduced(..) => true,
+        Lazy::Unreduced(..) | Lazy::Held(..) => true,
         Lazy::Diff(a, b) => {
             if finite_val(a, budget)? {
                 true
@@ -1320,7 +1397,7 @@ fn is_empty(v: &Value) -> bool {
             Lazy::RecSet(fs) => fs.iter().any(|(_, s)| is_empty(s)),
             Lazy::FunSet(d, r) => nonempty(d) && is_empty(r),
             Lazy::Cup(a, b) => is_empty(a) && is_empty(b),
-            Lazy::Unreduced(xs, _) => xs.is_empty(),
+            Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => xs.is_empty(),
             Lazy::Nat
             | Lazy::Int
             | Lazy::Strings
@@ -1345,7 +1422,7 @@ fn nonempty(v: &Value) -> bool {
             Lazy::FunSet(d, r) => is_empty(d) || nonempty(r),
             Lazy::Cup(a, b) => nonempty(a) || nonempty(b),
             Lazy::Diff(..) => false,
-            Lazy::Unreduced(xs, _) => !xs.is_empty(),
+            Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => !xs.is_empty(),
         },
         _ => false,
     }
@@ -1378,6 +1455,7 @@ fn write_strict_lazy(out: &mut String, l: &Lazy, budget: Budget<'_>) -> R<()> {
     match l {
         // TLC normalizes the set to write it, which -maxSetSize bounds
         Lazy::Unreduced(..) => listed(out),
+        Lazy::Held(xs, _) => written(&Value::Set(xs.clone()), out),
         // TLC lists a union or difference to write it, which fails when a side it must
         // list is infinite
         Lazy::Cup(..) | Lazy::Diff(..) => {
@@ -1402,7 +1480,7 @@ fn write_strict_lazy(out: &mut String, l: &Lazy, budget: Budget<'_>) -> R<()> {
                 // TLC parenthesizes a base it holds as a difference or an intersection,
                 // which the interpreter lists as it builds it, so how TLC writes this set
                 // is not known here
-                Value::Set(_) => {
+                _ if s.listed().is_some() => {
                     return Err(Fault::unsupported(
                         "ToString of SUBSET S for a listed S of 7 or more members, which TLC writes as it built S",
                     ));
@@ -1539,6 +1617,7 @@ pub(crate) fn tlc_size(v: &Value, budget: Budget<'_>) -> R<u64> {
         }
         // TLC normalizes the set to size it, which -maxSetSize bounds
         Lazy::Unreduced(..) => Ok(materialize(l, budget)?.members(budget)?.len() as u64),
+        Lazy::Held(xs, _) => Ok(xs.len() as u64),
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Diff(..) => Err(Fault::eval(
             format!("Attempted to compute the number of elements in {v}, which TLC cannot list"),
         )),
@@ -1616,6 +1695,7 @@ pub(crate) fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
     match &**l {
         // TLC sizes a lazy filter, intersection, difference or union to tell, normalizing it
         Lazy::Interval(..) | Lazy::Unreduced(..) => Ok(tlc_size(v, budget)? == 0),
+        Lazy::Held(xs, _) => Ok(xs.is_empty()),
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Subset(_) => Ok(false),
         Lazy::Seq(_) => Err(Fault::eval(format!(
             "Attempted to check whether {v} is empty, which TLC does not answer"
@@ -1686,7 +1766,7 @@ impl Lazy {
             Lazy::Product(ss) => infix(out, &ss.iter().collect::<Vec<_>>(), " \\X "),
             Lazy::Cup(a, b) => infix(out, &[a, b], " \\cup "),
             Lazy::Diff(a, b) => infix(out, &[a, b], " \\ "),
-            Lazy::Unreduced(xs, _) => Value::Set(xs.clone()).write_tla(out),
+            Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => Value::Set(xs.clone()).write_tla(out),
             l => Value::Lazy(Rc::new(l.clone())).write_tla(out),
         }
     }
@@ -1806,7 +1886,8 @@ pub(crate) fn fun_sorted(kv: Vec<(Value, Value)>, dom: Dom) -> Value {
 }
 
 /// `v` as TLC keeps it inside a value or a state: see [`Value::normalized`]. An interval
-/// kept is one the interpreter could list, as it lists it to compare or hash it. TLC keeps
+/// kept is one the interpreter could list, as it lists it to compare or hash it, and any
+/// other lazy set is listed into a [`Lazy::Held`] that keeps the set TLC holds. TLC keeps
 /// the set unlisted there and lists it only when it must (to compare, print or fingerprint
 /// it), so an error listing it here, such as passing `-maxSetSize`, is one TLC raises later
 /// or never: it is [`Fault::MaybeEval`], never a verdict
@@ -1814,16 +1895,20 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
     let Value::Lazy(l) = v else {
         return Ok(());
     };
-    if let Lazy::Interval(a, b) = **l {
-        let n = interval_len(a, b);
-        if n > LIST_LIMIT {
-            return Err(Fault::unsupported(format!(
-                "keeping the interval {a}..{b} of {n} members, more than the interpreter lists"
-            )));
+    match **l {
+        Lazy::Interval(a, b) => {
+            let n = interval_len(a, b);
+            if n > LIST_LIMIT {
+                return Err(Fault::unsupported(format!(
+                    "keeping the interval {a}..{b} of {n} members, more than the interpreter lists"
+                )));
+            }
+            return Ok(());
         }
-        return Ok(());
+        Lazy::Held(..) => return Ok(()),
+        _ => {}
     }
-    *v = materialize(l, budget).map_err(|f| match f {
+    let listed = materialize(l, budget).map_err(|f| match f {
         Fault::Eval(why) | Fault::Sourced(why) | Fault::Module(why) | Fault::Assert(why) => {
             Fault::maybe_eval(format!(
             "listing a set kept inside a value or state, which TLC lists only when it must: {why}"
@@ -1831,7 +1916,44 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
         }
         u => u,
     })?;
+    let Value::Set(xs) = listed else {
+        unreachable!("a lazy set lists to a set")
+    };
+    let held = v.clone();
+    *v = Value::Lazy(Rc::new(Lazy::Held(xs, held)));
     Ok(())
+}
+
+/// Records that TLC has listed each filter it lists to fingerprint `v`, a value of a state
+/// it fingerprints: one the state holds as it is, or as a member of a set, function or held
+/// set it lists, but not one a held set was built from, which TLC walks without listing
+pub fn fingerprinted(v: &Value) {
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {}
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().for_each(fingerprinted),
+        Value::Rec(fs) => fs.iter().for_each(|(_, x)| fingerprinted(x)),
+        Value::Fun(kv, _) => kv.iter().for_each(|(k, x)| {
+            fingerprinted(k);
+            fingerprinted(x);
+        }),
+        Value::Lazy(l) => match &**l {
+            Lazy::Held(xs, held) => {
+                if let Value::Lazy(h) = held
+                    && let Lazy::Unreduced(_, _, Origin::Filter(_, listed)) = &**h
+                {
+                    listed.set();
+                }
+                xs.iter().for_each(fingerprinted);
+            }
+            Lazy::Unreduced(xs, _, origin) => {
+                if let Origin::Filter(_, listed) = origin {
+                    listed.set();
+                }
+                xs.iter().for_each(fingerprinted);
+            }
+            _ => {}
+        },
+    }
 }
 
 /// How many members a lazy set has, or None when infinite or too many to count
@@ -1845,8 +1967,8 @@ pub(crate) fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
                 Some(materialize(l, budget)?.members(budget)?.len() as u64)
             }
         }
-        Lazy::Unreduced(xs, Walk::Sorted) => Some(xs.len() as u64),
-        Lazy::Unreduced(_, Walk::Elements) => Some(
+        Lazy::Unreduced(xs, Walk::Sorted, _) | Lazy::Held(xs, _) => Some(xs.len() as u64),
+        Lazy::Unreduced(_, Walk::Elements, _) => Some(
             materialize_inner(l, budget, false)?
                 .members_for_enum(budget)?
                 .len() as u64,
@@ -1955,7 +2077,10 @@ pub(crate) fn materialize(l: &Lazy, budget: Budget<'_>) -> R<Value> {
 }
 
 fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value> {
-    if let Lazy::Unreduced(xs, walk) = l {
+    if let Lazy::Held(xs, _) = l {
+        return Ok(Value::Set(xs.clone()));
+    }
+    if let Lazy::Unreduced(xs, walk, _) = l {
         // TLC's toSetEnum lists each member its walk meets into a ValueVec, which
         // -maxSetSize bounds, then sorts them
         if check_bound {
@@ -2149,7 +2274,9 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Cup(..) | Lazy::Diff(..) => {
             unreachable!("lazy_len counts no unlisted set")
         }
-        Lazy::Unreduced(..) => unreachable!("an unreduced set is listed above"),
+        Lazy::Unreduced(..) | Lazy::Held(..) => {
+            unreachable!("an unreduced or held set is listed above")
+        }
     }
 }
 
@@ -2279,12 +2406,9 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             || member(x, b, budget).map_err(Fault::demote_module)?),
         Lazy::Diff(a, b) => Ok(member(x, a, budget).map_err(Fault::demote_module)?
             && !member(x, b, budget).map_err(Fault::demote_module)?),
-        Lazy::Unreduced(xs, Walk::Sorted) => member(x, &Value::Set(xs.clone()), budget),
-        // TLC tests a member against the sets it built this one from, which the interpreter
-        // no longer holds, and the members it met are unsorted
-        Lazy::Unreduced(_, Walk::Elements) => Err(Fault::unsupported(format!(
-            "testing {x} for membership in {s}, built from a lazy union, which TLC tests against the sets it was built from"
-        ))),
+        Lazy::Unreduced(xs, walk, origin) => unreduced_member(x, xs, *walk, origin, s, budget),
+        // TLC tests a member against the set it holds, never against the listing
+        Lazy::Held(_, held) => member(x, held, budget),
         Lazy::Product(ss) => match x {
             Value::Seq(xs, _) => {
                 if xs.len() != ss.len() {
@@ -2320,6 +2444,79 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             ))),
             _ => wrong_module(),
         },
+    }
+}
+
+/// `x \in s`, a set TLC keeps lazy, built from `origin`, whose members the interpreter met
+/// as `xs` in the order `walk` says, tested as TLC tests it: against the sets it was built
+/// from, which may raise an error where the listing holds no member like `x`
+fn unreduced_member(
+    x: &Value,
+    xs: &Rc<[Value]>,
+    walk: Walk,
+    origin: &Origin,
+    s: &Value,
+    budget: Budget<'_>,
+) -> R<bool> {
+    // TLC's lazy sets wrap an error a member test raises in a FingerprintException
+    let inside = |set: &Value| member(x, set, budget).map_err(Fault::demote_module);
+    match origin {
+        Origin::Cap(a, b) => Ok(inside(a)? && inside(b)?),
+        Origin::Diff(a, b) => Ok(inside(a)? && !inside(b)?),
+        // UnionValue.member walks S normalized, stopping at the first member that holds x
+        Origin::Union(sets) => {
+            for m in sets.members_for_enum(budget)?.iter() {
+                budget.tick()?;
+                if inside(m)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Origin::Filter(base, listed) => {
+            let listing = || -> R<bool> {
+                match walk {
+                    Walk::Sorted => member(x, &Value::Set(xs.clone()), budget),
+                    Walk::Elements => {
+                        member(x, &Value::set_unsized(xs.to_vec(), budget, false)?, budget)
+                    }
+                }
+            };
+            if listed.known() {
+                return listing();
+            }
+            // TLC tests `x \in S` and then `P(x)` until it lists the filter, and the listing
+            // after; the interpreter met `P` on each member of `S` building it, so where `x`
+            // is in `S`, `P(x)` holds when `x` is among the members met. It answers where both
+            // tests agree, as TLC may have listed this filter in ways the interpreter does not
+            // follow
+            let tested = match inside(base) {
+                Ok(true) => {
+                    let mut met = false;
+                    for m in xs.iter() {
+                        budget.tick()?;
+                        if same(m, x, budget) {
+                            met = true;
+                            break;
+                        }
+                    }
+                    Ok(met)
+                }
+                Ok(false) => Ok(false),
+                Err(f) => Err(f),
+            };
+            match (tested, listing()) {
+                (Ok(a), Ok(b)) if a == b => Ok(a),
+                // TLC raises an evaluation error either way, the test's until it lists the
+                // filter
+                (Err(f @ Fault::Eval(_)), Err(Fault::Eval(_))) => Err(f),
+                (Err(f @ (Fault::MaybeEval(_) | Fault::Unsupported(_))), _) => Err(f),
+                _ => Err(Fault::unsupported(format!(
+                    "testing {x} for membership in the filter {s}, which TLC answers by \
+                     whether it has listed the filter"
+                ))),
+            }
+        }
     }
 }
 
@@ -2464,5 +2661,90 @@ mod tests {
             materialize(&Lazy::Nat, B),
             Err(Fault::Unsupported(_))
         ));
+    }
+
+    fn interval(a: i64, b: i64) -> Value {
+        Value::Lazy(Rc::new(Lazy::Interval(a, b)))
+    }
+
+    /// `(1..2) \X (1..2)`
+    fn square() -> Value {
+        Value::Lazy(Rc::new(Lazy::Product(vec![interval(1, 2), interval(1, 2)])))
+    }
+
+    #[test]
+    fn a_held_set_equals_its_listing_but_is_no_set_enumeration() {
+        let kept = Value::seq(vec![square()], B).unwrap();
+        let Value::Seq(xs, _) = &kept else {
+            panic!("a tuple: {kept}")
+        };
+        assert!(matches!(&xs[0], Value::Lazy(l) if matches!(**l, Lazy::Held(..))));
+        assert!(!is_reducible(&xs[0]));
+        let listed = materialize(&Lazy::Product(vec![interval(1, 2), interval(1, 2)]), B).unwrap();
+        assert!(matches!(listed, Value::Set(_)));
+        assert_eq!(
+            listed.to_string(),
+            "{<<1, 1>>, <<1, 2>>, <<2, 1>>, <<2, 2>>}"
+        );
+        let plain = Value::tuple(vec![listed.clone()]);
+        assert_eq!(kept, plain);
+        let hash = |v: &Value| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash(&kept), hash(&plain));
+        assert_eq!(cmp(&xs[0], &listed, B).unwrap(), Ordering::Equal);
+        assert_eq!(kept.to_string(), plain.to_string());
+    }
+
+    #[test]
+    fn membership_in_a_lazy_set_tests_the_sets_tlc_built_it_from() {
+        let i = Interner::default();
+        let odd = Value::tuple(vec![Value::Int(1), Value::Str(i.atom("a"))]);
+        let two_one = Value::tuple(vec![Value::Int(2), Value::Int(1)]);
+        let two_two = Value::tuple(vec![Value::Int(2), Value::Int(2)]);
+        let firsts_two = vec![two_one.clone(), two_two.clone()];
+        let unreduced = |origin: Origin| Value::unreduced_walk(firsts_two.clone(), true, origin);
+        // TLC tests the second component against 1..2, which raises, where the listing
+        // compares only the first
+        assert!(!member(&odd, &Value::set_sorted(firsts_two.clone()), B).unwrap());
+        let tail = Value::Lazy(Rc::new(Lazy::Product(vec![interval(2, 2), interval(1, 2)])));
+        let cap = unreduced(Origin::Cap(square(), tail.clone()));
+        assert!(matches!(member(&odd, &cap, B), Err(Fault::Eval(_))));
+        assert!(member(&two_two, &cap, B).unwrap());
+        let head = Value::Lazy(Rc::new(Lazy::Product(vec![interval(1, 1), interval(1, 2)])));
+        let diff = unreduced(Origin::Diff(square(), head));
+        assert!(matches!(member(&odd, &diff, B), Err(Fault::Eval(_))));
+        // UNION {(1..2) \X (1..2)} tests the product TLC holds in the enumeration
+        let union = unreduced(Origin::Union(Value::set(vec![square()], B, false).unwrap()));
+        assert!(matches!(member(&odd, &union, B), Err(Fault::Eval(_))));
+        // a filter answers as the listing does once TLC lists it, which it does to
+        // fingerprint a state holding it, and declines before then where the two differ
+        let filter = unreduced(Origin::Filter(square(), Listed::default()));
+        assert!(member(&two_one, &filter, B).unwrap());
+        let three = Value::tuple(vec![Value::Int(3), Value::Str(i.atom("a"))]);
+        assert!(!member(&three, &filter, B).unwrap());
+        assert!(matches!(
+            member(&odd, &filter, B),
+            Err(Fault::Unsupported(_))
+        ));
+        let state = Value::seq(vec![filter], B).unwrap();
+        let Value::Seq(xs, _) = &state else {
+            panic!("a tuple: {state}")
+        };
+        assert!(matches!(
+            member(&odd, &xs[0], B),
+            Err(Fault::Unsupported(_))
+        ));
+        fingerprinted(&state);
+        assert!(!member(&odd, &xs[0], B).unwrap());
+        // a product held inside a value still tests each component
+        let held = Value::seq(vec![square()], B).unwrap();
+        let Value::Seq(hs, _) = &held else {
+            panic!("a tuple: {held}")
+        };
+        fingerprinted(&held);
+        assert!(matches!(member(&odd, &hs[0], B), Err(Fault::Eval(_))));
     }
 }

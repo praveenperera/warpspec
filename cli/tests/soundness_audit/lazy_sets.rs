@@ -6,7 +6,9 @@
 //! comparison of its members, and lists it, with its repeats, only to normalize it. Tier 0
 //! once bounded every filter, `\cap`, `\` and `UNION`, stopping where TLC passes, and the
 //! generator raised TLC's comparison error on a lazy union of mixed kinds, or answered a
-//! filter over an interval past the bound by testing the one member asked about
+//! filter over an interval past the bound by testing the one member asked about. TLC tests
+//! a member of a lazy set against the sets it was built from, and a set kept inside a value
+//! stays as TLC built it, so tier 0 keeps both rather than its listing
 
 use std::process::Command;
 
@@ -32,6 +34,13 @@ const STOPPED_AT_INIT: &[&str] = &[
     "Error: Evaluating Next failed computing a successor with action Next.",
     "x = 0",
     "1 states generated, 1 distinct states found, 0 states left on queue.",
+];
+
+/// A successor that stops TLC, which the compiled tier counts as left on the queue
+const STOPPED_IN_NEXT: &[&str] = &[
+    "Error: Evaluating Next failed computing a successor with action Next.",
+    "x = 0",
+    "1 states generated, 1 distinct states found,",
 ];
 
 const CASES: &[Want] = &[
@@ -66,7 +75,7 @@ const CASES: &[Want] = &[
         tlc: 0,
     },
     // a filter over a product, and over a lazy union holding one, tests only the member
-    // asked about; tier 0 declines the union, which the compiled tier answers
+    // asked about
     Want {
         spec: "LazyFilterProductMem",
         max_set_size: "50",
@@ -77,7 +86,7 @@ const CASES: &[Want] = &[
     Want {
         spec: "LazyFilterCupMem",
         max_set_size: "50",
-        exits: [1, 0, 0, 0],
+        exits: [0, 0, 0, 0],
         has: PASSED,
         tlc: 0,
     },
@@ -172,6 +181,128 @@ const CASES: &[Want] = &[
         exits: [1, 1, 1, 1],
         has: &[],
         tlc: 75,
+    },
+    // TLC tests `<<1, "a">>` against the sets a lazy filter, `\cap` or `\` was built from,
+    // reaching `"a" \in 1..2`, never against its listing, which holds no member like it.
+    // The intersection and difference test their operands as TLC does; tier 0 declines
+    // the filter, whose test TLC changes once it lists it, and the compiled tier answers
+    Want {
+        spec: "LazyFiltProdMemErr",
+        max_set_size: "1000000",
+        exits: [1, 75, 75, 75],
+        has: STOPPED_IN_NEXT,
+        tlc: 75,
+    },
+    Want {
+        spec: "LazyCapProdMemErr",
+        max_set_size: "1000000",
+        exits: [75, 75, 75, 75],
+        has: STOPPED_IN_NEXT,
+        tlc: 75,
+    },
+    Want {
+        spec: "LazyDiffProdMemErr",
+        max_set_size: "1000000",
+        exits: [75, 75, 75, 75],
+        has: STOPPED_IN_NEXT,
+        tlc: 75,
+    },
+    Want {
+        spec: "LazyFiltRecMemErr",
+        max_set_size: "1000000",
+        exits: [1, 75, 75, 75],
+        has: STOPPED_IN_NEXT,
+        tlc: 75,
+    },
+    Want {
+        spec: "LazyFiltFunMemErr",
+        max_set_size: "1000000",
+        exits: [1, 75, 75, 75],
+        has: STOPPED_IN_NEXT,
+        tlc: 75,
+    },
+    Want {
+        spec: "LazyFiltSubsetMemErr",
+        max_set_size: "1000000",
+        exits: [1, 75, 75, 75],
+        has: STOPPED_IN_NEXT,
+        tlc: 75,
+    },
+    // in Init, where tier 0 once passed with "No error has been found"
+    Want {
+        spec: "LazyFiltProdInitErr",
+        max_set_size: "1000000",
+        exits: [1, 75, 75, 75],
+        has: &["Error: Evaluating Init failed"],
+        tlc: 75,
+    },
+    // the compiled tier refuses `x' \subseteq`, so no backend answers, where tier 0 once
+    // passed
+    Want {
+        spec: "LazySubEqFiltMemErr",
+        max_set_size: "1000000",
+        exits: [1, 1, 1, 1],
+        has: &[],
+        tlc: 75,
+    },
+    // a filter kept in a state is one TLC listed to fingerprint the state, so it tests
+    // `<<1, "a">>` against the listing, comparing only first components
+    Want {
+        spec: "LazyStoredFilt",
+        max_set_size: "1000000",
+        exits: [11, 11, 11, 11],
+        has: &[
+            "Error: Deadlock reached.",
+            "x = 2",
+            "2 states generated, 2 distinct states found,",
+        ],
+        tlc: 11,
+    },
+    // a product kept in a tuple or set enumeration is still no set enumeration, so
+    // `T[1] \cup T[2]` and `UNION {...}` of products stay lazy past the bound
+    Want {
+        spec: "LazyTupCupFiltMem",
+        max_set_size: "50",
+        exits: [11, 11, 1, 1],
+        has: &[
+            "Error: Deadlock reached.",
+            "x = 1",
+            "2 states generated, 2 distinct states found,",
+        ],
+        tlc: 11,
+    },
+    Want {
+        spec: "LazyUnionLitProd",
+        max_set_size: "50",
+        exits: [11, 11, 11, 11],
+        has: &[
+            "Error: Deadlock reached.",
+            "x = 1",
+            "2 states generated, 2 distinct states found,",
+        ],
+        tlc: 11,
+    },
+    Want {
+        spec: "LazySubEqUnionLit",
+        max_set_size: "50",
+        exits: [0, 0, 1, 1],
+        has: &["17 states generated, 4 distinct states found, 0 states left on queue."],
+        tlc: 0,
+    },
+    // Permutations pre-sizes its 5! = 120 functions, which -maxSetSize never bounds
+    Want {
+        spec: "LazySubEqPerms5",
+        max_set_size: "50",
+        exits: [0, 0, 1, 1],
+        has: &["17 states generated, 4 distinct states found, 0 states left on queue."],
+        tlc: 0,
+    },
+    Want {
+        spec: "LazySymPerms5",
+        max_set_size: "50",
+        exits: [0, 0, 0, 0],
+        has: &["10 states generated, 1 distinct states found, 0 states left on queue."],
+        tlc: 0,
     },
 ];
 
