@@ -10386,42 +10386,60 @@ fn copy_checkpoint(from: &Path, to: &Path) {
     }
 }
 
-/// A checkpoint saved by master (6c8d40c5) before Init's order was recorded (`INIT_AT`) and
-/// before the manifest counted the initial states resumes here to TLC's counts, under each CPU
-/// backend: the generated model gained only an empty `INIT_AT`, which its identity leaves out
+/// Checkpoints saved by master (6c8d40c5) before Init's order was recorded (`INIT_AT`) and
+/// before the manifest counted the initial states resume here to TLC's counts, under each CPU
+/// backend. `RecoverLine`'s model gained only an empty `INIT_AT`, and `GapLine`'s only places
+/// that skip the initial state its CONSTRAINT prunes, which fails nothing: its identity leaves
+/// out both
 #[test]
 fn a_checkpoint_master_saved_resumes() {
     let dir = fresh_dir("checkpoint-master");
     std::fs::create_dir_all(&dir).expect("dir");
-    let saved = repo().join("cli/tests/specs/master-checkpoint/RecoverLine");
-    let manifest: Value =
-        serde_json::from_slice(&std::fs::read(saved.join("manifest.json")).expect("manifest"))
-            .expect("manifest json");
-    assert_eq!(manifest["identity"]["source_hash"], "c48517939f1742c6");
-    assert!(manifest["totals"].get("init").is_none(), "{manifest}");
-    for backend in ["jit", "rustc"] {
-        let copy = dir.join(backend);
-        copy_checkpoint(&saved, &copy);
-        let out = run(&[
-            "check",
-            "cli/tests/specs/RecoverLine.tla",
-            "cli/tests/specs/RecoverLine.cfg",
-            "--cpu",
-            "--cpu-backend",
-            backend,
-            "--threads",
-            "1",
-            "--slots",
-            "128",
-            "--recover",
-            copy.to_str().expect("utf-8 path"),
-            "--json",
-        ]);
-        let v = json(&out);
-        // TLC: 22 states generated, 21 distinct, depth 21
-        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
-        assert_eq!(counts(&v), (21, 22, 21), "{backend}: {v}");
-        assert_eq!(v["checkpoint"]["recovered_depth"], 5, "{backend}: {v}");
+    // the spec, the saved source hash, and TLC's (distinct, generated, depth)
+    let cases = [
+        ("RecoverLine", "c48517939f1742c6", (21, 22, 21)),
+        ("GapLine", "b7f478664f091d22", (20, 22, 20)),
+    ];
+    for (name, hash, want) in cases {
+        let saved = repo().join("cli/tests/specs/master-checkpoint").join(name);
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(saved.join("manifest.json")).expect("manifest"))
+                .expect("manifest json");
+        assert_eq!(manifest["identity"]["source_hash"], hash, "{name}");
+        assert!(
+            manifest["totals"].get("init").is_none(),
+            "{name}: {manifest}"
+        );
+        let (spec, cfg) = (
+            format!("cli/tests/specs/{name}.tla"),
+            format!("cli/tests/specs/{name}.cfg"),
+        );
+        for backend in ["jit", "rustc"] {
+            let copy = dir.join(format!("{name}-{backend}"));
+            copy_checkpoint(&saved, &copy);
+            let out = run(&[
+                "check",
+                &spec,
+                &cfg,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--slots",
+                "128",
+                "--recover",
+                copy.to_str().expect("utf-8 path"),
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{name} {backend}: {v}");
+            assert_eq!(counts(&v), want, "{name} {backend}: {v}");
+            assert_eq!(
+                v["checkpoint"]["recovered_depth"], 5,
+                "{name} {backend}: {v}"
+            );
+        }
     }
 }
 

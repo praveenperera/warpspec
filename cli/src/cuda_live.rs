@@ -238,7 +238,7 @@ pub fn run(
         Verdict::Stopped(stop) => {
             ran.stderr = format!("Error: {}", meta.stop_message(&stop));
             ran.stopped = Some(json!({"extra": summary["extra"]}));
-            ran.stopped_bfs = stop.init.map(crate::outcome::StoppedBfs::of_init_cutoff);
+            ran.stopped_bfs = crate::outcome::StoppedBfs::of_stop(meta, &stop);
             // the same failure the safety search's kernels stop on, so the GPU can trace it
             ran.stop = Some(stop);
         }

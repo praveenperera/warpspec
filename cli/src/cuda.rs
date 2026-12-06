@@ -985,7 +985,7 @@ impl Ran {
                 stderr: format!("Error: {}", meta.stop_message(&stop)),
                 seconds,
                 stopped: Some(json!({ "extra": extra })),
-                stopped_bfs: stop.init.map(crate::outcome::StoppedBfs::of_init_cutoff),
+                stopped_bfs: crate::outcome::StoppedBfs::of_stop(meta, &stop),
                 stop: Some(stop),
             };
         }
@@ -1163,6 +1163,40 @@ mod tests {
                 init_generated: None,
             })
         );
+    }
+
+    /// A false invariant on an initial state keeps Init's phase, which picks its one-state
+    /// trace, but no Init totals: TLC prints none after it (`BadInit`, exit 12), as the CPU
+    /// search reports none
+    #[test]
+    fn a_false_initial_invariant_reports_no_init_totals() {
+        use warpspec_lir::meta::InitCutoff;
+        let m = ModelMeta::parse(json!({
+            "name": "M", "words": 1, "init": [0, 1, 2], "init_generated": 3,
+            "check_deadlock": false, "invariant_names": ["A"],
+            "inv_eval_error": 1u32 << 30, "inv_overflow": 1u32 << 29, "liveness": null,
+            "symmetry": false,
+        }))
+        .expect("metadata");
+        let o = options(&check(&[]), &m).expect("options");
+        let cutoff = InitCutoff {
+            generated: 2,
+            distinct: 2,
+        };
+        let stop = warpspec_cuda::Stop::in_init(warpspec_cuda::search::ERR_INVARIANT, 1, cutoff);
+        let searched = Searched {
+            totals: Default::default(),
+            stop: Some(stop),
+            device: "GPU".into(),
+            setup_s: 0.1,
+            seconds: 0.2,
+            extra: json!({}),
+        };
+        let ran = Ran::of(&m, "sm_90", &o, searched);
+        let parsed = parse_runner(ran.success, &ran.stdout, &ran.stderr);
+        assert_eq!(parsed.verdict.exit_code(), 12, "{}", ran.stderr);
+        assert_eq!(ran.stopped_bfs, None);
+        assert_eq!(ran.stop.and_then(|s| s.init), Some(cutoff));
     }
 
     /// `--no-deadlock` reaches the GPU kernels as their runtime flag, the cfg's

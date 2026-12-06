@@ -120,19 +120,29 @@ fn c_model_runs_under_continue_and_dfid() {
 
 /// A model library's start sets two registers before its one initial state, whose invariant
 /// reads the second: a version 11 table, whose effect numbers say nothing of Init's order, has
-/// every effect done before the first check, as version 12 has by placing both at Init's start
+/// every effect done before the first check, as version 12 has by placing both at Init's start.
+/// The second write's value reads the first, which the start sees as TLC does, though the
+/// runner keeps the writes to do in Init's order. With x stepping to 2, where Inv fails, the
+/// trace to it replays those writes before x = 0 and x = 1 are checked again
 #[test]
 fn startup_effects_run_before_the_first_check() {
-    for (name, defines) in [("runtime_start_v11", &["-DABI_V11"][..]), ("runtime_start_v12", &[][..])] {
-        let lib = build_from("runtime_start.c", name, defines);
+    for (version, defines) in [("v11", &["-DABI_V11"][..]), ("v12", &[][..])] {
+        let lib = build_from("runtime_start.c", &format!("runtime_start_{version}"), defines);
         let lib = lib.to_str().unwrap();
         for extra in [&[][..], &["--continue"][..]] {
             let mut args = vec!["gen-cpu-bfs", "--lib", lib, "--threads", "1"];
             args.extend_from_slice(extra);
             let (ok, v, stderr) = host(&args);
-            assert!(ok, "{name} {extra:?}: {v} {stderr}");
-            assert_eq!(counts(&v), (1, 2, 1), "{name} {extra:?}: {v}");
+            assert!(ok, "{version} {extra:?}: {v} {stderr}");
+            assert_eq!(counts(&v), (1, 2, 1), "{version} {extra:?}: {v}");
         }
+
+        let deep = build_from("runtime_start.c", &format!("runtime_start_{version}_two"), &[defines, &["-DWS_REACH_TWO"]].concat());
+        let (ok, v, stderr) = host(&["gen-cpu-bfs", "--lib", deep.to_str().unwrap(), "--threads", "1"]);
+        assert!(!ok, "{version}: Inv fails at x = 2: {v}");
+        assert_eq!(v["violation"], serde_json::json!({"kind": "invariant", "name": "Inv"}), "{version}: {v} {stderr}");
+        let xs: Vec<&Value> = v["trace"].as_array().unwrap_or_else(|| panic!("{version}: a trace: {v} {stderr}")).iter().map(|s| &s["vars"]["x"]).collect();
+        assert_eq!(xs, [0, 1, 2], "{version}: {v}");
     }
 }
 

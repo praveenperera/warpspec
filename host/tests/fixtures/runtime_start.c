@@ -1,7 +1,10 @@
 /* A model whose start sets two of TLC's registers, 0 and 1, before its one initial state
  * x = 0, and whose invariant Inv reads register 1, so it holds only once the start's second
- * write is done before x = 0 is checked. TLC sets both in the ASSUMEs and Init before it
- * checks Inv: 2 states generated, 1 distinct, depth 1.
+ * write is done before x = 0 is checked. The second write's value reads register 0, which
+ * the start set just before, as TLC reads a register its ASSUMEs or Init set earlier. TLC sets
+ * both in the ASSUMEs and Init before it checks Inv: 2 states generated, 1 distinct, depth 1.
+ * -DWS_REACH_TWO steps x up to 2 and has Inv fail there too, so the trace to it replays the
+ * start's writes before x = 0 and x = 1 are checked again.
  *
  * Version 12 numbers each effect by the place in Init's order of the state after it, here 0
  * for both. -DABI_V11 stamps the table version 11, whose effect numbers say nothing of Init's
@@ -18,11 +21,11 @@ static void install(void *ctx, const ws_runtime *hooks) {
 
 static void start(void *ctx) {
     (void)ctx;
-    rt->reg_set(true, 0, 0, 0);
+    rt->reg_set(true, 0, 0, 41);
 #ifdef ABI_V11
-    rt->reg_set(true, 1, 1, 1);
+    rt->reg_set(true, 1, 1, rt->reg_get(0, 0) == 41);
 #else
-    rt->reg_set(true, 0, 1, 1);
+    rt->reg_set(true, 0, 1, rt->reg_get(0, 0) == 41);
 #endif
 }
 
@@ -33,22 +36,38 @@ static uint32_t init(void *ctx, ws_emit_state emit, void *user) {
     return 0;
 }
 
+static uint64_t step(const uint64_t *x) {
+#ifdef WS_REACH_TWO
+    return *x < 2 ? *x + 1 : *x;
+#else
+    return *x;
+#endif
+}
+
 static uint32_t successors(void *ctx, const uint64_t *x, ws_emit_successor emit, void *user) {
     (void)ctx;
-    emit(user, WS_SUCC_KEPT, x);
+    const uint64_t y = step(x);
+    emit(user, WS_SUCC_KEPT, &y);
     return 0;
 }
 
 static uint32_t traced(void *ctx, const uint64_t *x, ws_emit_traced emit, void *user) {
     (void)ctx;
-    emit(user, 0, x);
+    const uint64_t y = step(x);
+    emit(user, 0, &y);
     return 0;
 }
 
 static uint32_t invariants(void *ctx, const uint64_t *x) {
     (void)ctx;
+#ifdef WS_REACH_TWO
+    if (*x >= 2) {
+        return 1u;
+    }
+#else
     (void)x;
-    return rt->reg_has(17, 1) && rt->reg_get(17, 1) == 1 ? 0u : 1u;
+#endif
+    return rt->reg_has(0, 1) && rt->reg_get(0, 1) == 1 ? 0u : 1u;
 }
 
 static uint32_t decode(void *ctx, const uint64_t *x, size_t var, const ws_value_visitor *out, void *user) {

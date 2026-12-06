@@ -145,13 +145,26 @@ const NO_VIEW_LINES: [&[u8]; 2] = [b"pub const INIT_ERROR: bool = false;", b"pub
 /// such a model's checkpoints still resume; a model whose order differs hashes its places
 const EMPTY_INIT_AT: &[u8] = b"pub const INIT_AT: &[u32] = &[];";
 
-/// The hash of a generated model's code: its lines without comments, since the header names
-/// the spec and cfg by path, and the same files elsewhere give the same model
-fn source_hash(src: &[u8]) -> u64 {
+/// The `INIT_AT` declaration `source_hash` leaves out of a model whose places `at` rise:
+/// its kept states, then its pruned failures, come in the order a model without places lists
+/// them, and the places count only the initial states Init generated between them that the
+/// CONSTRAINT pruned and that fail nothing. Those places matter only to a run inside Init,
+/// which a checkpoint, saved after Init, never resumes, so such a model's checkpoints from
+/// before `INIT_AT` still resume. None for places out of that order, which are hashed
+fn skipped_only_init_at(at: &[u32]) -> Option<String> {
+    at.is_sorted_by(|a, b| a < b).then(|| format!("pub const INIT_AT: &[u32] = &[{}];", at.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")))
+}
+
+/// The hash of a generated model's code, whose places in Init's order are `init_at`: its
+/// lines without comments, since the header names the spec and cfg by path, and the same
+/// files elsewhere give the same model
+fn source_hash(src: &[u8], init_at: &[u32]) -> u64 {
+    let skipped = skipped_only_init_at(init_at);
+    let legacy = |l: &[u8]| l == EMPTY_INIT_AT || skipped.as_deref().is_some_and(|d| l == d.as_bytes());
     let mut code: Vec<&[u8]> = Vec::new();
     let mut lines = src.split(|&b| b == b'\n').filter(|l| !l.trim_ascii_start().starts_with(b"//") && !NO_VIEW_LINES.contains(l)).peekable();
     while let Some(l) = lines.next() {
-        if l == EMPTY_INIT_AT {
+        if legacy(l) {
             lines.next_if(|l| l.is_empty());
             continue;
         }
@@ -167,7 +180,10 @@ fn source_hash(src: &[u8]) -> u64 {
 fn identity<P: Spec>(deadlock: bool) -> Value {
     json!({
         "source_hash": format!("{:016x}", match P::meta().code {
-            ModelCode::Generated(src) => source_hash(src),
+            ModelCode::Generated(src) => source_hash(src, match P::meta().init_replay {
+                crate::generated::InitReplay::Indexed(at) => at,
+                crate::generated::InitReplay::AllBeforeFirstCheck => &[],
+            }),
             // a library's bytes, whatever built them, are the model it runs
             ModelCode::Library(hash) => hash,
         }),
@@ -1103,30 +1119,39 @@ mod tests {
         let flag = |l: &&str| NO_VIEW_LINES.contains(&l.as_bytes());
         assert_eq!(src.split('\n').filter(flag).count(), 2, "INIT_ERROR and VIEW, each unset");
         let before = src.split('\n').filter(|l| !flag(l)).collect::<Vec<_>>().join("\n");
-        assert_eq!(source_hash(src.as_bytes()), source_hash(before.as_bytes()));
+        assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
         for flag in ["INIT_ERROR", "VIEW"] {
             let set = src.replace(&format!("pub const {flag}: bool = false;"), &format!("pub const {flag}: bool = true;"));
-            assert_ne!(source_hash(set.as_bytes()), source_hash(src.as_bytes()), "{flag}");
+            assert_ne!(source_hash(set.as_bytes(), &[]), source_hash(src.as_bytes(), &[]), "{flag}");
         }
         let raised = src.replace("pub const INIT_EVAL_ERROR: &str = \"\";", "pub const INIT_EVAL_ERROR: &str = \"boom\";");
-        assert_ne!(source_hash(raised.as_bytes()), source_hash(src.as_bytes()), "INIT_EVAL_ERROR");
+        assert_ne!(source_hash(raised.as_bytes(), &[]), source_hash(src.as_bytes(), &[]), "INIT_EVAL_ERROR");
     }
 
     /// A model whose initial states come in `INIT`'s order keeps the identity it had before
     /// the generator recorded Init's order, so a checkpoint an older warpspec saved resumes,
-    /// while a model whose order differs hashes its places
+    /// even when its places skip pruned states that fail nothing, while a model whose order
+    /// differs hashes its places
     #[test]
     fn a_model_in_inits_order_hashes_as_before_init_at() {
         let src = include_str!("../../model/gen/trace_diehard.rs");
         let at = src.find("/// The place in Init's order").expect("INIT_AT's doc comment");
         let end = src[at..].find("pub const INIT_AT: &[u32] = &[];\n\n").expect("an empty INIT_AT") + at;
         let before = format!("{}{}", &src[..at], &src[end + "pub const INIT_AT: &[u32] = &[];\n\n".len()..]);
-        assert_eq!(source_hash(src.as_bytes()), source_hash(before.as_bytes()));
+        assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
         let placed = src.replace("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 0];");
-        assert_ne!(source_hash(placed.as_bytes()), source_hash(src.as_bytes()));
+        assert_ne!(source_hash(placed.as_bytes(), &[1, 0]), source_hash(src.as_bytes(), &[]));
+        // places that rise count only pruned states that fail nothing, whose order a model
+        // without places has too, so its older checkpoints resume
+        let skipped = src.replace("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 3];");
+        assert_eq!(source_hash(skipped.as_bytes(), &[1, 3]), source_hash(src.as_bytes(), &[]));
+        // only the declaration of the model's own places is left out
+        assert_ne!(source_hash(skipped.as_bytes(), &[1, 2]), source_hash(src.as_bytes(), &[]));
+        let tied = src.replace("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 1];");
+        assert_ne!(source_hash(tied.as_bytes(), &[1, 1]), source_hash(src.as_bytes(), &[]));
         // a blank line is code to the hash anywhere but after the empty declaration
         let spaced = src.replace("pub const INIT_PRUNED: &[u32] = &[];\n", "pub const INIT_PRUNED: &[u32] = &[];\n\n");
-        assert_ne!(source_hash(spaced.as_bytes()), source_hash(src.as_bytes()));
+        assert_ne!(source_hash(spaced.as_bytes(), &[]), source_hash(src.as_bytes(), &[]));
     }
 
     /// A v1 checkpoint saved before `totals.init` existed must recover the seed count from the

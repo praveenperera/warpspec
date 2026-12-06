@@ -1892,7 +1892,9 @@ struct Fresh<St> {
 /// failed invariant, a deadlock or a full level table among them, so the level weighs them
 /// with the filter's invariants as the plain search weighs one level's failures (`check`),
 /// and the late failures the expansion met past a full level table, which every candidate
-/// precedes ([`Late`])
+/// precedes ([`Late`]). `checks` says whether the new candidates' invariants are checked here,
+/// or, for Init's states, were checked with their effects by Init's walk before
+#[allow(clippy::too_many_arguments)]
 fn filter_insert<P: Spec>(
     cands: &[Vec<(P::St, u64, usize)>],
     level: &FpTable,
@@ -1901,7 +1903,9 @@ fn filter_insert<P: Spec>(
     before: u64,
     depth: u64,
     expanded: Expansion,
+    checks: crate::spill::SeedChecks,
 ) -> Result<Vec<Vec<P::St>>> {
+    let check_new = checks == crate::spill::SeedChecks::Check;
     let fresh = par_over(
         cands,
         threads,
@@ -1914,7 +1918,7 @@ fn filter_insert<P: Spec>(
         |f, &(s, fp, slot)| {
             level.0[slot].store(0, Ordering::Relaxed);
             if !v.has(fp) {
-                let c = P::invariants_hold(&s);
+                let c = if check_new { P::invariants_hold(&s) } else { 0 };
                 if c != 0 {
                     f.err |= ERR_INVARIANT;
                     f.inv = first_failure(f.inv, c);
@@ -1963,7 +1967,7 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
             let mut tot = Totals::default();
             // the level's filter checks the initial states in no fixed order, so Init's walk
             // stops the run at the first failure in TLC's order first
-            crate::init_order::stop_first::<P>(gate)?;
+            let seed_checks = crate::init_order::stop_first::<P>(gate)?;
             let mut seed = LevelSink::<P>::new(&level);
             for s in P::init() {
                 seed.emit(s);
@@ -1976,7 +1980,7 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
             // stops the run after the filter
             let mut found = Expansion::default();
             found.add(&seed);
-            let cur = filter_insert::<P>(&seed.cand.0, &level, &v, threads, 0, 0, Expansion { inv: 0, ..found })?;
+            let cur = filter_insert::<P>(&seed.cand.0, &level, &v, threads, 0, 0, Expansion { inv: 0, ..found }, seed_checks)?;
             init_error::<P>()?;
             tot.init = cur.iter().map(|c| c.len() as u64).sum::<u64>();
             tot.distinct += tot.init;
@@ -2026,7 +2030,7 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
 
         // this level's states are expanded; free them before the filter allocates the next
         drop(std::mem::take(&mut cur));
-        cur = filter_insert::<P>(&cands, &level, &v, threads, tot.distinct, tot.depth, found)?;
+        cur = filter_insert::<P>(&cands, &level, &v, threads, tot.distinct, tot.depth, found, crate::spill::SeedChecks::Check)?;
         tot.distinct += cur.iter().map(|c| c.len() as u64).sum::<u64>();
     }
 
@@ -3207,9 +3211,11 @@ pub mod gpu {
     }
 
     /// Init's states in TLC's order, before the kernels seed them, stopping at the first
-    /// failure, kept or pruned, as TLC does rather than at the lowest code
+    /// failure, kept or pruned, as TLC does rather than at the lowest code. The walk is muted,
+    /// and the kernels check the states again as they seed them
     fn seed_checks<P: Spec>() -> Result<()> {
-        crate::init_order::stop_first::<P>(crate::init_order::Gate::Muted(if PRUNED_CHECKS { trace::PrunedChecks::Checked } else { trace::PrunedChecks::Unchecked }))
+        crate::init_order::stop_first::<P>(crate::init_order::Gate::Muted(if PRUNED_CHECKS { trace::PrunedChecks::Checked } else { trace::PrunedChecks::Unchecked }))?;
+        Ok(())
     }
 
     pub(crate) fn cfg(threads: u64) -> LaunchConfig {

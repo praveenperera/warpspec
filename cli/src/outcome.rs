@@ -883,6 +883,16 @@ impl StoppedBfs {
         }
     }
 
+    /// TLC's totals when a GPU search's `stop` ended it inside Init with an error TLC reports
+    /// them after ([`warpspec_lir::meta::ModelMeta::init_totals`]): none after a false
+    /// invariant there, whose Init phase still picks the one-state trace
+    pub fn of_stop(
+        meta: &warpspec_lir::meta::ModelMeta,
+        stop: &warpspec_lir::meta::Stop,
+    ) -> Option<Self> {
+        meta.init_totals(stop).map(Self::of_init_cutoff)
+    }
+
     /// The runner's `stopped_bfs` object
     fn of(v: &Value) -> Option<Self> {
         let u = |k: &str| v.get(k).and_then(Value::as_u64);

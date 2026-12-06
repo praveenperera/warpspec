@@ -259,19 +259,35 @@ pub fn expand_begin() -> u64 {
 /// the slots that share it see alike, and afresh for 0
 fn read(fx: u64, i: i64) -> Option<i64> {
     if fx == 0 {
-        return regs().get(&i).copied();
+        return current(i);
     }
     READS.with(|r| {
         let mut r = r.borrow_mut();
         match r.iter().find(|(f, _)| *f == fx) {
             Some(&(_, v)) => v,
             None => {
-                let v = regs().get(&i).copied();
+                let v = current(i);
                 r.push((fx, v));
                 v
             }
         }
     })
+}
+
+/// Register `i` now. While [`record_start`] keeps the model's start's writes for the search
+/// to do later, the start reads the last value it wrote to `i` itself: TLC evaluates the
+/// ASSUMEs and Init in order, so a read after a write sees it, and a value the start computes
+/// from it is the one recorded, which a replay of the recorded writes cannot fix afterwards
+fn current(i: i64) -> Option<i64> {
+    let written = RECORDING.with(|r| {
+        r.borrow().as_ref().and_then(|kept| {
+            kept.iter().rev().find_map(|(_, e)| match *e {
+                Effect::Set(j, v) if j == i => Some(v),
+                _ => None,
+            })
+        })
+    });
+    written.or_else(|| regs().get(&i).copied())
 }
 
 /// Whether register `i` is set, as read `fx`

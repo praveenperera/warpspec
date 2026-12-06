@@ -608,6 +608,16 @@ impl ModelMeta {
         })
     }
 
+    /// What TLC had counted when `stop` ended the search inside Init, which it reports as its
+    /// totals after an error there (an invariant's evaluation error or overflow, or an
+    /// encoding error), but not after a false invariant, as host/src/generated.rs
+    /// `check_init_with` decides. None for a stop outside Init
+    pub fn init_totals(&self, stop: &Stop) -> Option<InitCutoff> {
+        let violated = stop.err & 1 != 0
+            && matches!(self.inv_failure(stop.inv), Some(InvFailure::Violated(_)));
+        stop.init.filter(|_| !violated)
+    }
+
     /// The runner's `checker error: ...` message for a stopped search, worded as the CPU and
     /// CUDA drivers word it (host/src/main.rs `err_message`), so the CLI ranks it the same way
     pub fn stop_message(&self, stop: &Stop) -> String {
@@ -658,6 +668,28 @@ mod tests {
             symmetry: false,
             int_bits: 64,
         }
+    }
+
+    /// TLC reports its totals after an error inside Init, but none after a false invariant
+    /// there, and none for a stop outside Init
+    #[test]
+    fn init_totals_follow_tlcs_report() {
+        let m = meta();
+        let cut = InitCutoff {
+            generated: 3,
+            distinct: 2,
+        };
+        assert_eq!(m.init_totals(&Stop::in_init(1, 2, cut)), None);
+        assert_eq!(
+            m.init_totals(&Stop::in_init(1, 2 | (1 << 30), cut)),
+            Some(cut)
+        );
+        assert_eq!(
+            m.init_totals(&Stop::in_init(1, 1 | (1 << 29), cut)),
+            Some(cut)
+        );
+        assert_eq!(m.init_totals(&Stop::in_init(4, 0, cut)), Some(cut));
+        assert_eq!(m.init_totals(&Stop::new(1, 2 | (1 << 30))), None);
     }
 
     /// Metadata from a generator that predates the liveness lowering never reads as a model

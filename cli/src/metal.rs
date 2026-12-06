@@ -233,7 +233,7 @@ pub fn run(
     }
     if let Some(stop) = out.stop {
         ran.stderr = format!("Error: {}", model.meta.stop_message(&stop));
-        ran.stopped_bfs = stop.init.map(crate::outcome::StoppedBfs::of_init_cutoff);
+        ran.stopped_bfs = crate::outcome::StoppedBfs::of_stop(&model.meta, &stop);
         ran.stop = Some(stop);
         return Ok(Searched::Ran(ran));
     }
@@ -509,7 +509,7 @@ fn live(
         }
         live::Verdict::Stopped(stop) => {
             ran.stderr = format!("Error: {}", model.meta.stop_message(&stop));
-            ran.stopped_bfs = stop.init.map(crate::outcome::StoppedBfs::of_init_cutoff);
+            ran.stopped_bfs = crate::outcome::StoppedBfs::of_stop(&model.meta, &stop);
             ran.stop = Some(stop);
         }
         // TLC follows a temporal atom's error on an initial state with a second pass over
@@ -730,7 +730,7 @@ pub fn run_compact(
             success: false,
             stdout: String::new(),
             stderr: format!("Error: {}", model.meta.stop_message(&stop)),
-            stopped_bfs: stop.init.map(crate::outcome::StoppedBfs::of_init_cutoff),
+            stopped_bfs: crate::outcome::StoppedBfs::of_stop(&model.meta, &stop),
             stop: Some(stop),
             compile_s,
             run_s,

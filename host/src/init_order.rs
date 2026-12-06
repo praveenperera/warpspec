@@ -12,6 +12,7 @@ use color_eyre::eyre::Result;
 use serde_json::{Value, json};
 
 use crate::generated::{PrunedFail, Spec};
+use crate::spill::SeedChecks;
 use crate::trace::PrunedChecks;
 use crate::{ERR_ENCODING, ERR_INVARIANT};
 
@@ -362,15 +363,17 @@ pub enum Gate {
 }
 
 /// Stops a search that does not check Init's states in TLC's order at the first failure
-/// there, before it seeds its own set, walking them as `gate` says
-pub fn stop_first<P: Spec>(gate: Gate) -> Result<()> {
-    let stop = match gate {
-        Gate::Effects => check::<P>(),
-        Gate::Muted(checks) => first_failure::<P>(checks, Candidates::Distinct),
+/// there, before it seeds its own set, walking them as `gate` says. Else says whether the
+/// seed checks the initial states' invariants: a walk with Init's effects did their prints
+/// and register writes already, so the seed must not do them again, and a muted one did none
+pub fn stop_first<P: Spec>(gate: Gate) -> Result<SeedChecks> {
+    let (stop, seed) = match gate {
+        Gate::Effects => (check::<P>(), SeedChecks::Checked),
+        Gate::Muted(checks) => (first_failure::<P>(checks, Candidates::Distinct), SeedChecks::Check),
     };
     match stop {
-        Some(stop) => crate::generated::check_init::<P>(stop),
-        None => Ok(()),
+        Some(stop) => crate::generated::check_init::<P>(stop).map(|()| seed),
+        None => Ok(seed),
     }
 }
 

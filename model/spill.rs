@@ -133,6 +133,20 @@ pub struct Shape<'a> {
     /// Whether a fingerprint stands for several states, a SYMMETRY orbit or a VIEW's, so that a
     /// state sharing a visited state's fingerprint may fail an invariant the visited one holds
     pub orbits: bool,
+    /// Whether Init's level checks its new states' invariants or a walk over Init before the
+    /// search did, with their prints
+    pub seed_checks: SeedChecks,
+}
+
+/// Who checks the invariants of the initial states a search seeds its visited set with
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeedChecks {
+    /// The seed level checks them, as any level checks its new states
+    Check,
+    /// A walk over Init in TLC's order checked them before the search, doing their prints and
+    /// register writes, so the seed level inserts them unchecked: checking again would do
+    /// those effects twice
+    Checked,
 }
 
 /// The totals a search reached, as the summaries and checkpoints report them
@@ -1068,6 +1082,11 @@ struct Search<'e, E: Engine + ?Sized> {
     init_faults: Faults,
     /// `Shape::orbits`
     orbits: bool,
+    /// `Shape::seed_checks`
+    seed_checks: SeedChecks,
+    /// Whether the level being searched is Init's and its states were checked before it
+    /// (`SeedChecks::Checked`), so `sift` leaves its new states' invariants alone
+    seed_checked: bool,
     store: Store,
     /// Keys the hot tier may hold: an upper bound, as an insert that ran out of entries may
     /// have added part of its batch
@@ -1205,6 +1224,8 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             table_full: shape.table_full,
             init_faults: shape.init_faults,
             orbits: shape.orbits,
+            seed_checks: shape.seed_checks,
+            seed_checked: false,
             store,
             held: 0,
             limit: ((g.nb * g.per as u64) as f64 * FLUSH_LOAD).max(1.0) as u64,
@@ -1272,6 +1293,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             // from the plain search may hold them already, which adding again leaves unchanged
             acc.expand.add(self.init_faults);
         }
+        self.seed_checked = seed && self.seed_checks == SeedChecks::Checked;
         let mut full = false;
         while let Some(words) = cur.pop(&mut self.store)? {
             self.expand(&words, seed, &mut misses, &mut acc, &mut next, &mut full)?;
@@ -1508,7 +1530,9 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
 
         m.words.clear();
         m.fps.clear();
-        acc.reached.add(self.eng.check_new(&out.words)?);
+        if !self.seed_checked {
+            acc.reached.add(self.eng.check_new(&out.words)?);
+        }
         Ok(out)
     }
 
@@ -1647,7 +1671,7 @@ mod tests {
             }
             Ok(())
         };
-        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
+        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
         let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the invariant fails");
         assert_eq!(err.to_string(), "checker error: invariant 1 violated");
     }
@@ -1722,7 +1746,7 @@ mod tests {
             }
             Ok(())
         };
-        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
+        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
         let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the invariant fails");
         assert_eq!(err.to_string(), "checker error: invariant 1 violated");
     }
@@ -1798,7 +1822,7 @@ mod tests {
             Ok(())
         };
         let init: Vec<u64> = (1..=40).collect();
-        let shape = Shape { w: 1, init: &init, init_generated: 40, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
+        let shape = Shape { w: 1, init: &init, init_generated: 40, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
         let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the table is full");
         assert_eq!(err.to_string(), "checker error: table full");
         assert!(eng.most <= MIN_BATCH + MIN_BATCH / 4, "{} misses gathered", eng.most);
@@ -1892,7 +1916,7 @@ mod tests {
             }
             Ok(())
         };
-        let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
+        let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
         let mut s = Search::new(&mut eng, &shape, Store::new(&cfg, 1).unwrap(), cfg.ram, 1);
         let mut cur = Frontier::new(1, s.chunk);
         cur.push(&mut s.store, &(1..=40).collect::<Vec<u64>>()).unwrap();
@@ -2020,7 +2044,7 @@ mod tests {
         for Case { name, orbits, states, lose, want, checked } in cases {
             let cfg = Config { dir: dir(name), ram: 0 };
             let mut eng = OrbitDrop { hot: HashSet::new(), checked: Vec::new(), lose_on_overflow: lose.then(|| cfg.dir.clone()) };
-            let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits };
+            let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits, seed_checks: SeedChecks::Check };
             let mut s = Search::new(&mut eng, &shape, Store::new(&cfg, 1).unwrap(), cfg.ram, 1);
             let mut cur = Frontier::new(1, s.chunk);
             cur.push(&mut s.store, &states).unwrap();

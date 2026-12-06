@@ -26,7 +26,9 @@ use crate::{Model, ModelMeta, Stop};
 #[allow(dead_code)]
 mod tier;
 
-use tier::{Config, Counts, Engine, Expanded, Faults, Misses, Overflowed, Shape, decode};
+use tier::{
+    Config, Counts, Engine, Expanded, Faults, Misses, Overflowed, SeedChecks, Shape, decode,
+};
 
 /// The device side of the tier: the hot tier (the compact set), the level table, and the
 /// chunk, candidate and miss buffers
@@ -331,6 +333,8 @@ pub(crate) fn run(
         check: &check,
         table_full: ERR_TABLE_FULL,
         orbits: m.symmetry,
+        // the kernels check Init's states as they seed them
+        seed_checks: SeedChecks::Check,
         // what Init's pruned states fail, which no kernel sees, folded into the seed level so
         // they count even when the CONSTRAINT keeps no initial state
         init_faults: {

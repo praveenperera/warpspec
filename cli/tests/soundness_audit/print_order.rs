@@ -782,3 +782,46 @@ Inv == TLCGet(\"level\") <= 2
         }
     }
 }
+
+/// On two workers the compact set and the spill tier do Init's invariant prints once: Init's
+/// walk in TLC's order prints them as it checks the initial states, and the seed inserts those
+/// states without checking them again. TLC (2026.11.28, `-workers 2`): 100, 101, 102, with 4
+/// states generated, 3 distinct, depth 3
+#[test]
+fn compact_and_spill_print_init_invariants_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE InitPrintTwice ----
+EXTENDS TLC, Integers
+VARIABLE x
+Init == x = 0
+Next == IF x < 2 THEN x' = x + 1 ELSE UNCHANGED x
+I == PrintT(100 + x)
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT I\nCHECK_DEADLOCK FALSE\n";
+    let (spec, conf) = write_spec(dir.path(), "InitPrintTwice", tla, cfg);
+    let spill = dir.path().join("spill");
+    let compact = ["--compact", "1024", "--slots", "1024"];
+    let spilled = [&compact[..], &["--spill", arg(&spill), "--spill-ram", "0"]].concat();
+    for b in BACKENDS {
+        for extra in [&[][..], &compact[..], &spilled[..]] {
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--threads",
+                "2",
+                "--json",
+            ];
+            args.extend_from_slice(extra);
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{b} {extra:?}: {v}");
+            assert_eq!(counts(&v), (3, 4, 3), "{b} {extra:?}: {v}");
+            assert_eq!(prints(&v), ["100", "101", "102"], "{b} {extra:?}: {v}");
+        }
+    }
+}
