@@ -636,10 +636,14 @@ pub fn run<P: Spec, D: Dev>(
         let err = mask_deadlock(c[ctl::ERR], deadlock);
         // TLC checks a successor's [][A]_v conjuncts right after its invariants, before the
         // next successor, so a step failing one may come before what the level stops on
-        if c[ctl::ACTION] == ctl::NONE || !crate::generated::step_first::<P>(1, err) {
+        // a scan in TLC's order finds where TLC stops on such a step, with its totals there
+        // rather than the completed level's
+        let step_at = if c[ctl::ACTION] == ctl::NONE { None } else { crate::generated::step_stop::<P>(1, tot.depth, err) };
+        if c[ctl::ACTION] == ctl::NONE || !(err & crate::generated::SPEC_ERRORS != 0 && step_at.is_some()) {
             check::<P>(err, inv_code(c[ctl::INV]))?;
         }
         tot.distinct = c[ctl::STATES];
+        let stopped = step_at.map_or_else(|| tot.clone(), |at| tot.stopped_at(at));
         // the sweeps tell whether the level has an action failure or an atom error, but not
         // which one a one-worker search meets first, which the Tarjan pass reports
         if [ctl::ACTION, ctl::STEP_ERR, ctl::STATE_ERR]
@@ -652,7 +656,7 @@ pub fn run<P: Spec, D: Dev>(
             match f.action {
                 Some((k, true)) => {
                     return Ok(report(
-                        &tot,
+                        &stopped,
                         violation("action", P::meta().live.action[k].0),
                         c[ctl::EDGES],
                         None,
@@ -661,16 +665,12 @@ pub fn run<P: Spec, D: Dev>(
                 Some((k, false)) => {
                     // an error TLC raises too, as the Tarjan pass reports it; a check the
                     // encoding failed stops the run as an atom that could not be evaluated
-                    let raised = match f.action_fault {
-                        Some(Fault::Assert) => Some("assert"),
-                        Some(Fault::Eval) => Some("error"),
-                        Some(Fault::Overflow) | None => None,
-                    };
+                    let raised = f.action_fault.and_then(Fault::raised);
                     if let Some(raised) = raised {
                         let property = P::meta().live.action[k].0;
                         let mut v = json!({"status": "property_error", "kind": "action", "property": property, "raised": raised});
                         v["violation"] = json!({"kind": "action property error", "name": property});
-                        return Ok(report(&tot, v, c[ctl::EDGES], None));
+                        return Ok(report(&stopped, v, c[ctl::EDGES], None));
                     }
                     atom_error::<P>(P::meta().live.state_atoms, u64::from(P::meta().live.action[k].1) + 1, false)?;
                 }
@@ -1880,18 +1880,20 @@ mod tests {
             failed("liveness_violated", "EachDone", 7, 10)
         );
         assert_eq!(agree::<live_review_enabled::Params>(1), ok(2, 3));
+        // TLC stops at the step that violates NoStep: 2 generated, 2 distinct
         assert_eq!(
             agree::<live_review_mixed::Params>(1),
-            failed("property_violated", "NoStep", 2, 3)
+            failed("property_violated", "NoStep", 2, 2)
         );
         assert_eq!(
             agree::<live_strong_only::Params>(1),
             failed("liveness_violated", "EventuallyHit", 3, 4)
         );
         // GoOne's step breaks Second before GoTwo's breaks First, and TLC reports Second
+        // with its counts at that step: 2 generated, 2 distinct
         assert_eq!(
             agree::<live_action_order::Params>(1),
-            failed("property_violated", "Second", 3, 3)
+            failed("property_violated", "Second", 2, 2)
         );
         assert_eq!(
             firsts::<live_action_order::Params>(1, PrunedChecks::Checked),

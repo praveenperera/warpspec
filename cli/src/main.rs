@@ -708,7 +708,8 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(verdict) => {
                     eprintln!("warpspec: {}", report::describe(&verdict));
-                    ExitCode::from(verdict.exit_code())
+                    // a generator's error, before any check could run
+                    ExitCode::from(verdict.exit_code(report::Mode::Exhaustive))
                 }
             }
         }
@@ -1076,7 +1077,7 @@ fn finish(report: &report::Report, json: bool) -> ExitCode {
         report.print_human();
     }
 
-    ExitCode::from(report.verdict.exit_code())
+    ExitCode::from(report.exit_code())
 }
 
 /// Whether the command line names `flag`, alone or as `flag=value`, before any `--`, after

@@ -43,6 +43,7 @@
 - More CommunityModules and TLC Java operators are computed as TLC computes them (IOUtils, CSV, CBOR, SVG, Randomization, Statistics), and values print in TLC's order.
 - The generator handles more specs: variables that start as a model value and later hold records, per-key `TypeOK` bounds, Init values of differing shapes, and more.
 - A false `Assert` in an action exits 14, as in TLC, and `--coverage` lists each action where the spec defines it.
+- An error a standard module's operator raises in an action, a `CONSTRAINT` or `ACTION_CONSTRAINT`, or a `[][A]_v` property, such as `\div` by zero or `Head(<<>>)`, exits 255, as in TLC, where TLC's core evaluator's errors exit 75. Under `--simulate` and `--dfid`, any error computing a successor exits 255 and any error in a `[][A]_v` property 13, and under `--simulate` an error computing the initial states exits 255, as TLC's simulator and depth-first search do.
 - A malformed cfg gets TLC's own `-tool` message code, and `warpspec tlc -continue` exits 0 after invariant violations, as TLC does.
 - Liveness `PROPERTIES` are checked under a cfg's `VIEW`, as TLC checks them, `[A]_v` and `<<A>>_v` inside an action (MCRealTimeHourClock's `RTnow`) work, and specs with huge Init or constant sets (`CoffeeCan3000Beans`, `MCQuicksort`) or recursion over a state's data (`MCNano`) generate instead of running out of memory.
 

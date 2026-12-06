@@ -875,9 +875,11 @@ pub struct Weigh {
     /// successors of the states before it
     pub dead: bool,
     /// A step that fails a PROPERTY's `[][A]_v` conjunct, which TLC meets after the
-    /// successor's invariants and before the next successor; only the level that stops the
-    /// search is weighed, as the liveness pass stops at the first level such a step is in
-    pub steps: bool,
+    /// successor's invariants and before the next successor: `Some(d)` where the liveness
+    /// pass, which stops at the first level such a step is in, found one expanding the
+    /// states at depth `d` (the initial ones at 0), whose level is scanned even when nothing
+    /// else fails there
+    pub steps: Option<u64>,
 }
 
 /// What TLC meets first in the level where a breadth-first search stops: the first level where
@@ -897,8 +899,8 @@ pub enum LevelFirst {
     /// totals where TLC stops on it
     Deadlock { at: StopCounts },
     /// A step that fails a PROPERTY's `[][A]_v` conjunct or cannot evaluate one, which the
-    /// liveness pass reports
-    Step,
+    /// liveness pass reports, with the search's totals where TLC stops on it
+    Step { at: StopCounts },
     /// A value outside the state encoding, which a wider layout may hold and TLC carries on
     /// past, or a failure the level's ranking does not weigh, so a wider run settles it
     Unsettled,
@@ -911,8 +913,9 @@ enum Met {
     PrunedInvariant { code: u32 },
     Fault,
     /// A step that fails a PROPERTY's `[][A]_v` conjunct, which TLC checks on each successor
-    /// after its invariants
-    Step,
+    /// after its invariants; `kept` where its successor is a new state the CONSTRAINT keeps,
+    /// which TLC counts before it checks the step
+    Step { kept: bool },
     /// A failure the level's ranking does not weigh here, such as a PROPERTY conjunct a
     /// pruned step fails, or a sequence a pruned successor cut short
     Other,
@@ -971,7 +974,7 @@ impl<P: Spec> GenSink<P::St> for FirstMet<'_, P> {
             && self.met.is_none()
             && crate::generated::fails_action::<P>(cur, t, bits)
         {
-            self.meet(Met::Step);
+            self.meet(Met::Step { kept: new });
         }
     }
 
@@ -993,7 +996,7 @@ impl<P: Spec> GenSink<P::St> for FirstMet<'_, P> {
             crate::generated::PrunedFail::Truncated => self.meet(Met::Other),
             crate::generated::PrunedFail::Property { .. } => {
                 if self.steps.is_some() {
-                    self.meet(Met::Step);
+                    self.meet(Met::Step { kept: false });
                 } else if self.weigh_property {
                     self.meet(Met::Other);
                 }
@@ -1007,7 +1010,8 @@ impl<P: Spec> GenSink<P::St> for FirstMet<'_, P> {
 /// and counts TLC does whether or not it prints a trace. None when the search never reaches
 /// such a level past the initial one, whose states [`init_first`] checks in Init's order
 pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks, weigh: Weigh) -> Option<LevelFirst> {
-    let Weigh { dead, steps } = weigh;
+    let Weigh { dead, steps: step_level } = weigh;
+    let steps = step_level.is_some();
     let in_order = P::meta().runtime.is_some_and(|r| r.one_worker);
     let mut seen = FpSet::default();
     crate::rt::set_thread_level(None);
@@ -1023,7 +1027,7 @@ pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks, weigh: Weigh) 
         let over = expanded.chunks.iter().any(|o| o.over.is_some());
         let fails = expanded.chunks.iter().any(|o| o.kids.iter().any(|&(_, _, code, _)| code != 0) || (checks == PrunedChecks::Checked && o.pruned_inv));
         let dies = dead && expanded.chunks.iter().any(|o| o.dead.is_some());
-        if over || fails || dies {
+        if over || fails || dies || step_level == Some(d) {
             let mut here = FpSet::default();
             // the new states the level's successors found before the one the search stops on
             let mut found = 0u64;
@@ -1072,7 +1076,7 @@ pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks, weigh: Weigh) 
                         });
                     }
                     Some(Met::Other) => return Some(LevelFirst::Unsettled),
-                    Some(Met::Step) => return Some(LevelFirst::Step),
+                    Some(Met::Step { kept }) => return Some(LevelFirst::Step { at: at(kept) }),
                     Some(Met::Fault) => {
                         restore();
                         // the first slot that fails is the one its first fault came from
@@ -1425,6 +1429,8 @@ pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Prun
     crate::progress::pause();
     // an overflow's site: what its failed check was, when the model names it
     let mut site = None;
+    // a standard module's error, which TLC gives its own exit code
+    let mut module = false;
     let (kind, name, head) = match (path.target, inv) {
         (Target::Deadlock, _) => ("deadlock", None, "Error: Deadlock reached.".to_string()),
         (Target::Overflow, _) => {
@@ -1433,12 +1439,13 @@ pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Prun
             match overflow_from::<P>(last, n, checks).ok_or_else(|| eyre!("no action overflows from the trace's last state"))? {
                 OverflowAction::Slot { slot, fault, site: s, .. } => {
                     site = s;
+                    module = fault == Fault::Module;
                     let a = op_name(slot_name::<P>(slot));
                     let head = match fault {
                         Fault::Overflow => format!("Error: Encoding overflow computing a successor of state {n} with action {a}"),
                         // TLC's words, without the message, which the model does not keep
                         Fault::Assert => format!("Error: The first argument of Assert evaluated to FALSE computing a successor of state {n} with action {a}"),
-                        Fault::Eval => format!("Error: Evaluating action {a} failed computing a successor of state {n}"),
+                        Fault::Eval | Fault::Module => format!("Error: Evaluating action {a} failed computing a successor of state {n}"),
                     };
                     (fault.kind(), Some(a), head)
                 }
@@ -1480,6 +1487,9 @@ pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Prun
     }
 
     let mut violation = json!({"kind": kind, "name": name});
+    if module {
+        violation["raised"] = json!("module");
+    }
     if let Some(s) = site {
         violation["site"] = json!(s);
     }
@@ -2337,7 +2347,7 @@ pub(crate) mod tests {
         let r = render::<P>(&p, None, PrunedChecks::Checked).unwrap();
         assert!(r.text.starts_with("Error: Evaluating action Div failed computing a successor of state 3.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n"), "{}", r.text);
         assert!(r.text.ends_with("State 3: <Inc>\nx = 2\n\n"), "{}", r.text);
-        assert_eq!(r.json["violation"], json!({"kind": "evaluation error", "name": "Div", "site": 0}));
+        assert_eq!(r.json["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0}));
         assert_eq!(r.json["trace"][2]["vars"], json!({"x": 2}));
     }
 

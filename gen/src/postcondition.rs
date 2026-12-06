@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use warpspec_syntax::lower::{Ast, Module};
 
 use crate::const_eval::{self, Finished, FrameKind};
-use crate::cv::{CV, EVAL_ERROR};
+use crate::cv::CV;
 use crate::stage::{self, Cx, V};
 use crate::{CfgValues, Front, alias, builtins_config, front, new_gen, replay_startup};
 
@@ -173,7 +173,7 @@ fn eval_one(g: &stage::Gen, name: &str) -> Outcome {
         Ok(_) => Outcome::Error(
             "it reads a variable, which has no value once the run has finished".into(),
         ),
-        Err(m) => match m.strip_prefix(EVAL_ERROR) {
+        Err(m) => match crate::cv::eval_message(&m) {
             Some(m) => Outcome::Error(m.to_string()),
             None if g.builtins.take_failed() => Outcome::Error(m),
             None => Outcome::Refused(m),

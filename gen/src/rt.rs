@@ -489,7 +489,9 @@ impl<'a> Gen<'a> {
         if !cx.when.runs() {
             return match self.rt.regs.borrow().get(&i) {
                 Some(&v) => Ok(V::C(CV::Int(v))),
-                None => Err(eval_error(format!("TLCGet({i}) was undefined"))),
+                None => Err(crate::cv::module_error(format!(
+                    "TLCGet({i}) was undefined"
+                ))),
             };
         }
         self.rt.note("TLCGet(i)");
@@ -497,7 +499,8 @@ impl<'a> Gen<'a> {
         // slots of one state share reads once, as TLC evaluates a shared prefix once
         let fx = self.fx_id(cx);
         let has = self.fresh(cx, "bool", format!("rt::reg_has({fx}, {i}i64)"));
-        self.check(cx, has, Kind::Error);
+        // an undefined register is TLCGetSet's EvalException
+        self.check(cx, has, Kind::Error(crate::stage::Raise::Module));
         Ok(V::I(self.fresh(
             cx,
             "i64",

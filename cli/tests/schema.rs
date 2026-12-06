@@ -311,7 +311,7 @@ fn every_kind_of_report_matches_the_schema() {
     let skipped = check(
         &v,
         &["specs/regress/GuardErr.tla", "--cpu", "--continue"],
-        75,
+        255,
         "error",
     );
     assert_eq!(skipped["violations"][0]["kind"], "next_evaluation");

@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use crate::report::Mode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use warpspec_trace::gen_meta::{GenFailure, GenMeta};
@@ -156,6 +157,51 @@ pub enum EvalError {
     NumberTooBig { numeral: String, in_cfg: bool },
 }
 
+impl EvalError {
+    /// TLC's exit code for this error in a check of `mode`. A breadth-first check exits with
+    /// the error's own code: 75 for its core evaluator's, 255 for a standard module's and 14
+    /// for a false Assert. Simulation and `-dfid` exit 255 for any error computing a
+    /// successor, and 13 for one in a `[][A]_v` conjunct, which they check with liveness;
+    /// simulation exits 255 for an error computing the initial states too
+    pub fn exit_code(&self, mode: Mode) -> u8 {
+        let bfs = mode == Mode::Exhaustive;
+        match self {
+            Self::Assumption(_) => 10,
+            // TLC's "Evaluating invariant X failed"
+            Self::Invariant(_) | Self::EncodingOverflow(OverflowSite::Invariant(_)) => 76,
+            // no error of TLC's: the encoding keeps TLC's exit for computing a successor
+            Self::EncodingOverflow(OverflowSite::Next { .. }) => 75,
+            Self::Next { raised, .. } => match (bfs, raised) {
+                (true, Raised::Assert) => 14,
+                (true, Raised::Error) => 75,
+                (true, Raised::Module) | (false, _) => 255,
+            },
+            Self::ActionProperty { raised, .. } => match (bfs, raised) {
+                (true, Raised::Assert) => 14,
+                (true, Raised::Error) => 75,
+                (true, Raised::Module) => 255,
+                (false, _) => 13,
+            },
+            // TLC's exit for an error raised computing an initial state or its fingerprint,
+            // which simulation raises as its generic error
+            Self::Init(_) | Self::InitInvariant(_) | Self::InitView => match mode {
+                Mode::Simulate => 255,
+                Mode::Exhaustive | Mode::Dfid => 75,
+            },
+            Self::Int { at, .. } => match at {
+                OverflowAt::Init | OverflowAt::Invariant { initial: true, .. } => match mode {
+                    Mode::Simulate => 255,
+                    Mode::Exhaustive | Mode::Dfid => 75,
+                },
+                OverflowAt::Invariant { initial: false, .. } => 76,
+                // TLC raises it as a general error while it computes a successor
+                OverflowAt::Next { .. } => 255,
+            },
+            Self::NumberTooBig { .. } | Self::LivenessAtom(_) => 255,
+        }
+    }
+}
+
 /// One of TLC's errors in its 32-bit integer arithmetic, each with TLC's message
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IntError {
@@ -226,8 +272,21 @@ pub enum OverflowAt {
 pub enum Raised {
     /// An Assert whose first argument is FALSE
     Assert,
-    /// Any other error TLC raises, such as a function applied outside its domain
+    /// An error TLC's core evaluator raises, such as a function applied outside its domain
     Error,
+    /// An error a standard module's operator raises, such as `\div` by zero or `Head(<<>>)`
+    Module,
+}
+
+impl Raised {
+    /// The error a runner's `raised` field names, where a missing field is a core error
+    fn parse(raised: Option<&str>) -> Self {
+        match raised {
+            Some("assert") => Self::Assert,
+            Some("module") => Self::Module,
+            _ => Self::Error,
+        }
+    }
 }
 
 /// Where an encoding overflow happened
@@ -320,7 +379,7 @@ impl Failure {
                 ..
             } => "assert",
             Self::Next {
-                raised: Raised::Error,
+                raised: Raised::Error | Raised::Module,
                 ..
             } => "next_evaluation",
             Self::Deadlock => "deadlock",
@@ -516,69 +575,31 @@ impl std::fmt::Display for Stop {
 }
 
 impl Verdict {
-    /// TLC's exit code for this result (`EC.ExitStatus`), and 1 when the check stopped for a
-    /// reason TLC has no code for
-    pub fn exit_code(&self) -> u8 {
+    /// TLC's exit code for this result (`EC.ExitStatus`) in a check of `mode`, and 1 when the
+    /// check stopped for a reason TLC has no code for
+    pub fn exit_code(&self, mode: Mode) -> u8 {
         match self {
             Self::Passed(_) | Self::Simulated | Self::Built => 0,
-            Self::Error(EvalError::Assumption(_)) | Self::PostconditionFailed { .. } => 10,
+            Self::PostconditionFailed { .. } => 10,
             Self::Deadlock => 11,
             Self::Violated { .. } => 12,
             // TLC files a violated initial-state or action property with liveness
             Self::PropertyViolated { .. } | Self::LivenessViolated { .. } => 13,
-            // TLC's "Evaluating invariant X failed"
-            Self::Error(
-                EvalError::Invariant(_) | EvalError::EncodingOverflow(OverflowSite::Invariant(_)),
-            ) => 76,
-            // TLC's exit for a failed Assert, in Next or a [][A]_v conjunct
-            Self::Error(
-                EvalError::Next {
-                    raised: Raised::Assert,
-                    ..
-                }
-                | EvalError::ActionProperty {
-                    raised: Raised::Assert,
-                    ..
-                },
-            ) => 14,
-            // TLC's exit for an error raised while computing an initial state, a successor or
-            // its fingerprint
-            Self::Error(
-                EvalError::EncodingOverflow(OverflowSite::Next { .. })
-                | EvalError::Next {
-                    raised: Raised::Error,
-                    ..
-                }
-                | EvalError::Init(_)
-                | EvalError::InitInvariant(_)
-                | EvalError::InitView,
-            ) => 75,
-            Self::Error(EvalError::Int { at, .. }) => match at {
-                OverflowAt::Init | OverflowAt::Invariant { initial: true, .. } => 75,
-                OverflowAt::Invariant { initial: false, .. } => 76,
-                // TLC raises it as a general error while it computes a successor
-                OverflowAt::Next { .. } => 255,
-            },
-            Self::Error(EvalError::NumberTooBig { .. } | EvalError::LivenessAtom(_)) => 255,
-            // TLC's generic error exit, for any other error evaluating a [][A]_v conjunct
-            Self::Error(EvalError::ActionProperty {
-                raised: Raised::Error,
-                ..
-            }) => 255,
+            Self::Error(e) => e.exit_code(mode),
             Self::Stopped(s) => s.kind.exit_code(),
-            Self::Violations { found, .. } => found.primary().failure.verdict().exit_code(),
+            Self::Violations { found, .. } => found.primary().failure.verdict().exit_code(mode),
             Self::Paused { .. } => 3,
         }
     }
 
     /// TLC's exit code under `-continue`, which searches past a violated invariant and exits
     /// 0 when nothing else failed; any other failure stops TLC's search with its own code
-    pub fn continued_exit_code(&self) -> u8 {
+    pub fn continued_exit_code(&self, mode: Mode) -> u8 {
         match self {
             Self::Violations { found, .. } => found
                 .tlc_stop()
-                .map_or(0, |f| f.failure.verdict().exit_code()),
-            v => v.exit_code(),
+                .map_or(0, |f| f.failure.verdict().exit_code(mode)),
+            v => v.exit_code(mode),
         }
     }
 
@@ -929,10 +950,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             // behavior up to the step
             "property_error" => Verdict::Error(EvalError::ActionProperty {
                 property: prop,
-                raised: match v.get("raised").and_then(Value::as_str) {
-                    Some("assert") => Raised::Assert,
-                    _ => Raised::Error,
-                },
+                raised: Raised::parse(v.get("raised").and_then(Value::as_str)),
             }),
             other => Stop::new(StopKind::Runner, format!("runner status: {other}")).into(),
         };
@@ -1048,7 +1066,10 @@ pub(crate) fn next_failure(raw: Option<&Value>) -> EvalError {
         },
         Some("evaluation error") => EvalError::Next {
             action: action(),
-            raised: Raised::Error,
+            raised: match violation.and_then(|v| v["raised"].as_str()) {
+                Some("module") => Raised::Module,
+                _ => Raised::Error,
+            },
         },
         Some("encoding overflow") => EvalError::EncodingOverflow(OverflowSite::Next {
             action: action(),
@@ -1080,7 +1101,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
             field("kind")
                 == Some(match raised {
                     Raised::Assert => "assert",
-                    Raised::Error => "evaluation error",
+                    Raised::Error | Raised::Module => "evaluation error",
                 })
         }
         EvalError::ActionProperty { property, .. } => {
@@ -1600,7 +1621,7 @@ mod tests {
             kinds,
             [&Failure::Invariant("NotTwo".into()), &Failure::Deadlock]
         );
-        assert_eq!(out.verdict.exit_code(), 12);
+        assert_eq!(out.verdict.exit_code(crate::report::Mode::Exhaustive), 12);
         assert_eq!(out.verdict.label(), "violation");
         assert_eq!(
             found.all()[1].trace_text.as_deref(),
@@ -1612,7 +1633,7 @@ mod tests {
         );
 
         let out = parse_runner(false, &summary(&format!("[{dead},{over}]")), "");
-        assert_eq!(out.verdict.exit_code(), 75);
+        assert_eq!(out.verdict.exit_code(crate::report::Mode::Exhaustive), 75);
         let Verdict::Violations { ref found, .. } = out.verdict else {
             panic!("violations")
         };
@@ -1621,7 +1642,7 @@ mod tests {
         assert_eq!(
             parse_runner(false, &summary(&format!("[{dead}]")), "")
                 .verdict
-                .exit_code(),
+                .exit_code(crate::report::Mode::Exhaustive),
             11
         );
 
@@ -1717,7 +1738,7 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(full.exit_code(), 1);
+        assert_eq!(full.exit_code(crate::report::Mode::Exhaustive), 1);
     }
 
     #[test]
@@ -1736,7 +1757,7 @@ mod tests {
         assert!(
             matches!(out.verdict, Verdict::Violated { ref property } if property == "NotSolved")
         );
-        assert_eq!(out.verdict.exit_code(), 12);
+        assert_eq!(out.verdict.exit_code(crate::report::Mode::Exhaustive), 12);
         assert!(out.log.is_empty());
         assert!(
             out.trace_text
@@ -1750,7 +1771,7 @@ mod tests {
 
         let live_stdout = r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":0.01,"distinct_per_s":400.0,"generated_per_s":500.0,"status":"liveness_violated","kind":"temporal","property":"ReachesN","lasso":{"stem":1,"cycle":1}}"#;
         let live = parse_runner(false, live_stdout, "");
-        assert_eq!(live.verdict.exit_code(), 13);
+        assert_eq!(live.verdict.exit_code(crate::report::Mode::Exhaustive), 13);
         assert!(matches!(
             live.verdict,
             Verdict::LivenessViolated {
@@ -1799,11 +1820,11 @@ mod tests {
             "",
         );
         assert!(matches!(passed.verdict, Verdict::Simulated));
-        assert_eq!(passed.verdict.exit_code(), 0);
+        assert_eq!(passed.verdict.exit_code(crate::report::Mode::Exhaustive), 0);
         assert_eq!(passed.simulation.map(|s| s.failing_trace), Some(None));
         let act_stdout = r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":0.01,"distinct_per_s":400.0,"generated_per_s":500.0,"status":"property_violated","kind":"action","property":"OnlyInc"}"#;
         let act = parse_runner(false, act_stdout, "");
-        assert_eq!(act.verdict.exit_code(), 13);
+        assert_eq!(act.verdict.exit_code(crate::report::Mode::Exhaustive), 13);
         assert!(matches!(
             act.verdict,
             Verdict::PropertyViolated {

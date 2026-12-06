@@ -804,9 +804,9 @@ pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
         render(&messages(&report, &inv, &clock, &live), inv.tool)
     );
     ExitCode::from(if inv.continue_search {
-        report.verdict.continued_exit_code()
+        report.verdict.continued_exit_code(report.draft.mode)
     } else {
-        report.verdict.exit_code()
+        report.exit_code()
     })
 }
 
@@ -1380,7 +1380,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 found_failure(out, f, dfid, report.overflow_cause(), &draft.notes);
             }
             // TLC's -continue claims no error once the search ends past its violations
-            if verdict.continued_exit_code() == 0 && draft.mode != Mode::Simulate {
+            if verdict.continued_exit_code(draft.mode) == 0 && draft.mode != Mode::Simulate {
                 out.push(Msg::new(
                     2193,
                     Class::Info,
@@ -1836,7 +1836,7 @@ fn failure(
                 ),
                 EvalError::ActionProperty {
                     property,
-                    raised: Raised::Error,
+                    raised: Raised::Error | Raised::Module,
                 } => error(
                     2113,
                     format!("Evaluating action property {property} failed."),

@@ -142,8 +142,8 @@ fn xs(v: &Value) -> Vec<i64> {
 /// A failed Assert or another error TLC raises fails in every layout, so beside a violation
 /// in its level it once widened to no end and stopped as an encoding overflow (exit 75). When
 /// the state TLC expands meets the violation first, TLC 2.19 reports Inv (exit 12, trace
-/// x = 0, 1), and when it meets the Assert first, the Assert (exit 14, trace x = 0), breadth
-/// first and under `-dfid` alike
+/// x = 0, 1), and when it meets the Assert first, the Assert (exit 14, trace x = 0, or under
+/// `-dfid` 255, TLC 2026.11.28's exit for any error computing a successor there)
 #[test]
 fn an_error_beside_a_violation_is_settled_in_the_order_tlc_meets_them() {
     let assert = "Assert(FALSE, \"boom\")";
@@ -182,7 +182,9 @@ fn an_error_beside_a_violation_is_settled_in_the_order_tlc_meets_them() {
             for mode in modes {
                 let at = format!("{name} {b} {mode:?}");
                 let (got, v) = check_beside(name, tla, BESIDE_CFG, b, mode);
-                assert_eq!(got, Some(*code), "{at}: {v}");
+                let dfid = mode.contains(&"--dfid");
+                let want = if dfid && error.is_some() { 255 } else { *code };
+                assert_eq!(got, Some(want), "{at}: {v}");
                 assert_eq!(v["auto_widen"], Value::Null, "{at}: {v}");
                 match error {
                     None => {

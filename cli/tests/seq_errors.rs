@@ -2,8 +2,9 @@
 //! against TLC's verdicts: TLC fails evaluating `Tail(<<>>)`, `Head(<<>>)`, a nonempty
 //! `SubSeq` range outside `1..Len(s)`, `Len`, `Head` or `Append` of a function that is no
 //! sequence, and a test of whether a value that is no function is in `[D -> C]`, where it is
-//! reached, so a reached one stops the run (exit 75 in an action, 76 in an invariant, 10 in an
-//! ASSUME) while one in a branch never taken leaves the spec passing
+//! reached, so a reached one stops the run (in an action exit 255 for the Sequences module's
+//! errors and 75 for the function set's, which TLC's core evaluator raises; 76 in an
+//! invariant, 10 in an ASSUME) while one in a branch never taken leaves the spec passing
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -36,7 +37,8 @@ fn check(name: &str, head: &str, next: &str, inv: &str) -> (Option<i32>, serde_j
 #[test]
 fn reached_tail_of_empty_and_out_of_range_subseq_fail_as_in_tlc() {
     // each fails in TLC with "Attempted to apply Tail to the empty sequence" or SubSeq's
-    // domain error on the first step
+    // domain error on the first step, the Sequences module's errors, which TLC 2026.11.28
+    // exits 255 on
     for (name, next) in [
         ("TailNext", "Tail(<<>>) = <<>>"),
         ("SubSeqLow", "SubSeq(<<1, 2>>, 0, 1) = <<1>>"),
@@ -44,7 +46,7 @@ fn reached_tail_of_empty_and_out_of_range_subseq_fail_as_in_tlc() {
         ("SubSeqOfEmpty", "SubSeq(<<>>, 1, 1) = <<>>"),
     ] {
         let (code, v) = check(name, "", next, "TRUE");
-        assert_eq!(code, Some(75), "{name}: {v}");
+        assert_eq!(code, Some(255), "{name}: {v}");
         assert_eq!(v["result"], "error", "{name}: {v}");
         assert_eq!(v["error"]["action"], "Next", "{name}: {v}");
         assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{name}: {v}");
@@ -108,13 +110,14 @@ fn reached_head_len_and_append_of_non_sequences_fail_as_in_tlc() {
         assert_eq!(v["error"]["kind"], "assumption", "{name}: {v}");
     }
 
+    // the Sequences module's errors, which TLC 2026.11.28 exits 255 on in an action
     for (name, next) in [
         ("HeadEmptyNext", "Head(<<>>) = 1"),
         ("HeadFnNext", "Head([i \\in 2..3 |-> i]) = 2"),
         ("AppendFnNext", "Append([i \\in 2..3 |-> i], x) # <<>>"),
     ] {
         let (code, v) = check(name, "", next, "TRUE");
-        assert_eq!(code, Some(75), "{name}: {v}");
+        assert_eq!(code, Some(255), "{name}: {v}");
         assert_eq!(v["error"]["action"], "Next", "{name}: {v}");
     }
 

@@ -627,14 +627,14 @@ fn simulation_replays_a_fault_from_the_registers_before_its_step() {
         let args = ["-simulate", "num=5", "-depth", "5", "-seed", "1", spec];
         let out = tlc(&args);
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(14), "{spec}: {text}");
+        assert_eq!(out.status.code(), Some(255), "{spec}: {text}");
         assert!(
             text.contains("The first argument of Assert evaluated to FALSE"),
             "{spec}: {text}"
         );
 
         let out = check(&args);
-        assert_eq!(out.status.code(), Some(14), "{spec}: {}", stdout(&out));
+        assert_eq!(out.status.code(), Some(255), "{spec}: {}", stdout(&out));
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args([
                 "check",
@@ -653,7 +653,7 @@ fn simulation_replays_a_fault_from_the_registers_before_its_step() {
             .output()
             .expect("run warpspec check");
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(14), "{spec}: {text}");
+        assert_eq!(out.status.code(), Some(255), "{spec}: {text}");
         assert!(text.contains("Assert evaluated to FALSE"), "{spec}: {text}");
     }
 }

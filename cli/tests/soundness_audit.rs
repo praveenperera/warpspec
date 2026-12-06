@@ -58,3 +58,6 @@ mod primed_split;
 
 #[path = "soundness_audit/stop_cause.rs"]
 mod stop_cause;
+
+#[path = "soundness_audit/exit_codes.rs"]
+mod exit_codes;

@@ -139,10 +139,48 @@ fn canonical(v: &Value) -> String {
 /// changed every model's code, so no older model's checkpoint resumes past it either way
 const NO_VIEW_LINES: [&[u8]; 2] = [b"pub const INIT_ERROR: bool = false;", b"pub const VIEW: bool = false;"];
 
+/// The declarations of the `fault` code's flags, which the generator emits in every model
+/// since ABI version 12 and `source_hash` leaves out with the flags themselves
+const FAULT_FLAG_LINES: [&[u8]; 3] = [
+    b"#[allow(dead_code)] pub const FAULT_GENERATED: u32 = 4;",
+    b"#[allow(dead_code)] pub const FAULT_SHOWN: u32 = 8;",
+    b"#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;",
+];
+
+/// The flags a `fault` code carries since ABI version 12, which `source_hash` leaves out:
+/// they say how a fault is reported, never which states the search explores, and a search
+/// saves a checkpoint only at a level no fault stopped, so a model that differs from an
+/// older one only in them resumes that one's checkpoints
+const FAULT_FLAGS: [&[u8]; 3] = [b" | FAULT_GENERATED", b" | FAULT_SHOWN", b" | FAULT_MODULE"];
+
+/// `line` without any of the `fault` code's [`FAULT_FLAGS`]
+fn without_fault_flags(line: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !FAULT_FLAGS.iter().any(|f| line.windows(f.len()).any(|w| w == *f)) {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let mut out = Vec::with_capacity(line.len());
+    let mut rest = line;
+    'scan: while !rest.is_empty() {
+        for f in FAULT_FLAGS {
+            if let Some(after) = rest.strip_prefix(f) {
+                rest = after;
+                continue 'scan;
+            }
+        }
+        out.push(rest[0]);
+        rest = &rest[1..];
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// The hash of a generated model's code: its lines without comments, since the header names
 /// the spec and cfg by path, and the same files elsewhere give the same model
 fn source_hash(src: &[u8]) -> u64 {
-    let code: Vec<&[u8]> = src.split(|&b| b == b'\n').filter(|l| !l.trim_ascii_start().starts_with(b"//") && !NO_VIEW_LINES.contains(l)).collect();
+    let code: Vec<std::borrow::Cow<'_, [u8]>> = src
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.trim_ascii_start().starts_with(b"//") && !NO_VIEW_LINES.contains(l) && !FAULT_FLAG_LINES.contains(l))
+        .map(without_fault_flags)
+        .collect();
     fnv(&code.join(&b'\n'))
 }
 
@@ -1083,6 +1121,27 @@ mod tests {
         }
         let raised = src.replace("pub const INIT_EVAL_ERROR: &str = \"\";", "pub const INIT_EVAL_ERROR: &str = \"boom\";");
         assert_ne!(source_hash(raised.as_bytes()), source_hash(src.as_bytes()), "INIT_EVAL_ERROR");
+    }
+
+    /// The `fault` flags, declared in every model since ABI version 12 and raised beside an
+    /// older code, leave a model's identity as it was without them, while a `fault` that
+    /// raises where it raised nothing before is a model of its own
+    #[test]
+    fn fault_flags_leave_the_identity_as_before_them() {
+        let src = include_str!("../../model/gen/trace_diehard.rs");
+        let flag = |l: &&str| FAULT_FLAG_LINES.contains(&l.as_bytes());
+        assert_eq!(src.split('\n').filter(flag).count(), 3, "FAULT_GENERATED, FAULT_SHOWN and FAULT_MODULE");
+        let before = src.split('\n').filter(|l| !flag(l)).collect::<Vec<_>>().join("\n");
+        assert_ne!(before, src);
+        assert_eq!(source_hash(src.as_bytes()), source_hash(before.as_bytes()));
+        let raise = |code: &str| src.replacen("        0 => 'b: {\n            0\n", &format!("        0 => 'b: {{\n            {code}\n"), 1);
+        let older = raise("FAULT_EVAL");
+        assert_ne!(older, src);
+        assert_ne!(source_hash(older.as_bytes()), source_hash(src.as_bytes()), "a new raise");
+        for flagged in ["FAULT_EVAL | FAULT_MODULE", "FAULT_EVAL | FAULT_GENERATED | FAULT_SHOWN"] {
+            assert_eq!(source_hash(raise(flagged).as_bytes()), source_hash(older.as_bytes()), "{flagged}");
+        }
+        assert_ne!(source_hash(raise("FAULT_ASSERT").as_bytes()), source_hash(older.as_bytes()));
     }
 
     /// The generator emits a CONSTRAINT's Init error and the initial PROPERTY's lead only for

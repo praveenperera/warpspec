@@ -86,6 +86,9 @@ struct Tlc {
     counts: Option<[u64; 4]>,
     /// x along the trace, when TLC prints one
     trace: Option<&'static [i64]>,
+    /// (generated, distinct, depth) of a verdict that carries its totals as `stats`, such as
+    /// an action PROPERTY's, where TLC stops on it
+    stats: Option<[u64; 3]>,
 }
 
 /// Runs `name` on both CPU backends in each of `modes` and checks it against `tlc`
@@ -99,6 +102,10 @@ fn agrees(name: &str, tla: &str, cfg: &str, modes: &[&[&str]], tlc: &Tlc) {
             assert_eq!(v.pointer(ptr), Some(&Value::from(want)), "{at}: {v}");
             if let Some(c) = tlc.counts {
                 assert_eq!(totals(&v), c.map(Value::from), "{at}: {v}");
+            }
+            if let Some(c) = tlc.stats {
+                let got = ["generated", "distinct", "depth"].map(|k| v["stats"][k].clone());
+                assert_eq!(got, c.map(Value::from), "{at}: {v}");
             }
             if let Some(t) = tlc.trace
                 && !mode.contains(&"--no-trace")
@@ -122,6 +129,7 @@ fn an_invariant_met_before_a_deadlock_in_one_level_wins() {
         names: ("/violation/property", "Inv"),
         counts: Some([3, 3, 1, 2]),
         trace: Some(&[0, 2]),
+        stats: None,
     };
     agrees("MixedInvDeadlock", tla, cfg, &MODES, &tlc);
 }
@@ -138,12 +146,16 @@ fn a_deadlock_met_before_an_invariant_in_one_level_wins() {
         names: ("/result", "deadlock"),
         counts: Some([2, 2, 1, 1]),
         trace: Some(&[0]),
+        stats: None,
     };
     agrees("MixedDeadlock", tla, cfg, &MODES, &tlc);
 }
 
 /// A makes x = 1, which fails the implied action SafeStep, before B makes x = 2, which fails
-/// Inv. TLC finishes A's successor first and reports SafeStep with trace x = 0, 1 (exit 13)
+/// Inv. TLC finishes A's successor first and reports SafeStep with trace x = 0, 1 (exit 13),
+/// closing with "2 states generated, 2 distinct states found" at depth 2. With a CONSTRAINT
+/// that prunes x = 1, the step still fails, and TLC closes with 2 generated, 1 distinct at
+/// depth 1, never counting the successors after the step
 #[test]
 fn an_implied_action_met_before_an_invariant_wins() {
     let tla = "---- MODULE ActionThenInv ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nA == x = 0 /\\ x' = 1\nB == x = 0 /\\ x' = 2\nNext == A \\/ B\nInv == x # 2\nSafeStep == [][x' # 1]_x\n====\n";
@@ -153,8 +165,35 @@ fn an_implied_action_met_before_an_invariant_wins() {
         names: ("/violation/property", "SafeStep"),
         counts: None,
         trace: Some(&[0, 1]),
+        stats: Some([2, 2, 2]),
     };
     agrees("ActionThenInv", tla, cfg, &LIVE_MODES, &tlc);
+
+    let pruned = "---- MODULE PrunedActionThenInv ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nA == x = 0 /\\ x' = 1\nB == x = 0 /\\ x' = 2\nNext == A \\/ B\nInv == x # 2\nC == x # 1\nSafeStep == [][x' # 1]_x\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY SafeStep\nCONSTRAINT C\nCHECK_DEADLOCK FALSE\n";
+    let tlc = Tlc {
+        stats: Some([2, 1, 1]),
+        ..tlc
+    };
+    agrees("PrunedActionThenInv", pruned, cfg, &LIVE_MODES, &tlc);
+}
+
+/// Init makes x = 0 and x = 10; x = 0 steps to x = 1, which fails SafeStep, before x = 2 and
+/// before x = 10 steps to x = 11. TLC stops on the step, closing with "3 states generated,
+/// 3 distinct states found, 1 states left on queue" at depth 2, not the completed level's
+/// totals
+#[test]
+fn an_implied_action_stops_with_tlc_s_totals_at_the_step() {
+    let tla = "---- MODULE ActOnly ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in {0, 10}\nNext == \\/ x = 0 /\\ x' = 1\n        \\/ x = 0 /\\ x' = 2\n        \\/ x = 10 /\\ x' = 11\nSafeStep == [][x' # 1]_x\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nPROPERTY SafeStep\nCHECK_DEADLOCK FALSE\n";
+    let tlc = Tlc {
+        exit: 13,
+        names: ("/violation/property", "SafeStep"),
+        counts: None,
+        trace: Some(&[0, 1]),
+        stats: Some([3, 3, 2]),
+    };
+    agrees("ActOnly", tla, cfg, &LIVE_MODES, &tlc);
 }
 
 /// On x = 0 the initial predicate P divides by zero; on x = 1, Inv does. TLC checks x = 0 in
@@ -168,6 +207,7 @@ fn an_initial_predicate_error_on_an_earlier_state_wins() {
         names: ("/error/invariant", "P: initial predicate"),
         counts: None,
         trace: None,
+        stats: None,
     };
     agrees("TwoInitErrors", tla, cfg, &LIVE_MODES, &tlc);
 }
@@ -208,6 +248,7 @@ fn a_temporal_atom_error_on_an_initial_state_wins() {
         names: ("/error/kind", "liveness_atom_evaluation"),
         counts: None,
         trace: None,
+        stats: None,
     };
     for (name, tla, cfg) in cases {
         agrees(name, tla, cfg, &LIVE_MODES, &tlc);
@@ -226,6 +267,7 @@ fn a_temporal_atom_error_yields_to_inits_own_error_only() {
         names: ("/error/kind", "liveness_atom_evaluation"),
         counts: None,
         trace: None,
+        stats: None,
     };
     agrees(
         "AtomInvInitErr",
@@ -239,6 +281,7 @@ fn a_temporal_atom_error_yields_to_inits_own_error_only() {
         names: ("/result", "error"),
         counts: None,
         trace: None,
+        stats: None,
     };
     agrees(
         "AtomInvInitErr",
@@ -262,6 +305,7 @@ fn a_constraint_error_on_a_successor_prints_that_successor() {
         names: ("/error/kind", "assert"),
         counts: Some([2, 1, 0, 1]),
         trace: Some(&[0, 1]),
+        stats: None,
     };
     agrees("ConstraintNext", tla, cfg, &MODES, &tlc);
 }

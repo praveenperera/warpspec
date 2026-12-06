@@ -183,9 +183,10 @@ fn an_error_that_reads_a_cut_value_widens_for_the_cut() {
             assert_eq!(steps[0]["cause"]["kind"], "cut", "{spec} {backend}: {v}");
         }
         // TLC: 1 \div (Len(Append(s, 1)) - 13) divides by zero, an error only the full
-        // value shows, so the run widens for the cut and then stops on the error
+        // value shows, so the run widens for the cut and then stops on the error, the
+        // Integers module's, which TLC exits 255 on
         let (out, v) = check("cli/tests/specs/CutDiv.tla", &["--cpu-backend", backend]);
-        assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+        assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
         assert_eq!(v["error"]["kind"], "next_evaluation", "{backend}: {v}");
         let steps = v["auto_widen"]["steps"].as_array().expect("steps");
         assert_eq!(steps.len(), 1, "{backend}: {v}");

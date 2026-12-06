@@ -192,6 +192,11 @@ impl Draft {
 }
 
 impl Report {
+    /// TLC's exit code for the check's result, which depends on how it searched
+    pub fn exit_code(&self) -> u8 {
+        self.verdict.exit_code(self.draft.mode)
+    }
+
     pub fn to_json(&self) -> Value {
         // a --continue run reports its first failure as the default run reports its only one
         let primary = match &self.verdict {
@@ -236,7 +241,7 @@ impl Report {
                         ..
                     } => ("assert", None),
                     EvalError::Next {
-                        raised: Raised::Error,
+                        raised: Raised::Error | Raised::Module,
                         ..
                     } => ("next_evaluation", None),
                     EvalError::ActionProperty {
@@ -244,7 +249,7 @@ impl Report {
                         ..
                     } => ("action_property_assert", None),
                     EvalError::ActionProperty {
-                        raised: Raised::Error,
+                        raised: Raised::Error | Raised::Module,
                         ..
                     } => ("action_property_evaluation", None),
                     EvalError::Init(_) => ("init_evaluation", None),
@@ -312,7 +317,7 @@ impl Report {
             "schema_version": SCHEMA_VERSION,
             "version": env!("CARGO_PKG_VERSION"),
             "result": self.verdict.label(),
-            "exit_code": self.verdict.exit_code(),
+            "exit_code": self.exit_code(),
             "mode": self.draft.mode.name(),
             "spec": path(&self.draft.spec).or_else(|| path(&self.draft.spec_arg)),
             "cfg": path(&self.draft.cfg),
@@ -705,7 +710,7 @@ fn found_line(f: &Found) -> String {
                 Raised::Assert => format!(
                     "The first argument of Assert evaluated to FALSE computing a successor{with} in"
                 ),
-                Raised::Error => format!("Evaluating a successor{with} failed in"),
+                Raised::Error | Raised::Module => format!("Evaluating a successor{with} failed in"),
             }
         }
         Failure::Deadlock => "Deadlock reached in".to_string(),
@@ -948,12 +953,12 @@ pub fn describe(v: &Verdict) -> String {
             let with = action.as_ref().map(|a| format!(" with action {a}")).unwrap_or_default();
             match raised {
                 Raised::Assert => format!("Error: The first argument of Assert evaluated to FALSE computing a successor{with}."),
-                Raised::Error => format!("Error: Evaluating Next failed computing a successor{with}."),
+                Raised::Error | Raised::Module => format!("Error: Evaluating Next failed computing a successor{with}."),
             }
         }
         Verdict::Error(EvalError::ActionProperty { property, raised }) => match raised {
             Raised::Assert => format!("Error: Evaluating action property {property} failed: the first argument of Assert evaluated to FALSE."),
-            Raised::Error => format!("Error: Evaluating action property {property} failed."),
+            Raised::Error | Raised::Module => format!("Error: Evaluating action property {property} failed."),
         },
         Verdict::Error(EvalError::Init(m)) => format!("Error: {m}."),
         Verdict::Error(EvalError::LivenessAtom(n)) => format!("Error: Evaluating the liveness atom {n} of a temporal property failed."),
@@ -1009,11 +1014,11 @@ pub fn eval_hint(
         ),
         (
             EvalError::Next {
-                raised: Raised::Error,
+                raised: Raised::Error | Raised::Module,
                 ..
             }
             | EvalError::ActionProperty {
-                raised: Raised::Error,
+                raised: Raised::Error | Raised::Module,
                 ..
             },
             _,

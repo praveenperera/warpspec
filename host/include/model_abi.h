@@ -47,6 +47,11 @@
    and the pruned table's decode_var decodes that successor with an empty cursor */
 #define WS_FAULT_GENERATED 4u
 #define WS_FAULT_SHOWN 8u
+/* beside an evaluation error (2) in an overflow_fault or action_fault code: a standard module's
+   operator raised it, such as \div by zero or Tail(<<>>), as TLC's EvalException with the
+   module's code (TLC's exit 255 computing a successor) rather than its evaluator's runtime
+   error (exit 75); a library that leaves it out reports every such error as the latter */
+#define WS_FAULT_MODULE 16u
 
 /* flags in a pruned state's code, beside an invariants_hold code or 1 + a property's index */
 #define WS_PRUNED_PROPERTY (1u << 28)
@@ -242,7 +247,7 @@ typedef struct {
     const ws_model_intern *intern;
     /* version 8, optional: what stopped the slot overflow_slot names from state, 1 an encoding
        overflow, 2 an evaluation error, 3 a false Assert, or 0 when the model cannot tell;
-       version 12 may add WS_FAULT_GENERATED and WS_FAULT_SHOWN */
+       version 12 may add WS_FAULT_GENERATED, WS_FAULT_SHOWN and WS_FAULT_MODULE */
     uint32_t (*overflow_fault)(void *ctx, const uint64_t *state);
     /* version 8, optional: the code, as overflow_fault's, of the first check that fails among
        the PROPERTY's [][A]_v conjuncts on s -> t, or 0 when none does or the model cannot tell */

@@ -183,17 +183,17 @@ A release whose archive has no `tla-gpu-gen` is installed only if its `warpspec`
 | 10 | An `ASSUME` that is false, not a Boolean, or raises an error |
 | 11 | Deadlock |
 | 12 | An invariant, or a `[]P` `PROPERTY`, violated |
-| 13 | A temporal `PROPERTY` violated, or a `PROPERTY` that fails in an initial state or on a step (`[][A]_v`, printed with a counterexample trace unless the failing step leads into a state a `CONSTRAINT` prunes) |
-| 14 | An `Assert` whose first argument is FALSE, evaluating an action or a `[][A]_v` property |
-| 75 | An error evaluating Init or an action, or computing a successor, including a value outside its inferred type, or an invariant on an initial state |
+| 13 | A temporal `PROPERTY` violated, or a `PROPERTY` that fails in an initial state or on a step (`[][A]_v`, printed with a counterexample trace unless the failing step leads into a state a `CONSTRAINT` prunes); under `--simulate` or `--dfid`, also any error evaluating a `[][A]_v` property |
+| 14 | An `Assert` whose first argument is FALSE, evaluating an action, a `CONSTRAINT` or `ACTION_CONSTRAINT` on a successor, or a `[][A]_v` property |
+| 75 | An error of TLC's core evaluator, such as a function applied outside its domain, evaluating Init, an action, a `CONSTRAINT` or `ACTION_CONSTRAINT`, or a `[][A]_v` property; a value outside a successor's inferred type; an error evaluating an invariant on an initial state |
 | 76 | An error evaluating an invariant on a later state |
-| 255 | Another error evaluating a `[][A]_v` property, such as a division by zero, or any error evaluating a temporal property's state atom, which on an initial state comes before that state's invariants and initial predicates |
+| 255 | An error a standard module's operator raises (`\div` or `%` by zero, `Head(<<>>)`, `Tail(<<>>)`, `SubSeq` out of range, `TLCGet` of an unset register) evaluating an action, a `CONSTRAINT` or `ACTION_CONSTRAINT` on a successor, or a `[][A]_v` property; under `--simulate` or `--dfid`, any error computing a successor, a false `Assert` included; under `--simulate`, any error computing the initial states or checking them; any error evaluating a temporal property's state atom, which on an initial state comes before that state's invariants and initial predicates |
 | 150 | A spec SANY rejects, or a missing spec file |
 | 151 | A cfg TLC rejects: malformed, missing, or naming what the spec does not define |
 | 1 | Anything else that stopped the check: a usage error, an unsupported construct, a full table, a build failure |
 
 `warpspec tlc -continue` exits 0 after invariant violations, as TLC does, and with the code of a deadlock or error that stopped it; `warpspec check --continue` exits with its highest-ranked failure's code.
 
-Differences from TLC remain. A division by zero in an action exits 75 where TLC exits 255 (TLC exits 75 for an action's other errors, such as a function applied outside its domain, and the generated checks do not tell them apart), and a false `Assert` in an invariant under `-continue` exits 76 where TLC exits 14. See [Exit codes and TLC's command line](architecture.md#exit-codes-and-tlcs-command-line).
+Differences from TLC remain. An error that the generator raises through one of its generic checks, rather than at the standard module's operator, exits 75 where TLC may exit 255. A false `Assert` in an invariant under `-continue` exits 76 where TLC exits 14. Under `--dfid`, an error evaluating an invariant on an initial state exits 75 where TLC exits 0. See [Exit codes and TLC's command line](architecture.md#exit-codes-and-tlcs-command-line).
 
 `warpspec sany` uses SANY's codes ([above](#warpspec-sany)), and `warpspec conform` its own ([conform.md](conform.md)).

@@ -33,7 +33,7 @@ use warpspec_syntax::lower::{Ast, Bound, Def};
 use warpspec_syntax::resolved::Level;
 use warpspec_trace::Val;
 
-use crate::cv::{CV, EVAL_ERROR, R, Sym, eval_error};
+use crate::cv::{CV, R, Sym, eval_error};
 use crate::layout::value;
 use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup};
 
@@ -326,7 +326,7 @@ impl<'a> Alias<'a> {
         let v = match shaped(g, &mut cx, &None, &def.body, 0, false) {
             Ok(v) => v,
             Err(m) => {
-                return match m.strip_prefix(EVAL_ERROR) {
+                return match crate::cv::eval_message(&m) {
                     Some(m) => Ok(Aliased::EvalError(m.to_string())),
                     None => Err(self.refusal(&m)),
                 };
@@ -340,7 +340,7 @@ impl<'a> Alias<'a> {
         for (code, kind) in &cx.checks {
             match (const_bool(code), kind) {
                 (Some(true), _) => {}
-                (Some(false), Kind::Error | Kind::Assert) => {
+                (Some(false), Kind::Error(_) | Kind::Assert) => {
                     return Ok(Aliased::EvalError(
                         "evaluating the ALIAS fails here: an Assert is FALSE, or a CASE has no true condition"
                             .into(),

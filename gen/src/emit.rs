@@ -7,7 +7,7 @@
 
 use crate::cv::{CV, Sym, Univ};
 use crate::stage::temp::{self, Temp};
-use crate::stage::{Kind, SparseHelpers, Stmt, V};
+use crate::stage::{Kind, Raise, SparseHelpers, Stmt, V};
 use crate::text;
 use crate::ty::{Lay, Pos, Ty};
 use crate::{InitClass, InitFail, InitStop, Model, Pruned, Report, Slot};
@@ -122,7 +122,8 @@ enum Body {
 fn fault_code(kind: Kind) -> &'static str {
     match kind.stopping() {
         Kind::Assert => "FAULT_ASSERT",
-        Kind::Error => "FAULT_EVAL",
+        Kind::Error(Raise::Core) => "FAULT_EVAL",
+        Kind::Error(Raise::Module) => "FAULT_EVAL | FAULT_MODULE",
         Kind::Overflow(_) | Kind::Truncated | Kind::Constrained => "FAULT_OVERFLOW",
     }
 }
@@ -895,11 +896,13 @@ pub const FAULT_OVERFLOW: u32 = 1;
 pub const FAULT_EVAL: u32 = 2;
 pub const FAULT_ASSERT: u32 = 3;
 /// Flags on a `fault` code: the check failed on a successor TLC generated, a CONSTRAINT's or
-/// ACTION_CONSTRAINT's error, and the trace module's `pruned_var` decodes it with no cursor
-#[allow(dead_code)]
-pub const FAULT_GENERATED: u32 = 4;
-#[allow(dead_code)]
-pub const FAULT_SHOWN: u32 = 8;
+/// ACTION_CONSTRAINT's error, the trace module's `pruned_var` decodes it with no cursor, and
+/// a standard module's operator raised the error. One line each, as the host's checkpoint
+/// identity leaves exactly these lines out, so a model that uses none of them keeps the
+/// identity it had before them
+#[allow(dead_code)] pub const FAULT_GENERATED: u32 = 4;
+#[allow(dead_code)] pub const FAULT_SHOWN: u32 = 8;
+#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;
 
 "#,
     );

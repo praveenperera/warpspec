@@ -29,15 +29,36 @@ pub enum Failure {
     Deadlock,
     /// Building a successor of the last state overflowed the encoding
     Overflow,
-    /// Building a successor of the last state raised an error TLC raises too, an Assert's
-    /// where `assert`, rather than overflowing the encoding; the path's end names the slot
-    Raised {
-        assert: bool,
-    },
+    /// Building a successor of the last state raised an error TLC raises too, rather than
+    /// overflowing the encoding; the path's end names the slot
+    Raised(Raised),
+}
+
+/// Which error a successor raised, which TLC gives exit codes apart
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Raised {
+    /// An Assert whose first argument is FALSE
+    Assert,
+    /// An error TLC's core evaluator raises, such as a function applied outside its domain
+    Error,
+    /// An error a standard module's operator raises, such as `\div` by zero
+    Module,
+}
+
+impl Raised {
+    /// The error a model's `fault` code names, or `None` for one the encoding failed
+    pub fn of_fault(code: u32) -> Option<Self> {
+        match code & FAULT_KIND {
+            FAULT_ASSERT => Some(Self::Assert),
+            FAULT_EVAL if code & FAULT_MODULE != 0 => Some(Self::Module),
+            FAULT_EVAL => Some(Self::Error),
+            _ => None,
+        }
+    }
 }
 
 /// The bits of a model's `fault` code that name its kind; the bits above flag where it was
-/// raised (`FAULT_GENERATED`, `FAULT_SHOWN`)
+/// raised (`FAULT_GENERATED`, `FAULT_SHOWN`) and by what (`FAULT_MODULE`)
 pub const FAULT_KIND: u32 = 3;
 
 /// The model's `FAULT_EVAL`: a check of an error TLC raises failed
@@ -46,6 +67,9 @@ pub const FAULT_EVAL: u32 = 2;
 /// The model's `FAULT_ASSERT`: an Assert's first argument was FALSE
 pub const FAULT_ASSERT: u32 = 3;
 
+/// The model's `FAULT_MODULE`: flags a `FAULT_EVAL` a standard module's operator raised
+pub const FAULT_MODULE: u32 = 16;
+
 impl Failure {
     /// The state the trace search looks for
     pub fn target(&self) -> Target {
@@ -53,7 +77,7 @@ impl Failure {
             Failure::Invariant { code, .. } => Target::Invariant(*code),
             Failure::Deadlock => Target::Deadlock,
             Failure::Overflow => Target::Overflow,
-            Failure::Raised { .. } => Target::Overflow,
+            Failure::Raised(_) => Target::Overflow,
         }
     }
 }
@@ -102,27 +126,26 @@ pub fn render(
             ),
         },
         // the host runner's words for the same failures (host/src/trace.rs)
-        Failure::Raised { assert } => {
+        Failure::Raised(raised) => {
             let End::Overflow(k, _) = path.end else {
                 return Err("a raised error with no slot that raised it".into());
             };
             let a = op_name(layout.slot_name(k));
-            if *assert {
-                (
+            match raised {
+                Raised::Assert => (
                     "assert",
                     Some(a),
                     format!(
                         "Error: The first argument of Assert evaluated to FALSE computing a successor of state {n} with action {a}"
                     ),
-                )
-            } else {
-                (
+                ),
+                Raised::Error | Raised::Module => (
                     "evaluation error",
                     Some(a),
                     format!(
                         "Error: Evaluating action {a} failed computing a successor of state {n}"
                     ),
-                )
+                ),
             }
         }
         Failure::Invariant {
@@ -227,6 +250,10 @@ pub fn render(
         steps.push(step);
     }
     let mut violation = json!({"kind": kind, "name": name});
+    if let (Failure::Raised(Raised::Module), Value::Object(o)) = (failure, &mut violation) {
+        // the host runner flags a standard module's error the same way
+        o.insert("raised".into(), json!("module"));
+    }
     if let (Some(at), Value::Object(o)) = (site, &mut violation) {
         // the CPU runner names an overflow's site the same way
         o.insert("site".into(), json!(at));

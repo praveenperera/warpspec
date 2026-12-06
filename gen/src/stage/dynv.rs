@@ -209,7 +209,11 @@ impl Gen<'_> {
         // a witness search's loop steps a cursor of its own (`Gen::witness_loop`)
         let it = cx.cursor.clone().unwrap_or_else(|| "it".into());
         let ms = self.t(cx, "(&[u32], bool)", format!("gm::members(arena(), {h})"));
-        self.check(cx, format!("{ms}.1"), Kind::Error);
+        self.check(
+            cx,
+            format!("{ms}.1"),
+            Kind::Error(crate::stage::Raise::Core),
+        );
         let n = self.t(cx, "u64", format!("{ms}.0.len() as u64"));
         let at = self.t(
             cx,
@@ -323,6 +327,19 @@ impl Gen<'_> {
     /// runs only where TLC evaluates it, since a call can intern a new string and so rank it
     /// before strings TLC builds first
     pub fn h_call(&self, cx: &mut Cx, ty: &str, f: &str, args: &str) -> String {
+        self.h_call_raising(cx, ty, f, args, crate::stage::Raise::Core)
+    }
+
+    /// [`Self::h_call`] for an operator whose failure TLC raises as `raise` says, such as a
+    /// standard module's `Len` or `Head`
+    pub fn h_call_raising(
+        &self,
+        cx: &mut Cx,
+        ty: &str,
+        f: &str,
+        args: &str,
+        raise: crate::stage::Raise,
+    ) -> String {
         let call = format!("gm::{f}(arena(), {args})");
         let call = match self.conds_guard(cx) {
             None => call,
@@ -338,7 +355,7 @@ impl Gen<'_> {
             }
         };
         let t = self.t(cx, &format!("({ty}, bool)"), call);
-        self.check(cx, format!("{t}.1"), Kind::Error);
+        self.check(cx, format!("{t}.1"), Kind::Error(raise));
         self.t(cx, ty, format!("{t}.0"))
     }
 
@@ -521,7 +538,7 @@ impl Gen<'_> {
                     "(u32, bool)",
                     format!("match ({code}) as usize {{ {arms}_ => (0u32, false) }}"),
                 );
-                self.check(cx, format!("{t}.1"), Kind::Error);
+                self.check(cx, format!("{t}.1"), Kind::Error(crate::stage::Raise::Core));
                 self.t(cx, "u32", format!("{t}.0"))
             }
         })
@@ -554,7 +571,11 @@ impl Gen<'_> {
             Ty::Set(u) => {
                 let tab = self.h_table(u)?;
                 let ms = self.t(cx, "(&[u32], bool)", format!("gm::members(arena(), {h})"));
-                self.check(cx, format!("{ms}.1"), Kind::Error);
+                self.check(
+                    cx,
+                    format!("{ms}.1"),
+                    Kind::Error(crate::stage::Raise::Core),
+                );
                 let mut ws = Vec::new();
                 for c in 0..u.words() {
                     let n = (u.len() - 64 * c).min(64);
@@ -890,7 +911,8 @@ impl Gen<'_> {
         }
         // one flag for each kind the body raises, so an overflow keeps its own site; the
         // error's is flag 0, which `loop_int` and `loop_bool` clear
-        let mut oks: Vec<(Kind, Vec<String>)> = vec![(Kind::Error, Vec::new())];
+        let mut oks: Vec<(Kind, Vec<String>)> =
+            vec![(Kind::Error(crate::stage::Raise::Core), Vec::new())];
         for (c, k) in &sub.checks {
             match oks.iter_mut().find(|(kind, _)| kind == k) {
                 Some((_, cs)) => cs.push(format!("({c})")),
@@ -900,7 +922,7 @@ impl Gen<'_> {
         // a member failing several checks raises them in this order, as the loop's caller
         // raises them
         let rank = |k: &Kind| match k {
-            Kind::Error => 0,
+            Kind::Error(_) => 0,
             Kind::Overflow(_) => 1,
             Kind::Constrained => 2,
             Kind::Truncated => 3,
@@ -1001,7 +1023,7 @@ impl Gen<'_> {
                 flags.join(", ")
             ),
         );
-        self.check(cx, format!("{t}.1"), Kind::Error);
+        self.check(cx, format!("{t}.1"), Kind::Error(crate::stage::Raise::Core));
         // a step that reads a Boolean or an integer from a handle fails where the member's
         // value is not one, which is TLC's error too
         let step_raises = matches!(r, V::H(_)) && !matches!(fold, Fold::Map | Fold::Fun);
@@ -1144,10 +1166,13 @@ impl<'a> Gen<'a> {
     /// `Len`, `Head`, `Tail`, `Append`, `SubSeq` or `Range` with an interned operand, in the arena;
     /// None for any other operator
     pub fn h_seq_op(&self, cx: &mut Cx, n: &str, a: &[V]) -> R<Option<V>> {
+        // Sequences' operators raise their errors as the module's; Functions' Range, written
+        // in TLA+, raises its evaluator's
+        use crate::stage::Raise::Module;
         Ok(Some(match (n, a) {
             ("Len", [s]) => {
                 let s = self.lift(cx, s)?;
-                let l = self.h_call(cx, "i64", "len", &s);
+                let l = self.h_call_raising(cx, "i64", "len", &s, Module);
                 self.ti(cx, l, Some((0, i64::from(i32::MAX))))
             }
             ("Range", [f]) => {
@@ -1156,20 +1181,20 @@ impl<'a> Gen<'a> {
             }
             ("Head", [s]) => {
                 let s = self.lift(cx, s)?;
-                V::H(self.h_call(cx, "u32", "head", &s))
+                V::H(self.h_call_raising(cx, "u32", "head", &s, Module))
             }
             ("Tail", [s]) => {
                 let s = self.lift(cx, s)?;
-                V::H(self.h_call(cx, "u32", "tail", &s))
+                V::H(self.h_call_raising(cx, "u32", "tail", &s, Module))
             }
             ("Append", [s, x]) => {
                 let (s, x) = (self.lift(cx, s)?, self.lift(cx, x)?);
-                V::H(self.h_call(cx, "u32", "append", &format!("{s}, {x}")))
+                V::H(self.h_call_raising(cx, "u32", "append", &format!("{s}, {x}"), Module))
             }
             ("SubSeq", [s, m, k]) => {
                 let s = self.lift(cx, s)?;
                 let (m, k) = (self.h_int_code(cx, m)?, self.h_int_code(cx, k)?);
-                V::H(self.h_call(cx, "u32", "subseq", &format!("{s}, {m}, {k}")))
+                V::H(self.h_call_raising(cx, "u32", "subseq", &format!("{s}, {m}, {k}"), Module))
             }
             _ => return Ok(None),
         }))
@@ -1345,7 +1370,7 @@ impl<'a> Gen<'a> {
         // TLC binds `<<a, b>>` only to a tuple of exactly as many elements
         let n = b.names.len();
         let fits = self.t(cx, "bool", format!("gm::is_tuple(arena(), {h}, {n})"));
-        self.check(cx, fits, Kind::Error);
+        self.check(cx, fits, Kind::Error(crate::stage::Raise::Core));
         let mut env2 = env.clone();
         for (i, n) in b.names.iter().enumerate() {
             let k = self.h_const(&CV::Int(i as i64 + 1))?;

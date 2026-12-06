@@ -509,13 +509,16 @@ fn live(
             ran.stderr = format!("Error: checker error: error evaluating liveness atom {name}");
         }
         live::Verdict::ActionError(property) => {
-            // the GPU cannot tell a false Assert, which keeps the model on the CPU, from any
-            // other error
-            summary["status"] = json!("property_error");
-            summary["kind"] = json!("action");
-            summary["property"] = json!(property);
-            summary["raised"] = json!("error");
-            ran.stdout = summary.to_string();
+            // the GPU cannot tell a standard module's error, which TLC exits 255 on, from its
+            // core evaluator's, which it exits 75 on, so the CPU checks the model again
+            return Ok(Searched::Cpu(Blocker::new(
+                Kind::Liveness,
+                format!(
+                    "the Metal liveness pass found an error evaluating {property} on a step, \
+                     which only the CPU tells apart"
+                ),
+                "rerun with --skip-liveness to check safety only on the GPU",
+            )));
         }
         live::Verdict::PropertyViolated {
             kind,
@@ -1201,15 +1204,15 @@ pub fn stage(
         }));
     }
     // an overflow beside the invariant its level failed may be an error TLC raises, which
-    // every layout raises, rather than a value a wider layout holds; the CPU runner tells them
-    // apart, so it settles the level before the check widens for it
-    if crate::widen::Cause::of(&verdict, &[], report.level_overflow)
-        == Some(crate::widen::Cause::SameLevel)
-    {
+    // every layout raises, rather than a value a wider layout holds, and a deadlock beside
+    // another failure may come after it in TLC's order; the CPU runner tells them apart, so
+    // it settles the level before the check widens or reports it
+    let level = crate::outcome::level_failures(&ran.stderr);
+    if crate::cuda::cpu_orders(&verdict, &level, report.level_overflow) {
         describe(report, opts, &Backend::Cpu);
         return Ok(Stage::Trace(crate::cuda::Found {
             gpu: crate::eligibility::Gpu::Metal,
-            level: crate::outcome::level_failures(&ran.stderr),
+            level,
             verdict,
             replay: None,
         }));
@@ -1228,7 +1231,7 @@ pub fn stage(
             describe(report, opts, &Backend::Cpu);
             return Ok(Stage::Trace(crate::cuda::Found {
                 gpu: crate::eligibility::Gpu::Metal,
-                level: crate::outcome::level_failures(&ran.stderr),
+                level,
                 verdict,
                 replay: None,
             }));

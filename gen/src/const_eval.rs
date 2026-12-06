@@ -1142,8 +1142,9 @@ impl Builtins {
                     ));
                 }
                 self.volatile();
-                self.register(k)
-                    .ok_or_else(|| eval_error(format!("TLCGet({i}) of a register never set")))
+                self.register(k).ok_or_else(|| {
+                    crate::cv::module_error(format!("TLCGet({i}) of a register never set"))
+                })
             }
             CV::Str(s) => match s.as_str() {
                 "config" => Ok(self.config()),
@@ -1167,14 +1168,14 @@ impl Builtins {
                     }
                     self.volatile();
                     self.register(k).ok_or_else(|| {
-                        eval_error(format!("TLCGet(\"{s}\") of a register never set"))
+                        crate::cv::module_error(format!("TLCGet(\"{s}\") of a register never set"))
                     })
                 }
                 // a Java system property; the generator has none, so TLC's default, the key
                 _ if s.starts_with("-D") => Ok(CV::Str(s.clone())),
                 _ => Err(format!("TLCGet(\"{s}\") is not supported")),
             },
-            _ => Err(eval_error(format!("TLCGet of {k}"))),
+            _ => Err(crate::cv::module_error(format!("TLCGet of {k}"))),
         }
     }
 
@@ -1205,7 +1206,9 @@ impl Builtins {
             "stats" => match (&run.stats, &run.missing) {
                 (Some(v), _) => Ok(v.clone()),
                 (None, Some(why)) => Err(format!("TLCGet(\"stats\") in a POSTCONDITION: {why}")),
-                (None, None) => Err(eval_error(format!("TLCGet({s}) was undefined."))),
+                (None, None) => Err(crate::cv::module_error(format!(
+                    "TLCGet({s}) was undefined."
+                ))),
             },
             _ if s.starts_with("-D") => Ok(CV::Str(s.clone())),
             _ => match (run.counters.get(s.as_str()), &run.missing) {
@@ -1213,9 +1216,9 @@ impl Builtins {
                 (None, Some(why)) if COUNTERS.contains(&s.as_str()) => {
                     Err(format!("TLCGet(\"{s}\") in a POSTCONDITION: {why}"))
                 }
-                (None, _) if COUNTERS.contains(&s.as_str()) => {
-                    Err(eval_error(format!("TLCGet({s}) was undefined.")))
-                }
+                (None, _) if COUNTERS.contains(&s.as_str()) => Err(crate::cv::module_error(
+                    format!("TLCGet({s}) was undefined."),
+                )),
                 (None, _) => Err(format!("TLCGet(\"{s}\") is not supported")),
             },
         }

@@ -1,7 +1,9 @@
 //! Errors TLC raises evaluating a spec, told apart from a value outside the state encoding: a
-//! false Assert computing a successor or in a `[][A]_v` conjunct (TLC's exit 14), an error
-//! computing an initial state (75) and any other error in a `[][A]_v` conjunct (255), each
-//! with its own JSON kind, message and trace, and none with the overflow's `--int-bits` hint
+//! false Assert computing a successor or in a `[][A]_v` conjunct (TLC's exit 14, or under
+//! `-simulate` and `-dfid` 255 for a successor and 13 for the conjunct), an error computing an
+//! initial state (75) and any other error in a `[][A]_v` conjunct (75 for TLC's core
+//! evaluator, 255 for a standard module), each with its own JSON kind, message and trace, and
+//! none with the overflow's `--int-bits` hint
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -77,7 +79,13 @@ fn trace_settings_leave_the_failure_as_it_is() {
             .concat());
             let v = json(&out);
             let at = format!("{flags:?} {backend}");
-            assert_eq!(out.status.code(), Some(14), "{at}: {v}");
+            // TLC's simulator and -dfid exit 255 for any error computing a successor
+            let other = flags.iter().any(|f| *f == "--dfid" || *f == "--simulate");
+            assert_eq!(
+                out.status.code(),
+                Some(if other { 255 } else { 14 }),
+                "{at}: {v}"
+            );
             assert_eq!(v["error"]["kind"], "assert", "{at}: {v}");
             assert_eq!(v["error"]["hint"], Value::Null, "{at}: {v}");
         }
@@ -86,7 +94,8 @@ fn trace_settings_leave_the_failure_as_it_is() {
 
 /// A false Assert keeps its kind wherever TLC evaluates it: on a step to a successor the
 /// CONSTRAINT prunes, before a later Append past a sequence's capacity, and in a CONSTRAINT or
-/// ACTION_CONSTRAINT, as TLC 2026.12.01 exits 14 for each
+/// ACTION_CONSTRAINT, as TLC 2026.12.01 exits 14 for each; TLC 2026.11.28's simulator files
+/// one in a `[][A]_v` conjunct with liveness, exit 13
 #[test]
 fn an_assert_is_one_wherever_tlc_evaluates_it() {
     let tlc = |f: &str| format!("cli/tests/specs/tlc/{f}");
@@ -131,7 +140,12 @@ fn an_assert_is_one_wherever_tlc_evaluates_it() {
             args.extend(flags);
             let out = run(&args);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(14), "{args:?}: {v}");
+            let simulated = flags.contains(&"--simulate");
+            assert_eq!(
+                out.status.code(),
+                Some(if simulated { 13 } else { 14 }),
+                "{args:?}: {v}"
+            );
             assert_eq!(v["error"]["kind"], kind, "{args:?}: {v}");
         }
     }

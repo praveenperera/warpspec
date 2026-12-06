@@ -120,10 +120,16 @@ fn overflow_slot_matches_rustc() {
             .map(|f| names[f.slot() as usize])
     };
     assert_eq!((at(0), at(1), at(2)), (None, None, Some("Div")));
-    // a division by zero is an error TLC raises, not a value outside the encoding, and
-    // `build` leaves it as site 0
+    // a division by zero is an error the Integers module raises, not a value outside the
+    // encoding, and `build` leaves it as site 0
     let Some(FirstFailure::Overflow { fault, site, .. }) = traced.first_failure(&[2], None) else {
         panic!("Div fails from x = 2");
     };
-    assert_eq!((fault, site), (Some(trace_overflow::FAULT_EVAL), 0));
+    assert_eq!(
+        (fault, site),
+        (
+            Some(trace_overflow::FAULT_EVAL | trace_overflow::FAULT_MODULE),
+            0
+        )
+    );
 }

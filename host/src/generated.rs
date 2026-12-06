@@ -134,8 +134,12 @@ pub trait Spec: 'static {
 pub enum Fault {
     /// A value fell outside the state encoding, or the model cannot tell which check failed
     Overflow,
-    /// An error TLC raises too, such as a function applied outside its domain
+    /// An error TLC's evaluator raises too, such as a function applied outside its domain
     Eval,
+    /// An error a standard module's operator raises too, such as `\div` by zero or
+    /// `Tail(<<>>)`, which TLC's breadth-first search exits on with its generic code rather
+    /// than its evaluation failure's
+    Module,
     /// An Assert whose first argument is FALSE, which TLC reports apart
     Assert,
 }
@@ -148,6 +152,9 @@ pub const FAULT_GENERATED: u32 = 4;
 /// The flag beside [`FAULT_GENERATED`] where the model's `pruned_var` decodes that successor
 /// with no cursor, so a trace shows it
 pub const FAULT_SHOWN: u32 = 8;
+/// The flag beside an evaluation error's code where a standard module's operator raised it
+/// ([`Fault::Module`])
+pub const FAULT_MODULE: u32 = 16;
 
 /// Where in TLC's steps a slot's failed check stopped it
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -186,32 +193,49 @@ impl FaultAt {
 }
 
 impl Fault {
-    /// The model's `FAULT_*` code: 1 an overflow, 2 an evaluation error, 3 a false Assert,
-    /// past the [`FaultAt`] flags; `None` for 0, no fault, or a code no model writes
+    /// The model's `FAULT_*` code: 1 an overflow, 2 an evaluation error, with
+    /// [`FAULT_MODULE`] a standard module's, 3 a false Assert, past the [`FaultAt`] flags;
+    /// `None` for 0, no fault, or a code no model writes
     pub fn from_code(code: u32) -> Option<Self> {
         match code & FAULT_KIND {
             1 => Some(Self::Overflow),
+            2 if code & FAULT_MODULE != 0 => Some(Self::Module),
             2 => Some(Self::Eval),
             3 => Some(Self::Assert),
             _ => None,
         }
     }
 
-    /// The model's `FAULT_*` code
+    /// The model's `FAULT_*` code, without the [`FaultAt`] flags
     pub fn code(self) -> u32 {
         match self {
             Self::Overflow => 1,
             Self::Eval => 2,
+            Self::Module => 2 | FAULT_MODULE,
             Self::Assert => 3,
         }
     }
 
-    /// The trace's `violation.kind` for a successor that failed this way
+    /// The trace's `violation.kind` for a successor that failed this way; an evaluation error
+    /// a standard module raised says so in the violation's `raised` ([`Fault::raised`])
     pub fn kind(self) -> &'static str {
         match self {
             Self::Overflow => "encoding overflow",
-            Self::Eval => "evaluation error",
+            Self::Eval | Self::Module => "evaluation error",
             Self::Assert => "assert",
+        }
+    }
+
+    /// Which of TLC's errors it is where TLC tells them apart by exit code: `assert` for a
+    /// false Assert, `module` for a standard module's error and `error` for any other error
+    /// TLC raises, and None for a value outside the encoding. A `property_error`'s `raised`
+    /// and a trace's `violation.raised` say this
+    pub fn raised(self) -> Option<&'static str> {
+        match self {
+            Self::Overflow => None,
+            Self::Eval => Some("error"),
+            Self::Module => Some("module"),
+            Self::Assert => Some("assert"),
         }
     }
 }
@@ -230,6 +254,9 @@ impl Failed {
     /// The trace's `violation` for this failure, with no action named
     pub fn violation(self) -> Value {
         let mut v = serde_json::json!({ "kind": self.fault.kind(), "name": Value::Null });
+        if self.fault == Fault::Module {
+            v["raised"] = "module".into();
+        }
         if let Some(s) = self.site {
             v["site"] = s.into();
         }
@@ -417,15 +444,19 @@ pub(crate) fn fails_action<P: Spec>(s: &P::St, t: &P::St, bits: &mut [u64]) -> b
     P::meta().live.action.iter().any(|&(_, a)| e == a + 1 || bits[a as usize / 64] >> (a % 64) & 1 == 0)
 }
 
-/// Whether TLC meets a step that fails a PROPERTY's `[][A]_v` conjunct before the failure the
-/// error bits `err` of the level a search stops in name: false when `err` names none of the
-/// spec's failures, whose search goes on to report the step
-pub(crate) fn step_first<P: Spec>(threads: usize, err: u64) -> bool {
-    err & SPEC_ERRORS != 0
-        && exploring_again::<P, _>(threads, |threads| {
-            let weigh = trace::Weigh { dead: err & ERR_DEADLOCK != 0, steps: true };
-            matches!(trace::level_first::<P>(threads, trace::PrunedChecks::Checked, weigh), Some(trace::LevelFirst::Step))
-        })
+/// TLC's totals where it stops on the first step that fails a PROPERTY's `[][A]_v` conjunct
+/// or cannot evaluate one, found by a scan in TLC's order of the level expanding the states
+/// at `depth` (the initial ones at 1), where the liveness pass met one, the error bits `err`
+/// of that level saying which other failures it weighs; None when the scan meets another
+/// failure first
+pub(crate) fn step_stop<P: Spec>(threads: usize, depth: u64, err: u64) -> Option<StopCounts> {
+    exploring_again::<P, _>(threads, |threads| {
+        let weigh = trace::Weigh { dead: err & ERR_DEADLOCK != 0, steps: Some(depth.saturating_sub(1)) };
+        match trace::level_first::<P>(threads, trace::PrunedChecks::Checked, weigh) {
+            Some(trace::LevelFirst::Step { at }) => Some(at),
+            _ => None,
+        }
+    })
 }
 
 /// Whether initial state `s` fails a PROPERTY's state-predicate conjunct or cannot evaluate
@@ -940,7 +971,7 @@ pub(crate) fn traced<P: Spec>(
     if trace_target.is_none() && !stop.initial && matches!(stop.cause, Cause::Invariant { .. } | Cause::Overflow | Cause::Deadlock) {
         let beside = stop.other & ERR_ENCODING != 0;
         let dead = matches!(stop.cause, Cause::Deadlock);
-        match exploring_again::<P, _>(threads, |threads| trace::level_first::<P>(threads, checks, trace::Weigh { dead, steps: false })) {
+        match exploring_again::<P, _>(threads, |threads| trace::level_first::<P>(threads, checks, trace::Weigh { dead, steps: None })) {
             Some(trace::LevelFirst::Invariant { code, end, at }) => {
                 stop.cause = Cause::Invariant { code, failure: InvFailure::parse::<P>(code)? };
                 stop.other &= !ERR_ENCODING;
@@ -959,7 +990,7 @@ pub(crate) fn traced<P: Spec>(
                 trace_target = Some(trace::Target::Deadlock);
             }
             // weighing no step, the scan meets none
-            Some(trace::LevelFirst::Error { .. } | trace::LevelFirst::Unsettled | trace::LevelFirst::Step) | None => {}
+            Some(trace::LevelFirst::Error { .. } | trace::LevelFirst::Unsettled | trace::LevelFirst::Step { .. }) | None => {}
         }
     }
     let inv = match stop.cause {

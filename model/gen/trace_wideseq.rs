@@ -83,11 +83,13 @@ pub const FAULT_OVERFLOW: u32 = 1;
 pub const FAULT_EVAL: u32 = 2;
 pub const FAULT_ASSERT: u32 = 3;
 /// Flags on a `fault` code: the check failed on a successor TLC generated, a CONSTRAINT's or
-/// ACTION_CONSTRAINT's error, and the trace module's `pruned_var` decodes it with no cursor
-#[allow(dead_code)]
-pub const FAULT_GENERATED: u32 = 4;
-#[allow(dead_code)]
-pub const FAULT_SHOWN: u32 = 8;
+/// ACTION_CONSTRAINT's error, the trace module's `pruned_var` decodes it with no cursor, and
+/// a standard module's operator raised the error. One line each, as the host's checkpoint
+/// identity leaves exactly these lines out, so a model that uses none of them keeps the
+/// identity it had before them
+#[allow(dead_code)] pub const FAULT_GENERATED: u32 = 4;
+#[allow(dead_code)] pub const FAULT_SHOWN: u32 = 8;
+#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -575,8 +577,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v242: u64 = ((v13)[0] & 0x1f);
             let v243: [u64; 4] = w4_and(v13, [0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffu64]);
             let v244: [u64; 4] = v243;
-            if !(v6) { break 'b FAULT_EVAL; }
-            if !(v12) { break 'b FAULT_EVAL; }
+            if !(v6) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v12) { break 'b FAULT_EVAL | FAULT_MODULE; }
             if !(v8 >= 0) { break 'b FAULT_OVERFLOW; }
             if !(v8 <= 1023) { break 'b FAULT_OVERFLOW; }
             if !(v242 <= 21) { break 'b FAULT_OVERFLOW; }

@@ -581,7 +581,7 @@ impl<'a> Gen<'a> {
         let stop = self.and(cx, reached.clone(), clash)?;
         if !matches!(stop, V::C(CV::Bool(false))) {
             let ok = self.not(cx, stop)?;
-            self.check(cx, bv(&ok)?, Kind::Error);
+            self.check(cx, bv(&ok)?, Kind::Error(crate::stage::Raise::Core));
         }
         Ok(())
     }
@@ -618,7 +618,10 @@ impl<'a> Gen<'a> {
     /// Raises TLC's error where `sure` holds and stops the run where `unsure` does
     pub(super) fn raise_sure(&self, cx: &mut Cx, (sure, unsure): (V, V)) -> R<()> {
         let unsure_kind = overflow(Why::Value, "function", "its keys");
-        for (c, kind) in [(sure, Kind::Error), (unsure, unsure_kind)] {
+        for (c, kind) in [
+            (sure, Kind::Error(crate::stage::Raise::Core)),
+            (unsure, unsure_kind),
+        ] {
             if !matches!(c, V::C(CV::Bool(false))) {
                 let ok = self.not(cx, c)?;
                 self.check(cx, bv(&ok)?, kind);
@@ -1011,7 +1014,7 @@ impl<'a> Gen<'a> {
                 return Ok(None);
             }
             let held = self.t(cx, "bool", format!("matches!({c}, {})", funs.join(" | ")));
-            self.check(cx, held.clone(), Kind::Error);
+            self.check(cx, held.clone(), Kind::Error(crate::stage::Raise::Core));
             let keys = u
                 .list
                 .iter()
@@ -1300,7 +1303,7 @@ impl<'a> Gen<'a> {
             .iter()
             .any(|v| v_class(v).is_some_and(|c| clashes(Class::Fun, c)))
         {
-            self.check(cx, "false".into(), Kind::Error);
+            self.check(cx, "false".into(), Kind::Error(crate::stage::Raise::Core));
         }
     }
 
@@ -1572,7 +1575,7 @@ impl<'a> Gen<'a> {
                     return Err(eval_error(format!("{kc} outside the domain")));
                 }
                 V::C(CV::Bool(true)) => {}
-                b => self.check(cx, bv(&b)?, Kind::Error),
+                b => self.check(cx, bv(&b)?, Kind::Error(crate::stage::Raise::Core)),
             }
             return Ok(vals[i].clone());
         }
@@ -1580,7 +1583,7 @@ impl<'a> Gen<'a> {
         match &inside {
             V::C(CV::Bool(false)) => return Err(eval_error(format!("{k:?} outside the domain"))),
             V::C(CV::Bool(true)) => {}
-            b => self.check(cx, bv(b)?, Kind::Error),
+            b => self.check(cx, bv(b)?, Kind::Error(crate::stage::Raise::Core)),
         }
         let mut acc: Option<V> = None;
         for i in (0..keys.len()).rev() {
@@ -1868,7 +1871,7 @@ impl<'a> Gen<'a> {
             let missed = self.not(cx, acc.clone())?;
             let raised = self.and(cx, err.clone(), missed)?;
             let raised = self.not(cx, raised)?;
-            self.check(cx, bv(&raised)?, Kind::Error);
+            self.check(cx, bv(&raised)?, Kind::Error(crate::stage::Raise::Core));
             let unordered = self.and(cx, err, acc.clone())?;
             unsure = self.or(cx, unsure, unordered)?;
         }
@@ -2098,9 +2101,10 @@ impl<'a> Gen<'a> {
                     let hit = self.masks_eq(cx, dom, &const_words(keys, prefix.iter().copied()))?;
                     any = self.or(cx, any, hit)?;
                 }
-                // TLC stops on a function that is no sequence rather than finding it outside
+                // TLC stops on a function that is no sequence rather than finding it outside,
+                // Sequences' membership test raising it as the module's error
                 if !matches!(any, V::C(CV::Bool(true))) {
-                    self.check(cx, bv(&any)?, Kind::Error);
+                    self.check(cx, bv(&any)?, Kind::Error(crate::stage::Raise::Module));
                 }
                 let mut acc = any;
                 for &i in &prefix {
@@ -2145,7 +2149,7 @@ impl<'a> Gen<'a> {
             Sym::Any => V::C(CV::Bool(true)),
             // TLC stops on a function tested against a set of numbers, strings or sets
             Sym::Nat | Sym::Int | Sym::Str | Sym::Subset(_) => {
-                self.check(cx, "false".into(), Kind::Error);
+                self.check(cx, "false".into(), Kind::Error(crate::stage::Raise::Core));
                 V::C(CV::Bool(false))
             }
         })
@@ -2162,7 +2166,7 @@ impl<'a> Gen<'a> {
             SetX::Product(ss) => self.map_in_product(cx, keys, dom, vals, ss)?,
             SetX::RecSet(fs) => self.map_in_rec(cx, keys, dom, vals, fs)?,
             SetX::Subset(_) => {
-                self.check(cx, "false".into(), Kind::Error);
+                self.check(cx, "false".into(), Kind::Error(crate::stage::Raise::Core));
                 V::C(CV::Bool(false))
             }
             SetX::Guarded(_) => return self.mem_guarded(cx, x, sx),
@@ -2187,7 +2191,7 @@ impl<'a> Gen<'a> {
         let bad = self.holds_any(cx, dom, &odd);
         if !matches!(bad, V::C(CV::Bool(false))) {
             let ok = self.not(cx, bad)?;
-            self.check(cx, bv(&ok)?, Kind::Error);
+            self.check(cx, bv(&ok)?, Kind::Error(crate::stage::Raise::Core));
         }
         let Some(ix) = (1..=parts.len() as i64)
             .map(|k| keys.idx.get(&CV::Int(k)).copied())
@@ -2259,7 +2263,7 @@ impl<'a> Gen<'a> {
             ok = self.and(cx, ok, out)?;
         }
         if !matches!(ok, V::C(CV::Bool(true))) {
-            self.check(cx, bv(&ok)?, Kind::Error);
+            self.check(cx, bv(&ok)?, Kind::Error(crate::stage::Raise::Core));
         }
         Ok(())
     }
@@ -2581,7 +2585,7 @@ impl<'a> Gen<'a> {
                     (Some(x), Some(y)) if clashes(x, y) => {
                         let ok = self.not(cx, both)?;
                         let kind = if sorted {
-                            Kind::Error
+                            Kind::Error(crate::stage::Raise::Core)
                         } else {
                             overflow(Why::Value, "comparison", "values it orders")
                         };
@@ -2594,7 +2598,7 @@ impl<'a> Gen<'a> {
                         if !matches!(err, V::C(CV::Bool(false))) {
                             // sorting two members compares that pair alone
                             let kind = if sorted && ms.len() == 2 {
-                                Kind::Error
+                                Kind::Error(crate::stage::Raise::Core)
                             } else {
                                 overflow(Why::Value, "comparison", "values it orders")
                             };

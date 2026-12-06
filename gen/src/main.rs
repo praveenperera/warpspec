@@ -359,7 +359,7 @@ fn too_big(m: &Module) -> Option<i64> {
 /// The error enumerating Init gave: TLC's evaluation error when it is one TLC raises too,
 /// otherwise what the generator could not lower, under `context`
 fn init_failed(context: &str, m: String) -> color_eyre::Report {
-    match m.strip_prefix(EVAL_ERROR) {
+    match crate::cv::eval_message(&m) {
         Some(why) => init_eval_error(why),
         None => eyre!("{context}{m}"),
     }
@@ -1455,7 +1455,7 @@ enum Startup {
 fn startup_value(g: &Gen, body: &Ast) -> Startup {
     let mut cx = Cx::default();
     match g.ev(&mut cx, &None, body) {
-        Err(m) if m.starts_with(EVAL_ERROR) => Startup::Error(format!(": {m}")),
+        Err(m) if m.starts_with(EVAL_ERROR) => Startup::Error(format!(": {}", cv::unmarked(&m))),
         // a constant's guards fold away, so an error check that is simply false, such as
         // `Assert(FALSE, msg)`'s, is one TLC raises evaluating it
         _ if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) => {
@@ -2067,7 +2067,7 @@ fn init_branch_raises(b: &Cx) -> Result<Option<String>> {
         stage::Kind::Assert if c == "false" => {
             Some("the first argument of Assert evaluated to FALSE")
         }
-        stage::Kind::Error if c == "false" => Some(
+        stage::Kind::Error(_) if c == "false" => Some(
             b.failed
                 .as_deref()
                 .unwrap_or("an evaluation error, such as a function applied outside its domain"),
@@ -3778,7 +3778,7 @@ fn compile_staged(
                 }
                 match g.ev(&mut cx, &None, checked(&g, &named, c).unwrap()) {
                     Ok(V::C(CV::Bool(x))) => ok &= x,
-                    Err(m) => match m.strip_prefix(EVAL_ERROR) {
+                    Err(m) => match crate::cv::eval_message(&m) {
                         Some(why) => {
                             raised = Some(why.to_string());
                             break;
@@ -3952,7 +3952,8 @@ fn compile_staged(
                     // TLC stops here, once the initial states before this one are checked
                     Err(m) if m.starts_with(cv::EVAL_ERROR) => {
                         notes.push(format!(
-                            "VIEW {n}: evaluating it on an initial state fails ({m}), so the run stops there, as TLC does"
+                            "VIEW {n}: evaluating it on an initial state fails ({}), so the run stops there, as TLC does",
+                            cv::unmarked(&m)
                         ));
                         init_error = Some(InitStop::View);
                         unpacked = true;
@@ -4318,7 +4319,7 @@ fn compile_staged(
                     // the step's values are known here, so an error TLC raises on them can be
                     // found while staging; it stops the run where the ones before it hold
                     Err(m) if m.starts_with(EVAL_ERROR) => {
-                        g.check(&mut b, "false".into(), stage::Kind::Error);
+                        g.check(&mut b, "false".into(), stage::Kind::Error(cv::raise_of(&m)));
                         break;
                     }
                     Err(m) => bail!("ACTION_CONSTRAINT {n}: {m}"),
@@ -4464,7 +4465,8 @@ fn compile_staged(
             Err(m) if m.starts_with(cv::EVAL_ERROR) => {
                 cx.checks.truncate(first);
                 cx.err_at.truncate(errs);
-                cx.checks.push(("false".into(), stage::Kind::Error));
+                cx.checks
+                    .push(("false".into(), stage::Kind::Error(stage::Raise::Core)));
                 V::C(CV::Bool(true))
             }
             v => v.map_err(|m| eyre!("invariant {n}: {m}"))?,
@@ -4478,7 +4480,8 @@ fn compile_staged(
             v if !stage::may_be_bool(&v) => {
                 cx.checks.truncate(first);
                 cx.err_at.truncate(errs);
-                cx.checks.push(("false".into(), stage::Kind::Error));
+                cx.checks
+                    .push(("false".into(), stage::Kind::Error(stage::Raise::Core)));
                 "true".to_string()
             }
             v => bail!("invariant {n} is not a boolean: {v:?}"),
@@ -4486,7 +4489,7 @@ fn compile_staged(
         let (mut errors, mut overflows) = (Vec::new(), Vec::new());
         for (c, k) in &cx.checks[first..] {
             match k {
-                stage::Kind::Error | stage::Kind::Assert => errors.push(format!("({c})")),
+                stage::Kind::Error(_) | stage::Kind::Assert => errors.push(format!("({c})")),
                 _ => overflows.push(format!("({c})")),
             }
         }
@@ -4807,7 +4810,11 @@ fn stage_constraint<'a>(
             // the successor's values are known here, so an error TLC raises on them can be
             // found while staging; it still stops the run only where the conjuncts before it hold
             Err(m) if m.starts_with(EVAL_ERROR) => {
-                g.check(&mut cx, "false".into(), stage::Kind::Error);
+                g.check(
+                    &mut cx,
+                    "false".into(),
+                    stage::Kind::Error(cv::raise_of(&m)),
+                );
                 break;
             }
             Err(m) => return Err(m),
@@ -4932,7 +4939,7 @@ fn stage_pruned<'a>(
         let (mut errors, mut overflows) = (Vec::new(), Vec::new());
         for (c, k) in &cx.checks[first..] {
             match k {
-                stage::Kind::Error | stage::Kind::Assert => errors.push(format!("({c})")),
+                stage::Kind::Error(_) | stage::Kind::Assert => errors.push(format!("({c})")),
                 _ => overflows.push(format!("({c})")),
             }
         }
@@ -5833,7 +5840,7 @@ fn main() -> Result<()> {
         .err()
         .map(|e| match e.downcast_ref::<Rejected>() {
             Some(r) => r.failure(),
-            None => GenFailure::Other(format!("{e:#}")),
+            None => GenFailure::Other(cv::unmarked(&format!("{e:#}"))),
         });
     meta::finish(failure)?;
     if let Err(e) = &out
@@ -6776,7 +6783,9 @@ fn view_code<'a>(
             return failing_view(n, "TLC cannot fingerprint its value", notes);
         }
         Ok(v) => v,
-        Err(m) if m.starts_with(cv::EVAL_ERROR) => return failing_view(n, &m, notes),
+        Err(m) if m.starts_with(cv::EVAL_ERROR) => {
+            return failing_view(n, &cv::unmarked(&m), notes);
+        }
         Err(m) => bail!("VIEW {n}: {m}"),
     };
     let mut t = g.view_ty(&v).ok_or(eyre!(

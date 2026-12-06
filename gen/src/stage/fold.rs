@@ -99,7 +99,7 @@ impl<'a> Gen<'a> {
             match self.ev(cx, &env, domain)? {
                 V::C(CV::Bool(true)) => {}
                 V::C(_) => return Ok(None),
-                inside => self.check(cx, bv(&inside)?, Kind::Error),
+                inside => self.check(cx, bv(&inside)?, Kind::Error(crate::stage::Raise::Core)),
             }
         }
         // the members in CHOOSE's order, each with whether the set holds it

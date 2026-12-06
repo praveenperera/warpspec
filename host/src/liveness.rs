@@ -32,7 +32,7 @@ use std::time::Instant;
 use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
-use crate::generated::{
+use crate::generated::{SPEC_ERRORS, 
     Fault, GenSink, InitClass, PrunedFail, Spec, check, first_failure, init_error, init_pruned_inv,
     summary,
 };
@@ -1107,11 +1107,14 @@ fn explore<P: Spec>(
             a = b;
         }
 
+        // a scan in TLC's order finds where TLC stops on a step failing a [][A]_v conjunct,
+        // with its totals there rather than the completed level's
+        let step_at = if safety && action.is_some() { crate::generated::step_stop::<P>(threads, tot.depth, err | ierr) } else { None };
         if safety {
             let err = err | ierr;
             // TLC checks a successor's [][A]_v conjuncts right after its invariants, before the
             // next successor, so a step failing one may come before what the level stops on
-            if action.is_none() || !crate::generated::step_first::<P>(threads, err) {
+            if action.is_none() || !(err & SPEC_ERRORS != 0 && step_at.is_some()) {
                 check::<P>(err, first_failure(iinv, pruned))?;
             }
         } else {
@@ -1120,6 +1123,7 @@ fn explore<P: Spec>(
             check::<P>(err & !ERR_DEADLOCK, 0)?;
         }
         tot.distinct = g.states() as u64;
+        let stopped = step_at.map_or_else(|| tot.clone(), |at| tot.stopped_at(at));
         // TLC checks a [][A]_v conjunct on each transition as it generates it, before it
         // evaluates any liveness predicate on the states reached
         match action.filter(|_| safety) {
@@ -1131,7 +1135,7 @@ fn explore<P: Spec>(
                     property,
                     lasso: None,
                 };
-                let mut out = report::<P>(tot, (g.states(), g.edges()), start, v.json(), None, mem);
+                let mut out = report::<P>(&stopped, (g.states(), g.edges()), start, v.json(), None, mem);
                 if let Some(text) = text {
                     // the trace goes to stderr as TLC prints it and into the JSON
                     let g = g.finish(mem)?;
@@ -1158,15 +1162,11 @@ fn explore<P: Spec>(
                 };
                 // a check the encoding failed, such as an Append past its cap, is no error
                 // TLC raises, and stops the run as an atom that could not be evaluated
-                let raised = match fault {
-                    Some(Fault::Assert) => "assert",
-                    Some(Fault::Eval) => "error",
-                    Some(Fault::Overflow) | None => {
-                        return atom_error::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1, false).map(|()| unreachable!("a nonzero code is an error"));
-                    }
+                let Some(raised) = fault.and_then(Fault::raised) else {
+                    return atom_error::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1, false).map(|()| unreachable!("a nonzero code is an error"));
                 };
                 let mut out = report::<P>(
-                    tot,
+                    &stopped,
                     counts,
                     start,
                     json!({"status": "property_error", "kind": "action", "property": property, "raised": raised}),

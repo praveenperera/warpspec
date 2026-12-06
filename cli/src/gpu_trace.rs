@@ -259,12 +259,9 @@ pub fn finish(
         (Failure::Overflow, End::Overflow(_, site), Some(last))
             if *site != Some(tla_gpu_host::generated::TRUNCATED_SITE) =>
         {
-            // the kind alone: a fault raised on a generated successor carries flags above it
-            match cpu_fault(rs, last).map(|f| f & warpspec_trace::FAULT_KIND) {
-                Some(warpspec_trace::FAULT_ASSERT) => Some(Failure::Raised { assert: true }),
-                Some(warpspec_trace::FAULT_EVAL) => Some(Failure::Raised { assert: false }),
-                _ => None,
-            }
+            cpu_fault(rs, last)
+                .and_then(warpspec_trace::Raised::of_fault)
+                .map(Failure::Raised)
         }
         _ => None,
     };
@@ -457,7 +454,7 @@ mod tests {
         assert_eq!(cpu_fault(&family, &init), None);
         assert_eq!(
             cpu_fault(&dir.join("trace_overflow.rs"), &[2]),
-            Some(warpspec_trace::FAULT_EVAL)
+            Some(warpspec_trace::FAULT_EVAL | warpspec_trace::FAULT_MODULE)
         );
     }
 

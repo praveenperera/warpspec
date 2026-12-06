@@ -92,10 +92,12 @@ pub enum Settles {
 impl Found {
     /// Who settles the verdict: the CPU runner when a search's last level failed an
     /// invariant, which the GPU folds to its lowest code and hands over only where its trace
-    /// kernels could not name the failing state TLC meets first, or beside a failure in Next.
-    /// A simulation's behavior fails at one state, which folds nothing
+    /// kernels could not name the failing state TLC meets first, or beside a failure in Next,
+    /// and when it deadlocked beside another failure. A simulation's behavior fails at one
+    /// state, which folds nothing
     pub fn settles(&self) -> Settles {
-        if self.replay.is_none() && gpu_trace::folds(&self.verdict) {
+        if self.replay.is_none() && (gpu_trace::folds(&self.verdict) || mixes_deadlock(&self.level))
+        {
             Settles::Cpu
         } else {
             Settles::Gpu
@@ -108,7 +110,7 @@ impl Found {
         (self.settles() == Settles::Cpu).then(|| Stop {
             kind: stop.kind,
             message: format!(
-                "the {} search's last level failed an invariant, and the CPU runner, which tells which failure TLC meets first there, stopped before it did: {}",
+                "the {} search's last level failed more than one way or failed an invariant, and the CPU runner, which tells which failure TLC meets first there, stopped before it did: {}",
                 self.gpu.name(),
                 stop.message
             ),
@@ -187,6 +189,24 @@ impl Found {
         }
         Ok((verdict, notes))
     }
+}
+
+/// Whether a level that deadlocked also failed another way. The search sets each failure's
+/// bit for the whole level and the result parser ranks a deadlock first, but TLC stops at
+/// whichever failure its order meets first, so only the CPU runner settles such a level
+pub fn mixes_deadlock(level: &[Verdict]) -> bool {
+    level.iter().any(|v| matches!(v, Verdict::Deadlock))
+        && level.iter().any(|v| !matches!(v, Verdict::Deadlock))
+}
+
+/// Whether only the CPU runner, searching in TLC's order, settles the stop of a GPU search
+/// whose verdict is `verdict` and whose last level raised `level`: an invariant beside an
+/// overflow or error in Next (`level_overflow`), which may be an error TLC raises first, or
+/// a deadlock beside another failure. CUDA, NVRTC and Metal hand such a level over with or
+/// without `--no-trace`
+pub fn cpu_orders(verdict: &Verdict, level: &[Verdict], level_overflow: bool) -> bool {
+    crate::widen::Cause::of(verdict, &[], level_overflow) == Some(crate::widen::Cause::SameLevel)
+        || mixes_deadlock(level)
 }
 
 /// Whether `v` is an overflow or evaluation error computing a successor in Next
@@ -778,11 +798,14 @@ fn search(
         )
     };
     // an overflow beside the invariant its level failed may be an error TLC raises, which
-    // every layout raises, rather than a value a wider layout holds; the CPU runner tells them
-    // apart, so it settles the level before the check widens for it
-    if crate::widen::Cause::of(&parsed.verdict, &[], level_overflow)
-        == Some(crate::widen::Cause::SameLevel)
-    {
+    // every layout raises, rather than a value a wider layout holds, and a deadlock beside
+    // another failure may come after it in TLC's order; the CPU runner tells them apart, so
+    // it settles the level before the check widens or reports it
+    if cpu_orders(
+        &parsed.verdict,
+        &level_failures(&ran.stderr),
+        level_overflow,
+    ) {
         return Ok(Ok(to_cpu_trace(parsed.verdict)));
     }
     // the search folds the level it stopped in to its lowest invariant code, so the trace
@@ -1458,7 +1481,7 @@ mod tests {
             ),
             "{v:?}"
         );
-        assert_eq!(v.exit_code(), 75);
+        assert_eq!(v.exit_code(crate::report::Mode::Exhaustive), 75);
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
             notes[0]
@@ -1484,11 +1507,56 @@ mod tests {
         };
         let cpu = parse_runner(false, "", "memory allocation of 68719476736 bytes failed\n");
         let (v, notes) = gpu.settle(&cpu).expect("Metal's verdict stands");
-        assert_eq!(v.exit_code(), 75, "{v:?}");
+        assert_eq!(v.exit_code(crate::report::Mode::Exhaustive), 75, "{v:?}");
         assert!(
             notes[0].starts_with("the Metal search found the violation"),
             "{notes:?}"
         );
+    }
+
+    #[test]
+    fn a_level_that_deadlocked_beside_a_failed_invariant_is_the_cpu_s_to_order() {
+        // MixedInvDeadlock: Init is x \in 0..1, x = 0 steps to x = 2, which fails Inv, and
+        // x = 1 deadlocks. The direct PTX, NVRTC and Metal searches set both bits in the
+        // level (err 17), which the parser ranks as a deadlock, while TLC exits 12 on Inv
+        let gpu_stderr = "Error: \n   0: checker error: invariant violated: Inv, deadlock\n";
+        let gpu = parse_runner(false, "", gpu_stderr).verdict;
+        assert!(matches!(gpu, Verdict::Deadlock), "{gpu:?}");
+        let level = level_failures(gpu_stderr);
+        assert!(mixes_deadlock(&level), "{level:?}");
+        assert!(cpu_orders(&gpu, &level, false));
+        // a plain deadlock, or a plain invariant, needs no CPU order
+        let lone = level_failures("Error: \n   0: checker error: deadlock\n");
+        assert!(!cpu_orders(&Verdict::Deadlock, &lone, false));
+        let inv = Verdict::Violated {
+            property: "Inv".into(),
+        };
+        assert!(!cpu_orders(&inv, std::slice::from_ref(&inv), false));
+
+        let cpu = parse_runner(
+            false,
+            r#"{"trace":[{"x":0},{"x":2}]}"#,
+            "Error: \n   0: checker error: invariant violated: Inv\n",
+        );
+        let stopped = parse_runner(false, "", "Error: \n   0: checker error: table full\n");
+        for g in [Gpu::Cuda, Gpu::Metal] {
+            let found = || Found {
+                gpu: g,
+                verdict: gpu.clone(),
+                level: level.clone(),
+                replay: None,
+            };
+            assert_eq!(found().settles(), Settles::Cpu, "{g:?}");
+            let (v, notes) = found().settle(&cpu).expect("the CPU met Inv first");
+            assert!(
+                matches!(v, Verdict::Violated { ref property } if property == "Inv"),
+                "{g:?}: {v:?}"
+            );
+            assert!(notes[0].contains("met this failure first"), "{notes:?}");
+            assert_eq!(v.exit_code(crate::report::Mode::Exhaustive), 12);
+            // the deadlock is no verdict until the CPU orders the level
+            assert!(found().settle(&stopped).is_err(), "{g:?}");
+        }
     }
 
     #[test]

@@ -179,8 +179,7 @@ impl<'a> Gen<'a> {
         // 0^0, a negative exponent) is TLC's error, never a gap in the staging
         let overflow = self.tlc_ints
             && !br.init
-            && m.strip_prefix(EVAL_ERROR)
-                .is_some_and(crate::stage::is_int_error);
+            && crate::cv::eval_message(&m).is_some_and(crate::stage::is_int_error);
         // an Init branch that raises ends there, as TLC finds the states before it first
         let in_init = br.when == crate::rt::When::Init;
         let guarded =
@@ -190,8 +189,9 @@ impl<'a> Gen<'a> {
         }
         br.checks.truncate(mark.0);
         br.err_at.truncate(mark.1);
-        br.checks.push(("false".into(), Kind::Error));
-        br.failed = Some(m[EVAL_ERROR.len()..].to_string());
+        br.checks
+            .push(("false".into(), Kind::Error(crate::cv::raise_of(&m))));
+        br.failed = crate::cv::eval_message(&m).map(str::to_string);
         Ok(())
     }
 
@@ -1266,7 +1266,11 @@ impl<'a> Gen<'a> {
             // no arm holds and there is no OTHER: TLC's error, a slot that stops the
             // run once the conditions' negations hold
             (Some(mut b), None) => {
-                self.check(&mut b, "false".into(), Kind::Error);
+                self.check(
+                    &mut b,
+                    "false".into(),
+                    Kind::Error(crate::stage::Raise::Core),
+                );
                 out.push(b);
             }
             (None, _) => {}

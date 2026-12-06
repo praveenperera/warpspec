@@ -462,13 +462,21 @@ impl Sink for CpuSink<'_> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Totals {
     gen_all: u64,
     gen_in: u64,
     distinct: u64,
     depth: u64,
     widest: u64,
+}
+
+impl Totals {
+    /// These totals where TLC's breadth-first search stops at `at`, as it prints them, in
+    /// place of the completed level's
+    pub(crate) fn stopped_at(&self, at: generated::StopCounts) -> Self {
+        Self { gen_all: at.generated, distinct: at.distinct, depth: at.depth, ..self.clone() }
+    }
 }
 
 fn summary(mode: &str, p: &Params, t: &Totals, secs: f64, extra: Value) -> Value {

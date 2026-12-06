@@ -20,7 +20,7 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::alias::{const_bool, model_values, parse_value};
-use crate::cv::{CV, EVAL_ERROR};
+use crate::cv::CV;
 use crate::stage::{Cx, Gen, V};
 use crate::{Args, CfgValues, Front, builtins_config, const_eval, front, new_gen, rt};
 use warpspec_syntax::lower::Ast;
@@ -140,7 +140,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
 
 /// A staging error: TLC's error when it is one, else what the staging could not do
 fn from_err(m: String) -> Found {
-    match m.strip_prefix(EVAL_ERROR) {
+    match crate::cv::eval_message(&m) {
         Some(m) => Found::Error(m.to_string()),
         None => Found::Refused(m),
     }

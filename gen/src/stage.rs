@@ -169,11 +169,28 @@ pub enum Kind {
     Overflow(SiteId),
     /// an error TLC raises while building the successor, such as a function applied outside
     /// its domain: the run stops even if a CONSTRAINT or ACTION_CONSTRAINT would prune the
-    /// successor
-    Error,
+    /// successor; which of TLC's exceptions it is picks TLC's exit code there
+    Error(Raise),
     /// an `Assert` whose first argument is FALSE, an `Error` TLC reports apart (exit 14 in
     /// Next or an action property)
     Assert,
+}
+
+/// Which of TLC's exceptions an error check stands for. TLC's breadth-first search exits with
+/// the code an `EvalException` carries but with its generic evaluation failure for any other
+/// runtime exception (`tlc2.tool.ModelChecker`), so an error computing a successor exits 255
+/// or 75 by which raised it, while its initial states, invariants, simulation and `-dfid` give
+/// each the same code
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Raise {
+    /// TLC's evaluator raises it as a runtime exception (`util.Assert.fail`), such as a
+    /// function applied outside its domain or a CHOOSE with no witness: exit 75. A check
+    /// whose error the generator cannot trace to a standard module's operator says this too
+    Core,
+    /// A standard module's operator raises it as an `EvalException` with the module's code
+    /// (`tlc2.module`), such as `\div` by zero, an integer past TLC's 32 bits, `Tail(<<>>)` or
+    /// `Len` of a function that is no sequence: exit 255
+    Module,
 }
 
 /// What decides whether two checks of one condition merge into one: overflow sites of one
@@ -184,14 +201,14 @@ pub enum CheckClass {
     Constrained,
     Truncated,
     Overflow(Why),
-    Error,
+    Error(Raise),
     Assert,
 }
 
 impl Kind {
     /// Whether a failed check of this kind is an error TLC raises, which stops the run
     pub fn raises(self) -> bool {
-        matches!(self, Kind::Error | Kind::Assert)
+        matches!(self, Kind::Error(_) | Kind::Assert)
     }
 
     /// Whether a failed check of this kind prunes the successor rather than stopping the run
@@ -206,7 +223,8 @@ impl Kind {
             Kind::Truncated => cut(),
             Kind::Overflow(site) => Kind::Overflow(site),
             Kind::Assert => Kind::Assert,
-            Kind::Error | Kind::Constrained => Kind::Error,
+            Kind::Error(raise) => Kind::Error(raise),
+            Kind::Constrained => Kind::Error(Raise::Core),
         }
     }
 
@@ -222,7 +240,7 @@ impl Kind {
             Kind::Overflow(id) => {
                 CheckClass::Overflow(SITES.with(|t| t.borrow().0[id.0 as usize - 1].why))
             }
-            Kind::Error => CheckClass::Error,
+            Kind::Error(raise) => CheckClass::Error(raise),
             Kind::Assert => CheckClass::Assert,
         }
     }
@@ -3189,7 +3207,7 @@ impl<'a> Gen<'a> {
         if let (V::C(CV::Int(x)), V::C(CV::Int(y))) = (&a, &b) {
             let (x, y) = (*x, *y);
             let ovf = || {
-                crate::cv::eval_error(format!(
+                crate::cv::module_error(format!(
                     "integer overflow or division by zero in {x} {op} {y}"
                 ))
             };
@@ -3201,7 +3219,7 @@ impl<'a> Gen<'a> {
                         (0, "-") if neg => format!("-{y}"),
                         _ => overflow_text(x, op, y),
                     };
-                    crate::cv::eval_error(format!("{OVERFLOW_PREFIX}{text}"))
+                    crate::cv::module_error(format!("{OVERFLOW_PREFIX}{text}"))
                 })
             };
             return Ok(V::C(match op {
@@ -3213,9 +3231,9 @@ impl<'a> Gen<'a> {
                 "%" => return Err(ovf()),
                 // TLC rejects a negative exponent before it looks at 0^0
                 "^" if y < 0 => {
-                    return Err(crate::cv::eval_error(format!("{NEG_EXPONENT}\n{y}")));
+                    return Err(crate::cv::module_error(format!("{NEG_EXPONENT}\n{y}")));
                 }
-                "^" if x == 0 && y == 0 => return Err(crate::cv::eval_error(ZERO_POW.into())),
+                "^" if x == 0 && y == 0 => return Err(crate::cv::module_error(ZERO_POW.into())),
                 "^" => CV::Int(fit(match (x, u32::try_from(y)) {
                     (0 | 1, _) => x,
                     (-1, _) => 1 - 2 * (y % 2),
@@ -3293,7 +3311,7 @@ impl<'a> Gen<'a> {
                     self.check(
                         cx,
                         format!("({lo}i64 <= {c} && {c} <= {hi}i64)"),
-                        Kind::Error,
+                        Kind::Error(Raise::Module),
                     );
                 }
                 v
@@ -3309,7 +3327,7 @@ impl<'a> Gen<'a> {
                     _ => (format!("0 < {y}"), rb.is_some_and(|(lo, _)| lo > 0)),
                 };
                 if !known {
-                    self.check(cx, ok, Kind::Error);
+                    self.check(cx, ok, Kind::Error(Raise::Module));
                 }
                 let v = self.arith_div(cx, op, x, y, ra, &b)?;
                 // TLC's only \div past its integers, -2147483648 \div -1, is its error
@@ -3319,7 +3337,7 @@ impl<'a> Gen<'a> {
                     self.check(
                         cx,
                         format!("({lo}i64 <= {c} && {c} <= {hi}i64)"),
-                        Kind::Error,
+                        Kind::Error(Raise::Module),
                     );
                 }
                 return Ok(v);
@@ -3414,7 +3432,7 @@ impl<'a> Gen<'a> {
         // generator's
         let ok = self.not(cx, t.err)?;
         if !matches!(ok, V::C(CV::Bool(true))) {
-            self.check(cx, bv(&ok)?, Kind::Error);
+            self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
         }
         Ok(t.eq)
     }
@@ -3495,7 +3513,7 @@ impl<'a> Gen<'a> {
                     let same = match same {
                         Ok(v) => v,
                         Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
-                            self.check(cx, format!("{c} != {i}"), Kind::Error);
+                            self.check(cx, format!("{c} != {i}"), Kind::Error(Raise::Core));
                             continue;
                         }
                         Err(m) => return Err(m),
@@ -4234,7 +4252,7 @@ impl<'a> Gen<'a> {
                 match Self::under(cx, &g, true, next) {
                     Ok(v) => self.and(cx, acc, v),
                     Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
-                        self.check(cx, format!("!({g})"), Kind::Error);
+                        self.check(cx, format!("!({g})"), Kind::Error(Raise::Core));
                         Ok(V::C(CV::Bool(false)))
                     }
                     Err(m) => Err(m),
@@ -4915,7 +4933,7 @@ impl<'a> Gen<'a> {
         match r {
             Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
                 let ok = self.not(cx, reached.clone())?;
-                self.check(cx, bv(&ok)?, Kind::Error);
+                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
                 Ok(V::C(CV::Bool(false)))
             }
             r => r,
@@ -5351,7 +5369,9 @@ impl<'a> Gen<'a> {
                     .count()
                     .and_then(|n| i32::try_from(n).ok())
                     .ok_or_else(|| {
-                        eval_error(format!("Cardinality of {s:?} overflows TLC's integers"))
+                        crate::cv::module_error(format!(
+                            "Cardinality of {s:?} overflows TLC's integers"
+                        ))
                     })?;
                 Ok(V::C(CV::Int(n as i64)))
             }
@@ -5979,7 +5999,7 @@ impl<'a> Gen<'a> {
                     Err(e) if e.starts_with(crate::cv::EVAL_ERROR) => {
                         let hit = self.eq(cx, x, &C(m))?;
                         let ok = self.not(cx, hit)?;
-                        self.check(cx, bv(&ok)?, Kind::Error);
+                        self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -6024,7 +6044,7 @@ impl<'a> Gen<'a> {
                         // TLC's error whatever the domain, as for a constant domain
                         C(c) => c.outside_fn_set().map(|b| C(CV::Bool(b))),
                         I(_) | B(_) | Set(..) | Sparse(..) | Elems(_) | X(_) => {
-                            self.check(cx, "false".into(), Kind::Error);
+                            self.check(cx, "false".into(), Kind::Error(Raise::Core));
                             Ok(C(CV::Bool(false)))
                         }
                         _ => Ok(C(CV::Bool(false))),
@@ -6536,13 +6556,13 @@ impl<'a> Gen<'a> {
                         if !stop.is_empty() {
                             let hit = self.mem(cx, x, &C(CV::set(stop)))?;
                             let ok = self.not(cx, hit)?;
-                            self.check(cx, bv(&ok)?, Kind::Error);
+                            self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
                         }
                         return self.mem(cx, x, &C(CV::set(inside)));
                     }
                     // an integer, Boolean or set is no function, TLC's error where it is reached
                     (None, I(_) | B(_) | Set(..) | Sparse(..) | Elems(_) | X(_)) => {
-                        self.check(cx, "false".into(), Kind::Error);
+                        self.check(cx, "false".into(), Kind::Error(Raise::Core));
                         return Ok(C(CV::Bool(false)));
                     }
                     (None, _) => return Ok(C(CV::Bool(false))),
@@ -6716,7 +6736,7 @@ impl<'a> Gen<'a> {
         let raw = match i {
             // past the capacity is past the length, which TLC reports as an error
             V::C(CV::Int(k)) if *k < 1 || *k > cap => {
-                self.check(cx, "false".into(), Kind::Error);
+                self.check(cx, "false".into(), Kind::Error(Raise::Core));
                 "0u64".to_string()
             }
             V::C(CV::Int(k)) => {
@@ -6771,14 +6791,15 @@ impl<'a> Gen<'a> {
         Ok(Some(norm(V::Fun(kv))))
     }
 
-    /// s[i] as TLA+ reads it: an index outside 1..Len(s) is TLC's error
-    fn seq_get(&self, cx: &mut Cx, t: &Ty, c: &str, i: &V) -> R<V> {
+    /// s[i] as TLA+ reads it: an index outside 1..Len(s) is TLC's error, raised as `raise`
+    /// says, by its evaluator applying `s` and by Sequences' `Head`
+    fn seq_get(&self, cx: &mut Cx, t: &Ty, c: &str, i: &V, raise: Raise) -> R<V> {
         let len = self.seq_len(cx, t, c);
         let lo = self.arith(cx, "<=", V::C(CV::Int(1)), i.clone())?;
         let hi = self.arith(cx, "<=", i.clone(), len)?;
         match self.and(cx, lo, hi)? {
             V::C(CV::Bool(true)) => {}
-            ok => self.check(cx, bv(&ok)?, Kind::Error),
+            ok => self.check(cx, bv(&ok)?, Kind::Error(raise)),
         }
         self.seq_at(cx, t, c, i)
     }
@@ -8528,7 +8549,7 @@ impl<'a> Gen<'a> {
                 } else {
                     c.clone()
                 };
-                self.check(cx, bv(&ok)?, Kind::Error);
+                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
                 Ok(None)
             }
             Err(m) => Err(m),
@@ -8591,7 +8612,7 @@ impl<'a> Gen<'a> {
         let undecided = self.not(cx, decided.clone())?;
         let raised = self.and(cx, err.clone(), undecided)?;
         let raised = self.not(cx, raised)?;
-        self.check(cx, bv(&raised)?, Kind::Error);
+        self.check(cx, bv(&raised)?, Kind::Error(Raise::Core));
         let unordered = self.and(cx, err, decided)?;
         let unordered = self.not(cx, unordered)?;
         let k = overflow(Why::Value, "comparison", "values it orders");
@@ -8727,7 +8748,7 @@ impl<'a> Gen<'a> {
         let mut rest = Vec::new();
         let mut stops: Vec<(Kind, Vec<Logged>)> = Vec::new();
         for c in checks {
-            if !matches!(c.2, Kind::Error | Kind::Overflow(_)) {
+            if !matches!(c.2, Kind::Error(_) | Kind::Overflow(_)) {
                 rest.push(c);
                 continue;
             }
@@ -9146,7 +9167,7 @@ impl<'a> Gen<'a> {
                     Some(o) => self.mult_after(cx, env, &none_before, true, o)?,
                     None => {
                         let ok = self.not(cx, none_before.clone())?;
-                        self.check(cx, bv(&ok)?, Kind::Error);
+                        self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
                         zero()
                     }
                 };
@@ -9350,7 +9371,7 @@ impl<'a> Gen<'a> {
                 } else {
                     c.clone()
                 };
-                self.check(cx, bv(&ok)?, Kind::Error);
+                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
                 Ok(V::C(CV::Int(1)))
             }
             Err(m)
@@ -9688,7 +9709,7 @@ impl<'a> Gen<'a> {
                 Err(m) if !matches!(cond, V::C(_)) => {
                     failed.get_or_insert(m);
                     let ok = self.not(cx, cond)?;
-                    self.check(cx, bv(&ok)?, Kind::Error);
+                    self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
                     continue;
                 }
                 Err(m) => return Err(m),
@@ -9883,7 +9904,7 @@ impl<'a> Gen<'a> {
                 // invariant that holds, still checks
                 if crate::const_eval::Builtins::is_effect(op) && !self.builtins.performs_effects() {
                     self.builtins.trap(op);
-                    self.check(cx, "false".into(), Kind::Error);
+                    self.check(cx, "false".into(), Kind::Error(Raise::Core));
                     return Ok(V::C(CV::Bool(true)));
                 }
                 let mut args = Vec::new();
@@ -10061,7 +10082,7 @@ impl<'a> Gen<'a> {
                 match r {
                     Some(r) => outs.push((i, r)),
                     // Head or Tail of <<>> is TLC's error
-                    None => self.check(cx, format!("{c} != {i}"), Kind::Error),
+                    None => self.check(cx, format!("{c} != {i}"), Kind::Error(Raise::Module)),
                 }
             }
             if n == "Len" {
@@ -10115,22 +10136,24 @@ impl<'a> Gen<'a> {
                     // Len of a function whose domain is not 1..n, such as a record, is TLC's
                     // error where it is reached, as Tail's is
                     if seq_graph(s).is_none() {
-                        self.check(cx, "false".into(), Kind::Error);
+                        self.check(cx, "false".into(), Kind::Error(Raise::Module));
                     }
                     Ok(V::C(CV::Int(g.len() as i64)))
                 }
             },
             ("Head", [s]) => match s {
-                V::Seq(t, c) => self.seq_get(cx, t, c, &V::C(CV::Int(1))),
+                V::Seq(t, c) => self.seq_get(cx, t, c, &V::C(CV::Int(1)), Raise::Module),
                 _ => {
                     let g = graph(s).ok_or("Head of a non-sequence")?;
                     if seq_graph(s).is_none() {
-                        self.check(cx, "false".into(), Kind::Error);
+                        self.check(cx, "false".into(), Kind::Error(Raise::Module));
                     }
                     // Head(<<>>) has no value to go on with, so it is an evaluation error,
                     // which stops the run only where it is reached
                     g.into_iter().next().map(|(_, v)| v).ok_or_else(|| {
-                        eval_error("Attempted to apply Head to the empty sequence".into())
+                        crate::cv::module_error(
+                            "Attempted to apply Head to the empty sequence".into(),
+                        )
                     })
                 }
             },
@@ -10139,7 +10162,7 @@ impl<'a> Gen<'a> {
                     // Tail(<<>>) is TLC's error
                     let len = self.seq_len(cx, t, c);
                     let ok = self.arith(cx, ">=", len, V::C(CV::Int(1)))?;
-                    self.check(cx, bv(&ok)?, Kind::Error);
+                    self.check(cx, bv(&ok)?, Kind::Error(Raise::Module));
                     Ok(self.seq_tail(cx, t, c))
                 }
                 _ => {
@@ -10147,7 +10170,7 @@ impl<'a> Gen<'a> {
                     // Tail(<<>>), or Tail of a function whose domain is not 1..n, is TLC's
                     // error where it is reached, so an unreached branch holding one still checks
                     if g.is_empty() || seq_graph(s).is_none() {
-                        self.check(cx, "false".into(), Kind::Error);
+                        self.check(cx, "false".into(), Kind::Error(Raise::Module));
                     }
                     Ok(norm(V::Tup(
                         g.into_iter().skip(1).map(|(_, v)| v).collect(),
@@ -10159,7 +10182,7 @@ impl<'a> Gen<'a> {
                 _ => {
                     let g = graph(s).ok_or("Append to a non-sequence")?;
                     if seq_graph(s).is_none() {
-                        self.check(cx, "false".into(), Kind::Error);
+                        self.check(cx, "false".into(), Kind::Error(Raise::Module));
                     }
                     let mut xs: Vec<V> = g.into_iter().map(|(_, v)| v).collect();
                     xs.push(x.clone());
@@ -10179,7 +10202,7 @@ impl<'a> Gen<'a> {
                 // TLC's SubSeq needs a sequence, is <<>> whenever m > k, and otherwise needs
                 // 1 <= m and k <= Len(s), each an error where it is reached
                 if !is_seq || (m <= k && (m < 1 || k > len)) {
-                    self.check(cx, "false".into(), Kind::Error);
+                    self.check(cx, "false".into(), Kind::Error(Raise::Module));
                 }
                 let (lo, hi) = (m.max(1), k.min(len));
                 Ok(V::C(CV::Tup(if lo <= hi {
@@ -10206,6 +10229,11 @@ impl<'a> Gen<'a> {
                 }
                 let (t, c) = self.as_packed(cx, s, &elem.unwrap_or(Ty::Bool))?;
                 self.seq_subseq(cx, &t, &c, m, k)
+            }
+            // FiniteSets' Cardinality of a non-set is the module's error
+            ("Cardinality", [V::H(h)]) => {
+                let n = self.h_call_raising(cx, "i64", "card", h, Raise::Module);
+                Ok(self.ti(cx, n, Some((0, i32::MAX as i64))))
             }
             ("Cardinality", [s]) => self.card(cx, s),
             ("AreConnectedIn", [m, k, g]) => self.are_connected(cx, m, k, g),
@@ -10370,13 +10398,13 @@ impl<'a> Gen<'a> {
                 match v {
                     V::C(CV::Bool(true)) => {
                         self.builtins.trap("TLCSet(\"exit\")");
-                        self.check(cx, "false".into(), Kind::Error);
+                        self.check(cx, "false".into(), Kind::Error(Raise::Core));
                     }
                     V::C(_) => {}
                     v => {
                         self.builtins.trap("TLCSet(\"exit\")");
                         let stop = bv(v)?;
-                        self.check(cx, format!("!({stop})"), Kind::Error);
+                        self.check(cx, format!("!({stop})"), Kind::Error(Raise::Core));
                     }
                 }
                 Ok(V::C(CV::Bool(true)))
@@ -10558,7 +10586,7 @@ impl<'a> Gen<'a> {
                     let hit = self.eq(cx, s, &V::C(x))?;
                     let ok = self.not(cx, hit)?;
                     let ok = bv(&ok)?;
-                    self.check(cx, ok, Kind::Error);
+                    self.check(cx, ok, Kind::Error(Raise::Core));
                 }
                 let mut all = Vec::new();
                 for x in &sets {
@@ -10854,7 +10882,7 @@ impl<'a> Gen<'a> {
             return Ok(V::C(fc.apply(kc)?));
         }
         if let V::Seq(t, c) = f {
-            return self.seq_get(cx, t, c, k);
+            return self.seq_get(cx, t, c, k, Raise::Core);
         }
         // r["f"] is r.f
         if let (V::Var(..), V::C(CV::Str(n))) = (f, k) {
@@ -10888,7 +10916,11 @@ impl<'a> Gen<'a> {
             }
             // a member it cannot apply to is an error TLC reports if the value is it
             if !bad.is_empty() {
-                self.check(cx, format!("!({})", members(c, &bad)), Kind::Error);
+                self.check(
+                    cx,
+                    format!("!({})", members(c, &bad)),
+                    Kind::Error(Raise::Core),
+                );
             }
             let mut acc = None;
             for (v, ix) in arms {
@@ -11065,7 +11097,7 @@ impl<'a> Gen<'a> {
         if let (V::I(_), Some(mut is)) = (k, ints) {
             is.sort();
             let (Some(&a), Some(&b)) = (is.first(), is.last()) else {
-                self.check(cx, "false".into(), Kind::Error);
+                self.check(cx, "false".into(), Kind::Error(Raise::Core));
                 return Ok(());
             };
             if b - a + 1 == is.len() as i64 {
@@ -11073,7 +11105,7 @@ impl<'a> Gen<'a> {
                 let hi = self.arith(cx, "<=", k.clone(), V::C(CV::Int(b)))?;
                 let ok = self.and(cx, lo, hi)?;
                 if !matches!(ok, V::C(CV::Bool(true))) {
-                    self.check(cx, bv(&ok)?, Kind::Error);
+                    self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
                 }
                 return Ok(());
             }
@@ -11094,7 +11126,7 @@ impl<'a> Gen<'a> {
                     .collect::<Vec<_>>()
                     .join(" && ")
             };
-            self.check(cx, test, Kind::Error);
+            self.check(cx, test, Kind::Error(Raise::Core));
             return Ok(());
         }
         match possible(self, k) {
@@ -11103,7 +11135,7 @@ impl<'a> Gen<'a> {
                     let hit = self.eq(cx, k, &V::C(p))?;
                     let ok = self.not(cx, hit)?;
                     if !matches!(ok, V::C(CV::Bool(true))) {
-                        self.check(cx, bv(&ok)?, Kind::Error);
+                        self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
                     }
                 }
             }
@@ -11114,7 +11146,7 @@ impl<'a> Gen<'a> {
                     inside = self.or(cx, inside, hit)?;
                 }
                 if !matches!(inside, V::C(CV::Bool(true))) {
-                    self.check(cx, bv(&inside)?, Kind::Error);
+                    self.check(cx, bv(&inside)?, Kind::Error(Raise::Core));
                 }
             }
         }
@@ -11148,7 +11180,7 @@ impl<'a> Gen<'a> {
                 // a record without the field is TLC's error where it is read
                 let has = self.has_field(cx, &V::E(u.clone(), c.clone()), f)?;
                 if !matches!(has, V::C(CV::Bool(true))) {
-                    self.check(cx, bv(&has)?, Kind::Error);
+                    self.check(cx, bv(&has)?, Kind::Error(Raise::Core));
                 }
                 Ok(x)
             }
@@ -11187,7 +11219,7 @@ impl<'a> Gen<'a> {
             let kind = if k == Top::Model(None) {
                 overflow(Why::Value, "sequence", "integer keys")
             } else {
-                Kind::Error
+                Kind::Error(Raise::Core)
             };
             let len = self.seq_len(cx, t, c);
             let empty = self.eq(cx, &len, &V::C(CV::Int(0)))?;
@@ -11223,7 +11255,7 @@ impl<'a> Gen<'a> {
             Ok(raw) => raw,
             Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
                 let ok = self.not(cx, inside)?;
-                self.check(cx, bv(&ok)?, Kind::Error);
+                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
                 return Ok(V::Seq(t.clone(), c.to_string()));
             }
             Err(m) => return Err(m),
@@ -11649,7 +11681,11 @@ impl<'a> Gen<'a> {
             None,
         );
         let gi = iv(&g)?;
-        self.check(cx, format!("{gi} != 0 && {gi} <= 2147483647"), Kind::Error);
+        self.check(
+            cx,
+            format!("{gi} != 0 && {gi} <= 2147483647"),
+            Kind::Error(Raise::Core),
+        );
         // dividing by a positive gcd moves a field toward zero and keeps its sign
         let shrink = |v: &V| self.irange(v).map(|(lo, hi)| (lo.min(0), hi.max(0)));
         let (nr, dr) = (shrink(&n), shrink(&d));
@@ -12024,7 +12060,7 @@ impl<'a> Gen<'a> {
             let hit = self.eq(cx, &v, &V::C(x.clone()))?;
             let ok = self.not(cx, hit)?;
             let ok = bv(&ok)?;
-            self.check(cx, ok, Kind::Error);
+            self.check(cx, ok, Kind::Error(Raise::Core));
         }
         for x in shaped {
             if x.graph().unwrap().iter().map(|(k, _)| k).ne(keys.iter()) {
@@ -12071,7 +12107,7 @@ impl<'a> Gen<'a> {
             let hit = format!("{c} == {i}");
             let one = Self::under(cx, &hit, true, |cx| {
                 if x.graph().is_none() {
-                    self.check(cx, "false".into(), Kind::Error);
+                    self.check(cx, "false".into(), Kind::Error(Raise::Core));
                     return Ok(None);
                 }
                 match self.except_at(cx, env, V::C(x.clone()), keys, e) {
@@ -12079,7 +12115,7 @@ impl<'a> Gen<'a> {
                     // TLC's own error on this member, such as `@ + 1` on a Boolean field, is
                     // raised where it is the one held, which may be nowhere the EXCEPT is
                     Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
-                        self.check(cx, "false".into(), Kind::Error);
+                        self.check(cx, "false".into(), Kind::Error(Raise::Core));
                         Ok(None)
                     }
                     Err(m) => Err(m),
@@ -12153,7 +12189,7 @@ impl<'a> Gen<'a> {
                 self.key_stops(cx, key, |t| t != Top::Str)?;
                 for (i, sh) in u.list.iter().enumerate() {
                     if crate::ty::is_atom_shape(sh) {
-                        self.check(cx, format!("{c} != {i}"), Kind::Error);
+                        self.check(cx, format!("{c} != {i}"), Kind::Error(Raise::Core));
                     }
                 }
                 let names = possible(self, key)
@@ -12174,7 +12210,7 @@ impl<'a> Gen<'a> {
             // TLC's error
             for (i, sh) in u.list.iter().enumerate() {
                 if crate::ty::is_atom_shape(sh) {
-                    self.check(cx, format!("{c} != {i}"), Kind::Error);
+                    self.check(cx, format!("{c} != {i}"), Kind::Error(Raise::Core));
                 }
             }
             let Some(i) = fs.iter().position(|(n, _)| n == f) else {
@@ -12207,7 +12243,7 @@ impl<'a> Gen<'a> {
         if let V::E(u, _) = &v
             && !u.list.iter().any(|x| x.graph().is_some())
         {
-            self.check(cx, "false".into(), Kind::Error);
+            self.check(cx, "false".into(), Kind::Error(Raise::Core));
             return Ok(v);
         }
         let v = if let V::E(u, c) = &v {
@@ -12229,7 +12265,7 @@ impl<'a> Gen<'a> {
             // a value that is no function, such as an integer the path reaches in one of the
             // values a variable may hold, is TLC's error wherever the EXCEPT is reached
             if matches!(v, V::C(_) | V::I(_) | V::B(_)) {
-                self.check(cx, "false".into(), Kind::Error);
+                self.check(cx, "false".into(), Kind::Error(Raise::Core));
                 return Ok(v);
             }
             return Err(format!("EXCEPT on a non-function {v:?}"));
@@ -12286,7 +12322,7 @@ impl<'a> Gen<'a> {
                     Ok(upd) => self.select(cx, hit, upd, old),
                     Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
                         let ok = self.not(cx, hit.clone())?;
-                        self.check(cx, bv(&ok)?, Kind::Error);
+                        self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
                         Ok(old)
                     }
                     Err(m) => Err(m),
@@ -12300,7 +12336,7 @@ impl<'a> Gen<'a> {
     fn key_stops(&self, cx: &mut Cx, key: &V, stops: impl Fn(Top) -> bool) -> R<()> {
         if let Some(t) = top(key) {
             if stops(t) {
-                self.check(cx, "false".into(), Kind::Error);
+                self.check(cx, "false".into(), Kind::Error(Raise::Core));
             }
             return Ok(());
         }
@@ -12315,7 +12351,7 @@ impl<'a> Gen<'a> {
         }
         let ok = self.not(cx, hit)?;
         if !matches!(ok, V::C(CV::Bool(true))) {
-            self.check(cx, bv(&ok)?, Kind::Error);
+            self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
         }
         Ok(())
     }
@@ -12452,7 +12488,7 @@ impl<'a> Gen<'a> {
                     if let Some(rec) = self.is_record(cx, &v)
                         && !matches!(rec, C(CV::Bool(true)))
                     {
-                        self.check(cx, bv(&rec)?, Kind::Error);
+                        self.check(cx, bv(&rec)?, Kind::Error(Raise::Core));
                     }
                     V::E(u.clone(), c.clone())
                 }
@@ -12639,7 +12675,7 @@ impl<'a> Gen<'a> {
                     }
                     None => {
                         let ok = self.not(cx, none_before.clone())?;
-                        self.check(cx, bv(&ok)?, Kind::Error);
+                        self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
                         None
                     }
                 };
@@ -12829,7 +12865,7 @@ impl<'a> Gen<'a> {
                 if !done {
                     let oks = cands.iter().map(|(ok, _)| ok.clone()).collect();
                     let some = self.any(cx, oks)?;
-                    self.check(cx, bv(&some)?, Kind::Error);
+                    self.check(cx, bv(&some)?, Kind::Error(Raise::Core));
                 }
                 let mut acc: Option<V> = None;
                 for (ok, x) in cands.into_iter().rev() {
@@ -13212,7 +13248,7 @@ impl<'a> Gen<'a> {
         match (v, &inside) {
             (Some(v), V::C(CV::Bool(true))) => Ok(Some(v)),
             (Some(v), V::B(c)) => {
-                self.check(cx, c.clone(), Kind::Error);
+                self.check(cx, c.clone(), Kind::Error(Raise::Core));
                 Ok(Some(v))
             }
             _ => Err(crate::cv::eval_error(format!(
@@ -13307,7 +13343,7 @@ impl<'a> Gen<'a> {
         match &inside {
             V::C(CV::Bool(true)) => {}
             V::C(_) => return Err(outside()),
-            c => self.check(cx, bv(c)?, Kind::Error),
+            c => self.check(cx, bv(c)?, Kind::Error(Raise::Core)),
         }
         let mut acc: Option<V> = None;
         for (g, v) in picked.into_iter().rev() {
@@ -13438,7 +13474,7 @@ impl<'a> Gen<'a> {
         }
         let all = bv(&self.and(out, gd.clone(), open.clone())?)?;
         if b.failed.is_some() {
-            oks.push((format!("!({all}) || (false)"), Kind::Error));
+            oks.push((format!("!({all}) || (false)"), Kind::Error(Raise::Core)));
         }
         for (ok, k) in &b.checks {
             if matches!(k, Kind::Overflow(_)) && ok != "true" {
@@ -13578,7 +13614,7 @@ impl<'a> Gen<'a> {
                 // TLC's error where the element is reached, and the test stops there
                 Err(m) if m.starts_with(crate::cv::EVAL_ERROR) && matches!(reach, V::B(_)) => {
                     let ok = self.not(cx, reach)?;
-                    self.check(cx, bv(&ok)?, Kind::Error);
+                    self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
                     V::C(CV::Bool(false))
                 }
                 Err(m) => return Err(m),
@@ -13982,13 +14018,24 @@ impl<'a> Gen<'a> {
     fn concat(&self, cx: &mut Cx, x: V, y: V) -> R<V> {
         if Self::any_h(&x, &y) {
             let (a, b) = (self.lift(cx, &x)?, self.lift(cx, &y)?);
-            return Ok(V::H(self.h_call(cx, "u32", "concat", &format!("{a}, {b}"))));
+            return Ok(V::H(self.h_call_raising(
+                cx,
+                "u32",
+                "concat",
+                &format!("{a}, {b}"),
+                Raise::Module,
+            )));
         }
         if let V::E(u, c) = &x {
-            return self.per_member(cx, u, c, |g, cx, m| g.concat(cx, V::C(m), y.clone()));
+            // Sequences' \o raises its argument errors as the module's
+            return self.per_member(cx, u, c, Raise::Module, |g, cx, m| {
+                g.concat(cx, V::C(m), y.clone())
+            });
         }
         if let V::E(u, c) = &y {
-            return self.per_member(cx, u, c, |g, cx, m| g.concat(cx, x.clone(), V::C(m)));
+            return self.per_member(cx, u, c, Raise::Module, |g, cx, m| {
+                g.concat(cx, x.clone(), V::C(m))
+            });
         }
         if matches!(x, V::Map { .. }) || matches!(y, V::Map { .. }) {
             return Err("\\o of a function whose domain varies".into());
@@ -14006,7 +14053,7 @@ impl<'a> Gen<'a> {
         }
         // a record or a function on another domain is no sequence: TLC's error
         let (Some(g), Some(h)) = (seq_graph(&x), seq_graph(&y)) else {
-            return Err(crate::cv::eval_error(format!("\\o of {x:?} and {y:?}")));
+            return Err(crate::cv::module_error(format!("\\o of {x:?} and {y:?}")));
         };
         Ok(norm(V::Tup(
             g.into_iter().chain(h).map(|(_, v)| v).collect(),
@@ -14014,12 +14061,14 @@ impl<'a> Gen<'a> {
     }
 
     /// `f` of each member of the value `c` holds one of in `u`, chosen by which member it is;
-    /// each member's checks hold only when the value is that member
+    /// each member's checks hold only when the value is that member, and a member `f` cannot
+    /// be evaluated on is the error `raise` says, the class of the operator `f` applies
     fn per_member(
         &self,
         cx: &mut Cx,
         u: &Univ,
         c: &str,
+        raise: Raise,
         mut f: impl FnMut(&Self, &mut Cx, CV) -> R<V>,
     ) -> R<V> {
         let mut acc: Option<V> = None;
@@ -14031,7 +14080,7 @@ impl<'a> Gen<'a> {
             // a member TLC could not evaluate f on is its error, when the value is that member
             let v = match v {
                 Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
-                    self.check(cx, format!("{c} != {i}"), Kind::Error);
+                    self.check(cx, format!("{c} != {i}"), Kind::Error(raise));
                     continue;
                 }
                 v => v?,

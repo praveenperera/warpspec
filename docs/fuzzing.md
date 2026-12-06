@@ -56,9 +56,9 @@ The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, beca
 | invariant or `[]P` property violated | 12 | `counterexample` |
 | temporal, initial-state or action property violated | 13 | `counterexample` |
 | a false `Assert` in an action or a `[][A]_v` property | 14 | `fail` |
-| an action whose evaluation failed (`next_evaluation`), or an error evaluating Init | 75 | `fail` |
+| an action whose evaluation failed (`next_evaluation`), or an error evaluating Init | 75, or 255 for a standard module's error such as `\div` by zero | `fail` |
 | an invariant whose evaluation failed | 76, or 75 on an initial state | `fail` (spec_eval) |
-| another error evaluating a `[][A]_v` property | 255 | `fail` |
+| another error evaluating a `[][A]_v` property | 75, or 255 for a standard module's error | `fail` |
 | `view_evaluation`: the cfg's VIEW failed to evaluate on an initial state | 75 | `fail` |
 | `init_evaluation`: computing the initial states, or a constant-level INVARIANT or PROPERTY, raised an error TLC raises too | 75 | `fail` |
 | a spec SANY rejects, or a cfg TLC rejects (`error.kind` `spec` or `config`) | 150 or 151 | `fail` |

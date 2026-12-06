@@ -31,7 +31,7 @@ pub fn apply(run: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) -> Resu
             EvalError::EncodingOverflow(OverflowSite::Next { action, .. })
             | EvalError::Next {
                 action,
-                raised: Raised::Error,
+                raised: Raised::Error | Raised::Module,
             },
         ) => Site::Next {
             action: action.clone(),

@@ -38,7 +38,10 @@
 //! PROPERTY when that comes before every invariant failure; an older table loads with neither.
 //! Its `overflow_fault` code carries `FAULT_GENERATED` for a CONSTRAINT's or ACTION_CONSTRAINT's
 //! error, raised on a successor TLC generated and counts, and `FAULT_SHOWN` where the pruned
-//! table decodes that successor, which a model with no pruned checks then gives too
+//! table decodes that successor, which a model with no pruned checks then gives too. Its
+//! `overflow_fault` and `action_fault` codes carry `FAULT_MODULE` beside an evaluation error a
+//! standard module's operator raised, such as `\div` by zero, which TLC exits 255 on; an older
+//! model never sets it, and its errors are its core evaluator's
 //!
 //! A state is `words` 64-bit words. The drivers keep states in fixed-size arrays, so a model of
 //! `words` words runs as `DynamicSpec<W>` for the smallest width in `WIDTHS` that holds it, with
@@ -2237,7 +2240,7 @@ mod tests {
         };
         let want = run(&args(Some(P::meta().name), false));
         // the division by zero is an error TLC raises too, site 0
-        assert_eq!(want.json["violation"], json!({"kind": "evaluation error", "name": "Div", "site": 0}));
+        assert_eq!(want.json["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0}));
         unsafe { install(Bridge::<P>::vtable(true), None, P::meta().code) }.unwrap();
         let named = run(&args(None, true));
         assert_eq!(named.json["violation"], want.json["violation"]);
@@ -2252,7 +2255,7 @@ mod tests {
             install(vt, None, P::meta().code).unwrap();
         }
         let old = run(&args(None, true));
-        assert_eq!(old.json["violation"], json!({"kind": "evaluation error", "name": "Div"}));
+        assert_eq!(old.json["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module"}));
         assert_eq!(old.text, want.text);
         let unnamed = |edit: &dyn Fn(&mut ModelVTable)| {
             let vt = Bridge::<P>::vtable(true).cast_mut();
