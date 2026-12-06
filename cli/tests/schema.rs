@@ -357,6 +357,44 @@ fn every_kind_of_report_matches_the_schema() {
     assert_eq!(too_big["error"]["kind"], "number_too_big");
     assert_eq!(too_big["error"]["site"], "spec");
 
+    // what TLC refuses in the cfg's INVARIANTs and PROPERTYs before it computes a state
+    let tlc = "cli/tests/specs/tlc";
+    let level = check(
+        &v,
+        &[
+            &format!("{tlc}/InvalidInvariant.tla"),
+            &format!("{tlc}/InvalidInvariant.cfg"),
+            "--cpu",
+        ],
+        76,
+        "error",
+    );
+    assert_eq!(level["error"]["kind"], "invariant_level");
+    assert_eq!(level["error"]["invariant"], "Primed");
+    let tautology = check(
+        &v,
+        &[
+            &format!("{tlc}/Tautology.tla"),
+            &format!("{tlc}/Tautology.cfg"),
+            "--cpu",
+        ],
+        77,
+        "error",
+    );
+    assert_eq!(tautology["error"]["kind"], "tautology");
+    let temporal = check(
+        &v,
+        &[
+            &format!("{tlc}/Tautology.tla"),
+            &format!("{tlc}/TautologyFailing.cfg"),
+            "--cpu",
+        ],
+        255,
+        "error",
+    );
+    assert_eq!(temporal["error"]["kind"], "temporal_evaluation");
+    assert_eq!(temporal["error"]["property"], "Failing");
+
     let built = check(
         &v,
         &[

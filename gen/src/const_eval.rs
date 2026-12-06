@@ -84,6 +84,10 @@ pub enum FrameKind {
     /// A POSTCONDITION, evaluated once after the run with constant control, where
     /// `TLCGet`'s counters and `CounterExample` read the finished run
     Postcondition,
+    /// The constant parts of the temporal formulas TLC evaluates once as it builds the
+    /// liveness tableau, before the ASSUMEs, whose prints stand whether or not it then
+    /// refuses a formula (`Liveness.astToLive`)
+    Tableau,
 }
 
 /// TLCExt's `Trace` at one state: `states[span]`, the behavior from its initial state up to
@@ -114,6 +118,7 @@ pub struct Finished {
 }
 
 /// One evaluation that TLC performs once when its value is constant
+#[derive(Clone)]
 struct Frame {
     kind: FrameKind,
     /// The generator state of the enclosing frame, restored when this one ends
@@ -401,6 +406,9 @@ pub struct Builtins {
     /// Whether the definitions TLC computes before the ASSUMEs are being evaluated, where a
     /// file write happens as in an ASSUME
     startup: Cell<bool>,
+    /// Whether a definition the cfg substitutes for a constant is being evaluated as TLC
+    /// computes it while it reads the spec, before its checker exists
+    substituting: Cell<bool>,
     /// Whether a builtin failed the way TLC's Java fails, since the last `take_failed`
     failed: Cell<bool>,
     /// Memoized definitions whose value came from a draw, with the operator that drew
@@ -434,6 +442,23 @@ pub struct Builtins {
     java_records: RefCell<Vec<(CV, Vec<String>)>>,
     /// The order TLC prints the members of sets, records and functions in
     order: TlcOrder,
+}
+
+/// The effect state `Builtins::speculate` restores after a probe
+struct Saved {
+    rng: u64,
+    frames: Vec<Frame>,
+    registers: BTreeMap<CV, CV>,
+    io: Io,
+    notes: Vec<String>,
+    failed: bool,
+    drawn: BTreeMap<String, &'static str>,
+    fresh: u64,
+    via: BTreeMap<String, &'static str>,
+    runs: BTreeMap<String, usize>,
+    last_run: Option<LastRun>,
+    made_models: BTreeSet<String>,
+    java_records: Vec<(CV, Vec<String>)>,
 }
 
 /// A process a round started, after which a file holds what the disk held then plus the
@@ -657,6 +682,12 @@ impl Builtins {
         self.startup.set(on);
     }
 
+    /// Marks the evaluation of a definition the cfg substitutes for a constant, which TLC
+    /// computes while it reads the spec, before its checker exists
+    pub fn set_substituting(&self, on: bool) {
+        self.substituting.set(on);
+    }
+
     /// Whether a file write or `TLCSet("exit")` happens here, as TLC performs it once: in an
     /// ASSUME, or in a definition TLC computes before the ASSUMEs
     pub fn performs_effects(&self) -> bool {
@@ -754,6 +785,43 @@ impl Builtins {
         let k = self.fresh.get();
         self.fresh.set(k + 1);
         format!("{c} <- {def} #{k}")
+    }
+
+    /// Runs `f` as a probe whose effects TLC never sees: what it prints, sets, writes,
+    /// draws or notes is undone when it returns, so a caller that probes an expression and
+    /// then evaluates it for real performs each effect once
+    pub fn speculate<T>(&self, f: impl FnOnce() -> T) -> T {
+        let saved = Saved {
+            rng: self.rng.get(),
+            frames: self.frames.borrow().clone(),
+            registers: self.registers.borrow().clone(),
+            io: self.io.borrow().clone(),
+            notes: self.notes.borrow().clone(),
+            failed: self.failed.get(),
+            drawn: self.drawn.borrow().clone(),
+            fresh: self.fresh.get(),
+            via: self.via.borrow().clone(),
+            runs: self.runs.borrow().clone(),
+            last_run: self.last_run.get(),
+            made_models: self.made_models.borrow().clone(),
+            java_records: self.java_records.borrow().clone(),
+        };
+        let r = f();
+        self.rng.set(saved.rng);
+        *self.frames.borrow_mut() = saved.frames;
+        *self.registers.borrow_mut() = saved.registers;
+        *self.io.borrow_mut() = saved.io;
+        *self.notes.borrow_mut() = saved.notes;
+        self.failed.set(saved.failed);
+        *self.drawn.borrow_mut() = saved.drawn;
+        self.fresh.set(saved.fresh);
+        *self.via.borrow_mut() = saved.via;
+        *self.runs.borrow_mut() = saved.runs;
+        self.last_run.set(saved.last_run);
+        *self.made_models.borrow_mut() = saved.made_models;
+        *self.java_records.borrow_mut() = saved.java_records;
+        // `uncached` only grows, so a value cached across the probe is still never reused
+        r
     }
 
     fn note(&self, n: String) {
@@ -989,6 +1057,9 @@ impl Builtins {
         if self.in_post() {
             return self.post_get(k);
         }
+        if self.substituting.get() && !self.in_assume() {
+            return self.parse_time_get(k);
+        }
         match k {
             CV::Int(i) if *i >= 0 => {
                 if !self.in_assume() {
@@ -1027,7 +1098,29 @@ impl Builtins {
                     })
                 }
                 _ if s.starts_with("-D") => self.config.jvm.get(s),
+                "action" if self.in_assume() => Ok(unnamed_action()),
                 _ => Err(format!("TLCGet(\"{s}\") is not supported")),
+            },
+            _ => Err(eval_error(format!("TLCGet of {k}"))),
+        }
+    }
+
+    /// `TLCGet(k)` where TLC evaluates it while it reads the spec: with no checker yet, a
+    /// counter of the search, the run's config, its statistics and every register are
+    /// undefined (`TLCGetSet.TLCGetEval`), while the level and the duration are not
+    fn parse_time_get(&self, k: &CV) -> R<CV> {
+        let undefined = |k: &str| Err(eval_error(format!("TLCGet({k}) was undefined.")));
+        match k {
+            CV::Int(i) if *i >= 0 => undefined(&i.to_string()),
+            CV::Str(s) => match s.as_str() {
+                "level" | "duration" => Ok(CV::Int(0)),
+                _ if s.starts_with("-D") => Ok(CV::Str(s.clone())),
+                "action" => Ok(unnamed_action()),
+                // TLC answers it before its checker exists, with its build, which warpspec
+                // does not know
+                "revision" => Err(format!("TLCGet(\"{s}\") is not supported")),
+                // a counter, the run's records, a register or a key TLC does not know
+                _ => undefined(s),
             },
             _ => Err(eval_error(format!("TLCGet of {k}"))),
         }
@@ -2920,6 +3013,20 @@ pub fn permutations(s: &CV) -> R<CV> {
     ))
 }
 
+/// `TLCGet("action")` outside any action, as at startup and in the ASSUMEs: TLC's record for
+/// an action it does not know (`Action.UNKNOWN`)
+fn unnamed_action() -> CV {
+    let location = ["beginLine", "beginColumn", "endLine", "endColumn"]
+        .into_iter()
+        .map(|f| (f.to_string(), CV::Int(0)))
+        .chain([("module".to_string(), CV::Str("--TLA+ BUILTINS--".into()))])
+        .collect();
+    CV::rec(vec![
+        ("name".into(), CV::Str("UnnamedAction".into())),
+        ("location".into(), CV::rec(location)),
+    ])
+}
+
 /// The most elements a set may have for `Permutations` of it to be listed (8! = 40,320)
 pub const LISTED_PERMUTATIONS: usize = 8;
 
@@ -3649,7 +3756,7 @@ mod tests {
                 .tlc("RandomElement", std::slice::from_ref(&set))
                 .unwrap()
                 .unwrap();
-            assert!(v.member(&set).unwrap());
+            assert!(v.member(&set, &crate::stage::TlcOrder::default()).unwrap());
             b.leave(true, "ASSUME").unwrap();
             v
         };
@@ -3749,11 +3856,19 @@ mod tests {
         let id = CV::Tup((1..=9).map(CV::Int).collect());
         let mut swapped: Vec<CV> = (1..=9).map(CV::Int).collect();
         swapped.swap(0, 8);
-        assert!(id.member(&p).unwrap());
-        assert!(CV::Tup(swapped).member(&p).unwrap());
+        assert!(id.member(&p, &crate::stage::TlcOrder::default()).unwrap());
+        assert!(
+            CV::Tup(swapped)
+                .member(&p, &crate::stage::TlcOrder::default())
+                .unwrap()
+        );
         let mut dup: Vec<CV> = (1..=9).map(CV::Int).collect();
         dup[0] = CV::Int(2);
-        assert!(!CV::Tup(dup).member(&p).unwrap());
+        assert!(
+            !CV::Tup(dup)
+                .member(&p, &crate::stage::TlcOrder::default())
+                .unwrap()
+        );
         assert_eq!(
             permutations(&CV::set(vec![CV::Int(1), CV::Int(2)]))
                 .unwrap()

@@ -280,9 +280,10 @@ impl<'c> Members<'c> {
         }
     }
 
-    /// TLC's `x \in s`, as `cv_tlc_mem` gives it
+    /// TLC's `x \in s`, as `cv_tlc_mem` gives it, refused where a constant `<<>>` it reads
+    /// may stand for empty functions TLC answers apart (`in_forms`)
     pub(crate) fn test(&self, x: &CV, ord: &TlcOrder) -> R<Option<bool>> {
-        match self.s {
+        crate::cv::in_forms(|| match self.s {
             CV::Set(xs) => {
                 let shape = || {
                     self.shape
@@ -293,7 +294,7 @@ impl<'c> Members<'c> {
                 listed_mem(x, xs, shape, self.search, ord)
             }
             s => cv_tlc_mem(x, s, ord),
-        }
+        })
     }
 }
 
@@ -301,11 +302,11 @@ impl<'c> Members<'c> {
 /// depends on the order it searches a listed set in, and an evaluation error where TLC
 /// stops whatever the order
 pub(crate) fn cv_tlc_mem(x: &CV, s: &CV, ord: &TlcOrder) -> R<Option<bool>> {
-    match s {
+    crate::cv::in_forms(|| match s {
         CV::Set(xs) => listed_mem(x, xs, || None, Search::Either, ord),
         CV::Sym(sym) => sym_mem(x, s, sym, ord),
-        _ => x.member(s).map(Some),
-    }
+        _ => x.member(s, ord).map(Some),
+    })
 }
 
 /// Each `(v, s)` in order, stopping at the first `v` outside its `s`, as TLC tests the
@@ -379,6 +380,10 @@ pub(crate) fn int_keyed(x: &CV) -> bool {
 /// normalizes a listed `x` first, stopping on two incomparable elements whatever `b` holds,
 /// then tests each element in its normalized order up to the first outside `b`
 pub(crate) fn cv_subset_in(x: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
+    crate::cv::in_forms(|| cv_subset_in_as(x, b, ord))
+}
+
+fn cv_subset_in_as(x: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
     let xs = x.elems()?;
     if matches!(x, CV::Set(_)) && sort_stops(&xs, ord) {
         return Err(eval_error(format!(
@@ -489,6 +494,16 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
             )))
         }
     };
+    // `<<>>` may stand for an empty function whose form decides `toTuple()` and `toRcd()`,
+    // which `CV::member` reads (`in_forms`); it has no members, so no order to follow
+    if matches!(x, CV::Tup(xs) if xs.is_empty())
+        && matches!(
+            sym,
+            Sym::Seq(_) | Sym::Product(_) | Sym::RecSet(_) | Sym::FuncSet(..)
+        )
+    {
+        return x.member(s, ord).map(Some);
+    }
     match sym {
         Sym::Seq(e) => match tuple_items(x) {
             Some(items) => all_in_set(&items, e, ord),
@@ -550,14 +565,14 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
         // TLC tests these for an integer or a string, and stops on any other value but an
         // untyped model value
         Sym::Nat | Sym::Int => match x {
-            CV::Int(_) => x.member(s).map(Some),
+            CV::Int(_) => x.member(s, ord).map(Some),
             _ => shapeless("value"),
         },
         Sym::Str => match x {
             CV::Str(_) => Ok(Some(true)),
             _ => shapeless("value"),
         },
-        Sym::Perms(_) | Sym::Any => x.member(s).map(Some),
+        Sym::Perms(_) | Sym::Any => x.member(s, ord).map(Some),
     }
 }
 
@@ -628,7 +643,7 @@ impl<'a> Gen<'a> {
     /// depends on its order
     pub(crate) fn cv_mem_in(&self, cx: &mut Cx, x: &CV, m: &Members) -> R<bool> {
         if !self.raising() {
-            return x.member(m.s);
+            return x.holds_in(m.s, &self.order);
         }
         match m.test(x, &self.order)? {
             Some(b) => Ok(b),
@@ -638,7 +653,7 @@ impl<'a> Gen<'a> {
                     "false".into(),
                     overflow(Why::Value, "\\in", "a set TLC may search in either order"),
                 );
-                x.member(m.s)
+                x.holds_in(m.s, &self.order)
             }
         }
     }
@@ -1190,7 +1205,7 @@ impl<'a> Gen<'a> {
             let r = if self.raising() {
                 m.test(v, &self.order)
             } else {
-                v.member(s).map(Some)
+                v.holds_in(s, &self.order).map(Some)
             };
             match r {
                 Ok(Some(true)) => inside.push(v.clone()),

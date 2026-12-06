@@ -14,10 +14,75 @@
 //! value, so each assignment becomes a test of `t`. `WF_v(A)` and `SF_v(A)` each take the state
 //! atom `ENABLED <<A>>_v` and the step atom `<<A>>_v`
 
-use crate::cv::{CV, R};
+use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup, witness_groups};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use warpspec_syntax::lower::Ast;
+
+/// Why TLC fails to build the liveness tableau of a temporal formula, each with TLC's own
+/// message (`Liveness.astToLive`), which the CLI reads back to give TLC's message code
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableauError {
+    /// A constant part that is no Boolean (`EC.TLC_EXPECTED_VALUE`), with the expression as
+    /// SANY prints it: a numeral's image, else its source location (`line a, col b to line c,
+    /// col d of module M`), falling back to TLC's value where no source span is known
+    NotBoolean(String),
+    /// `<><<A>>_v` under no `[]` (`EC.TLC_LIVE_WRONG_FORMULA_FORMAT`)
+    ActionForm,
+    /// `x \div 0` in a constant part (`EC.TLC_MODULE_DIVISION_BY_ZERO`), which TLC frames
+    /// inside the EvalException it reports as its general error
+    DivisionByZero,
+    /// Any other error evaluating a constant part, as the generator words it, which TLC
+    /// reports as an EvalException
+    Eval(String),
+}
+
+impl TableauError {
+    /// TLC's words for `NotBoolean`, before the expression
+    pub const NOT_BOOLEAN: &str = "TLC expected a boolean value, but did not find one. ";
+    /// TLC's words for `ActionForm`
+    pub const ACTION_FORM: &str =
+        "Temporal formulas containing actions must be of forms <>[]A or []<>A.";
+    /// TLC's words for `DivisionByZero`
+    pub const DIVISION_BY_ZERO: &str = "The second argument of \\div is 0.";
+
+    /// The error of a constant part that is the value `v`, no Boolean, written as `a`
+    fn not_boolean(g: &Gen<'_>, a: &Ast, v: &CV) -> Self {
+        Self::NotBoolean(match a {
+            Ast::Num(n) => n.to_string(),
+            _ => g.expr_loc(a).unwrap_or_else(|| v.to_string()),
+        })
+    }
+}
+
+/// An evaluation error the generator raised, as TLC reports it building the tableau
+impl From<String> for TableauError {
+    fn from(m: String) -> Self {
+        let div = m
+            .strip_prefix(EVAL_ERROR)
+            .and_then(|r| r.strip_prefix(crate::stage::INT_UNDEFINED))
+            .is_some_and(|r| r.ends_with(" \\div 0"));
+        if div {
+            Self::DivisionByZero
+        } else {
+            Self::Eval(m)
+        }
+    }
+}
+
+impl std::fmt::Display for TableauError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotBoolean(e) => write!(f, "{}{e}", Self::NOT_BOOLEAN),
+            Self::ActionForm => f.write_str(Self::ACTION_FORM),
+            Self::DivisionByZero => f.write_str(Self::DIVISION_BY_ZERO),
+            Self::Eval(m) => f.write_str(m),
+        }
+    }
+}
+
+/// What building the tableau gives, or TLC's error doing so
+type TR<T> = Result<T, TableauError>;
 
 /// A temporal formula in negation normal form over the model's atoms
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -402,6 +467,18 @@ pub struct Fair {
     pub step: usize,
 }
 
+/// A conjunct of a PROPERTY TLC refuses as it reads the cfg
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// A zero-argument name, or the Boolean, whose value is FALSE ("The spec is trivially
+    /// false because D is false")
+    False(String),
+    /// A zero-argument name whose value is no Boolean, with that value
+    Equals(String, String),
+    /// A bounded `\A` over no values, which TLC refuses as a tautology
+    EmptyForall,
+}
+
 /// The cfg's PROPERTIES split into their kinds, and the SPECIFICATION's fairness, before the
 /// state layout exists
 #[derive(Default)]
@@ -416,6 +493,17 @@ pub struct Live<'a> {
     pub actions: Vec<(String, usize)>,
     /// temporal conjuncts: the property's name and the formula
     pub temporal: Vec<(String, Tf)>,
+    /// How many temporal conjuncts TLC builds its tableau for, and how many of them it
+    /// simplifies to TRUE ([`Live::tlc_live`])
+    pub tlc_temporal: usize,
+    pub tlc_true: usize,
+    /// A PROPERTY TLC refuses as a tautology as it reads the cfg: a `\A` over an empty domain
+    pub empty_forall: bool,
+    /// The first PROPERTY whose tableau TLC fails to build, as a constant part of it fails to
+    /// evaluate or is no Boolean, with TLC's error (its exit 255)
+    pub tlc_error: Option<(String, TableauError)>,
+    /// Only finds what TLC makes of the PROPERTYs as it builds the tableau, translating none
+    pub classify: bool,
     /// the SPECIFICATION's fairness conjuncts, lowered only when a temporal conjunct needs them
     pub fair_src: Vec<&'a Ast>,
     /// SPECIFICATION conjuncts that constrain behaviors as fairness does but are not WF or SF,
@@ -800,6 +888,8 @@ impl<'a> Live<'a> {
                 },
                 Ast::Temporal(..) | Ast::BoxAction(..) => Level::Temporal,
                 Ast::Prime(_) | Ast::Unchanged(_) => kids(seen).max(Level::Action),
+                // SANY levels a LET as its body, reaching only the definitions it calls
+                Ast::Let(defs, body) => walk(g, body, &g.bind_let(env, defs), seen),
                 Ast::Ident(n) | Ast::Apply(n, _) => {
                     let body: Option<(&'a Ast, Env<'a>)> = match lookup(env, n) {
                         Some(Bind::Lazy(b, e)) | Some(Bind::Op(_, _, b, e)) => {
@@ -873,7 +963,137 @@ impl<'a> Live<'a> {
 
     /// Adds PROPERTY `name`'s formula `a`, split into its conjuncts' kinds
     pub fn property(&mut self, g: &Gen<'a>, name: &str, a: &'a Ast, env: &Env<'a>) -> R<()> {
-        self.conjunct(g, name, name, a, env, true)
+        // the tableau is built only for PROPERTYs whose `\A`s TLC found nonempty as it read
+        // the cfg (`check_empty_forall`), and computing their domains again would print twice
+        if !self.classify && Self::empty_forall(g, a, env) {
+            self.empty_forall = true;
+            return Ok(());
+        }
+        self.conjunct(g, name, name, a, env)
+    }
+
+    /// Whether TLC finds a `\A` over no values as it splits a PROPERTY into what it checks,
+    /// through its conjuncts, the bounded `\A`s it unrolls and the definitions it calls, at
+    /// any level, which it refuses as a tautology (`SpecProcessor.processConfigProps`)
+    pub fn empty_forall(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> bool {
+        Self::empty_forall_in(g, a, env, 0)
+    }
+
+    fn empty_forall_in(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, depth: usize) -> bool {
+        // TLC does not unroll a recursive operator here
+        if depth > 256 {
+            return false;
+        }
+        match a {
+            Ast::And(xs) => xs
+                .iter()
+                .any(|x| Self::empty_forall_in(g, x, env, depth + 1)),
+            Ast::Quant(true, bounds, body) => match Self::instances(g, env, bounds) {
+                Ok(all) => {
+                    all.is_empty()
+                        || all
+                            .iter()
+                            .any(|e| Self::empty_forall_in(g, body, e, depth + 1))
+                }
+                Err(_) => false,
+            },
+            Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => match Self::unfold(g, a, env) {
+                Ok(Some((b, e))) => Self::empty_forall_in(g, b, &e, depth + 1),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether PROPERTY formula `a` has a conjunct TLC checks on its liveness tableau, which
+    /// it builds only for those (`Spec.livenessIsTrue`): one of temporal level that is not
+    /// `[][A]_v`, an action it checks on each step, or `[]P` of a state predicate, an
+    /// invariant. Its `\A`s are taken to range over some value, as one over none is refused
+    /// before this, and nothing is evaluated
+    pub fn has_temporal_conjunct(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> bool {
+        Self::temporal_conjunct_in(g, a, env, 0)
+    }
+
+    fn temporal_conjunct_in(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, depth: usize) -> bool {
+        // a recursive operator is not unrolled, as TLC keeps it whole
+        if depth > 256 {
+            return Self::level(g, a, env) == Level::Temporal;
+        }
+        if Self::level(g, a, env) != Level::Temporal {
+            return false;
+        }
+        match a {
+            Ast::And(xs) => xs
+                .iter()
+                .any(|x| Self::temporal_conjunct_in(g, x, env, depth + 1)),
+            Ast::Quant(true, _, body) => Self::temporal_conjunct_in(g, body, env, depth + 1),
+            Ast::Temporal("[]", xs) if xs.len() == 1 => match &xs[0] {
+                Ast::BoxAction(..) => false,
+                p => Self::level(g, p, env) != Level::State,
+            },
+            _ => match Self::unfold(g, a, env) {
+                Ok(Some((b, e))) => Self::temporal_conjunct_in(g, b, &e, depth + 1),
+                _ => true,
+            },
+        }
+    }
+
+    /// The first conjunct TLC refuses as it splits a PROPERTY into what it checks: a
+    /// zero-argument name or Boolean whose value is not TRUE, found through its conjuncts,
+    /// the bounded `\A`s it unrolls and the definitions it calls, at any level, so
+    /// `FALSE /\ x = 0` is refused before any state (`SpecProcessor.processConfigProps`).
+    /// `held` gives the value TLC computed at startup for a global name, None where it keeps
+    /// the definition
+    pub fn refused_conjunct(
+        g: &Gen<'a>,
+        a: &'a Ast,
+        env: &Env<'a>,
+        held: &dyn Fn(&str) -> Option<CV>,
+    ) -> Option<Refused> {
+        Self::refused_in(g, a, env, held, 0).err()
+    }
+
+    fn refused_in(
+        g: &Gen<'a>,
+        a: &'a Ast,
+        env: &Env<'a>,
+        held: &dyn Fn(&str) -> Option<CV>,
+        depth: usize,
+    ) -> Result<(), Refused> {
+        // TLC does not unroll a recursive operator here
+        if depth > 256 {
+            return Ok(());
+        }
+        let value = |n: &str, v: CV| match v {
+            CV::Bool(true) => Ok(()),
+            CV::Bool(false) => Err(Refused::False(n.to_string())),
+            v => Err(Refused::Equals(n.to_string(), v.to_string())),
+        };
+        match a {
+            Ast::And(xs) => xs
+                .iter()
+                .try_for_each(|x| Self::refused_in(g, x, env, held, depth + 1)),
+            Ast::Bool(b) => value(if *b { "TRUE" } else { "FALSE" }, CV::Bool(*b)),
+            Ast::Quant(true, bounds, body) => match Self::instances(g, env, bounds) {
+                Ok(all) if all.is_empty() => Err(Refused::EmptyForall),
+                Ok(all) => all
+                    .iter()
+                    .try_for_each(|e| Self::refused_in(g, body, e, held, depth + 1)),
+                Err(_) => Ok(()),
+            },
+            Ast::Ident(n) if lookup(env, n).is_none() && !g.vars.contains(n) => match held(n) {
+                Some(v) => value(n, v),
+                None => match Self::unfold(g, a, env) {
+                    Ok(Some((b, e))) => Self::refused_in(g, b, &e, held, depth + 1),
+                    _ => Ok(()),
+                },
+            },
+            Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => match Self::unfold(g, a, env) {
+                Ok(Some((b, e))) => Self::refused_in(g, b, &e, held, depth + 1),
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        }
     }
 
     /// One conjunct of PROPERTY `name`; `inner` is the innermost definition it came from, which
@@ -885,24 +1105,24 @@ impl<'a> Live<'a> {
         inner: &str,
         a: &'a Ast,
         env: &Env<'a>,
-        top: bool,
     ) -> R<()> {
         let level = Self::level(g, a, env);
         match a {
             Ast::And(xs) => {
                 return xs
                     .iter()
-                    .try_for_each(|x| self.conjunct(g, name, inner, x, env, false));
+                    .try_for_each(|x| self.conjunct(g, name, inner, x, env));
             }
             Ast::Quant(true, bounds, body) if level == Level::Temporal => {
-                let all = Self::instances(g, env, bounds)?;
-                if top && all.is_empty() {
-                    return Err(format!(
-                        "PROPERTY {name} is a \\A over an empty domain, a tautology TLC refuses"
-                    ));
-                }
-                for e in all {
-                    self.conjunct(g, name, inner, body, &e, false)?;
+                let instances = Self::instances(g, env, bounds).inspect_err(|m| {
+                    // TLC computes the domain as it builds the tableau, and stops on its error
+                    if m.starts_with(crate::cv::EVAL_ERROR) {
+                        self.tlc_error
+                            .get_or_insert_with(|| (name.to_string(), m.clone().into()));
+                    }
+                })?;
+                for e in instances {
+                    self.conjunct(g, name, inner, body, &e)?;
                 }
                 return Ok(());
             }
@@ -912,7 +1132,7 @@ impl<'a> Live<'a> {
                         Ast::Ident(n) | Ast::Apply(n, _) if lookup(env, n).is_none() => n,
                         _ => inner,
                     };
-                    return self.conjunct(g, name, def, b, &e, top);
+                    return self.conjunct(g, name, def, b, &e);
                 }
             }
             _ => {}
@@ -942,18 +1162,242 @@ impl<'a> Live<'a> {
                     p if Self::level(g, p, env) == Level::State => {
                         self.invs.push((name.to_string(), p, env.clone()));
                     }
-                    _ => {
-                        let f = self.tr(g, name, a, env)?;
-                        self.temporal.push((name.to_string(), f));
-                    }
+                    _ => self.temporal_conjunct(g, name, a, env)?,
                 },
-                _ => {
-                    let f = self.tr(g, name, a, env)?;
-                    self.temporal.push((name.to_string(), f));
-                }
+                _ => self.temporal_conjunct(g, name, a, env)?,
             },
         }
         Ok(())
+    }
+
+    /// Adds the temporal conjunct `a` of PROPERTY `name`
+    fn temporal_conjunct(&mut self, g: &Gen<'a>, name: &str, a: &'a Ast, env: &Env<'a>) -> R<()> {
+        self.tlc_temporal += 1;
+        // TLC classifies a conjunct `<><<A>>_v` as an action under no `[]`, which it refuses
+        if let Ast::Temporal("<>", xs) = a
+            && matches!(xs.as_slice(), [Ast::Temporal("<<>>_", _)])
+        {
+            self.tlc_error
+                .get_or_insert_with(|| (name.to_string(), TableauError::ActionForm));
+        }
+        match Self::tlc_live(g, a, env, 0) {
+            Ok((Some(true), _)) => self.tlc_true += 1,
+            Ok(_) => {}
+            Err(m) => {
+                self.tlc_error.get_or_insert_with(|| (name.to_string(), m));
+            }
+        }
+        if self.classify {
+            return Ok(());
+        }
+        let f = self.tr(g, name, a, env)?;
+        self.temporal.push((name.to_string(), f));
+        Ok(())
+    }
+
+    /// TLC's error turning the temporal formula `a` into its tableau, as it does for the
+    /// SPECIFICATION's temporal conjuncts and the PROPERTYs (`Liveness.astToLive`)
+    pub fn tlc_error_in(g: &Gen<'a>, a: &'a Ast) -> Option<TableauError> {
+        Self::tlc_live(g, a, &None, 0).err()
+    }
+
+    /// Whether TLC refuses the PROPERTYs as a tautology: it checks liveness for their temporal
+    /// conjuncts, and simplifies each to TRUE, so their negation is FALSE and leaves no
+    /// behavior to search for (`Liveness.processLiveness`)
+    pub fn tautology(&self) -> bool {
+        self.tlc_temporal > 0 && self.tlc_true == self.tlc_temporal
+    }
+
+    /// The Boolean TLC folds `a` to as it builds the liveness tableau, or None where it keeps
+    /// a formula, with the level of what it builds, State for a folded Boolean
+    /// (`Liveness.astToLive`). It folds `/\`, `\/`, `~`, `=>`, IF and the bounded quantifiers
+    /// over what they hold, an IF whose guard is constant to its chosen branch, and never `[]`,
+    /// `<>` or `~>`, though it builds what they hold. What a node leaves below temporal level
+    /// is one atom, a Boolean only when it is constant level, so `TRUE \/ x = 1` stays a state
+    /// predicate. An error evaluating a constant part, or one that is no Boolean, is TLC's
+    /// error as it builds the tableau
+    fn tlc_live(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, depth: usize) -> TR<(Option<bool>, Level)> {
+        // a recursive operator TLC keeps unfolding overflows its stack, which is not this
+        if depth > 256 {
+            return Ok((None, Level::Temporal));
+        }
+        let live = |x: &'a Ast, e: &Env<'a>| Self::tlc_live(g, x, e, depth + 1);
+        // a node whose parts all stay below temporal level is one atom, as TLC rebuilds it
+        let node = |kids: Vec<(Option<bool>, Level)>, and: bool| {
+            let level = kids.iter().map(|k| k.1).max().unwrap_or(Level::State);
+            if level < Level::Temporal {
+                return Self::tlc_atom(g, a, env);
+            }
+            let mut known = true;
+            for (b, _) in kids {
+                match b {
+                    Some(b) if b != and => return Ok((Some(b), Level::Temporal)),
+                    Some(_) => {}
+                    None => known = false,
+                }
+            }
+            Ok((known.then_some(and), Level::Temporal))
+        };
+        let not = |(b, l): (Option<bool>, Level)| (b.map(|b| !b), l);
+        match a {
+            Ast::And(xs) => node(xs.iter().map(|x| live(x, env)).collect::<TR<_>>()?, true),
+            Ast::Or(xs) => node(xs.iter().map(|x| live(x, env)).collect::<TR<_>>()?, false),
+            Ast::Not(x) => match live(x, env)? {
+                (b, Level::Temporal) => Ok((b.map(|b| !b), Level::Temporal)),
+                _ => Self::tlc_atom(g, a, env),
+            },
+            Ast::Bin("=>", p, q) => node(vec![not(live(p, env)?), live(q, env)?], false),
+            // `ENABLED A` is a state predicate, one atom with whatever it sits in below temporal
+            // level, so `TRUE \/ ENABLED A` is no constant TLC folds
+            Ast::Temporal("ENABLED", _) => Self::tlc_atom(g, a, env),
+            // TLC builds what `[]`, `<>` and `~>` hold, evaluating its constant parts, and keeps
+            // them; a fairness form or `<<A>>_v` is an action and an ENABLED atom, whose
+            // subscript is no formula
+            Ast::Temporal(op, xs) => {
+                if matches!(*op, "[]" | "<>" | "~>") {
+                    for x in xs {
+                        live(x, env)?;
+                    }
+                }
+                Ok((None, Level::Temporal))
+            }
+            Ast::If(c, t, e) => match Self::tlc_guard(g, c, env)? {
+                Some(b) => live(if b { t } else { e }, env),
+                // TLC builds both branches of one whose guard reads the state, and stops on a
+                // constant part of either that fails, as `IF x = 0 THEN TRUE ELSE 1 \div 0 = 0`
+                None => {
+                    let (c, t, e) = (live(c, env)?, live(t, env)?, live(e, env)?);
+                    let level = c.1.max(t.1).max(e.1);
+                    if level < Level::Temporal {
+                        return Self::tlc_atom(g, a, env);
+                    }
+                    let both = |x: Option<bool>, y: Option<bool>| match (x, y) {
+                        (Some(false), _) | (_, Some(false)) => Some(false),
+                        (Some(true), Some(true)) => Some(true),
+                        _ => None,
+                    };
+                    let either = |x: Option<bool>, y: Option<bool>| match (x, y) {
+                        (Some(true), _) | (_, Some(true)) => Some(true),
+                        (Some(false), Some(false)) => Some(false),
+                        _ => None,
+                    };
+                    let b = either(both(c.0, t.0), both(c.0.map(|c| !c), e.0));
+                    Ok((b, Level::Temporal))
+                }
+            },
+            Ast::Quant(univ, bounds, body) => match Self::instances(g, env, bounds) {
+                // TLC takes `\A` over no values as TRUE and `\E` as FALSE
+                Ok(all) if all.is_empty() => Ok((Some(*univ), Level::State)),
+                // TLC catches a failure building the body and keeps one below temporal level
+                // as an atom, so a disjunct the state guards is never evaluated alone
+                Ok(all) => match all.iter().map(|e| live(body, e)).collect::<TR<_>>() {
+                    Ok(kids) => node(kids, *univ),
+                    Err(_) if Self::level(g, a, env) < Level::Temporal => Self::tlc_atom(g, a, env),
+                    Err(m) => Err(m),
+                },
+                Err(m) if m.starts_with(EVAL_ERROR) => Err(m.into()),
+                Err(_) => Self::tlc_atom(g, a, env),
+            },
+            Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => match Self::unfold(g, a, env) {
+                Ok(Some((b, e))) => match live(b, &e) {
+                    Ok(r @ (_, Level::Temporal)) => Ok(r),
+                    Ok(_) => Self::tlc_atom(g, a, env),
+                    // TLC catches a failure expanding a definition and keeps it as one atom
+                    Err(_) if Self::level(g, a, env) < Level::Temporal => Self::tlc_atom(g, a, env),
+                    Err(m) => Err(m),
+                },
+                _ => Self::tlc_atom(g, a, env),
+            },
+            _ => Self::tlc_atom(g, a, env),
+        }
+    }
+
+    /// The value of an IF's guard as TLC computes it on no state, which short-circuits as
+    /// evaluation does, so `TRUE \/ x = 0` is TRUE; None where it reads a variable, and
+    /// TLC's error where it fails or is no Boolean without reading one
+    fn tlc_guard(g: &Gen<'a>, c: &'a Ast, env: &Env<'a>) -> TR<Option<bool>> {
+        if Self::level(g, c, env) == Level::Temporal {
+            return Ok(None);
+        }
+        let before = g.state_reads.get();
+        let mut cx = Cx::default();
+        let r = g.ev(&mut cx, env, c);
+        if g.state_reads.get() == before {
+            raised(&cx)?;
+        }
+        if g.state_reads.get() != before || !cx.checks.is_empty() || !cx.stmts.is_empty() {
+            return Ok(None);
+        }
+        match r {
+            Ok(V::C(CV::Bool(b))) => Ok(Some(b)),
+            // TLC builds a guard that is no Boolean as an atom, and stops on it there
+            Ok(V::C(v)) => Err(TableauError::not_boolean(g, c, &v)),
+            Err(m) if m.starts_with(EVAL_ERROR) => Err(m.into()),
+            _ => Ok(None),
+        }
+    }
+
+    /// `a` as one atom of TLC's tableau: its value when it is constant level, which TLC
+    /// computes as it builds the tableau, and otherwise a predicate or action it keeps
+    fn tlc_atom(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> TR<(Option<bool>, Level)> {
+        let level = Self::level(g, a, env);
+        if level == Level::Temporal {
+            return Ok((None, Level::Temporal));
+        }
+        if Self::reads_state(g, a, env, &mut Vec::new()) {
+            return Ok((None, level));
+        }
+        let mut cx = Cx::default();
+        let r = g.ev(&mut cx, env, a);
+        raised(&cx)?;
+        if !cx.checks.is_empty() || !cx.stmts.is_empty() {
+            return Ok((None, level));
+        }
+        match r {
+            Ok(V::C(CV::Bool(b))) => Ok((Some(b), Level::State)),
+            Ok(V::C(v)) => Err(TableauError::not_boolean(g, a, &v)),
+            Err(m) if m.starts_with(EVAL_ERROR) => Err(m.into()),
+            _ => Ok((None, level)),
+        }
+    }
+
+    /// Whether `a` is above constant level as SANY levels it, through the definitions and
+    /// operator arguments it reaches: TLC evaluates only a constant-level formula as it builds
+    /// the tableau, whatever its value would short-circuit
+    fn reads_state(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, seen: &mut Vec<usize>) -> bool {
+        // SANY levels a LET as its body, so a definition the body never calls is never read,
+        // and `(LET A == x = 0 IN TRUE) \/ <>P` folds to TRUE (`LetInNode.levelCheck`)
+        if let Ast::Let(defs, body) = a {
+            return Self::reads_state(g, body, &g.bind_let(env, defs), seen);
+        }
+        let Some(n) = (match a {
+            Ast::Ident(n) | Ast::Apply(n, _) => Some(n),
+            _ => None,
+        }) else {
+            return crate::above_constant_shallow(a)
+                || warpspec_syntax::lower::children(a)
+                    .into_iter()
+                    .any(|c| Self::reads_state(g, c, env, seen));
+        };
+        let args = match a {
+            Ast::Apply(_, xs) => xs.as_slice(),
+            _ => &[],
+        };
+        if args.iter().any(|x| Self::reads_state(g, x, env, seen)) {
+            return true;
+        }
+        match lookup(env, n) {
+            Some(Bind::Lazy(b, e)) | Some(Bind::Op(_, _, b, e)) => {
+                let k = *b as *const Ast as usize;
+                if seen.contains(&k) {
+                    return false;
+                }
+                seen.push(k);
+                Self::reads_state(g, b, e, seen)
+            }
+            Some(_) => false,
+            None => crate::above_constant(g, a, &mut std::collections::HashSet::new()),
+        }
     }
 
     /// The atoms `ENABLED <<A>>_v` and `<<A>>_v`
@@ -1184,18 +1628,28 @@ impl<'a> Live<'a> {
             let first = cx.checks.len();
             cx.check_floor = first;
             let lowered = match at.kind {
-                AtomKind::Pred => g.ev(&mut cx, &at.env, at.ast).and_then(|v| {
-                    // a value that is no Boolean is TLC's error evaluating the predicate
-                    if !crate::stage::may_be_bool(&v) {
-                        return Ok(("true".to_string(), vec!["(false)".to_string()]));
+                AtomKind::Pred => match g.ev(&mut cx, &at.env, at.ast) {
+                    Ok(v) => {
+                        // a value that is no Boolean is TLC's error evaluating the predicate
+                        if !crate::stage::may_be_bool(&v) {
+                            Ok(("true".to_string(), vec!["(false)".to_string()]))
+                        } else {
+                            let oks = cx.checks[first..]
+                                .iter()
+                                .filter(|(_, k)| *k != Kind::Constrained)
+                                .map(|(c, _)| format!("({c})"))
+                                .collect();
+                            Ok((code(v)?, oks))
+                        }
                     }
-                    let oks = cx.checks[first..]
-                        .iter()
-                        .filter(|(_, k)| *k != Kind::Constrained)
-                        .map(|(c, _)| format!("({c})"))
-                        .collect();
-                    Ok((code(v)?, oks))
-                }),
+                    // an error TLC raises evaluating the predicate, which stops the run on the
+                    // state where the predicate is evaluated
+                    Err(m) if m.starts_with(EVAL_ERROR) => {
+                        cx.checks.truncate(first);
+                        Ok(("true".to_string(), vec!["(false)".to_string()]))
+                    }
+                    Err(m) => Err(m),
+                },
                 AtomKind::Enabled(v) => {
                     let mut base = Cx::on("s");
                     base.cache = cx.cache.clone();
@@ -1414,6 +1868,18 @@ impl<'a> Live<'a> {
         };
         Ok((lc, notes))
     }
+}
+
+/// TLC's error where evaluating a constant part of the tableau surely raises one, a check
+/// that folds to FALSE such as `Assert(FALSE, msg)`'s; a check whose reach depends on what is
+/// still unknown is left to the formula
+fn raised(cx: &Cx) -> R<()> {
+    if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) {
+        return Err(format!(
+            "{EVAL_ERROR}evaluating a constant part of the formula raises TLC's error"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

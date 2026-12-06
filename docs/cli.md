@@ -190,8 +190,9 @@ A release whose archive has no `tla-gpu-gen` is installed only if its `warpspec`
 | 13 | A temporal `PROPERTY` violated, or a `PROPERTY` that fails in an initial state or on a step (`[][A]_v`, printed with a counterexample trace unless the failing step leads into a state a `CONSTRAINT` prunes) |
 | 14 | An `Assert` whose first argument is FALSE, evaluating an action, a `[][A]_v` property, or an invariant on a pruned successor in BFS |
 | 75 | An error evaluating Init or an action, or computing a successor, including a value outside its inferred type, an invariant on an initial state, or a core evaluation error in an invariant on a successor `CONSTRAINT` or `ACTION_CONSTRAINT` prunes in BFS |
-| 76 | An error evaluating an invariant on a later state that the constraints keep (or on any later state in `--dfid` or `--simulate`) |
-| 255 | Another error evaluating a `[][A]_v` property, or a module evaluation error (such as division by zero or integer overflow) in an invariant on a pruned successor in BFS |
+| 76 | An error evaluating an invariant on a later state that the constraints keep (or on any later state in `--dfid` or `--simulate`), or an `INVARIANT` that is not a state predicate (it has primes or temporal operators), refused before any state |
+| 77 | `PROPERTY` temporal formulas that simplify to a tautology, refused before any state |
+| 255 | Another error evaluating a `[][A]_v` property, or a module evaluation error (such as division by zero or integer overflow) in an invariant on a pruned successor in BFS, or a constant part of a temporal `PROPERTY` or of the `SPECIFICATION`'s temporal conjuncts that fails to evaluate or is not a Boolean as TLC builds its liveness tableau, before any state |
 | 150 | A spec SANY rejects, or a missing spec file |
 | 151 | A cfg TLC rejects: malformed, missing, or naming what the spec does not define |
 | 1 | Anything else that stopped the check: a usage error, an unsupported construct, a full table, a build failure |

@@ -119,6 +119,20 @@ struct EnumSnap {
 /// Action composition
 pub const CDOT: &str = "\\cdot";
 
+/// What TLC's top-level `defns` table holds for a name in the cfg file
+#[derive(Clone, Copy, Debug)]
+pub enum CfgBinding<'s, 'a> {
+    /// A standard module Java method (directly, even with a cfg value override, or via `x <- StdOp`)
+    JavaMethod(&'s str),
+    /// A spec definition, declared constant, cfg table, or user/built-in `<-` substitution
+    Def(&'a Def),
+    /// Defined in the root scope by an unlowered non-Java module (such as `TLAPS` or `Reals`),
+    /// which TLC evaluates as a TLA+ definition but the generator skips
+    Skipped(&'s str),
+    /// Not defined in the spec
+    Undefined,
+}
+
 impl<'a> Gen<'a> {
     /// Records the action a branch is named for, in the order Next reaches it, so coverage
     /// can list one no slot takes where TLC lists it
@@ -1696,6 +1710,10 @@ impl<'a> Gen<'a> {
     /// UNCHANGED `x`: assigns each variable not yet assigned and guards the others
     fn enumerate_unchanged(&self, x: &'a Ast, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
         let mut b = br;
+        // TLC's Init has no next state, so it stops where it reaches the `UNCHANGED`
+        if b.init {
+            self.check(&mut b, "false".into(), Kind::Error);
+        }
         let mut guards = Vec::new();
         let (mut vars, mut exprs) = (Vec::new(), Vec::new());
         self.unchanged_parts(env, x, &b.fresh, &mut vars, &mut exprs);
@@ -2110,27 +2128,52 @@ impl<'a> Gen<'a> {
         self.defs.get(n).copied().filter(|d| d.params.is_empty())
     }
 
-    /// The definition an INVARIANT, PROPERTY or constraint of the cfg names: the one a `<-`
-    /// puts in place of that name, constant or definition, which TLC checks under the name,
-    /// else the definition of that name
-    pub fn cfg_def(&self, n: &str) -> Option<&'a Def> {
-        self.subst
-            .get(n)
-            .and_then(|r| self.defs.get(r.as_str()))
-            .or_else(|| self.defs.get(n))
-            .copied()
+    /// What TLC's top-level `defns` table holds for a name in the cfg file: a standard Java
+    /// method (even when the cfg gives it an expression-level value, or via `x <- StdOp`), a
+    /// spec/substituted definition, a skipped non-Java module definition, or nothing
+    pub fn cfg_binding<'s>(&'s self, n: &str) -> CfgBinding<'s, 'a> {
+        if let Some(op) = self.java_methods.get(n) {
+            return CfgBinding::JavaMethod(op.as_str());
+        }
+        if let Some(r) = self.subst.get(n) {
+            if let Some(d) = self.defs.get(r.as_str()).copied() {
+                return CfgBinding::Def(d);
+            }
+            if let Some(m) = self.skipped_defs.get(r.as_str()) {
+                return CfgBinding::Skipped(m.as_str());
+            }
+        }
+        if let Some(d) = self.defs.get(n).copied() {
+            return CfgBinding::Def(d);
+        }
+        if let Some(m) = self.skipped_defs.get(n) {
+            return CfgBinding::Skipped(m.as_str());
+        }
+        CfgBinding::Undefined
     }
 
-    /// Init and Next from the cfg's SPECIFICATION `Init /\ [][Next]_v /\ ...`, and its
-    /// fairness conjuncts; several state predicates are conjoined into one Init, and none
-    /// leaves Init out, which TLC refuses only when the spec has variables
-    pub fn spec_parts(&self, spec: &str) -> R<(Option<&'a Ast>, &'a Ast, Vec<&'a Ast>)> {
+    /// The definition an INVARIANT, PROPERTY or constraint of the cfg names: the one a `<-`
+    /// puts in place of that name, constant or definition, which TLC checks under the name,
+    /// else the definition of that name; none for a standard Java method or skipped module def
+    pub fn cfg_def(&self, n: &str) -> Option<&'a Def> {
+        match self.cfg_binding(n) {
+            CfgBinding::Def(d) => Some(d),
+            CfgBinding::JavaMethod(_) | CfgBinding::Skipped(_) | CfgBinding::Undefined => None,
+        }
+    }
+
+    /// The cfg's SPECIFICATION `Init /\ [][Next]_v /\ ...` split as TLC splits it
+    /// (`SpecProcessor.processConfigSpec`): its state predicates conjoined into one Init, its
+    /// `[][Next]_v`, and its temporal conjuncts in order. Fails only where TLC fails while it
+    /// splits the formula; a part TLC leaves for later, a missing Init or Next or a temporal
+    /// conjunct the generator cannot check, is left for the caller to refuse in TLC's order
+    pub fn spec_parts(&self, spec: &str) -> R<SpecParts<'a>> {
         let d = self
-            .spec_def(spec)
+            .cfg_def(spec)
+            .filter(|d| !self.consts.contains_key(spec) && d.params.is_empty())
             .ok_or_else(|| format!("no definition {spec} without parameters"))?;
+        let mut parts = SpecParts::default();
         let mut inits = Vec::new();
-        let mut next = None;
-        let mut fair = Vec::new();
         // fairness matters only for liveness, which liveness.rs lowers when a property needs it
         fn fairness<'b>(g: &Gen<'b>, a: &'b Ast) -> bool {
             match a {
@@ -2152,31 +2195,43 @@ impl<'a> Gen<'a> {
             g: &Gen<'b>,
             a: &'b Ast,
             inits: &mut Vec<&'b Ast>,
-            next: &mut Option<&'b Ast>,
-            fair: &mut Vec<&'b Ast>,
+            parts: &mut SpecParts<'b>,
         ) -> R<()> {
             if fairness(g, a) {
-                fair.push(a);
+                parts.temporal.push(SpecTemporal::Fair(a));
                 return Ok(());
             }
             match a {
-                Ast::And(xs) => xs.iter().try_for_each(|x| walk(g, x, inits, next, fair)),
+                Ast::And(xs) => xs.iter().try_for_each(|x| walk(g, x, inits, parts)),
                 Ast::Temporal("[]", xs) => match &xs[0] {
                     Ast::BoxAction(n, _) => {
-                        if next.is_some() {
+                        if parts.next.is_some() {
                             return Err("SPECIFICATION has two [][Next]_vars parts".into());
                         }
-                        *next = Some(&**n);
+                        parts.next = Some(&**n);
+                        Ok(())
+                    }
+                    // TLC takes `[]F` for a temporal F as a temporal conjunct and refuses one
+                    // over a state predicate as it splits the formula
+                    x if has_temporal(g, x) => {
+                        parts.temporal.push(SpecTemporal::Unsupported(
+                            a,
+                            "a [] of a temporal formula in SPECIFICATION".into(),
+                        ));
                         Ok(())
                     }
                     _ => Err("[] of something other than [Next]_vars".into()),
                 },
-                Ast::Temporal(op, _) => Err(format!(
-                    "unsupported temporal operator {op} in SPECIFICATION"
-                )),
+                Ast::Temporal(op, _) => {
+                    parts.temporal.push(SpecTemporal::Unsupported(
+                        a,
+                        format!("unsupported temporal operator {op} in SPECIFICATION"),
+                    ));
+                    Ok(())
+                }
                 // a named conjunction of Init, [][Next]_v and fairness, such as Spec == Init /\\ Live
                 Ast::Ident(n) if g.spec_def(n).is_some_and(|d| has_temporal(g, &d.body)) => {
-                    walk(g, &g.spec_def(n).unwrap().body, inits, next, fair)
+                    walk(g, &g.spec_def(n).unwrap().body, inits, parts)
                 }
                 // anything else is a state predicate, which TLC conjoins into Init
                 _ => {
@@ -2195,8 +2250,8 @@ impl<'a> Gen<'a> {
                 _ => false,
             }
         }
-        walk(self, &d.body, &mut inits, &mut next, &mut fair)?;
-        let init: Option<&'a Ast> = match inits.len() {
+        walk(self, &d.body, &mut inits, &mut parts)?;
+        parts.init = match inits.len() {
             0 => None,
             1 => Some(inits[0]),
             // the generator runs once per model, so leaking the joined Init is free
@@ -2204,11 +2259,7 @@ impl<'a> Gen<'a> {
                 inits.into_iter().cloned().collect(),
             )))),
         };
-        Ok((
-            init,
-            next.ok_or("SPECIFICATION has no [][Next]_vars")?,
-            fair,
-        ))
+        Ok(parts)
     }
 
     /// Whether every argument evaluates to a constant outside any state
@@ -2278,6 +2329,35 @@ impl<'a> Gen<'a> {
                 out.push((e, env.clone()));
                 Ok(())
             }
+        }
+    }
+}
+
+/// A SPECIFICATION as TLC splits it (`Gen::spec_parts`)
+#[derive(Default)]
+pub struct SpecParts<'a> {
+    /// Its state predicates, conjoined; none when it has none
+    pub init: Option<&'a Ast>,
+    /// The action of its `[][Next]_v`; none when it has none
+    pub next: Option<&'a Ast>,
+    /// Its temporal conjuncts, in the order TLC builds its tableau from them
+    pub temporal: Vec<SpecTemporal<'a>>,
+}
+
+/// A temporal conjunct of the SPECIFICATION
+pub enum SpecTemporal<'a> {
+    /// Fairness, which liveness.rs lowers
+    Fair(&'a Ast),
+    /// A conjunct TLC takes as a liveness assumption and the generator cannot check, with
+    /// why; refused once TLC would have stopped on an earlier error
+    Unsupported(&'a Ast, String),
+}
+
+impl SpecTemporal<'_> {
+    /// The conjunct
+    pub fn ast(&self) -> &Ast {
+        match self {
+            Self::Fair(a) | Self::Unsupported(a, _) => a,
         }
     }
 }

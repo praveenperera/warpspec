@@ -7,7 +7,7 @@
 
 use crate::cv::{CV, Sym, Univ};
 use crate::stage::temp::{self, Temp};
-use crate::stage::{Kind, SparseHelpers, Stmt, V};
+use crate::stage::{Kind, SparseHelpers, Stmt, TlcOrder, V};
 use crate::text;
 use crate::ty::{Lay, Pos, Ty};
 use crate::{InitFail, InitStop, Model, Pruned, Report, Slot};
@@ -2112,7 +2112,11 @@ fn ty_calls(t: &Ty, raw: &str, l: usize, us: &mut Univs, o: &mut String) -> usiz
                     .list
                     .iter()
                     .enumerate()
-                    .filter(|(_, sh)| CV::Str(n.clone()).member(sh).unwrap_or(false))
+                    .filter(|(_, sh)| {
+                        CV::Str(n.clone())
+                            .member(sh, &TlcOrder::default())
+                            .unwrap_or(false)
+                    })
                     .map(|(i, _)| i.to_string())
                     .collect();
                 let fw = ft.width().unwrap_or(0);
@@ -2378,7 +2382,7 @@ fn v_calls(v: &V, l: usize, us: &mut Univs, o: &mut String) -> usize {
             write!(o, "u{}({code}, v); ", us.ix(u)).unwrap();
             u.list.iter().map(cv_depth).max().unwrap_or(0)
         }
-        V::Seq(t, c) => ty_calls(t, c, l, us, o),
+        V::Seq(t, c, _) => ty_calls(t, c, l, us, o),
         V::Set(u, ws) => {
             let k = us.ix(u);
             o.push_str("v.open(Kind::Set); ");
@@ -2436,7 +2440,11 @@ fn v_calls(v: &V, l: usize, us: &mut Univs, o: &mut String) -> usize {
                     .list
                     .iter()
                     .enumerate()
-                    .filter(|(_, sh)| CV::Str(n.clone()).member(sh).unwrap_or(false))
+                    .filter(|(_, sh)| {
+                        CV::Str(n.clone())
+                            .member(sh, &TlcOrder::default())
+                            .unwrap_or(false)
+                    })
                     .map(|(i, _)| i.to_string())
                     .collect();
                 if has.is_empty() {

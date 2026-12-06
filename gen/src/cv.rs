@@ -13,10 +13,12 @@
 //! values stay in lexicographic order where TLC uses the order it first saw them in, and
 //! values of other different kinds, which TLC stops on comparing, keep a fixed order
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+
+use crate::stage::{Forms, TlcOrder, unknown_form};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CV {
@@ -170,6 +172,57 @@ pub fn last_eval_error_kind() -> EvalErrorKind {
     LAST_EVAL_ERROR_KIND.with(|k| k.get())
 }
 
+/// A value's kind, as TLC's equality tells kinds apart: tuples, records and functions are all
+/// functions to it, and a model value is typed by `model_type`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Top {
+    Int,
+    Bool,
+    Str,
+    Model(Option<char>),
+    Fcn,
+    Set,
+    /// TLC's `Any`, which compares with no value but a model value
+    Any,
+}
+
+/// The kind of the constant `c`
+pub fn top_cv(c: &CV) -> Top {
+    match c {
+        CV::Int(_) => Top::Int,
+        CV::Bool(_) => Top::Bool,
+        CV::Str(_) => Top::Str,
+        CV::Model(m) => Top::Model(model_type(m)),
+        CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => Top::Fcn,
+        CV::Sym(s) if matches!(**s, Sym::Any) => Top::Any,
+        CV::Set(_) | CV::Sym(_) => Top::Set,
+    }
+}
+
+/// What TLC's `=` makes of two values that it does not compare by value
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clash {
+    /// an untyped model value is unequal to any value of another kind
+    Unequal,
+    /// TLC stops on comparing any other two kinds, or two differently typed model values
+    Error,
+}
+
+/// What TLC's comparison makes of values of kinds `a` and `b`; None when it compares them by
+/// value
+pub fn clash(a: Top, b: Top) -> Option<Clash> {
+    match (a, b) {
+        // `Any = m` is false for any model value and so is `m = Any` for an untyped one,
+        // where `a_X = Any` stops on a typed one, and Any stops on itself
+        (Top::Any, Top::Model(_)) | (Top::Model(None), Top::Any) => Some(Clash::Unequal),
+        (Top::Any, _) | (_, Top::Any) => Some(Clash::Error),
+        (Top::Model(None), Top::Model(_)) | (Top::Model(_), Top::Model(None)) => None,
+        (Top::Model(Some(x)), Top::Model(Some(y))) => (x != y).then_some(Clash::Error),
+        (Top::Model(None), _) | (_, Top::Model(None)) => Some(Clash::Unequal),
+        (x, y) => (x != y).then_some(Clash::Error),
+    }
+}
+
 /// The type of a typed model value: TLC types a model value whose name is longer than two
 /// characters with `_` second, such as `a_1`, by its first character, and stops when it
 /// compares one with a value of another type
@@ -181,10 +234,142 @@ pub fn model_type(m: &str) -> Option<char> {
     }
 }
 
+/// Why TLC cannot fingerprint a value, which it must to store it in a state
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unfingerprintable {
+    /// An infinite set, which TLC cannot enumerate
+    Infinite(CV),
+    /// `--tlc-ints`: a set whose number of elements is past TLC's 32-bit integers, which it
+    /// fails computing as it enumerates the set (`EC.TLC_MODULE_OVERFLOW`)
+    TooLarge(CV),
+    /// A set, or a function's domain, holding two values TLC cannot compare, such as
+    /// `{1, TRUE}`, which its sort stops on as it normalizes the value
+    Unordered(CV),
+}
+
 impl CV {
+    /// Whether TLC can fingerprint this value as a state's: it normalizes every set it holds
+    /// by listing its members, so a described set must be finite and, with `tlc_ints`, have a
+    /// number of elements TLC's 32-bit integers hold, and it sorts every set and function
+    /// domain, which stops on two members it cannot compare in its order `ord`
+    /// (`stage::sort_stops`)
+    pub fn fingerprintable(&self, tlc_ints: bool, ord: &TlcOrder) -> Result<(), Unfingerprintable> {
+        let each = |xs: &mut dyn Iterator<Item = &CV>| {
+            xs.map(|x| x.fingerprintable(tlc_ints, ord))
+                .find(Result::is_err)
+                .unwrap_or(Ok(()))
+        };
+        match self {
+            CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => Ok(()),
+            CV::Tup(xs) => each(&mut xs.iter()),
+            CV::Set(_) => self.tlc_size(tlc_ints, ord).map(|_| ()),
+            CV::Rec(fs) => each(&mut fs.iter().map(|(_, x)| x)),
+            CV::Fun(kv) => {
+                each(&mut kv.iter().flat_map(|(k, v)| [k, v]))?;
+                let keys: Vec<CV> = kv.iter().map(|(k, _)| k.clone()).collect();
+                if crate::stage::sort_stops(&keys, ord) {
+                    return Err(Unfingerprintable::Unordered(self.clone()));
+                }
+                Ok(())
+            }
+            CV::Sym(_) => self.tlc_size(tlc_ints, ord).map(|_| ()),
+        }
+    }
+
+    /// The number of elements TLC computes for the set, past its integers an error with
+    /// `tlc_ints`; its members are checked as `fingerprintable` checks them
+    fn tlc_size(&self, tlc_ints: bool, ord: &TlcOrder) -> Result<u128, Unfingerprintable> {
+        let too_large = || Unfingerprintable::TooLarge(self.clone());
+        let fits = |n: Option<u128>| match n {
+            Some(n) if !tlc_ints || n <= i32::MAX as u128 => Ok(n),
+            _ => Err(too_large()),
+        };
+        // an empty factor empties the product, whatever the others hold
+        let product = |xs: &mut dyn Iterator<Item = &CV>| -> Result<u128, Unfingerprintable> {
+            let sizes: Vec<_> = xs.map(|x| x.tlc_size(tlc_ints, ord)).collect();
+            if sizes.iter().any(|n| matches!(n, Ok(0))) {
+                return Ok(0);
+            }
+            let mut n: u128 = 1;
+            for k in sizes {
+                n = fits(n.checked_mul(k?))?;
+            }
+            Ok(n)
+        };
+        match self {
+            CV::Set(xs) => {
+                xs.iter()
+                    .try_for_each(|x| x.fingerprintable(tlc_ints, ord))?;
+                if crate::stage::sort_stops(xs, ord) {
+                    return Err(Unfingerprintable::Unordered(self.clone()));
+                }
+                Ok(xs.len() as u128)
+            }
+            CV::Sym(s) => match &**s {
+                // TLC's Any is a set it cannot enumerate, so it fingerprints it no more than
+                // an infinite one
+                Sym::Nat
+                | Sym::Int
+                | Sym::Str
+                | Sym::Any
+                | Sym::Seq(_)
+                | Sym::Cup(_)
+                | Sym::Diff(..) => Err(Unfingerprintable::Infinite(self.clone())),
+                // TLC's SubsetValue overflows past 30 elements, as 2^31 is past its integers
+                Sym::Subset(b) => match b.tlc_size(tlc_ints, ord)? {
+                    n if n < 31 => Ok(1 << n),
+                    n if !tlc_ints && n < 127 => Ok(1 << n),
+                    _ => Err(too_large()),
+                },
+                Sym::FuncSet(d, c) => {
+                    // `[{} -> S]` is `{<<>>}`, and `[D -> {}]` empty, whatever the other side
+                    let d = d.tlc_size(tlc_ints, ord);
+                    if matches!(d, Ok(0)) {
+                        return Ok(1);
+                    }
+                    let c = c.tlc_size(tlc_ints, ord);
+                    if matches!(c, Ok(0)) {
+                        return Ok(0);
+                    }
+                    let (d, c) = (d?, c?);
+                    let mut n: u128 = 1;
+                    for _ in 0..d {
+                        n = fits(n.checked_mul(c))?;
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    Ok(n)
+                }
+                Sym::RecSet(fs) => product(&mut fs.iter().map(|(_, s)| s)),
+                Sym::Product(xs) => product(&mut xs.iter()),
+                Sym::Perms(b) => {
+                    let mut n: u128 = 1;
+                    for k in 1..=b.tlc_size(tlc_ints, ord)? {
+                        n = fits(n.checked_mul(k))?;
+                    }
+                    Ok(n)
+                }
+            },
+            // no set, which TLC fails on elsewhere
+            _ => Ok(0),
+        }
+    }
+
     /// A value that is no function tested against a set of functions: TLC holds an untyped
     /// model value outside, as it holds one outside any set, and stops on anything else rather
     /// than calling it outside, which a negation would turn into a pass
+    /// TLC's test of a value of a kind the set `s` cannot hold: an untyped model value is in
+    /// no such set, and any other value stops TLC (`ModelValue.modelValueMember`)
+    pub(crate) fn wrong_kind(&self, s: &CV) -> R<bool> {
+        match self {
+            CV::Model(m) if model_type(m).is_none() => Ok(false),
+            _ => Err(eval_error(format!(
+                "Attempted to check if the value {self} is an element of {s}"
+            ))),
+        }
+    }
+
     pub(crate) fn outside_fn_set(&self) -> R<bool> {
         match self {
             CV::Model(m) if model_type(m).is_none() => Ok(false),
@@ -210,6 +395,230 @@ impl CV {
         }
     }
 
+    /// The graph of a function TLC's `toTuple` takes, its values in index order: its domain
+    /// is exactly 1..n
+    pub(crate) fn tuple_graph(&self) -> Option<Vec<CV>> {
+        let g = self.graph()?;
+        let repr = FcnRepr::of_cv(self)?;
+        FcnDomain::of_repr(g.iter().map(|(k, _)| k), repr)
+            .tuple
+            .then(|| tuple_order(g.iter().map(|(k, _)| k)).map(|i| g[i].1.clone()))
+            .map(Iterator::collect)
+    }
+}
+
+/// How TLC represents a function value, which determines `toRcd()`, `toTuple()`, and
+/// directional equality (`RecordValue.equals` / `FcnRcdValue.equals`):
+/// - `Tuple`: `TupleValue` (`<<...>>`, `Tail`, `SubSeq`, etc.) — `toTuple()` always succeeds;
+///   `toRcd()` succeeds iff empty (`<<>>`)
+/// - `Record`: `RecordValue` (`[a |-> ...]`) — `toRcd()` always succeeds; `toTuple()` succeeds
+///   iff empty; `RecordValue.equals(other)` calls `other.toRcd()` before comparing lengths
+/// - `IntervalFcn`: `FcnRcdValue(intv != null, domain == null)` (`[i \in a..b |-> e]` and
+///   elements of `[a..b -> R]`) — `toRcd()` always returns null, even when the interval is
+///   empty (`2..1`, `1..0`); `toTuple()` succeeds iff empty or `1..n`
+/// - `DomainFcn`: `FcnRcdValue(intv == null, domain != null)` (`[x \in S |-> e]` for
+///   non-interval `S`, multi-arg functions, `:>`, `@@`, `Permutations`, elements of `[S -> R]`)
+///   — `toRcd()` succeeds iff every key is a string (including empty); `toTuple()` succeeds iff
+///   keys are `1..n` (including empty)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FcnRepr {
+    Tuple,
+    Record,
+    IntervalFcn,
+    DomainFcn,
+}
+
+thread_local! {
+    /// The forms a constant `<<>>` may stand for in the generation under way: the forms of
+    /// the empty functions it has folded or packed away (`Seen::untracked`)
+    static EMPTY_FORMS: Cell<Forms> = const { Cell::new(Forms::TUPLE) };
+    /// The form `<<>>` is taken as while `in_forms` evaluates one of them
+    static EMPTY_AS: Cell<Option<FcnRepr>> = const { Cell::new(None) };
+    /// Whether the evaluation under `in_forms` took the form of some `<<>>`
+    static EMPTY_READ: Cell<bool> = const { Cell::new(false) };
+    /// Whether any `FcnRepr::of_cv` call since the last `reset_empty_read` read `<<>>`
+    static ANY_EMPTY_READ: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Clears the pass-wide record of whether `FcnRepr::of_cv` inspected `<<>>`
+pub(crate) fn reset_empty_read() {
+    ANY_EMPTY_READ.with(|c| c.set(false));
+}
+
+/// Whether `FcnRepr::of_cv` has inspected `<<>>` since `reset_empty_read`
+pub(crate) fn empty_was_read() -> bool {
+    ANY_EMPTY_READ.with(Cell::get)
+}
+
+/// Sets the forms a constant `<<>>` may stand for, until the next call
+pub(crate) fn set_empty_forms(f: Forms) {
+    EMPTY_FORMS.with(|c| c.set(f));
+}
+
+/// `op` as TLC answers it whatever form each constant `<<>>` it reads stands for: evaluated
+/// once per form it may have (`set_empty_forms`), refused where TLC's answers differ, since a
+/// `TupleValue` and a `FcnRcdValue` take `toRcd()` apart only where they are empty. Nested
+/// calls take the form their caller chose
+pub(crate) fn in_forms<T: PartialEq>(op: impl Fn() -> R<T>) -> R<T> {
+    let forms = EMPTY_FORMS.with(Cell::get);
+    if forms.only_tuples() || EMPTY_AS.with(Cell::get).is_some() {
+        return op();
+    }
+    let run = |r: FcnRepr| {
+        EMPTY_AS.with(|c| c.set(Some(r)));
+        let out = op();
+        EMPTY_AS.with(|c| c.set(None));
+        out
+    };
+    EMPTY_READ.with(|c| c.set(false));
+    let first = run(FcnRepr::Tuple);
+    if !EMPTY_READ.with(Cell::get) {
+        return first;
+    }
+    let same = |a: &R<T>, b: &R<T>| match (a, b) {
+        (Ok(x), Ok(y)) => x == y,
+        (Err(x), Err(y)) => x == y || x.starts_with(EVAL_ERROR) && y.starts_with(EVAL_ERROR),
+        _ => false,
+    };
+    for (f, r) in [
+        (Forms::LISTED, FcnRepr::DomainFcn),
+        (Forms::INTERVAL, FcnRepr::IntervalFcn),
+    ] {
+        if forms.union(f) == forms && !same(&first, &run(r)) {
+            return Err(unknown_form("in a constant"));
+        }
+    }
+    first
+}
+
+impl FcnRepr {
+    /// TLC's representation of a canonical constant function; `None` for non-functions. A
+    /// `<<>>` takes the form `in_forms` gives it
+    pub(crate) fn of_cv(c: &CV) -> Option<Self> {
+        match c {
+            CV::Rec(fs) if !fs.is_empty() => Some(Self::Record),
+            CV::Tup(xs) if xs.is_empty() => {
+                ANY_EMPTY_READ.with(|c| c.set(true));
+                Some(EMPTY_AS.with(Cell::get).map_or(Self::Tuple, |r| {
+                    EMPTY_READ.with(|c| c.set(true));
+                    r
+                }))
+            }
+            CV::Tup(_) => Some(Self::Tuple),
+            CV::Rec(_) | CV::Fun(_) => Some(Self::DomainFcn),
+            _ => None,
+        }
+    }
+
+    /// The form of a canonical constant with keys `ks`, which `CV::fun` gives it
+    pub(crate) fn of_keys(ks: &[&CV]) -> Self {
+        if !ks.is_empty() && ks.iter().all(|k| matches!(k, CV::Str(_))) {
+            Self::Record
+        } else if ks
+            .iter()
+            .enumerate()
+            .all(|(i, k)| **k == CV::Int(i as i64 + 1))
+        {
+            Self::Tuple
+        } else {
+            Self::DomainFcn
+        }
+    }
+
+    /// Whether `toFcnRcd()` carries an `IntervalValue` domain (`intv != null`)
+    pub(crate) fn has_intv(self) -> bool {
+        matches!(self, Self::Tuple | Self::IntervalFcn)
+    }
+}
+
+/// What TLC's sets of tuples, sequences and records make of a function from its domain and
+/// representation (`toTuple`, `toRcd`, and `SetOfTuplesValue`'s integer-domain check)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FcnDomain {
+    /// `toTuple` takes it: its domain is 1..n (including empty)
+    pub tuple: bool,
+    /// `toRcd` takes it: not an interval-domain `FcnRcdValue`, and every key is a string
+    /// (which holds for `<<>>` and `[x \in {} |-> ...]` but not `[x \in 2..1 |-> ...]`)
+    pub record: bool,
+    /// every key is an integer, so a set of tuples finds it outside rather than stopping
+    pub ints: bool,
+}
+
+impl FcnDomain {
+    pub(crate) fn of_repr<'c>(keys: impl IntoIterator<Item = &'c CV>, repr: FcnRepr) -> FcnDomain {
+        let (mut ints, mut all_strs, mut all_ints) = (Vec::new(), true, true);
+        for k in keys {
+            match k {
+                CV::Int(i) => {
+                    ints.push(*i);
+                    all_strs = false;
+                }
+                CV::Str(_) => all_ints = false,
+                _ => (all_ints, all_strs) = (false, false),
+            }
+        }
+        ints.sort_unstable();
+        FcnDomain {
+            tuple: all_ints && ints.iter().zip(1..).all(|(&k, i)| k == i),
+            record: repr != FcnRepr::IntervalFcn && all_strs,
+            ints: all_ints,
+        }
+    }
+
+    pub(crate) fn of_cv(c: &CV) -> Option<FcnDomain> {
+        let repr = FcnRepr::of_cv(c)?;
+        let g = c.graph()?;
+        Some(Self::of_repr(g.iter().map(|(k, _)| k), repr))
+    }
+}
+
+/// Whether TLC stops on `x = y` for functions, tuples or records of representations `x` and
+/// `y` whose domains `xs` and `ys` differ, before it compares any value. A non-empty record `x`
+/// calls `y.toRcd()` first (stopping whenever `y` is an interval-domain function — even empty —
+/// or has any non-string key). Of two domains of equal size, a tuple or interval-domain
+/// function stops on keys that are not integers, untyped model values included, and otherwise
+/// TLC compares the keys themselves, stopping on two it cannot compare
+pub(crate) fn domains_stop(xs: &[&CV], x: FcnRepr, ys: &[&CV], y: FcnRepr) -> bool {
+    let ints = |ks: &[&CV]| ks.iter().all(|k| matches!(k, CV::Int(_)));
+    (x == FcnRepr::Record && !xs.is_empty() && !FcnDomain::of_repr(ys.iter().copied(), y).record)
+        || (xs.len() == ys.len()
+            && ((x.has_intv() && !ints(ys))
+                || (y.has_intv() && !ints(xs))
+                || xs.iter().any(|k| {
+                    ys.iter()
+                        .any(|l| clash(top_cv(k), top_cv(l)) == Some(Clash::Error))
+                })))
+}
+
+/// The positions of a tuple's keys 1..n in index order
+pub(crate) fn tuple_order<'c>(
+    keys: impl IntoIterator<Item = &'c CV>,
+) -> impl Iterator<Item = usize> {
+    let mut at: Vec<(i64, usize)> = keys
+        .into_iter()
+        .enumerate()
+        .map(|(i, k)| match k {
+            CV::Int(n) => (*n, i),
+            _ => (i64::MAX, i),
+        })
+        .collect();
+    at.sort_unstable();
+    at.into_iter().map(|(_, i)| i)
+}
+
+/// TLC's test that a function on the domain `dom` has the domain `d` of `[d -> r]`
+/// (`SetEnumValue.equals`): sets of different sizes are unequal, and sets of one size compare
+/// their sorted members pairwise, stopping on two it cannot compare, as `1` and `"a"`
+pub(crate) fn fn_domain_eq(dom: &CV, d: &CV, ord: &TlcOrder) -> R<bool> {
+    if eq_stops(d, dom, ord)? {
+        return Err(eval_error(format!(
+            "Attempted to check equality of the domain {dom} of a function with {d}"
+        )));
+    }
+    set_eq(dom, d)
+}
+
+impl CV {
     /// The rank of a value's kind, which orders values of different kinds: an untyped model
     /// value first, as TLC orders it before any other value, tuples, records and functions
     /// as one kind, since TLC compares them as functions, and listed and described finite
@@ -283,12 +692,18 @@ impl CV {
         // a finite base held as a description, such as [a : {1}], is listed first, so equal
         // powersets share one base
         let b = match b {
-            CV::Sym(_) if b.count().is_some_and(|n| n <= MAX_LISTED_BASE) => {
+            CV::Sym(_)
+                if b.count().is_some_and(|n| n <= MAX_LISTED_BASE) && !SortShape::of(&b).bad() =>
+            {
                 b.elems().map(CV::Set).unwrap_or(b)
             }
             b => b,
         };
-        let small = matches!(&b, CV::Set(xs) if xs.len() <= LISTED_SUBSET_BASE);
+        // keep SUBSET b symbolic when b has incomparable members (such as {1, TRUE}): TLC's
+        // SubsetValue tests `{} \in SUBSET {1, TRUE}` by subset (vacuously TRUE) without
+        // normalizing {1, TRUE}, unlike a literal listed set {{}, {TRUE}, {1}, {TRUE, 1}}
+        let small =
+            matches!(&b, CV::Set(xs) if xs.len() <= LISTED_SUBSET_BASE && !SortShape::of(&b).bad());
         let sub = CV::Sym(Box::new(Sym::Subset(b)));
         if !small {
             return sub;
@@ -737,17 +1152,64 @@ impl CV {
         })
     }
 
-    /// Membership in a constant set, symbolic or listed
-    pub fn member(&self, s: &CV) -> R<bool> {
-        match s {
-            // TLC compares the value with the members, which stops on Any on either side
-            CV::Set(xs) if !xs.is_empty() && (self.is_any() || xs.iter().any(CV::is_any)) => {
-                Err(eval_error(format!(
-                    "Attempted to compare ANY with the value\n{}",
-                    if self.is_any() { &xs[0] } else { self }
-                )))
-            }
+    /// Membership in a constant set, symbolic or listed, as TLC tests it: `ord` is the order
+    /// it compares a record's fields in
+    pub fn member(&self, s: &CV, ord: &TlcOrder) -> R<bool> {
+        in_forms(|| self.member_as(s, ord))
+    }
+
+    /// Membership in a constant set as a quiet test (`holds`) sees it, where the caller
+    /// raises TLC's errors apart: a listed set is searched without the comparisons that may
+    /// stop TLC, and a described set is tested as `member` tests it
+    pub fn holds_in(&self, s: &CV, ord: &TlcOrder) -> R<bool> {
+        in_forms(|| match s {
             CV::Set(xs) => Ok(xs.binary_search(self).is_ok()),
+            _ => self.member(s, ord),
+        })
+    }
+
+    fn member_as(&self, s: &CV, ord: &TlcOrder) -> R<bool> {
+        match s {
+            CV::Set(xs) => {
+                // TLC searches a set the spec writes by asking each member whether it equals
+                // the value, and stops on comparing two values it does not compare, at the top
+                // or inside, as `{} \in 1..4` and `<<1>> \in {<<TRUE>>}` do
+                let found = xs.binary_search(self).is_ok();
+                // xs is sorted by CV::kind(): Bool(1), Int(2) and Str(3) each occupy a
+                // contiguous range, so a matching primitive can never stop on any member
+                let same_prim = matches!(
+                    (self, xs.first(), xs.last()),
+                    (CV::Bool(_), Some(CV::Bool(_)), Some(CV::Bool(_)))
+                        | (CV::Int(_), Some(CV::Int(_)), Some(CV::Int(_)))
+                        | (CV::Str(_), Some(CV::Str(_)), Some(CV::Str(_)))
+                );
+                if xs.is_empty() || same_prim {
+                    return Ok(found);
+                }
+                // members of the value's own flat shape, such as integer pairs beside `<<i, 0>>`,
+                // compare with it without stopping; this pass allocates nothing, where
+                // `stops_eq` builds each member's graph, so a set of many tuples tested over
+                // and over stays as cheap as the copy each test already makes
+                if xs.iter().all(|m| same_flat_shape(m, self)) {
+                    return Ok(found);
+                }
+                let stops = xs.iter().filter(|x| stops_eq(x, self, ord)).count();
+                if stops == 0 {
+                    return Ok(found);
+                }
+                // a set of mixed kinds TLC scans in the order the spec wrote it, so one that
+                // lacks the value meets each member; otherwise which members TLC meets before
+                // it finds the value, or as it searches a sorted set, only that order decides
+                let mixed = xs.iter().any(|x| top_cv(x) != top_cv(&xs[0]));
+                if stops == xs.len() || (!found && mixed) {
+                    return Err(eval_error(format!(
+                        "{self} compared with the members of {s}"
+                    )));
+                }
+                Err(format!(
+                    "{self} \\in {s}: whether TLC compares {self} with a member it cannot compare it with depends on the order the spec wrote the set in, which the generator does not keep"
+                ))
+            }
             CV::Sym(sym) => match &**sym {
                 Sym::Any => Ok(true),
                 // TLC compares a model value with anything, and stops on any other value of
@@ -755,83 +1217,168 @@ impl CV {
                 Sym::Nat | Sym::Int | Sym::Str => match (&**sym, self) {
                     (Sym::Nat, CV::Int(i)) => Ok(*i >= 0),
                     (Sym::Int, CV::Int(_)) | (Sym::Str, CV::Str(_)) => Ok(true),
-                    (_, CV::Model(_)) => Ok(false),
-                    _ => Err(eval_error(format!(
-                        "{self} compared with the members of {s}"
-                    ))),
+                    // an untyped model value is in none of them, and a typed one stops TLC
+                    // ("Attempted to check if the typed model value a_A is an element of")
+                    _ => self.wrong_kind(s),
                 },
-                Sym::Seq(e) => match self {
-                    CV::Tup(xs) => {
+                // TLC takes only a function on 1..n, stopping on any other
+                Sym::Seq(e) => match self.tuple_graph() {
+                    Some(xs) => {
                         for x in xs {
-                            if !x.member(e)? {
+                            if !x.member(e, ord)? {
                                 return Ok(false);
                             }
                         }
                         Ok(true)
                     }
-                    _ => Ok(false),
+                    None => self.wrong_kind(s),
                 },
                 Sym::FuncSet(d, c) => {
                     let Some(g) = self.graph() else {
                         return self.outside_fn_set();
                     };
                     let dom = CV::set(g.iter().map(|(k, _)| k.clone()).collect());
-                    if !set_eq(&dom, d)? {
+                    if !fn_domain_eq(&dom, d, ord)? {
                         return Ok(false);
                     }
+                    let keys: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
+                    if let Some(order) = ord.members(&keys) {
+                        for i in order {
+                            if !g[i].1.member(c, ord)? {
+                                return Ok(false);
+                            }
+                        }
+                        return Ok(true);
+                    }
+                    let (mut failed, mut missing) = (None, false);
                     for (_, v) in &g {
-                        if !v.member(c)? {
-                            return Ok(false);
+                        match v.member(c, ord) {
+                            Ok(true) => {}
+                            Ok(false) => missing = true,
+                            Err(m) if m.starts_with(EVAL_ERROR) => {
+                                failed.get_or_insert(m);
+                            }
+                            Err(m) => return Err(m),
                         }
                     }
-                    Ok(true)
+                    match (failed, missing) {
+                        (Some(_), true) => Err(format!(
+                            "{self} \\in {s}: whether TLC finds a value outside the codomain before one whose test stops it depends on TLC's domain order, which the generator does not know"
+                        )),
+                        (Some(m), false) => Err(m),
+                        (None, missing) => Ok(!missing),
+                    }
                 }
-                Sym::Subset(b) => match self {
-                    CV::Set(xs) => {
-                        for x in xs {
-                            if !x.member(b)? {
+                Sym::Subset(b) => {
+                    let owned;
+                    let xs: &[CV] = match self {
+                        CV::Set(xs) => xs,
+                        // a described set, such as SUBSET (1..13), by its members, refused when it
+                        // has too many to list
+                        CV::Sym(_) => {
+                            owned = self.elems()?;
+                            &owned
+                        }
+                        _ => return self.wrong_kind(s),
+                    };
+                    // when no member of either set can fail comparison with any other, binary
+                    // search matches TLC in O(|xs| log |bs|) instead of scanning bs per element
+                    if let CV::Set(bs) = b
+                        && !SortShape::all(xs.iter())
+                            .unify(SortShape::all(bs.iter()))
+                            .bad()
+                    {
+                        return Ok(xs.iter().all(|x| bs.binary_search(x).is_ok()));
+                    }
+                    if let Some(sorted) = ord.sort(xs) {
+                        for x in sorted {
+                            if !x.member(b, ord)? {
                                 return Ok(false);
                             }
                         }
-                        Ok(true)
+                        return Ok(true);
                     }
-                    // a described set, such as SUBSET (1..13), by its members, refused when it
-                    // has too many to list
-                    CV::Sym(_) => {
-                        for x in self.elems()? {
-                            if !x.member(b)? {
-                                return Ok(false);
+                    let (mut failed, mut missing) = (None, false);
+                    for x in xs {
+                        match x.member(b, ord) {
+                            Ok(true) => {}
+                            Ok(false) => missing = true,
+                            Err(m) if m.starts_with(EVAL_ERROR) => {
+                                failed.get_or_insert(m);
                             }
+                            Err(m) => return Err(m),
                         }
-                        Ok(true)
                     }
-                    _ => Ok(false),
-                },
-                Sym::RecSet(fs) => match self {
-                    CV::Rec(rf) => {
+                    match (failed, missing) {
+                        (Some(_), true) => Err(format!(
+                            "{self} \\in {s}: whether TLC finds an element outside {b} before one whose test stops it depends on TLC's element order, which the generator does not know"
+                        )),
+                        (Some(m), false) => Err(m),
+                        (None, missing) => Ok(!missing),
+                    }
+                }
+                // TLC takes only a function whose `toRcd()` succeeds, stopping on any other
+                Sym::RecSet(fs) => match (self.graph(), FcnDomain::of_cv(self)) {
+                    (Some(g), Some(dom)) if dom.record => {
+                        let rf: Vec<(String, CV)> = g
+                            .into_iter()
+                            .filter_map(|(k, v)| match k {
+                                CV::Str(n) => Some((n, v)),
+                                _ => None,
+                            })
+                            .collect();
                         if rf.len() != fs.len() {
                             return Ok(false);
                         }
-                        let mut sorted = fs.clone();
-                        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                        for ((n, v), (m, s)) in rf.iter().zip(&sorted) {
-                            if n != m || !v.member(s)? {
-                                return Ok(false);
+                        // TLC normalizes both field lists into its interned-name order and walks
+                        // them together, stopping at the first name mismatch or failing field test
+                        let rf_names: Vec<&str> = rf.iter().map(|(n, _)| n.as_str()).collect();
+                        let fs_names: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
+                        if let (Some(ro), Some(fo)) = (ord.fields(&rf_names), ord.fields(&fs_names))
+                        {
+                            for (&ri, &fi) in ro.iter().zip(&fo) {
+                                if rf[ri].0 != fs[fi].0 || !rf[ri].1.member(&fs[fi].1, ord)? {
+                                    return Ok(false);
+                                }
+                            }
+                            return Ok(true);
+                        }
+                        let mut by_name: BTreeMap<&str, &CV> =
+                            fs.iter().map(|(m, fset)| (m.as_str(), fset)).collect();
+                        let (mut failed, mut missing) = (None, false);
+                        for (n, v) in rf {
+                            let Some(fset) = by_name.remove(n.as_str()) else {
+                                missing = true;
+                                continue;
+                            };
+                            match v.member(fset, ord) {
+                                Ok(true) => {}
+                                Ok(false) => missing = true,
+                                Err(e) if e.starts_with(EVAL_ERROR) => {
+                                    failed.get_or_insert(e);
+                                }
+                                Err(e) => return Err(e),
                             }
                         }
-                        Ok(true)
+                        match (failed, missing) {
+                            (Some(_), true) => Err(format!(
+                                "{self} \\in {s}: whether TLC tests a field whose membership stops it before one that differs depends on TLC's string interning order, which the generator does not know"
+                            )),
+                            (Some(e), false) => Err(e),
+                            (None, missing) => Ok(!missing),
+                        }
                     }
-                    _ => Ok(false),
+                    _ => self.wrong_kind(s),
                 },
                 Sym::Cup(ss) => {
                     for s in ss {
-                        if self.member(s)? {
+                        if self.member(s, ord)? {
                             return Ok(true);
                         }
                     }
                     Ok(false)
                 }
-                Sym::Diff(a, b) => Ok(self.member(a)? && !self.member(b)?),
+                Sym::Diff(a, b) => Ok(self.member(a, ord)? && !self.member(b, ord)?),
                 // a bijection on b: its domain is b and its values are b, each once
                 Sym::Perms(b) => {
                     let Some(g) = self.graph() else {
@@ -841,22 +1388,242 @@ impl CV {
                     let range = CV::set(g.iter().map(|(_, v)| v.clone()).collect());
                     Ok(set_eq(&dom, b)? && set_eq(&range, b)?)
                 }
-                Sym::Product(ss) => match self {
-                    CV::Tup(xs) if xs.len() == ss.len() => {
+                // TLC takes a tuple, finds any other function on integers outside, and stops
+                // on any other value
+                Sym::Product(ss) => match (self.tuple_graph(), self.graph()) {
+                    (Some(xs), _) if xs.len() == ss.len() => {
                         for (x, s) in xs.iter().zip(ss) {
-                            if !x.member(s)? {
+                            if !x.member(s, ord)? {
                                 return Ok(false);
                             }
                         }
                         Ok(true)
                     }
-                    CV::Tup(_) => Ok(false),
+                    (Some(_), _) => Ok(false),
                     _ => self.outside_product(),
                 },
             },
             _ => Err(format!("membership in a non-set {s}")),
         }
     }
+}
+
+/// Whether `a` and `b` are scalars of one kind, or tuples or records whose parts are, field
+/// for field and position for position: TLC compares two such values part by part without
+/// meeting two it cannot compare. False for anything else, which callers test fully
+fn same_flat_shape(a: &CV, b: &CV) -> bool {
+    match (a, b) {
+        (CV::Bool(_), CV::Bool(_)) | (CV::Int(_), CV::Int(_)) | (CV::Str(_), CV::Str(_)) => true,
+        (CV::Tup(xs), CV::Tup(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_flat_shape(x, y))
+        }
+        (CV::Rec(xs), CV::Rec(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|((m, x), (n, y))| m == n && same_flat_shape(x, y))
+        }
+        _ => false,
+    }
+}
+
+/// Whether TLC's `a = b` stops with its error: on two kinds it does not compare, at the top
+/// or at a pair of members it reaches, in its order `ord`, before the first that differ.
+/// Where that order is not known, a pair that stops TLC is taken to stop it wherever it is,
+/// so the order never hides an error
+pub fn eq_stops(a: &CV, b: &CV, ord: &TlcOrder) -> R<bool> {
+    in_forms(|| Ok(stops_eq(a, b, ord)))
+}
+
+/// `eq_stops` in the form of `<<>>` the caller chose
+fn stops_eq(a: &CV, b: &CV, ord: &TlcOrder) -> bool {
+    match clash(top_cv(a), top_cv(b)) {
+        Some(Clash::Error) => return true,
+        Some(Clash::Unequal) => return false,
+        None => {}
+    }
+    match (a, b) {
+        // two sets of sequences compare their element sets
+        (CV::Sym(x), CV::Sym(y)) if matches!((&**x, &**y), (Sym::Seq(_), Sym::Seq(_))) => {
+            let (Sym::Seq(p), Sym::Seq(q)) = (&**x, &**y) else {
+                unreachable!()
+            };
+            stops_eq(p, q, ord)
+        }
+        (CV::Sym(x), CV::Sym(y)) => match (java_set(x), java_set(y)) {
+            (Some(p), Some(q)) => p != q,
+            (None, None) => false,
+            _ => true,
+        },
+        (CV::Sym(x), _) | (_, CV::Sym(x)) => java_set(x).is_some(),
+        // TLC normalizes both sets before it compares their sizes, so either one it cannot
+        // sort stops it, as `{1, TRUE} = {1, TRUE}` does
+        (CV::Set(xs), CV::Set(ys)) => {
+            crate::stage::sort_stops(xs, ord)
+                || crate::stage::sort_stops(ys, ord)
+                || xs.len() == ys.len()
+                    && ordered_stop(
+                        &xs.iter().collect::<Vec<_>>(),
+                        &ys.iter().collect::<Vec<_>>(),
+                        ord,
+                    )
+        }
+        _ => match (a.graph(), b.graph()) {
+            (Some(g), Some(h)) => {
+                let ks: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
+                let ls: Vec<&CV> = h.iter().map(|(l, _)| l).collect();
+                if ks != ls {
+                    let ra = FcnRepr::of_cv(a).unwrap_or(FcnRepr::DomainFcn);
+                    let rb = FcnRepr::of_cv(b).unwrap_or(FcnRepr::DomainFcn);
+                    if domains_stop(&ks, ra, &ls, rb) {
+                        return true;
+                    }
+                    if ks.len() != ls.len() {
+                        return false;
+                    }
+                    return ordered_stop(&ks, &ls, ord);
+                }
+                match ord.members(&ks) {
+                    Some(order) => pairs_stop(order.iter().map(|&i| (&g[i].1, &h[i].1)), ord),
+                    None => g.iter().zip(&h).any(|((_, v), (_, w))| stops_eq(v, w, ord)),
+                }
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Whether TLC stops comparing two equally long lists of a set's elements or a domain's
+/// keys, which it walks in its order `ord`; where either order is not known, any pair that
+/// would stop it counts
+fn ordered_stop(xs: &[&CV], ys: &[&CV], ord: &TlcOrder) -> bool {
+    match (ord.members(xs), ord.members(ys)) {
+        (Some(i), Some(j)) => pairs_stop(i.iter().zip(&j).map(|(&p, &q)| (xs[p], ys[q])), ord),
+        _ => xs.iter().any(|x| ys.iter().any(|y| stops_eq(x, y, ord))),
+    }
+}
+
+/// Which of the sets TLC implements in Java, which compare with no set but one of their own
+/// kind, `s` is; Nat and Int compare with each other
+pub(crate) fn java_set(s: &Sym) -> Option<u8> {
+    match s {
+        Sym::Nat | Sym::Int => Some(0),
+        Sym::Str => Some(1),
+        Sym::Seq(_) => Some(2),
+        Sym::Any => Some(3),
+        _ => None,
+    }
+}
+
+/// The shape of a value for checking whether TLC can compare and sort values without
+/// stopping: a function carries its domain's shape and per-argument value shapes, since TLC
+/// compares two functions' domains, then their values argument by argument
+#[derive(Clone, PartialEq)]
+pub(crate) enum SortShape {
+    /// an untyped model value or an empty collection, which compares with anything
+    Any,
+    Bool,
+    Int,
+    Str,
+    /// a typed model value, by its type
+    Model(char),
+    Set(Box<SortShape>),
+    Fun(Box<SortShape>, BTreeMap<CV, SortShape>),
+    /// values TLC may fail to compare
+    Bad,
+}
+
+impl SortShape {
+    pub(crate) fn of(c: &CV) -> SortShape {
+        let fun = |dom: SortShape, kv: BTreeMap<CV, SortShape>| SortShape::Fun(Box::new(dom), kv);
+        match c {
+            CV::Bool(_) => SortShape::Bool,
+            CV::Int(_) => SortShape::Int,
+            CV::Str(_) => SortShape::Str,
+            CV::Model(m) => model_type(m).map_or(SortShape::Any, SortShape::Model),
+            CV::Tup(xs) => fun(
+                if xs.is_empty() {
+                    SortShape::Any
+                } else {
+                    SortShape::Int
+                },
+                (1..)
+                    .zip(xs)
+                    .map(|(i, x)| (CV::Int(i), SortShape::of(x)))
+                    .collect(),
+            ),
+            CV::Rec(fs) => fun(
+                if fs.is_empty() {
+                    SortShape::Any
+                } else {
+                    SortShape::Str
+                },
+                fs.iter()
+                    .map(|(n, x)| (CV::Str(n.clone()), SortShape::of(x)))
+                    .collect(),
+            ),
+            CV::Fun(kv) => fun(
+                SortShape::all(kv.iter().map(|(k, _)| k)),
+                kv.iter()
+                    .map(|(k, x)| (k.clone(), SortShape::of(x)))
+                    .collect(),
+            ),
+            CV::Set(xs) => SortShape::Set(Box::new(SortShape::all(xs.iter()))),
+            // Java sets such as `Seq({})` compare only with their own kind even when finite
+            CV::Sym(s) if java_set(s).is_some() => SortShape::Bad,
+            CV::Sym(_) => match (c.finite(), c.elems()) {
+                (Ok(true), Ok(xs)) => SortShape::of(&CV::Set(xs)),
+                _ => SortShape::Bad,
+            },
+        }
+    }
+
+    /// The shape of values that compare with every one of `xs`
+    pub(crate) fn all<'c>(xs: impl Iterator<Item = &'c CV>) -> SortShape {
+        xs.fold(SortShape::Any, |a, x| a.unify(SortShape::of(x)))
+    }
+
+    pub(crate) fn unify(self, o: SortShape) -> SortShape {
+        match (self, o) {
+            (SortShape::Any, x) | (x, SortShape::Any) => x,
+            (SortShape::Set(a), SortShape::Set(b)) => SortShape::Set(Box::new(a.unify(*b))),
+            (SortShape::Fun(d1, mut m1), SortShape::Fun(d2, m2)) => {
+                for (k, x) in m2 {
+                    let y = match m1.remove(&k) {
+                        Some(y) => y.unify(x),
+                        None => x,
+                    };
+                    m1.insert(k, y);
+                }
+                SortShape::Fun(Box::new(d1.unify(*d2)), m1)
+            }
+            (a, b) if a == b && a != SortShape::Bad => a,
+            _ => SortShape::Bad,
+        }
+    }
+
+    pub(crate) fn bad(&self) -> bool {
+        match self {
+            SortShape::Bad => true,
+            SortShape::Set(x) => x.bad(),
+            SortShape::Fun(d, m) => d.bad() || m.values().any(SortShape::bad),
+            _ => false,
+        }
+    }
+}
+
+/// Whether TLC stops comparing the pairs in order, which it does until two differ
+fn pairs_stop<'a>(pairs: impl Iterator<Item = (&'a CV, &'a CV)>, ord: &TlcOrder) -> bool {
+    for (p, q) in pairs {
+        if stops_eq(p, q, ord) {
+            return true;
+        }
+        if p != q {
+            return false;
+        }
+    }
+    false
 }
 
 /// Compares two functions as TLC does: by domain size, then the domains element by
@@ -1230,6 +1997,10 @@ impl Univ {
         self.list.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
     pub fn words(&self) -> usize {
         self.list.len().div_ceil(64)
     }
@@ -1238,5 +2009,64 @@ impl Univ {
 impl PartialEq for Univ {
     fn eq(&self, o: &Self) -> bool {
         self.list == o.list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CV, FcnDomain, FcnRepr, Sym, TlcOrder, domains_stop, eq_stops};
+
+    #[test]
+    fn empty_interval_function_fails_to_rcd_but_accepts_to_tuple() {
+        let intv_empty = FcnDomain::of_repr(&[], FcnRepr::IntervalFcn);
+        assert!(!intv_empty.record);
+        assert!(intv_empty.tuple);
+        assert!(intv_empty.ints);
+
+        let tup_empty = FcnDomain::of_repr(&[], FcnRepr::Tuple);
+        assert!(tup_empty.record);
+        assert!(tup_empty.tuple);
+
+        let set_empty = FcnDomain::of_repr(&[], FcnRepr::DomainFcn);
+        assert!(set_empty.record);
+        assert!(set_empty.tuple);
+
+        let nonseq_intv = FcnDomain::of_repr(&[CV::Int(2), CV::Int(3)], FcnRepr::IntervalFcn);
+        assert!(!nonseq_intv.record);
+        assert!(!nonseq_intv.tuple);
+        assert!(nonseq_intv.ints);
+    }
+
+    #[test]
+    fn record_equals_checks_to_rcd_directionally() {
+        let ord = TlcOrder::default();
+        let rec = CV::rec(vec![("a".into(), CV::Int(0))]);
+        let tup2 = CV::Tup(vec![CV::Int(0), CV::Int(1)]);
+        let empty = CV::Tup(vec![]);
+        let a = CV::Str("a".into());
+
+        // RecordValue.equals calls rhs.toRcd() before checking lengths
+        assert!(eq_stops(&rec, &tup2, &ord).unwrap());
+        assert!(!eq_stops(&tup2, &rec, &ord).unwrap());
+        assert!(!eq_stops(&rec, &empty, &ord).unwrap());
+        assert!(domains_stop(
+            &[&a],
+            FcnRepr::Record,
+            &[],
+            FcnRepr::IntervalFcn
+        ));
+        assert!(!domains_stop(
+            &[],
+            FcnRepr::IntervalFcn,
+            &[&a],
+            FcnRepr::Record
+        ));
+
+        let rec_set = CV::Sym(Box::new(Sym::RecSet(vec![(
+            "a".into(),
+            CV::set(vec![CV::Int(0)]),
+        )])));
+        assert!(!empty.member(&rec_set, &ord).unwrap());
+        assert!(tup2.member(&rec_set, &ord).is_err());
     }
 }

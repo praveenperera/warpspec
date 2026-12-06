@@ -774,7 +774,11 @@ impl<'a> Gen<'a> {
             let dead: Vec<Cx> = self.guard(b0, V::C(CV::Bool(false)))?.into_iter().collect();
             return self.run_cont_all(dead, cont);
         }
-        if b0.init
+        let empty = self.empty_member_repr(&s);
+        // an empty function with a form of its own is assigned as that form, which a listed
+        // member cannot carry
+        if empty.is_none()
+            && b0.init
             && !self.cont.get()
             && !has_conj(cont)
             && dom.len() > 1
@@ -811,8 +815,13 @@ impl<'a> Gen<'a> {
             if !matches!(elem.form, AssignedSet::Opaque) || b.assigned_sets.contains_key(v) {
                 b.assigned_sets.insert(v.to_string(), elem.form.clone());
             }
-            let x = self.stored_member(v, env, rhs, V::C(x));
-            b.assigns.insert(v.to_string(), x);
+            let val = match &empty {
+                Some(r) if matches!(&x, CV::Tup(xs) if xs.is_empty()) => {
+                    crate::stage::empty_fcn(r.clone())
+                }
+                _ => self.stored_member(v, env, rhs, V::C(x)),
+            };
+            b.assigns.insert(v.to_string(), val);
             let w = self.run_cont(b, cont)?;
             if i + 1 == n {
                 return Ok(Walk::after(out, w));
@@ -1798,7 +1807,7 @@ impl<'a> Gen<'a> {
                             .all(|(_, g)| matches!(g, V::C(CV::Bool(true))))
                         {
                             for (e, g) in b_elems {
-                                if !e.member(ca)? {
+                                if !e.member(ca, &self.order)? {
                                     out.push((e, g));
                                 }
                             }

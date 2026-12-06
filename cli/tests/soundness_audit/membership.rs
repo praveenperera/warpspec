@@ -675,11 +675,12 @@ fn subset_and_powerset_follow_tlc_order_and_sort() {
                 "100",
             ),
             (
+                // a state holding `{100, "a"}` stops TLC's fingerprint before any invariant
                 "BitsetPowerUnsorted",
                 "",
-                r#"v \in {{100}, {100, "a"}}"#,
-                r"~(v \in SUBSET (0..15))",
-                r#"{100, "a"}"#,
+                r"v \in {1, 2}",
+                r#"~({100, IF v = 2 THEN "a" ELSE 100} \in SUBSET (0..15))"#,
+                "2",
             ),
         ],
     );

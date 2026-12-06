@@ -1,0 +1,3 @@
+---- MODULE Helper ----
+A == TRUE
+====

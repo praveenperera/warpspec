@@ -1512,7 +1512,7 @@ impl Ty {
                     }
                 }
                 Ty::Set(u) => {
-                    if u.len() > 0 {
+                    if !u.is_empty() {
                         out.push(KeySeg::Set {
                             off: base,
                             n: u.len() as u32,
