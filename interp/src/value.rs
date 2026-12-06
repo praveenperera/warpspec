@@ -249,6 +249,22 @@ pub enum Lazy {
     Cup(Value, Value),
     /// `S \ T` with `S` infinite, which TLC keeps unlisted to test membership in
     Diff(Value, Value),
+    /// A set TLC keeps lazy until it must normalize it (`{x \in S : P}` over an `S` that is
+    /// no set enumeration or interval, `S \cap T` with neither one, `S \ T` with `S` no
+    /// one, and `UNION S` unless `S` enumerates set enumerations), listed as the interpreter
+    /// built it, in the order [`Walk`] says. TLC's `-maxSetSize` bounds it only where TLC
+    /// normalizes it, never in a membership test or an `x' \in` walk
+    Unreduced(Rc<[Value]>, Walk),
+}
+
+/// The order the members of a [`Lazy::Unreduced`] set are held in
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Walk {
+    /// Sorted in TLC's order and without repeats, as a listed set
+    Sorted,
+    /// In the order TLC's `elements()` walks them, which takes a lazy union's sides one after
+    /// the other, so unsorted and with a member of both met twice
+    Elements,
 }
 
 /// The kinds of value TLC tells apart
@@ -336,6 +352,15 @@ impl Value {
         let len = xs.len() as u64;
         budget.check_set_size(len)?;
         Self::set_unsized(xs, budget, strict_cmp)
+    }
+
+    /// A set TLC keeps lazy (a filter, intersection, difference or union it normalizes only
+    /// when it must), whose members, `xs`, the interpreter met in TLC's `elements()` order:
+    /// sorted and without repeats where `sorted` says the walk was. It is kept apart from a
+    /// listed set so `-maxSetSize` bounds it only where TLC normalizes it
+    pub(crate) fn unreduced_walk(xs: Vec<Value>, sorted: bool) -> Value {
+        let walk = if sorted { Walk::Sorted } else { Walk::Elements };
+        Value::Lazy(Rc::new(Lazy::Unreduced(Rc::from(xs), walk)))
     }
 
     /// A set from members in any order, sorted and deduplicated in TLC's order under `budget`,
@@ -1191,6 +1216,7 @@ pub fn is_unlisted(l: &Lazy) -> bool {
         Lazy::Product(ss) => ss.iter().any(unlisted) && !ss.iter().any(is_empty),
         Lazy::Cup(a, b) => !a.is_set() || !b.is_set() || unlisted(a) || unlisted(b),
         Lazy::Diff(..) => true,
+        Lazy::Unreduced(..) => false,
     }
 }
 
@@ -1267,6 +1293,7 @@ pub(crate) fn finite(l: &Lazy, budget: Budget<'_>) -> R<bool> {
             every
         }
         Lazy::Cup(a, b) => finite_val(a, budget)? && finite_val(b, budget)?,
+        Lazy::Unreduced(..) => true,
         Lazy::Diff(a, b) => {
             if finite_val(a, budget)? {
                 true
@@ -1293,6 +1320,7 @@ fn is_empty(v: &Value) -> bool {
             Lazy::RecSet(fs) => fs.iter().any(|(_, s)| is_empty(s)),
             Lazy::FunSet(d, r) => nonempty(d) && is_empty(r),
             Lazy::Cup(a, b) => is_empty(a) && is_empty(b),
+            Lazy::Unreduced(xs, _) => xs.is_empty(),
             Lazy::Nat
             | Lazy::Int
             | Lazy::Strings
@@ -1317,6 +1345,7 @@ fn nonempty(v: &Value) -> bool {
             Lazy::FunSet(d, r) => is_empty(d) || nonempty(r),
             Lazy::Cup(a, b) => nonempty(a) || nonempty(b),
             Lazy::Diff(..) => false,
+            Lazy::Unreduced(xs, _) => !xs.is_empty(),
         },
         _ => false,
     }
@@ -1347,6 +1376,8 @@ fn write_strict_lazy(out: &mut String, l: &Lazy, budget: Budget<'_>) -> R<()> {
     let listed = |out: &mut String| materialize(l, budget)?.write_as(out, Writing::Strict(budget));
     let written = |v: &Value, out: &mut String| v.write_as(out, Writing::Strict(budget));
     match l {
+        // TLC normalizes the set to write it, which -maxSetSize bounds
+        Lazy::Unreduced(..) => listed(out),
         // TLC lists a union or difference to write it, which fails when a side it must
         // list is infinite
         Lazy::Cup(..) | Lazy::Diff(..) => {
@@ -1506,6 +1537,8 @@ pub(crate) fn tlc_size(v: &Value, budget: Budget<'_>) -> R<u64> {
                 Ok(materialize(l, budget)?.members(budget)?.len() as u64)
             }
         }
+        // TLC normalizes the set to size it, which -maxSetSize bounds
+        Lazy::Unreduced(..) => Ok(materialize(l, budget)?.members(budget)?.len() as u64),
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Diff(..) => Err(Fault::eval(
             format!("Attempted to compute the number of elements in {v}, which TLC cannot list"),
         )),
@@ -1581,7 +1614,8 @@ pub(crate) fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
         }
     };
     match &**l {
-        Lazy::Interval(..) => Ok(tlc_size(v, budget)? == 0),
+        // TLC sizes a lazy filter, intersection, difference or union to tell, normalizing it
+        Lazy::Interval(..) | Lazy::Unreduced(..) => Ok(tlc_size(v, budget)? == 0),
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Subset(_) => Ok(false),
         Lazy::Seq(_) => Err(Fault::eval(format!(
             "Attempted to check whether {v} is empty, which TLC does not answer"
@@ -1652,9 +1686,24 @@ impl Lazy {
             Lazy::Product(ss) => infix(out, &ss.iter().collect::<Vec<_>>(), " \\X "),
             Lazy::Cup(a, b) => infix(out, &[a, b], " \\cup "),
             Lazy::Diff(a, b) => infix(out, &[a, b], " \\ "),
+            Lazy::Unreduced(xs, _) => Value::Set(xs.clone()).write_tla(out),
             l => Value::Lazy(Rc::new(l.clone())).write_tla(out),
         }
     }
+}
+
+/// Whether `xs` is in TLC's order without repeats, false where TLC cannot compare two of them
+pub(crate) fn strictly_sorted(xs: &[Value], budget: Budget<'_>) -> R<bool> {
+    for w in xs.windows(2) {
+        budget.tick()?;
+        match cmp(&w[0], &w[1], budget) {
+            Ok(Ordering::Less) => {}
+            Ok(_) => return Ok(false),
+            Err(Fault::Unsupported(why)) => return Err(Fault::Unsupported(why)),
+            Err(_) => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// Sorts and deduplicates `xs` in TLC's order, checking `budget` as it compares and deduplicates
@@ -1796,6 +1845,12 @@ pub(crate) fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
                 Some(materialize(l, budget)?.members(budget)?.len() as u64)
             }
         }
+        Lazy::Unreduced(xs, Walk::Sorted) => Some(xs.len() as u64),
+        Lazy::Unreduced(_, Walk::Elements) => Some(
+            materialize_inner(l, budget, false)?
+                .members_for_enum(budget)?
+                .len() as u64,
+        ),
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Diff(..) => None,
         Lazy::Subset(s) => match set_len(s, budget)? {
             Some(n) if n < 63 => Some(1u64 << n),
@@ -1900,6 +1955,17 @@ pub(crate) fn materialize(l: &Lazy, budget: Budget<'_>) -> R<Value> {
 }
 
 fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value> {
+    if let Lazy::Unreduced(xs, walk) = l {
+        // TLC's toSetEnum lists each member its walk meets into a ValueVec, which
+        // -maxSetSize bounds, then sorts them
+        if check_bound {
+            budget.check_set_size(xs.len() as u64)?;
+        }
+        return match walk {
+            Walk::Sorted => Ok(Value::Set(xs.clone())),
+            Walk::Elements => Value::set_unsized(xs.to_vec(), budget, false),
+        };
+    }
     if let Lazy::Cup(a, b) = l {
         if !a.is_set() || !b.is_set() {
             // TLC's SetCupValue.Enumerator fails when either side is not enumerable
@@ -2083,6 +2149,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Cup(..) | Lazy::Diff(..) => {
             unreachable!("lazy_len counts no unlisted set")
         }
+        Lazy::Unreduced(..) => unreachable!("an unreduced set is listed above"),
     }
 }
 
@@ -2212,6 +2279,12 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             || member(x, b, budget).map_err(Fault::demote_module)?),
         Lazy::Diff(a, b) => Ok(member(x, a, budget).map_err(Fault::demote_module)?
             && !member(x, b, budget).map_err(Fault::demote_module)?),
+        Lazy::Unreduced(xs, Walk::Sorted) => member(x, &Value::Set(xs.clone()), budget),
+        // TLC tests a member against the sets it built this one from, which the interpreter
+        // no longer holds, and the members it met are unsorted
+        Lazy::Unreduced(_, Walk::Elements) => Err(Fault::unsupported(format!(
+            "testing {x} for membership in {s}, built from a lazy union, which TLC tests against the sets it was built from"
+        ))),
         Lazy::Product(ss) => match x {
             Value::Seq(xs, _) => {
                 if xs.len() != ss.len() {

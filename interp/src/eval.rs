@@ -535,6 +535,10 @@ impl<'p> Machine<'p> {
             Expr::SetFilter(b, body) => {
                 let set = self.eval(&b.set, env, cx)?;
                 let budget = self.budget();
+                // TLC lists the members of a set enumeration or interval that pass into a
+                // ValueVec, which -maxSetSize bounds, and keeps a filter of any other set as
+                // a lazy SetPredValue
+                let reducible = value::is_reducible(&set);
                 let members = Members::of(&set, budget)?;
                 let mut out = Vec::new();
                 for i in 0..members.len() {
@@ -543,10 +547,15 @@ impl<'p> Machine<'p> {
                     let env2 = push(env, bind_slots(b, &x)?);
                     if lazily(self.bool(body, &env2, cx), "{x \\in S : P}'s P")? {
                         out.push(x);
-                        budget.check_set_size(out.len() as u64)?;
+                        if reducible {
+                            budget.check_set_size(out.len() as u64)?;
+                        }
                     }
                 }
-                members.subset(out, budget)
+                if reducible {
+                    return members.subset(out, budget);
+                }
+                Ok(members.unreduced(out))
             }
             Expr::SetMap(body, binds) => {
                 let sets = self.bind_sets(binds, env, cx)?;
@@ -1373,6 +1382,9 @@ pub(crate) enum Members {
     /// TLC's `SetCupValue.Enumerator` does
     Pair(Box<Members>, Box<Members>),
     Listed(Rc<[Value]>),
+    /// Members in TLC's `elements()` order, unsorted and with repeats, as a filter,
+    /// intersection or difference built over a lazy union meets them
+    Walk(Rc<[Value]>),
 }
 
 impl Members {
@@ -1398,6 +1410,7 @@ impl Members {
                     let mb = Self::of(b, budget)?;
                     return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
                 }
+                Lazy::Unreduced(xs, value::Walk::Elements) => return Ok(Self::Walk(xs.clone())),
                 _ => {}
             }
         }
@@ -1426,11 +1439,17 @@ impl Members {
         Value::set_unsized(picked, budget, false)
     }
 
+    /// The set TLC keeps lazy of `picked`, members taken from these in order, which keeps
+    /// the order these were met in where they are unsorted
+    pub(crate) fn unreduced(&self, picked: Vec<Value>) -> Value {
+        Value::unreduced_walk(picked, self.sorted())
+    }
+
     /// Whether the members are in TLC's order without repeats
     fn sorted(&self) -> bool {
         match self {
             Self::Interval(..) | Self::Subset(..) | Self::Listed(_) => true,
-            Self::Pair(..) => false,
+            Self::Pair(..) | Self::Walk(_) => false,
         }
     }
 
@@ -1438,7 +1457,7 @@ impl Members {
         match self {
             Self::Interval(_, n) | Self::Subset(_, n) => *n,
             Self::Pair(a, b) => a.len().saturating_add(b.len()),
-            Self::Listed(xs) => xs.len(),
+            Self::Listed(xs) | Self::Walk(xs) => xs.len(),
         }
     }
 
@@ -1450,7 +1469,7 @@ impl Members {
                 let n = a.len();
                 if i < n { a.get(i) } else { b.get(i - n) }
             }
-            Self::Listed(xs) => xs[i].clone(),
+            Self::Listed(xs) | Self::Walk(xs) => xs[i].clone(),
         }
     }
 }

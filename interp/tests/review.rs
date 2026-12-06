@@ -1697,3 +1697,19 @@ fn a_non_boolean_constraint_on_an_initial_state_stops_with_totals_so_far() {
         (1, 0, 0)
     );
 }
+
+#[test]
+fn a_lazy_set_operation_is_bounded_only_when_listed() {
+    // TLC keeps `UNION {1..600000, 600001..1200000}`, `((1..1100) \X (1..1000)) \ {<<2, 2>>}`
+    // and the `\cap` of two such products lazy, so membership in each passes under the
+    // default bound of 1,000,000, with 3 generated and 2 distinct, before listing anything
+    for name in ["LazyUnionDefault", "LazyDiffDefault", "LazyCapDefault"] {
+        let start = Instant::now();
+        assert_eq!(passed(name), (2, 3, 2), "{name}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{name} took {:?}",
+            start.elapsed()
+        );
+    }
+}

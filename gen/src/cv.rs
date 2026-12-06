@@ -57,6 +57,11 @@ pub enum Sym {
     Perms(CV),
     /// TLC's `Any`, which every value is a member of and which is never enumerated
     Any,
+    /// A set TLC keeps lazy (`SetCapValue`, `SetDiffValue`, `UnionValue`) whose members,
+    /// listed here, pass `-maxSetSize`: TLC tests membership in it without listing it, and
+    /// fails to list it anywhere it normalizes it, which the generator refuses rather than
+    /// tell apart from the walks TLC makes without listing it
+    Unlisted(CV),
     /// A large constant integer interval `lo..hi` (`hi >= lo`, length past `max_set_size`),
     /// kept symbolic so `Cardinality`, `IsFiniteSet` and `\in` work without listing it while
     /// keeping `CV::Set` strictly disjoint in size
@@ -166,6 +171,7 @@ impl CV {
                 Sym::RecSet(fs) => fs.iter().all(|(_, s)| s.is_nonempty()),
                 Sym::FuncSet(d, c) => d.count() == Some(0) || c.is_nonempty(),
                 Sym::Cup(ss) => ss.iter().any(CV::is_nonempty),
+                Sym::Unlisted(x) => x.is_nonempty(),
                 Sym::Perms(_) => true,
                 Sym::Diff(..) => false,
             },
@@ -256,6 +262,10 @@ impl CV {
                     "Attempted to compute the number of elements in {self}, which TLC cannot list"
                 )))
             }
+            // TLC sizes a lazy set by listing it, which fails past -maxSetSize
+            Sym::Unlisted(_) => Err(format!(
+                "the number of elements in {self}, which TLC lists past -maxSetSize to count"
+            )),
             // the generator keeps a union described when a side is infinite, which TLC
             // cannot list, or too large for it to list
             Sym::Cup(xs) => {
@@ -356,6 +366,7 @@ impl CV {
                 }
                 Sym::RecSet(fs) => fs.iter().any(|(_, v)| v.holds_unsized_interval()),
                 Sym::Product(xs) | Sym::Cup(xs) => xs.iter().any(CV::holds_unsized_interval),
+                Sym::Unlisted(x) => x.holds_unsized_interval(),
             },
         }
     }
@@ -427,7 +438,7 @@ impl CV {
                 }
                 Ok(false)
             }
-            Sym::Cup(_) | Sym::Diff(..) => Err(format!(
+            Sym::Cup(_) | Sym::Diff(..) | Sym::Unlisted(_) => Err(format!(
                 "whether {self} is empty, which TLC answers by listing it as it built it"
             )),
         }
@@ -506,6 +517,13 @@ impl CV {
         if let (Ok(x), Ok(y)) = (a.elems(), b.elems()) {
             return Ok(CV::set(x.into_iter().chain(y).collect()));
         }
+        CV::cup_described(a, b)
+    }
+
+    /// `a \cup b` kept described, as TLC keeps a `SetCupValue` it builds lazily, which only
+    /// membership tests: its operands, a Reducible one first as TLC puts it, unions taken
+    /// apart and empty listed operands left out
+    pub fn cup_described(a: CV, b: CV) -> R<CV> {
         let reducible = |v: &CV| {
             matches!(v, CV::Set(_)) || matches!(v, CV::Sym(s) if matches!(**s, Sym::Interval(..)))
         };
@@ -702,6 +720,9 @@ impl CV {
                 Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) | Sym::Cup(_) | Sym::Diff(..) => {
                     Err(format!("cannot enumerate the infinite set {self}"))
                 }
+                Sym::Unlisted(_) => Err(format!(
+                    "listing {self}, which TLC keeps lazy and fails to list past -maxSetSize"
+                )),
                 // TLC stops on any use of Any that lists it, such as its emptiness
                 Sym::Any => Err(eval_error("Shouldn't enumerate the value ANY".into())),
                 // TLC walks an interval without a `ValueVec`, so listing one is no error of
@@ -888,6 +909,7 @@ impl CV {
                 ),
                 Sym::Product(xs) => all(xs, " \\X "),
                 Sym::Cup(xs) => all(xs, " \\cup "),
+                Sym::Unlisted(x) => x.brief(),
                 Sym::Diff(a, b) => format!("{} \\ {}", a.brief(), b.brief()),
                 Sym::Perms(b) => format!("Permutations({})", b.brief()),
                 Sym::Interval(lo, hi) => format!("{lo}..{hi}"),
@@ -906,6 +928,7 @@ impl CV {
                 Sym::RecSet(fs) => fs.iter().any(|(_, x)| x.is_empty_set()),
                 Sym::FuncSet(d, c) => d.is_nonempty() && c.is_empty_set(),
                 Sym::Cup(ss) => ss.iter().all(CV::is_empty_set),
+                Sym::Unlisted(x) => x.is_empty_set(),
                 Sym::Nat
                 | Sym::Int
                 | Sym::Str
@@ -930,7 +953,7 @@ impl CV {
             CV::Set(_) => true,
             CV::Sym(sym) => match &**sym {
                 Sym::Nat | Sym::Int | Sym::Str | Sym::Any => false,
-                Sym::Interval(..) => true,
+                Sym::Interval(..) | Sym::Unlisted(_) => true,
                 // only <<>> is a sequence over the empty set
                 Sym::Seq(e) => e.finite_in(ord)? && e.is_empty_set(),
                 Sym::FuncSet(d, c) => {
@@ -1078,6 +1101,8 @@ impl CV {
             }
             CV::Sym(sym) => match &**sym {
                 Sym::Any => Ok(true),
+                // TLC tests membership in a lazy set without listing it
+                Sym::Unlisted(x) => self.member_in(x, ord),
                 Sym::Interval(lo, hi) => match self {
                     CV::Int(i) => Ok(*lo <= *i && *i <= *hi),
                     CV::Model(m) if model_type(m).is_none() => Ok(false),

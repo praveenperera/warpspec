@@ -530,6 +530,7 @@ impl Builtins {
                 | Sym::RecSet(_)
                 | Sym::Cup(_)
                 | Sym::Diff(..)
+                | Sym::Unlisted(_)
                 | Sym::Perms(_) => match v.count() {
                     Some(n) if n <= bound => Ok(()),
                     // an infinite set is TLC's error however TLC built it, which `op`
@@ -3091,6 +3092,10 @@ fn check_strict_string(v: &CV) -> R<()> {
             "Attempted to enumerate {v}, which TLC cannot list, to compute ToString"
         ))),
         Sym::Perms(_) => members(v),
+        // TLC lists a lazy set to write it, which fails past -maxSetSize
+        Sym::Unlisted(_) => Err(format!(
+            "ToString of {v}, which TLC lists past -maxSetSize to write"
+        )),
         Sym::Subset(b) => {
             if b.tlc_size()? < TLC_LISTED_SUBSET_BASE as u64 {
                 members(v)
@@ -3311,6 +3316,7 @@ fn write_sym(o: &mut String, s: &Sym, ord: Option<&Printer>) {
         }
         Sym::Product(xs) => join(o, xs, " \\X "),
         Sym::Cup(xs) => join(o, xs, " \\cup "),
+        Sym::Unlisted(x) => write_tlc(o, x, ord),
         Sym::Diff(a, b) => {
             write_tlc(o, a, ord);
             o.push_str(" \\ ");

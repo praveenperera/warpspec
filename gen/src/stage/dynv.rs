@@ -809,7 +809,7 @@ impl Gen<'_> {
                     }
                     acc
                 }
-                Sym::Diff(..) | Sym::Perms(_) | Sym::Interval(..) => {
+                Sym::Diff(..) | Sym::Perms(_) | Sym::Interval(..) | Sym::Unlisted(_) => {
                     return Err(format!(
                         "membership of an interned value in {c}, which the generator does not test lazily"
                     ));

@@ -254,6 +254,9 @@ impl<'p> Machine<'p> {
                 // enumerable set, so `0 \cap {}` iterates `{}` and returns `{}` without
                 // rejecting `0`
                 let unlisted = |v: &Value| matches!(v, Value::Lazy(l) if is_unlisted(l));
+                // a Reducible operand lists the intersection into a ValueVec, which
+                // -maxSetSize bounds; without one TLC keeps a lazy SetCapValue
+                let reducible = is_reducible(&a) || is_reducible(&b);
                 let (small, other) = if is_reducible(&a) {
                     (a, b)
                 } else if is_reducible(&b) {
@@ -273,16 +276,24 @@ impl<'p> Machine<'p> {
                     let x = ms.get(i);
                     if value::member(&x, &other, budget).map_err(Fault::demote_module)? {
                         out.push(x);
-                        budget.check_set_size(out.len() as u64)?;
+                        if reducible {
+                            budget.check_set_size(out.len() as u64)?;
+                        }
                     }
                 }
-                ms.subset(out, budget)
+                if reducible {
+                    return ms.subset(out, budget);
+                }
+                Ok(ms.unreduced(out))
             }
             Bi::SetMinus => {
                 let (a, b) = (ev(0)?, ev(1)?);
                 if matches!(&a, Value::Lazy(l) if is_unlisted(l)) {
                     return Ok(Value::Lazy(Rc::new(Lazy::Diff(a, b))));
                 }
+                // a Reducible `a` lists the difference into a ValueVec, which -maxSetSize
+                // bounds; any other `a` TLC keeps as a lazy SetDiffValue
+                let reducible = is_reducible(&a);
                 let budget = self.budget();
                 let ma = Members::of(&a, budget)?;
                 let mut out = Vec::new();
@@ -291,10 +302,15 @@ impl<'p> Machine<'p> {
                     let x = ma.get(i);
                     if !value::member(&x, &b, budget).map_err(Fault::demote_module)? {
                         out.push(x);
-                        budget.check_set_size(out.len() as u64)?;
+                        if reducible {
+                            budget.check_set_size(out.len() as u64)?;
+                        }
                     }
                 }
-                ma.subset(out, budget)
+                if reducible {
+                    return ma.subset(out, budget);
+                }
+                Ok(ma.unreduced(out))
             }
             Bi::Subseteq => {
                 let (a, b) = (ev(0)?, ev(1)?);
@@ -304,6 +320,12 @@ impl<'p> Machine<'p> {
             Bi::BigUnion => {
                 let s = ev(0)?;
                 let budget = self.budget();
+                // TLC's UnionValue.union merges a set enumeration of set enumerations at
+                // once, adding each member it does not hold yet to a ValueVec, so
+                // -maxSetSize bounds the union without repeats; any other UNION it keeps as
+                // a lazy UnionValue
+                let combine =
+                    matches!(&s, Value::Set(xs) if xs.iter().all(|m| matches!(m, Value::Set(_))));
                 let ms = Members::of(&s, budget)?;
                 let mut xs = Vec::new();
                 let mut nonempty_sets = 0usize;
@@ -311,7 +333,6 @@ impl<'p> Machine<'p> {
                     budget.tick()?;
                     let m = ms.get(i);
                     let mm = Members::of(&m, budget)?;
-                    budget.check_set_size(mm.len() as u64)?;
                     if mm.len() > 0 {
                         nonempty_sets += 1;
                     }
@@ -320,7 +341,17 @@ impl<'p> Machine<'p> {
                         xs.push(mm.get(j));
                     }
                 }
-                Value::set(xs, budget, nonempty_sets >= 2)
+                if !combine {
+                    // a lazy UnionValue walks each member's members in turn, repeats and all,
+                    // and lists that walk to normalize it
+                    let sorted = value::strictly_sorted(&xs, budget)?;
+                    return Ok(Value::unreduced_walk(xs, sorted));
+                }
+                let union = Value::set_unsized(xs, budget, nonempty_sets >= 2)?;
+                if let Value::Set(u) = &union {
+                    budget.check_set_size(u.len() as u64)?;
+                }
+                Ok(union)
             }
             Bi::Domain => ev(0)?.domain(),
             Bi::Seq => {

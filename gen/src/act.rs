@@ -8,7 +8,7 @@
 //! with literal bindings: guards over the current state (which become one bit of the
 //! enabled mask), guards that read primed variables, and the primed assignments
 
-use crate::cv::{CV, EVAL_ERROR, R};
+use crate::cv::{CV, EVAL_ERROR, R, Sym};
 use crate::stage::{
     Bind, Cx, Env, FAMILY_COPY_BYTES, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh, Gen, Kind,
     SetX, V, WITNESS_ELEMS, bind, bound_before_enabled, is_fresh, lookup,
@@ -1441,6 +1441,12 @@ impl<'a> Gen<'a> {
             if let Some(out) = self.pick_sparse(&mut b0, &v, &s)? {
                 return Ok(out);
             }
+            // TLC walks a lazy set an `x' \in` ranges over with no `ValueVec`, so one past
+            // -maxSetSize is walked as it would be listed
+            let s = match s {
+                V::C(CV::Sym(ref sym)) if let Sym::Unlisted(inner) = &**sym => V::C(inner.clone()),
+                s => s,
+            };
             // a listed set's members are taken as they are, not copied, unless TLC lists them
             // in another order
             let s = match s {

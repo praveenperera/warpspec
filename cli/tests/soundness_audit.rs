@@ -127,3 +127,6 @@ mod init_tlc_order;
 
 #[path = "soundness_audit/stop_totals.rs"]
 mod stop_totals;
+
+#[path = "soundness_audit/lazy_sets.rs"]
+mod lazy_sets;

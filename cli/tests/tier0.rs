@@ -335,9 +335,12 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
     );
     assert_eq!(counts(&v), (64, 193, 7));
 
-    // a VIEW, cold and past the limit, where the JIT refuses it: TLC's counts either way
+    // a VIEW, cold on tier 0 and past the limit on the JIT: TLC's counts either way
     let view = "cli/tests/specs/CountdownView.cfg";
-    for (env, how) in [(&stay[..], "checked"), (&promote[..], "fallback")] {
+    for (env, how, backend) in [
+        (&stay[..], "checked", "interp"),
+        (&promote[..], "promoted", "jit"),
+    ] {
         let (code, v) = check(
             &["check", countdown, view, "--cpu", "--no-cache", "--json"],
             env,
@@ -345,7 +348,7 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
         assert_eq!(code, Some(0), "{v}");
         assert_eq!(
             (outcome(&v), &v["cpu_backend"]),
-            (how, &"interp".into()),
+            (how, &backend.into()),
             "{v}"
         );
         assert_eq!(counts(&v), (2, 3, 2));

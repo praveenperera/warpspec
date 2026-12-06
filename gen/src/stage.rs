@@ -25,8 +25,10 @@ mod cycle;
 pub mod dynv;
 mod map;
 mod rec;
+mod set_build;
 mod words;
 use map::holds_map;
+use set_build::SetBuild;
 use temp::Temp;
 mod fold;
 mod rtfun;
@@ -2696,7 +2698,7 @@ fn set_empty(c: &CV, ord: &TlcOrder) -> R<bool> {
                 return Err(eval_error("Shouldn't call isEmpty() on value ANY".into()));
             }
             // TLC lists these to find
-            Sym::Cup(_) | Sym::Diff(..) | Sym::Perms(_) => c.elems()?.is_empty(),
+            Sym::Cup(_) | Sym::Diff(..) | Sym::Perms(_) | Sym::Unlisted(_) => c.elems()?.is_empty(),
         },
         _ => return Err(format!("{c} is not a set")),
     })
@@ -5552,8 +5554,48 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
+    /// The constant result `res` of `op`, a union of `parts` where it has them, as TLC builds
+    /// it (`build`): bounded by `-maxSetSize` where TLC lists it, and refused past the bound
+    /// where the generator cannot tell whether TLC does. Where TLC keeps it lazy, past the
+    /// bound it is held described, as TLC tests membership in it but fails to normalize it.
+    /// `walked` counts the members TLC's walk of the lazy result lists to normalize it, a
+    /// member of both sides of a union twice
+    fn built(
+        &self,
+        op: &str,
+        build: SetBuild,
+        res: CV,
+        walked: usize,
+        parts: Option<(&CV, &CV)>,
+    ) -> R<CV> {
+        let CV::Set(xs) = &res else {
+            return Ok(res);
+        };
+        let past = |n: usize| (n as u64) > self.value_vec_bound();
+        match build {
+            SetBuild::Listed => {
+                self.check_set_size(xs.len())?;
+                Ok(res)
+            }
+            SetBuild::Tested => Ok(res),
+            SetBuild::Lazy if !past(walked) => Ok(res),
+            SetBuild::Lazy => match parts {
+                Some((x, y)) => CV::cup_described(x.clone(), y.clone()),
+                None => Ok(CV::Sym(Box::new(Sym::Unlisted(res)))),
+            },
+            SetBuild::Unknown if past(walked.max(xs.len())) => Err(SetBuild::unknown(
+                op,
+                &format!(
+                    "of {walked} members, past -maxSetSize {}",
+                    self.builtins.max_set_size()
+                ),
+            )),
+            SetBuild::Unknown => Ok(res),
+        }
+    }
+
     /// Constant `\cup`, `\cap`, or `\` when at least one side is a large `Sym::Interval`
-    fn interval_set_op(&self, op: &str, x: &CV, y: &CV) -> R<CV> {
+    fn interval_set_op(&self, op: &str, x: &CV, y: &CV, build: SetBuild) -> R<CV> {
         let as_iv = |c: &CV| match c {
             CV::Sym(s) if let Sym::Interval(lo, hi) = **s => Some((lo, hi)),
             _ => None,
@@ -5663,8 +5705,8 @@ impl<'a> Gen<'a> {
                             out.push(e);
                         }
                     }
-                    self.check_set_size(out.len())?;
-                    Ok(CV::set(out))
+                    let n = out.len();
+                    self.built(op, build, CV::set(out), n, None)
                 }
                 (None, None) => unreachable!(),
             },
@@ -5845,7 +5887,15 @@ impl<'a> Gen<'a> {
         self.sp_from_values(cx, picked).map(Some)
     }
 
+    /// `a op b` for `\cup`, `\cap` or `\`, TLC's way of building it told by the values alone
     fn set_op(&self, cx: &mut Cx, op: &str, a: V, b: V) -> R<V> {
+        let build = SetBuild::of(op, Self::held_value(&a), Self::held_value(&b));
+        self.set_op_as(cx, op, a, b, build)
+    }
+
+    /// `a op b` for `\cup`, `\cap` or `\`, where TLC builds a constant result as `build`
+    /// says, comparing members and bounding it by `-maxSetSize` only where it lists it
+    fn set_op_as(&self, cx: &mut Cx, op: &str, a: V, b: V, build: SetBuild) -> R<V> {
         if Self::any_h(&a, &b) {
             return self.h_set_op(cx, op, &a, &b);
         }
@@ -5912,7 +5962,7 @@ impl<'a> Gen<'a> {
             if matches!(x, CV::Sym(s) if matches!(**s, Sym::Interval(..)))
                 || matches!(y, CV::Sym(s) if matches!(**s, Sym::Interval(..)))
             {
-                return self.interval_set_op(op, x, y).map(V::C);
+                return self.interval_set_op(op, x, y, build).map(V::C);
             }
             if op == "\\cup" && (x.elems().is_err() || y.elems().is_err()) {
                 return Ok(V::C(CV::cup(x.clone(), y.clone())?));
@@ -5920,8 +5970,12 @@ impl<'a> Gen<'a> {
             if op == "\\" && !x.finite_in(Some(&self.order))? && y.elems().is_ok() {
                 return Ok(V::C(CV::Sym(Box::new(Sym::Diff(x.clone(), y.clone())))));
             }
+            let (x0, y0) = (x, y);
             let (x, y) = (x.elems()?, y.elems()?);
-            // TLC compares elements across nonempty sides of \cup, \cap and \
+            // TLC compares elements across nonempty sides of \cup, \cap and \ where it lists
+            // the result. Where it keeps it lazy it compares nothing until it normalizes it,
+            // which a set of members of kinds TLC cannot compare must not be listed for: a lazy
+            // union stays described, which only membership tests, and the rest are refused
             if !x.is_empty()
                 && !y.is_empty()
                 && !stop_rows(
@@ -5933,19 +5987,33 @@ impl<'a> Gen<'a> {
                 )
                 .is_empty()
             {
-                return Err(eval_error(format!(
-                    "cannot compare elements of mixed kinds in {op}"
-                )));
+                return match build {
+                    SetBuild::Listed | SetBuild::Tested => Err(eval_error(format!(
+                        "cannot compare elements of mixed kinds in {op}"
+                    ))),
+                    SetBuild::Lazy if op == "\\cup" => {
+                        Ok(V::C(CV::cup_described(x0.clone(), y0.clone())?))
+                    }
+                    SetBuild::Lazy => Err(format!(
+                        "{op} of constant sets of mixed kinds, which TLC keeps lazy and compares \
+                         only where it lists it"
+                    )),
+                    SetBuild::Unknown => Err(SetBuild::unknown(op, "of mixed kinds")),
+                };
             }
+            let pair_len = x.len() + y.len();
             let res = CV::set(match op {
                 "\\cup" => x.into_iter().chain(y).collect(),
                 "\\cap" => x.into_iter().filter(|e| y.contains(e)).collect(),
                 _ => x.into_iter().filter(|e| !y.contains(e)).collect(),
             });
-            if let CV::Set(ref xs) = res {
-                self.check_set_size(xs.len())?;
-            }
-            return Ok(V::C(res));
+            let walked = match (op, &res) {
+                ("\\cup", _) => pair_len,
+                (_, CV::Set(xs)) => xs.len(),
+                _ => 0,
+            };
+            let parts = (op == "\\cup").then_some((x0, y0));
+            return Ok(V::C(self.built(op, build, res, walked, parts)?));
         }
         // a universe holding the constant elements of either side, so `Nodes \ DOMAIN f`
         // keeps model values the runtime side's universe of integers lacks
@@ -5966,7 +6034,7 @@ impl<'a> Gen<'a> {
                     return self.set_op_in(cx, op, a, b, u);
                 }
                 if matches!(a, V::Set(..)) || matches!(b, V::Set(..)) {
-                    return self.set_op(cx, op, a, b);
+                    return self.set_op_as(cx, op, a, b, build);
                 }
                 return Err(format!("{op} on set literals with runtime elements"));
             }
@@ -6529,7 +6597,7 @@ impl<'a> Gen<'a> {
         }
         let listed = matches!(y, V::Set(..)) || matches!(y, V::C(c) if c.elems().is_ok());
         if listed && matches!(x, V::C(_) | V::Set(..) | V::Elems(_)) {
-            let d = self.set_op(cx, "\\", x.clone(), y.clone())?;
+            let d = self.set_op_as(cx, "\\", x.clone(), y.clone(), SetBuild::Tested)?;
             return self.eq(cx, &d, &V::C(CV::Set(vec![])));
         }
         if let V::Elems(xs) = x {
@@ -6765,7 +6833,8 @@ impl<'a> Gen<'a> {
             .all(|(_, g)| matches!(g, V::C(CV::Bool(true))));
         if all_const || all_in {
             let set = self.set_of_picked(cx, picked)?;
-            return self.union_of(cx, set);
+            let build = self.image_union_build(env, x);
+            return self.union_of(cx, set, build);
         }
         self.union_guarded(cx, picked)
     }
@@ -6789,23 +6858,61 @@ impl<'a> Gen<'a> {
         self.set_of_picked(cx, members)
     }
 
-    /// UNION of a set of sets
-    fn union_of(&self, cx: &mut Cx, v: V) -> R<V> {
+    /// UNION of the finite sets `members`, whose members are `lists`, where TLC keeps it lazy
+    /// or the generator cannot tell: listed where TLC could normalize it, which lists each
+    /// member's members, repeats and all, comparing them. Past `-maxSetSize` or with members
+    /// TLC cannot compare, a lazy union stays described, which only membership tests, and
+    /// one the generator cannot tell is refused
+    fn union_unlisted(&self, members: Vec<CV>, lists: Vec<Vec<CV>>, build: SetBuild) -> R<CV> {
+        let walked: usize = lists.iter().map(Vec::len).sum();
+        let all: Vec<CV> = lists.into_iter().flatten().collect();
+        let past = (walked as u64) > self.value_vec_bound();
+        let mixed = sort_stops(&all, &self.order);
+        if !past && !mixed {
+            return Ok(CV::set(all));
+        }
+        if build != SetBuild::Lazy {
+            let what = if mixed {
+                "of mixed kinds".to_string()
+            } else {
+                format!(
+                    "of {walked} members, past -maxSetSize {}",
+                    self.builtins.max_set_size()
+                )
+            };
+            return Err(SetBuild::unknown("UNION", &what));
+        }
+        let mut acc = CV::Set(vec![]);
+        for m in members {
+            acc = CV::cup_described(acc, m)?;
+        }
+        Ok(acc)
+    }
+
+    /// UNION of a set of sets, which TLC builds as `build` says
+    fn union_of(&self, cx: &mut Cx, v: V, build: SetBuild) -> R<V> {
         match v {
             V::H(h) => Ok(V::H(self.h_call(cx, "u32", "big_union", &h))),
             // a member that is infinite keeps the union described; reuse set_op so
-            // cross-kind comparisons, Sym::Interval and max_set_size are all enforced
+            // cross-kind comparisons, Sym::Interval and max_set_size are enforced where TLC
+            // lists the union, on the members it holds so far, as it adds each one it lacks
             V::C(c) => {
+                let members = c.elems()?;
+                if build != SetBuild::Listed
+                    && let Ok(lists) = members.iter().map(CV::elems).collect::<R<Vec<_>>>()
+                {
+                    return self.union_unlisted(members, lists, build).map(V::C);
+                }
                 let mut acc = V::C(CV::Set(vec![]));
-                for s in c.elems()? {
-                    acc = self.set_op(cx, "\\cup", acc, V::C(s))?;
+                for s in members {
+                    acc = self.set_op_as(cx, "\\cup", acc, V::C(s), build)?;
                 }
                 Ok(acc)
             }
             V::Elems(xs) => {
                 let mut acc = V::C(CV::Set(vec![]));
                 for x in xs {
-                    acc = self.set_op(cx, "\\cup", acc, x)?;
+                    acc = self.set_op_as(cx, "\\cup", acc, x, build)?;
                 }
                 Ok(acc)
             }
@@ -7106,6 +7213,8 @@ impl<'a> Gen<'a> {
                 }
                 acc
             }
+            // TLC tests membership in a lazy set without listing it
+            Sym::Unlisted(inner) => self.mem(cx, x, &C(inner.clone()))?,
             Sym::Diff(a, b) => {
                 let inside = self.mem(cx, x, &C(a.clone()))?;
                 let out = self.test_reached(cx, &inside, |cx| self.mem(cx, x, &C(b.clone())))?;
@@ -13158,7 +13267,10 @@ impl<'a> Gen<'a> {
                 let h = self.lift(cx, &v)?;
                 V::X(Box::new(SetX::Subset(V::H(h))))
             }
-            ("UNION", v) => self.union_of(cx, v)?,
+            ("UNION", v) => {
+                let build = self.union_build(env, x);
+                self.union_of(cx, v, build)?
+            }
             ("DOMAIN", V::H(h)) => V::H(self.h_call(cx, "u32", "domain", &h)),
             ("DOMAIN", v) => match &v {
                 V::Map { keys, dom, .. } => V::Set(keys.clone(), dom.clone()),
@@ -13573,6 +13685,13 @@ impl<'a> Gen<'a> {
                     return Ok(v);
                 }
                 let s = self.ev(cx, env, &b.set)?;
+                // TLC lists a filter over a set enumeration or interval as it builds it, and
+                // keeps one over any other set lazy
+                let build = match self.held_of(env, &b.set, &s) {
+                    set_build::Held::Lazy => SetBuild::Lazy,
+                    set_build::Held::Unknown => SetBuild::Unknown,
+                    _ => SetBuild::Listed,
+                };
                 let s = self.wide_elems(cx, &s)?.unwrap_or(s);
                 // over a sparse set, each slot's member is kept where it satisfies P
                 if matches!(s, V::Sparse(..)) {
@@ -13591,6 +13710,13 @@ impl<'a> Gen<'a> {
                 // at a time: a filter over a constant set of millions of records, as an Init
                 // may range over, would otherwise hold them all, several times over
                 let dom: Box<dyn Iterator<Item = (V, V)>> = match self.ev(cx, env, &b.set)? {
+                    // TLC walks an interval past -maxSetSize to filter it, bounding only the
+                    // members it keeps
+                    C(c @ CV::Sym(_))
+                        if Self::held_value(&C(c.clone())) == set_build::Held::Interval =>
+                    {
+                        Box::new(c.walk()?.into_iter().map(|x| (C(x), C(CV::Bool(true)))))
+                    }
                     C(c @ (CV::Set(_) | CV::Sym(_))) => {
                         Box::new(c.members()?.map(|x| (C(x), C(CV::Bool(true)))))
                     }
@@ -13628,8 +13754,22 @@ impl<'a> Gen<'a> {
                     }
                 }
                 if picked.is_empty() {
-                    C(CV::set(kept))
+                    let n = kept.len();
+                    C(self.built("{x \\in S : P}", build, CV::set(kept), n, None)?)
                 } else {
+                    // TLC bounds the members a filter it lists keeps, which only the run
+                    // counts here
+                    let n = picked.len() + kept.len();
+                    if build != SetBuild::Lazy && (n as u64) > self.value_vec_bound() {
+                        if build == SetBuild::Listed {
+                            self.check_set_size(kept.len())?;
+                        }
+                        return Err(format!(
+                            "a filter over {n} members, past -maxSetSize {}, keeps a number of \
+                             them known only at run time, which TLC bounds where it lists it",
+                            self.builtins.max_set_size()
+                        ));
+                    }
                     picked.extend(kept.into_iter().map(|x| (x, C(CV::Bool(true)))));
                     self.set_from_bits(cx, &s, picked)?
                 }
@@ -14357,7 +14497,7 @@ impl<'a> Gen<'a> {
     fn ev_set_parts(&self, cx: &mut Cx, env: &Env<'a>, s: &'a Ast) -> R<()> {
         let base = match s {
             Ast::Prefix("SUBSET", y) => &**y,
-            Ast::SetFilter(b, _) if self.listed_by_tlc(env, &b.set) => {
+            Ast::SetFilter(b, _) if self.held_written(env, &b.set) != set_build::Held::Lazy => {
                 let mut built = cx.clone();
                 match self.ev(&mut built, env, s) {
                     Ok(_) => {
@@ -14371,7 +14511,9 @@ impl<'a> Gen<'a> {
                     {
                         return Err(m);
                     }
-                    // a filter the generator cannot build is still tested element by element
+                    // a filter the generator cannot build is still tested element by element,
+                    // unless TLC's build may stop past -maxSetSize
+                    Err(m) if self.past_bound(cx, env, &b.set) => return Err(m),
                     Err(_) => &b.set,
                 }
             }
@@ -14396,31 +14538,18 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Whether TLC builds a filter over `t` when it evaluates it: when `t` is a set it lists,
-    /// such as an enumeration, an interval or what `\cup` or a set map gives. Over `SUBSET`, a
-    /// set of functions, records or tuples, `Seq` or `Nat`, TLC keeps the predicate and tests
-    /// it on the elements a membership asks about
-    fn listed_by_tlc(&self, env: &Env<'a>, t: &'a Ast) -> bool {
-        match t {
-            Ast::Prefix("SUBSET", _) | Ast::FuncSet(..) | Ast::RecordSet(_) | Ast::Product(_) => {
-                false
-            }
-            Ast::Apply(n, _) if n.strip_prefix(STANDARD).unwrap_or(n) == "Seq" => false,
-            Ast::Ident(n)
-                if matches!(
-                    n.strip_prefix(STANDARD).unwrap_or(n),
-                    "Nat" | "Int" | "Real" | "STRING"
-                ) =>
-            {
-                false
-            }
-            Ast::SetFilter(b, _) => self.listed_by_tlc(env, &b.set),
-            Ast::Ident(n) => match self.global_def(env, n) {
-                Some(body) => self.listed_by_tlc(&None, body),
-                None => true,
-            },
-            _ => true,
-        }
+    /// Whether TLC may list a filter over the set `t` past its `ValueVec` bound: false where
+    /// the value is one TLC keeps lazy, such as `Nat`, and otherwise whether it has more
+    /// members than the bound, or a number the generator cannot tell
+    fn past_bound(&self, cx: &Cx, env: &Env<'a>, t: &'a Ast) -> bool {
+        let mut cx = cx.clone();
+        let n = match self.ev(&mut cx, env, t) {
+            Ok(v) if Self::held_value(&v) == set_build::Held::Lazy => return false,
+            Ok(V::C(c)) => c.count(),
+            Ok(v) => self.domain_of(&mut cx, &v).ok().map(|d| d.len() as u128),
+            Err(_) => None,
+        };
+        n.is_none_or(|n| n > u128::from(self.value_vec_bound()))
     }
 
     /// Whether every element of `x` passes `inside`, tested as TLC tests a subset: in order,
@@ -14527,7 +14656,7 @@ impl<'a> Gen<'a> {
                 if matches!(yv, V::C(_)) {
                     return Ok(None);
                 }
-                let r = self.set_op(cx, "\\", x.clone(), yv)?;
+                let r = self.set_op_as(cx, "\\", x.clone(), yv, SetBuild::Tested)?;
                 Ok(Some(self.eq(cx, &r, &V::C(CV::Set(vec![])))?))
             }
             Ast::SetFilter(b, pred) => {
@@ -14832,7 +14961,10 @@ impl<'a> Gen<'a> {
             "+" | "-" | "*" | "\\div" | "%" | "^" | "<" | "<=" | "=<" | ">" | ">=" | "\\leq"
             | "\\geq" => self.arith(cx, op, x, y),
             ".." => self.range(cx, &x, &y),
-            "\\cup" | "\\cap" | "\\" => self.set_op(cx, op, x, y),
+            "\\cup" | "\\cap" | "\\" => {
+                let build = self.set_build(env, op, (a, &x), (b, &y));
+                self.set_op_as(cx, op, x, y, build)
+            }
             "\\subseteq" => self.subseteq(cx, &x, &y),
             "\\supseteq" => self.subseteq(cx, &y, &x),
             "\\subset" => {

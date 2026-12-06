@@ -1870,11 +1870,12 @@ fn view_liveness_finds_tlcs_counterexample() {
     );
 }
 
-/// Only the rustc runner checks liveness PROPERTIES on TLC's graph of views, so a VIEW model
-/// with them goes there under `auto` with a note naming the PROPERTY, an explicit
-/// `--cpu-backend jit` refuses it, and `--skip-liveness` checks its safety on the JIT
+/// Only the rustc runner checks liveness PROPERTIES on TLC's graph of views, and `auto` never
+/// runs cargo, so a VIEW model with them is refused under `auto` with the PROPERTY named and
+/// a hint to `--cpu-backend rustc`, which checks it, an explicit `--cpu-backend jit` refuses
+/// it, and `--skip-liveness` checks its safety on the JIT
 #[test]
-fn view_liveness_goes_to_the_rustc_runner() {
+fn view_liveness_needs_the_rustc_runner() {
     let args = [
         "check",
         "cli/tests/specs/Countdown.tla",
@@ -1882,14 +1883,24 @@ fn view_liveness_goes_to_the_rustc_runner() {
         "--cpu",
         "--json",
     ];
-    let v = json(&run(&args));
-    assert_eq!(v["cpu_backend"], "rustc", "{v}");
+    let out = run(&args);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["error"]["kind"], "generation", "{v}");
     assert!(
-        v["notes"]
-            .to_string()
-            .contains("PROPERTY Done needs the liveness pass"),
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("PROPERTY Done needs the liveness pass")),
         "{v}"
     );
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .is_some_and(|m| m.contains("--cpu-backend rustc")),
+        "{v}"
+    );
+    let v = json(&run(&[&args[..], &["--cpu-backend", "rustc"]].concat()));
+    assert_eq!(v["cpu_backend"], "rustc", "{v}");
     let out = run(&[&args[..], &["--cpu-backend", "jit"]].concat());
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
