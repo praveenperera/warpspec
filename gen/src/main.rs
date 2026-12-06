@@ -8225,11 +8225,9 @@ fn above_constant_in(g: &Gen, a: &Ast, seen: &mut HashSet<usize>, local: &mut Ve
     let shadowed = |local: &[String], n: &str| local.iter().any(|l| l == n);
     match a {
         // the Java operators TLC gives a level above constant (`minLevel = 1`), as they read
-        // the checker's state; a spec's own definition of the name is no such operator
+        // the checker's state
         Ast::Ident(n) | Ast::Apply(n, _)
-            if level::STATE_LEVEL_JAVA.contains(&n.as_str())
-                && !shadowed(local, n)
-                && !g.defs.contains_key(n.as_str()) =>
+            if !shadowed(local, n) && level::reads_checker_state(g, n) =>
         {
             return true;
         }
