@@ -458,6 +458,13 @@ pub const GEN_MODELS: &[GenModel] = &[
         &[],
     ),
     m(
+        "live_init_replay",
+        "regress",
+        "LiveInitReplay.tla",
+        "LiveInitReplay.cfg",
+        &[],
+    ),
+    m(
         "live_init_prune_div",
         "regress",
         "LiveInitPruneDiv.tla",

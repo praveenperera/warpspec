@@ -34,6 +34,7 @@ mod dump;
 mod explore;
 mod fair;
 pub mod generated;
+pub mod init_order;
 mod lamport;
 mod liveness;
 mod memory;

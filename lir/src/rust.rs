@@ -111,6 +111,7 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         one_worker: m.consts.contains_key("RT_ONE_WORKER") && m.int_const("RT_ONE_WORKER")? != 0,
         optimized: false,
         init_error: m.init_error.clone(),
+        init_order: m.init_order.clone(),
     };
     // the atoms only the liveness pass reads: outside the subset, they are left out with the
     // reason, so the safety search still lowers
@@ -312,7 +313,8 @@ struct LiveCode {
     state_atoms: u64,
     step_atoms: u64,
     /// `state` and `step`, renamed `live_state` and `live_step`, with `out` given its length,
-    /// and `step_fault`, renamed `live_step_fault`, where the model has it
+    /// `step_fault`, renamed `live_step_fault`, and `init`, renamed `live_init` with `out`
+    /// given its length, where the model has them
     fns: Vec<(ItemFn, Sig)>,
     tables: BTreeMap<String, Table>,
 }
@@ -388,6 +390,30 @@ impl LiveCode {
         }) {
             let mut f = (*f).clone();
             f.sig.ident = syn::Ident::new("live_step_fault", f.sig.ident.span());
+            let sig = m.sig(&f)?;
+            fns.push((f, sig));
+        }
+        // the PROPERTIES' initial predicates alone, which the CPU's replay of Init after an
+        // error in an initial state's tableau checks and a model generated before it lacks
+        if let Some(f) = items.iter().find_map(|it| match it {
+            Item::Fn(f) if f.sig.ident == "init" => Some(f),
+            _ => None,
+        }) {
+            let mut f = (*f).clone();
+            f.sig.ident = syn::Ident::new("live_init", f.sig.ident.span());
+            let out = f
+                .sig
+                .inputs
+                .iter_mut()
+                .find_map(|a| match a {
+                    FnArg::Typed(pt) if matches!(&*pt.pat, Pat::Ident(i) if i.ident == "out") => {
+                        Some(pt)
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| "live::init has no out parameter".to_string())?;
+            *out.ty = syn::parse_str::<Type>(&format!("&mut [u64; {}]", words(state_atoms)))
+                .map_err(|e| e.to_string())?;
             let sig = m.sig(&f)?;
             fns.push((f, sig));
         }
@@ -565,6 +591,8 @@ struct ModuleCx {
     invariant_names: Vec<String>,
     /// `INIT_EVAL_ERROR`, which a model from an older generator leaves out
     init_error: String,
+    /// `INIT_ORDER`, which a model from an older generator leaves out
+    init_order: Vec<u64>,
     /// The `live` module when the PROPERTIES need the liveness pass, or why it is outside the
     /// subset
     live: Option<R<LiveCode>>,
@@ -953,6 +981,21 @@ impl ModuleCx {
                     _ => return Err("INIT is not an array".into()),
                 }
                 self.init.extend(init);
+                return Ok(());
+            }
+            // Init's order lives in the metadata, for the CPU's checks of Init
+            "INIT_ORDER" => {
+                let SynExpr::Reference(r) = &*c.expr else {
+                    return Err("INIT_ORDER is not a slice".into());
+                };
+                let SynExpr::Array(a) = &*r.expr else {
+                    return Err("INIT_ORDER is not a slice".into());
+                };
+                for e in &a.elems {
+                    let w = u64::try_from(self.eval(e, &T::Int(Int::U64))?)
+                        .map_err(|_| "an INIT_ORDER run out of range")?;
+                    self.init_order.push(w);
+                }
                 return Ok(());
             }
             "INIT_EVAL_ERROR" => {

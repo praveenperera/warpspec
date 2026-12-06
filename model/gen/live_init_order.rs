@@ -112,6 +112,12 @@ pub const INIT_EVAL_ERROR: &str = "";
 /// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several
 pub const VIEW: bool = false;
 
+/// Every state Init generates, in its order, up to where TLC stops: runs of a count or an
+/// index above a two-bit tag, 0 for that many of `INIT` in turn, 1 for that many states TLC
+/// checks no differently from one before or finds no failure on, 2 for the state at that
+/// index of `INIT_PRUNED`, 3 for that many kept states whose VIEW repeats an earlier one's
+pub const INIT_ORDER: &[u64] = &[12];
+
 /// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one
 /// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`
 pub const INIT_PRUNED: &[u32] = &[];
@@ -632,6 +638,20 @@ pub mod live {
         let v10: bool = v7 == 1i64;
         if v10 {
             out[0] |= 1 << 1;
+        }
+        0
+    }
+
+    /// Sets bit k of `out` for the state atom k of each PROPERTY's initial predicate that
+    /// holds in `s`, in [`INIT`]'s order, evaluating no other atom; returns 0, or 1 + the
+    /// index of the first whose evaluation raised an error, past which none is evaluated
+    pub fn init(s: &State, out: &mut [u64]) -> u32 {
+        let v6: u64 = (s[0] >> 0) & 0x1f;
+        let v7: i64 = (v6 as i64) + 0;
+        let v8: bool = v7 == 0i64;
+        let v9: bool = !v8;
+        if v9 {
+            out[0] |= 1 << 0;
         }
         0
     }

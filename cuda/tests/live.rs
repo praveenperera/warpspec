@@ -355,10 +355,20 @@ fn the_other_live_models_reach_the_cpu_verdicts() {
         (
             "live_init_order",
             unordered(
-                "among the initial states one fails an invariant, an atom or an initial predicate and another fails another",
+                "among the initial states one fails an invariant and another an initial predicate",
             ),
             3,
             3,
+        ),
+        // Bad raises on x = 0 as TLC adds it to the liveness graph, then on x = 1 as TLC
+        // computes Init again, which the CPU replays in Init's order
+        (
+            "live_init_replay",
+            unordered(
+                "an initial state raises an error in a liveness atom, after which TLC computes Init again in its order",
+            ),
+            2,
+            2,
         ),
     ] {
         let out = check(name);

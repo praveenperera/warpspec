@@ -491,6 +491,8 @@ struct Loaded {
     decode: DecodeFn,
     fingerprint: Fingerprint,
     live: Option<LiveFns>,
+    /// The PROPERTIES' initial predicates alone, from a model compiled in this process
+    live_init: Option<LiveInitFn>,
     overflow_slot: Option<OverflowSlotFn>,
     overflow_fault: Option<OverflowSlotFn>,
     action_fault: Option<ActionFaultFn>,
@@ -632,7 +634,38 @@ pub fn load(path: &Path) -> Result<()> {
 /// follow the ABI, valid for as long as the process runs or `lib` is mapped
 pub unsafe fn install(vt: *const ModelVTable, lib: Option<libloading::Library>, code: ModelCode) -> Result<()> {
     // SAFETY: the caller's contract
-    let loaded = unsafe { parse(vt, lib, code)? };
+    unsafe { install_with(vt, lib, code, Extras::NONE) }
+}
+
+/// `live_init(ctx, s, out)`: sets bit k of `out` for the state atom k of each PROPERTY's
+/// initial predicate that holds in `s`, evaluating no other atom; returns 0, or 1 + the index
+/// of the first whose evaluation raised an error. `ctx` is ignored
+pub type LiveInitFn = unsafe extern "C" fn(*mut c_void, *const u64, *mut u64) -> u32;
+
+/// What a model compiled in this process gives the runner beyond the C ABI's table, which a
+/// model library cannot
+#[derive(Clone, Copy)]
+pub struct Extras {
+    /// The generator's `INIT_ORDER`, or empty where it is unknown
+    pub init_order: &'static [u64],
+    /// The model's `live_init`, which TLC's replay of Init after an initial state's atom
+    /// error needs
+    pub live_init: Option<LiveInitFn>,
+}
+
+impl Extras {
+    /// Nothing beyond the table, as a model library gives
+    pub const NONE: Self = Self { init_order: &[], live_init: None };
+}
+
+/// [`install`] with what the table leaves out
+///
+/// # Safety
+/// As [`install`], and `extras.live_init`, where set, must follow its contract over states of
+/// the table's width, for as long as the model stays installed
+pub unsafe fn install_with(vt: *const ModelVTable, lib: Option<libloading::Library>, code: ModelCode, extras: Extras) -> Result<()> {
+    // SAFETY: the caller's contract
+    let loaded = unsafe { parse(vt, lib, code, extras)? };
     CURRENT.store(Box::into_raw(Box::new(loaded)), Ordering::Release);
     Ok(())
 }
@@ -688,7 +721,7 @@ fn intern(s: &str) -> &'static str {
 
 /// # Safety
 /// As `install`
-unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: ModelCode) -> Result<Loaded> {
+unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: ModelCode, extras: Extras) -> Result<Loaded> {
     let version = vt.cast::<u32>();
     ensure!(!version.is_null() && version.is_aligned(), "{ENTRY_SYMBOL} returned an invalid table pointer");
     // SAFETY: every version's table starts with its version, so these 4 bytes are the table's
@@ -814,6 +847,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         check_deadlock: m.check_deadlock,
         symmetry: m.has_symmetry,
         init_generated: m.init_generated,
+        init_order: crate::init_order::InitOrder::new(extras.init_order),
         // the generator leaves a VIEW model off the model library, so only a branch of Init
         // that raises stops it
         init_error: InitStop::of(false, init_error),
@@ -851,6 +885,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         decode,
         fingerprint,
         live: live_fns,
+        live_init: extras.live_init,
         overflow_slot,
         overflow_fault,
         action_fault,
@@ -1505,6 +1540,13 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         assert!(out.len() * 64 >= l.meta.live.state_atoms, "state atom buffer too short");
         // SAFETY: the ABI's live_state contract; `out` holds every state atom's bit
         unsafe { (f.state)(l.ctx, s.as_ptr(), init, out.as_mut_ptr()) }
+    }
+
+    fn live_init(s: &[u64; W], out: &mut [u64]) -> Option<u32> {
+        let l = model::<W>();
+        assert!(out.len() * 64 >= l.meta.live.state_atoms, "state atom buffer too short");
+        // SAFETY: `install_with`'s contract; `out` holds every state atom's bit
+        l.live_init.map(|f| unsafe { f(l.ctx, s.as_ptr(), out.as_mut_ptr()) })
     }
 
     fn live_tableau(s: &[u64; W], out: &mut [u64]) -> u32 {

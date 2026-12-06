@@ -892,6 +892,10 @@ pub struct Meta {
     /// those states are checked, or empty where none does
     #[serde(default)]
     pub init_error: String,
+    /// Every state Init generates, in its order, as the generator's `INIT_ORDER` runs give
+    /// it; empty from a generator older than it
+    #[serde(default)]
+    pub init_order: Vec<u64>,
 }
 
 /// The liveness pass a model's PROPERTIES need, as the generator's `live` module gives it

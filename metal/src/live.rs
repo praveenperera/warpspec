@@ -936,17 +936,23 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
             "an initial state raises an error in an atom TLC evaluates only as it expands the state".into(),
         )));
     }
-    let kinds = [stopped.is_some(), atom_err.is_some(), property.is_some()];
-    if kinds.iter().filter(|&&k| k).count() > 1 {
+    // after an error in an initial state's atom TLC computes Init again, checking each state's
+    // invariants and initial predicates as it comes, and the first that fails or raises there
+    // decides its exit code and totals; that needs Init's order, the pruned states included,
+    // which the CPU keeps (host/src/init_order.rs `replay_after_atom_error`)
+    if atom_err.is_some() {
         return Ok(Some(Verdict::Unordered(
-            "among the initial states one fails an invariant, an atom or an initial predicate and another fails another".into(),
+            "an initial state raises an error in a liveness atom, after which TLC computes Init again in its order".into(),
+        )));
+    }
+    if stopped.is_some() && property.is_some() {
+        return Ok(Some(Verdict::Unordered(
+            "among the initial states one fails an invariant and another an initial predicate"
+                .into(),
         )));
     }
     if let Some(v) = stopped {
         return Ok(Some(v));
-    }
-    if let Some(e) = atom_err {
-        return Ok(Some(atom(0, e)));
     }
     if let Some((name, _)) = property {
         return Ok(Some(Verdict::InitialViolated(name.clone())));

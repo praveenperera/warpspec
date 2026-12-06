@@ -642,13 +642,10 @@ pub fn run<P: Spec, D: Dev>(
         }
         pending |= P::meta().live.atom_at(e, true, bit) == Some(AtomAt::Expanded);
     }
-    let exact_gen = init.len() as u64 == tot.gen_all;
-    let stop_init = |idx: Option<usize>, distinct: u64| {
-        let gen_count = match idx {
-            Some(i) if exact_gen => (i + 1) as u64,
-            _ => tot.gen_all,
-        };
-        crate::progress::stopped_in_init(gen_count, distinct);
+    // records TLC's totals where Init stops at `at`, or at its end
+    let stop_init = |at: Option<crate::init_order::Placed>, distinct: u64| match at {
+        Some(at) => at.record(),
+        None => crate::progress::stopped_in_init(tot.gen_all, distinct),
     };
     let err = mask_deadlock(c[ctl::ERR], deadlock);
     let report = |tot: &Totals, status: Value, edges: u64, live: Option<(f64, f64, u64, Value)>| {
@@ -672,12 +669,12 @@ pub fn run<P: Spec, D: Dev>(
     if let Some(InitFailure::Found(a)) = first {
         check::<P>(err & !crate::fairstep::ERR_INVARIANT, 0)?;
         let at = found_at.expect("the state whose atom raised");
-        crate::liveness::init_atom_error::<P>(init, &at, a)?;
+        crate::init_order::replay_after_atom_error::<P>(&at, a)?;
     }
     if let Some(p) = crate::liveness::pruned_init_property::<P>(init_pruned) {
         check::<P>(err & !crate::fairstep::ERR_INVARIANT, 0)?;
         if p.error.is_some() {
-            stop_init(None, c[ctl::STATES]);
+            stop_init(crate::init_order::first_pruned::<P>(init_pruned, true), c[ctl::STATES]);
             atom_error::<P>(0, u64::from(P::meta().live.init[p.k].1) + 1, true)?;
         }
         tot.distinct = c[ctl::STATES];
@@ -690,7 +687,7 @@ pub fn run<P: Spec, D: Dev>(
     if pruned != 0 {
         let code = first_failure(inv_code(c[ctl::INV]), pruned);
         if matches!(crate::generated::InvFailure::parse::<P>(code), Ok(crate::generated::InvFailure::EvalError(_))) {
-            stop_init(None, c[ctl::STATES]);
+            stop_init(crate::init_order::first_invariant_failure::<P>().map(|(_, at)| at), c[ctl::STATES]);
         }
         check::<P>(err | crate::fairstep::ERR_INVARIANT, code)?;
     }
@@ -699,13 +696,13 @@ pub fn run<P: Spec, D: Dev>(
         Some(InitFailure::Found(_)) => {}
         Some(InitFailure::Invariant(code)) => {
             if matches!(crate::generated::InvFailure::parse::<P>(code), Ok(crate::generated::InvFailure::EvalError(_))) {
-                stop_init(found_idx, seen.len() as u64);
+                stop_init(found_idx.and_then(crate::init_order::place_index::<P>), seen.len() as u64);
             }
             check::<P>(err | crate::fairstep::ERR_INVARIANT, code)?;
         }
         Some(InitFailure::PropertyError(a)) => {
             check::<P>(err & !crate::fairstep::ERR_INVARIANT, 0)?;
-            stop_init(found_idx, seen.len() as u64);
+            stop_init(found_idx.and_then(crate::init_order::place_index::<P>), seen.len() as u64);
             atom_error::<P>(0, u64::from(a), true)?;
         }
         Some(InitFailure::Property(k)) => {

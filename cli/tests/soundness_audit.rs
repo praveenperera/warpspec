@@ -43,6 +43,9 @@ mod same_level;
 #[path = "soundness_audit/stop_counts.rs"]
 mod stop_counts;
 
+#[path = "soundness_audit/init_order.rs"]
+mod init_order;
+
 #[path = "soundness_audit/property_setup.rs"]
 mod property_setup;
 

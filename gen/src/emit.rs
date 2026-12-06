@@ -940,6 +940,8 @@ pub const FAULT_ASSERT: u32 = 3;
     };
     writeln!(o, "/// TLC's error the branch of Init after the last of `INIT` raises, once `INIT` is checked, or\n/// empty where none does\npub const INIT_EVAL_ERROR: &str = {init_eval:?};").unwrap();
     writeln!(o, "/// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several\npub const VIEW: bool = {};\n", m.view.is_some()).unwrap();
+    let order: Vec<String> = m.init_order.iter().map(|r| r.word().to_string()).collect();
+    writeln!(o, "/// Every state Init generates, in its order, up to where TLC stops: runs of a count or an\n/// index above a two-bit tag, 0 for that many of `INIT` in turn, 1 for that many states TLC\n/// checks no differently from one before or finds no failure on, 2 for the state at that\n/// index of `INIT_PRUNED`, 3 for that many kept states whose VIEW repeats an earlier one's\npub const INIT_ORDER: &[u64] = &[{}];\n", order.join(", ")).unwrap();
     let init_pruned: Vec<String> = m
         .init_pruned
         .iter()
@@ -1887,6 +1889,57 @@ pub mod live {{
         emit_branch(o, &block, &tab_steps, "        ");
         writeln!(o, "        0\n    }}\n").unwrap();
     }
+
+    // the PROPERTIES' initial predicates alone, which TLC checks on an initial state again
+    // when it computes Init a second time, after an error in that state's tableau
+    writeln!(
+        o,
+        "    /// Sets bit k of `out` for the state atom k of each PROPERTY's initial predicate that
+    /// holds in `s`, in [`INIT`]'s order, evaluating no other atom; returns 0, or 1 + the
+    /// index of the first whose evaluation raised an error, past which none is evaluated
+    pub fn init(s: &State, out: &mut [u64]) -> u32 {{"
+    )
+    .unwrap();
+    let mut preds: Vec<usize> = Vec::new();
+    for &(_, k) in &l.inits {
+        if !preds.contains(&k) {
+            preds.push(k);
+        }
+    }
+    let mut roots: Vec<&str> = Vec::new();
+    for &k in &preds {
+        let (h, oks) = &l.state[k];
+        roots.push(h);
+        roots.extend(oks.iter().map(|c| c.as_str()));
+    }
+    let mut block = Block::default();
+    for st in needed(&l.state_stmts, &roots) {
+        if let Some(st) = block.push(&st) {
+            writeln!(o, "        {st}").unwrap();
+        }
+    }
+    for &k in &preds {
+        let (h, oks) = &l.state[k];
+        let h = block.rename(h);
+        let oks: Vec<String> = oks.iter().map(|c| block.rename(c)).collect();
+        if !oks.is_empty() {
+            writeln!(
+                o,
+                "        if !({}) {{\n            return {};\n        }}",
+                conj(&oks),
+                k + 1
+            )
+            .unwrap();
+        }
+        writeln!(
+            o,
+            "        if {h} {{\n            out[{}] |= 1 << {};\n        }}",
+            k / 64,
+            k % 64
+        )
+        .unwrap();
+    }
+    writeln!(o, "        0\n    }}\n").unwrap();
 
     // step atoms, each staged on its own
     writeln!(

@@ -15,6 +15,8 @@ use crate::image::{Code, Export, Image};
 
 /// The optional export that tells the `[][A]_v` conjuncts' errors apart
 const FAULT: &str = "live_step_fault";
+/// The optional export that evaluates the PROPERTIES' initial predicates alone
+const INIT: &str = "live_init";
 
 /// `live_state(ctx, s, init, out)`: sets bit k of `out` when state atom k holds in `s`, an
 /// initial state when `init` is set; returns 0, or 1 + the index of an atom whose evaluation
@@ -27,6 +29,10 @@ pub type LiveStepFn =
 /// `live_step_fault(ctx, s, t)`: the `FAULT_*` code of the first check that fails among the
 /// PROPERTY's `[][A]_v` conjuncts on `s -> t`, or 0; `ctx` is ignored, as [`LiveStateFn`]'s
 pub type LiveStepFaultFn = unsafe extern "C" fn(*mut c_void, *const u64, *const u64) -> u32;
+/// `live_init(ctx, s, out)`: sets bit k of `out` for the state atom k of each PROPERTY's
+/// initial predicate that holds in `s`, evaluating no other atom; returns as
+/// [`LiveStateFn`]. `ctx` is ignored, as [`LiveStateFn`]'s
+pub type LiveInitFn = unsafe extern "C" fn(*mut c_void, *const u64, *mut u64) -> u32;
 
 /// A model's liveness atoms, compiled to native code
 pub struct LiveModel {
@@ -37,6 +43,7 @@ pub struct LiveModel {
     state: LiveStateFn,
     step: LiveStepFn,
     step_fault: Option<LiveStepFaultFn>,
+    init: Option<LiveInitFn>,
 }
 
 // SAFETY: as CompiledModel's: the code is immutable once finalized
@@ -128,9 +135,30 @@ impl LiveImage {
                 ));
             }
         }
+        let init = live.funcs.iter().find(|f| f.name == INIT);
+        if let Some(f) = init {
+            let got: Vec<(Pass, Ty)> = f
+                .params
+                .iter()
+                .map(|p| Some((p.pass, f.locals.get(p.local.0 as usize)?.ty.clone())))
+                .collect::<Option<_>>()
+                .ok_or_else(|| Error::new(INIT, "a parameter local undeclared"))?;
+            if f.sink
+                || f.ret != Ty::Int(Int::U32)
+                || got != [(Pass::Ref, state.clone()), (Pass::RefMut, words(sw))]
+            {
+                return Err(Error::new(
+                    INIT,
+                    "not the signature the liveness pass calls",
+                ));
+            }
+        }
         let mut exports = vec![Export::abi("live_state"), Export::abi("live_step")];
         if fault.is_some() {
             exports.push(Export::abi(FAULT));
+        }
+        if init.is_some() {
+            exports.push(Export::abi(INIT));
         }
 
         // the atoms are ordinary functions of a module without a liveness pass of its own
@@ -173,6 +201,12 @@ impl LiveImage {
             .then(|| jit.ptr(FAULT))
             .transpose()?
             .map(|p| unsafe { std::mem::transmute::<*const u8, LiveStepFaultFn>(p) });
+        // SAFETY: as above
+        let init = jit
+            .has(INIT)
+            .then(|| jit.ptr(INIT))
+            .transpose()?
+            .map(|p| unsafe { std::mem::transmute::<*const u8, LiveInitFn>(p) });
         Ok(LiveModel {
             _code: jit.code,
             words: self.words,
@@ -181,6 +215,7 @@ impl LiveImage {
             state,
             step,
             step_fault,
+            init,
         })
     }
 
@@ -238,6 +273,12 @@ impl LiveModel {
     /// `[][A]_v` conjuncts tell their errors apart
     pub fn step_fault_entry(&self) -> Option<LiveStepFaultFn> {
         self.step_fault
+    }
+
+    /// The raw `live_init`, valid while `self` lives, for a model whose `live` module
+    /// evaluates the PROPERTIES' initial predicates alone
+    pub fn init_entry(&self) -> Option<LiveInitFn> {
+        self.init
     }
 
     /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`

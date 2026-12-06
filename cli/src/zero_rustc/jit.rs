@@ -435,6 +435,7 @@ fn install_ready(ready: Ready) -> Result<()> {
     }
     let pruned_checks = image_meta.pruned_checks;
     let init_codes = leak_u32s(&image_meta.init_pruned);
+    let init_order: &'static [u64] = Vec::leak(image_meta.init_order.clone());
     let compiled = artifact
         .model
         .load_in(&hosts)
@@ -575,9 +576,15 @@ fn install_ready(ready: Ready) -> Result<()> {
     }));
     // a checkpoint is the generated model's, whichever backend compiled it
     let code = ModelCode::Generated(src.as_bytes());
+    // the C table has no room for Init's order or the initial predicates alone, which a model
+    // compiled here hands the runner beside it
+    let extras = model_abi::Extras {
+        init_order,
+        live_init: jit._live.as_ref().and_then(LiveModel::init_entry),
+    };
     // SAFETY: the table, its names and the code it points at are leaked, so they live as long
     // as the process, and the callbacks below keep the ABI's contract
-    unsafe { model_abi::install(vt, None, code) }
+    unsafe { model_abi::install_with(vt, None, code, extras) }
 }
 
 /// The runner's runtime functions, which the compiled code calls by address

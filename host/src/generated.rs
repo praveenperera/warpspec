@@ -100,6 +100,10 @@ pub trait Spec: 'static {
     /// Sets the bits of the state atoms [`LiveMeta::tableau`] lists that hold in `s`, evaluating
     /// no other atom; nonzero names an atom that failed
     fn live_tableau(s: &Self::St, out: &mut [u64]) -> u32;
+    /// Sets the bits of the state atoms of the PROPERTIES' initial predicates that hold in
+    /// `s`, evaluating no other atom, in [`LiveMeta::init`]'s order; nonzero names one that
+    /// failed, past which none is evaluated. None for a model that cannot evaluate them alone
+    fn live_init(s: &Self::St, out: &mut [u64]) -> Option<u32>;
     /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
     /// conjuncts on the transition `s -> t`, which `live_step` reports only as an error; 0
     /// when none does or the model cannot tell
@@ -260,6 +264,10 @@ pub struct SpecMeta {
     pub symmetry: bool,
     /// Init's states as TLC counts them generated, before the CONSTRAINT
     pub init_generated: u64,
+    /// Every state Init generates, in the order TLC meets them, which places a stop among
+    /// Init's states and orders TLC's replay of Init ([`crate::init_order`]): none for a model
+    /// library and a generator older than `INIT_ORDER`
+    pub init_order: crate::init_order::InitOrder,
     /// Where TLC stops computing the initial states after the last of `init()`, once those are
     /// checked (`init_error`)
     pub init_error: Option<InitStop>,
@@ -806,52 +814,31 @@ pub(crate) fn check_level_stop<P: Spec>(err: u64, inv: u32, multi_inv: bool, fin
 }
 
 /// Stops Init with error bits `err` and lowest failing invariant code `inv` on the first
-/// initial state that fails in TLC's order, recording TLC's totals there
+/// initial state that fails in TLC's order, kept or pruned, recording TLC's totals there
 pub(crate) fn check_init_stop<P: Spec>(err: u64, inv: u32) -> Result<()> {
     if err & ERR_INVARIANT != 0 {
-        let init = P::init();
-        let init_gen = P::meta().init_generated;
-        let exact = init.len() as u64 == init_gen;
-        let find = || {
-            let mut seen = std::collections::HashSet::new();
-            for (idx, s) in init.iter().enumerate() {
-                if seen.insert(P::fingerprint(s)) {
-                    let c = P::invariants_hold(s);
-                    if c != 0 {
-                        let distinct = seen.len() as u64;
-                        let generated = if exact { (idx + 1) as u64 } else { init_gen };
-                        return (Some(c), generated, distinct);
-                    }
-                }
-            }
-            (None, init_gen, seen.len() as u64)
-        };
-        let (found, generated, distinct) = if P::meta().runtime.is_none() {
-            find()
+        let found = if P::meta().runtime.is_none() {
+            crate::init_order::first_invariant_failure::<P>()
         } else {
             let saved = crate::rt::snapshot();
             let old_level = crate::rt::level();
             let was = crate::rt::mute(crate::rt::Mute::Prints);
             crate::rt::replay_from_start();
             crate::rt::set_level(0);
-            let r = find();
+            let r = crate::init_order::first_invariant_failure::<P>();
             crate::rt::restore(&saved);
             crate::rt::mute(was);
             crate::rt::set_level(u64::try_from(old_level).unwrap_or(0));
             r
         };
-        if let Some(c) = found {
+        if let Some((c, at)) = found {
             // TLC prints closing totals on an initial-state evaluation error, not on an
             // initial-state invariant violation
             if matches!(InvFailure::parse::<P>(c), Ok(InvFailure::EvalError(_))) {
-                crate::progress::stopped_in_init(generated, distinct);
+                at.record();
             }
             let capacity = err & !SPEC_ERRORS;
             return check::<P>(ERR_INVARIANT | capacity, c);
-        }
-        let pruned = init_pruned_inv::<P>();
-        if pruned != 0 && matches!(InvFailure::parse::<P>(pruned), Ok(InvFailure::EvalError(_))) {
-            crate::progress::stopped_in_init(generated, distinct);
         }
     }
     check::<P>(err, inv)
@@ -879,9 +866,35 @@ struct OrderSink<'a, P: Spec> {
     uncounted: bool,
     added: u64,
     stop: Option<SafetyStop>,
-    /// Whether the failing state is a new one, which TLC adds before it checks it but never
-    /// queues
-    stop_added: bool,
+    /// The new states found that TLC never queues: one that fails a check, which TLC adds
+    /// before it checks it
+    unqueued: u64,
+    replay: Replay,
+}
+
+/// TLC's replay of the expansion that stopped on a new successor whose invariant raised an
+/// error (ModelChecker.java `doNext` under `keepCallStack`): TLC expands that state again
+/// with the visited set the first pass left, so each later new successor is found and,
+/// unless a check fails on it, queued, without counting a state generated
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Replay {
+    /// The level has not stopped, or stopped where TLC replays nothing
+    Off,
+    /// Going through the rest of the failing state's successors
+    Running,
+    /// A check failed in the replay, which ends it
+    Ended,
+}
+
+impl Replay {
+    /// Whether a stop on an invariant code `code` of a new successor starts TLC's replay: an
+    /// error TLC raises evaluating the invariant does, a false one does not
+    pub(crate) fn after<P: Spec>(code: u32) -> Self {
+        match InvFailure::parse::<P>(code) {
+            Ok(InvFailure::EvalError(_)) => Self::Running,
+            Ok(InvFailure::Violated(_) | InvFailure::Overflow(_)) | Err(_) => Self::Off,
+        }
+    }
 }
 
 impl<P: Spec> GenSink<P::St> for OrderSink<'_, P> {
@@ -894,16 +907,23 @@ impl<P: Spec> GenSink<P::St> for OrderSink<'_, P> {
 
     fn emit(&mut self, t: &P::St) {
         self.building = false;
-        if self.stop.is_some() {
+        if self.stop.is_some() && self.replay != Replay::Running {
             return;
         }
         let fp = P::fingerprint(t);
         if (self.new)(fp) && self.met.insert(fp) {
             self.added += 1;
             let c = P::invariants_hold(t);
-            if c != 0 {
+            if self.stop.is_some() {
+                // the replay finds the state, and queues it unless it fails
+                if c != 0 {
+                    self.unqueued += 1;
+                    self.replay = Replay::Ended;
+                }
+            } else if c != 0 {
                 self.stop = Some(SafetyStop::Invariant(c));
-                self.stop_added = true;
+                self.unqueued += 1;
+                self.replay = Replay::after::<P>(c);
             } else if self.keep {
                 self.next.push(*t);
             }
@@ -917,12 +937,20 @@ impl<P: Spec> GenSink<P::St> for OrderSink<'_, P> {
             self.generated -= 1;
             self.uncounted = true;
         }
+        // an error expanding the state again ends TLC's replay
+        if self.replay == Replay::Running {
+            self.replay = Replay::Ended;
+        }
         self.stop.get_or_insert(SafetyStop::Overflow);
     }
 
     fn pruned(&mut self, code: u32) {
         self.building = false;
         if self.stop.is_some() {
+            // the replay checks a pruned successor too, and a failure there ends it
+            if self.replay == Replay::Running && !matches!(PrunedFail::parse::<P>(code), PrunedFail::Property { .. }) {
+                self.replay = Replay::Ended;
+            }
             return;
         }
         match PrunedFail::parse::<P>(code) {
@@ -946,7 +974,7 @@ pub(crate) fn run_level<'s, P: Spec>(level: impl IntoIterator<Item = &'s P::St>,
 where
     P::St: 's,
 {
-    let mut sink = OrderSink::<P> { new, met: Default::default(), keep, next: Vec::new(), generated: 0, building: false, uncounted: false, added: 0, stop: None, stop_added: false };
+    let mut sink = OrderSink::<P> { new, met: Default::default(), keep, next: Vec::new(), generated: 0, building: false, uncounted: false, added: 0, stop: None, unqueued: 0, replay: Replay::Off };
     for (i, s) in level.into_iter().enumerate() {
         if P::successors(s, false, &mut sink) == 0 && deadlock && sink.stop.is_none() {
             sink.stop = Some(SafetyStop::Deadlock);
@@ -961,7 +989,7 @@ where
                 depth: depth + u64::from(sink.added > 0),
                 generated: generated + sink.generated,
                 distinct: distinct + sink.added,
-                queue: (width - 1 - i as u64) + sink.added - u64::from(sink.stop_added),
+                queue: (width - 1 - i as u64) + sink.added - sink.unqueued,
             };
             return LevelRun::Stopped(LevelStop { stop, at });
         }
@@ -1367,6 +1395,7 @@ macro_rules! models {
                         check_deadlock: $name::CHECK_DEADLOCK,
                         symmetry: $crate::symmetry_of!($name),
                         init_generated: $name::INIT_GENERATED,
+                        init_order: $crate::init_order::InitOrder::new($name::INIT_ORDER),
                         init_error: $crate::init_stop_of!($name),
                         view: $name::VIEW,
                         invariant_names: $name::INVARIANT_NAMES,
@@ -1522,6 +1551,10 @@ macro_rules! models {
                 fn live_tableau(s: &Self::St, out: &mut [u64]) -> u32 {
                     $name::live::tableau(s, out)
                 }
+
+                fn live_init(s: &Self::St, out: &mut [u64]) -> Option<u32> {
+                    Some($name::live::init(s, out))
+                }
             }
         )*
 
@@ -1622,6 +1655,7 @@ models! {
     live_action_order => "../../model/gen/live_action_order.rs",
     live_pure_order => "../../model/gen/live_pure_order.rs",
     live_init_order => "../../model/gen/live_init_order.rs",
+    live_init_replay => "../../model/gen/live_init_replay.rs",
     live_init_prune_div => "../../model/gen/live_init_prune_div.rs",
     live_safety_order => "../../model/gen/live_safety_order.rs",
     live_safety_order_dead => "../../model/gen/live_safety_order_dead.rs",

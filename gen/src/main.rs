@@ -1950,6 +1950,91 @@ pub enum InitFail {
     Property { at: usize, error: bool },
 }
 
+/// A run of Init's states in the order Init generates them, as TLC's `DoInitFunctor` meets
+/// them, which `INIT_ORDER` lists so the search counts and replays Init as TLC does
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitRun {
+    /// This many states, each the next of the model's initial states
+    Kept(u64),
+    /// This many states TLC checks no differently from one before them, or finds no failure
+    /// on: a kept state the model's initial states hold already, or a pruned one that fails
+    /// no check
+    Skipped(u64),
+    /// The pruned state at this index of `init_pruned`
+    Pruned(usize),
+    /// This many kept states whose VIEW repeats an earlier initial state's, which only TLC's
+    /// replay of Init after an error checks
+    ViewRepeat(u64),
+}
+
+impl InitRun {
+    /// Appends one state of the kind `run` names to `runs`, merging it into the last run of
+    /// the same kind
+    fn push(runs: &mut Vec<InitRun>, run: InitRun) {
+        match (runs.last_mut(), run) {
+            (Some(InitRun::Kept(n)), InitRun::Kept(k))
+            | (Some(InitRun::Skipped(n)), InitRun::Skipped(k))
+            | (Some(InitRun::ViewRepeat(n)), InitRun::ViewRepeat(k)) => *n += k,
+            _ if matches!(
+                run,
+                InitRun::Kept(0) | InitRun::Skipped(0) | InitRun::ViewRepeat(0)
+            ) => {}
+            _ => runs.push(run),
+        }
+    }
+
+    /// `INIT_ORDER`'s word for the run: its count or index above a two-bit tag
+    pub fn word(self) -> u64 {
+        match self {
+            InitRun::Kept(n) => n << 2,
+            InitRun::Skipped(n) => (n << 2) | 1,
+            InitRun::Pruned(j) => ((j as u64) << 2) | 2,
+            InitRun::ViewRepeat(n) => (n << 2) | 3,
+        }
+    }
+}
+
+/// `runs` once `order_init_checks` cut the model's initial states to `kept` and Init's failing
+/// pruned states from `before` to `after`, a subsequence of it: each pruned state left out is
+/// one that fails nothing TLC reaches, and the runs end before the first kept state past
+/// `kept`, where TLC stopped
+fn settle_init_order(
+    runs: &[InitRun],
+    kept: usize,
+    before: &[(InitFail, Vec<CV>)],
+    after: &[(InitFail, Vec<CV>)],
+) -> Vec<InitRun> {
+    // each pruned state's index once settled; `retain` and `truncate` keep the order, and
+    // equal entries fare alike but for the first, so the earliest match is the one kept
+    let mut to = vec![None; before.len()];
+    let mut j = 0;
+    for (i, p) in before.iter().enumerate() {
+        if j < after.len() && after[j] == *p {
+            to[i] = Some(j);
+            j += 1;
+        }
+    }
+    let mut out = Vec::new();
+    let mut left = kept as u64;
+    for &r in runs {
+        match r {
+            InitRun::Kept(n) => {
+                InitRun::push(&mut out, InitRun::Kept(n.min(left)));
+                if n > left {
+                    break;
+                }
+                left -= n;
+            }
+            InitRun::Pruned(i) => match to.get(i).copied().flatten() {
+                Some(j) => out.push(InitRun::Pruned(j)),
+                None => InitRun::push(&mut out, InitRun::Skipped(1)),
+            },
+            InitRun::Skipped(_) | InitRun::ViewRepeat(_) => InitRun::push(&mut out, r),
+        }
+    }
+    out
+}
+
 /// An initial state TLC checks, as Init finds it
 enum Found {
     /// One the CONSTRAINT keeps, the first Init finds with its view, from this Init branch,
@@ -2215,6 +2300,8 @@ pub struct Model {
     pub layout: Layout,
     pub init: Vec<Vec<u64>>,
     pub init_generated: usize,
+    /// Every state Init generates, in its order, up to where TLC stops
+    pub init_order: Vec<InitRun>,
     /// The initial states the CONSTRAINT prunes that fail a check TLC makes on them: which
     /// check, and the state's values in layout order, for the counterexample trace
     pub init_pruned: Vec<(InitFail, Vec<CV>)>,
@@ -3682,6 +3769,8 @@ fn compile_staged(
     let mut started = BTreeSet::new();
     let mut init = Vec::new();
     let mut init_pruned = Vec::new();
+    // every state Init generates, in its order, as `INIT_ORDER` lists it
+    let mut init_order: Vec<InitRun> = Vec::new();
     // the initial states TLC checks, in the order Init finds them: each the CONSTRAINT keeps
     // and each it prunes that fails a check, with the length of `start` once its effects ran
     let mut found = Vec::new();
@@ -3746,11 +3835,13 @@ fn compile_staged(
             cut = Some(i);
             break;
         }
-        // a branch false after its effects ran is no state, though TLC ran them
+        // a branch false after its effects ran is no state, though TLC ran them; it counts as
+        // `init_generated` counts it
         if b.dead {
             if !b.err_at.is_empty() {
                 bail!("Init raises a check that may fail before a false conjunct");
             }
+            InitRun::push(&mut init_order, InitRun::Skipped(b.init_count() as u64));
             continue;
         }
         for (idx, assigns) in b.init_states().enumerate() {
@@ -3841,6 +3932,7 @@ fn compile_staged(
                             _ => unreachable!("checked constant above"),
                         })
                         .collect();
+                    init_order.push(InitRun::Pruned(init_pruned.len()));
                     init_pruned.push((f, vals));
                     if track_found {
                         found.push(Found::Pruned {
@@ -3848,6 +3940,8 @@ fn compile_staged(
                             kept: init.len(),
                         });
                     }
+                } else {
+                    InitRun::push(&mut init_order, InitRun::Skipped(1));
                 }
                 continue;
             }
@@ -3875,6 +3969,7 @@ fn compile_staged(
                         g.pack_const(&vc.lay, &v, &mut vw)
                             .map_err(|m| eyre!("VIEW {n} of an initial state: {m}"))?;
                         if !init_views.insert(vw) {
+                            InitRun::push(&mut init_order, InitRun::ViewRepeat(1));
                             continue;
                         }
                     }
@@ -3897,6 +3992,7 @@ fn compile_staged(
                 g.pack_const(l, v, &mut words).map_err(e)?;
             }
             if one_branch || seen.insert(words.clone()) {
+                InitRun::push(&mut init_order, InitRun::Kept(1));
                 init.push(words);
                 if track_found {
                     found.push(Found::Kept {
@@ -3906,6 +4002,8 @@ fn compile_staged(
                         fx: start.len(),
                     });
                 }
+            } else {
+                InitRun::push(&mut init_order, InitRun::Skipped(1));
             }
         }
     }
@@ -3946,6 +4044,7 @@ fn compile_staged(
         }
         Ok(orbits.insert(least))
     };
+    let pruned_before = init_pruned.clone();
     order_init_checks(
         &g,
         InitOrder {
@@ -3960,6 +4059,7 @@ fn compile_staged(
         &mut init_pruned,
         &mut start,
     )?;
+    let init_order = settle_init_order(&init_order, init.len(), &pruned_before, &init_pruned);
     // TLC never evaluates the branches from the one that raised its error
     let mut init_brs = init_brs;
     if let Some(i) = cut {
@@ -4606,6 +4706,7 @@ fn compile_staged(
         init,
         init_pruned,
         init_generated,
+        init_order,
         slots,
         invariants,
         constraints: (cfg.constraints.iter().map(|c| ("CONSTRAINT", c.clone())))
