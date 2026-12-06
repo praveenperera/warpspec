@@ -305,6 +305,8 @@ fn compiler_choice(
 /// The GPU toolchain, or what is missing from it; NVRTC, when no install has one, downloaded
 /// into the cache with `setup`'s consent
 pub fn detect_gpu(setup: GpuSetup) -> Result<GpuToolchain, NoGpu> {
+    #[cfg(debug_assertions)]
+    hold_probe_for_test();
     if let Some(b) = no_gpu_env() {
         return Err(NoGpu::Absent(b));
     }
@@ -366,6 +368,21 @@ pub fn detect_gpu(setup: GpuSetup) -> Result<GpuToolchain, NoGpu> {
         arch,
         build,
     })
+}
+
+/// Holds the GPU probe open, as a slow driver load does, while `WARPSPEC_TEST_PROBE_GATE`
+/// names a directory: writes `probe-marker` there and waits for `probe-go`, so a test can
+/// watch what the CPU's speculative generation does while the probe is pending. Debug builds
+/// only, as no machine without a GPU driver has a probe that waits otherwise
+#[cfg(debug_assertions)]
+fn hold_probe_for_test() {
+    let Some(dir) = std::env::var_os("WARPSPEC_TEST_PROBE_GATE").map(PathBuf::from) else {
+        return;
+    };
+    let _ = std::fs::write(dir.join("probe-marker"), b"");
+    while !dir.join("probe-go").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// NVRTC for `arch`, found or, with `consent`, downloaded into the cache under `cache_root`
