@@ -115,8 +115,8 @@ fn past_the_budget_the_search_spills_and_keeps_tlc_counts() {
 #[test]
 fn a_table_full_at_its_most_slots_keeps_its_keys_in_memory_and_tlc_counts() {
     // a table that may not grow past 2^12 slots fills with most of the budget free: its keys go
-    // into a hot tier that takes that room, and with plenty of it nothing goes to files, while a
-    // tight budget flushes the hot tier into runs as before
+    // into a hot tier that may grow into that room, and with plenty of it nothing goes to files,
+    // while a tight budget flushes the hot tier into runs as before
     for (model, ram, want, flushes) in [("lm_c6", "1G", LM, false), ("kvs_small", "1G", KVS, false), ("kvs_small", "24M", KVS, true)] {
         let dir = spill_dir(&format!("{model}-max-{ram}"));
         let r = gen_cpu(model, &["--auto-start", "1024", "--auto-max-slots", "4096", "--auto-ram", ram, "--auto-spill-dir", dir.to_str().unwrap()]);
@@ -132,6 +132,11 @@ fn a_table_full_at_its_most_slots_keeps_its_keys_in_memory_and_tlc_counts() {
         if !flushes {
             assert_eq!(s["file_runs"].as_u64(), Some(0), "{model} {ram}: {s}");
             assert_eq!(s["file_chunks"].as_u64(), Some(0), "{model} {ram}: {s}");
+            // the hot tier starts in step with the keys it takes and grows as the search adds
+            // more, rather than taking the whole room at once
+            assert!(x["auto"]["hot_grows"].as_u64().unwrap() > 0, "{model} {ram}: {x}");
+            let hot = x["compact"]["bytes"].as_u64().unwrap();
+            assert!(hot < x["auto"]["hot_room_bytes"].as_u64().unwrap() / 4, "{model} {ram}: {x}");
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{model} {ram}: files left in {}", dir.display());
     }
@@ -143,6 +148,8 @@ fn a_table_full_at_its_most_slots_keeps_its_keys_in_memory_and_tlc_counts() {
     assert_eq!(counts(&r.json), LM);
     let x = &r.json["extra"];
     assert_eq!(x["auto"]["hot_keys"], x["auto"]["spill_states"], "{x}");
+    // its engine grows the hot tier as the plain search's does
+    assert!(x["auto"]["hot_grows"].as_u64().unwrap() > 0, "{x}");
     assert_eq!((x["spill"]["file_runs"].as_u64(), x["spill"]["file_chunks"].as_u64()), (Some(0), Some(0)), "{x}");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "files left in {}", dir.display());
 

@@ -940,6 +940,10 @@ impl<P: Spec> Engine for NotingCpu<P> {
     fn flush_hot(&mut self, piece: u64, f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()> {
         self.cpu.flush_hot(piece, f)
     }
+
+    fn grow_hot(&mut self, f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<bool> {
+        self.cpu.grow_hot(f)
+    }
 }
 
 /// Carries on in the compact set and the spill tier the search `r` hands over once `table`

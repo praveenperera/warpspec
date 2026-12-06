@@ -305,6 +305,12 @@ pub trait Engine {
     /// Calls `f` with every key in the hot tier, in pieces of at most `piece` keys, then
     /// empties it
     fn flush_hot(&mut self, piece: u64, f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()>;
+    /// Moves the hot tier's keys into a bigger hot tier, when the engine has room for one, so
+    /// the level loop need not flush them into runs; `f` takes any keys the bigger tier finds
+    /// no entry for, which go to a run. False when it cannot grow
+    fn grow_hot(&mut self, _f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Saving a search at level boundaries and resuming one, which the includer's checkpoint
@@ -1574,7 +1580,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         let mut i = 0;
         while i < fps.len() {
             if self.held >= self.limit {
-                self.flush()?;
+                self.make_room()?;
             }
 
             let mut take = (fps.len() - i).min((self.limit - self.held) as usize);
@@ -1585,10 +1591,12 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                     break;
                 }
 
-                // what went in moves to a run with the rest of the hot tier, and the batch goes
-                // again into the empty set; a key both hold is dropped when their runs merge
-                self.flush()?;
-                if was == 0 {
+                // what went in moves to a run (or a bigger hot tier) with the rest of the hot
+                // tier, and the batch goes again: a key both a run and the hot tier hold is
+                // dropped when their runs merge, and one the hot tier holds twice takes an entry
+                // more but answers lookups alike, and a flush's sort drops the copy
+                let grew = self.make_room()?;
+                if was == 0 && !grew {
                     if take == 1 {
                         bail!("checker error: compact set full: an empty compact set of {} buckets found no entry for a state", self.eng.geo().nb);
                     }
@@ -1601,6 +1609,28 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         }
 
         Ok(())
+    }
+
+    /// Makes room in the hot tier: grows it when the engine can, else flushes it into runs;
+    /// whether it grew
+    fn make_room(&mut self) -> Result<bool> {
+        let (store, threads) = (&mut self.store, self.threads);
+        let mut lost = 0u64;
+        let grew = self.eng.grow_hot(&mut |mut keys| {
+            lost += keys.len() as u64;
+            par_sort(&mut keys, |&k| k, threads);
+            keys.dedup();
+            store.add_run(keys)
+        })?;
+        if grew {
+            let g = self.eng.geo();
+            self.limit = ((g.nb * g.per as u64) as f64 * FLUSH_LOAD).max(1.0) as u64;
+            self.held -= lost.min(self.held);
+            return Ok(true);
+        }
+
+        self.flush()?;
+        Ok(false)
     }
 
     /// Moves every key of the hot tier into runs, and empties it
