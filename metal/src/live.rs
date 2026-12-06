@@ -723,7 +723,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     }
 
     let t_compile = Instant::now();
-    let lib = gpu.compile_cached(&model.live_source(), model.pipeline_cache.as_deref())?;
+    let lib = gpu.compile_cached(&model.live_source(), model.pipeline_cache.as_ref())?;
     let sweeps = Sweep::ALL
         .iter()
         .map(|s| gpu.kernel(&lib, s.kernel()))

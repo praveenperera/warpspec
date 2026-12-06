@@ -1005,6 +1005,20 @@ pub fn cache_key(digest: &str) -> String {
     crate::cache::hash_parts([b"metal-pipelines".as_slice(), digest.as_bytes()])[..20].to_string()
 }
 
+/// Notes a write to the session once the Metal search ends, when it wrote a pipeline archive
+struct ArchiveWriteGuard<'a> {
+    cache: &'a crate::cache::Cache,
+    before: u64,
+}
+
+impl Drop for ArchiveWriteGuard<'_> {
+    fn drop(&mut self) {
+        if warpspec_metal::runtime::archive_writes() != self.before {
+            self.cache.note_write();
+        }
+    }
+}
+
 /// Runs the Metal search of a check on `backend`, from the generator's lowering at `msl`,
 /// which the check's GPU eligibility already cleared, keeping its compiled pipelines under
 /// `pipelines` when given; a counterexample that ends at a pruned state decodes it from the
@@ -1014,13 +1028,25 @@ pub fn stage(
     opts: &CheckOptions,
     msl: &Path,
     rs: &Path,
-    pipelines: Option<std::path::PathBuf>,
+    pipelines: Option<warpspec_cachefile::CacheDir>,
     report: &mut Draft,
     backend: Backend,
+    cache: &crate::cache::Cache,
 ) -> Result<Stage, Stop> {
     if !backend.is_metal() {
         return Ok(Stage::Then(backend));
     }
+    // the archive's model directory is used like a CPU model's, so this session's trim keeps it,
+    // and is prepared as warpspec's before an archive goes in; an unstamped foreign directory is
+    // refused and not used
+    let pipelines = pipelines.filter(|dir| cache.prepare_model_dir(dir).is_ok());
+    if let Some(dir) = &pipelines {
+        cache.protect(&dir.path());
+    }
+    let _archive_guard = pipelines.is_some().then(|| ArchiveWriteGuard {
+        cache,
+        before: warpspec_metal::runtime::archive_writes(),
+    });
     let (mut model, layout) = load(msl)?;
     model.pipeline_cache = pipelines;
     // the kernels take deadlock at run time, so --no-deadlock turns the cfg's check off in

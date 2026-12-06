@@ -8,7 +8,7 @@
 # pinned nightly toolchain
 [workspace]
 resolver = "3"
-members = ["cli", "cranelift", "cuda", "gen", "gen/modules", "intern", "lir", "metal", "pcal", "ptx", "syntax", "trace"]
+members = ["cachefile", "cli", "cranelift", "cuda", "gen", "gen/modules", "intern", "lir", "metal", "pcal", "ptx", "syntax", "trace"]
 exclude = ["host", "kernels"]
 
 [workspace.package]
@@ -22,6 +22,7 @@ repository = "https://github.com/praveenperera/warpspec"
 # them); warpspec-intern keeps its own spelled-out version, so it is pinned by caret. The
 # warpspec CLI keeps plain path dependencies, as it also needs tla-gpu-host, which is not packaged
 [workspace.dependencies]
+warpspec-cachefile = { path = "cachefile", version = "=0.2.1" }
 warpspec-intern = { path = "intern", version = "0.2.1" }
 warpspec-lir = { path = "lir", version = "=0.2.1" }
 warpspec-modules = { path = "gen/modules", version = "=0.2.1" }

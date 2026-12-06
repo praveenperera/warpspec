@@ -149,7 +149,7 @@ impl Simulator {
     pub fn new(model: &Model) -> Result<Self> {
         let gpu = Gpu::new()?;
         let t = Instant::now();
-        let lib = gpu.compile_cached(&model.sim_source(), model.pipeline_cache.as_deref())?;
+        let lib = gpu.compile_cached(&model.sim_source(), model.pipeline_cache.as_ref())?;
         let start = gpu.kernel(&lib, "ws_sim_start")?;
         let walk = gpu.kernel(&lib, "ws_sim_walk")?;
         let replay = gpu.kernel(&lib, "ws_sim_replay")?;

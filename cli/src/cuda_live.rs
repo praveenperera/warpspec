@@ -95,7 +95,7 @@ pub fn compile(
     model: &Model,
     src: &str,
     tc: &GpuToolchain,
-    cache: Option<&std::path::Path>,
+    cache: Option<&warpspec_cachefile::CacheDir>,
 ) -> Result<Result<LiveKernels, Blocker>, Stop> {
     match live::compile_direct_live(model, src, &tc.arch, cache) {
         Ok(k) => Ok(Ok(k)),
