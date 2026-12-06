@@ -7,7 +7,7 @@
 
 use crate::cv::{CV, Sym, Univ};
 use crate::stage::temp::{self, Temp};
-use crate::stage::{Kind, SparseHelpers, Stmt, V};
+use crate::stage::{Kind, SparseHelpers, Stmt, TlcOrder, V};
 use crate::text;
 use crate::ty::{Lay, Pos, Ty};
 use crate::{InitFail, InitStop, Model, Pruned, Report, Slot};
@@ -123,7 +123,20 @@ fn fault_code(kind: Kind) -> &'static str {
     match kind.stopping() {
         Kind::Assert => "FAULT_ASSERT",
         Kind::Error => "FAULT_EVAL",
-        Kind::Overflow(_) | Kind::Truncated | Kind::Constrained => "FAULT_OVERFLOW",
+        Kind::Overflow(_) | Kind::Incomplete | Kind::Truncated | Kind::Constrained => {
+            "FAULT_OVERFLOW"
+        }
+    }
+}
+
+/// The site a failed check `i` of kind `k` in slot `sl` leaves in `t[0]`: an error TLC raises
+/// inside an action composition is its general error, which no other error of Next is
+fn check_site(sl: &crate::Slot, i: usize, k: Kind) -> u64 {
+    match k.stopping() {
+        Kind::Error if sl.cx.composed_from.is_some_and(|c| c <= i) && i < sl.ac_from => {
+            crate::stage::COMPOSED_SITE
+        }
+        k => crate::stage::site_of(k),
     }
 }
 
@@ -151,16 +164,21 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         .map(|c| c.ix)
         .filter(|&i| sl.cx.checks.get(i).is_some_and(|(_, k)| k.overflows()))
         .collect();
-    // each error check, and each check of a value cut short, in the order the conjunction
-    // evaluates them, so the first that fails names both the fault and the site, and an error
-    // that reads a cut value leaves the cut's site; they all come before any pruning, as what
-    // the pruning reads of a value cut short is wrong
-    let pick_stops = |range: std::ops::Range<usize>| -> Vec<(String, Kind)> {
+    // each error check, each successor left incomplete, and each check of a value cut short,
+    // in the order the conjunction evaluates them, so the first that fails names both the
+    // fault and the site, and an error that reads a cut value leaves the cut's site; they all
+    // come before any pruning, as what the pruning reads of a value cut short is wrong, and
+    // TLC rejects an incomplete successor before its constraints
+    let stops_at = |i: usize| {
+        let k = sl.cx.checks[i].1;
+        k.raises() || k == Kind::Incomplete || cut_at.contains(&i)
+    };
+    let pick_stops = |range: std::ops::Range<usize>| -> Vec<(String, Kind, u64)> {
         range
-            .filter(|i| sl.cx.checks[*i].1.raises() || cut_at.contains(i))
+            .filter(|&i| stops_at(i))
             .map(|i| {
                 let (c, k) = &sl.cx.checks[i];
-                (format!("({c})"), *k)
+                (format!("({c})"), *k, check_site(sl, i, *k))
             })
             .collect()
     };
@@ -169,22 +187,22 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     let cons = pick(next, &|k| k.prunes());
     let action_cons = pick(action, &|k| k.prunes());
     // any other encoding check only fails to pack a successor, which a pruned one never needs
-    let ovf: Vec<(String, Kind)> = sl
+    let ovf: Vec<(String, Kind, u64)> = sl
         .cx
         .checks
         .iter()
         .enumerate()
-        .filter(|(i, (_, k))| k.overflows() && !cut_at.contains(i))
-        .map(|(_, (c, k))| (format!("({c})"), *k))
+        .filter(|&(i, (_, k))| k.overflows() && !stops_at(i))
+        .map(|(i, (c, k))| (format!("({c})"), *k, check_site(sl, i, *k)))
         .collect();
     let post: Vec<String> = sl.cx.post.iter().map(|c| format!("({c})")).collect();
     let mut roots: Vec<&str> = Vec::new();
     roots.extend(post.iter().map(|s| s.as_str()));
-    roots.extend(stops_next.iter().map(|(s, _)| s.as_str()));
+    roots.extend(stops_next.iter().map(|(s, _, _)| s.as_str()));
     roots.extend(cons.iter().map(|s| s.as_str()));
-    roots.extend(stops_action.iter().map(|(s, _)| s.as_str()));
+    roots.extend(stops_action.iter().map(|(s, _, _)| s.as_str()));
     roots.extend(action_cons.iter().map(|s| s.as_str()));
-    roots.extend(ovf.iter().map(|(s, _)| s.as_str()));
+    roots.extend(ovf.iter().map(|(s, _, _)| s.as_str()));
     if let Some(c) = &sl.constraint {
         roots.extend(c.checks.iter().map(|(s, _)| s.as_str()));
         roots.push(&c.holds);
@@ -281,11 +299,11 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     if sl.cx.probe {
         // an error TLC raises, or a value cut short that TLC reads, before evaluating the
         // branch's later guards, which may be false; each check leaves its own site
-        for (c, k) in &sl.cx.checks {
+        for (i, (c, k)) in sl.cx.checks.iter().enumerate() {
             writeln!(
                 o,
                 "{ind}    if !({c}) {{ t[0] = {}; break 'b (1 << 2) | OVERFLOW; }}",
-                crate::stage::site_of(k.stopping())
+                check_site(sl, i, *k)
             )
             .unwrap();
         }
@@ -301,8 +319,8 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     // cut short stops the run before anything reads it. The rest of the encoding is checked
     // last, as TLC has none and a pruned successor is never packed
     // the checks in order, so the first that fails names the fault and leaves its site; the
-    // hot path tells an error TLC raises apart only by its site, 0, so a run of them is one
-    // branch, and each encoding check is one of its own
+    // hot path tells errors TLC raises apart only by their site, 0 or COMPOSED_SITE, so a run
+    // of them with one site is one branch, and each encoding check is one of its own
     // `stage`: where the checks run: Next before building the successor, state CONSTRAINT on
     // the successor Next built, or ACTION_CONSTRAINT on `(source, successor)`
     #[derive(Clone, Copy)]
@@ -311,14 +329,14 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         Constraint,
         ActionConstraint,
     }
-    let stop = |o: &mut String, xs: &[(String, Kind)], stage: FaultStage| {
+    let stop = |o: &mut String, xs: &[(String, Kind, u64)], stage: FaultStage| {
         if fault {
             let flag = match stage {
                 FaultStage::Next => "",
                 FaultStage::Constraint => " | FAULT_CONSTRAINT",
                 FaultStage::ActionConstraint => " | FAULT_ACTION_CONSTRAINT",
             };
-            for (c, k) in xs {
+            for (c, k, _) in xs {
                 writeln!(
                     o,
                     "{ind}    if !{c} {{ break 'b {}{flag}; }}",
@@ -328,14 +346,13 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             }
             return;
         }
-        for run in xs.chunk_by(|(_, a), (_, b)| {
-            crate::stage::site_of(a.stopping()) == 0 && crate::stage::site_of(b.stopping()) == 0
-        }) {
-            let site = crate::stage::site_of(run[0].1.stopping());
-            let c = if site == 0 {
+        let raised = |k: Kind| k.stopping().raises();
+        for run in xs.chunk_by(|(_, a, sa), (_, b, sb)| sa == sb && raised(*a) && raised(*b)) {
+            let site = run[0].2;
+            let c = if raised(run[0].1) {
                 format!(
                     "({})",
-                    conj(&run.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>())
+                    conj(&run.iter().map(|(c, _, _)| c.clone()).collect::<Vec<_>>())
                 )
             } else {
                 run[0].0.clone()
@@ -362,7 +379,12 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     if let Some(c) = &sl.constraint {
         // an error evaluating the CONSTRAINT, which TLC raises too: the first check that fails
         // names it
-        stop(&mut o, &c.checks, FaultStage::Constraint);
+        let checks: Vec<_> = c
+            .checks
+            .iter()
+            .map(|(c, k)| (c.clone(), *k, crate::stage::site_of(k.stopping())))
+            .collect();
+        stop(&mut o, &checks, FaultStage::Constraint);
         if c.holds != "true" {
             prune(&mut o, &[format!("({})", c.holds)]);
         }
@@ -513,7 +535,7 @@ fn pruned_fn(k: usize, sl: &Slot, p: &Pruned) -> String {
         for (c, k) in oks {
             let bits = match k.stopping() {
                 Kind::Assert => "INV_EVAL_ERROR | INV_OVERFLOW",
-                Kind::Overflow(_) => "INV_OVERFLOW",
+                Kind::Overflow(_) | Kind::Incomplete => "INV_OVERFLOW",
                 _ => "INV_EVAL_ERROR",
             };
             writeln!(
@@ -671,7 +693,7 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
 
 "#;
 
-/// `rt_start` and `RT_ONE_WORKER`, for a model that runs TLC's runtime operators
+/// `rt_start`, `RT_ONE_WORKER`, and `RT_PRINTS`, for a model that runs TLC's runtime operators
 fn rt_items(o: &mut String, r: &crate::rt::RtModel) {
     writeln!(
         o,
@@ -681,7 +703,13 @@ fn rt_items(o: &mut String, r: &crate::rt::RtModel) {
     .unwrap();
     writeln!(
         o,
-        "/// Prints and sets what Init and the CONSTRAINT on its states printed and set, which\n/// the generator evaluated, as a run starts\npub fn rt_start() -> u64 {{"
+        "/// Whether the model prints with Print or PrintT as it searches, so one worker checks in\n/// TLC's order; Init's prints alone are `rt_start`'s\npub const RT_PRINTS: bool = {};\n",
+        r.prints
+    )
+    .unwrap();
+    writeln!(
+        o,
+        "/// Prints and sets what Init and the CONSTRAINT on its states printed and set, which\n/// the generator evaluated, each numbered by its place in Init's order (`INIT_AT`): the\n/// checker records them as a run starts and does each once the states before it are checked\npub fn rt_start() -> u64 {{"
     )
     .unwrap();
     let mut n = 0usize;
@@ -690,13 +718,15 @@ fn rt_items(o: &mut String, r: &crate::rt::RtModel) {
         n += 1;
         format!("r{}", n - 1)
     };
-    for x in &r.start {
+    // each effect's number is its place in Init's order, which the checker records it under
+    // and replays it at, once the states before it are checked
+    for (at, x) in &r.start {
         match &x.what {
             crate::rt::StartKind::Set(i, v) => {
-                tmp(o, format!("rt::reg_set(true, 0u64, {i}i64, {v}i64)"));
+                tmp(o, format!("rt::reg_set(true, {at}u64, {i}i64, {v}i64)"));
             }
             crate::rt::StartKind::Print(parts) => {
-                let mut t = tmp(o, "rt::pr_begin(true, 0u64)".into());
+                let mut t = tmp(o, format!("rt::pr_begin(true, {at}u64)"));
                 for (k, part) in parts.iter().enumerate() {
                     if k > 0 {
                         t = tmp(o, format!("rt::pr_next({t}, true)"));
@@ -947,7 +977,7 @@ pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
     let init_pruned: Vec<String> = m
         .init_pruned
         .iter()
-        .map(|(f, _)| match f {
+        .map(|p| match &p.fail {
             InitFail::Invariant { at, error: false } => (at + 1).to_string(),
             InitFail::Invariant { at, error: true } => format!("INV_EVAL_ERROR | {}", at + 1),
             InitFail::Property { at, error: false } => format!("PRUNED_PROPERTY | {}", at + 1),
@@ -957,6 +987,24 @@ pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
         })
         .collect();
     writeln!(o, "/// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one\n/// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`\npub const INIT_PRUNED: &[u32] = &[{}];\n", init_pruned.join(", ")).unwrap();
+    debug_assert_eq!(m.init_at.len(), m.init.len());
+    // places that are the kept states' own indices, with none pruned, are the order a model
+    // that gives no places has, so they go unwritten
+    let plain = m.init_pruned.is_empty()
+        && m.init_at
+            .iter()
+            .enumerate()
+            .all(|(i, &at)| at as usize == i);
+    let init_at: Vec<String> = if plain {
+        Vec::new()
+    } else {
+        m.init_at
+            .iter()
+            .chain(m.init_pruned.iter().map(|p| &p.at))
+            .map(u32::to_string)
+            .collect()
+    };
+    writeln!(o, "/// The place in Init's order of each of `INIT`'s states, then of each `INIT_PRUNED` entry:\n/// how many initial states Init generated before its state, so the run checks them, and runs\n/// the effects `rt_start` numbers by the same places, in the order TLC does. Empty when the\n/// places are the states' own indices\npub const INIT_AT: &[u32] = &[{}];\n", init_at.join(", ")).unwrap();
     // the test gpu::oxide_pruned_checks makes: a `pruned_<k>` function or a pruned initial state
     let pruned_checks = m.slots.iter().any(|s| s.pruned.is_some()) || !m.init_pruned.is_empty();
     writeln!(o, "/// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks: a slot with a\n/// `pruned` check or an `INIT_PRUNED` state\npub const HAS_PRUNED_CHECKS: bool = {pruned_checks};\n").unwrap();
@@ -1139,7 +1187,7 @@ pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
         for (ok, k) in c.checks.iter().rev() {
             status = format!(
                 "if !{ok} {{\n        {}\n    }} else {status}",
-                u64::from(crate::stage::site_of(k.stopping())) + 2
+                crate::stage::site_of(k.stopping()) + 2
             );
         }
         writeln!(o, "    {status}\n}}\n").unwrap();
@@ -1535,7 +1583,7 @@ fn state_atoms(o: &mut String, l: &crate::liveness::LiveCode, ks: &[usize], init
     for &k in &ks {
         let (h, oks) = &l.state[k];
         roots.push(h);
-        roots.extend(oks.iter().map(|c| c.as_str()));
+        roots.extend(oks.iter().map(|(c, _)| c.as_str()));
     }
     let mut block = Block::default();
     for st in needed(&l.state_stmts, &roots) {
@@ -1546,7 +1594,7 @@ fn state_atoms(o: &mut String, l: &crate::liveness::LiveCode, ks: &[usize], init
     for k in ks {
         let (h, oks) = &l.state[k];
         let h = &block.rename(h);
-        let oks: &Vec<String> = &oks.iter().map(|c| block.rename(c)).collect();
+        let oks: &Vec<String> = &oks.iter().map(|(c, _)| block.rename(c)).collect();
         // TLC evaluates an initial-state conjunct on the initial states alone
         let only = if only(k) { "init && " } else { "" };
         if !oks.is_empty() {
@@ -1613,14 +1661,237 @@ pub mod live {{
     writeln!(
         o,
         "    /// Sets bit k of `out` when state atom k holds in `s`; returns 0, or 1 + the index of
-    /// the first atom whose evaluation raised an error. Atoms only initial-state conjuncts
-    /// read are evaluated where `init` is set
+    /// the first atom whose evaluation raised an error. Error-capable atoms are evaluated in
+    /// TLC's order: initial tableau nodes (or all tableau nodes when `!init`) short-circuiting
+    /// each node at its first false literal, then where `init` is set the PROPERTIES' initial
+    /// predicates, then each solution's expansion-time atoms in solution order
     #[inline(always)]
     pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {{"
     )
     .unwrap();
-    let all: Vec<usize> = (0..l.state.len()).collect();
-    state_atoms(o, l, &all, true);
+    let can_err = |k: usize| !l.state[k].1.is_empty();
+    let any_err = (0..l.state.len()).any(can_err);
+    // build the ordered schedule of steps for one branch (`init` or `!init`): either a
+    // single error-capable atom or a tableau node with at least one error-capable literal
+    enum Step<'a> {
+        Atom(usize),
+        Node(&'a [u32], usize),
+    }
+    fn push_node<'a>(steps: &mut Vec<Step<'a>>, node: &'a [u32], can_err: &impl Fn(usize) -> bool) {
+        if let Some(last) = node.iter().rposition(|&lit| can_err((lit >> 1) as usize)) {
+            if last == 0 {
+                steps.push(Step::Atom((node[0] >> 1) as usize));
+            } else {
+                steps.push(Step::Node(node, last));
+            }
+        }
+    }
+    let emit_branch = |o: &mut String, block: &Block, steps: &[Step<'_>], pad: &str| {
+        let mut uses = vec![0usize; l.state.len()];
+        for st in steps {
+            match *st {
+                Step::Atom(k) => uses[k] += 1,
+                Step::Node(node, last) => {
+                    for &lit in &node[..=last] {
+                        let a = (lit >> 1) as usize;
+                        if can_err(a) {
+                            uses[a] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for (k, &n) in uses.iter().enumerate() {
+            if n > 1 {
+                writeln!(o, "{pad}let mut done_{k}: bool = false;").unwrap();
+            }
+        }
+        let mut seen = vec![0usize; l.state.len()];
+        let mut emit_atom = |o: &mut String, k: usize, apad: &str| {
+            let (h, oks) = &l.state[k];
+            let h = block.rename(h);
+            let oks: Vec<String> = oks.iter().map(|(c, _)| block.rename(c)).collect();
+            let idx = seen[k];
+            seen[k] += 1;
+            let guarded = uses[k] > 1 && idx > 0;
+            let mark = uses[k] > 1 && idx + 1 < uses[k];
+            let body = if guarded {
+                writeln!(o, "{apad}if !done_{k} {{").unwrap();
+                format!("{apad}    ")
+            } else {
+                apad.to_string()
+            };
+            writeln!(
+                o,
+                "{body}if !({}) {{\n{body}    return {};\n{body}}}",
+                conj(&oks),
+                k + 1
+            )
+            .unwrap();
+            writeln!(
+                o,
+                "{body}if {h} {{\n{body}    out[{}] |= 1 << {};\n{body}}}",
+                k / 64,
+                k % 64
+            )
+            .unwrap();
+            if mark {
+                writeln!(o, "{body}done_{k} = true;").unwrap();
+            }
+            if guarded {
+                writeln!(o, "{apad}}}").unwrap();
+            }
+        };
+        for st in steps {
+            match *st {
+                Step::Atom(k) => emit_atom(o, k, pad),
+                Step::Node(node, last) => {
+                    writeln!(o, "{pad}{{\n{pad}    let mut ok: bool = true;").unwrap();
+                    let inner = format!("{pad}    ");
+                    let deeper = format!("{pad}        ");
+                    for (j, &lit) in node[..=last].iter().enumerate() {
+                        let a = (lit >> 1) as usize;
+                        let pos = lit & 1;
+                        if can_err(a) {
+                            if j == 0 {
+                                emit_atom(o, a, &inner);
+                            } else {
+                                writeln!(o, "{inner}if ok {{").unwrap();
+                                emit_atom(o, a, &deeper);
+                                writeln!(o, "{inner}}}").unwrap();
+                            }
+                        }
+                        if j < last {
+                            let test = format!("((out[{}] >> {}) & 1) == {pos}", a / 64, a % 64);
+                            if j == 0 {
+                                writeln!(o, "{inner}ok = {test};").unwrap();
+                            } else {
+                                writeln!(o, "{inner}if ok {{\n{deeper}ok = {test};\n{inner}}}")
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    writeln!(o, "{pad}}}").unwrap();
+                }
+            }
+        }
+    };
+    if !any_err {
+        let all: Vec<usize> = (0..l.state.len()).collect();
+        state_atoms(o, l, &all, true);
+    } else {
+        // track which error-capable atoms are actually reached by any solution or initial predicate
+        let mut used_err = vec![false; l.state.len()];
+        for &(_, k) in &l.inits {
+            if can_err(k) {
+                used_err[k] = true;
+            }
+        }
+        for sol in &l.solutions {
+            for &a in &sol.action {
+                if a & 1 == 0 && can_err((a >> 1) as usize) {
+                    used_err[(a >> 1) as usize] = true;
+                }
+            }
+            for &a in &sol.state {
+                if can_err(a as usize) {
+                    used_err[a as usize] = true;
+                }
+            }
+            for node in &sol.nodes {
+                for &lit in node {
+                    if can_err((lit >> 1) as usize) {
+                        used_err[(lit >> 1) as usize] = true;
+                    }
+                }
+            }
+        }
+        let mut roots: Vec<&str> = Vec::new();
+        for (k, (h, oks)) in l.state.iter().enumerate() {
+            if oks.is_empty() || used_err[k] {
+                roots.push(h);
+                roots.extend(oks.iter().map(|(c, _)| c.as_str()));
+            }
+        }
+        let mut block = Block::default();
+        for st in needed(&l.state_stmts, &roots) {
+            if let Some(st) = block.push(&st) {
+                writeln!(o, "        {st}").unwrap();
+            }
+        }
+        // atoms that cannot raise an error set their bits first so tableau short-circuiting
+        // reads them directly from `out`
+        for k in (0..l.state.len()).filter(|&k| !can_err(k)) {
+            let (h, _) = &l.state[k];
+            let h = block.rename(h);
+            let only = if l.init_only.get(k).copied().unwrap_or(false) {
+                "init && "
+            } else {
+                ""
+            };
+            writeln!(
+                o,
+                "        if {only}{h} {{\n            out[{}] |= 1 << {};\n        }}",
+                k / 64,
+                k % 64
+            )
+            .unwrap();
+        }
+        let mut init_preds: Vec<usize> = Vec::new();
+        for &(_, k) in &l.inits {
+            if can_err(k) && !init_preds.contains(&k) {
+                init_preds.push(k);
+            }
+        }
+        let push_expanded = |steps: &mut Vec<Step<'_>>, sol: &crate::liveness::Solution| {
+            for &a in &sol.action {
+                if a & 1 == 0 && can_err((a >> 1) as usize) {
+                    steps.push(Step::Atom((a >> 1) as usize));
+                }
+            }
+            for &a in &sol.state {
+                if can_err(a as usize) {
+                    steps.push(Step::Atom(a as usize));
+                }
+            }
+        };
+        let mut init_steps = Vec::new();
+        // 1. LiveCheck.addInitState: initial tableau nodes in solution order
+        for sol in &l.solutions {
+            for node in &sol.nodes[..sol.init_nodes] {
+                push_node(&mut init_steps, node, &can_err);
+            }
+        }
+        // 2. PROPERTIES' initial predicates in cfg order
+        for &k in &init_preds {
+            init_steps.push(Step::Atom(k));
+        }
+        // 3. expansion-time checks for each solution in order, including non-initial tableau
+        // nodes reached when this initial state is later expanded (stuttering or as successor)
+        for sol in &l.solutions {
+            push_expanded(&mut init_steps, sol);
+            for node in &sol.nodes[sol.init_nodes..] {
+                push_node(&mut init_steps, node, &can_err);
+            }
+        }
+        let mut other_steps = Vec::new();
+        // 1. LiveCheck.addNextState: all tableau nodes in solution order
+        for sol in &l.solutions {
+            for node in &sol.nodes {
+                push_node(&mut other_steps, node, &can_err);
+            }
+        }
+        // 2. expansion-time checks for each solution in order
+        for sol in &l.solutions {
+            push_expanded(&mut other_steps, sol);
+        }
+        writeln!(o, "        if init {{").unwrap();
+        emit_branch(o, &block, &init_steps, "            ");
+        writeln!(o, "        }} else {{").unwrap();
+        emit_branch(o, &block, &other_steps, "            ");
+        writeln!(o, "        }}").unwrap();
+        writeln!(o, "        0\n    }}\n").unwrap();
+    }
 
     // the tableaux's atoms alone, which TLC tests on each successor under a VIEW
     writeln!(
@@ -1630,7 +1901,95 @@ pub mod live {{
     pub fn tableau(s: &State, out: &mut [u64]) -> u32 {{"
     )
     .unwrap();
-    state_atoms(o, l, &l.tableau_atoms, false);
+    let tableau_can_err = l.tableau_atoms.iter().any(|&k| can_err(k));
+    if !tableau_can_err {
+        state_atoms(o, l, &l.tableau_atoms, false);
+    } else {
+        let in_tableau = |k: usize| l.tableau_atoms.contains(&k);
+        let mut roots: Vec<&str> = Vec::new();
+        for &k in &l.tableau_atoms {
+            let (h, oks) = &l.state[k];
+            roots.push(h);
+            roots.extend(oks.iter().map(|(c, _)| c.as_str()));
+        }
+        let mut block = Block::default();
+        for st in needed(&l.state_stmts, &roots) {
+            if let Some(st) = block.push(&st) {
+                writeln!(o, "        {st}").unwrap();
+            }
+        }
+        for &k in &l.tableau_atoms {
+            if !can_err(k) {
+                let h = block.rename(&l.state[k].0);
+                writeln!(
+                    o,
+                    "        if {h} {{\n            out[{}] |= 1 << {};\n        }}",
+                    k / 64,
+                    k % 64
+                )
+                .unwrap();
+            }
+        }
+        let mut tab_steps = Vec::new();
+        for sol in &l.solutions {
+            for node in &sol.nodes {
+                push_node(&mut tab_steps, node, &|k| in_tableau(k) && can_err(k));
+            }
+        }
+        emit_branch(o, &block, &tab_steps, "        ");
+        writeln!(o, "        0\n    }}\n").unwrap();
+    }
+
+    // the PROPERTIES' initial predicates alone, which TLC checks on an initial state again
+    // when it computes Init a second time, after an error in that state's tableau
+    writeln!(
+        o,
+        "    /// Sets bit k of `out` for the state atom k of each PROPERTY's initial predicate that
+    /// holds in `s`, in [`INIT`]'s order, evaluating no other atom; returns 0, or 1 + the
+    /// index of the first whose evaluation raised an error, past which none is evaluated
+    pub fn init(s: &State, out: &mut [u64]) -> u32 {{"
+    )
+    .unwrap();
+    let mut preds: Vec<usize> = Vec::new();
+    for &(_, k) in &l.inits {
+        if !preds.contains(&k) {
+            preds.push(k);
+        }
+    }
+    let mut roots: Vec<&str> = Vec::new();
+    for &k in &preds {
+        let (h, oks) = &l.state[k];
+        roots.push(h);
+        roots.extend(oks.iter().map(|(c, _)| c.as_str()));
+    }
+    let mut block = Block::default();
+    for st in needed(&l.state_stmts, &roots) {
+        if let Some(st) = block.push(&st) {
+            writeln!(o, "        {st}").unwrap();
+        }
+    }
+    for &k in &preds {
+        let (h, oks) = &l.state[k];
+        let h = block.rename(h);
+        let oks: Vec<String> = oks.iter().map(|(c, _)| block.rename(c)).collect();
+        if !oks.is_empty() {
+            writeln!(
+                o,
+                "        if !({}) {{\n            return {};\n        }}",
+                conj(&oks),
+                k + 1
+            )
+            .unwrap();
+        }
+        writeln!(
+            o,
+            "        if {h} {{\n            out[{}] |= 1 << {};\n        }}",
+            k / 64,
+            k % 64
+        )
+        .unwrap();
+    }
+    writeln!(o, "        0\n    }}\n").unwrap();
 
     // step atoms, each staged on its own
     writeln!(
@@ -1638,7 +1997,7 @@ pub mod live {{
         "    /// Sets bit k of `out` when step atom k holds on the step `s -> t`; returns 0, or 1 +
     /// the index of the first atom whose evaluation raised an error. A PROPERTY's `[][A]_v`
     /// conjuncts are evaluated first, in order, where `real` is set, on a transition Next
-    /// generated
+    /// generated; remaining step atoms follow TLC's solution order
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {{"
     )
@@ -1653,7 +2012,22 @@ pub mod live {{
     }
     // the [][A]_v conjuncts' atoms come first
     let actions = order.len();
-    order.extend((0..l.step.len()).filter(|k| !l.actions.iter().any(|&(_, a)| a == *k)));
+    // remaining step atoms follow TLC's solution order so each solution's first error wins
+    for sol in &l.solutions {
+        for &a in &sol.action {
+            if a & 1 != 0 {
+                let k = (a >> 1) as usize;
+                if !order.contains(&k) {
+                    order.push(k);
+                }
+            }
+        }
+    }
+    for k in 0..l.step.len() {
+        if !order.contains(&k) {
+            order.push(k);
+        }
+    }
     // the atoms evaluated on every step share one block; one evaluated only on a real
     // transition reads what is already in it, in a block of its own
     let mut shared = Block::default();
@@ -1728,6 +2102,45 @@ pub mod live {{
     }
     writeln!(o, "        0\n    }}\n").unwrap();
 
+    // atom_fault: one atom's checks again, told apart, on the cold path a run takes once
+    // `state` or `step` reported that atom raised an error, so a false Assert stops it as
+    // TLC's Assert does rather than as its general error
+    writeln!(
+        o,
+        "    /// The `FAULT_*` code of the first check that fails in atom `k` of [`ATOM_NAMES`], in
+    /// the order the atom evaluates them: a state atom on `s`, or past [`STATE_ATOMS`] a step
+    /// atom on the step `s -> t`; 0 when none does
+    pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {{"
+    )
+    .unwrap();
+    let fault_checks =
+        |o: &mut String, k: usize, stmts: &[crate::stage::Stmt], oks: &[(String, Kind)]| {
+            if oks.is_empty() {
+                return;
+            }
+            let roots: Vec<&str> = oks.iter().map(|(c, _)| c.as_str()).collect();
+            writeln!(o, "        if k == {k} {{").unwrap();
+            for st in needed(stmts, &roots) {
+                writeln!(o, "            {st}").unwrap();
+            }
+            for (c, kind) in oks {
+                writeln!(
+                    o,
+                    "            if !{c} {{\n                return {};\n            }}",
+                    fault_code(*kind)
+                )
+                .unwrap();
+            }
+            writeln!(o, "        }}").unwrap();
+        };
+    for (k, (_, oks)) in l.state.iter().enumerate() {
+        fault_checks(o, k, &l.state_stmts, oks);
+    }
+    for (k, (stmts, _, oks)) in l.step.iter().enumerate() {
+        fault_checks(o, l.state.len() + k, stmts, oks);
+    }
+    writeln!(o, "        0\n    }}\n").unwrap();
+
     let fair: Vec<String> = l
         .fair
         .iter()
@@ -1759,6 +2172,32 @@ pub mod live {{
         pairs(&l.actions)
     )
     .unwrap();
+    writeln!(
+        o,
+        "    /// TLC's liveness solutions, in order: `(check_action, check_state, init_nodes,
+    /// tableau_nodes)`. Each `check_action` entry is `atom << 1 | step`, each `check_state`
+    /// entry is a state atom, and the first `init_nodes` of `tableau_nodes` are initial, each
+    /// node an ordered slice of state literals `atom << 1 | positive`
+    pub const SOLUTIONS: &[(&[u32], &[u32], usize, &[&[u32]])] = &["
+    )
+    .unwrap();
+    for sol in &l.solutions {
+        let nodes: Vec<String> = sol
+            .nodes
+            .iter()
+            .map(|n| format!("&[{}]", nums(n)))
+            .collect();
+        writeln!(
+            o,
+            "        (&[{}], &[{}], {}, &[{}]),",
+            nums(&sol.action),
+            nums(&sol.state),
+            sol.init_nodes,
+            nodes.join(", ")
+        )
+        .unwrap();
+    }
+    writeln!(o, "    ];").unwrap();
     // the kernels take no constant holding a string, so they read the atoms from here
     let atoms: Vec<u32> = l.actions.iter().map(|&(_, k)| k as u32).collect();
     writeln!(
@@ -2084,7 +2523,11 @@ fn ty_calls(t: &Ty, raw: &str, l: usize, us: &mut Univs, o: &mut String) -> usiz
                     .list
                     .iter()
                     .enumerate()
-                    .filter(|(_, sh)| CV::Str(n.clone()).member(sh).unwrap_or(false))
+                    .filter(|(_, sh)| {
+                        CV::Str(n.clone())
+                            .member(sh, &TlcOrder::default())
+                            .unwrap_or(false)
+                    })
                     .map(|(i, _)| i.to_string())
                     .collect();
                 let fw = ft.width().unwrap_or(0);
@@ -2350,7 +2793,7 @@ fn v_calls(v: &V, l: usize, us: &mut Univs, o: &mut String) -> usize {
             write!(o, "u{}({code}, v); ", us.ix(u)).unwrap();
             u.list.iter().map(cv_depth).max().unwrap_or(0)
         }
-        V::Seq(t, c) => ty_calls(t, c, l, us, o),
+        V::Seq(t, c, _) => ty_calls(t, c, l, us, o),
         V::Set(u, ws) => {
             let k = us.ix(u);
             o.push_str("v.open(Kind::Set); ");
@@ -2408,7 +2851,11 @@ fn v_calls(v: &V, l: usize, us: &mut Univs, o: &mut String) -> usize {
                     .list
                     .iter()
                     .enumerate()
-                    .filter(|(_, sh)| CV::Str(n.clone()).member(sh).unwrap_or(false))
+                    .filter(|(_, sh)| {
+                        CV::Str(n.clone())
+                            .member(sh, &TlcOrder::default())
+                            .unwrap_or(false)
+                    })
                     .map(|(i, _)| i.to_string())
                     .collect();
                 if has.is_empty() {
@@ -2485,8 +2932,8 @@ fn trace_module(m: &Model, families: bool) -> String {
         .unwrap();
     }
     let mut init_arms = String::new();
-    for (j, (_, vals)) in m.init_pruned.iter().enumerate() {
-        for (i, c) in vals.iter().enumerate() {
+    for (j, p) in m.init_pruned.iter().enumerate() {
+        for (i, c) in p.vals.iter().enumerate() {
             let mut calls = String::new();
             cv_calls(c, &mut calls);
             depth = depth.max(cv_depth(c));
@@ -2557,6 +3004,7 @@ fn trace_module(m: &Model, families: bool) -> String {
     };
     let build = format!("{past}{build}");
     let overflow = format!("{past}{overflow}");
+    let pruned_build = format!("{past}{pruned_build}");
     // one pass, as the arms and universes quote spec strings that may spell a placeholder
     // the decoders above have registered every helper they call; each group is imported
     // whole, though the decoders call only some of it
@@ -2583,7 +3031,7 @@ fn trace_module(m: &Model, families: bool) -> String {
             ("@MASK@", mask),
             ("@BUILD@", &build),
             ("@OVERFLOW@", &overflow),
-            ("@PRUNED_BUILD@", pruned_build),
+            ("@PRUNED_BUILD@", &pruned_build),
             ("@PRUNED_ARMS@", pruned_arms.trim_end()),
             ("@INIT_ARMS@", init_arms.trim_end()),
             ("@HELPERS@", &helpers),
@@ -2832,7 +3280,7 @@ pub mod trace {
     /// check TLC still makes on it: its slot, the failure's code as `Sink::pruned` takes it and
     /// the cursor its slot started from, in the order `successors` reaches them
     pub fn pruned<F: FnMut(u32, u32, &[u64])>(s: &State, mut f: F) {
-        let m = super::enabled(s);
+        @MASK@
         let mut w = 0;
         while w < MASK_WORDS {
             let mut b = m[w];

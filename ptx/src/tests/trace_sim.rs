@@ -521,6 +521,41 @@ fn trace_kernels_name_a_cut_before_a_later_error() {
     assert!(got.kept.is_empty(), "{got:?}");
 }
 
+/// cdot_sites from each initial state: the composition's first action divides by zero from
+/// x = 0, y = 0, which leaves the generator's composition site, and Part leaves y unassigned
+/// from x = 1, which leaves its incomplete site. The kernels name each site as the slot
+/// functions do, so the host tells TLC's general error and its incomplete successor apart
+/// from the rest of Next's errors
+#[test]
+fn trace_kernels_name_a_composition_error_and_an_incomplete_successor() {
+    // the host's `generated::INCOMPLETE_SITE` and `generated::COMPOSED_SITE`
+    const INCOMPLETE_SITE: u64 = u64::MAX - 3;
+    const COMPOSED_SITE: u64 = u64::MAX - 4;
+    let m = model("cdot_sites");
+    let it = Interp::new(&m).expect("an interpreter");
+    let p = ptx(&m);
+    let w = m.meta.words as usize;
+    let mut seen = Vec::new();
+    for s in m.meta.init.chunks_exact(w) {
+        let (x, y) = (s[0] & 31, s[0] >> 5 & 31);
+        let got = ptx_traced(&p, m.meta.words, 1, s).expect("no trap");
+        assert_eq!(
+            Some(&got),
+            interp_traced(&m, &it, s).as_ref(),
+            "x = {x}, y = {y}"
+        );
+        let want = match (x, y) {
+            (0, 0) => (0, COMPOSED_SITE),
+            (0, _) => (u32::MAX, NO_SITE),
+            _ => (3, INCOMPLETE_SITE),
+        };
+        assert_eq!((got.over, got.site), want, "x = {x}, y = {y}: {got:?}");
+        seen.push((x, y));
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, [(0, 0), (0, 1), (1, 0), (1, 1)]);
+}
+
 // ---- the simulation kernels
 
 const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -879,6 +914,73 @@ fn simulation_stops_on_a_pruned_branch_s_first_copy() {
         );
         assert_eq!(e.generated + m.meta.init_generated, 2);
     }
+}
+
+/// Direct PTX `ws_tr_eval` paired with `ModelMeta::first_init_failure` resolves depth-0
+/// failures in Init's order (`init_at`), both for kept-only (`InitOrderGpu`: invariant B at
+/// x = 0 before invariant A at x = 1) and for pruned-before-kept (`InitOrderPruned`: pruned
+/// x = 0 failing B at init_at = 0 before kept x = 1 failing A at init_at = 1)
+#[test]
+fn init_order_resolves_earliest_failing_initial_state() {
+    use warpspec_lir::meta::{InitItem, ModelMeta, Stop};
+
+    let eval_init = |name: &str| {
+        let m = model(name);
+        let meta = ModelMeta::new(name, &m, None);
+        let p = ptx(&m);
+        let n = meta.init_states() as u64;
+        let mut mc = Machine::new(&p);
+        let cur = mc.mem.buffer(meta.init.len() as u64);
+        mc.mem.write_words(cur, &meta.init);
+        let fp = mc.mem.buffer(n.max(1));
+        let code = mc.mem.buffer(n.div_ceil(2).max(1));
+        sim(mc.launch("ws_tr_eval", &[cur, n, fp, code], n)).expect("ws_tr_eval runs");
+        let fps = mc.mem.words(fp, n);
+        let codes = u32s(&mc, code, n);
+        (meta, fps, codes)
+    };
+
+    // InitOrderGpu: x = 0 fails B (code 2), x = 1 fails A (code 1) -> B at Kept(0)
+    let (meta, fps, codes) = eval_init("init_order_gpu");
+    assert_eq!(codes, vec![2, 1]);
+    let first = meta
+        .first_init_failure(&codes, Some(&fps))
+        .expect("init failure");
+    assert_eq!(first.item, InitItem::Kept(0));
+    assert_eq!(
+        first.stop,
+        Stop::in_init(
+            1,
+            2,
+            warpspec_lir::meta::InitCutoff {
+                generated: 1,
+                distinct: 1,
+            },
+        )
+    );
+    assert_eq!(meta.invariant_names[(first.stop.inv - 1) as usize], "B");
+
+    // InitOrderPruned: pruned x = 0 fails B (code 2, init_at 0) before kept x = 1 fails A
+    // (code 1, init_at 1) -> B at Pruned(0)
+    let (meta, fps, codes) = eval_init("init_order_pruned");
+    assert_eq!(meta.init_at, vec![1, 2, 0]);
+    assert_eq!(codes, vec![1, 0]);
+    let first = meta
+        .first_init_failure(&codes, Some(&fps))
+        .expect("pruned init failure");
+    assert_eq!(first.item, InitItem::Pruned(0));
+    assert_eq!(
+        first.stop,
+        Stop::in_init(
+            1,
+            2,
+            warpspec_lir::meta::InitCutoff {
+                generated: 1,
+                distinct: 0,
+            },
+        )
+    );
+    assert_eq!(meta.invariant_names[(first.stop.inv - 1) as usize], "B");
 }
 
 fn want_failure(r: &Run) -> (u64, Ended) {

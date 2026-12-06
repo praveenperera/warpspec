@@ -188,6 +188,7 @@ pub fn run(
                 seconds: pre.setup_s + pre.seconds,
                 stopped: None,
                 stop: None,
+                stopped_bfs: None,
             }));
         }
     };
@@ -202,7 +203,8 @@ pub fn run(
     let per_s = secs.max(1e-9);
     let mut summary = json!({
         "spec": meta.name, "mode": "cuda-liveness", "generated_model": true,
-        "state_bytes": meta.words * 8, "init": meta.init_states(),
+        "state_bytes": meta.words * 8, "init": tot.init,
+        "init_generated": meta.init_generated,
         "distinct": tot.distinct, "generated_all": tot.gen_all, "generated_in_model": tot.gen_in,
         "depth": tot.depth, "widest_level": tot.widest, "seconds": secs,
         "distinct_per_s": tot.distinct as f64 / per_s, "generated_per_s": tot.gen_all as f64 / per_s,
@@ -225,6 +227,7 @@ pub fn run(
         seconds: pre.setup_s + pre.seconds + out.setup_s + out.search_s + out.check_s,
         stopped: None,
         stop: None,
+        stopped_bfs: None,
     };
     match out.verdict {
         Verdict::Holds => {
@@ -235,15 +238,44 @@ pub fn run(
         Verdict::Stopped(stop) => {
             ran.stderr = format!("Error: {}", meta.stop_message(&stop));
             ran.stopped = Some(json!({"extra": summary["extra"]}));
+            ran.stopped_bfs = crate::outcome::StoppedBfs::of_stop(meta, &stop);
             // the same failure the safety search's kernels stop on, so the GPU can trace it
             ran.stop = Some(stop);
         }
-        Verdict::AtomError(name) => {
-            ran.stderr = format!("Error: checker error: error evaluating liveness atom {name}");
+        // TLC follows a temporal atom's error on an initial state with a second pass over
+        // Init, with every check forced, which decides its report: the CPU replays it
+        Verdict::AtomError(e) if e.phase == warpspec_lir::meta::AtomPhase::Initial => {
+            return Ok(Live::Cpu(Blocker::new(
+                Kind::Liveness,
+                format!(
+                    "the CUDA liveness pass found an error evaluating {} on an initial state, after which TLC checks Init again, which only the CPU replays",
+                    e.atom
+                ),
+                SKIP,
+            )));
         }
-        Verdict::PropertyViolated { kind, property } => {
+        // the kernels evaluate no atom's checks apart, so the CPU pass tells a false Assert
+        // from another error the search meets, as TLC exits apart on them, and gives the
+        // behavior TLC prints
+        Verdict::AtomError(e) if e.phase == warpspec_lir::meta::AtomPhase::Search => {
+            return Ok(Live::Cpu(Blocker::new(
+                Kind::Liveness,
+                format!(
+                    "evaluating the liveness atom {} raised an error, which the CUDA liveness pass cannot tell apart as TLC does, nor trace",
+                    e.atom
+                ),
+                SKIP,
+            )));
+        }
+        Verdict::AtomError(e) => {
+            ran.stderr = format!("Error: {}", crate::outcome::liveness_atom_error(&e));
+            if let warpspec_lir::meta::AtomPhase::Init(cut) = e.phase {
+                ran.stopped_bfs = Some(crate::outcome::StoppedBfs::of_init_cutoff(cut));
+            }
+        }
+        Verdict::InitialViolated(property) => {
             summary["status"] = json!("property_violated");
-            summary["kind"] = json!(kind.as_str());
+            summary["kind"] = json!("initial");
             summary["property"] = json!(property);
             ran.stdout = summary.to_string();
         }
@@ -258,17 +290,6 @@ pub fn run(
             summary["check"] = json!(check);
             summary["lasso"] = json!({"stem": lasso.stem_steps(), "cycle": lasso.cycle_steps()});
             ran.stdout = summary.to_string();
-        }
-        Verdict::ActionError(property) => {
-            // TLC prints the behavior up to the step, which the CUDA pass keeps no record of,
-            // so the CPU checks the model again and reports the error with its trace
-            return Ok(Live::Cpu(Blocker::new(
-                Kind::Liveness,
-                format!(
-                    "the CUDA liveness pass found an error evaluating {property} on a step, whose trace only the CPU replays"
-                ),
-                SKIP,
-            )));
         }
         Verdict::Unordered(why) => {
             return Ok(Live::Cpu(Blocker::new(

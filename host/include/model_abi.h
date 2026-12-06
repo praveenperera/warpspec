@@ -1,4 +1,4 @@
-/* The warpspec model ABI, version 12, for C99 (host/src/model_abi.rs is the reference)
+/* The warpspec model ABI, version 14, for C99 (host/src/model_abi.rs is the reference)
  *
  * A model library exports `warpspec_model_vtable`, returning a table that stays valid while
  * the library is loaded. A state is `words` 64-bit words. Every callback may run on many
@@ -22,11 +22,14 @@
  * call. Version 10 appends overflow_site, which names what an overflowing action's failed
  * check was. Version 11 appends tableau_atoms to the liveness tables and live_tableau to the
  * table, which a model with a VIEW gives; a runner checks no temporal property under a VIEW
- * for an older model. Version 12 lets overflow_fault flag WS_FAULT_CONSTRAINT or
- * WS_FAULT_ACTION_CONSTRAINT, a failed check of the CONSTRAINT or ACTION_CONSTRAINT on the
- * successor Next built, lets successors_batch report a WS_SUCC_CONSTRAINED event after kept
- * successors generated after it, and appends decode_overflow_var and overflow_next. A runner
- * reads all twelve
+ * for an older model. Version 12 appends init_at, the place in Init's order of each initial
+ * state and pruned failure, numbers each effect runtime.start does by the place it follows,
+ * and adds prints to ws_model_runtime so read-only runtime queries are not treated as printing.
+ * Version 13 appends live_solutions, which gives TLC's liveness solutions in evaluation order
+ * (checkAction, checkState, and ordered tableau node predicates). Version 14 lets
+ * overflow_fault flag WS_FAULT_CONSTRAINT or WS_FAULT_ACTION_CONSTRAINT, a failed check of the
+ * CONSTRAINT or ACTION_CONSTRAINT on the successor Next built, and appends
+ * decode_overflow_var and overflow_next. A runner reads all fourteen
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -35,7 +38,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 12u
+#define WS_ABI_VERSION 14u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -49,7 +52,7 @@
 #define WS_PRUNED_PROPERTY (1u << 28)
 #define WS_PRUNED_TRUNCATED (1u << 27)
 
-/* version 12: flags in an overflow_fault code whose check is the CONSTRAINT's or
+/* version 14: flags in an overflow_fault code whose check is the CONSTRAINT's or
    ACTION_CONSTRAINT's, on the successor Next built, which TLC counts as generated */
 #define WS_FAULT_CONSTRAINT 4u
 #define WS_FAULT_ACTION_CONSTRAINT 8u
@@ -180,6 +183,9 @@ typedef struct {
     /* required: replays what Init printed and set; called once, before the search */
     void (*start)(void *ctx);
     bool one_worker; /* the search must run on one worker, as the model writes registers */
+    /* version 12: the model prints with Print or PrintT as it searches, so one worker checks
+       in TLC's order; Init's prints alone, which start records, leave it false */
+    bool prints;
 } ws_model_runtime;
 
 /* version 5: what a model that checks the states CONSTRAINT or ACTION_CONSTRAINT prunes gives */
@@ -210,12 +216,23 @@ typedef struct {
     const uint64_t *kept; /* the kept successors, n_kept states of words words back to back */
     size_t n_kept;
     /* every event in Next's order, its WS_SUCC_* kind in the low 32 bits and a WS_SUCC_PRUNED
-       event's code in the high 32; NULL with n_events 0 when every event keeps a successor.
-       From version 12 a WS_SUCC_CONSTRAINED event may come after WS_SUCC_KEPT events Next
-       generated after it, though still in its place among the other kinds */
+       event's code in the high 32; NULL with n_events 0 when every event keeps a successor */
     const uint64_t *events;
     size_t n_events;
 } ws_successor_batch;
+
+typedef struct {
+    ws_u32_slice action;
+    ws_u32_slice state;
+    size_t init_nodes;
+    const ws_u32_slice *nodes;
+    size_t n_nodes;
+} ws_live_solution;
+
+typedef struct {
+    const ws_live_solution *solutions;
+    size_t n_solutions;
+} ws_live_solutions;
 
 typedef struct {
     uint32_t abi_version; /* first in every version, so a runner reads it before the rest */
@@ -246,7 +263,7 @@ typedef struct {
     const ws_model_intern *intern;
     /* version 8, optional: what stopped the slot overflow_slot names from state, 1 an encoding
        overflow, 2 an evaluation error, 3 a false Assert, or 0 when the model cannot tell; from
-       version 12 with WS_FAULT_CONSTRAINT or WS_FAULT_ACTION_CONSTRAINT set when the check was
+       version 14 with WS_FAULT_CONSTRAINT or WS_FAULT_ACTION_CONSTRAINT set when the check was
        the CONSTRAINT's or ACTION_CONSTRAINT's */
     uint32_t (*overflow_fault)(void *ctx, const uint64_t *state);
     /* version 8, optional: the code, as overflow_fault's, of the first check that fails among
@@ -257,7 +274,7 @@ typedef struct {
     ws_str init_error;
     /* version 9, optional: what successors would emit, in one call; out points into buffers of
        the model's own, unchanged until it is next called on this thread. NULL with a runtime
-       table. From version 12 it may report a successor the CONSTRAINT pruned after kept ones
+       table. From version 14 it may report a successor the CONSTRAINT pruned after kept ones
        Next generated after it (ws_successor_batch), so a runner that places them among the
        kept ones calls successors */
     uint32_t (*successors_batch)(void *ctx, const uint64_t *state, ws_successor_batch *out);
@@ -271,12 +288,23 @@ typedef struct {
        other atom, and returns as live_state. TLC tests only its tableaux on a successor whose
        view another state stands for, so an atom it never evaluates there raises no error */
     uint32_t (*live_tableau)(void *ctx, const uint64_t *state, uint64_t *out);
-    /* version 12, optional: variable var of the successor Next built from state whose
+    /* version 12: the place in Init's order of each state init emits, then of each
+       pruned->init_codes entry (how many initial states Init generated before it); the
+       effects runtime->start does pass their place as fx. Empty (len 0) when the places are
+       the states' own indices, kept states first; the effects still pass those places. A
+       runner does every effect of an older table's start before it checks the first state */
+    ws_u32_slice init_at;
+    /* version 13, with liveness: TLC's liveness solutions, in evaluation order, giving each
+       solution's checkAction (atom << 1 | step), checkState (state atoms), and ordered tableau
+       node predicates (first init_nodes initial, each literal atom << 1 | positive). NULL reads
+       as every non-initial state atom found on admission */
+    const ws_live_solutions *live_solutions;
+    /* version 14, optional: variable var of the successor Next built from state whose
        CONSTRAINT or ACTION_CONSTRAINT check stopped the slot overflow_slot names (overflow_fault
        flags WS_FAULT_CONSTRAINT or WS_FAULT_ACTION_CONSTRAINT), visited as decode_var visits a
        state's; nonzero when the model cannot decode it or the check was Next's */
     uint32_t (*decode_overflow_var)(void *ctx, const uint64_t *state, size_t var, const ws_value_visitor *v, void *user);
-    /* version 12, optional: the first build from state that fails in Next itself (skipping
+    /* version 14, optional: the first build from state that fails in Next itself (skipping
        CONSTRAINT and ACTION_CONSTRAINT checks, which TLC does not run when rebuilding a trace's
        last step), returning its fault code (1 an encoding overflow, 2 an evaluation error, 3 a
        false Assert) and writing its slot to *slot_out, or 0 when every failing build from state

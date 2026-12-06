@@ -132,47 +132,22 @@ pub fn render_lasso<X: Expand>(
     })
 }
 
-/// `states`, a behavior from an initial state whose last step violates the `[][A]_v`
-/// PROPERTY `property`, decoded with `layout`, as TLC prints it and as JSON
-/// (`{"violation": {"kind": "action", "name"}, "trace": [step]}`, a safety trace's shape), with
-/// each step's action found by `x`
-pub fn render_action<X: Expand>(
-    x: &mut X,
-    layout: &Layout,
-    property: &str,
-    states: &[Vec<u64>],
-) -> Result<Rendered, Error<X::Error>> {
-    // a violation is a step, so it takes two states
-    if states.len() < 2 {
-        return Err(Error::Empty);
-    }
-    let steps: Vec<(&[u64], &[u64])> = states
-        .windows(2)
-        .map(|w| (w[0].as_slice(), w[1].as_slice()))
-        .collect();
-    let slots = slots_between(x, &steps).map_err(Error::Expand)?;
-    let mut text = format!(
-        "Error: Action property {property} is violated.\nError: The behavior up to this point is:\n"
-    );
-    let mut trace = Vec::new();
-    for (i, s) in states.iter().enumerate() {
-        let k = match i {
-            0 => None,
-            _ => Some(slots[i - 1].ok_or(Error::NoStep { to: i + 1 })?),
-        };
-        let action = k.map_or("Initial predicate", |k| layout.slot_name(k));
-        text.push_str(&format!("State {}: <{action}>\n", i + 1));
-        text.push_str(&layout.fmt_state(s));
-        text.push_str("\n\n");
-        trace.push(step_json(&layout.decode(s), i + 1, action, k));
-    }
-    Ok(Rendered {
-        text,
+/// The initial state `state` that violates an initial-state conjunct of the PROPERTY
+/// `property`, decoded with `layout`, as TLC prints it (host/src/trace.rs
+/// `render_initial_property`) and as JSON (`{"violation": {"kind": "initial", "name"},
+/// "trace": [step]}`, a safety trace's shape)
+pub fn render_initial(layout: &Layout, property: &str, state: &[u64]) -> Rendered {
+    let action = "Initial predicate";
+    Rendered {
+        text: format!(
+            "Error: Property {property} is violated by the initial state:\n{}\n\n",
+            layout.fmt_state(state)
+        ),
         json: json!({
-            "trace": trace,
-            "violation": {"kind": "action", "name": property},
+            "trace": [step_json(&layout.decode(state), 1, action, None)],
+            "violation": {"kind": "initial", "name": property},
         }),
-    })
+    }
 }
 
 /// For each step `(from, to)`, the first slot whose successor of `from` is `to`, expanding
@@ -338,29 +313,22 @@ mod tests {
         ));
     }
 
+    /// An initial state that violates a PROPERTY's initial predicate prints as the CPU
+    /// runner's `render_initial_property` prints it, and as a one-state safety trace
     #[test]
-    fn renders_an_action_property_as_tlc() {
-        let behavior = [vec![0], vec![1], vec![2], vec![0]];
-        let r = render_action(&mut Ring, &ring(), "Grows", &behavior).unwrap();
+    fn renders_an_initial_property_as_tlc() {
+        let r = render_initial(&ring(), "P", &[1]);
         assert_eq!(
             r.text,
-            "Error: Action property Grows is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Inc>\nx = 1\n\nState 3: <Inc>\nx = 2\n\nState 4: <Reset>\nx = 0\n\n"
+            "Error: Property P is violated by the initial state:\nx = 1\n\n"
         );
-        assert_eq!(r.json["trace"][3]["slot"], 1);
         assert_eq!(
-            r.json["violation"],
-            json!({"kind": "action", "name": "Grows"})
+            r.json,
+            json!({
+                "trace": [{"state": 1, "action": "Initial predicate", "tla": {"x": "1"}, "vars": {"x": 1}}],
+                "violation": {"kind": "initial", "name": "P"},
+            })
         );
-
-        // the step that violates it is required, and must be one Next takes
-        assert!(matches!(
-            render_action(&mut Ring, &ring(), "Grows", &[vec![0]]),
-            Err(Error::Empty)
-        ));
-        assert!(matches!(
-            render_action(&mut Ring, &ring(), "Grows", &[vec![0], vec![2]]),
-            Err(Error::NoStep { to: 2 })
-        ));
     }
 
     /// A slot named by a call with constant arguments prints as its operator, as the CPU

@@ -17,8 +17,8 @@ use crate::generator::{
 };
 use crate::nvrtc_install;
 use crate::outcome::{
-    CheckStage, Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, StopTotals, Verdict,
-    parse_runner,
+    CheckStage, Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, StopTotals,
+    StoppedBfs, Verdict, parse_runner,
 };
 use crate::report::{CacheInfo, Draft, Mode, Report, Simulation};
 use crate::runner::{self, BuildError, BuildPlan, Exe, RunPlan, Search, Simulate};
@@ -43,6 +43,29 @@ impl Threads {
         match self {
             Self::Fixed(n) => n,
             Self::Auto => std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
+        }
+    }
+}
+
+/// The exploration order a check's verdict must follow under the cfg's VIEW, which keeps the
+/// first state found with each view: which state stands for a view, and so the verdict and
+/// counts, follows the order states are expanded and their successors generated
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewOrder {
+    /// TLC's with one worker, under the cfg's VIEW: states expanded in queue order and each
+    /// one's successors in Next's order, which only the CPU search on one thread keeps, as the
+    /// GPU searches expand a level's states in parallel
+    Queue,
+    /// Any order TLC's several workers could take, or no VIEW to make the order matter
+    Free,
+}
+
+impl ViewOrder {
+    /// The order `--threads` or `-workers` asks for with `threads`: one worker's, or several's
+    pub fn of(threads: Threads) -> Self {
+        match threads {
+            Threads::Fixed(n) if n.get() == 1 => Self::Queue,
+            _ => Self::Free,
         }
     }
 }
@@ -172,6 +195,9 @@ pub struct CheckOptions {
     /// under it
     pub seed: Option<u64>,
     pub threads: Threads,
+    /// The order the verdict follows under the cfg's VIEW: `Queue` from a one-worker request,
+    /// which `run` keeps only when the cfg has a VIEW, and then searches on one CPU thread
+    pub view_order: ViewOrder,
     pub slots: Option<u64>,
     pub compact: Option<u64>,
     /// GPU frontier buffer capacity in states; the runner's default when `None`
@@ -296,9 +322,15 @@ impl Inputs {
 }
 
 /// An invariant whose evaluation fails on an initial state is TLC's error computing the
-/// initial states (exit 75). The CPU and CUDA runners say so themselves; for a runner that
-/// does not, such as Metal's, a one-state trace to the failure shows it
+/// initial states (exit 75 in search, exit 255 in simulation). The CPU and CUDA runners say
+/// so themselves; for a runner that does not, such as Metal's, a one-state trace to the
+/// failure shows it
 fn initial_invariant_error(draft: &mut Draft, verdict: &mut Verdict) {
+    let sim = draft.mode == Mode::Simulate;
+    if sim && let Verdict::Error(EvalError::InitInvariant(n)) = &*verdict {
+        *verdict = Verdict::Error(EvalError::SimInitInvariant(n.clone()));
+        return;
+    }
     let Verdict::Error(EvalError::Invariant(n)) = &*verdict else {
         return;
     };
@@ -308,12 +340,42 @@ fn initial_invariant_error(draft: &mut Draft, verdict: &mut Verdict) {
         .and_then(serde_json::Value::as_array)
         .is_some_and(|steps| steps.len() == 1)
     {
-        *verdict = Verdict::Error(EvalError::InitInvariant(n.clone()));
+        *verdict = Verdict::Error(if sim {
+            EvalError::SimInitInvariant(n.clone())
+        } else {
+            EvalError::InitInvariant(n.clone())
+        });
         if let Some(t) = &mut draft.trace_text {
             let rest = t.split_once('\n').map(|(_, r)| r).unwrap_or_default();
             *t = format!("{}\n{rest}", crate::report::describe(verdict));
         }
     }
+}
+
+/// A model whose SPECIFICATION has no `[][Next]_v` stops on the first state it expands, where
+/// TLC raises its own error, with no trace as TLC prints none; Next's only slot raises that
+/// error, so the search failing to compute a successor is it
+fn no_next_action(draft: &mut Draft, verdict: &mut Verdict) {
+    if !draft.no_next_action || !verdict.computing_a_successor_failed() {
+        return;
+    }
+    // a --continue search runs to its end and names no level it stopped in, and Next
+    // generates nothing here, so its totals are Init's, where TLC stops as level 1 starts
+    if let Verdict::Violations { stats, .. } = &*verdict {
+        let init_generated = draft.init_generated;
+        draft.stopped_bfs = Some(StopTotals::Exact(StoppedBfs {
+            depth: 1,
+            generated: init_generated.unwrap_or(stats.generated),
+            distinct: stats.distinct,
+            queue: stats.distinct,
+            init: Some(stats.distinct),
+            init_generated,
+        }));
+    }
+    *verdict = Verdict::Error(EvalError::NoNextAction);
+    draft.trace = None;
+    draft.lasso_trace = None;
+    draft.trace_text = None;
 }
 
 /// Runs a whole check; every failure ends up as the report's verdict. A check that stops on
@@ -356,6 +418,21 @@ pub fn run(mut opts: CheckOptions) -> Report {
             opts.diagnostics.dump_stage = Some(s.path().join("dump"));
         }
     }
+    // one worker's order matters only under a VIEW, where it searches on one CPU thread; the
+    // generator reports a cfg that does not parse
+    let view = cfg
+        .as_deref()
+        .and_then(|c| warpspec_syntax::cfg::parse_file(c).ok())
+        .is_some_and(|c| c.view.is_some());
+    match (opts.view_order, view) {
+        (ViewOrder::Queue, true) => opts.threads = Threads::Fixed(NonZeroUsize::MIN),
+        _ => opts.view_order = ViewOrder::Free,
+    }
+    // TLC's simulator checks each state Init emits and picks a behavior's first state among
+    // them, repeats included, where its search keeps one state of each fingerprint
+    if opts.simulate.is_some() {
+        opts.generator.init = crate::generator::InitStates::Emitted;
+    }
     let hide_trace = opts.no_trace;
     if opts.no_trace
         && (opts.generator.ints == Ints::Tlc || (postconditions && !opts.continue_search))
@@ -372,6 +449,7 @@ pub fn run(mut opts: CheckOptions) -> Report {
         let mut after = None;
         let mut verdict = run_into(&opts, &mut generator, &mut draft, &mut after)
             .unwrap_or_else(Verdict::Stopped);
+        no_next_action(&mut draft, &mut verdict);
         let unbuilt = match &verdict {
             Verdict::Stopped(s) if s.kind == StopKind::Generation => Some(s.message.clone()),
             _ => None,
@@ -895,13 +973,23 @@ fn run_into(
     }
 
     let mut plan = run_plan(opts, gpu);
+    if report.no_next_action
+        && let Search::Bfs(bfs) = &mut plan.search
+    {
+        // TLC stops at level 1 on TLC_STATES_AND_NO_NEXT_ACTION even under -continue,
+        // without expanding states through Next's synthetic error slot
+        bfs.continue_search = false;
+    }
     // TLC's registers are shared by every state's expansion, so a model that writes them is
     // searched on one worker, as TLC's -workers 1 does
     let source = std::fs::read_to_string(&ready.model_src)
         .map_err(|e| Stop::new(StopKind::Usage, format!("read the generated model: {e}")))?;
     // a tla-gpu-gen older than this warpspec writes no `invariant_failed`, so the zero-rustc
     // backends would report only the first invariant an initial state fails
-    if opts.continue_search && !source.contains("pub fn invariant_failed(") {
+    if opts.continue_search
+        && !report.no_next_action
+        && !source.contains("pub fn invariant_failed(")
+    {
         return Err(Stop::new(
             StopKind::Generation,
             "unsupported: the generator wrote no invariant_failed, so --continue would report only the first invariant an initial state fails".to_string(),
@@ -950,26 +1038,42 @@ fn run_into(
     let mut parsed = parse_runner(output.success, &output.stdout, &output.stderr);
     // the runner names an overflow beside the invariant a level failed, whose successor may
     // fail an invariant TLC checks first
-    report.level_overflow = crate::outcome::level_overflowed(&output.stderr);
-    if opts.continue_search {
+    let rerun_overflow = crate::outcome::level_overflowed(&output.stderr);
+    report.level_overflow = rerun_overflow;
+    if opts.continue_search && !report.no_next_action {
         continued(report, opts, &mut parsed.verdict);
     }
     // a CUDA check reran the CPU runner for the trace, and keeps the GPU search's log
+    let found_overflow = cuda_found.as_ref().is_some_and(|f| f.level_overflow);
     let settled = cuda_found.map(|f| f.settle(&parsed)).transpose()?;
-    report.trace = parsed.trace;
-    report.lasso_trace = parsed.lasso_trace;
-    report.trace_text = parsed.trace_text;
-    report.rebuild = parsed.trace_rebuild.map(crate::report::Rebuild::of);
-    if let Some((verdict, notes)) = settled {
-        for n in notes {
+    // a rerun that kept another state for a view traced another failure, if any
+    if settled.as_ref().is_none_or(|s| s.traced) {
+        report.trace = parsed.trace;
+        report.lasso_trace = parsed.lasso_trace;
+        report.trace_text = parsed.trace_text;
+        report.rebuild = parsed.trace_rebuild.map(crate::report::Rebuild::of);
+    }
+    if let Some(s) = settled {
+        // a rerun that traced none of the GPU's failure says nothing of the GPU's level, so
+        // the layout widens by the GPU search's own overflow
+        report.level_overflow = if s.traced {
+            rerun_overflow
+        } else {
+            found_overflow
+        };
+        for n in s.notes {
             note_to(report, opts, n);
         }
-        // the rerun stops on the same failure, so its counts stand for TLC's totals where the
-        // verdict carries none
-        if verdict.stats().is_none() {
+        // a rerun that stopped on the same failure has counts that stand for TLC's totals
+        // where the verdict carries none (or stopped mid-level on an action property)
+        if s.traced
+            && (s.verdict.stats().is_none()
+                || matches!(s.verdict, Verdict::PropertyViolated { ref kind, .. } if kind == "action"))
+        {
             report.stopped_bfs = parsed.stopped_bfs;
         }
-        return Ok(verdict);
+        report.init_generated = parsed.init_generated;
+        return Ok(s.verdict);
     }
     report.timings.run_s = output.seconds;
     if let Some(stats) = parsed.verdict.stats() {
@@ -993,6 +1097,7 @@ fn run_into(
     }
     report.stopped_dfid = parsed.stopped_dfid;
     report.stopped_bfs = parsed.stopped_bfs;
+    report.init_generated = parsed.init_generated;
     report.diagnostics = Diagnostics::parse(report.runner.as_ref());
     if let Some(c) = report.diagnostics.coverage.as_mut() {
         c.list_untaken(&ready.actions);
@@ -1232,6 +1337,7 @@ pub(crate) fn prepare(
         .and_then(|r| SymmetryRun::resolve(r, generated.under_symmetry.as_ref()));
     report.prints = generated.prints.clone();
     report.overflow_sites = generated.sites.clone();
+    report.no_next_action = generated.no_next_action;
     report.effects = !generated.effects.is_empty();
 
     // what keeps the model off its GPU (liveness PROPERTIES, what the lowering refused) sends
@@ -2029,7 +2135,8 @@ fn diagnostics_conflict(opts: &CheckOptions) -> Result<(), Stop> {
 }
 
 /// The backend `opts` may run on: `--continue`, `--dump-dot` and `--coverage` search on the
-/// CPU alone, as the GPU searches neither continue past a failure nor label transitions
+/// CPU alone, as the GPU searches neither continue past a failure nor label transitions, and
+/// so does one worker under the cfg's VIEW (`ViewOrder::Queue`), whose order they do not keep
 fn backend_choice(opts: &CheckOptions, report: &mut Draft) -> Result<BackendChoice, Stop> {
     let usage = |m: &str, hint: &str| Err(Stop::new(StopKind::Usage, m).with_hint(hint));
     if opts.diagnostics.any() {
@@ -2051,6 +2158,19 @@ fn backend_choice(opts: &CheckOptions, report: &mut Draft) -> Result<BackendChoi
         }
         return Ok(BackendChoice::Cpu);
     }
+    if opts.view_order == ViewOrder::Queue {
+        let why = "one worker under the cfg's VIEW keeps the first state of each view in TLC's queue order, which the GPU searches, expanding a level's states in parallel, do not";
+        if opts.backend == BackendChoice::Gpu {
+            return usage(
+                &format!("--gpu with --threads 1 is not supported: {why}"),
+                "drop --gpu to check in one worker's order on the CPU, or drop --threads 1 to accept any order TLC's several workers could take",
+            );
+        }
+        if opts.backend == BackendChoice::Auto {
+            note_to(report, opts, format!("checking on one CPU thread: {why}"));
+        }
+        return Ok(BackendChoice::Cpu);
+    }
     if !opts.continue_search {
         return Ok(opts.backend);
     }
@@ -2066,7 +2186,7 @@ fn backend_choice(opts: &CheckOptions, report: &mut Draft) -> Result<BackendChoi
     if opts.compact.is_some() {
         return usage(
             "--continue keeps the visited set in the fingerprint table, not the compact set",
-            "drop --compact and size the table with --slots",
+            "drop --compact; the table grows and spills to disk as it needs",
         );
     }
     Ok(BackendChoice::Cpu)
@@ -2078,7 +2198,7 @@ fn continued(report: &mut Draft, opts: &CheckOptions, verdict: &mut Verdict) {
     match verdict {
         Verdict::Stopped(s) if s.kind == StopKind::Capacity => {
             s.hint = Some(
-                "raise --slots; --continue keeps every state in the fingerprint table".to_string(),
+                "raise --slots, or drop it so the fingerprint table grows and spills to disk as it needs".to_string(),
             );
         }
         Verdict::Violations { found, .. }
@@ -2198,6 +2318,7 @@ pub(crate) fn without_trace(
                 opts,
                 format!("no counterexample trace: {why}{}", stop.message),
             );
+            report.level_overflow = found.level_overflow;
             Ok(found.verdict.clone())
         }
         None => Err(stop),
@@ -2364,6 +2485,8 @@ mod tests {
             },
             level: Vec::new(),
             replay: Some(0),
+            view: false,
+            level_overflow: false,
         };
         let mut report = Draft::new(None);
         let v =
@@ -2387,6 +2510,7 @@ mod tests {
             effects: Default::default(),
             under_symmetry: None,
             sites: Vec::new(),
+            no_next_action: false,
             seconds: 0.0,
             io_record: None,
             actions: Vec::new(),

@@ -774,17 +774,20 @@ fn run_in_process(exe: &Exe, plan: &RunPlan, cmd: &Command) -> Option<RunOutput>
         let deferred = crate::proc::Deferred::start();
         let done = std::sync::atomic::AtomicBool::new(false);
         let out = std::thread::scope(|s| {
-            s.spawn(|| {
+            let watcher = s.spawn(|| {
                 while !done.load(std::sync::atomic::Ordering::SeqCst) {
                     if deferred.signalled() {
                         remove_spill_dirs(&spills, pid);
                         deferred.end();
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    // the signal handler only sets a flag, so this polls it; the run's end
+                    // unparks the wait, so the scope never waits out a poll
+                    std::thread::park_timeout(std::time::Duration::from_millis(20));
                 }
             });
             let out = run();
             done.store(true, std::sync::atomic::Ordering::SeqCst);
+            watcher.thread().unpark();
             out
         });
         remove_spill_dirs(&spills, pid);
@@ -814,20 +817,10 @@ fn run_in_process(exe: &Exe, plan: &RunPlan, cmd: &Command) -> Option<RunOutput>
 
 /// The directory an auto-sized CPU table spills to, when `bfs` runs one
 fn auto_spill_dir(bfs: &Bfs) -> Option<&Path> {
-    // --continue and checkpoints keep a fixed table, and the dump and coverage's labeled search
-    // a visited set of its own, so only an auto-sized table spills there
-    let checkpointed = bfs
-        .checkpoint
-        .as_ref()
-        .is_some_and(|c| c.dir.is_some() || c.recover.is_some());
-    match (
-        bfs.gpu,
-        bfs.slots,
-        bfs.compact,
-        bfs.continue_search,
-        checkpointed || bfs.diagnostics.any(),
-    ) {
-        (false, None, None, false, false) => bfs.auto_spill_dir.as_deref(),
+    // the dump and coverage's labeled search keeps a visited set of its own, so only an
+    // auto-sized table spills there, plain, continued or checkpointed
+    match (bfs.gpu, bfs.slots, bfs.compact, bfs.diagnostics.any()) {
+        (false, None, None, false) => bfs.auto_spill_dir.as_deref(),
         _ => None,
     }
 }
@@ -1393,7 +1386,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_spill_dir_reaches_an_auto_sized_table_and_the_cpu_liveness_pass() {
+    fn the_cache_spill_dir_reaches_every_auto_sized_table_and_the_cpu_liveness_pass() {
         let with = |gpu, slots, continue_search, checkpoint: Option<Checkpoint>, diagnostics| {
             let plan = RunPlan {
                 threads: 4,
@@ -1456,7 +1449,7 @@ mod tests {
         );
         assert_eq!(
             args(false, None, true, None),
-            "gen-cpu-bfs --model user_spec --threads 4 --continue"
+            "gen-cpu-bfs --model user_spec --threads 4 --auto-spill-dir /c/spill --continue"
         );
         assert_eq!(
             args(true, None, false, None),
@@ -1469,7 +1462,7 @@ mod tests {
         };
         assert_eq!(
             args(false, None, false, Some(ck)),
-            "gen-cpu-bfs --model user_spec --threads 4 --live-spill-dir /c/spill --checkpoint /k"
+            "gen-cpu-bfs --model user_spec --threads 4 --auto-spill-dir /c/spill --live-spill-dir /c/spill --checkpoint /k"
         );
     }
 

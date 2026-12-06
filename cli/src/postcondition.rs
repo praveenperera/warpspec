@@ -571,7 +571,7 @@ pub fn apply_finalizers(
                 postcondition: c.name.clone(),
                 message: msg,
                 constant: true,
-                stats: verdict.stats().cloned(),
+                stats: verdict.stats().cloned().map(Box::new),
             };
         } else if let Verdict::Violations { found, after, .. } = verdict
             && found.tlc_stop().is_none()
@@ -585,7 +585,7 @@ pub fn apply_finalizers(
                 postcondition: c.name.clone(),
                 message: c.tlc_error().unwrap_or_default(),
                 constant: false,
-                stats: verdict.stats().cloned(),
+                stats: verdict.stats().cloned().map(Box::new),
             };
         } else if let Some(r) = report.refusal() {
             *verdict = Verdict::Stopped(Stop::new(StopKind::Generation, r).with_hint(
@@ -641,6 +641,7 @@ fn fail_at_init(e: EvalError, dumps: &mut Vec<Rendered>, draft: &mut Draft, verd
                 distinct: 0,
                 queue: 0,
                 init: None,
+                init_generated: None,
             },
         ));
     }
@@ -679,8 +680,11 @@ fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verd
         },
         // a --continue search runs to its end, so its counts are TLC's too, and so does a
         // breadth-first search whose liveness check, run once it ended, failed
-        (_, Verdict::Passed(s) | Verdict::Violations { stats: s, .. })
-        | (Mode::Exhaustive, Verdict::LivenessViolated { stats: Some(s), .. }) => {
+        (_, Verdict::Passed(s) | Verdict::Violations { stats: s, .. }) => {
+            let (counters, stats) = bfs_counts(s);
+            (counters, stats, None)
+        }
+        (Mode::Exhaustive, Verdict::LivenessViolated { stats: Some(s), .. }) => {
             let (counters, stats) = bfs_counts(s);
             (counters, stats, None)
         }

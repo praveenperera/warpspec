@@ -29,7 +29,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::{Ast, Bound, Def, Instance, Module, PathEl};
+use super::{Ast, Bound, Def, Instance, InternalRef, Module, PathEl};
 
 /// The definitions and assumptions an instance brings into the instantiating module
 #[derive(Debug)]
@@ -40,6 +40,15 @@ pub struct Expanded {
     pub assumes: Vec<Ast>,
     /// Each renamed definition: its new name, then its module of origin and its name there
     pub origins: Vec<(String, (String, String))>,
+    /// Each renamed definition that is a bare INSTANCE's copy in its module: its new name,
+    /// then the module that made the copy
+    pub copied_by: Vec<(String, String)>,
+    /// Each renamed definition whose body a substituting bare INSTANCE wrapped: its new name,
+    /// then those modules, innermost first
+    pub wrapped_by: Vec<(String, Vec<String>)>,
+    /// The names the renamed definitions read that stand for the group's own declarations,
+    /// under their new names ([`Module::internal_refs`])
+    pub internal_refs: Vec<InternalRef>,
 }
 
 struct Rewrite {
@@ -58,6 +67,8 @@ struct Rewrite {
     applied: RefCell<Option<(String, String)>>,
     /// The definition being rewritten, for that error
     current: RefCell<String>,
+    /// The group's definitions the one being rewritten reads, by their names in the group
+    reads: RefCell<HashSet<String>>,
 }
 
 impl Rewrite {
@@ -69,6 +80,7 @@ impl Rewrite {
             return Some(s.clone());
         }
         if self.defs.contains(n) {
+            self.reads.borrow_mut().insert(n.to_owned());
             return Some(format!("{}{n}", self.prefix));
         }
         None
@@ -360,11 +372,16 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
         identity,
         applied: RefCell::new(None),
         current: RefCell::new(String::new()),
+        reads: RefCell::new(HashSet::new()),
     };
     let mut origins = Vec::new();
+    let mut copied_by = Vec::new();
+    let mut wrapped_by = Vec::new();
+    let mut internal_refs = Vec::new();
     for m in group {
         for d in &m.defs {
             *rw.current.borrow_mut() = d.name.clone();
+            rw.reads.borrow_mut().clear();
             let name = format!("{prefix}{}", d.name);
             let origin = m
                 .origins
@@ -372,7 +389,49 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
                 .cloned()
                 .unwrap_or_else(|| (m.name.clone(), d.name.clone()));
             origins.push((name.clone(), origin));
-            defs.push(rw.def(d, &mut Vec::new(), name));
+            if let Some(by) = m.copied_by.get(&d.name) {
+                copied_by.push((name.clone(), by.clone()));
+            }
+            if let Some(by) = m.wrapped_by.get(&d.name) {
+                wrapped_by.push((name.clone(), by.clone()));
+            }
+            defs.push(rw.def(d, &mut Vec::new(), name.clone()));
+            let mut reads: Vec<String> = rw.reads.borrow_mut().drain().collect();
+            reads.sort();
+            for n in reads {
+                // a copy the group's module made reads that module's declarations already,
+                // as the module recorded; a named copy it reads is a declaration of its own
+                if let Some(r) = m
+                    .internal_refs
+                    .iter()
+                    .find(|r| r.def == d.name && r.names == n)
+                {
+                    internal_refs.push(InternalRef {
+                        def: name.clone(),
+                        names: format!("{prefix}{n}"),
+                        ..r.clone()
+                    });
+                    continue;
+                }
+                let Some(gm) = group.iter().find(|g| g.defs.iter().any(|x| x.name == n)) else {
+                    continue;
+                };
+                if gm.named_copies.contains(&n) {
+                    continue;
+                }
+                let (module, written) = gm
+                    .origins
+                    .get(&n)
+                    .cloned()
+                    .unwrap_or_else(|| (gm.name.clone(), n.clone()));
+                internal_refs.push(InternalRef {
+                    def: name.clone(),
+                    names: format!("{prefix}{n}"),
+                    module,
+                    name: written,
+                    copied_by: gm.copied_by.get(&n).cloned(),
+                });
+            }
         }
     }
     *rw.current.borrow_mut() = "an ASSUME".to_owned();
@@ -391,5 +450,8 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
         defs,
         assumes,
         origins,
+        copied_by,
+        wrapped_by,
+        internal_refs,
     })
 }

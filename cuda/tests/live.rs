@@ -14,7 +14,7 @@ use warpspec_cuda::{Model, ModelMeta};
 use warpspec_lir::Dialect;
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::Int;
-use warpspec_lir::meta::Liveness;
+use warpspec_lir::meta::{AtomError, AtomPhase, InitCutoff, Liveness};
 use warpspec_ptx::Target;
 use warpspec_ptx::host::{Machine, Program};
 
@@ -109,11 +109,13 @@ fn state(s: &[u64]) -> Value {
     )
 }
 
-/// The successors `successors` emits
+/// The successors `successors` emits, and whether computing one failed, as a division by zero
+/// in an action does
 #[derive(Default)]
 struct Rec {
     generated: u64,
     emitted: Vec<Vec<u64>>,
+    overflowed: bool,
 }
 
 impl interp::Sink for Rec {
@@ -122,7 +124,7 @@ impl interp::Sink for Rec {
     }
 
     fn overflow(&mut self) {
-        panic!("a liveness fixture overflows its encoding");
+        self.overflowed = true;
     }
 
     fn emit(&mut self, s: Value) {
@@ -142,7 +144,8 @@ impl interp::Sink for Rec {
 }
 
 /// The safety search's counts, as the interpreter runs the model: TLC's totals, and the
-/// steps Next generated past Init
+/// steps Next generated past Init. It stops after a level where computing a successor failed,
+/// as the safety search stops on the spec
 fn safety(meta: &ModelMeta, src: &str) -> (Totals, u64) {
     let m = warpspec_lir::lower(src).expect("the module");
     let it = Interp::new(&m).expect("an interpreter");
@@ -155,6 +158,7 @@ fn safety(meta: &ModelMeta, src: &str) -> (Totals, u64) {
         .map(<[u64]>::to_vec)
         .collect();
     let mut tot = Totals {
+        init: level.len() as u64,
         gen_all: meta.init_generated,
         gen_in: meta.init_states() as u64,
         ..Totals::default()
@@ -164,10 +168,12 @@ fn safety(meta: &ModelMeta, src: &str) -> (Totals, u64) {
         tot.depth += 1;
         tot.widest = tot.widest.max(level.len() as u64);
         let mut next = Vec::new();
+        let mut stopped = false;
         for s in &level {
             let mut rec = Rec::default();
             it.call("successors", &mut [state(s)], Some(&mut rec))
                 .expect("successors");
+            stopped |= rec.overflowed;
             tot.gen_all += rec.generated;
             tot.gen_in += rec.emitted.len() as u64;
             edges += rec.emitted.len() as u64;
@@ -177,7 +183,7 @@ fn safety(meta: &ModelMeta, src: &str) -> (Totals, u64) {
                 }
             }
         }
-        level = next;
+        level = if stopped { Vec::new() } else { next };
     }
     tot.distinct = seen.len() as u64;
     (tot, edges)
@@ -299,29 +305,71 @@ fn deadlock_is_a_run_time_flag() {
 }
 
 /// Every other checked-in liveness model reaches the verdict and counts the CPU pass gives it
-/// (host/src/fair.rs `passes_agree_on_fixtures`), or, where steps of one level fail different
-/// `[][A]_v` conjuncts, hands the order TLC would meet them in to the CPU
+/// (host/src/fair.rs `passes_agree_on_fixtures`), or, where TLC's verdict or counts depend on
+/// the order a one-worker search meets the failures in, which the GPU keeps no order for,
+/// hands the model to the CPU with the counts of the level where it stopped
 #[test]
 fn the_other_live_models_reach_the_cpu_verdicts() {
-    let property = |kind: live::PropertyKind, p: &str| Verdict::PropertyViolated {
-        kind,
-        property: p.into(),
-    };
-    use live::PropertyKind::{Action, Initial};
+    let unordered = |why: &str| Verdict::Unordered(why.into());
     for (name, want, distinct, generated) in [
         ("live_counter", Verdict::Holds, 4, 5),
-        ("live_counter_action", property(Action, "OnlyInc"), 4, 5),
-        ("live_counter_init", property(Initial, "StartsHigh"), 1, 1),
+        // TLC counts the states only up to the first step that violates OnlyInc
+        (
+            "live_counter_action",
+            unordered(
+                "at depth 4 a step violates OnlyInc, and TLC counts the states only up to the first that does",
+            ),
+            4,
+            5,
+        ),
+        (
+            "live_counter_init",
+            Verdict::InitialViolated("StartsHigh".into()),
+            1,
+            1,
+        ),
         ("live_term", Verdict::Holds, 7, 10),
         ("live_review_enabled", Verdict::Holds, 2, 3),
-        ("live_review_mixed", property(Action, "NoStep"), 2, 3),
+        (
+            "live_review_mixed",
+            unordered(
+                "at depth 1 a step violates NoStep, and TLC counts the states only up to the first that does",
+            ),
+            2,
+            3,
+        ),
         (
             "live_action_order",
-            Verdict::Unordered(
-                "at depth 1 one step violates First and another violates Second".into(),
-            ),
+            unordered("at depth 1 one step violates First and another violates Second"),
             3,
             3,
+        ),
+        // a step violates Prop and another divides by zero, which TLC meets first
+        (
+            "live_pure_order",
+            unordered("at depth 1 one step violates Prop and another stops the search"),
+            2,
+            3,
+        ),
+        // x = 0 fails the PROPERTY's initial predicate NotZero before x = 1 fails the
+        // invariant NotOne, which the seed's lowest invariant code alone would name, and TLC
+        // stops there with one state generated
+        (
+            "live_init_order",
+            Verdict::InitialViolated("NotZero".into()),
+            1,
+            1,
+        ),
+        // Bad raises on x = 0 as TLC adds it to the liveness graph, then on x = 1 as TLC
+        // computes Init again, which the CPU replays in Init's order, so the GPU hands it off
+        (
+            "live_init_replay",
+            Verdict::AtomError(AtomError {
+                atom: "Live: state predicate 0".into(),
+                phase: AtomPhase::Initial,
+            }),
+            2,
+            2,
         ),
     ] {
         let out = check(name);
@@ -462,4 +510,226 @@ fn launch_parameter_counts_are_the_kernels() {
             assert_eq!(list.matches(".param").count(), params, "{name} {kernel}");
         }
     }
+}
+
+/// `live_step` of `name` through the LIR interpreter, on the step `s -> t` Next generated:
+/// its code and its atom bits
+fn interp_step(name: &str, s: u64, t: u64) -> (Value, Vec<Value>) {
+    let m = warpspec_lir::lower(&source(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let warpspec_lir::ir::Liveness::Lowered(l) = &m.live else {
+        panic!("{name}: no lowered liveness pass");
+    };
+    let ew = l.meta().expect("the tables").step_words();
+    let mut whole = m.clone();
+    whole.funcs.extend(l.funcs.iter().cloned());
+    let it = Interp::new(&whole).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let mut args = [
+        state(&[s]),
+        state(&[t]),
+        Value::Bool(true),
+        state(&vec![0; ew]),
+    ];
+    let code = it
+        .call("live_step", &mut args, None)
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let Value::Array(bits) = args[3].clone() else {
+        panic!("{name}: atom bits that are not an array");
+    };
+    (code, bits)
+}
+
+/// LiveSquareOrder's `[A]_y` evaluates A before it compares y, as TLC does, so x = 1's
+/// stutter, which leaves y unchanged, divides by zero in A (TLC exits 255): the LIR atoms
+/// give the error code on that step and set the atom's bit on x = 0 -> 1, where A is false
+/// and y is unchanged, and the PTX recording stops on the atom
+#[test]
+fn a_square_atom_evaluates_its_action_before_its_subscript() {
+    let name = "live_square_order";
+    // x in the low five bits, y in the next five
+    assert_eq!(interp_step(name, 1, 1).0, Value::Int(Int::U32, 1));
+    let (code, bits) = interp_step(name, 0, 1);
+    assert_eq!(code, Value::Int(Int::U32, 0));
+    assert_eq!(bits, [Value::Int(Int::U64, 1)]);
+    let out = check(name);
+    assert_eq!(
+        out.verdict,
+        Verdict::AtomError(AtomError {
+            atom: "Square: [A]_v".into(),
+            phase: AtomPhase::Search,
+        })
+    );
+}
+
+/// LiveSourceAtom's `[]<>P` atom divides by zero on x = 2, which TLC evaluates only as it
+/// expands x = 2 at depth 1, after it has found x = 3: the recording, which evaluates the
+/// atom on x = 2 as it finds it, hands the model to the CPU
+#[test]
+fn an_atom_tlc_evaluates_on_expansion_is_the_cpus_to_order() {
+    let out = check("live_source_atom");
+    match &out.verdict {
+        Verdict::Unordered(why) => assert!(why.contains("only as it expands"), "{why}"),
+        v => panic!("not handed to the CPU: {v:?}"),
+    }
+}
+
+/// The CUDA liveness pass checks initial invariants and initial-state PROPERTY predicates in
+/// Init's generation order (`init_at`), matching TLC on PropOrder, UnseenAtomError,
+/// KeptPropError, PropCounts, PropPruned, and InitOrderLive (on warpspec-ptx's host simulator)
+#[test]
+fn init_order_and_initial_properties_match_tlc() {
+    let run_fixture = |name: &str| {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../ptx/fixtures/live/{name}.rs"));
+        let src = std::fs::read_to_string(&path).expect("read fixture");
+        let model = lowered(name, &src);
+        let m = warpspec_lir::lower(&src).expect("the module");
+        let prog = Program::live(&m, Target::new(89).expect("sm_89"))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let sim = Sim(RefCell::new(prog.machine()));
+        let opts = Options {
+            states: model.meta.init_states().max(4) as u64,
+            edges: 16,
+            deadlock: model.meta.check_deadlock,
+            device: 0,
+        };
+        live::run(&sim, &model, &opts).unwrap_or_else(|e| panic!("{name}: {e}"))
+    };
+
+    // PropOrder: P's false initial predicate beats Q's later erroring initial predicate, and
+    // TLC names it by the operator A it unfolds to
+    assert_eq!(
+        run_fixture("prop_order").verdict,
+        Verdict::InitialViolated("A".into())
+    );
+
+    // UnseenAtomError: P's erroring temporal atom does not falsely trip Q's true init predicate,
+    // and its error on the initial state hands off to the CPU, which checks Init again as TLC
+    // does before exiting 255
+    assert_eq!(
+        run_fixture("unseen_atom_error").verdict,
+        Verdict::AtomError(AtomError {
+            atom: "P: state predicate 0".into(),
+            phase: AtomPhase::Initial,
+        })
+    );
+
+    // KeptPropError: P's initial predicate divides by zero on the kept x = 1, which stops TLC
+    // inside Init (exit 75), so the error carries Init's phase and cutoff counts
+    let kept_prop_err = run_fixture("kept_prop_error");
+    assert_eq!(
+        kept_prop_err.verdict,
+        Verdict::AtomError(AtomError {
+            atom: "P: initial predicate".into(),
+            phase: AtomPhase::Init(InitCutoff {
+                generated: 2,
+                distinct: 2,
+            }),
+        })
+    );
+    assert_eq!(
+        (
+            kept_prop_err.totals.gen_all,
+            kept_prop_err.totals.distinct,
+            kept_prop_err.totals.depth,
+        ),
+        (2, 2, 1)
+    );
+
+    // PropCounts: x = 1, Init's second state, is the first P's initial predicate is false on,
+    // so CUDA liveness reports TLC's cutoff counts (2 generated, 2 distinct, depth 1)
+    let prop_counts = run_fixture("prop_counts");
+    assert_eq!(prop_counts.verdict, Verdict::InitialViolated("P".into()));
+    assert_eq!(
+        (
+            prop_counts.totals.gen_all,
+            prop_counts.totals.distinct,
+            prop_counts.totals.depth,
+        ),
+        (2, 2, 1)
+    );
+
+    // PropPruned: CUDA liveness refuses models whose CONSTRAINT prunes states checked against
+    // PROPERTIES, routing them to the CPU liveness pass instead
+    let prop_pruned = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../ptx/fixtures/live/prop_pruned.rs"),
+    )
+    .expect("read prop_pruned");
+    let err = warpspec_lir::lower_model(&prop_pruned, "prop_pruned", Dialect::Cuda)
+        .expect_err("GPU lowering refuses pruned property checks");
+    assert_eq!(err.kind, warpspec_lir::gpu::Kind::PrunedChecks);
+
+    // InitOrderLive: x = 0 fails B (code 2) before x = 1 fails A (code 1), with Init cutoff
+    let init_order = run_fixture("init_order_live");
+    assert_eq!(
+        init_order.verdict,
+        Verdict::Stopped(warpspec_cuda::Stop::in_init(
+            warpspec_cuda::search::ERR_INVARIANT,
+            2,
+            InitCutoff {
+                generated: 1,
+                distinct: 1,
+            },
+        ))
+    );
+    assert_eq!(
+        (
+            init_order.totals.gen_all,
+            init_order.totals.distinct,
+            init_order.totals.depth,
+        ),
+        (1, 1, 1)
+    );
+
+    // InitInvError: invariant A divides by zero on the 2nd initial state (x = 1); CUDA liveness
+    // preserves the Init phase and cutoff (2 generated, 2 distinct, depth 1) so CLI maps to exit 75
+    let init_inv_err = run_fixture("init_inv_error");
+    match init_inv_err.verdict {
+        Verdict::Stopped(stop) => {
+            assert_eq!(stop.err, warpspec_cuda::search::ERR_INVARIANT);
+            assert_eq!(
+                stop.init,
+                Some(InitCutoff {
+                    generated: 2,
+                    distinct: 2,
+                })
+            );
+            assert_eq!(stop.inv & 1, 1);
+            assert_ne!(stop.inv & !1, 0, "eval error bit set: {stop:?}");
+        }
+        other => panic!("expected init invariant eval error stop, got {other:?}"),
+    }
+    assert_eq!(
+        (
+            init_inv_err.totals.gen_all,
+            init_inv_err.totals.distinct,
+            init_inv_err.totals.depth,
+        ),
+        (2, 2, 1)
+    );
+
+    // TemporalBeforeSafety: temporal state atom divides by zero at x = 0 while invariant Inv
+    // fails at x = 1; CUDA liveness stops on the earlier temporal atom error rather than Inv and
+    // hands it to the CPU, which checks Init again and reports Inv as TLC does (exit 255)
+    let temporal_before = run_fixture("temporal_before_safety");
+    assert_eq!(
+        temporal_before.verdict,
+        Verdict::AtomError(AtomError {
+            atom: "P: state predicate 0".into(),
+            phase: AtomPhase::Initial,
+        })
+    );
+
+    // GpuHiddenAtom: P == x = 1 (false at x = 0), Q == 1 \div x = 1 (initial predicate error,
+    // code 2), R == <>(1 \div (x * 2) = 1) (temporal atom error, code 3). Because `lv_seed`
+    // evaluates temporal atoms (`live_state(s, false)`) separately from initial predicates, the
+    // temporal atom error on R is not masked by Q's earlier code and hands off to CPU replay
+    // (exit 255 with R's error + P violated at x = 0, 1 generated, 1 distinct)
+    let hidden = run_fixture("gpu_hidden_atom");
+    assert_eq!(
+        hidden.verdict,
+        Verdict::AtomError(AtomError {
+            atom: "R: state predicate 2".into(),
+            phase: AtomPhase::Initial,
+        })
+    );
 }

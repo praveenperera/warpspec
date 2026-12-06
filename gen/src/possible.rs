@@ -445,24 +445,26 @@ struct InitCopies {
 }
 
 fn init_copies(g: &Gen, cfg: &Base) -> Result<InitCopies, Uncounted> {
-    let init: &Ast = match (&cfg.spec, &cfg.init) {
-        (Some(s), _) => g
-            .spec_parts(s)
-            .map_err(|m| format!("Init's states: {m}"))?
-            .0
-            .ok_or("the SPECIFICATION names no Init")?,
-        (None, Some(i)) => {
+    let (init, env) = match (&cfg.spec, &cfg.init) {
+        (Some(s), _) => crate::conjoin_inits(
+            g.spec_parts(s)
+                .map_err(|m| format!("Init's states: {m:?}"))?
+                .init,
+        )
+        .ok_or("the SPECIFICATION names no Init")?,
+        (None, Some(i)) => (
             &g.defs
                 .get(g.resolved(i))
                 .ok_or_else(|| format!("INIT {i} is not defined"))?
-                .body
-        }
+                .body,
+            None,
+        ),
         (None, None) => return Err("the cfg names no Init".into()),
     };
     let brs = g
         .enumerate(
             init,
-            &None,
+            &env,
             Cx {
                 init: true,
                 init_copies: true,

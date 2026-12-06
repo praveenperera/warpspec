@@ -213,3 +213,25 @@ pub fn runner_main(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// The CPU lowering refuses past the width the model ABI's drivers hold, and no narrower
+    #[test]
+    fn the_lowering_and_the_drivers_agree_on_the_widest_state() {
+        assert_eq!(
+            warpspec_lir::cpu::MAX_WORDS,
+            tla_gpu_host::model_abi::MAX_WORDS
+        );
+    }
+
+    /// A GPU search stopped at `INIT_ERROR` says what the CPU drivers say there, so the CLI
+    /// reads both as the same error
+    #[test]
+    fn the_gpu_and_the_drivers_name_the_init_view_error_alike() {
+        assert_eq!(
+            warpspec_lir::meta::INIT_VIEW_ERROR,
+            tla_gpu_host::generated::INIT_VIEW_ERROR
+        );
+    }
+}

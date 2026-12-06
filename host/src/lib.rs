@@ -34,6 +34,7 @@ pub mod dump;
 mod explore;
 mod fair;
 pub mod generated;
+pub mod init_order;
 mod lamport;
 mod liveness;
 mod memory;
@@ -154,7 +155,7 @@ enum Cmd {
         /// Fingerprint-set slots (8 bytes each), a fixed table that stops the run with `table
         /// full` once full; with --compact, the per-level table's [default: 2^27]. Without
         /// either, the table starts at 2^20 slots, doubles at half load, and past --auto-ram
-        /// moves to the compact set and spills to files
+        /// moves to the compact set and spills to files, under --checkpoint and --continue too
         #[arg(long)]
         slots: Option<u64>,
         /// Keep the visited set in a compact table of this many 64-byte buckets
@@ -293,10 +294,6 @@ impl Cmd {
                     bail!("--dump-dot and --coverage keep their own visited set; they do not combine with --slots, --auto-ram or --auto-spill-dir");
                 }
                 checkpoint.validate()?;
-                // a checkpoint keeps a fixed table, so the auto-sized table's settings do not apply
-                if checkpoint.active() && (auto.auto_ram.is_some() || auto.auto_spill_dir.is_some()) {
-                    bail!("--checkpoint and --recover keep a fixed table; they cannot take --auto-ram or --auto-spill-dir");
-                }
                 auto.config()?;
             }
             Cmd::GenCpuDfid { model, .. } => check_model::<M>(model)?,
@@ -471,6 +468,7 @@ impl Sink for CpuSink<'_> {
 
 #[derive(Default)]
 pub(crate) struct Totals {
+    init: u64,
     gen_all: u64,
     gen_in: u64,
     distinct: u64,
@@ -931,12 +929,35 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                 if let (Some(o), Some(r)) = (out.as_object_mut(), stop.rebuild) {
                     o.insert("trace_rebuild".into(), r.name().into());
                 }
+                // a breadth-first search reports no summary when it stopped inside Init, or past
+                // it where the one-worker replay placed the stop, which gives TLC's totals there;
+                // the counts its failing level started from are not TLC's at the stop, so it
+                // gives none else
+                let placed = || progress::stop_placed().then(progress::last_level).flatten();
+                if stop.summary.is_none()
+                    && let (Some(o), Some(at)) = (out.as_object_mut(), stop.cutoff.map(generated::Cutoff::stopped_bfs).or_else(placed))
+                {
+                    o.insert("stopped_bfs".into(), at);
+                }
                 if out.as_object().is_some_and(|o| !o.is_empty()) {
                     println!("{out}");
                 }
+            } else if let Some(p) = e.downcast_ref::<init_order::PropertyError>() {
+                // TLC's totals after an error in a PROPERTY's initial predicate inside Init
+                println!("{}", json!({"stopped_bfs": p.cutoff.stopped_bfs()}));
+            } else if let Some(err) = e.downcast_ref::<generated::InitError>() {
+                // TLC's totals after a later Init branch or VIEW error inside Init
+                println!("{}", json!({"stopped_bfs": err.cutoff.stopped_bfs()}));
             } else if let Some(d) = e.downcast_ref::<explore::Diagnosed>() {
                 // what --dump-dot and --coverage measured before another error stopped the run
                 println!("{}", d.diagnostics);
+            } else if e.downcast_ref::<generated::RecountLimit>().is_none()
+                && let Some(at) = progress::last_level()
+            {
+                // a run that stopped on an evaluation error (such as a liveness atom) keeps
+                // its last level's counts for TLC's closing summary; one past the replay
+                // limit has no totals to keep
+                println!("{}", json!({"stopped_bfs": at}));
             }
 
             return Err(e);
@@ -962,8 +983,13 @@ fn run<M: Registry>(cmd: Cmd) -> Result<Value> {
         Cmd::LmGpuBfs { model, slots, frontier, levels } => lamport::gpu::bfs(model.params()?, model.inline, slots, frontier, levels)?,
         #[cfg(feature = "gpu")]
         Cmd::GpuBfs { model, slots, frontier, levels } => gpu::bfs(model.params()?, slots, frontier, levels)?,
-        // --continue keeps a fixed table, of the size it had before the table grew on its own
-        Cmd::GenCpuBfs { model, threads, slots, continue_search: true, .. } => generated::with_spec::<M, _>(&model, generated::CpuContinue { args: &model, threads, slots: slots.unwrap_or(generated::LEVEL_SLOTS) })??,
+        Cmd::GenCpuBfs { model, threads, slots, continue_search: true, auto, .. } => {
+            let sizing = match slots {
+                Some(s) => generated::Sizing::Fixed(s),
+                None => generated::Sizing::Auto(auto.config()?),
+            };
+            generated::with_spec::<M, _>(&model, generated::CpuContinue { args: &model, threads, sizing: &sizing })??
+        }
         Cmd::GenCpuBfs { model, threads, slots, compact, spill, continue_search: false, checkpoint, auto, live_spill_dir, diag } => generated::with_spec::<M, _>(&model, generated::CpuBfs { args: &model, threads, slots, compact, spill: &spill, auto: &auto, live_dir: live_spill_dir.as_deref(), ck: &checkpoint, diag: &diag })??,
         Cmd::GenCpuDfid { model, max_depth } => generated::with_spec::<M, _>(&model, generated::CpuDfid { args: &model, max_depth })??,
         Cmd::GenCpuSimulate { model, threads, sim } => generated::with_spec::<M, _>(&model, generated::Simulate { args: &model, threads, sim: &sim })??,

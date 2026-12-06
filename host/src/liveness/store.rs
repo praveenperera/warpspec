@@ -528,10 +528,6 @@ impl<T: Pod> Column<T> {
         Ok(Cow::Owned(out))
     }
 
-    pub fn get(&self, i: usize) -> Result<T> {
-        Ok(self.range(i, i + 1)?[0])
-    }
-
     /// The whole column as an array: its vector, or its file mapped once the tail is in it
     pub fn finish(mut self, mem: &Mem) -> Result<Arr<T>> {
         if self.file.is_none() {
@@ -889,7 +885,7 @@ mod tests {
             }
         }
         assert_eq!(c.range(490, 510).unwrap().as_ref(), (490..510).collect::<Vec<_>>());
-        assert_eq!(c.get(999).unwrap(), 999);
+        assert_eq!(c.range(999, 1000).unwrap().as_ref(), [999]);
         let a = c.finish(&mem).unwrap();
         assert!(matches!(a, Arr::Map(_)));
         assert_eq!(&a[..], (0..1000).collect::<Vec<_>>());

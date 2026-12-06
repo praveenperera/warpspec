@@ -29,6 +29,7 @@ use crate::compile::Kernels;
 use crate::cset;
 use crate::driver::{Arg, Buffer, Device, Driver, DriverError, Function, Image};
 use crate::{Model, Stop};
+use warpspec_lir::meta::{InitCutoff, ViewMode};
 
 /// Threads a block
 const BLOCK: u32 = 256;
@@ -68,6 +69,10 @@ pub struct Options {
     /// Report a state with no successor as a deadlock: the cfg's CHECK_DEADLOCK, unless
     /// `--no-deadlock` turns it off
     pub deadlock: bool,
+    /// Whether `--frontier` left the frontier free, so the search starts it no larger than
+    /// two frontiers of the model's states fit in the device's memory beside the table
+    /// (`ModelMeta::default_frontier`)
+    pub fit_frontier: bool,
     /// Buckets of the compact visited set
     pub compact: Option<u64>,
     /// The spill tier behind the compact set
@@ -95,6 +100,7 @@ pub struct SpillConfig {
 /// What a finished search counted, as TLC counts it
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Totals {
+    pub init: u64,
     pub gen_all: u64,
     pub gen_in: u64,
     pub distinct: u64,
@@ -166,6 +172,7 @@ struct Fns {
     filter: Function,
     vinsert: Function,
     fingerprints: Function,
+    tr_eval: Function,
 }
 
 /// One device and the model's kernels on it
@@ -250,6 +257,7 @@ impl Gpu {
             filter: f("ws_filter")?,
             vinsert: f("ws_vinsert")?,
             fingerprints: f("ws_fingerprints")?,
+            tr_eval: f("ws_tr_eval")?,
         };
         let sms = u32::try_from(dev.multiprocessors()).unwrap_or(1).max(1);
         // the functions keep the module loaded
@@ -260,6 +268,41 @@ impl Gpu {
             flags: if opts.deadlock { FLAG_DEADLOCK } else { 0 },
             wide: sms.saturating_mul(BLOCKS_PER_SM),
         })
+    }
+
+    /// Evaluates `fingerprint` and `invariants_hold` on each state of `init` via `ws_tr_eval`
+    pub(crate) fn eval_init(&self, init: &[u64]) -> R<(Vec<u64>, Vec<u32>)> {
+        let n = init.len() / self.w.max(1);
+        if n == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut cur = self.alloc(n as u64, self.w)?;
+        cur.upload(init)?;
+        let fp = self.alloc(n as u64, 1)?;
+        let code = self.alloc(n.div_ceil(2) as u64, 1)?;
+        // SAFETY: ws_tr_eval(cur, n, fp, code), all 8 bytes; buffers match `n`
+        unsafe {
+            self.dev.launch(
+                &self.fns.tr_eval,
+                grid(n as u64),
+                BLOCK,
+                &[
+                    Arg::Buf(&cur),
+                    Arg::U64(n as u64),
+                    Arg::Buf(&fp),
+                    Arg::Buf(&code),
+                ],
+            )
+        }?;
+        self.dev.synchronize()?;
+        let fps = fp.download_prefix(n)?;
+        let raw = code.download_prefix(n.div_ceil(2))?;
+        let codes = raw
+            .iter()
+            .flat_map(|&w| [w as u32, (w >> 32) as u32])
+            .take(n)
+            .collect();
+        Ok((fps, codes))
     }
 
     pub(crate) fn alloc(&self, n: u64, words: usize) -> R<Buffer> {
@@ -548,15 +591,36 @@ pub(crate) fn checks_pruned(m: &crate::ModelMeta) -> R<()> {
 
 /// A stop on `err`, unless it is zero
 fn stopped(err: u64, inv: u64) -> Option<Stop> {
-    (err != 0).then(|| Stop {
-        err,
-        inv: inv_code(inv),
-    })
+    (err != 0).then(|| Stop::new(err, inv_code(inv)))
+}
+
+/// Resolves a seed-level stop to the first failing initial state in Init's order (`init_at`),
+/// keeping any non-spec capacity bits intact
+pub(crate) fn resolve_init_stop(gpu: &Gpu, m: &crate::ModelMeta, stop: Stop) -> R<Stop> {
+    if stop.err & (ERR_INVARIANT | ERR_ENCODING) == 0 {
+        return Ok(stop);
+    }
+    let (fps, codes) = gpu.eval_init(&m.init)?;
+    if let Some(first) = m.first_init_failure(&codes, Some(&fps)) {
+        let other = stop.err & !(ERR_INVARIANT | ERR_ENCODING);
+        return Ok(Stop {
+            err: other | first.stop.err,
+            inv: first.stop.inv,
+            init: first.stop.init,
+        });
+    }
+    Ok(stop)
 }
 
 /// Searches the model `kernels` were compiled from with them, on CUDA device `opts.device`
 pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
     let model = kernels.model();
+    if opts.compact.is_some() || opts.spill.is_some() {
+        model
+            .meta
+            .refuse_under_view(ViewMode::Compact)
+            .map_err(|why| SearchError::Stopped(why.into()))?;
+    }
     if let Some(nb) = opts.compact
         && !(cset::MIN_NB..=1 << 32).contains(&nb)
     {
@@ -584,15 +648,30 @@ pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
     let t_setup = Instant::now();
     let gpu = Gpu::open(kernels, opts)?;
     let device = gpu.dev.name().to_string();
-    match (opts.compact, &opts.spill) {
-        (None, None) => plain(model, &gpu, opts, t_setup, device),
-        (Some(nb), None) => compact(model, &gpu, opts, nb, t_setup, device),
-        (Some(nb), Some(cfg)) => crate::spill::run(model, gpu, opts, nb, cfg, t_setup, device),
+    // the table and the frontiers share the device; half of what the table leaves goes to the
+    // frontiers, the rest to the kernels' other buffers
+    let budget = (gpu.dev.total_mem() as u64).saturating_sub(opts.slots.saturating_mul(8)) / 2;
+    let frontier = if opts.fit_frontier {
+        opts.frontier.min(model.meta.default_frontier(budget))
+    } else {
+        opts.frontier
+    };
+    let mut searched = match (opts.compact, &opts.spill) {
+        (None, None) => plain(model, &gpu, opts, frontier, t_setup, device),
+        (Some(nb), None) => compact(model, &gpu, opts, frontier, nb, t_setup, device),
+        (Some(nb), Some(cfg)) => {
+            crate::spill::run(model, gpu, opts, frontier, (nb, cfg), t_setup, device)
+        }
         (None, Some(_)) => Err(SearchError::Stopped(
             "--spill keeps the hot tier of the visited set in the compact set; it needs --compact"
                 .into(),
         )),
+    }?;
+    // the plain search reports the frontier it grew to; the others keep the one they started
+    if searched.extra.get("frontier").is_none() {
+        searched.extra["frontier"] = json!(frontier);
     }
+    Ok(searched)
 }
 
 /// Most slots a table holds: the slot of a key is `((fp >> 32) * slots) >> 32`
@@ -871,6 +950,7 @@ fn plain(
     model: &Model,
     gpu: &Gpu,
     opts: &Options,
+    frontier: u64,
     t_setup: Instant,
     device: String,
 ) -> R<Searched> {
@@ -879,7 +959,10 @@ fn plain(
     if n_init > opts.max_frontier {
         return Err(SearchError::Stopped("frontier smaller than Init".into()));
     }
-    let per_batch = if opts.levels {
+    // under a VIEW whose evaluation fails on an initial state, TLC checks Init and stops, so
+    // the seed runs as a batch of its own
+    let init_only = m.view_init_error;
+    let per_batch = if opts.levels || init_only {
         1
     } else {
         u64::from(opts.batch.max(1))
@@ -887,7 +970,7 @@ fn plain(
     let mut p = Plain::new(
         gpu,
         (opts.slots, opts.max_slots),
-        (opts.frontier.max(n_init), opts.max_frontier),
+        (frontier.max(n_init), opts.max_frontier),
         m,
     )?;
     gpu.dev.synchronize()?;
@@ -897,16 +980,25 @@ fn plain(
     let mut per_level = Vec::new();
     // the level the next batch starts with
     let mut level = 0u64;
+    let mut init_distinct = n_init;
     // the depth and states of the level the next batch expands first; none for the seed's
     let mut input = None;
     loop {
         let t_batch = Instant::now();
-        for l in level..level + per_batch {
+        let count = if level == 0 && m.symmetry {
+            1
+        } else {
+            per_batch
+        };
+        for l in level..level + count {
             p.queue(l, n_init)?;
         }
-        level += per_batch;
+        level += count;
         // the copy waits for the batch, the one sync a batch costs
         let c = p.ctl.download_prefix(CTL_WORDS)?;
+        if level == 1 && m.symmetry {
+            init_distinct = c[CTL_N];
+        }
         // with --levels a batch is one level, timed as the level it expanded
         if let (true, Some((depth, n))) = (opts.levels, input) {
             let ms = t_batch.elapsed().as_secs_f64() * 1e3;
@@ -928,6 +1020,32 @@ fn plain(
                 distinct,
                 c[CTL_N],
             );
+        }
+        // the seed's batch stops the search unless Init failed an invariant, or filled the
+        // table and seeds again into a larger one first
+        if init_only {
+            let st = p.stats.download_prefix(5)?;
+            if st[3] == 0 {
+                let mut r = stopped_at(
+                    gpu,
+                    m,
+                    init_distinct,
+                    &c,
+                    &st,
+                    device,
+                    setup_s,
+                    start,
+                    per_level,
+                    &p,
+                    growth,
+                )?;
+                // the seed's batch counted Init's states, where TLC stops
+                r.stop = Some(Stop::init_view(InitCutoff {
+                    generated: m.init_generated,
+                    distinct: r.totals.distinct,
+                }));
+                return Ok(r);
+            }
         }
         if c[CTL_STOPPED] == 0 {
             continue;
@@ -952,8 +1070,19 @@ fn plain(
             }
             Next::Refill => {
                 if !p.grow_table(grown_slots(p.slots, p.max_slots), st[2])? {
-                    let r = stopped_at(m, &c, &st, device, setup_s, start, per_level, &p, growth);
-                    return Ok(r);
+                    return stopped_at(
+                        gpu,
+                        m,
+                        init_distinct,
+                        &c,
+                        &st,
+                        device,
+                        setup_s,
+                        start,
+                        per_level,
+                        &p,
+                        growth,
+                    );
                 }
                 // the level runs again from the counters it started with; the states it
                 // added stay added, in the table and in the next frontier
@@ -963,7 +1092,9 @@ fn plain(
             Next::Restart => {
                 // the frontier-full stop, should the GPU have no memory for larger frontiers
                 let full = stopped_at(
+                    gpu,
                     m,
+                    init_distinct,
                     &c,
                     &st,
                     device.clone(),
@@ -972,7 +1103,7 @@ fn plain(
                     per_level.clone(),
                     &p,
                     growth.clone(),
-                );
+                )?;
                 let (slots, from, max_frontier) =
                     ((p.slots, p.max_slots), p.frontier, p.max_frontier);
                 let to = grown_frontier(from, max_frontier);
@@ -991,8 +1122,19 @@ fn plain(
                 continue;
             }
             Next::Done => {
-                let r = stopped_at(m, &c, &st, device, setup_s, start, per_level, &p, growth);
-                return Ok(r);
+                return stopped_at(
+                    gpu,
+                    m,
+                    init_distinct,
+                    &c,
+                    &st,
+                    device,
+                    setup_s,
+                    start,
+                    per_level,
+                    &p,
+                    growth,
+                );
             }
         }
         let ms = t_grow.elapsed().as_secs_f64() * 1e3;
@@ -1013,7 +1155,9 @@ fn plain(
 /// counts, the stop its error bits make, and its growth in the report
 #[allow(clippy::too_many_arguments)]
 fn stopped_at(
+    gpu: &Gpu,
     m: &crate::ModelMeta,
+    init_distinct: u64,
     c: &[u64],
     st: &[u64],
     device: String,
@@ -1022,8 +1166,9 @@ fn stopped_at(
     per_level: Vec<Value>,
     p: &Plain,
     growth: Growth,
-) -> Searched {
+) -> R<Searched> {
     let tot = Totals {
+        init: init_distinct,
         // the seed kernel counts no generated states; Init's count comes from the model
         gen_all: st[0] + m.init_generated,
         gen_in: st[1],
@@ -1031,19 +1176,15 @@ fn stopped_at(
         depth: c[CTL_DEPTH],
         widest: c[CTL_WIDEST],
     };
+    let stop = match stopped(st[3], st[4]) {
+        Some(s) if c[CTL_DEPTH] == 0 => Some(resolve_init_stop(gpu, m, s)?),
+        other => other,
+    };
     let extra = json!({
         "slots": p.slots, "frontier": p.frontier, "table_grows": growth.table,
         "frontier_grows": growth.frontier, "frontier_restarts": growth.restarts,
     });
-    finish(
-        tot,
-        stopped(st[3], st[4]),
-        device,
-        setup_s,
-        start,
-        per_level,
-        extra,
-    )
+    Ok(finish(tot, stop, device, setup_s, start, per_level, extra))
 }
 
 /// The three-phase search over the compact set: per level, expand `cur` into `cand` through
@@ -1052,12 +1193,13 @@ fn compact(
     model: &Model,
     gpu: &Gpu,
     opts: &Options,
+    frontier: u64,
     nb: u64,
     t_setup: Instant,
     device: String,
 ) -> R<Searched> {
     let (w, m) = (model.meta.words, &model.meta);
-    let (slots, frontier) = (opts.slots, opts.frontier);
+    let slots = opts.slots;
     // the runner sizes the candidate buffer as the frontier unless told otherwise
     let cands = frontier;
     let g = cset::Geo::new(nb);
@@ -1153,6 +1295,11 @@ fn compact(
         let st = stats.download_prefix(5)?;
         let f = fstats.download_prefix(4)?;
         if let Some(stop) = stopped(st[3] | f[3], st[4]) {
+            let stop = if tot.depth == 0 {
+                resolve_init_stop(gpu, m, stop)?
+            } else {
+                stop
+            };
             tot.gen_all = st[0] + m.init_generated;
             tot.gen_in = st[1];
             tot.distinct = distinct;
@@ -1205,6 +1352,9 @@ fn compact(
             per_level.push(json!([tot.depth, n_cand, n_next, ms]));
         }
 
+        if tot.depth == 0 {
+            tot.init = n_next;
+        }
         if n_next == 0 {
             let st = stats.download_prefix(5)?;
             // the seed kernel counts no generated states; Init's count comes from the model

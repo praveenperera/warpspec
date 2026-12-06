@@ -372,13 +372,13 @@ fn a_state_the_generator_cannot_fold_prints_its_variables_alone() {
 /// naming it
 #[test]
 fn an_alias_the_generator_cannot_fold_is_refused() {
-    let out = run(&["check", SPEC, &cfg("Level"), "--cpu", "--json"]);
+    let out = run(&["check", SPEC, &cfg("Distinct"), "--cpu", "--json"]);
     assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
     let v = json(&out);
     assert_eq!(v["error"]["kind"], "generation");
     let msg = v["error"]["message"].as_str().expect("a message");
     assert!(
-        msg.starts_with("ALIAS Level cannot be evaluated: ") && msg.contains("TLCGet"),
+        msg.starts_with("ALIAS Distinct cannot be evaluated: ") && msg.contains("TLCGet"),
         "{msg}"
     );
 }

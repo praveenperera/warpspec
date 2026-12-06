@@ -12,6 +12,7 @@ use warpspec_trace::layout::{self as desc, Field, Map, VarField};
 use crate::Model;
 use crate::cv::{CV, Univ};
 use crate::emit::{Shape, cv_tla, is_field, keys_of, listed};
+use crate::stage::TlcOrder;
 use crate::ty::{KeySeg, Lay, Pos, Ty, clog2};
 
 /// The universes enums and sets index into, each listed once
@@ -136,7 +137,11 @@ fn ty(t: &Ty, us: &mut Univs) -> desc::Ty {
                         .list
                         .iter()
                         .enumerate()
-                        .filter(|(_, sh)| CV::Str(n.clone()).member(sh).unwrap_or(false))
+                        .filter(|(_, sh)| {
+                            CV::Str(n.clone())
+                                .member(sh, &TlcOrder::default())
+                                .unwrap_or(false)
+                        })
                         .map(|(i, _)| i as u64)
                         .collect(),
                     bits: width(ft),

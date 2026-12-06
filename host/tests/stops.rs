@@ -72,13 +72,14 @@ fn deadlock_outranks_a_deeper_invariant_in_every_search() {
 #[test]
 fn invariant_outranks_an_error_in_next_whichever_worker_found_them() {
     // level 60 holds 1891 states, so several workers share it; repeat to vary which one
-    // meets the error in Next first. The stop names the overflow beside the invariant, which a
-    // wider layout settles in `warpspec check`
+    // meets the error in Next first
     for (name, mode) in modes("trace_samelevel") {
         for _ in 0..4 {
             let (ok, stdout, stderr) = run("trace_samelevel", &mode, &[]);
             assert!(!ok, "{name}");
-            assert_eq!(error(&stderr).as_deref(), Some("invariant violated: Inv, encoding overflow"), "{name}: {stderr}");
+            // the level's replay on one worker in TLC's order meets a = 60's Inv before c = 60's
+            // error in Next, so the run stops on Inv alone, as TLC does
+            assert_eq!(error(&stderr).as_deref(), Some("invariant violated: Inv"), "{name}: {stderr}");
             let t = trace(&stdout);
             assert_eq!(t["violation"], serde_json::json!({"kind": "invariant", "name": "Inv"}), "{name}");
             assert_eq!(t["trace"].as_array().map(Vec::len), Some(62), "{name}");
@@ -88,6 +89,9 @@ fn invariant_outranks_an_error_in_next_whichever_worker_found_them() {
 
 #[test]
 fn error_in_next_prints_its_trace() {
+    // TraceOverflow's Div divides by zero. The generated model has one overflow outcome on its
+    // hot path, so the run stops as on an encoding overflow; the trace asks the model's
+    // `overflow_fault` which failure it was and words it as TLC's evaluation error
     for (name, mode) in modes("trace_overflow") {
         let (ok, stdout, stderr) = run("trace_overflow", &mode, &[]);
         assert!(!ok, "{name}");
@@ -99,11 +103,13 @@ fn error_in_next_prints_its_trace() {
         let xs: Vec<i64> = t["trace"].as_array().unwrap().iter().map(|s| s["vars"]["x"].as_i64().unwrap()).collect();
         assert_eq!(xs, [0, 1, 2], "{name}");
 
-        // the stop still reports TLC's totals there, with no trace
+        // without a trace the stop still names the failure's kind, but no action, which only
+        // the trace search finds, and still reports TLC's totals there
         let (ok, stdout, _) = run("trace_overflow", &mode, &["--no-trace"]);
         assert!(!ok, "{name}");
         let t = trace(&stdout);
         assert!(t["trace"].is_null(), "{name}: {stdout}");
+        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": null, "site": 0}), "{name}: {stdout}");
         assert_eq!(t["stopped_bfs"]["generated"], 6, "{name}: {stdout}");
     }
 }
@@ -159,11 +165,12 @@ fn deadlock_outranks_a_full_table_in_the_same_level() {
 
 #[test]
 fn failed_initial_invariant_outranks_a_full_table() {
-    // a level table of one slot keeps x = 0, the first initial state, which fails NonZero;
-    // the compact search checks it before reporting the table that x = 1 overflowed
+    // a level table of one slot has room for x = 0, the first initial state, which fails
+    // NonZero, and not for x = 1; Init's walk checks the initial states in TLC's order before
+    // the compact search seeds its table, so the run stops on NonZero before the table fills
     let (ok, stdout, stderr) = run("trace_initinv", &["--threads", "1", "--compact", "16", "--slots", "1"].map(String::from), &[]);
     assert!(!ok);
-    assert_eq!(error(&stderr).as_deref(), Some("invariant violated: NonZero, table full"), "{stderr}");
+    assert_eq!(error(&stderr).as_deref(), Some("invariant violated: NonZero"), "{stderr}");
     let t = trace(&stdout);
     assert_eq!(t["violation"], serde_json::json!({"kind": "invariant", "name": "NonZero"}), "{t}");
     assert_eq!(t["trace"][0]["vars"]["x"], 0, "{t}");
@@ -187,5 +194,30 @@ fn failed_invariant_in_a_full_table_outranks_it() {
         assert_eq!(xs.len(), 2, "{name}: {t}");
         assert_eq!(xs[0], 0, "{name}: {t}");
         assert!((2..=6).contains(&xs[1]), "{name}: {t}");
+    }
+}
+
+/// A model whose VIEW fails on an initial state (`INIT_ERROR`, specs/regress/ViewEvalError.tla)
+/// stops once Init's states before it are checked, as TLC exits 75 with its totals there; an
+/// invariant one of those states violates is reported first, with its trace
+#[test]
+fn an_initial_states_failing_view_stops_after_inits_level() {
+    for threads in ["1", "4"] {
+        let mode = ["--threads".to_string(), threads.to_string()];
+        let (ok, stdout, stderr) = run("view_init_error", &mode, &[]);
+        assert!(!ok, "{threads} threads");
+        assert_eq!(error(&stderr).as_deref(), Some(tla_gpu_host::generated::INIT_VIEW_ERROR), "{threads} threads: {stderr}");
+        // no trace, and TLC's totals inside Init (2026.12.05, -workers 1): 2 states generated,
+        // 1 distinct, 1 left on the queue, depth 1
+        let t = trace(&stdout);
+        assert_eq!(t.get("trace"), None, "{threads} threads: {t}");
+        assert_eq!(t["stopped_bfs"], serde_json::json!({"depth": 1, "distinct": 1, "generated": 2, "init": null, "queue": 1}), "{threads} threads: {t}");
+
+        let (ok, stdout, stderr) = run("view_init_inv", &mode, &[]);
+        assert!(!ok, "{threads} threads");
+        assert_eq!(error(&stderr).as_deref(), Some("invariant violated: Inv"), "{threads} threads: {stderr}");
+        let t = trace(&stdout);
+        assert_eq!(t["violation"]["name"], "Inv", "{threads} threads: {t}");
+        assert_eq!(t["trace"].as_array().map(|s| s.iter().map(|s| s["vars"]["x"].clone()).collect::<Vec<_>>()), Some(vec![Value::from(1)]), "{threads} threads: {t}");
     }
 }

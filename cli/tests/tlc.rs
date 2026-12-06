@@ -31,6 +31,26 @@ const fn case(args: &'static [&'static str], exit: i32) -> Case {
 /// directory holds no such file
 const CASES: &[Case] = &[
     case(&["cli/tests/specs/tlc/Counter"], 0),
+    // TLC scans a set enumeration it cannot sort as written: it meets 1 before "a" here, and
+    // stops on the member before the one it seeks in the next three
+    case(&["cli/tests/specs/tlc/MixedMember"], 0),
+    case(&["cli/tests/specs/tlc/MixedStartup"], 10),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/mixed_state/M",
+        ],
+        75,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/typed_model_order/M",
+        ],
+        75,
+    ),
     case(
         &[
             "-config",
@@ -315,8 +335,8 @@ const CASES: &[Case] = &[
     case(&["cli/tests/specs/tlc/SimRegisterPrefix"], 14),
     // an initial state that fails a PROPERTY's initial predicate before Init's error
     case(&["cli/tests/specs/tlc/InitPropertyFault"], 13),
-    // a temporal atom that fails on an initial state is evaluated only after Init, whose
-    // error stops TLC first
+    // a temporal atom that fails on an initial state sends TLC through Init again to find
+    // the expression that failed, and Init's own error stops that replay
     case(&["cli/tests/specs/tlc/InitTemporalFault"], 75),
     case(
         &[
@@ -335,6 +355,1175 @@ const CASES: &[Case] = &[
         14,
     ),
     case(&["cli/tests/specs/tlc/AssumeNotBoolean"], 10),
+    // every element of SUBSET (1..3) is a set, which TLC stops testing against 1..4
+    case(
+        &[
+            "-config",
+            "IntervalClash.cfg",
+            "cli/tests/specs/tlc/IntervalClash",
+        ],
+        75,
+    ),
+    // a cfg replaces the definitions of operator symbols, `++`, `\\ominus` and `^+`
+    case(
+        &[
+            "-config",
+            "CfgSymbols.cfg",
+            "cli/tests/specs/tlc/CfgSymbols",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "CfgSymbolsKept.cfg",
+            "cli/tests/specs/tlc/CfgSymbols",
+        ],
+        12,
+    ),
+    // TLC looks a symbol up as written, and SANY names `(-)` `\\ominus`
+    case(
+        &[
+            "-config",
+            "CfgSymbolsSynonym.cfg",
+            "cli/tests/specs/tlc/CfgSymbols",
+        ],
+        151,
+    ),
+    // TLC checks the INVARIANTs' levels before any other name of the cfg
+    case(
+        &[
+            "-config",
+            "InvalidInvariant.cfg",
+            "cli/tests/specs/tlc/InvalidInvariant",
+        ],
+        76,
+    ),
+    case(
+        &[
+            "-config",
+            "InvalidInvariantTemporal.cfg",
+            "cli/tests/specs/tlc/InvalidInvariant",
+        ],
+        76,
+    ),
+    // PROPERTYs TLC simplifies to TRUE, unless another temporal conjunct is left
+    case(
+        &["-config", "Tautology.cfg", "cli/tests/specs/tlc/Tautology"],
+        77,
+    ),
+    case(
+        &[
+            "-config",
+            "TautologyEither.cfg",
+            "cli/tests/specs/tlc/Tautology",
+        ],
+        77,
+    ),
+    case(
+        &[
+            "-config",
+            "TautologyEmpty.cfg",
+            "cli/tests/specs/tlc/Tautology",
+        ],
+        77,
+    ),
+    case(
+        &[
+            "-config",
+            "TautologyNot.cfg",
+            "cli/tests/specs/tlc/Tautology",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "TautologyMixed.cfg",
+            "cli/tests/specs/tlc/Tautology",
+        ],
+        0,
+    ),
+    // TLCGet of a search counter is undefined before TLC's checker exists, its level is not
+    case(
+        &[
+            "-config",
+            "TLCGetUndefined.cfg",
+            "cli/tests/specs/tlc/TLCGetUndefined",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "TLCGetUndefinedLevel.cfg",
+            "cli/tests/specs/tlc/TLCGetUndefined",
+        ],
+        0,
+    ),
+    // a successor holding a set TLC cannot list to fingerprint it
+    case(
+        &[
+            "-config",
+            "SubsetFingerprint.cfg",
+            "cli/tests/specs/tlc/SubsetFingerprint",
+        ],
+        75,
+    ),
+    // a state predicate is one atom of TLC's tableau, whatever it would short-circuit to
+    case(
+        &[
+            "-config",
+            "TautologyState.cfg",
+            "cli/tests/specs/tlc/Tautology",
+        ],
+        0,
+    ),
+    // an IF whose guard is constant is its chosen branch
+    case(
+        &[
+            "-config",
+            "TautologyIf.cfg",
+            "cli/tests/specs/tlc/Tautology",
+        ],
+        77,
+    ),
+    // a \A over no values, however deep TLC unrolls the PROPERTY to find it
+    case(
+        &[
+            "-config",
+            "TautologyNested.cfg",
+            "cli/tests/specs/tlc/Tautology",
+        ],
+        77,
+    ),
+    case(
+        &[
+            "-config",
+            "TautologyEmptyConjunct.cfg",
+            "cli/tests/specs/tlc/Tautology",
+        ],
+        77,
+    ),
+    // a symbol replaced by a symbol, and in its module's scope
+    case(
+        &[
+            "-config",
+            "CfgSymbolsRhs.cfg",
+            "cli/tests/specs/tlc/CfgSymbols",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "CfgSymbolsScoped.cfg",
+            "cli/tests/specs/tlc/CfgSymbols",
+        ],
+        0,
+    ),
+    // a standard module's operator replaced wherever the spec applies it
+    case(
+        &[
+            "-config",
+            "StandardOverride.cfg",
+            "cli/tests/specs/tlc/StandardOverride",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "StandardOverrideStartup.cfg",
+            "cli/tests/specs/tlc/StandardOverride",
+        ],
+        151,
+    ),
+    // TLC fingerprints neither a successor the constraints prune nor, under a VIEW, the state
+    case(
+        &[
+            "-config",
+            "PrunedFingerprint.cfg",
+            "cli/tests/specs/tlc/PrunedFingerprint",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "PrunedFingerprintAction.cfg",
+            "cli/tests/specs/tlc/PrunedFingerprint",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "PrunedFingerprintView.cfg",
+            "cli/tests/specs/tlc/PrunedFingerprint",
+        ],
+        0,
+    ),
+    // an empty factor empties a set of functions, records or tuples, whatever the others hold
+    case(
+        &[
+            "-config",
+            "EmptyFactors.cfg",
+            "cli/tests/specs/tlc/EmptyFactors",
+        ],
+        0,
+    ),
+    // a spec's own TLCGet is no Java operator, so the substitution is constant level
+    case(
+        &[
+            "-config",
+            "ShadowTLCGet.cfg",
+            "cli/tests/specs/tlc/ShadowTLCGet",
+        ],
+        0,
+    ),
+    // the cfg's replacement of a standard operator reaches ASSUMEs and every module, and
+    // a symbol is named as SANY spells it, with the arity the spec gives it
+    case(
+        &[
+            "-config",
+            "StandardAssume.cfg",
+            "cli/tests/specs/tlc/StandardAssume",
+        ],
+        10,
+    ),
+    case(
+        &[
+            "-config",
+            "StandardOverrideScoped.cfg",
+            "cli/tests/specs/tlc/StandardOverride",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "StandardOverrideSynonym.cfg",
+            "cli/tests/specs/tlc/StandardOverride",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "StandardOverrideArity.cfg",
+            "cli/tests/specs/tlc/StandardOverride",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "CfgSymbolsScopedArity.cfg",
+            "cli/tests/specs/tlc/CfgSymbols",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "CfgSymbolsUndefined.cfg",
+            "cli/tests/specs/tlc/CfgSymbols",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "CfgSymbolsStandardRhs.cfg",
+            "cli/tests/specs/tlc/CfgSymbols",
+        ],
+        0,
+    ),
+    // TLC checks the value the cfg gives an invariant: TRUE drops it, anything else stops
+    case(
+        &[
+            "-config",
+            "InvariantValue.cfg",
+            "cli/tests/specs/tlc/InvariantValue",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "InvariantValueFalse.cfg",
+            "cli/tests/specs/tlc/InvariantValue",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "InvariantValueArity.cfg",
+            "cli/tests/specs/tlc/InvariantValue",
+        ],
+        151,
+    ),
+    // TLC computes an IF's guard on no state, which short-circuits past the state atom
+    case(
+        &[
+            "-config",
+            "TautologyGuard.cfg",
+            "cli/tests/specs/tlc/Tautology",
+        ],
+        77,
+    ),
+    // a LET's own TLCGet is no Java operator either
+    case(
+        &[
+            "-config",
+            "ShadowTLCGetLet.cfg",
+            "cli/tests/specs/tlc/ShadowTLCGetLet",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "TLCGetUndefinedSpec.cfg",
+            "cli/tests/specs/tlc/TLCGetUndefined",
+        ],
+        151,
+    ),
+    // TLC builds the PROPERTYs' tableau before it checks the ASSUMEs, evaluating each constant
+    // part, inside `<>` and an IF's guard too, and stops on one that fails or is no Boolean
+    case(
+        &[
+            "-config",
+            "TautologyFailing.cfg",
+            "cli/tests/specs/tlc/Tautology",
+        ],
+        255,
+    ),
+    case(
+        &[
+            "-config",
+            "TautologyNotBool.cfg",
+            "cli/tests/specs/tlc/Tautology",
+        ],
+        255,
+    ),
+    case(
+        &[
+            "-config",
+            "TautologyIfError.cfg",
+            "cli/tests/specs/tlc/Tautology",
+        ],
+        255,
+    ),
+    case(
+        &[
+            "-config",
+            "TautologyAssume.cfg",
+            "cli/tests/specs/tlc/TautologyAssume",
+        ],
+        77,
+    ),
+    case(
+        &[
+            "-config",
+            "TautologyAssumeEither.cfg",
+            "cli/tests/specs/tlc/TautologyAssume",
+        ],
+        77,
+    ),
+    case(
+        &[
+            "-config",
+            "TautologyAssumeFailing.cfg",
+            "cli/tests/specs/tlc/TautologyAssume",
+        ],
+        255,
+    ),
+    case(
+        &[
+            "-config",
+            "TautologyAssumeChecked.cfg",
+            "cli/tests/specs/tlc/TautologyAssume",
+        ],
+        10,
+    ),
+    // review repros, one directory each: a cfg value replaces its definition everywhere, the
+    // cfg's substitutions are checked against each module's scope as written, and membership
+    // stops where TLC's comparison of the members does
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/cfg_param_false_pass/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/cfg_temporal_false_pass/M",
+        ],
+        13,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/constant_override_false_ref/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/constant_override_local_name/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/mixed_assume_nested/M",
+        ],
+        10,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/mixed_interval_runtime/M",
+        ],
+        75,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/nested_element_clash/M",
+        ],
+        75,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/operator_constant_arity/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/property_arity/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/runtime_subset_kind/M",
+        ],
+        75,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scalar_constant_arity/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_both_standard/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_instance_lhs/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_missing_standard/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_other_standard/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_precedence_standard/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_standard_rhs/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_symbol_undefined_rhs/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_symbol_wrong_module/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_undefined_rhs_unused/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_unrelated_known_lhs/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_unrelated_known_rhs/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_variable_rhs/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/standard_named_lhs_arity/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/standard_named_rhs_arity/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/standard_rhs_chain/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/sub_eval_bad_key/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/subset_nested_kind/M",
+        ],
+        75,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/subset_right_product/M",
+        ],
+        75,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/tautology_cfg_value_checked/M",
+        ],
+        77,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/tautology_cfg_value_temporal/M",
+        ],
+        13,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/tautology_config_empty/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/tautology_constant_error/M",
+        ],
+        255,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/tautology_false_assume/M",
+        ],
+        77,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/tautology_if_error_cond/M",
+        ],
+        255,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/tautology_if_unreachable_form/M",
+        ],
+        77,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/tautology_non_bool/M",
+        ],
+        255,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/tautology_unreachable_error/M",
+        ],
+        255,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/view_infinite/M",
+        ],
+        151,
+    ),
+    // a cfg value reaches only what the root module sees, a symbol takes one spelling on
+    // both sides, a standard operator on the right is called wherever the name it replaces
+    // is, levels and startup checks follow TLC's order once the cfg is applied, and a
+    // membership TLC stops on in every order stops
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/cfg_value_foreign_local/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/cfg_value_foreign_local_action/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/symbol_user_synonym_lhs/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/symbol_user_synonym_rhs/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/symbol_user_synonym_scoped/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/standard_named_rhs_call/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/standard_named_rhs_argument/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/standard_named_rhs_argument_holds/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/level_after_cfg_value/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/level_scoped_value/M",
+        ],
+        76,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/typed_model_listed/M",
+        ],
+        75,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/runtime_set_kind_clash/M",
+        ],
+        76,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/order_invariant_before_tableau/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/order_substitution_before_tableau/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/order_property_before_assume/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_symbol_inherited/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_symbol_inherited_assume/M",
+        ],
+        10,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_inherited_assume_holds/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_local_instance_hidden/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_constant_lhs/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_standard_instance_copy/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/standard_scope_arity/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/cfg_value_standard/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/member_java_set_nested/M",
+        ],
+        75,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/product_runtime_subset_empty/M",
+        ],
+        75,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/product_untyped_model/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/any_listed_untyped/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/order_value_second_invariant/M",
+        ],
+        76,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/level_unreferenced_let/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/temporal_quant_domain_error/M",
+        ],
+        255,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/temporal_if_subscript/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/tautology_print/M",
+        ],
+        77,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/tableau_print_checked/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/tautology_let_unused_state/M",
+        ],
+        77,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/temporal_let_used_state/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/subset_lone_left_empty/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/subset_lone_left_compared/M",
+        ],
+        76,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/cfg_value_local_param_used/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/cfg_value_local_same/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scope_separate_rhs/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/temporal_fairness_subscript/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/temporal_exists/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/temporal_lazy_quant_guard/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/temporal_action_subscript/M",
+        ],
+        255,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/subset_runtime_short/M",
+        ],
+        76,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/subset_runtime_short2/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/init_override/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/temporal_if_only_branch/M",
+        ],
+        255,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/temporal_angle_plain/M",
+        ],
+        255,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/any_listed_hit_untyped/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/any_listed_hit_typed/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scoped_copy_nested_trace/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/two_scoped_standard_symbol_trace/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/same_name_other_scope_zero_init/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/same_name_other_scope_value/M",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/constant_empty_universal_property/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/subset_constant_first_clash/M",
+        ],
+        0,
+    ),
     // -simulate checks an action property on each step, and a temporal one over each
     // behavior, its states stuttering
     case(
@@ -623,6 +1812,151 @@ const CASES: &[Case] = &[
     ),
     case(&["cli/tests/specs/tlc/BeforeInitInv"], 75),
     case(&["cli/tests/specs/tlc/MultiStop"], 12),
+    // an unscoped value beats a module-scoped override of one declaration
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/cfg_value_shadows_scoped/M",
+        ],
+        12,
+    ),
+    // the override scoped to the module reading the other wins, in either cfg order
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/scoped_order_reader_wins/M",
+        ],
+        0,
+    ),
+    // an INVARIANT substituted by a constant equal to FALSE
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/invariant_substituted_constant/M",
+        ],
+        151,
+    ),
+    // a constant INVARIANT equal to 2
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/invariant_constant_nonbool/M",
+        ],
+        151,
+    ),
+    // a constant PROPERTY equal to 2
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/property_constant_nonbool/M",
+        ],
+        151,
+    ),
+    // an INIT the cfg gives a value
+    case(
+        &["-config", "M.cfg", "cli/tests/specs/tlc/cases/init_value/M"],
+        151,
+    ),
+    // a NEXT the cfg gives a value
+    case(
+        &["-config", "M.cfg", "cli/tests/specs/tlc/cases/next_value/M"],
+        151,
+    ),
+    // an INIT that takes an argument
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/init_parameter/M",
+        ],
+        151,
+    ),
+    // a NEXT that takes an argument, refused before the PROPERTY
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/next_parameter_before_property/M",
+        ],
+        151,
+    ),
+    // TLC sorts the left side of \\subseteq first
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/subseteq_sort_tuples/M",
+        ],
+        75,
+    ),
+    // TLC sorts a left side built on the state first
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/subseteq_sort_runtime/M",
+        ],
+        75,
+    ),
+    // two differently typed model values on the left side
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/subseteq_sort_typed/M",
+        ],
+        75,
+    ),
+    // cfg-named invariants keep their written bodies past module-scoped overrides
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/cfg_name_written_body/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/cfg_name_scoped_level/M",
+        ],
+        75,
+    ),
+    // a union through an operator call stays lazy
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/lazy_union_alias/M",
+        ],
+        0,
+    ),
+    // an intersection keeps its empty function's listed domain
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/empty_form_sets_cap/M",
+        ],
+        0,
+    ),
+    // with no temporal PROPERTY, TLC builds no tableau and never evaluates the
+    // SPECIFICATION's temporal conjunct
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/spec_temporal_without_property/M",
+        ],
+        0,
+    ),
 ];
 
 /// Cases under `-continue`, where TLC searches past a violated invariant only, so its exit
@@ -665,6 +1999,11 @@ const CONTINUE_CASES: &[Case] = &[
     // violations reported, before TLC stops on the error
     case(&["-continue", "cli/tests/specs/tlc/InitFaultOrder"], 75),
     case(&["-continue", "cli/tests/specs/tlc/InitPruned"], 75),
+    // from one state, the Assert Next raises first stops TLC before a later successor breaks
+    // the invariant or fails to evaluate it, and a successor queued before it still counts
+    case(&["-continue", "cli/tests/specs/tlc/LaterFalse"], 14),
+    case(&["-continue", "cli/tests/specs/tlc/LaterFatal"], 14),
+    case(&["-continue", "cli/tests/specs/tlc/TraceAfterFatal"], 14),
 ];
 
 /// `warpspec tlc` with TLC's command line `args`, on the CPU, sharing the tests' cache
@@ -688,7 +2027,7 @@ fn check(args: &[&str]) -> Output {
     let mut spec_and_cfg: (Option<String>, Option<String>) = (None, None);
     while let Some(&a) = args.next() {
         match a {
-            "-config" => spec_and_cfg.1 = args.next().map(|c| format!("{DIR}/{c}")),
+            "-config" => spec_and_cfg.1 = args.next().map(|c| c.to_string()),
             "-deadlock" => {
                 cmd.arg("--no-deadlock");
             }
@@ -708,9 +2047,12 @@ fn check(args: &[&str]) -> Output {
         }
     }
     let (spec, cfg) = spec_and_cfg;
-    cmd.arg(spec.expect("a spec"));
+    let spec = spec.expect("a spec");
+    // TLC finds the cfg beside the spec
+    let beside = Path::new(&spec).parent().map(Path::to_path_buf);
+    cmd.arg(&spec);
     if let Some(cfg) = cfg {
-        cmd.arg(cfg);
+        cmd.arg(beside.unwrap_or_default().join(cfg));
     }
     cmd.args(["--cpu", "--json", "--cache-dir"])
         .arg(cache_dir())
@@ -802,10 +2144,20 @@ fn simulation_replays_a_fault_from_the_registers_before_its_step() {
     }
 }
 
+/// How many cases run at once, each a JVM or a check: enough to keep the cores busy without
+/// running out of file descriptors or memory
+const AT_ONCE: usize = 8;
+
 #[test]
 fn tlc_and_check_exit_as_tlc_does() {
+    for batch in CASES.chunks(AT_ONCE) {
+        exit_as_tlc_does(batch);
+    }
+}
+
+fn exit_as_tlc_does(cases: &[Case]) {
     std::thread::scope(|s| {
-        let runs: Vec<_> = CASES
+        let runs: Vec<_> = cases
             .iter()
             .map(|c| s.spawn(move || (c, tlc(c.args), check(c.args))))
             .collect();
@@ -2271,27 +3623,22 @@ fn postconditions_read_the_counts_after_a_liveness_violation() {
 }
 
 /// `-view` prints a record built through an operator with parameters in the order the
-/// operator builds it (TLC 2026.11.28); the JIT does not check a VIEW
+/// operator builds it (TLC 2026.11.28)
 #[test]
 fn view_prints_through_operators_with_parameters() {
     let args = ["-workers", "1", "-view", "cli/tests/specs/tlc/ParamView"];
-    let out = tlc_on("rustc", &repo(), &args);
-    let text = stdout(&out);
-    assert_eq!(out.status.code(), Some(12), "{text}");
-    for line in [
-        "1: <Initial predicate>\n[z |-> 0, a |-> 1]\n",
-        ">\n[z |-> 1, a |-> 1]\n",
-        ">\n[z |-> 2, a |-> 1]\n",
-    ] {
-        assert!(text.contains(line), "{line}: {text}");
+    for backend in BACKENDS {
+        let out = tlc_on(backend, &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {text}");
+        for line in [
+            "1: <Initial predicate>\n[z |-> 0, a |-> 1]\n",
+            ">\n[z |-> 1, a |-> 1]\n",
+            ">\n[z |-> 2, a |-> 1]\n",
+        ] {
+            assert!(text.contains(line), "{backend} {line}: {text}");
+        }
     }
-    let out = tlc_on("jit", &repo(), &args);
-    let text = stdout(&out);
-    assert_eq!(out.status.code(), Some(1), "{text}");
-    assert!(
-        text.contains("the cfg's VIEW V is checked by the rustc CPU runner and cuda-oxide only"),
-        "{text}"
-    );
 }
 
 /// `-view` prints each element of a VIEW's tuple as the IF, CASE or LET branch TLC evaluated
@@ -2689,6 +4036,82 @@ fn view_prints_the_states_as_tlc_does() {
     );
 }
 
+/// Specs TLC stops on, or checks, in a way warpspec cannot reproduce, which it refuses as
+/// unsupported rather than check: a call the cfg's substitution makes endless, `AssertError`, whose Java catches the error of
+/// its argument, a `TLCGet` key warpspec does not compute before checking, and a `<-` whose right side
+/// is overridden too
+#[test]
+fn refuses_errors_it_cannot_reproduce() {
+    for (cfg, spec, want) in [
+        ("CyclicRedefine", "CyclicRedefine", "calls nest past"),
+        (
+            "AssertErrorArg",
+            "AssertErrorArg",
+            "TLCExt!AssertError is implemented by TLC in Java",
+        ),
+        ("M", "cases/rhs_cfg_value/M", "also overrides"),
+        ("M", "cases/rhs_scoped_override/M", "also overrides"),
+        (
+            "TLCGetUndefinedRevision",
+            "TLCGetUndefined",
+            "TLCGet(\"revision\") is not supported",
+        ),
+    ] {
+        let path = format!("cli/tests/specs/tlc/{spec}");
+        let out = check(&["-config", &format!("{cfg}.cfg"), &path]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{cfg}: {v}");
+        assert_eq!(v["result"], "stopped", "{cfg}: {v}");
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(want), "{cfg}: {v}");
+    }
+}
+
+/// Under the cfg's VIEW, `warpspec tlc` checks in one worker's queue order, as TLC's default of
+/// one worker does, whether `-workers 1` is given or not: TLC 2026.11.28 passes
+/// ViewSharedFrontier with 4 states generated and 3 distinct, reports ViewFrontierFail's Inv
+/// violated (exit 12) with its totals where it stopped, after x = 1's successor (1, 1), and
+/// stops on the error evaluating A on ViewInitRank's x = 0 (exit 75)
+#[test]
+fn a_view_checks_in_one_workers_order() {
+    let cases: [(&str, i32, &[&str]); 3] = [
+        (
+            "ViewSharedFrontier",
+            0,
+            &["4 states generated, 3 distinct states found"],
+        ),
+        (
+            "ViewFrontierFail",
+            12,
+            &[
+                "Error: Invariant Inv is violated.",
+                "3 states generated, 3 distinct states found, 1 states left on queue.",
+                "The depth of the complete state graph search is 2.",
+            ],
+        ),
+        (
+            "ViewInitRank",
+            75,
+            &["Evaluating invariant A failed on an initial state"],
+        ),
+    ];
+    for (name, exit, lines) in cases {
+        let spec = format!("cli/tests/specs/{name}");
+        for workers in [&[][..], &["-workers", "1"]] {
+            let out = tlc(&[workers, &[spec.as_str()]].concat());
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(exit), "{name} {workers:?}:\n{text}");
+            for line in lines {
+                assert!(text.contains(line), "{name} {workers:?}: {line}\n{text}");
+            }
+            assert!(
+                text.contains("with 1 worker on the CPU"),
+                "{name} {workers:?}:\n{text}"
+            );
+        }
+    }
+}
+
 /// TLC's jar, when it is at hand
 fn tlc_jar() -> Option<PathBuf> {
     let jar = std::env::var_os("TLA2TOOLS_JAR")
@@ -2705,12 +4128,17 @@ fn the_codes_are_tlcs() {
         return;
     };
     let meta = tempfile::tempdir().expect("a temporary directory");
+    let cases: Vec<&Case> = CASES.iter().chain(CONTINUE_CASES).collect();
+    for batch in cases.chunks(AT_ONCE) {
+        codes_are_tlcs(&jar, meta.path(), batch);
+    }
+}
+
+fn codes_are_tlcs(jar: &Path, meta: &Path, cases: &[&Case]) {
     std::thread::scope(|s| {
-        let runs: Vec<_> = CASES
+        let runs: Vec<_> = cases
             .iter()
-            .chain(CONTINUE_CASES)
-            .map(|c| {
-                let (jar, meta) = (&jar, meta.path());
+            .map(|&c| {
                 s.spawn(move || {
                     let dir = meta.join(c.args.join("_").replace('/', "-"));
                     let out = Command::new("java")
@@ -2951,6 +4379,128 @@ fn tool_frames_every_message_as_tlc_does() {
     assert!(!f.iter().any(|(c, ..)| *c == 2219), "{f:#?}");
 }
 
+/// A SPECIFICATION with no `[][Next]_v`: TLC computes the initial states and stops on the
+/// first it would expand with its TLC_STATES_AND_NO_NEXT_ACTION (2115, exit 75), under
+/// -continue too, and frames neither a behavior nor the search's totals. warpspec once
+/// framed a general error evaluating Next (1000) with the behavior and the counts
+#[test]
+fn tool_frames_a_spec_with_no_next_state_action() {
+    for extra in [&[][..], &["-continue"]] {
+        let mut args = vec!["-tool", "-config", "NoNextAction.cfg"];
+        args.extend(extra);
+        args.push("cli/tests/specs/tlc/NoNextAction");
+        let out = tlc(&args);
+        assert_eq!(out.status.code(), Some(75), "{extra:?}");
+        let f = frames(&stdout(&out));
+        let tail: Vec<&(u16, u8, String)> = f.iter().skip_while(|(c, ..)| *c != 2189).collect();
+        let tail_codes: Vec<u16> = tail.iter().map(|(c, ..)| *c).collect();
+        assert_eq!(tail_codes, [2189, 2190, 2115, 2186], "{extra:?} {f:#?}");
+        assert_eq!(
+            (tail[2].1, tail[2].2.as_str()),
+            (
+                1,
+                "No next state actions defined to generate successor states from."
+            ),
+            "{extra:?} {f:#?}"
+        );
+        assert!(
+            tail[1]
+                .2
+                .starts_with("Finished computing initial states: 1 distinct state generated at "),
+            "{extra:?} {f:#?}"
+        );
+    }
+}
+
+/// Duplicate initial disjuncts (`x = 0 \/ x = 0`) and pruned initial states (`x \in 0..2`
+/// under `CONSTRAINT x > 0`) generate more states than stay distinct: TLC frames 2191 with
+/// both counts before 2115, under `-continue` too, without synthetic Next errors inflating
+/// `runner.generated_all`
+#[test]
+fn tool_frames_2191_for_no_next_action_when_init_generates_more_than_distinct() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        (
+            "InitDuplicate",
+            "---- MODULE InitDuplicate ----\nVARIABLE x\nSpec == x = 0 \\/ x = 0\n====\n",
+            "SPECIFICATION Spec\n",
+            "Finished computing initial states: 2 states generated, with 1 of them distinct at ",
+            2u64,
+            1u64,
+        ),
+        (
+            "NoNextCount",
+            "---- MODULE NoNextCount ----\nEXTENDS Integers\nVARIABLE x\nSpec == x \\in 0..2\nKeep == x > 0\n====\n",
+            "SPECIFICATION Spec\nCONSTRAINT Keep\n",
+            "Finished computing initial states: 3 states generated, with 2 of them distinct at ",
+            3u64,
+            2u64,
+        ),
+    ];
+    for (name, tla, cfg, init_prefix, want_gen, want_dist) in cases {
+        let spec = dir.path().join(format!("{name}.tla"));
+        let conf = dir.path().join(format!("{name}.cfg"));
+        std::fs::write(&spec, tla).expect("write spec");
+        std::fs::write(&conf, cfg).expect("write cfg");
+        let spec_s = spec.to_str().expect("utf8 path");
+        let conf_s = conf.to_str().expect("utf8 path");
+        for extra in [&[][..], &["-continue"]] {
+            let mut args = vec!["-tool", "-workers", "1", "-config", conf_s];
+            args.extend(extra);
+            args.push(spec_s);
+            let out = tlc(&args);
+            assert_eq!(out.status.code(), Some(75), "{name} {extra:?}");
+            let f = frames(&stdout(&out));
+            let tail: Vec<&(u16, u8, String)> = f.iter().skip_while(|(c, ..)| *c != 2189).collect();
+            let tail_codes: Vec<u16> = tail.iter().map(|(c, ..)| *c).collect();
+            assert_eq!(
+                tail_codes,
+                [2189, 2191, 2115, 2186],
+                "{name} {extra:?} {f:#?}"
+            );
+            assert!(
+                tail[1].2.starts_with(init_prefix),
+                "{name} {extra:?} {f:#?}"
+            );
+            assert_eq!(
+                (tail[2].1, tail[2].2.as_str()),
+                (
+                    1,
+                    "No next state actions defined to generate successor states from."
+                ),
+                "{name} {extra:?} {f:#?}"
+            );
+        }
+        // check --continue --json must not inflate generated counts via synthetic Next errors
+        let out = harness::run(&[
+            "check",
+            spec_s,
+            conf_s,
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--continue",
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(75), "{name}");
+        let v = json(&out);
+        assert_eq!(v["error"]["kind"], "no_next_action", "{name}: {v}");
+        assert_eq!(
+            v["runner"]["stopped_bfs"]["generated"], want_gen,
+            "{name}: {v}"
+        );
+        assert_eq!(
+            v["runner"]["stopped_bfs"]["distinct"], want_dist,
+            "{name}: {v}"
+        );
+        assert_eq!(
+            v["runner"]["stopped_bfs"]["init_generated"], want_gen,
+            "{name}: {v}"
+        );
+        assert!(v["runner"]["generated_all"].is_null(), "{name}: {v}");
+    }
+}
+
 /// The codes of `frames`
 fn codes(frames: &[(u16, u8, String)]) -> Vec<u16> {
     frames.iter().map(|(c, ..)| *c).collect()
@@ -3083,6 +4633,98 @@ fn tool_frames_what_tlc_frames_past_the_verdict() {
         [2262, 2187, 2220, 2219, 2185, 2105, 2186],
         "{f:#?}"
     );
+}
+
+/// TLC's own message for each PROPERTY whose tableau it cannot build, before it computes a
+/// state: a constant part that is no Boolean (2215), `<><<A>>_v` under no `[]` (2214), and
+/// a division by zero, whose 2179 TLC frames on the last line of the EvalException it
+/// reports as its general error; and what the tableau's constant parts print, once, before
+/// a tautology is refused (2253) or the check goes on
+#[test]
+fn tool_frames_tableau_errors_as_tlc_does() {
+    let run = |case: &str| {
+        let out = tlc(&[
+            "-tool",
+            "-config",
+            "M.cfg",
+            &format!("cli/tests/specs/tlc/cases/{case}/M"),
+        ]);
+        (out.status.code(), stdout(&out))
+    };
+    for (case, code, text) in [
+        (
+            "tautology_non_bool",
+            2215,
+            "TLC expected a boolean value, but did not find one. 42",
+        ),
+        (
+            "constant_computed_guard",
+            2215,
+            "TLC expected a boolean value, but did not find one. line 8, col 10 to line 8, col 14 of module M",
+        ),
+        (
+            "constant_numeric_guard",
+            2215,
+            "TLC expected a boolean value, but did not find one. line 8, col 9 to line 8, col 9 of module M",
+        ),
+        (
+            "temporal_angle_plain",
+            2214,
+            "Temporal formulas containing actions must be of forms <>[]A or []<>A.",
+        ),
+    ] {
+        let (exit, out) = run(case);
+        assert_eq!(exit, Some(255), "{case}: {out}");
+        let f = frames(&out);
+        assert_eq!(
+            codes(&f),
+            [2262, 2187, 2220, 2219, 2185, code, 2186],
+            "{case}: {f:#?}"
+        );
+        assert!(f.contains(&(code, 1, text.to_string())), "{case}: {f:#?}");
+    }
+
+    let (exit, out) = run("temporal_quant_domain_error");
+    assert_eq!(exit, Some(255), "{out}");
+    assert!(
+        out.contains(concat!(
+            "@!@!@ENDMSG 2185 @!@!@\n",
+            "@!@!@STARTMSG 1000:1 @!@!@\n",
+            "TLC threw an unexpected exception.\n",
+            "This was probably caused by an error in the spec or model.\n",
+            "See the User Output or TLC Console for clues to what happened.\n",
+            "The exception was a tlc2.tool.EvalException\n",
+            ": @!@!@STARTMSG 2179:0 @!@!@\n",
+            "The second argument of \\div is 0.\n",
+            "@!@!@ENDMSG 2179 @!@!@\n",
+            "@!@!@ENDMSG 1000 @!@!@\n",
+            "@!@!@STARTMSG 2186:0 @!@!@\n",
+        )),
+        "{out}"
+    );
+
+    let (exit, out) = run("tautology_print");
+    assert_eq!(exit, Some(77), "{out}");
+    assert!(
+        out.contains(concat!(
+            "@!@!@ENDMSG 2185 @!@!@\n",
+            "\"RUN-ONCE\"\n",
+            "@!@!@STARTMSG 2253:1 @!@!@\n",
+            "Temporal formula is a tautology (its negation is unsatisfiable).\n",
+            "@!@!@ENDMSG 2253 @!@!@\n",
+            "@!@!@STARTMSG 2186:0 @!@!@\n",
+        )),
+        "{out}"
+    );
+    assert_eq!(out.matches("RUN-ONCE").count(), 1, "{out}");
+
+    let (exit, out) = run("tableau_print_checked");
+    assert_eq!(exit, Some(0), "{out}");
+    assert!(
+        out.contains("@!@!@ENDMSG 2185 @!@!@\n\"RUN-ONCE\"\n"),
+        "{out}"
+    );
+    assert_eq!(out.matches("RUN-ONCE").count(), 1, "{out}");
 }
 
 #[test]
@@ -4286,14 +5928,15 @@ Seen == IF x = 1 THEN Assert(FALSE, \"second-init\") ELSE TRUE
             "{backend} partial: {text}"
         );
     }
-    // the JIT refuses a VIEW
-    let (code, text) = one_worker("rustc", "BeforeInitView", &[]);
-    assert_eq!(code, Some(75), "{text}");
-    assert!(
-        text.contains("Error: Evaluating _POSSIBLE Seen on an initial state failed: the first argument of Assert evaluated to FALSE."),
-        "{text}"
-    );
-    assert!(!text.contains("VIEW"), "{text}");
+    for backend in BACKENDS {
+        let (code, text) = one_worker(backend, "BeforeInitView", &[]);
+        assert_eq!(code, Some(75), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Evaluating _POSSIBLE Seen on an initial state failed: the first argument of Assert evaluated to FALSE."),
+            "{backend}: {text}"
+        );
+        assert!(!text.contains("VIEW"), "{backend}: {text}");
+    }
 }
 
 /// Under -view TLC prints a state whose ALIAS is no record through the VIEW, and one whose
@@ -4301,21 +5944,20 @@ Seen == IF x = 1 THEN Assert(FALSE, \"second-init\") ELSE TRUE
 /// AliasFallback prints its second state as 11, AliasFailView as x = 1 and the error)
 #[test]
 fn view_prints_the_states_an_alias_gives_no_record_for() {
-    // the JIT refuses a VIEW
-    let (code, text) = one_worker("rustc", "AliasFallback", &["-view"]);
-    assert_eq!(code, Some(12), "{text}");
-    assert!(
-        text.contains("State 1: <Initial predicate>\nalias = 0\n\nState 2: <Next>\n11\n"),
-        "{text}"
-    );
-    let (code, text) = one_worker("rustc", "AliasFailView", &["-view"]);
-    assert_eq!(code, Some(12), "{text}");
-    assert!(
-        text.contains("State 1: <Initial predicate>\nalias = 0\n\nState 2: <Next>\n/\\ x = 1\n/\\ _ALIASEvalError = "),
-        "{text}"
-    );
-    let (code, text) = one_worker("jit", "AliasFallback", &["-view"]);
-    assert_eq!(code, Some(1), "{text}");
+    for backend in BACKENDS {
+        let (code, text) = one_worker(backend, "AliasFallback", &["-view"]);
+        assert_eq!(code, Some(12), "{backend}: {text}");
+        assert!(
+            text.contains("State 1: <Initial predicate>\nalias = 0\n\nState 2: <Next>\n11\n"),
+            "{backend}: {text}"
+        );
+        let (code, text) = one_worker(backend, "AliasFailView", &["-view"]);
+        assert_eq!(code, Some(12), "{backend}: {text}");
+        assert!(
+            text.contains("State 1: <Initial predicate>\nalias = 0\n\nState 2: <Next>\n/\\ x = 1\n/\\ _ALIASEvalError = "),
+            "{backend}: {text}"
+        );
+    }
 }
 
 /// The search that writes `_POSSIBLE`'s witness log meets the states in one-worker TLC's
@@ -4921,8 +6563,7 @@ fn the_agreed_answers_are_tlcs() {
 }
 
 /// Where warpspec cannot know TLC's answer it stops with an error: two initial states break
-/// an invariant and a `_POSSIBLE` needs the one TLC checks first (TLC exits 12 with B); and
-/// the JIT cannot lower a VIEW
+/// an invariant and a `_POSSIBLE` needs the one TLC checks first (TLC exits 12 with B)
 #[test]
 fn what_tlc_would_answer_unknowably_is_refused() {
     type Refusal = (
@@ -4933,24 +6574,14 @@ fn what_tlc_would_answer_unknowably_is_refused() {
         &'static [&'static str],
         &'static [&'static str],
     );
-    let cases: [Refusal; 2] = [
-        (
-            &["InitFirst.tla", "InitFirst.cfg"],
-            &["InitFirst"],
-            &BACKENDS,
-            1,
-            &["Error: _POSSIBLE Never: more than one initial state fails an invariant"],
-            &["is violated", "[Never |->"],
-        ),
-        (
-            &["ViewSnapshot.tla", "ViewSnapshot.cfg"],
-            &["-view", "ViewSnapshot"],
-            &["jit"],
-            1,
-            &["the cfg's VIEW V is checked by the rustc CPU runner"],
-            &["State 1"],
-        ),
-    ];
+    let cases: [Refusal; 1] = [(
+        &["InitFirst.tla", "InitFirst.cfg"],
+        &["InitFirst"],
+        &BACKENDS,
+        1,
+        &["Error: _POSSIBLE Never: more than one initial state fails an invariant"],
+        &["is violated", "[Never |->"],
+    )];
     for (files, args, backends, exit, says, lacks) in cases {
         for backend in backends {
             let work = workdir(files);

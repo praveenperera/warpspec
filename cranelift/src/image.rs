@@ -195,37 +195,17 @@ pub(crate) struct Export<'a> {
     /// Whether its native signature starts with a context pointer it ignores, as the model
     /// ABI's table calls it, so the host's table points at the code itself
     pub(crate) ctx: bool,
-    /// Whether each state it emits records its place among the successors Next generated
-    /// ([`crate::Sink`]'s `gen_at`), which a model that calls the runtime always does
-    pub(crate) places: bool,
 }
 
 impl<'a> Export<'a> {
-    /// `name` called with its own parameters only, recording each emitted state's place
-    pub(crate) const fn placed(name: &'a str) -> Self {
-        Export {
-            name,
-            ctx: false,
-            places: true,
-        }
-    }
-
     /// `name` called with its own parameters only
     pub(crate) const fn plain(name: &'a str) -> Self {
-        Export {
-            name,
-            ctx: false,
-            places: false,
-        }
+        Export { name, ctx: false }
     }
 
     /// `name` called as the model ABI calls a table entry, with the context pointer first
     pub(crate) const fn abi(name: &'a str) -> Self {
-        Export {
-            name,
-            ctx: true,
-            places: false,
-        }
+        Export { name, ctx: true }
     }
 }
 
@@ -257,15 +237,7 @@ impl Image {
         let mut ctx = Context::new();
         let mut fctx = FunctionBuilderContext::new();
         let mut funcs: Vec<(&str, Vec<u8>, u32, Vec<Fixup>)> = Vec::new();
-        for (
-            k,
-            &Export {
-                name,
-                ctx: lead,
-                places,
-            },
-        ) in exports.iter().enumerate()
-        {
+        for (k, &Export { name, ctx: lead }) in exports.iter().enumerate() {
             let f = m
                 .func(name)
                 .ok_or_else(|| Error::new(name, "the model has no such function"))?;
@@ -273,11 +245,7 @@ impl Image {
             ctx.func = Function::with_name_signature(UserFuncName::user(0, k as u32), sig);
             {
                 let b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
-                // a model that calls the runtime hands each successor on as it builds it, among
-                // the pruned ones, so its code records every place
-                let places = places || runtime;
-                lower::translate(&cx, &mut syms, b, f, lead, places)
-                    .map_err(|e| Error::new(name, e))?;
+                lower::translate(&cx, &mut syms, b, f, lead).map_err(|e| Error::new(name, e))?;
             }
             let code = ctx
                 .compile(&*isa, &mut ControlPlane::default())

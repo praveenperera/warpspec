@@ -940,14 +940,29 @@ impl Rec<'_, '_> {
                         when(b, failed, |b| {
                             update(b, Op2::Or, It::U64, k.err, ERR_INVARIANT)
                         });
+                        let no = b.imm(Class::B32, 0);
+                        let mut temp_args = vec![sbits, t, no];
+                        temp_args.extend_from_slice(&s);
+                        let temp_ec = b
+                            .call(ATOMS_FN, Some(Class::B32), temp_args)
+                            .expect("a return register");
                         let yes = b.imm(Class::B32, 1);
                         let mut args = vec![sbits, t, yes];
                         args.extend_from_slice(&s);
                         let ec = b
                             .call(ATOMS_FN, Some(Class::B32), args)
                             .expect("a return register");
-                        let ea = at32(b, ie, t);
-                        st32_plain(b, ea, ec);
+                        // store (temporal atom error, init+temporal atom error, invariant code)
+                        // per initial state so the host evaluates temporal atoms before invariants
+                        // and initial-state properties in Init's order, as TLC does
+                        let t2 = b.op2(Op2::Shl, It::U64, t, 1u64);
+                        let t3 = b.op2(Op2::Add, It::U64, t2, t);
+                        let ea = at32(b, ie, t3);
+                        st32_plain(b, ea, temp_ec);
+                        let sa = b.op2(Op2::Add, It::U64, ea, 4u64);
+                        st32_plain(b, sa, ec);
+                        let ca = b.op2(Op2::Add, It::U64, ea, 8u64);
+                        st32_plain(b, ca, c);
                     },
                 )
             },

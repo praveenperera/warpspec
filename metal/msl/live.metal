@@ -110,12 +110,13 @@ struct LiveSink {
         err |= ERR_ENCODING;
     }
 
-    void check(thread const State& t) {
+    uint check(thread const State& t) {
         uint c = invariants_hold(t);
         if (c != 0) {
             err |= ERR_INVARIANT;
             inv = inv == 0 ? c : min(inv, c);
         }
+        return c;
     }
 
     /// Stores state `id`'s atom bits; returns live_state's error code
@@ -277,8 +278,10 @@ inline void lv_flush(device atomic_uint* ctl, thread const LiveSink& s) {
 }
 
 /// Thread i adds initial state i, which the host stored at id i in Init's order with
-/// duplicates dropped: its table slot, invariants and atoms. Its state atom error code goes to
-/// `init_err[i]`, so the host can name the first in Init's order
+/// duplicates dropped: its table slot, invariants and atoms. Its temporal atom error code,
+/// full state atom error code, and invariant code go to `init_err[3 * i .. 3 * i + 2]`, so
+/// the host evaluates temporal atoms before invariants and initial-state properties in Init's
+/// order, as TLC does
 kernel void lv_seed(
     LV_REC_PARAMS,
     device uint* init_err [[buffer(10)]],
@@ -295,8 +298,11 @@ kernel void lv_seed(
             sink.err |= LV_ERR_INIT;
         } else {
             ids[slot] = tid;
-            sink.check(s);
-            init_err[tid] = sink.atoms(s, tid, true);
+            uint inv = sink.check(s);
+            ulong at = 3ul * ulong(tid);
+            init_err[at] = sink.atoms(s, tid, false);
+            init_err[at + 1ul] = sink.atoms(s, tid, true);
+            init_err[at + 2ul] = inv;
         }
     }
     lv_flush(ctl, sink);

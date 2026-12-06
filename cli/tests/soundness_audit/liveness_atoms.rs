@@ -1,0 +1,1062 @@
+//! How the liveness pass stages its atoms: an error TLC raises evaluating a fairness
+//! condition's subscript is an error wherever the guards and checks before it hold, never a
+//! false ENABLED; `ENABLED <<A>>_v` compares v after each witness of A, one a loop over an
+//! interned set finds included; and an operator called within its own argument is no
+//! recursion, so its level is the level of what it returns
+
+use crate::harness::{counts, json, run};
+use crate::support::{BACKENDS, arg, write_spec};
+
+/// The first action of the composition leaves y unassigned, so comparing the subscript
+/// <<x, y>> in the state between the two actions reads an undefined y
+const MISSING: &str = r"---- MODULE FairMissing ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 /\ y' = 0
+A == x' = x + 1
+B == x' = 1
+Spec == Init /\ [][Next]_<<x, y>> /\ WF_<<x, y>>(A \cdot B)
+Holds == <>(x = 0)
+Fails == <>(x = 1)
+====
+";
+
+/// TLC stops with its error evaluating the fairness condition on the initial state (exit
+/// 255), whether the PROPERTY holds or not, and so does warpspec, where `x + 1`, which
+/// --tlc-ints checks for overflow, once let it drop the branch and pass or report a violation
+#[test]
+fn an_error_in_a_fairness_subscript_stops_the_run() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    for b in BACKENDS {
+        for property in ["Holds", "Fails"] {
+            for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+                let cfg = format!("SPECIFICATION Spec\nPROPERTY {property}\n");
+                let (spec, conf) = write_spec(dir.path(), "FairMissing", MISSING, &cfg);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&conf),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--tlc-ints",
+                    "--json",
+                ];
+                args.extend(extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{property} {b} {extra:?}: {v}");
+                assert_eq!(out.status.code(), Some(255), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert!(v["violation"].is_null(), "{at}");
+            }
+        }
+    }
+}
+
+/// TLC's ENABLED takes each conjunct as an action: `x' = 0` leaves x unchanged, so the walk
+/// moves on to the disjunction, and its second branch divides by zero, TLC's error evaluating
+/// the fairness condition on the initial state (exit 255) whichever PROPERTY the cfg checks.
+/// warpspec stops with the same error, and TLC's totals (2 generated, 1 distinct, none on the
+/// queue, depth 1), where it once took `x' = 0` as the witness and passed `Stay` or reported
+/// `Reach` violated
+#[test]
+fn a_fairness_witness_walks_on_past_an_unchanged_subscript() {
+    let regress = crate::harness::repo().join("specs/regress");
+    let spec = regress.join("LiveFairWalk.tla");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    for b in BACKENDS {
+        for cfg in ["LiveFairWalk.cfg", "LiveFairWalkPass.cfg"] {
+            for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+                let cfg_path = regress.join(cfg);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&cfg_path),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{cfg} {b} {extra:?}: {v}");
+                assert_eq!(out.status.code(), Some(255), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert!(v["violation"].is_null(), "{at}");
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("ENABLED <<A>>_v")),
+                    "{at}"
+                );
+            }
+        }
+    }
+}
+
+/// An error TLC raises evaluating a temporal PROPERTY's or fairness condition's atom as it
+/// adds a state or step to the liveness graph is its general error (exit 255), with its
+/// totals where the search stopped, on an initial state too: TLC 2.19's (generated, distinct,
+/// queue, depth) with one worker, in memory and spilled, with and without a trace. On an
+/// initial state TLC then computes Init again, and `LiveInitPruneDiv`'s second pass meets the
+/// pruned x = 1 failing Inv, which TLC prints after the atom's error (`temporal_evaluation`,
+/// the atom in `invariant`)
+#[test]
+fn a_liveness_atom_error_exits_255_with_tlcs_totals() {
+    let regress = crate::harness::repo().join("specs/regress");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    // the spec, the error's kind and the field naming the atom, and TLC's totals
+    let cases = [
+        (
+            "LiveFairWalk",
+            ("liveness_evaluation", "atom"),
+            (2, 1, 0, 1),
+        ),
+        (
+            "LiveInitPruneDiv",
+            ("temporal_evaluation", "invariant"),
+            (2, 1, 1, 1),
+        ),
+        (
+            "LiveSourceAtom",
+            ("liveness_evaluation", "atom"),
+            (5, 4, 1, 2),
+        ),
+        (
+            "LiveSquareOrder",
+            ("liveness_evaluation", "atom"),
+            (2, 2, 1, 2),
+        ),
+    ];
+    let modes: &[&[&str]] = &[
+        &[],
+        &["--no-trace"],
+        &["--spill", spill, "--spill-ram", "0"],
+        &["--spill", spill, "--spill-ram", "0", "--no-trace"],
+    ];
+    for b in BACKENDS {
+        for (name, (kind, atom), totals) in cases {
+            let spec = regress.join(format!("{name}.tla"));
+            let cfg = regress.join(format!("{name}.cfg"));
+            for extra in modes {
+                let _ = std::fs::remove_dir_all(spill);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&cfg),
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(*extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{name} {b} {extra:?}: {v}");
+                assert_eq!(out.status.code(), Some(255), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert_eq!(v["error"]["kind"], kind, "{at}");
+                assert!(v["error"][atom].is_string(), "{at}");
+                let s = &v["runner"]["stopped_bfs"];
+                let got = ["generated", "distinct", "queue", "depth"]
+                    .map(|k| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {at}")));
+                assert_eq!(got, <[u64; 4]>::from(totals), "{at}");
+            }
+        }
+    }
+}
+
+/// `K` is called within its own first argument, and returns that argument, a state predicate
+const NESTED: &str = r"---- MODULE NestedLevel ----
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+K(a, b) == a
+Goal == K(K(x = 0, x' = 1), x' = 1)
+====
+";
+
+/// TLC: `Goal` is a state predicate, true of the initial state, so the check passes (3 states
+/// generated, 2 distinct)
+#[test]
+fn a_call_within_its_own_argument_has_the_level_it_returns() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "NestedLevel",
+        NESTED,
+        "INIT Init\nNEXT Next\nPROPERTY Goal\n",
+    );
+    for b in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{b}: {v}");
+        assert_eq!((counts(&v).0, counts(&v).1), (2, 3), "{b}: {v}");
+    }
+}
+
+/// S holds records too wide to pack, so the search for a witness of `Take` and `Stay` loops
+/// over its handles; `Take` changes the subscript and `Stay` never does
+const FOLD: &str = r"---- MODULE FairFold ----
+EXTENDS Naturals
+VARIABLES S, n
+vars == <<S, n>>
+Init == S = {[a |-> 1, b |-> 0, c |-> 0]} /\ n = 0
+Grow == n < 2 /\ n' = n + 1 /\ S' = S \cup {[a |-> n + 2, b |-> 2^30 + n, c |-> 2^29 - n]}
+Take == \E r \in S : r.a = 1 /\ n < 3 /\ n' = 3 /\ S' = S \ {r}
+Stay == \E r \in S : r.a = 1 /\ UNCHANGED vars
+Spec == Init /\ [][Grow \/ Take \/ Stay]_vars /\ WF_vars(Take)
+SpecStay == Init /\ [][Grow \/ Take \/ Stay]_vars /\ WF_vars(Stay)
+Done == <>(n = 3)
+====
+";
+
+/// TLC: under `WF_vars(Take)` the property holds (exit 0), and under `WF_vars(Stay)`, never
+/// enabled as `<<Stay>>_vars`, a run that stutters violates it (exit 13), both with 9 states
+/// generated and 6 distinct. The loop once dropped v's comparison as an error, so `ENABLED`
+/// was false and `WF_vars(Take)` let the run stutter: a violation TLC does not report
+#[test]
+fn a_fairness_witness_over_an_interned_set_compares_the_subscript() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    for (spec_name, code) in [("Spec", 0), ("SpecStay", 13)] {
+        let cfg = format!("SPECIFICATION {spec_name}\nPROPERTY Done\nCHECK_DEADLOCK FALSE\n");
+        let (spec, conf) = write_spec(dir.path(), "FairFold", FOLD, &cfg);
+        for b in BACKENDS {
+            for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&conf),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{spec_name} {b} {extra:?}: {v}");
+                assert!(
+                    v["notes"].to_string().contains("S: held as handles"),
+                    "{at}"
+                );
+                assert_eq!(out.status.code(), Some(code), "{at}");
+                assert_eq!((counts(&v).0, counts(&v).1), (6, 9), "{at}");
+                if code == 13 {
+                    assert_eq!(v["violation"]["property"], "Done", "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// `[A]_y` with A failing to evaluate on the step x = 0 -> 1, which leaves y unchanged: as a
+/// composition's second action, and alone, where A's IF reads the stutter step
+const SQUARE_COMPOSED: &str = r"---- MODULE CdotMaskedError ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 /\ y' = 0
+A == x' = 1 /\ UNCHANGED y
+B == x' = 1 /\ 1 \div (y' - y) = 1
+Goal == <>[][A \cdot B]_y
+====
+";
+
+const SQUARE_STUTTER: &str = r"---- MODULE EarlierStutterStepAtom ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 /\ y' = 0
+A == IF x' = x THEN 1 \div (x' - x) = 1 ELSE x' = 2
+Goal == <>[][A]_y
+====
+";
+
+/// `<<A>>_y` compares y first, so the step that leaves y unchanged never evaluates A
+const ANGLE_STUTTER: &str = r"---- MODULE AngleAtomOrder ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 /\ y' = 0
+A == IF x' = x THEN 1 \div (x' - x) = 1 ELSE x' = 2
+Goal == []<><<A>>_y
+====
+";
+
+/// TLC evaluates `[A]_v`'s A before it compares v, so A's division by zero stops both runs
+/// (exit 255, 2 generated, 2 distinct, 1 on queue), where comparing y first once let the
+/// unchanged y hide it and report the property satisfied; `<<A>>_v` compares v first, so
+/// TLC never evaluates A there and reports Goal violated (exit 13)
+#[test]
+fn a_square_action_evaluates_its_action_before_its_subscript() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let cfg = "INIT Init\nNEXT Next\nPROPERTY Goal\n";
+    for b in BACKENDS {
+        for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+            for (name, tla) in [
+                ("CdotMaskedError", SQUARE_COMPOSED),
+                ("EarlierStutterStepAtom", SQUARE_STUTTER),
+            ] {
+                let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&conf),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{name} {b} {extra:?}: {v}");
+                assert_eq!(out.status.code(), Some(255), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
+                assert!(v["violation"].is_null(), "{at}");
+                let stopped = &v["runner"]["stopped_bfs"];
+                assert_eq!(stopped["generated"], 2, "{at}");
+                assert_eq!(stopped["distinct"], 2, "{at}");
+                assert_eq!(stopped["queue"], 1, "{at}");
+            }
+            let (spec, conf) = write_spec(dir.path(), "AngleAtomOrder", ANGLE_STUTTER, cfg);
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+            ];
+            args.extend(extra);
+            let out = run(&args);
+            let v = json(&out);
+            let at = format!("AngleAtomOrder {b} {extra:?}: {v}");
+            assert_eq!(out.status.code(), Some(13), "{at}");
+            assert_eq!(v["violation"]["property"], "Goal", "{at}");
+            assert_eq!((counts(&v).0, counts(&v).1), (2, 3), "{at}");
+        }
+    }
+}
+
+/// `ENABLED [A]_v` searches `A` first and only evaluates `UNCHANGED v` if `A` has no witness
+/// (`Tool.java` `enabled` `OPCODE_sa`), so a witness `x' = 1` masks the failing subscript
+/// `1 \div x`, while a failing `A` reaches the subscript and stops the run
+const SQUARE_WITNESS: &str = r"---- MODULE SquareWitness ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+NextWitness == (ENABLED [x' = 1]_(1 \div x)) /\ x' = 1
+NextNoWitness == (ENABLED [x = 1 /\ x' = 1]_(1 \div x)) /\ x' = 1
+====
+";
+
+/// TLC passes `NextWitness` (exit 0, 3 generated, 2 distinct) and stops with an evaluation
+/// error on `NextNoWitness` (warpspec exit 75, `next_evaluation`) where `A` has no witness at
+/// `x = 0`
+#[test]
+fn enabled_square_action_masks_failing_subscript_when_action_has_witness() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let modes: &[&[&str]] = &[
+        &[],
+        &["--compact", "128"],
+        &["--compact", "128", "--spill", spill, "--spill-ram", "0"],
+    ];
+    for b in BACKENDS {
+        for extra in modes {
+            let (spec, conf) = write_spec(
+                dir.path(),
+                "SquareWitness",
+                SQUARE_WITNESS,
+                "INIT Init\nNEXT NextWitness\n",
+            );
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+            ];
+            args.extend(*extra);
+            let out = run(&args);
+            let v = json(&out);
+            let at = format!("NextWitness {b} {extra:?}: {v}");
+            assert_eq!(out.status.code(), Some(0), "{at}");
+            assert_eq!(v["result"], "ok", "{at}");
+            assert_eq!((counts(&v).0, counts(&v).1), (2, 3), "{at}");
+
+            let (spec, conf) = write_spec(
+                dir.path(),
+                "SquareWitness",
+                SQUARE_WITNESS,
+                "INIT Init\nNEXT NextNoWitness\n",
+            );
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+            ];
+            args.extend(*extra);
+            let out = run(&args);
+            let v = json(&out);
+            let at = format!("NextNoWitness {b} {extra:?}: {v}");
+            assert_eq!(out.status.code(), Some(75), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+            assert_eq!(v["runner"]["violation"]["kind"], "evaluation error", "{at}");
+        }
+    }
+}
+
+/// Initial-state liveness atom errors replay `Init` as TLC does and report TLC's exact
+/// `(generated, distinct, queue, depth)` totals at the stop, with the initial state the replay
+/// finds failing an invariant as TLC prints it, and initial-state property / invariant
+/// evaluation errors populate those totals and omit the trace (matching TLC `[]`). Confirmed
+/// with TLC 2026.11.28
+#[test]
+fn initial_liveness_atom_and_property_errors_match_tlc() {
+    struct InitCase {
+        name: &'static str,
+        tla: &'static str,
+        cfg: &'static str,
+        exit: i32,
+        kind: &'static str,
+        totals: (u64, u64, u64, u64),
+        safety_only: bool,
+        /// The initial state TLC's replay of Init finds failing Inv after a temporal atom's
+        /// error, which it prints as the counterexample
+        inv_at: Option<i64>,
+    }
+
+    let cases = [
+        InitCase {
+            name: "LiveInitAtomBare",
+            tla: r#"---- MODULE LiveInitAtomBare ----
+EXTENDS Integers
+VARIABLE x
+Init == x \in 0..4
+Next == UNCHANGED x
+Bad == x # 2 \/ x \div (x - 2) = 1
+Prop == <> Bad
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            exit: 255,
+            kind: "temporal_evaluation",
+            totals: (5, 5, 5, 1),
+            safety_only: false,
+            inv_at: None,
+        },
+        InitCase {
+            name: "LiveInitAtomAndFirstCount",
+            tla: r#"---- MODULE LiveInitAtomAndFirstCount ----
+EXTENDS Integers
+VARIABLE x
+Init == x \in 0..4
+Next == UNCHANGED x
+Bad == x # 2 \/ x \div (x - 2) = 1
+Prop == <> Bad
+Inv == x < 4
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n",
+            exit: 255,
+            kind: "temporal_evaluation",
+            totals: (5, 5, 5, 1),
+            safety_only: false,
+            inv_at: Some(4),
+        },
+        InitCase {
+            name: "LiveFuzz09",
+            tla: r#"---- MODULE LiveFuzz09 ----
+EXTENDS Integers
+VARIABLE x
+Init == x \in {0, 2}
+Advance == x < 3 /\ x' = x + 1
+Next == IF x = 0 THEN x' \in {1, 2, 3} ELSE UNCHANGED x
+Spec == Init /\ [][Next]_x /\ WF_x(Advance)
+Inv == x # 2
+Prop == <>((<>([]((x = 0))) /\ <>(<>((x # 0 \/ x \div x = 1)))))
+====
+"#,
+            cfg: "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n",
+            exit: 255,
+            kind: "temporal_evaluation",
+            totals: (2, 2, 2, 1),
+            safety_only: false,
+            inv_at: Some(2),
+        },
+        InitCase {
+            name: "LiveInitAtomInvAt3",
+            tla: r#"---- MODULE LiveInitAtomInvAt3 ----
+EXTENDS Integers
+VARIABLE x
+Init == x \in 0..4
+Next == UNCHANGED x
+Bad == x # 2 \/ x \div (x - 2) = 1
+Prop == <> Bad
+Inv == x < 3
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n",
+            exit: 255,
+            kind: "temporal_evaluation",
+            totals: (4, 4, 4, 1),
+            safety_only: false,
+            inv_at: Some(3),
+        },
+        InitCase {
+            name: "LiveInitAtomNestedErr",
+            tla: r#"---- MODULE LiveInitAtomNestedErr ----
+EXTENDS Integers
+VARIABLE x
+Init == x \in 0..4
+Next == UNCHANGED x
+Bad == (x # 2 \/ x \div (x - 2) = 1) /\ (x # 3 \/ x \div (x - 3) = 1)
+Prop == <> Bad
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            exit: 75,
+            kind: "property_evaluation",
+            totals: (4, 4, 4, 1),
+            safety_only: false,
+            inv_at: None,
+        },
+        InitCase {
+            name: "InitialConjOrderRev",
+            tla: r#"---- MODULE InitialConjOrderRev ----
+EXTENDS Integers
+VARIABLE x
+Init == (x = 0) \/ (x = 1)
+Next == x' = x
+Bad == x \div x = 1
+Prop == Bad /\ (x = 1)
+Inv == x # 1
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n",
+            exit: 75,
+            kind: "property_evaluation",
+            totals: (1, 1, 1, 1),
+            safety_only: false,
+            inv_at: None,
+        },
+        InitCase {
+            name: "LiveTautologyError",
+            tla: r#"---- MODULE LiveTautologyError ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Bad == x \div x = 1
+Prop == [] (Bad \/ ~Bad)
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            exit: 75,
+            kind: "evaluation",
+            totals: (1, 1, 1, 1),
+            safety_only: true,
+            inv_at: None,
+        },
+        InitCase {
+            name: "InitInvErrSecond",
+            tla: r#"---- MODULE InitInvErrSecond ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1 \/ x = 0 \/ x = 2
+Next == UNCHANGED x
+Inv == x \div x = 1
+====
+"#,
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            exit: 75,
+            kind: "evaluation",
+            totals: (2, 2, 2, 1),
+            safety_only: true,
+            inv_at: None,
+        },
+    ];
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let live_modes: &[&[&str]] = &[
+        &[],
+        &["--no-trace"],
+        &["--spill", spill, "--spill-ram", "0"],
+        &["--spill", spill, "--spill-ram", "0", "--no-trace"],
+    ];
+    let safety_modes: &[&[&str]] = &[
+        &[],
+        &["--no-trace"],
+        &["--compact", "64"],
+        &["--compact", "64", "--no-trace"],
+        &["--compact", "64", "--spill", spill, "--spill-ram", "0"],
+        &[
+            "--compact",
+            "64",
+            "--spill",
+            spill,
+            "--spill-ram",
+            "0",
+            "--no-trace",
+        ],
+    ];
+    for b in BACKENDS {
+        for c in &cases {
+            let (spec, conf) = write_spec(dir.path(), c.name, c.tla, c.cfg);
+            let modes = if c.safety_only {
+                safety_modes
+            } else {
+                live_modes
+            };
+            for extra in modes {
+                let _ = std::fs::remove_dir_all(spill);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&conf),
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(*extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{} {b} {extra:?}: {v}", c.name);
+                assert_eq!(out.status.code(), Some(c.exit), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert_eq!(v["error"]["kind"], c.kind, "{at}");
+                match c.inv_at {
+                    Some(x) if !extra.contains(&"--no-trace") => {
+                        assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                        let xs: Vec<_> = v["trace"]
+                            .as_array()
+                            .unwrap_or_else(|| panic!("a trace: {at}"))
+                            .iter()
+                            .map(|s| s["vars"]["x"].clone())
+                            .collect();
+                        assert_eq!(xs, [serde_json::json!(x)], "{at}");
+                    }
+                    _ if !c.safety_only || extra.contains(&"--no-trace") => {
+                        assert!(v["trace"].is_null(), "expected empty trace: {at}");
+                    }
+                    _ => {}
+                }
+                let s = &v["runner"]["stopped_bfs"];
+                let got = ["generated", "distinct", "queue", "depth"]
+                    .map(|k| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {at}")));
+                assert_eq!(got, <[u64; 4]>::from(c.totals), "{at}");
+            }
+        }
+    }
+    // `warpspec tlc` prints TLC's (1, 1, 1, 1) closing totals and no behavior trace on
+    // initial-state property evaluation errors, on both CPU backends
+    for b in BACKENDS {
+        for c in cases
+            .iter()
+            .filter(|c| matches!(c.name, "InitialConjOrderRev" | "LiveTautologyError"))
+        {
+            let (spec, conf) = write_spec(dir.path(), c.name, c.tla, c.cfg);
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .args(["tlc", "-workers", "1", "-config", arg(&conf), arg(&spec)])
+                .env("WARPSPEC_GEN", crate::harness::generator())
+                .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
+                .env("WARPSPEC_CPU_BACKEND", b)
+                .env("WARPSPEC_NO_GPU", "1")
+                .output()
+                .expect("run warpspec tlc");
+            let text = crate::harness::stdout(&out);
+            assert_eq!(out.status.code(), Some(75), "{} {b}: {text}", c.name);
+            assert!(
+                text.contains(
+                    "1 states generated, 1 distinct states found, 1 states left on queue."
+                ),
+                "{} {b}: {text}",
+                c.name
+            );
+            assert!(
+                text.contains("The depth of the complete state graph search is 1."),
+                "{} {b}: {text}",
+                c.name
+            );
+            assert!(!text.contains("State 1:"), "{} {b}: {text}", c.name);
+        }
+    }
+}
+
+/// A spec whose temporal PROPERTY `P` raises in a state atom, and TLC's answer
+struct AtomRaise {
+    name: &'static str,
+    next: &'static str,
+    prop: &'static str,
+    exit: i32,
+    /// TLC's generated, distinct, queue and depth totals
+    totals: [u64; 4],
+    /// The x of each state of TLC's behavior
+    xs: &'static [i64],
+}
+
+/// A temporal PROPERTY whose state atom calls `Assert`, false on x = 0 (`TemporalAssert`) or
+/// x = 2 (`TemporalAssert2`), and one whose atom applies a sequence outside its domain
+/// (`EvalTemporalAtom`)
+const ATOM_RAISES: [AtomRaise; 3] = [
+    AtomRaise {
+        name: "TemporalAssert",
+        next: "x' = 1",
+        prop: r#"<>Assert(x = 0, "temporal failure")"#,
+        exit: 14,
+        totals: [2, 2, 1, 2],
+        xs: &[0],
+    },
+    AtomRaise {
+        name: "TemporalAssert2",
+        next: "x' = (x + 1) % 3",
+        prop: r#"<>Assert(x # 2, "temporal failure")"#,
+        exit: 14,
+        totals: [3, 3, 1, 3],
+        xs: &[0, 1],
+    },
+    AtomRaise {
+        name: "EvalTemporalAtom",
+        next: "x' = 1",
+        prop: "<>(<<7>>[x + 1] = 0)",
+        exit: 255,
+        totals: [2, 2, 1, 2],
+        xs: &[0],
+    },
+];
+
+/// TLC stops on a false `Assert` in a liveness atom as it adds the state to the liveness
+/// graph with its assertion failure (exit 14, message 2132) and the behavior to the state it
+/// was expanding, and on any other error in the atom with its general error (exit 255) and the
+/// same behavior. warpspec once reported both as its general error with no trace. TLC's
+/// exit, (generated, distinct, queue, depth) and trace with one worker, in memory and spilled,
+/// with and without a trace, and as `warpspec tlc -tool`
+#[test]
+fn a_raising_liveness_atom_stops_with_tlcs_error_and_trace() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let modes: &[&[&str]] = &[
+        &[],
+        &["--no-trace"],
+        &["--spill", spill, "--spill-ram", "0"],
+    ];
+    for b in BACKENDS {
+        for AtomRaise {
+            name,
+            next,
+            prop,
+            exit,
+            totals,
+            xs,
+        } in ATOM_RAISES
+        {
+            let tla = format!(
+                "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\n\
+                 Next == {next}\nP == {prop}\n====\n"
+            );
+            let (spec, conf) =
+                write_spec(dir.path(), name, &tla, "INIT Init\nNEXT Next\nPROPERTY P\n");
+            for extra in modes {
+                let _ = std::fs::remove_dir_all(spill);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&conf),
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(*extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{name} {b} {extra:?}: {v}");
+                assert_eq!(out.status.code(), Some(exit), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                let kind = if exit == 14 {
+                    "liveness_assert"
+                } else {
+                    "liveness_evaluation"
+                };
+                assert_eq!(v["error"]["kind"], kind, "{at}");
+                assert_eq!(v["error"]["atom"], "P: state predicate 0", "{at}");
+                let s = &v["runner"]["stopped_bfs"];
+                let got = ["generated", "distinct", "queue", "depth"]
+                    .map(|k| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {at}")));
+                assert_eq!(got, totals, "{at}");
+                if extra.contains(&"--no-trace") {
+                    assert!(v["trace"].is_null(), "{at}");
+                } else {
+                    let trace: Vec<i64> = v["trace"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("a trace: {at}"))
+                        .iter()
+                        .map(|s| s["vars"]["x"].as_i64().expect("x"))
+                        .collect();
+                    assert_eq!(trace, xs, "{at}");
+                }
+            }
+            if exit != 14 {
+                continue;
+            }
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .args(["tlc", "-tool", "-workers", "1", name])
+                .env("WARPSPEC_GEN", crate::harness::generator())
+                .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
+                .env("WARPSPEC_CPU_BACKEND", b)
+                .env("WARPSPEC_NO_GPU", "1")
+                .current_dir(dir.path())
+                .output()
+                .expect("run warpspec tlc -tool");
+            let text = crate::harness::stdout(&out);
+            let at = format!("{name} tlc -tool {b}: {text}");
+            assert_eq!(out.status.code(), Some(14), "{at}");
+            assert!(
+                text.contains(
+                    "@!@!@STARTMSG 2132:1 @!@!@\nThe first argument of Assert evaluated to FALSE."
+                ),
+                "{at}"
+            );
+            assert!(text.contains("1: <Initial predicate>\nx = 0\n"), "{at}");
+            let [generated, distinct, queue, depth] = totals;
+            assert!(
+                text.contains(&format!(
+                    "{generated} states generated, {distinct} distinct states found, {queue} states left on queue."
+                )),
+                "{at}"
+            );
+            assert!(
+                text.contains(&format!(
+                    "The depth of the complete state graph search is {depth}."
+                )),
+                "{at}"
+            );
+        }
+    }
+}
+
+/// One TLC-confirmed run of a shared-predicate spec
+#[derive(Clone, Copy)]
+struct SharedCase {
+    name: &'static str,
+    text: &'static str,
+    /// The cfg's PROPERTIES
+    props: &'static str,
+    exit: i32,
+    /// TLC's (generated, distinct, queue)
+    totals: [u64; 3],
+    /// x in each state of TLC's trace
+    trace: &'static [i64],
+    /// The property whose copy of the predicate TLC's error points at
+    owner: &'static str,
+}
+
+/// Two PROPERTIES share the state predicate `Q`, whose evaluation fails on the state named;
+/// the first property's `<>P` holds on the initial state, so its tableau never evaluates its
+/// copy of `Q`
+const SHARED: &str = r#"---- MODULE SharedError ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+P == x = 0
+Q == 1 \div x = 0
+R == Assert(x # 0, "bad")
+First == <>P \/ <>Q
+Second == []<>Q
+Combined == First /\ Second
+Eventually == <>Q
+Leads == P ~> Q
+Asserted == <>P \/ <>R
+AlwaysAsserted == []<>R
+====
+"#;
+
+/// `Q` fails only on the successor x = 1, which `P ~> Q`'s tableau reaches first
+const SHARED_SUCCESSOR: &str = r"---- MODULE PropOrder5 ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+P == x = 2
+Q == 1 \div (1 - x) = 0
+Prop == []<>Q
+PropB == P ~> Q
+====
+";
+
+/// A state predicate two liveness atoms share carries its evaluation's checks into each atom
+/// that reads it, so a tableau that skips the first copy still stops at the second with TLC's
+/// error, never passing on the value a failed check leaves. TLC 2.19's exit, (generated,
+/// distinct, queue) and trace with one worker, in memory and spilled, where warpspec once
+/// passed (exit 0) or, for `PropOrder5`, stopped a state late (3 generated, trace 0, 1)
+#[test]
+fn a_shared_predicate_keeps_its_checks_in_every_atom() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let cases = [
+        SharedCase {
+            name: "SharedError",
+            text: SHARED,
+            props: "First Second",
+            exit: 255,
+            totals: [2, 1, 0],
+            trace: &[0],
+            owner: "Second",
+        },
+        SharedCase {
+            name: "SharedError",
+            text: SHARED,
+            props: "Combined",
+            exit: 255,
+            totals: [2, 1, 0],
+            trace: &[0],
+            owner: "Combined",
+        },
+        SharedCase {
+            name: "SharedError",
+            text: SHARED,
+            props: "First Eventually",
+            exit: 255,
+            totals: [1, 1, 1],
+            trace: &[],
+            owner: "Eventually",
+        },
+        SharedCase {
+            name: "SharedError",
+            text: SHARED,
+            props: "First Leads",
+            exit: 255,
+            totals: [1, 1, 1],
+            trace: &[],
+            owner: "Leads",
+        },
+        SharedCase {
+            name: "SharedError",
+            text: SHARED,
+            props: "Asserted AlwaysAsserted",
+            exit: 14,
+            totals: [2, 1, 0],
+            trace: &[0],
+            owner: "AlwaysAsserted",
+        },
+        SharedCase {
+            name: "PropOrder5",
+            text: SHARED_SUCCESSOR,
+            props: "Prop PropB",
+            exit: 255,
+            totals: [2, 2, 1],
+            trace: &[0],
+            owner: "PropB",
+        },
+        SharedCase {
+            name: "PropOrder5",
+            text: SHARED_SUCCESSOR,
+            props: "PropB Prop",
+            exit: 255,
+            totals: [2, 2, 1],
+            trace: &[0],
+            owner: "PropB",
+        },
+    ];
+    for b in BACKENDS {
+        for SharedCase {
+            name,
+            text,
+            props,
+            exit,
+            totals,
+            trace,
+            owner,
+        } in cases
+        {
+            let cfg = format!("INIT Init\nNEXT Next\nPROPERTIES {props}\n");
+            let (spec, conf) = write_spec(dir.path(), name, text, &cfg);
+            for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+                let _ = std::fs::remove_dir_all(spill);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&conf),
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{name} {props} {b} {extra:?}: {v}");
+                assert_eq!(out.status.code(), Some(exit), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert!(v["violation"].is_null(), "{at}");
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains(&format!("{owner}: state predicate"))),
+                    "{at}"
+                );
+                let s = &v["runner"]["stopped_bfs"];
+                let got = ["generated", "distinct", "queue"]
+                    .map(|k| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {at}")));
+                assert_eq!(got, totals, "{at}");
+                let xs: Vec<i64> = v["trace"]
+                    .as_array()
+                    .map(|t| {
+                        t.iter()
+                            .map(|st| st["vars"]["x"].as_i64().unwrap())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                assert_eq!(xs, trace, "{at}");
+            }
+        }
+    }
+}

@@ -862,11 +862,11 @@ fn check_simulate_preserves_explicit_seed_provenance() {
     }
 }
 
-/// Simulation refuses when both a kept initial state and a CONSTRAINT-pruned initial state fail
-/// an invariant because their relative order in Init is unknown (TLC 2026.11.28 checks `x = 0`
-/// first and reports `IA`)
+/// When both a kept initial state and a CONSTRAINT-pruned one fail an invariant, simulation
+/// stops at the one Init generates first (`init_at`), as TLC 2026.11.28 checks `x = 0` first
+/// and reports `IA` on it
 #[test]
-fn simulation_refuses_ambiguous_kept_and_pruned_init_order() {
+fn simulation_stops_at_the_first_failing_initial_state_kept_or_pruned() {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     let tla = d.join("ReviewSimInit.tla");
@@ -907,22 +907,21 @@ IB == x # 1
             arg(&cfg),
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "check {b}: {v}");
-        assert_eq!(v["result"], "stopped", "check {b}: {v}");
-        assert!(
-            v.to_string().contains(
-                "both a kept initial state and one the CONSTRAINT prunes fail an invariant"
-            ),
+        assert_eq!(out.status.code(), Some(12), "check {b}: {v}");
+        assert_eq!(v["violation"]["property"], "IA", "check {b}: {v}");
+        assert_eq!(
+            v["trace"].as_array().map(Vec::len),
+            Some(1),
             "check {b}: {v}"
         );
+        assert_eq!(v["trace"][0]["vars"]["x"], 0, "check {b}: {v}");
+        assert_eq!(v["trace"][0]["pruned"], true, "check {b}: {v}");
 
         let (code, text) =
             crate::support::tlc(d, b, &["-simulate", "num=1", "-seed", "1", "ReviewSimInit"]);
-        assert_eq!(code, Some(1), "tlc {b}: {text}");
+        assert_eq!(code, Some(12), "tlc {b}: {text}");
         assert!(
-            text.contains(
-                "both a kept initial state and one the CONSTRAINT prunes fail an invariant"
-            ) && !text.contains("Invariant IB is violated"),
+            text.contains("Invariant IA is violated") && !text.contains("Invariant IB is violated"),
             "tlc {b}: {text}"
         );
     }

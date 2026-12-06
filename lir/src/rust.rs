@@ -93,9 +93,28 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
             .items
             .iter()
             .any(|i| matches!(i, Item::Fn(f) if f.sig.ident == "canon")),
+        // a generator that predates VIEW support writes neither flag, and lowers no VIEW model
+        view: m.consts.contains_key("VIEW") && m.int_const("VIEW")? != 0,
+        view_init_error: m.consts.contains_key("INIT_ERROR") && m.int_const("INIT_ERROR")? != 0,
         pruned_checks: m.pruned_checks,
         pruned_lowered: keep_pruned,
         init_pruned: m.init_pruned.clone(),
+        // the places of the pruned entries go with their codes, which a lowering that leaves
+        // the checks out drops
+        init_at: {
+            let kept = m.init.len() / usize::try_from(m.words.max(1)).unwrap_or(1);
+            let n = kept + m.init_pruned.len();
+            if m.init_at.is_empty() {
+                Vec::new()
+            } else if m.init_at.len() < n {
+                return Err(format!(
+                    "INIT_AT has {} places for {n} entries",
+                    m.init_at.len()
+                ));
+            } else {
+                m.init_at[..n].to_vec()
+            }
+        },
         pruned_property: if keep_pruned && m.consts.contains_key("PRUNED_PROPERTY") {
             u32_of("PRUNED_PROPERTY")?
         } else {
@@ -109,6 +128,7 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         // the generator writes `rt_start` only in a model that calls the checker's runtime
         runtime: m.fns.contains_key("rt_start"),
         one_worker: m.consts.contains_key("RT_ONE_WORKER") && m.int_const("RT_ONE_WORKER")? != 0,
+        prints: m.consts.contains_key("RT_PRINTS") && m.int_const("RT_PRINTS")? != 0,
         optimized: false,
         init_error: m.init_error.clone(),
     };
@@ -312,7 +332,8 @@ struct LiveCode {
     state_atoms: u64,
     step_atoms: u64,
     /// `state` and `step`, renamed `live_state` and `live_step`, with `out` given its length,
-    /// and `step_fault`, renamed `live_step_fault`, where the model has it
+    /// `step_fault`, renamed `live_step_fault`, `init`, renamed `live_init` with `out` given its
+    /// length, and `atom_fault`, renamed `live_atom_fault`, where the model has them
     fns: Vec<(ItemFn, Sig)>,
     tables: BTreeMap<String, Table>,
 }
@@ -345,6 +366,7 @@ impl LiveCode {
             ("init", "INIT"),
             ("action", "ACTION"),
             ("checks", "CHECKS"),
+            ("solutions", "SOLUTIONS"),
         ] {
             tables.insert(
                 key.to_string(),
@@ -387,6 +409,41 @@ impl LiveCode {
         }) {
             let mut f = (*f).clone();
             f.sig.ident = syn::Ident::new("live_step_fault", f.sig.ident.span());
+            let sig = m.sig(&f)?;
+            fns.push((f, sig));
+        }
+        // the PROPERTIES' initial predicates alone, which the CPU's replay of Init after an
+        // error in an initial state's tableau checks and a model generated before it lacks
+        if let Some(f) = items.iter().find_map(|it| match it {
+            Item::Fn(f) if f.sig.ident == "init" => Some(f),
+            _ => None,
+        }) {
+            let mut f = (*f).clone();
+            f.sig.ident = syn::Ident::new("live_init", f.sig.ident.span());
+            let out = f
+                .sig
+                .inputs
+                .iter_mut()
+                .find_map(|a| match a {
+                    FnArg::Typed(pt) if matches!(&*pt.pat, Pat::Ident(i) if i.ident == "out") => {
+                        Some(pt)
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| "live::init has no out parameter".to_string())?;
+            *out.ty = syn::parse_str::<Type>(&format!("&mut [u64; {}]", words(state_atoms)))
+                .map_err(|e| e.to_string())?;
+            let sig = m.sig(&f)?;
+            fns.push((f, sig));
+        }
+        // one atom's checks told apart, which a run reads once an atom raised an error and a
+        // model generated before it lacks
+        if let Some(f) = items.iter().find_map(|it| match it {
+            Item::Fn(f) if f.sig.ident == "atom_fault" => Some(f),
+            _ => None,
+        }) {
+            let mut f = (*f).clone();
+            f.sig.ident = syn::Ident::new("live_atom_fault", f.sig.ident.span());
             let sig = m.sig(&f)?;
             fns.push((f, sig));
         }
@@ -551,6 +608,8 @@ struct ModuleCx {
     keep_pruned: bool,
     /// `INIT_PRUNED`'s codes, when the lowering keeps the checks
     init_pruned: Vec<u32>,
+    /// `INIT_AT`: the places in Init's order of `INIT`'s states, then of `INIT_PRUNED`'s
+    init_at: Vec<u32>,
     /// The `trace` module's items, when the lowering keeps the checks
     trace_items: Option<Vec<Item>>,
     /// Set while the trace module's decoders lower: their visitor `v` is dropped like
@@ -952,6 +1011,20 @@ impl ModuleCx {
                     _ => return Err("INIT is not an array".into()),
                 }
                 self.init.extend(init);
+                return Ok(());
+            }
+            "INIT_AT" => {
+                let SynExpr::Reference(r) = &*c.expr else {
+                    return Err("INIT_AT is not a slice".into());
+                };
+                let SynExpr::Array(a) = &*r.expr else {
+                    return Err("INIT_AT is not a slice".into());
+                };
+                for e in &a.elems {
+                    let v = self.eval(e, &T::Int(Int::U32))?;
+                    self.init_at
+                        .push(u32::try_from(v).map_err(|_| "an INIT_AT place out of range")?);
+                }
                 return Ok(());
             }
             "INIT_EVAL_ERROR" => {

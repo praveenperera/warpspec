@@ -63,5 +63,5 @@ Picked == [r |-> [z |-> x, a |-> 0]].r
 
 FunOfRecs == [i \in {"k"} |-> [z |-> x, a |-> 0]]
 
-LaterRefused == IF x = 0 THEN [a |-> x] ELSE [a |-> TLCGet("level")]
+LaterRefused == IF x = 0 THEN [a |-> x] ELSE [a |-> TLCGet("distinct")]
 ====

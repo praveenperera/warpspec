@@ -257,11 +257,11 @@ fn gen_models_writes_every_model_and_drops_notes() {
     assert_eq!(fs::read_dir(&out).unwrap().count(), GEN_MODELS.len());
     assert_eq!(
         fs::read_to_string(out.join("ewd998_n4.rs")).unwrap(),
-        "// EWD998.tla EWD998_N4_safety.cfg --int-bits 6\n"
+        "// EWD998.tla EWD998_N4_safety.cfg --inline --int-bits 6\n"
     );
     assert_eq!(
         fs::read_to_string(out.join("voting.rs")).unwrap(),
-        "// MCVoting.tla MCVoting.cfg --skip-liveness\n"
+        "// MCVoting.tla MCVoting.cfg --inline --skip-liveness\n"
     );
     let stdout = text(&o.stdout);
     assert!(!stdout.contains("note:"));

@@ -48,7 +48,7 @@ The repository is also a GitHub Action that installs the release binaries, check
 | CPU | Nothing else. The Cranelift JIT compiles the model in-process, liveness included |
 | Apple silicon GPU | macOS 15 or later. No Rust toolchain or Xcode |
 | NVIDIA GPU | The NVIDIA driver. Older GPUs and models the PTX emitter refuses use NVRTC, which `warpspec install-nvrtc` downloads |
-| `--cpu-backend rustc`, or a model the JIT cannot run (a `VIEW`, a state wider than 64 words) | A stable Rust toolchain from [rustup.rs](https://rustup.rs), plus the Visual Studio C++ build tools on Windows |
+| `--cpu-backend rustc`, or a model the JIT cannot run (liveness `PROPERTIES` under a `VIEW`, a state wider than 512 words) | A stable Rust toolchain from [rustup.rs](https://rustup.rs), plus the Visual Studio C++ build tools on Windows |
 
 `warpspec doctor` reports what this machine has and prints a hint for each problem it finds.
 
@@ -111,7 +111,7 @@ Of the 191 exhaustive-search models in [tlaplus/Examples](https://github.com/tla
 
 - Each variable needs a finite type, from a `TypeOK`-style invariant or inferred from `Init` and `Next`. A value outside it stops the run instead of being checked wrongly.
 - Unsupported constructs stop at generation with the construct named.
-- The GPU runs breadth-first search and `--simulate`. `--continue`, `--dfid`, `--checkpoint`, `--coverage`, `VIEW` and TLC's runtime operators run on the CPU, and some liveness models fall back to it.
+- The GPU runs breadth-first search and `--simulate`. `--continue`, `--dfid`, `--checkpoint`, `--coverage`, liveness under a `VIEW` and TLC's runtime operators run on the CPU, and some liveness models fall back to it.
 - TLC's state counters while states are explored, such as `TLCGet("distinct")`, are refused.
 
 More in [docs/](docs): [cli.md](docs/cli.md), [architecture.md](docs/architecture.md), [benchmarks.md](docs/benchmarks.md), [syntax.md](docs/syntax.md), [pcal.md](docs/pcal.md), [conform.md](docs/conform.md) and [github-action.md](docs/github-action.md).

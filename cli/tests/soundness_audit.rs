@@ -26,6 +26,20 @@ mod maps;
 #[path = "soundness_audit/after_run.rs"]
 mod after_run;
 
+#[path = "soundness_audit/first_failure.rs"]
+mod first_failure;
+
+#[path = "soundness_audit/assigned.rs"]
+mod assigned;
+
+#[path = "soundness_audit/startup_checks.rs"]
+mod startup_checks;
+
+#[path = "soundness_audit/liveness_atoms.rs"]
+mod liveness_atoms;
+
+#[path = "soundness_audit/init_effects.rs"]
+mod init_effects;
 #[path = "soundness_audit/same_level.rs"]
 mod same_level;
 
@@ -43,6 +57,57 @@ mod sim_order;
 
 #[path = "soundness_audit/view.rs"]
 mod view;
+
+#[path = "soundness_audit/stop_counts.rs"]
+mod stop_counts;
+
+#[path = "soundness_audit/property_setup.rs"]
+mod property_setup;
+
+#[path = "soundness_audit/startup.rs"]
+mod startup;
+
+#[path = "soundness_audit/instance_refs.rs"]
+mod instance_refs;
+
+#[path = "soundness_audit/fingerprint.rs"]
+mod fingerprint;
+
+#[path = "soundness_audit/membership_eval.rs"]
+mod membership_eval;
+
+#[path = "soundness_audit/config_props.rs"]
+mod config_props;
+
+#[path = "soundness_audit/empty_forms.rs"]
+mod empty_forms;
+
+#[path = "soundness_audit/membership.rs"]
+mod membership;
+
+#[path = "soundness_audit/lazy_apply.rs"]
+mod lazy_apply;
+
+#[path = "soundness_audit/stored_sets.rs"]
+mod stored_sets;
+
+#[path = "soundness_audit/print_order.rs"]
+mod print_order;
+
+#[path = "soundness_audit/symmetry_storage.rs"]
+mod symmetry_storage;
+
+#[path = "soundness_audit/continue_invariants.rs"]
+mod continue_invariants;
+
+#[path = "soundness_audit/init_order.rs"]
+mod init_order;
+
+#[path = "soundness_audit/full_table.rs"]
+mod full_table;
+
+#[path = "soundness_audit/union_staging.rs"]
+mod union_staging;
 
 #[path = "soundness_audit/view_liveness.rs"]
 mod view_liveness;
@@ -64,3 +129,21 @@ mod possible_dump;
 
 #[path = "soundness_audit/trace_rebuild.rs"]
 mod trace_rebuild;
+
+#[path = "soundness_audit/composition.rs"]
+mod composition;
+
+#[path = "soundness_audit/property_names.rs"]
+mod property_names;
+
+#[path = "soundness_audit/table_growth_order.rs"]
+mod table_growth_order;
+
+#[path = "soundness_audit/effect_order.rs"]
+mod effect_order;
+
+#[path = "soundness_audit/init_tlc_order.rs"]
+mod init_tlc_order;
+
+#[path = "soundness_audit/emitted_stop.rs"]
+mod emitted_stop;

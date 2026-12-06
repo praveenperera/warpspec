@@ -197,9 +197,6 @@ impl<St: Copy> Expansion<St> {
 }
 
 impl<St: Copy> GenSink<St> for Expansion<St> {
-    // kept, pruned, and overflow events must stay in Next's exact emission order so the walk
-    // stops on the first failing successor as TLC's simulator does
-    const PLACED: bool = true;
 
     fn generated(&mut self) {
         self.generated += 1;
@@ -730,29 +727,26 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         })
     };
 
-    // TLC checks initial states in order before it walks from any, so the first failing one
-    // stops the run whatever the seed, the CONSTRAINT's pruned ones included; TLC's simulator
-    // leaves initial-state PROPERTY predicates unchecked. The model stores kept and pruned
-    // initial states separately, so when both have a failing invariant their order is unknown
+    // TLC checks every initial state in Init's order before it walks from any, so a failing
+    // one stops the run whatever the seed, the CONSTRAINT's pruned ones and each state of a
+    // SYMMETRY or VIEW class included; TLC's simulator leaves initial-state PROPERTY
+    // predicates unchecked
     crate::rt::set_thread_level(Some(0));
-    let kept_bad = P::init().iter().find_map(|s| {
-        let c = P::invariants_hold(s);
-        (c != 0).then(|| (c, vec![*s], End::Kept))
-    });
-    let pruned_bad = P::meta().init_pruned.iter().enumerate().find_map(|(j, &p)| match PrunedFail::parse::<P>(p) {
-        PrunedFail::Invariant(c) => Some((c, Vec::new(), End::PrunedInit(j))),
-        PrunedFail::Property { .. } | PrunedFail::Truncated => None,
-    });
-    let bad = match (kept_bad, pruned_bad) {
-        (Some(_), Some(_)) => {
-            bail!("both a kept initial state and one the CONSTRAINT prunes fail an invariant, and which of them TLC checks first is not known");
-        }
-        (Some(b), None) | (None, Some(b)) => Some(b),
-        (None, None) => None,
+    let item_end = |item: crate::init_order::Item| match item {
+        crate::init_order::Item::Kept(i) => (vec![P::init()[i]], End::Kept),
+        crate::init_order::Item::Pruned(j) => (Vec::new(), End::PrunedInit(j)),
     };
-    if let Some((code, states, end)) = bad {
-        let f = Failure { trace_id: 0, fault: Fault::Safety { err: ERR_INVARIANT, code }, states, end, regs: Vec::new() };
-        return finish::<P>(f, traced, summary(&Tally::default(), None));
+    // TLC's simulator scans every initial state's invariants first, its effects running
+    if let Some(stop) = crate::init_order::check_safety::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Every) {
+        let (states, end) = item_end(stop.item);
+        let f = Failure {
+            trace_id: 0,
+            fault: Fault::Safety { err: stop.fail.err, code: stop.fail.inv },
+            states,
+            end,
+            regs: Vec::new(),
+        };
+        return finish::<P>(f, true, traced, summary(&Tally::default(), None));
     }
 
     // TLC stops on an Init no state satisfies, and a pass over no behavior would claim too much
@@ -768,7 +762,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         (tally, None) => Ok(summary(&tally, None)),
         (tally, Some(f)) => {
             let s = summary(&tally, Some(f.trace_id));
-            finish::<P>(f, traced, s)
+            finish::<P>(f, false, traced, s)
         }
     }
 }
@@ -787,7 +781,7 @@ fn failure_path<P: Spec>(target: Target, states: Vec<P::St>, end: End, regs: &[B
 /// or an overflow, as the search stops; for a PROPERTY, the summary with the liveness pass's
 /// `status`, `kind` and `property`, and, when `traced`, the counterexample, printed to stderr
 /// as TLC prints it and put in the summary as the liveness pass puts it
-fn finish<P: Spec>(f: Failure<P::St>, traced: bool, mut summary: Value) -> Result<Value> {
+fn finish<P: Spec>(f: Failure<P::St>, initial: bool, traced: bool, mut summary: Value) -> Result<Value> {
     let live = &P::meta().live;
     // a fault replayed from the last state reads the registers its expansion started with, not
     // what that expansion or a later walk wrote
@@ -795,7 +789,7 @@ fn finish<P: Spec>(f: Failure<P::St>, traced: bool, mut summary: Value) -> Resul
         crate::rt::restore(r);
     }
     match f.fault {
-        Fault::Safety { err, code } => Err(stopped::<P>(err, code, f.states, f.end, &f.regs, traced, summary)),
+        Fault::Safety { err, code } => Err(stopped::<P>(crate::init_order::Safety { err, inv: code }, initial, f.states, f.end, &f.regs, traced, summary)),
         Fault::Atom(e) => Err(e),
         Fault::Draw(d) => Err(d.error()),
         Fault::Property(kind, k) => {
@@ -869,7 +863,8 @@ fn finish<P: Spec>(f: Failure<P::St>, traced: bool, mut summary: Value) -> Resul
 /// The error a behavior that failed with error bits `err` and invariant code `code` stops the
 /// run with: its counterexample when `traced`, through `states` to `end`, and the run's
 /// summary. An overflow's ends at the state whose successor overflowed
-fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, end: End, regs: &[BTreeMap<i64, i64>], traced: bool, summary: Value) -> Report {
+fn stopped<P: Spec>(safety: crate::init_order::Safety, initial: bool, states: Vec<P::St>, end: End, regs: &[BTreeMap<i64, i64>], traced: bool, summary: Value) -> Report {
+    let (err, code) = (safety.err, safety.inv);
     // a behavior fails one way at its last step: a deadlock, or an invariant before an
     // overflow, as a level ranks them
     let cause = match Cause::of::<P>(err, code) {
@@ -898,8 +893,9 @@ fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, end: End, regs: &[B
         None => None,
     };
 
-    // TLC's simulator stops on an initial state's error with a code of its own, 255
-    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), initial: false, rebuild: None })
+    // TLC's simulator stops on an initial state's invariant error with exit 255; marking
+    // `initial` lets the CLI tell an initial-state error apart even under `--no-trace`
+    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), initial, rebuild: None, init_item: None, cutoff: None })
 }
 
 // the tests run compiled-in generated models, which a sweep build leaves out

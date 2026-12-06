@@ -104,24 +104,18 @@ fn a_family_copy_cut_before_a_later_error_widens_for_the_cut() {
     }
 }
 
-/// Asserts that a check widened first for the cut `action` made and then stopped on the
-/// error no layout settles beside Safe, which TLC fails first: the search cannot tell that
-/// order, so it reports neither Safe nor its trace
+/// Asserts that a check widened first for the cut `action` made and then reported Safe on
+/// the pruned 13-element successor, which TLC hits before the later division by zero
 fn stops_after_the_cut(out: &Output, v: &Value, action: &str, backend: &str) {
-    assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
-    assert_eq!(v["error"]["kind"], "encoding_overflow", "{backend}: {v}");
-    assert_eq!(v["error"]["cause"]["kind"], "same_level", "{backend}: {v}");
-    assert_eq!(v["violation"], Value::Null, "{backend}: {v}");
-    assert_eq!(v["trace"], Value::Null, "{backend}: {v}");
+    assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+    assert_eq!(v["violation"]["property"], "Safe", "{backend}: {v}");
+    assert_eq!(lens_of(v, "s"), [Some(12), Some(13)], "{backend}: {v}");
+    assert_eq!(v["trace"][1]["action"], action, "{backend}: {v}");
+    assert_eq!(v["trace"][1]["pruned"], true, "{backend}: {v}");
     let step = &v["auto_widen"]["steps"][0];
     assert_eq!(step["cause"]["kind"], "cut", "{backend}: {v}");
     assert_eq!(step["action"], action, "{backend}: {v}");
-    assert!(
-        v["auto_widen"]["refused"]
-            .as_str()
-            .is_some_and(|r| r.contains("already")),
-        "{backend}: {v}"
-    );
+    assert_eq!(v["auto_widen"]["refused"], Value::Null, "{backend}: {v}");
 }
 
 #[test]

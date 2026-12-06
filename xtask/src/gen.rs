@@ -377,6 +377,20 @@ pub const GEN_MODELS: &[GenModel] = &[
         "LiveReviewAngleStutter.cfg",
         &[],
     ),
+    m(
+        "live_square_order",
+        "regress",
+        "LiveSquareOrder.tla",
+        "LiveSquareOrder.cfg",
+        &[],
+    ),
+    m(
+        "live_source_atom",
+        "regress",
+        "LiveSourceAtom.tla",
+        "LiveSourceAtom.cfg",
+        &[],
+    ),
     // the coloring pass's fixtures (host/src/fair.rs) besides the ones above, all with GPU
     // kernels in kernels/src/lib.rs; the corpus ones need corpus/examples
     m(
@@ -427,6 +441,55 @@ pub const GEN_MODELS: &[GenModel] = &[
         "regress",
         "LiveActionOrder.tla",
         "LiveActionOrder.cfg",
+        &[],
+    ),
+    m(
+        "live_pure_order",
+        "regress",
+        "LivePureOrder.tla",
+        "LivePureOrder.cfg",
+        &[],
+    ),
+    m(
+        "live_init_order",
+        "regress",
+        "LiveInitOrder.tla",
+        "LiveInitOrder.cfg",
+        &[],
+    ),
+    m(
+        "live_init_replay",
+        "regress",
+        "LiveInitReplay.tla",
+        "LiveInitReplay.cfg",
+        &[],
+    ),
+    m(
+        "live_init_prune_div",
+        "regress",
+        "LiveInitPruneDiv.tla",
+        "LiveInitPruneDiv.cfg",
+        &[],
+    ),
+    m(
+        "live_safety_order",
+        "regress",
+        "LiveSafetyOrder.tla",
+        "LiveSafetyOrder.cfg",
+        &[],
+    ),
+    m(
+        "live_safety_order_dead",
+        "regress",
+        "LiveSafetyOrder.tla",
+        "LiveSafetyOrderDead.cfg",
+        &[],
+    ),
+    m(
+        "live_fair_walk",
+        "regress",
+        "LiveFairWalk.tla",
+        "LiveFairWalk.cfg",
         &[],
     ),
     m(
@@ -486,6 +549,20 @@ pub const GEN_MODELS: &[GenModel] = &[
         &[],
     ),
     m(
+        "init_prop_error",
+        "regress",
+        "InitPropError.tla",
+        "InitPropError.cfg",
+        &[],
+    ),
+    m(
+        "init_prop_error_pruned",
+        "regress",
+        "InitPropError.tla",
+        "InitPropErrorPruned.cfg",
+        &[],
+    ),
+    m(
         "seq_cap_enabled",
         "regress",
         "SeqCapEnabled.tla",
@@ -525,6 +602,20 @@ pub const GEN_MODELS: &[GenModel] = &[
         "regress",
         "SpillFullPruned.tla",
         "SpillFullPruned.cfg",
+        &[],
+    ),
+    m(
+        "view_init_error",
+        "regress",
+        "ViewEvalError.tla",
+        "ViewEvalErrorInit.cfg",
+        &[],
+    ),
+    m(
+        "view_init_inv",
+        "regress",
+        "ViewEvalError.tla",
+        "ViewEvalErrorInitInv.cfg",
         &[],
     ),
     m(

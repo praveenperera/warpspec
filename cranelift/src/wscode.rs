@@ -26,10 +26,10 @@ use crate::image::{Image, Reader, put_bytes, put_u32};
 use crate::{LiveImage, ModelImage};
 
 /// The version of the layout below; a change to it, or to how an image's code reaches its data,
-/// imports and sink, takes a new one. 5: the sink records where the first overflow came among
-/// every successor generated. 6: a model without a runtime records no kept state's place in its
-/// `successors` (`PlacedSuccessors` does)
-pub const FORMAT: u32 = 6;
+/// imports and sink, takes a new one. 7: the sink records each successor event in Next's order
+/// (`fast_gen`, `sync_emit`, `on_overflow`); 4 to 6 named other sink layouts, so an image
+/// written with any of them is rebuilt
+pub const FORMAT: u32 = 7;
 
 /// The bytes every `.wscode` file starts with, which tell a compiled model apart from a file
 /// warpspec did not write

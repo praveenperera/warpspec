@@ -26,7 +26,7 @@ use crate::dump::{DumpWriter, Format};
 use crate::witness::WitnessLog;
 use crate::generated::{
     Fault, GenArgs, GenSink, NextOverflow, OverflowAction, PrunedFail, Raised, Spec, Stage, Stopped, TraceRebuild, check, first_failure, init_error,
-    init_pruned_inv, summary,
+    summary,
 };
 use crate::liveness::{ActionFail, StepTo};
 use crate::trace::{self, PropertyKind, PrunedChecks};
@@ -144,8 +144,6 @@ impl<St> Record<St> {
 }
 
 impl<St: Copy> GenSink<St> for Record<St> {
-    // `kept_at` and the pruned successors' counts place each event
-    const PLACED: bool = true;
 
     fn generated(&mut self) {
         self.gen_all += 1;
@@ -441,6 +439,8 @@ struct AtStop {
     queue: u64,
     /// Distinct initial states
     init: u64,
+    /// Initial states Init generated, pruned and duplicate ones too
+    init_generated: u64,
 }
 
 impl AtStop {
@@ -451,6 +451,7 @@ impl AtStop {
             "distinct": self.distinct,
             "queue": self.queue,
             "init": self.init,
+            "init_generated": self.init_generated,
         })
     }
 }
@@ -1001,9 +1002,9 @@ fn search<P: Spec>(
     let mut tot = Totals::default();
     let (mut err, mut inv) = (0, 0);
     let mut level = Vec::new();
-    // TLC checks each initial state as it computes it, in an order the search does not know,
-    // so the stop is placed only when one distinct initial state fails
-    let (mut init_failing, mut init_code) = (0usize, 0);
+    // the distinct initial states that fail an invariant: the witness log places TLC's stop
+    // only when one does, as which initial states TLC computed before it is otherwise unknown
+    let mut init_failing = 0usize;
     // TLCGet("level") reads 0 while the initial states are checked, as in the plain search,
     // whatever level an earlier search in this process stopped at
     crate::rt::set_thread_level(None);
@@ -1016,26 +1017,29 @@ fn search<P: Spec>(
         }
 
         level.push(*s);
-        let c = P::invariants_hold(s);
-        if c != 0 {
-            err |= ERR_INVARIANT;
-            inv = first_failure(inv, c);
+        // counted only to tell the witness log whether which initial state TLC stops at
+        // matters to what it evaluated before it; the stop itself is Init's order's
+        if P::invariants_hold(s) != 0 {
             init_failing += 1;
-            init_code = c;
         }
     }
 
-    // the initial states the CONSTRAINT prunes still have their invariants checked, as in TLC
-    let pruned = init_pruned_inv::<P>();
-    if pruned != 0 {
-        err |= ERR_INVARIANT;
-        inv = first_failure(inv, pruned);
-    }
-    dump.first = match (init_failing, pruned) {
-        (0, 0) => FirstStop::Clear,
-        (1, 0) => FirstStop::Init(init_code),
-        _ => FirstStop::Unplaced,
+    // TLC checks each initial state, kept or pruned, as Init generates it and stops at the
+    // first that fails
+    let init_stop = crate::init_order::first_failure::<P>(PrunedChecks::Checked, crate::init_order::Candidates::Distinct);
+    // a pruned initial state that fails an invariant, which the witness log cannot place
+    let pruned = P::meta().init_pruned.iter().any(|&c| matches!(PrunedFail::parse::<P>(c), PrunedFail::Invariant(_)));
+    dump.first = match (init_stop, init_failing, pruned) {
+        (None, ..) => FirstStop::Clear,
+        (Some(stop), 1, false) => FirstStop::Init(stop.fail.inv),
+        (Some(_), ..) => FirstStop::Unplaced,
     };
+    // a search explored again from Init in its order (`exploring_again`) holds Init's
+    // effects pending, which the walk above rehearses only; TLC has done them all once Init's
+    // states pass, so the first level reads the registers they set
+    if init_stop.is_none() && P::meta().runtime.is_some() {
+        crate::rt::start_rest();
+    }
 
     // TLC writes Init's states once they all pass the invariants and, when the liveness pass
     // ran, the PROPERTIES' initial predicates; that pass stops before any level otherwise
@@ -1066,14 +1070,16 @@ fn search<P: Spec>(
 
     // Init's states the CONSTRAINT rejects still count as generated, as in TLC
     tot.gen_all += P::meta().init_generated;
-    tot.distinct = level.len() as u64;
-    let init = tot.distinct;
+    tot.init = level.len() as u64;
+    tot.distinct = tot.init;
+    let init = tot.init;
     if let Some(c) = cov.as_deref_mut() {
         c.init(P::meta().init_generated, tot.distinct);
     }
 
-    let (stop_err, stop_inv) = dump.first.reported(err, inv);
-    if let Err(e) = check::<P>(stop_err, stop_inv) {
+    if let Some(stop) = init_stop
+        && let Err(e) = crate::generated::check_init::<P>(stop)
+    {
         return Ok(Ended::Spec(e));
     }
     // where the plain search stops on an error evaluating an initial state's VIEW
@@ -1112,6 +1118,7 @@ fn search<P: Spec>(
                             distinct: distinct.saturating_add(found),
                             queue: queued.saturating_add(found) - u64::from(own),
                             init,
+                            init_generated: P::meta().init_generated,
                         }
                     };
                     tot.gen_all += e.gen_all;

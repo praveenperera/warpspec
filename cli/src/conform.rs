@@ -328,6 +328,8 @@ fn check_options(opts: &ConformOptions) -> CheckOptions {
         replay: None,
         seed: None,
         threads: Threads::Fixed(std::num::NonZeroUsize::MIN),
+        // a log is matched against the spec's states, never searched for
+        view_order: crate::check::ViewOrder::Free,
         slots: None,
         compact: None,
         frontier: None,

@@ -27,9 +27,10 @@ const TICK: Duration = Duration::from_millis(250);
 /// What a search has counted so far
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Snapshot {
-    /// A breadth-first search at the start of expanding level `depth`, with `init` distinct
-    /// initial states once it has seen level 1 start
-    Bfs { depth: u64, generated: u64, distinct: u64, queue: u64, init: Option<u64> },
+    /// A breadth-first search at the start of expanding level `depth`, or where it stopped in
+    /// it (`stopped`), with `init` distinct initial states and `init_generated` generated
+    /// initial states once level 1 starts
+    Bfs { depth: u64, generated: u64, distinct: u64, queue: u64, init: Option<u64>, init_generated: Option<u64> },
     /// A depth-first search with `init` distinct initial states, iterating to behaviors of
     /// `depth` states
     Dfid { depth: u64, generated: u64, distinct: u64, init: u64 },
@@ -40,8 +41,8 @@ pub enum Snapshot {
 impl Snapshot {
     fn to_json(self) -> Value {
         match self {
-            Snapshot::Bfs { depth, generated, distinct, queue, init } => {
-                json!({"kind": "bfs", "depth": depth, "generated": generated, "distinct": distinct, "queue": queue, "init": init})
+            Snapshot::Bfs { depth, generated, distinct, queue, init, init_generated } => {
+                json!({"kind": "bfs", "depth": depth, "generated": generated, "distinct": distinct, "queue": queue, "init": init, "init_generated": init_generated})
             }
             Snapshot::Dfid { depth, generated, distinct, init } => {
                 json!({"kind": "dfid", "depth": depth, "generated": generated, "distinct": distinct, "init": init})
@@ -66,9 +67,17 @@ struct Latest {
     dirty: bool,
     /// Distinct initial states, once level 1 started
     init: Option<u64>,
+    /// Generated initial states (including pruned/duplicate ones), once level 1 started
+    init_generated: Option<u64>,
+    /// The counts of the level a breadth-first search last started, which `stopped` may
+    /// replace in `snapshot` with where the search stopped in it
+    started: Option<Snapshot>,
+    /// Whether `snapshot` is TLC's totals where the search stopped, which `stopped` placed in
+    /// the level, rather than counts the level started from or a search's running counts
+    placed: bool,
 }
 
-static LATEST: Mutex<Latest> = Mutex::new(Latest { snapshot: None, dirty: false, init: None });
+static LATEST: Mutex<Latest> = Mutex::new(Latest { snapshot: None, dirty: false, init: None, init_generated: None, started: None, placed: false });
 
 /// What takes the events in place of progress lines, while it is set
 static HOOK: Mutex<Option<fn(Event)>> = Mutex::new(None);
@@ -91,18 +100,18 @@ pub fn quiet<T>(f: impl FnOnce() -> T) -> T {
     let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner).replace(ignore as fn(Event));
     let earlier = {
         let l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
-        (l.snapshot, l.init)
+        (l.snapshot, l.init, l.placed)
     };
     let out = f();
     *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
     let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
-    (l.snapshot, l.init, l.dirty) = (earlier.0, earlier.1, false);
+    (l.snapshot, l.init, l.placed, l.dirty) = (earlier.0, earlier.1, earlier.2, false);
     out
 }
 
 /// Forgets the counts of an earlier search, for a process that runs the drivers more than once
 pub fn reset() {
-    *LATEST.lock().unwrap_or_else(PoisonError::into_inner) = Latest { snapshot: None, dirty: false, init: None };
+    *LATEST.lock().unwrap_or_else(PoisonError::into_inner) = Latest { snapshot: None, dirty: false, init: None, init_generated: None, started: None, placed: false };
 }
 
 fn hook() -> Option<fn(Event)> {
@@ -164,7 +173,10 @@ pub fn pause() {
 /// Records `snapshot` as the search's latest counts
 pub fn publish(snapshot: Snapshot) {
     if let Some(h) = hook() {
-        LATEST.lock().unwrap_or_else(PoisonError::into_inner).snapshot = Some(snapshot);
+        let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
+        l.snapshot = Some(snapshot);
+        l.placed = false;
+        drop(l);
         h(Event::Count(snapshot));
         return;
     }
@@ -173,6 +185,7 @@ pub fn publish(snapshot: Snapshot) {
     }
     let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
     l.snapshot = Some(snapshot);
+    l.placed = false;
     l.dirty = true;
 }
 
@@ -185,12 +198,15 @@ pub fn level(depth: u64, generated: u64, distinct: u64, queue: u64) {
     let on = hook.is_none() && enabled();
     let snapshot = {
         let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
-        // as level 1 starts, every distinct state is an initial one
+        // as level 1 starts, every distinct and generated state is from Init
         if depth == 1 {
             l.init = Some(distinct);
+            l.init_generated = Some(generated);
         }
-        let s = Snapshot::Bfs { depth, generated, distinct, queue, init: l.init };
+        let s = Snapshot::Bfs { depth, generated, distinct, queue, init: l.init, init_generated: l.init_generated };
         l.snapshot = Some(s);
+        l.started = Some(s);
+        l.placed = false;
         l.dirty = on;
         s
     };
@@ -199,12 +215,78 @@ pub fn level(depth: u64, generated: u64, distinct: u64, queue: u64) {
     }
 }
 
+/// Where a breadth-first search stopped partway through a level, with TLC's totals there
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stop {
+    /// The level's depth, generated and distinct counts as `level` took them
+    pub start: (u64, u64, u64),
+    /// The depth of the state graph searched: the level's, or the next one's once the level
+    /// found a new state, the failing one included
+    pub depth: u64,
+    /// States generated, up to and including the failing one
+    pub generated: u64,
+    /// Distinct states found, a new failing state included, as TLC adds a state before it
+    /// checks it
+    pub distinct: u64,
+    /// States left on the queue: the level's after the failing one's source, and the new
+    /// states found before the failing one
+    pub queue: u64,
+}
+
+/// Records where a breadth-first search stopped partway through the level it last started,
+/// or with `at` None the level's counts again; when `at` is about another level than the
+/// search's last, the counts stay
+pub fn stopped(at: Option<Stop>) {
+    let hook = hook();
+    let on = hook.is_none() && enabled();
+    let snapshot = {
+        let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(level @ Snapshot::Bfs { depth: d, generated: g, distinct: x, init, init_generated, .. }) = l.started else { return };
+        let (s, placed) = match at {
+            Some(at) if at.start != (d, g, x) => return,
+            Some(Stop { depth, generated, distinct, queue, .. }) => (Snapshot::Bfs { depth, generated, distinct, queue, init, init_generated }, true),
+            None => (level, false),
+        };
+        l.snapshot = Some(s);
+        l.placed = placed;
+        l.dirty = on;
+        s
+    };
+    if let Some(h) = hook {
+        h(Event::Count(snapshot));
+    }
+}
+
+/// Records a breadth-first search that stopped while it computed the initial states, having
+/// generated `generated` of them and found `distinct`, each queued as TLC queues it: TLC's
+/// totals there, at depth 1, where TLC reports no total of Init
+pub fn stopped_in_init(generated: u64, distinct: u64) {
+    let hook = hook();
+    let on = hook.is_none() && enabled();
+    let snapshot = Snapshot::Bfs { depth: 1, generated, distinct, queue: distinct, init: None, init_generated: None };
+    {
+        let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
+        l.snapshot = Some(snapshot);
+        l.placed = true;
+        l.dirty = on;
+    }
+    if let Some(h) = hook {
+        h(Event::Count(snapshot));
+    }
+}
+
+/// Whether [`last_level`] is TLC's totals where the search stopped, which [`stopped`] or
+/// [`stopped_in_init`] placed, rather than the counts the failing level started from
+pub fn stop_placed() -> bool {
+    LATEST.lock().unwrap_or_else(PoisonError::into_inner).placed
+}
+
 /// The counts of the last level a breadth-first search started, as JSON: what TLC reports as
 /// its totals when the search stops on a violation or an error
 pub fn last_level() -> Option<Value> {
     match LATEST.lock().unwrap_or_else(PoisonError::into_inner).snapshot {
-        Some(Snapshot::Bfs { depth, generated, distinct, queue, init }) => {
-            Some(json!({"depth": depth, "generated": generated, "distinct": distinct, "queue": queue, "init": init}))
+        Some(Snapshot::Bfs { depth, generated, distinct, queue, init, init_generated }) => {
+            Some(json!({"depth": depth, "generated": generated, "distinct": distinct, "queue": queue, "init": init, "init_generated": init_generated}))
         }
         _ => None,
     }
@@ -224,6 +306,7 @@ pub fn simulated(generated: u64, traces: u64) {
         };
         let s = Snapshot::Simulate { generated: g + generated, traces: t + traces };
         l.snapshot = Some(s);
+        l.placed = false;
         l.dirty = hook.is_none();
         s
     };
@@ -238,8 +321,8 @@ mod tests {
 
     #[test]
     fn lines_carry_each_kind_of_count() {
-        let bfs = Snapshot::Bfs { depth: 3, generated: 10, distinct: 7, queue: 2, init: Some(1) }.to_json();
-        assert_eq!(bfs, json!({"kind": "bfs", "depth": 3, "generated": 10, "distinct": 7, "queue": 2, "init": 1}));
+        let bfs = Snapshot::Bfs { depth: 3, generated: 10, distinct: 7, queue: 2, init: Some(1), init_generated: Some(2) }.to_json();
+        assert_eq!(bfs, json!({"kind": "bfs", "depth": 3, "generated": 10, "distinct": 7, "queue": 2, "init": 1, "init_generated": 2}));
         let sim = Snapshot::Simulate { generated: 5, traces: 1 }.to_json();
         assert_eq!(sim, json!({"kind": "simulate", "generated": 5, "traces": 1}));
         let dfid = Snapshot::Dfid { depth: 4, generated: 9, distinct: 6, init: 2 }.to_json();

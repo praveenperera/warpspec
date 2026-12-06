@@ -51,8 +51,11 @@ pub struct GenFlags {
     /// successor the CONSTRAINT prunes keeps the element TLC reads on it
     pub seq_cap_room: bool,
     pub skip_liveness: bool,
-    /// Keep every initial state, not one per VIEW (`--all-init`), as `warpspec conform` does
-    pub all_init: bool,
+    /// Walk Next's conjuncts as actions once every variable is assigned
+    /// (`--no-assigned-shortcut`), as TLC does under -nowarning
+    pub no_assigned_shortcut: bool,
+    /// Which of the states Init emits the model keeps
+    pub init: InitStates,
     /// TLC's `-postCondition Mod!Op`s: the root module extends each Mod, and each Op is
     /// evaluated once the check is done, before the cfg's checks
     pub postconditions: Vec<crate::postcondition::Operator>,
@@ -174,6 +177,21 @@ fn run_settings(cmd: &mut Command, flags: &GenFlags) {
     if flags.no_deadlock {
         cmd.arg("--no-deadlock");
     }
+}
+
+/// Which of the states Init emits a generated model keeps
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InitStates {
+    /// Each state once, with each VIEW evaluated as TLC's search fingerprints them; the search
+    /// keeps the first state of each view
+    #[default]
+    Distinct,
+    /// Each state once with no VIEW evaluated (`--all-init`), as `warpspec conform` matches a
+    /// log that may start in any of them
+    All,
+    /// Every state Init emits, in its order, repeats included (`--emitted-init`), as TLC's
+    /// simulator checks each emission and picks a behavior's first state among them
+    Emitted,
 }
 
 /// What one generator run does with the effects of evaluating the constants: TLC's prints, the
@@ -354,6 +372,10 @@ pub struct Generated {
     /// older than them
     #[serde(default)]
     pub sites: Vec<crate::widen::Site>,
+    /// The SPECIFICATION has no `[][Next]_v` (the `no-next-action` line), so any error the
+    /// search raises computing a successor is TLC's TLC_STATES_AND_NO_NEXT_ACTION
+    #[serde(default)]
+    pub no_next_action: bool,
     /// Time the generator took; zero for a recorded generation
     #[serde(skip)]
     pub seconds: f64,
@@ -732,8 +754,17 @@ fn run(
     if flags.skip_liveness {
         cmd.arg("--skip-liveness");
     }
-    if flags.all_init {
-        cmd.arg("--all-init");
+    match flags.init {
+        InitStates::Distinct => {}
+        InitStates::All => {
+            cmd.arg("--all-init");
+        }
+        InitStates::Emitted => {
+            cmd.arg("--emitted-init");
+        }
+    }
+    if flags.no_assigned_shortcut {
+        cmd.arg("--no-assigned-shortcut");
     }
     run_settings(&mut cmd, flags);
     let record = match effects {
@@ -857,6 +888,7 @@ fn run(
         .map(crate::widen::Site::parse)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| Stop::new(StopKind::Generation, e))?;
+    let no_next_action = text.lines().any(|l| l == "no-next-action");
     Ok(Generated {
         digest: hex(&Sha256::digest(&source)),
         notes,
@@ -868,6 +900,7 @@ fn run(
         actions,
         under_symmetry,
         sites,
+        no_next_action,
         seconds,
         io_record: record.filter(|r| r.is_file()).map(Path::to_path_buf),
     })
@@ -1164,12 +1197,13 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {} {}",
+            "{:?} {:?} {} {} {:?} {} {:?} {:?} {:?} {:?} {:?} {} {}",
             flags.ints,
             flags.seq_words,
             flags.seq_cap_room,
             flags.skip_liveness,
-            flags.all_init,
+            flags.init,
+            flags.no_assigned_shortcut,
             flags.postconditions,
             flags.parsed_modules,
             flags.seed,

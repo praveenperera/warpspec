@@ -1,9 +1,8 @@
 //! A state with more successors than a fresh buffer has room for makes the compiled code grow
-//! the buffer mid-call. The plain entry records no successor's place, so the room it is given
-//! must not be bounded by the places it never writes, while the placed entry records one per
-//! state as the buffer grows
+//! the buffer mid-call, which must keep every state and, with every successor kept, record no
+//! event stream
 
-use warpspec_cranelift::{CompiledModel, Hosts, PlacedSuccessors, StateBuf};
+use warpspec_cranelift::{CompiledModel, StateBuf};
 
 /// More than the 64 states a fresh buffer holds, so the code grows it twice
 const FANOUT: u64 = 200;
@@ -48,37 +47,17 @@ fn states(buf: &StateBuf) -> Vec<u64> {
 }
 
 #[test]
-fn a_wide_fanout_grows_the_buffer_on_both_entries() {
+fn a_wide_fanout_grows_the_buffer() {
     let m = warpspec_lir::lower(&src()).expect("lowers");
     let want: Vec<u64> = (0..FANOUT).collect();
-
     let model = CompiledModel::compile(&m).unwrap_or_else(|e| panic!("{e}"));
-    let mut plain = StateBuf::new(1);
+    let mut buf = StateBuf::new(1);
     // twice, so the second call starts from the buffer the first grew
     for _ in 0..2 {
-        plain.clear();
-        assert_eq!(model.successors(&[0], &mut plain), FANOUT as u32);
-        assert_eq!(states(&plain), want);
-        assert_eq!(plain.generated_count(), FANOUT);
-        assert_eq!(plain.generated_at(), None);
+        buf.clear();
+        assert_eq!(model.successors(&[0], &mut buf), FANOUT as u32);
+        assert_eq!(states(&buf), want);
+        assert_eq!(buf.generated_count(), FANOUT);
+        assert!(buf.events().is_empty());
     }
-
-    let placed =
-        PlacedSuccessors::compile_with(&m, &Hosts::new(&m, None)).unwrap_or_else(|e| panic!("{e}"));
-    let mut buf = StateBuf::new(1);
-    // after a plain call, as a search thread's buffer serves both entries
-    assert_eq!(model.successors(&[0], &mut buf), FANOUT as u32);
-    buf.clear();
-    buf.set_placing(true);
-    // SAFETY: the state is one word and not the buffer's, the entry keeps the sink's
-    // contract, and `finish` follows the call
-    let n = unsafe {
-        let n = (placed.entry())([0u64].as_ptr(), buf.sink());
-        buf.finish();
-        n
-    };
-    assert_eq!(n, FANOUT as u32);
-    assert_eq!(states(&buf), want);
-    let places: Vec<u64> = (1..=FANOUT).collect();
-    assert_eq!(buf.generated_at(), Some(&places[..]));
 }

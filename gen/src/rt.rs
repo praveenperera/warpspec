@@ -24,7 +24,7 @@ use warpspec_lir::gpu::{Blocker, Kind as BlockerKind, Location, SubjectKind};
 use warpspec_syntax::lower::Ast;
 
 use crate::cv::{CV, R, Univ, eval_error};
-use crate::stage::{Cx, Env, Gen, Kind, V};
+use crate::stage::{Cx, Env, Gen, Kind, NextLevel, TlcOrder, V};
 use crate::ty::Ty;
 
 /// When TLC evaluates an expression, which decides what the runtime operators do there
@@ -108,6 +108,32 @@ impl Effects {
         }
     }
 
+    /// Keeps only the first `n` effects the model runs
+    pub fn truncate_run(&mut self, n: usize) {
+        if let Some(e) = &mut self.0 {
+            e.run.truncate(n);
+        }
+    }
+
+    /// Appends the effects `other` staged that these do not hold yet, in `other`'s order, as
+    /// where code evaluated on a branch of its own runs on this one too
+    pub fn absorb(&mut self, other: &Effects) {
+        let Some(o) = &other.0 else {
+            return;
+        };
+        let e = self.get();
+        for t in &o.run {
+            if !e.run.contains(t) {
+                e.run.push(t.clone());
+            }
+        }
+        for x in &o.start {
+            if !e.start.contains(x) {
+                e.start.push(x.clone());
+            }
+        }
+    }
+
     /// Takes the effects the model runs
     pub fn take_run(&mut self) -> Vec<String> {
         self.0
@@ -143,6 +169,11 @@ pub struct Runtime {
     calls: RefCell<Vec<String>>,
     /// Whether the model writes a register as it runs, which needs one worker
     writes: Cell<bool>,
+    /// Whether the model prints with Print or PrintT as it searches, in Next, a CONSTRAINT,
+    /// an invariant or a property, which fixes one-worker check order; a print the generator
+    /// does, in Init or an ASSUME, is one of the start's effects, which every search does in
+    /// Init's order
+    prints: Cell<bool>,
     /// The last effect number given out; 0 names no effect
     fx: Cell<u64>,
     /// The registers the ASSUMEs set, as the model sets them when a run starts
@@ -157,6 +188,9 @@ pub struct Runtime {
     /// How many uses of an operator have been staged where it runs, so a caller can tell
     /// whether what it staged runs one
     uses: Cell<u64>,
+    /// Nesting depth of speculative `probe` calls: while non-zero, global generator caches
+    /// for function normalization must not be mutated
+    probing: Cell<u32>,
 }
 
 impl Runtime {
@@ -230,6 +264,11 @@ impl Runtime {
         self.writes.get()
     }
 
+    /// Whether the model prints with Print or PrintT as it searches
+    pub fn prints(&self) -> bool {
+        self.prints.get()
+    }
+
     /// How many register reads have been staged so far
     pub fn reads(&self) -> u64 {
         self.reads.get()
@@ -253,6 +292,7 @@ impl Runtime {
             regs: self.regs.borrow().clone(),
             calls: self.calls.borrow().clone(),
             writes: self.writes.get(),
+            prints: self.prints.get(),
             fx: self.fx.get(),
             reads: self.reads.get(),
             sets: self.sets.get(),
@@ -266,17 +306,26 @@ impl Runtime {
         *self.regs.borrow_mut() = snap.regs.clone();
         *self.calls.borrow_mut() = snap.calls.clone();
         self.writes.set(snap.writes);
+        self.prints.set(snap.prints);
         self.fx.set(snap.fx);
         self.reads.set(snap.reads);
         self.sets.set(snap.sets);
         self.uses.set(snap.uses);
     }
 
+    /// Whether staging is currently inside a speculative [`Runtime::probe`]
+    pub fn probing(&self) -> bool {
+        self.probing.get() > 0
+    }
+
     /// Whether `f` stages a use of an operator where it runs, with what it staged forgotten,
     /// so a caller can choose how to stage an expression before staging it in earnest
     pub fn probe<T>(&self, f: impl FnOnce() -> T) -> (T, bool) {
         let snap = self.snap();
+        let depth = self.probing.get();
+        self.probing.set(depth + 1);
         let r = f();
+        self.probing.set(depth);
         let used = self.uses.get() != snap.uses;
         self.restore(&snap);
         (r, used)
@@ -289,6 +338,7 @@ pub struct RuntimeSnap {
     regs: BTreeMap<i64, i64>,
     calls: Vec<String>,
     writes: bool,
+    prints: bool,
     fx: u64,
     reads: u64,
     sets: u64,
@@ -316,10 +366,14 @@ pub fn names(ops: &[RtOp]) -> String {
 /// What a model that runs TLC's runtime operators needs from the checker
 #[derive(Clone, Debug, Default)]
 pub struct RtModel {
-    /// What Init and the CONSTRAINT on its states printed and set, in order
-    pub start: Vec<Start>,
+    /// What Init and the CONSTRAINT on its states printed and set, in order, each with how
+    /// many initial states Init generated before it, whose checks TLC runs first
+    pub start: Vec<(u32, Start)>,
     /// The search must run on one worker, as registers written as it runs are shared
     pub one_worker: bool,
+    /// The model prints with Print or PrintT as it searches, so one worker checks in TLC's
+    /// order; Init's prints alone are `start`'s
+    pub prints: bool,
     /// The operators the model runs
     pub ops: Vec<RtOp>,
     /// The residual CONSTRAINT, when it or an invariant runs an operator here, staged on the
@@ -357,6 +411,19 @@ impl<'a> Gen<'a> {
     /// `None` to leave the call to the rest of the evaluator
     pub fn runtime_op(&self, cx: &mut Cx, env: &Env<'a>, n: &str, args: &'a [Ast]) -> Option<R<V>> {
         if cx.when == When::Other {
+            // a state whose level is known, as a trace's state an ALIAS reads, reads it, and
+            // under a prime the level of the state it steps to
+            if let (Some(l), ("TLCGet", [k])) = (cx.level, (n, args))
+                && let Ok(Some(Key::Level)) = self.tlc_key(cx, env, k)
+            {
+                self.volatile();
+                let level = match cx.step_levels.next {
+                    _ if !cx.primed => l,
+                    NextLevel::Past(p) => l + p,
+                    NextLevel::Fixed(f) => f,
+                };
+                return Some(Ok(V::C(CV::Int(level))));
+            }
             return None;
         }
         match (n, args) {
@@ -392,13 +459,23 @@ impl<'a> Gen<'a> {
             }
             ("PrintT", [x]) => Some((|| {
                 let x = self.ev(cx, env, x)?;
+                let x_orig = std::mem::take(&mut cx.fn_origins);
+                self.record_print_norm(cx, &x, &x_orig)?;
                 self.print(cx, "PrintT", &[x])?;
                 Ok(V::C(CV::Bool(true)))
             })()),
             ("Print", [o, x]) => Some((|| {
                 let o = self.ev(cx, env, o)?;
+                let o_orig = std::mem::take(&mut cx.fn_origins);
                 let x = self.ev(cx, env, x)?;
+                let x_orig = std::mem::take(&mut cx.fn_origins);
+                let x_lazy = cx.lazy_dom.take();
+                // TLC evaluates both arguments before `Print` formats the first, so the
+                // second sees a function the first holds as it was
+                self.record_print_norm(cx, &o, &o_orig)?;
                 self.print(cx, "Print", &[o, x.clone()])?;
+                cx.fn_origins = x_orig;
+                cx.lazy_dom = x_lazy;
                 Ok(x)
             })()),
             _ => None,
@@ -442,25 +519,32 @@ impl<'a> Gen<'a> {
         let max = i64::from(i32::MAX);
         // a state whose level is known reads it as a constant: Next's state and an
         // invariant's are both at it, and a successor is one level past it
+        // past the level of the state Next expands: its successor's under a prime, and an
+        // action composition's states inside one
+        let past = match cx.when {
+            When::Next if cx.primed => match cx.step_levels.next {
+                NextLevel::Past(p) => Some(p),
+                NextLevel::Fixed(f) => return Ok(V::C(CV::Int(f))),
+            },
+            When::Next => Some(cx.step_levels.now),
+            _ => None,
+        };
         if let Some(l) = cx.level {
-            return Ok(V::C(CV::Int(match cx.when {
-                When::Next if cx.primed => l + 1,
-                _ => l,
-            })));
+            return Ok(V::C(CV::Int(l + past.unwrap_or(0))));
         }
         Ok(match cx.when {
             When::Init => V::C(CV::Int(0)),
             When::InitState => V::C(CV::Int(1)),
             // `TLCGet("level")'` is the level of the successor, as TLC evaluates it there
-            When::Next if cx.primed => {
-                self.rt.note("TLCGet(\"level\")");
-                let l = self.ti(cx, "rt::level()".into(), Some((1, max - 1)));
-                let V::I(l) = l else { unreachable!() };
-                self.ti(cx, format!("{l} + 1"), Some((2, max)))
-            }
             When::Next => {
                 self.rt.note("TLCGet(\"level\")");
-                self.ti(cx, "rt::level()".into(), Some((1, max)))
+                let past = past.unwrap_or(0);
+                let l = self.ti(cx, "rt::level()".into(), Some((1, max - past.max(0))));
+                if past == 0 {
+                    return Ok(l);
+                }
+                let V::I(l) = l else { unreachable!() };
+                self.ti(cx, format!("{l} + {past}"), Some((1 + past, max)))
             }
             When::Successor => {
                 self.rt.note("TLCGet(\"level\")");
@@ -578,6 +662,9 @@ impl<'a> Gen<'a> {
             }
             return Ok(());
         }
+        // a print the search runs, whose place among the successors' checks is TLC's only
+        // while one worker checks each as Next generates it
+        self.rt.prints.set(true);
         let Some(on) = self.effect_guard(cx)? else {
             return Ok(());
         };
@@ -637,7 +724,7 @@ impl<'a> Gen<'a> {
     /// does: the IF arms and short-circuits around it, and in Next the guards of its branch
     /// evaluated before it
     fn effect_guard(&self, cx: &mut Cx) -> R<Option<String>> {
-        if cx.witness || cx.live {
+        if cx.effects_barred || cx.live {
             return Err(
                 "Print, PrintT or TLCSet inside ENABLED or a liveness PROPERTY is not supported"
                     .into(),
@@ -761,7 +848,7 @@ impl<'a> Gen<'a> {
                 self.print_fun(cx, o, on, &kv)?;
             }
             V::Fun(kv) => self.print_fun(cx, o, on, kv)?,
-            V::Seq(t, c) => {
+            V::Seq(t, c, _) => {
                 let Ty::Seq { cap: Some(cap), .. } = &**t else {
                     return Err(format!("printing a sequence of type {t:?}"));
                 };
@@ -805,7 +892,11 @@ impl<'a> Gen<'a> {
                     }
                     let kv: Vec<(CV, V)> = fields
                         .iter()
-                        .filter(|(n, _)| CV::Str(n.clone()).member(shape).unwrap_or(false))
+                        .filter(|(n, _)| {
+                            CV::Str(n.clone())
+                                .member(shape, &TlcOrder::default())
+                                .unwrap_or(false)
+                        })
                         .map(|(n, x)| (CV::Str(n.clone()), x.clone()))
                         .collect();
                     self.print_fun(cx, o, &g, &kv)?;

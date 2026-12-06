@@ -344,6 +344,7 @@ impl Gen<'_> {
 
     /// `v` as a handle expression: a constant's seeded id, or code that interns it
     pub fn lift(&self, cx: &mut Cx, v: &V) -> R<String> {
+        self.lose_forms(v);
         Ok(match v {
             V::H(h) => h.clone(),
             V::C(c) => self.h_const(c)?,
@@ -378,7 +379,7 @@ impl Gen<'_> {
                 }
                 self.h_call(cx, "u32", "fun_of", &format!("&[{}]", parts.join(", ")))
             }
-            V::Seq(t, code) => {
+            V::Seq(t, code, _) => {
                 let Ty::Seq { cap, .. } = &**t else {
                     unreachable!()
                 };
@@ -470,7 +471,9 @@ impl Gen<'_> {
                 }
                 self.lift(cx, &m)?
             }
-            V::Map { keys, dom, vals } => {
+            V::Map {
+                keys, dom, vals, ..
+            } => {
                 let mut pushes = String::new();
                 for (i, (k, x)) in keys.list.iter().zip(vals).enumerate() {
                     let (code, may) = &dom[i / 64];
@@ -645,6 +648,7 @@ impl Gen<'_> {
         Ok(V::Seq(
             Rc::new(t.clone()),
             self.t(cx, &w.ty(), parts.join(" | ")),
+            self.untracked_repr(),
         ))
     }
 
@@ -708,11 +712,36 @@ impl Gen<'_> {
 
     /// `x \in s` where either is a handle, or `s` is a constant with no listing
     pub fn h_mem(&self, cx: &mut Cx, x: &V, s: &V) -> R<V> {
+        let is_rec_set = matches!(s, V::C(CV::Sym(sym)) if matches!(&**sym, Sym::RecSet(_)))
+            || matches!(s, V::X(sx) if matches!(&**sx, SetX::RecSet(_)));
+        if is_rec_set {
+            match x {
+                V::Map {
+                    keys, dom, repr, ..
+                } if repr.interval() != Intv::No => {
+                    self.record_check(cx, keys, dom, &repr.interval())?;
+                }
+                V::Seq(_, _, repr) if repr.interval() != Intv::No => {
+                    self.raise_intv_to_rcd(cx, &repr.interval(), "a record set")?;
+                }
+                V::H(h) => match self.fcn_repr(x).interval() {
+                    Intv::No => {}
+                    Intv::Yes => {
+                        let empty_h = self.lift(cx, &V::C(CV::Tup(vec![])))?;
+                        self.check(cx, format!("{h} != {empty_h}"), Kind::Error);
+                    }
+                    Intv::Unknown | Intv::Cond(_) => {
+                        return Err(unknown_form("when testing membership in a record set"));
+                    }
+                },
+                _ => {}
+            }
+        }
         let xh = self.lift(cx, x)?;
-        if let V::C(c) = s
-            && self.tests_lazily(c)?
+        if let Some(c) = self.const_cv(s)
+            && self.tests_lazily(&c)?
         {
-            let l = self.h_lazy(c)?;
+            let l = self.h_lazy(&c)?;
             return Ok(V::B(self.h_call(
                 cx,
                 "bool",
@@ -738,10 +767,10 @@ impl Gen<'_> {
     /// `x \subseteq c` for the interned set `x` and a constant `c` tested lazily
     pub fn h_subseteq(&self, cx: &mut Cx, x: &V, y: &V) -> R<V> {
         let a = self.lift(cx, x)?;
-        if let V::C(c) = y
-            && self.tests_lazily(c)?
+        if let Some(c) = self.const_cv(y)
+            && self.tests_lazily(&c)?
         {
-            let l = self.h_lazy(c)?;
+            let l = self.h_lazy(&c)?;
             return Ok(V::B(self.h_call(
                 cx,
                 "bool",
@@ -901,7 +930,7 @@ impl Gen<'_> {
         // raises them
         let rank = |k: &Kind| match k {
             Kind::Error => 0,
-            Kind::Overflow(_) => 1,
+            Kind::Overflow(_) | Kind::Incomplete => 1,
             Kind::Constrained => 2,
             Kind::Truncated => 3,
             Kind::Assert => 4,
@@ -1186,9 +1215,9 @@ impl<'a> Gen<'a> {
     /// Whether branch `br` already holds every variable's next value, as a liveness step
     /// atom's does, so an action inside it only tests the successor
     pub fn all_assigned(&self, br: &Cx) -> bool {
-        self.layout
-            .as_ref()
-            .is_some_and(|l| l.vars.iter().all(|(n, _)| br.assigns.contains_key(n)))
+        self.layout.as_ref().is_some_and(|l| {
+            !l.vars.is_empty() && l.vars.iter().all(|(n, _)| br.assigns.contains_key(n))
+        })
     }
 
     /// Whether a bound's set is one only the arena lists, staged on a copy of `br`
@@ -1227,6 +1256,8 @@ impl<'a> Gen<'a> {
             hs.push(self.lift(&mut b0, s)?);
         }
         let g = self.h_witness_nest(&mut b0, env, &tlc_levels(bounds, hs), body)?;
+        // each witness the loop found compared the subscript of an `ENABLED <<A>>_v`
+        b0.compared = std::mem::take(&mut b0.changed);
         Ok(Some((b0, g)))
     }
 
@@ -1249,7 +1280,17 @@ impl<'a> Gen<'a> {
             let brs = self.enumerate(body, &env2, start)?;
             let mut seen: HashSet<crate::stage::Stmt> = sub.stmts.iter().cloned().collect();
             let mut acc = V::C(CV::Bool(false));
-            for b in brs {
+            for mut b in brs {
+                // an `ENABLED <<A>>_v` takes a witness of A only where its step changes v,
+                // and the loop's guard is all that leaves it, so v is compared here
+                let mut changed = None;
+                if b.changed && !b.dead && b.failed.is_none() {
+                    match self.enabled_changed(&mut b)? {
+                        Some(c) => changed = Some(c),
+                        None if b.failed.is_none() => b.dead = true,
+                        None => {}
+                    }
+                }
                 for st in &b.stmts {
                     if seen.insert(st.clone()) {
                         sub.stmts.push(st.clone());
@@ -1265,6 +1306,9 @@ impl<'a> Gen<'a> {
                 }
                 if b.dead || b.failed.is_some() {
                     continue;
+                }
+                if let Some(c) = changed {
+                    g = self.and(sub, g, c)?;
                 }
                 acc = self.or(sub, acc, g)?;
                 if matches!(acc, V::C(CV::Bool(true))) {
@@ -1291,7 +1335,7 @@ impl<'a> Gen<'a> {
         let has = self.h_call(cx, "bool", "mem", &format!("{k}, {dom}"));
         let upd = Self::under(cx, &has, true, |cx| -> R<String> {
             let old = self.h_call(cx, "u32", "apply", &format!("{f}, {k}"));
-            let new = self.except_at(cx, env, V::H(old), rest, e)?;
+            let new = self.except_at(cx, env, V::H(old), rest, e, &[])?;
             let nh = self.lift(cx, &new)?;
             Ok(self.h_call(cx, "u32", "except", &format!("{f}, {k}, {nh}")))
         })?;

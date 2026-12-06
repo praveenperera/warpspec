@@ -102,13 +102,13 @@ fn branching_conjunct_after_member_loop_preserves_tlc_order() {
             );
         }
     }
-    // under VIEW V, (1, 1) arrives before (2, 2), so view 1 keeps y = 1 and Inv holds;
-    // compact, safety spill, and the JIT refuse VIEW
+    // under VIEW V, (1, 1) arrives before (2, 2), so view 1 keeps y = 1 and Inv holds on
+    // both CPU backends; compact and safety spill refuse VIEW
     for backend in BACKENDS {
         for &mode in modes {
             let at = format!("MemberSuffixView {backend} {mode:?}");
             let (code, v) = check_with("MemberSuffixView", "MemberSuffixView", backend, mode);
-            if backend == "rustc" && mode.is_empty() {
+            if mode.is_empty() {
                 assert_eq!(code, Some(0), "{at}: {v}");
                 assert_eq!(counts(&v), (2, 3, 2), "{at}: {v}");
             } else {
@@ -695,23 +695,17 @@ fn sparse_member_enumeration_follows_tlcs_string_order() {
             );
         }
     }
-    // with VIEW V on safety: rustc exits 12 on Good with x = <<"zz", 0>>, JIT refuses VIEW
-    let (code, v) = check("SparseMemberOrder", "SparseMemberOrder", "rustc");
-    assert_eq!(code, Some(12), "SparseMemberOrder rustc: {v}");
-    assert_eq!(v["violation"]["property"], "Good", "{v}");
-    assert_eq!(
-        trace_of(&v, "x"),
-        [json!(["zz", 0]), json!(["zz", 0])],
-        "{v}"
-    );
-    let (code, v) = check("SparseMemberOrder", "SparseMemberOrder", "jit");
-    assert_eq!(code, Some(1), "SparseMemberOrder jit: {v}");
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("VIEW")),
-        "{v}"
-    );
+    // with VIEW V on safety: both CPU backends exit 12 on Good with x = <<"zz", 0>>
+    for backend in BACKENDS {
+        let (code, v) = check("SparseMemberOrder", "SparseMemberOrder", backend);
+        assert_eq!(code, Some(12), "SparseMemberOrder {backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Good", "{backend}: {v}");
+        assert_eq!(
+            trace_of(&v, "x"),
+            [json!(["zz", 0]), json!(["zz", 0])],
+            "{backend}: {v}"
+        );
+    }
     // VIEW liveness: exact, spill, labeled, --no-trace, and automatic CPU selection
     for mode in view_modes(dir.path()) {
         let mode: Vec<&str> = mode.iter().map(String::as_str).collect();

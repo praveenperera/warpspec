@@ -46,6 +46,12 @@ pub fn spelling(symbol: &str) -> Option<&'static str> {
     })
 }
 
+/// SANY's canonical name of the operator symbol `symbol`, such as `\leq` for `=<`, or None
+/// for a name that is no operator symbol
+pub fn canonical_name(symbol: &str) -> Option<&'static str> {
+    Some(ops::get(symbol)?.name)
+}
+
 /// A declared or defined name in the lowered spelling: an operator symbol in [`spelling`]'s,
 /// any other name as it is
 fn name(name: &str) -> String {
@@ -73,6 +79,211 @@ fn bound_names(a: &Ast, out: &mut BTreeSet<String>) {
     }
     for c in children(a) {
         bound_names(c, out);
+    }
+}
+
+/// One step from a lowered expression to a direct subexpression, for [`expr_range`]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AstStep {
+    /// The `n`th child in [`super::children`] order (for nodes other than [`Ast::Let`])
+    Child(usize),
+    /// The body of the LET definition named `String`
+    LetDef(String),
+    /// The body of a [`Ast::Let`] expression
+    LetBody,
+}
+
+/// The path from `root` to the exact lowered node `target` (matched by pointer identity)
+pub fn ast_path(root: &Ast, target: *const Ast) -> Option<Vec<AstStep>> {
+    fn go(cur: &Ast, target: *const Ast, out: &mut Vec<AstStep>) -> bool {
+        if std::ptr::eq(cur, target) {
+            return true;
+        }
+        if let Ast::Let(defs, body) = cur {
+            for d in defs {
+                out.push(AstStep::LetDef(d.name.clone()));
+                if go(&d.body, target, out) {
+                    return true;
+                }
+                out.pop();
+            }
+            out.push(AstStep::LetBody);
+            if go(body, target, out) {
+                return true;
+            }
+            out.pop();
+            return false;
+        }
+        for (i, child) in children(cur).into_iter().enumerate() {
+            out.push(AstStep::Child(i));
+            if go(child, target, out) {
+                return true;
+            }
+            out.pop();
+        }
+        false
+    }
+    let mut path = Vec::new();
+    go(root, target, &mut path).then_some(path)
+}
+
+/// The source range of the subexpression at `path` inside definition `def_name` of parsed
+/// `module`, matching SANY's `OpApplNode.getLocation()` (outer parentheses and labels stripped)
+pub fn expr_range(module: &ast::Module, def_name: &str, path: &[AstStep]) -> Option<Range> {
+    let body = find_def_body(module, def_name)?;
+    walk_expr(body, path)
+}
+
+fn find_def_body<'a>(module: &'a ast::Module, def_name: &str) -> Option<&'a ast::Expr> {
+    // match the last definition of `def_name`, matching how the generator indexes module defs
+    let mut found = None;
+    for unit in &module.units {
+        match unit {
+            Unit::Def(d) if name(&d.name.name) == def_name => {
+                if let DefKind::Op { body, .. } = &d.kind {
+                    found = Some(body);
+                }
+            }
+            Unit::Assume {
+                name: Some(n),
+                expr,
+                ..
+            } if &*n.name == def_name => {
+                found = Some(expr);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+fn walk_op_or_expr(arg: &OpOrExpr, path: &[AstStep]) -> Option<Range> {
+    match arg {
+        OpOrExpr::Expr(e) => walk_expr(e, path),
+        OpOrExpr::Lambda(l) => match path {
+            [] => None,
+            [AstStep::Child(0), rest @ ..] => walk_expr(&l.body, rest),
+            _ => None,
+        },
+        OpOrExpr::Op(_) => None,
+    }
+}
+
+fn walk_expr(mut e: &ast::Expr, path: &[AstStep]) -> Option<Range> {
+    while let ExprKind::Paren(inner) | ExprKind::Label { body: inner, .. } = &e.kind {
+        e = inner;
+    }
+    let Some((first, rest)) = path.split_first() else {
+        return Some(e.range);
+    };
+    match (&e.kind, first) {
+        (ExprKind::Let(_, body), AstStep::LetBody) => walk_expr(body, rest),
+        (ExprKind::Let(items, _), AstStep::LetDef(def_name)) => {
+            let mut found = None;
+            for item in items {
+                if let LetItem::Def(d) = item
+                    && name(&d.name.name) == *def_name
+                    && let DefKind::Op { body, .. } = &d.kind
+                {
+                    found = Some(body);
+                }
+            }
+            walk_expr(found?, rest)
+        }
+        (kind, &AstStep::Child(idx)) => match kind {
+            ExprKind::Name(id) => {
+                let mut args = id
+                    .path
+                    .iter()
+                    .filter_map(|el| el.args.as_ref())
+                    .flat_map(|a| a.items.iter());
+                walk_op_or_expr(args.nth(idx)?, rest)
+            }
+            ExprKind::Prefix(_, x) | ExprKind::Postfix(_, x) | ExprKind::Select(x, _) => {
+                (idx == 0).then(|| walk_expr(x, rest)).flatten()
+            }
+            ExprKind::Infix(_, l, r) | ExprKind::SetOfFcns(l, r) => {
+                walk_expr([l, r].get(idx)?, rest)
+            }
+            ExprKind::Action { action, sub, .. } => walk_expr([action, sub].get(idx)?, rest),
+            ExprKind::Fairness { sub, action, .. } => match idx {
+                0 => walk_expr(sub, rest),
+                1 => walk_op_or_expr(action, rest),
+                _ => None,
+            },
+            ExprKind::Times(v)
+            | ExprKind::SetEnum(v)
+            | ExprKind::Tuple(v)
+            | ExprKind::Conj(v)
+            | ExprKind::Disj(v) => walk_expr(v.get(idx)?, rest),
+            ExprKind::FcnAppl(f, args) => {
+                if idx == 0 {
+                    walk_expr(f, rest)
+                } else {
+                    walk_expr(args.get(idx - 1)?, rest)
+                }
+            }
+            ExprKind::If(c, t, f) => walk_expr([c, t, f].get(idx)?, rest),
+            ExprKind::Case { arms, other } => {
+                let mut kids: Vec<&ast::Expr> = arms.iter().flat_map(|(p, x)| [p, x]).collect();
+                if let Some(o) = other {
+                    kids.push(o);
+                }
+                walk_expr(kids.get(idx)?, rest)
+            }
+            ExprKind::Quant { bounds, body, .. }
+            | ExprKind::FcnConst(bounds, body)
+            | ExprKind::SetOfAll(body, bounds) => {
+                let mut kids: Vec<&ast::Expr> = Vec::new();
+                for b in bounds {
+                    let count = if b.tuple { 1 } else { b.names.len() };
+                    for _ in 0..count {
+                        kids.push(&b.set);
+                    }
+                }
+                kids.push(body);
+                walk_expr(kids.get(idx)?, rest)
+            }
+            ExprKind::UnboundQuant { names, body, .. } => (idx == names.len())
+                .then(|| walk_expr(body, rest))
+                .flatten(),
+            ExprKind::TemporalQuant { body, .. } => {
+                if idx == 0
+                    && let [AstStep::Child(0), tail @ ..] = rest
+                {
+                    walk_expr(body, tail)
+                } else {
+                    None
+                }
+            }
+            ExprKind::SubsetOf(b, p) => walk_expr([&b.set, p.as_ref()].get(idx)?, rest),
+            ExprKind::Choose { set, body, .. } => match idx {
+                0 => walk_expr(set.as_deref()?, rest),
+                1 => walk_expr(body, rest),
+                _ => None,
+            },
+            ExprKind::Record(fs) | ExprKind::RecordSet(fs) => walk_expr(&fs.get(idx)?.1, rest),
+            ExprKind::Except(f, specs) => {
+                let mut kids: Vec<&ast::Expr> = vec![f];
+                for spec in specs {
+                    for c in &spec.path {
+                        if let ExceptComponent::Index(ix) = c {
+                            kids.extend(ix.iter());
+                        }
+                    }
+                    kids.push(&spec.value);
+                }
+                walk_expr(kids.get(idx)?, rest)
+            }
+            ExprKind::Number(_)
+            | ExprKind::Decimal(..)
+            | ExprKind::Str(_)
+            | ExprKind::BareBracket { .. }
+            | ExprKind::Let(..)
+            | ExprKind::Paren(_)
+            | ExprKind::Label { .. } => None,
+        },
+        _ => None,
     }
 }
 
@@ -443,20 +654,11 @@ impl Lowerer<'_> {
         let spelled = spelling(&op.name)
             .ok_or_else(|| self.error(op.range, format!("unknown infix operator {}", op.name)))?;
         Ok(match spelled {
-            "/\\" => match l {
-                Ast::And(mut v) => {
-                    v.push(r);
-                    Ast::And(v)
-                }
-                l => Ast::And(vec![l, r]),
-            },
-            "\\/" => match l {
-                Ast::Or(mut v) => {
-                    v.push(r);
-                    Ast::Or(v)
-                }
-                l => Ast::Or(vec![l, r]),
-            },
+            // SANY nests an infix chain to the left and keeps each node binary; TLC's
+            // tableau makes any node below temporal level one atom, so flattening
+            // `(A \/ B) \/ <>C` into one list would change which parts are atoms
+            "/\\" => Ast::And(vec![l, r]),
+            "\\/" => Ast::Or(vec![l, r]),
             "~>" => Ast::Temporal("~>", vec![l, r]),
             "\\X" => Ast::Product(vec![l, r]),
             other => Ast::Bin(other, Box::new(l), Box::new(r)),

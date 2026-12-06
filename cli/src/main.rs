@@ -346,7 +346,7 @@ struct CheckArgs {
     cpu: bool,
     /// What compiles the model a CPU check runs: `jit` compiles it in-process with
     /// Cranelift, `rustc` into a cached runner; `auto` takes the JIT and falls back to rustc
-    /// for a model the JIT cannot run, such as one whose state is wider than 64 words
+    /// for a model the JIT cannot run, such as one whose state is wider than 512 words
     /// [default: $WARPSPEC_CPU_BACKEND, else auto]
     #[arg(long, value_name = "BACKEND", value_enum, conflicts_with = "gpu")]
     cpu_backend: Option<CpuBackendChoice>,
@@ -696,7 +696,8 @@ fn main() -> ExitCode {
                 libs: args.generator.libs,
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
-                all_init: false,
+                init: generator::InitStates::Distinct,
+                no_assigned_shortcut: false,
                 postconditions: Vec::new(),
                 ..Default::default()
             };
@@ -986,6 +987,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         replay: args.replay,
         seed: args.seed,
         threads: args.threads,
+        view_order: check::ViewOrder::of(args.threads),
         slots: args.slots,
         compact: args.compact,
         frontier: args.frontier,
@@ -1008,7 +1010,8 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             libs: args.generator.libs,
             lib_first: Vec::new(),
             skip_liveness: args.generator.skip_liveness,
-            all_init: false,
+            init: generator::InitStates::Distinct,
+            no_assigned_shortcut: false,
             postconditions: Vec::new(),
             // `TLCGet("config").worker` is the threads the check asks for
             workers: generator::TlcWorkers::of(args.threads),
@@ -1055,7 +1058,8 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 libs: args.generator.libs,
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
-                all_init: true,
+                init: generator::InitStates::All,
+                no_assigned_shortcut: false,
                 postconditions: Vec::new(),
                 ..Default::default()
             },
@@ -1299,6 +1303,8 @@ mod tests {
             },
             level: Vec::new(),
             replay: Some(0),
+            view: false,
+            level_overflow: false,
         };
         let refused = Stop::new(
             StopKind::Usage,

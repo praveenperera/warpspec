@@ -263,11 +263,13 @@ fn a_register_writer_s_stop_is_placed() {
     }
 }
 
-/// Where TLC meets another failure first, both `warpspec check` (exact, `--compact`,
-/// `--spill`, `--no-trace`) and `warpspec tlc` stop with exit 1 BEFORE writing any
-/// `-dumpTrace` file or evaluating any `POSTCONDITION` side effect
+/// Where Next generates a successor failing a later invariant before one failing an earlier
+/// invariant, the one-worker replay stops where TLC does, in every storage mode, and only then
+/// writes `-dumpTrace` and runs the `POSTCONDITION` (TLC 2026.12.01: OtherFirst violates B at
+/// x = 1, StopWrites violates Second there, each with 2 generated, 2 distinct, 0 queued at
+/// depth 2, and StopWrites' POSTCONDITION writes `[{"x":0},{"x":1}]`)
 #[test]
-fn a_stop_tlc_does_not_make_is_refused_before_dumps_or_postconditions() {
+fn a_later_invariant_tlc_meets_first_stops_the_run_before_dumps_or_postconditions() {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     let cfg = "INIT Init\nNEXT Next\nINVARIANTS A B\n";
@@ -285,25 +287,23 @@ Post == JsonSerialize(\"witness.json\", ToTrace(CounterExample))
     write_spec(d, "StopWrites", stop_writes, stop_writes_cfg);
     for b in BACKENDS {
         let spill = d.join(format!("spill-other-{b}"));
-        for (mode, more) in modes(arg(&spill)) {
+        let mut modes = modes(arg(&spill)).to_vec();
+        modes.push(("no-trace", vec!["--no-trace"]));
+        for (mode, more) in modes {
             let _ = std::fs::remove_dir_all(&spill);
             let at = format!("{b} {mode}");
             let (code, v) = check(d, "OtherFirst", (OTHER_FIRST, cfg), b, &more);
-            assert_eq!(code, Some(1), "{at}: {v}");
-            assert_eq!(v["result"], "stopped", "{at}: {v}");
-            assert_eq!(v["violation"], Value::Null, "{at}: {v}");
-            assert_eq!(v["trace"], Value::Null, "{at}: {v}");
-            assert!(
-                v["error"]["message"]
-                    .as_str()
-                    .is_some_and(|w| w.contains("TLC meets another failure first")),
-                "{at}: {v}"
-            );
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "B", "{at}: {v}");
+            assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{at}: {v}");
+            if mode != "no-trace" {
+                assert_eq!(
+                    trace(&v),
+                    [(json!(0), false), (json!(1), false)],
+                    "{at}: {v}"
+                );
+            }
         }
-        // `--no-trace` also refuses cleanly rather than reporting the wrong invariant
-        let (code, v) = check(d, "OtherFirst", (OTHER_FIRST, cfg), b, &["--no-trace"]);
-        assert_eq!(code, Some(1), "{b} no-trace: {v}");
-        assert_eq!(v["result"], "stopped", "{b} no-trace: {v}");
 
         let trace_file = d.join(format!("trace-{b}.json"));
         let _ = std::fs::remove_file(&trace_file);
@@ -312,29 +312,28 @@ Post == JsonSerialize(\"witness.json\", ToTrace(CounterExample))
             b,
             &["-dumpTrace", "json", arg(&trace_file), "OtherFirst"],
         );
-        assert_eq!(code, Some(1), "{b}: {text}");
+        assert_eq!(code, Some(12), "{b}: {text}");
         assert!(
-            text.contains("Invariant A is violated, but warpspec cannot give TLC's totals")
-                && !text.contains("states generated,")
-                && !text.contains("The behavior up to this point is"),
+            text.contains("Error: Invariant B is violated.")
+                && text.contains(
+                    "2 states generated, 2 distinct states found, 0 states left on queue."
+                ),
             "{b}: {text}"
         );
-        assert!(
-            !trace_file.exists(),
-            "{b}: trace dump was written before refusal"
-        );
+        assert!(trace_file.exists(), "{b}: no -dumpTrace file");
 
         let witness = d.join("witness.json");
         let _ = std::fs::remove_file(&witness);
         let (code, text) = tlc(d, b, &["StopWrites"]);
-        assert_eq!(code, Some(1), "{b} StopWrites: {text}");
+        assert_eq!(code, Some(12), "{b} StopWrites: {text}");
         assert!(
-            text.contains("Invariant First is violated, but warpspec cannot give TLC's totals"),
+            text.contains("Error: Invariant Second is violated."),
             "{b} StopWrites: {text}"
         );
-        assert!(
-            !witness.exists(),
-            "{b} StopWrites: POSTCONDITION wrote witness.json before refusal"
+        assert_eq!(
+            std::fs::read_to_string(&witness).ok().as_deref(),
+            Some("[{\"x\":0},{\"x\":1}]"),
+            "{b} StopWrites"
         );
     }
 }

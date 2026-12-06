@@ -1,6 +1,6 @@
 ---- MODULE RegisterFan ----
-\* One state sets a register and fans out to 1,024 successors, so a table grown in place
-\* while that one state expands must still keep within the memory budget
+\* One state sets a register and fans out to 1,024 successors, so a table that runs out of
+\* room while that one state expands must still keep within the memory budget
 EXTENDS Naturals, TLC
 VARIABLE x
 Init == x = 0

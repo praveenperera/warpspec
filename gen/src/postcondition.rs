@@ -144,6 +144,8 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         tables,
         levels,
         postconditions_written,
+        java_methods,
+        skipped_defs,
         ..
     } = front(args)?;
     let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
@@ -158,6 +160,8 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         CfgValues {
             scoped: &scoped_values,
             tables: &tables,
+            java_methods,
+            skipped_defs,
         },
         cdot,
         order.clone(),
@@ -173,6 +177,8 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
                 CfgValues {
                     scoped: &scoped_values,
                     tables: &tables,
+                    java_methods: HashMap::new(),
+                    skipped_defs: HashMap::new(),
                 },
                 order.clone(),
                 builtins.clone(),
