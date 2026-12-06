@@ -110,16 +110,15 @@ pub(crate) struct Handed<P: Spec> {
     pub tot: Totals,
     /// Whether this level is Init's, whose states go through the emit site unexpanded
     pub seed: bool,
-    /// This level's states and the first of them not yet expanded: (segment, index)
-    pub cur: Vec<Vec<P::St>>,
-    pub at: (usize, usize),
-    /// The next level's states found so far, all in the table
-    pub next: Vec<Vec<P::St>>,
+    /// This level's states not yet expanded, packed
+    pub cur: Vec<crate::packed::Block>,
+    /// The next level's states found so far, all in the table, packed
+    pub next: Vec<crate::packed::Block>,
     /// Successors found so far that the table had no room for, which may be new or not
     pub pending: Vec<P::St>,
     /// Waiting successors the level's end found new, whose invariants it checked
     pub checked: Vec<P::St>,
-    /// What expanding the states before `at` counted, its errors as expansion errors
+    /// What expanding this level's states before `cur` counted, its errors as expansion errors
     pub acc: Counts,
     /// Whether the run reports a state with no successor as a deadlock
     pub deadlock: bool,
@@ -144,25 +143,14 @@ pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, th
         checked.fps.push(P::fingerprint(st));
     }
     drop(r.checked);
-    let (g0, a0) = r.at;
     let cur = r.cur;
     let next = r.next;
     let h = Handover {
         tot: spill_totals(&r.tot),
         seed: r.seed,
-        // each segment is freed once it is in the frontier
-        cur: Box::new(move |out| {
-            for (g, seg) in cur.into_iter().enumerate().skip(g0) {
-                put_states::<P>(out, &seg[if g == g0 { a0 } else { 0 }..])?;
-            }
-            Ok(())
-        }),
-        next: Box::new(move |out| {
-            for seg in next {
-                put_states::<P>(out, &seg)?;
-            }
-            Ok(())
-        }),
+        // each block is freed once it is in the frontier
+        cur: Box::new(move |out| put_blocks::<P>(out, cur)),
+        next: Box::new(move |out| put_blocks::<P>(out, next)),
         pending,
         checked,
         acc: r.acc,
@@ -185,22 +173,27 @@ pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, th
     Ok((totals(&t), report, paused))
 }
 
-/// Puts `states` packed 2^16 at a time
 /// Whether one fingerprint of `P` stands for several states, under the cfg's SYMMETRY or VIEW
 fn orbits<P: Spec>() -> bool {
     P::meta().symmetry || P::meta().view
 }
 
-fn put_states<P: Spec>(out: &mut dyn Put, states: &[P::St]) -> Result<()> {
-    // cap the packing buffer at ~16 MiB so wide states (up to 512 words) stay bounded
+/// Puts the states of `blocks` up to 2^16 at a time, each block freed once its states are put
+fn put_blocks<P: Spec>(out: &mut dyn Put, blocks: Vec<crate::packed::Block>) -> Result<()> {
+    // cap the buffer at ~16 MiB so wide states (up to 512 words) stay bounded; a block of up to
+    // 1024 states may take it past that once
     let piece = ((16 << 20) / (P::W * 8).max(1)).clamp(1, 1 << 16);
-    let mut words = Vec::with_capacity(piece.min(states.len()) * P::W);
-    for part in states.chunks(piece) {
-        words.clear();
-        for st in part {
-            words.extend_from_slice(st.as_ref());
+    let mut words = Vec::with_capacity(piece.min(crate::packed::BLOCK) * P::W);
+    let mut one = vec![0u64; P::W];
+    for b in blocks {
+        b.each(P::W, &mut one, |s| words.extend_from_slice(s));
+        if words.len() >= piece * P::W {
+            out.put(&words)?;
+            words.clear();
         }
+    }
 
+    if !words.is_empty() {
         out.put(&words)?;
     }
 

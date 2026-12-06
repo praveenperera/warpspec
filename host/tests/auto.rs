@@ -92,6 +92,29 @@ fn the_table_doubles_from_a_tiny_start_and_keeps_tlc_counts() {
 }
 
 #[test]
+fn one_worker_doubles_in_place_spills_partway_through_a_block_and_keeps_tlc_counts() {
+    // one worker expands a level a packed block at a time and doubles the table in place,
+    // weighing the bytes it has packed; past the budget it stops partway through a block, puts
+    // the block's rest back and hands it over with the blocks after it
+    for (model, ram, want) in [("ewd998big_n2", "64K", EWD), ("lm_c6", "2M", LM), ("kvs_small", "8M", KVS)] {
+        let dir = spill_dir(&format!("one-{model}-{ram}"));
+        let r = host(&["gen-cpu-bfs", "--model", model, "--threads", "1", "--skip-liveness", "--auto-start", "16", "--auto-ram", ram, "--auto-spill-dir", dir.to_str().unwrap()]);
+        assert!(r.ok, "{model} {ram}: {}", r.stderr);
+        assert_eq!(counts(&r.json), want, "{model} {ram}");
+        let x = &r.json["extra"];
+        assert_eq!(x["auto"]["spilled"].as_bool(), Some(true), "{model} {ram}: {x}");
+        assert!(x["auto"]["grows"].as_u64().unwrap() > 0, "{model} {ram}: {x}");
+        assert!(x["auto"]["frontier_peak_bytes"].as_u64().unwrap() > 0, "{model} {ram}: {x}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{model} {ram}: files left in {}", dir.display());
+    }
+
+    let r = host(&["gen-cpu-bfs", "--model", "lm_c6", "--threads", "1", "--skip-liveness", "--auto-start", "16"]);
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(counts(&r.json), LM);
+    assert_eq!(r.json["extra"]["auto"]["spilled"].as_bool(), Some(false), "{}", r.json);
+}
+
+#[test]
 fn past_the_budget_the_search_spills_and_keeps_tlc_counts() {
     // budgets that leave the table a few doublings, so the search spills partway through
     for (model, ram, want) in [("ewd998big_n2", "64K", EWD), ("lm_c6", "2M", LM), ("lm_c6", "4M", LM), ("kvs_small", "8M", KVS)] {

@@ -57,6 +57,10 @@ macro_rules! unroll_full {
 #[path = "../../model/cset.rs"]
 mod cset;
 
+// the frontier codec the plain search and the spill tier keep their levels in
+#[path = "../../model/packed.rs"]
+mod packed;
+
 // the GPU liveness pass's steps, which the kernels run too; some items serve only them, or
 // only the gpu feature
 #[allow(dead_code)]

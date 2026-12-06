@@ -11,6 +11,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use color_eyre::eyre::{Result, bail};
@@ -20,6 +22,7 @@ use super::{ERR_TABLE_FULL, Totals, check_err};
 use crate::cset;
 use crate::generated::{Auto, FpTable, GenSink, InitStop, InvFailure, Level, NoRoom, Owed, PrunedFail, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, expand_from_at, grown, human_bytes, in_order, par_over, summary};
 use crate::init_order::Item;
+use crate::packed::{Block, Packer};
 use crate::spill::cpu::Cpu;
 use crate::spill::{Counts, Engine, Expanded, Faults, Handed, Misses};
 use crate::trace::{self, FpSet, PrunedChecks, Target};
@@ -232,12 +235,14 @@ impl<'a, P: Spec> Sink<'a, P> {
                 1 => {
                     self.fresh(s);
                     if self.table.should_proactive_grow(self.added) {
-                        let _ = self.table.try_grow::<P>(self.added, self.pending.len(), &mut self.probes, self.room);
+                        let front = self.front();
+                        let _ = self.table.try_grow::<P>(self.added, front, &mut self.probes, self.room);
                     }
                     return;
                 }
                 _ => {
-                    if self.table.try_grow::<P>(self.added, self.pending.len(), &mut self.probes, self.room) {
+                    let front = self.front();
+                    if self.table.try_grow::<P>(self.added, front, &mut self.probes, self.room) {
                         continue;
                     }
                     if self.table.failed() {
@@ -264,6 +269,11 @@ impl<'a, P: Spec> Sink<'a, P> {
                 }
             }
         }
+    }
+
+    /// Bytes of frontier the sink holds, its new and waiting states whole
+    fn front(&self) -> u64 {
+        (self.added + self.pending.len() as u64) * std::mem::size_of::<P::St>() as u64
     }
 
     /// Counts the new state `s`, notes its invariants and keeps it for the next level; the walk
@@ -773,8 +783,11 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         let at = if single { cursor } else { chunks.get(from).copied().unwrap_or((cur.len(), 0)) };
                         let acc = Counts { gen_all: part.gen_all, gen_in: part.gen_in, ..Default::default() };
                         // the walk over Init noted Init's states, and a growth notes the
-                        // waiting successors, so none waits here noted
-                        let r = Handed::<P> { tot, seed, cur, at, next: part.next, pending: part.pending.into_iter().map(|(s, _)| s).collect(), checked: Vec::new(), acc, deadlock };
+                        // waiting successors, so none waits here noted. The level's states
+                        // not yet expanded and the next level's go over packed, as the plain
+                        // search hands its blocks over
+                        let (cur, next) = (packed_from::<P>(cur, at, threads), packed_from::<P>(part.next, (0, 0), threads));
+                        let r = Handed::<P> { tot, seed, cur, next, pending: part.pending.into_iter().map(|(s, _)| s).collect(), checked: Vec::new(), acc, deadlock };
                         let (tot, notes) = spilled::<P>(inline, threads, table, r, a, deadlock, &mut x)?;
                         found.merge(notes);
                         return Ok((tot, found, x, end));
@@ -803,8 +816,8 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
             }
 
             if single {
-                let base_states = width + part.added + part.pending.len() as u64;
-                let t_ref = TableRef::unique::<P>(&mut table, auto, tot.distinct + part.added, base_states, tot.depth, &mut grows, &mut grow_s);
+                let base_bytes = (width + part.added + part.pending.len() as u64) * st_bytes;
+                let t_ref = TableRef::unique(&mut table, auto, tot.distinct + part.added, base_bytes, tot.depth, &mut grows, &mut grow_s);
                 let mut sink = Sink::<P>::with_table(t_ref, depth + 1, room, !part.pending.is_empty());
                 let (mut g, mut j) = cursor;
                 let mut stop_now = false;
@@ -823,7 +836,8 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         }
                         j += 1;
                         place += 1;
-                        if sink.table.failed() || sink.waiting() || sink.table.must_spill::<P>(sink.added, sink.pending.len(), sink.waiting(), &mut sink.probes, sink.room) {
+                        let front = sink.front();
+                        if sink.table.failed() || sink.waiting() || sink.table.must_spill::<P>(sink.added, front, sink.waiting(), &mut sink.probes, sink.room) {
                             stop_now = true;
                             break;
                         }
@@ -869,6 +883,34 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
 
     let x = extra(&table, grows, grow_s);
     Ok((tot, found, x, end))
+}
+
+/// The states of the segments `segs` from (segment, index) `at` on, packed in order, each
+/// segment packed on one of `threads` workers and freed once packed
+fn packed_from<P: Spec>(segs: Vec<Vec<P::St>>, at: (usize, usize), threads: usize) -> Vec<Block> {
+    let (g0, a0) = at;
+    let segs: Vec<Mutex<Vec<P::St>>> = segs.into_iter().skip(g0).map(Mutex::new).collect();
+    let packed: Vec<Mutex<Vec<Block>>> = segs.iter().map(|_| Mutex::new(Vec::new())).collect();
+    let idx = AtomicUsize::new(0);
+    let run = || {
+        loop {
+            let g = idx.fetch_add(1, Ordering::Relaxed);
+            let Some(seg) = segs.get(g) else { break };
+            let seg = std::mem::take(&mut *seg.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut p = Packer::new(P::W);
+            for s in &seg[if g == 0 { a0.min(seg.len()) } else { 0 }..] {
+                p.push(s.as_ref());
+            }
+            drop(seg);
+            *packed[g].lock().unwrap_or_else(|e| e.into_inner()) = p.finish().0;
+        }
+    };
+    std::thread::scope(|sc| {
+        for _ in 0..threads.min(segs.len()).max(1) {
+            sc.spawn(run);
+        }
+    });
+    packed.into_iter().flat_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
 }
 
 /// The spill tier's CPU engine for `--continue`: the plain engine, noting the failures of
