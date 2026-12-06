@@ -2427,7 +2427,8 @@ pub(crate) mod tests {
         assert_eq!(var("seen"), json!([true, false]));
         let mut text = String::new();
         P::fmt_var(last, P::meta().var_names.iter().position(|x| *x == "trail").unwrap(), &mut text).unwrap();
-        assert_eq!(text, "<<[n |-> 0, who |-> p1], [n |-> 0, who |-> p2]>>");
+        // TLC prints `who` first, the field it interned first (regress/trace_rich-w1.log)
+        assert_eq!(text, "<<[who |-> p1, n |-> 0], [who |-> p2, n |-> 0]>>");
     }
 
     #[test]

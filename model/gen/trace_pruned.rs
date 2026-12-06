@@ -112,7 +112,7 @@ pub unsafe fn store(p: *mut u64, s: &State) {
 
 /// Init's states that satisfy the CONSTRAINT
 pub const INIT: [State; 1] = [
-    [0x2001],
+    [0x1],
 ];
 /// Init's states as TLC counts them generated, before the CONSTRAINT
 pub const INIT_GENERATED: u64 = 1;
@@ -161,7 +161,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1: i64 = (v0 as i64) + 0;
             let v2: i64 = v1.wrapping_add(1i64);
             let v3: bool = 3i64 < v2;
-            let v4: u64 = if v3 { 0u64 } else { 1u64 };
+            let v4: u64 = if v3 { 1u64 } else { 0u64 };
             let v10: bool = v2 == 1i64;
             let v11: bool = v2 == 2i64;
             let v12: bool = v10 | v11;
@@ -194,7 +194,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v6: i64 = (v5 as i64) + 0;
             let v7: i64 = v6.wrapping_add(2i64);
             let v8: bool = 3i64 < v7;
-            let v9: u64 = if v8 { 0u64 } else { 1u64 };
+            let v9: u64 = if v8 { 1u64 } else { 0u64 };
             let v42: bool = v7 == 2i64;
             let v43: bool = v7 == 3i64;
             let v44: bool = v42 | v43;
@@ -235,7 +235,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1: i64 = (v0 as i64) + 0;
             let v2: i64 = v1.wrapping_add(1i64);
             let v3: bool = 3i64 < v2;
-            let v4: u64 = if v3 { 0u64 } else { 1u64 };
+            let v4: u64 = if v3 { 1u64 } else { 0u64 };
             let v10: bool = v2 == 1i64;
             let v11: bool = v2 == 2i64;
             let v12: bool = v10 | v11;
@@ -264,7 +264,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v6: i64 = (v5 as i64) + 0;
             let v7: i64 = v6.wrapping_add(2i64);
             let v8: bool = 3i64 < v7;
-            let v9: u64 = if v8 { 0u64 } else { 1u64 };
+            let v9: u64 = if v8 { 1u64 } else { 0u64 };
             let v42: bool = v7 == 2i64;
             let v43: bool = v7 == 3i64;
             let v44: bool = v42 | v43;
@@ -313,8 +313,8 @@ fn pruned_0(s: &State, it: &[u64]) -> u32 {
     let v1: i64 = (v0 as i64) + 0;
     let v2: i64 = v1.wrapping_add(1i64);
     let v3: bool = 3i64 < v2;
-    let v4: u64 = if v3 { 0u64 } else { 1u64 };
-    let v26: bool = v4 == 1;
+    let v4: u64 = if v3 { 1u64 } else { 0u64 };
+    let v26: bool = v4 == 0;
     if !(v26) {
         return 1;
     }
@@ -329,8 +329,8 @@ fn pruned_1(s: &State, it: &[u64]) -> u32 {
     let v6: i64 = (v5 as i64) + 0;
     let v7: i64 = v6.wrapping_add(2i64);
     let v8: bool = 3i64 < v7;
-    let v9: u64 = if v8 { 0u64 } else { 1u64 };
-    let v58: bool = v9 == 1;
+    let v9: u64 = if v8 { 1u64 } else { 0u64 };
+    let v58: bool = v9 == 0;
     if !(v58) {
         return 1;
     }
@@ -397,7 +397,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1: i64 = (v0 as i64) + 0;
             let v2: i64 = v1.wrapping_add(1i64);
             let v3: bool = 3i64 < v2;
-            let v4: u64 = if v3 { 0u64 } else { 1u64 };
+            let v4: u64 = if v3 { 1u64 } else { 0u64 };
             let v10: bool = v2 == 1i64;
             let v11: bool = v2 == 2i64;
             let v12: bool = v10 | v11;
@@ -461,7 +461,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v6: i64 = (v5 as i64) + 0;
             let v7: i64 = v6.wrapping_add(2i64);
             let v8: bool = 3i64 < v7;
-            let v9: u64 = if v8 { 0u64 } else { 1u64 };
+            let v9: u64 = if v8 { 1u64 } else { 0u64 };
             let v42: bool = v7 == 2i64;
             let v43: bool = v7 == 3i64;
             let v44: bool = v42 | v43;
@@ -548,7 +548,7 @@ pub const INV_ONE_CODE: bool = true;
 #[inline(always)]
 pub fn invariants_hold(s: &State, p: &Params) -> u32 {
     let v76: u64 = (s[0] >> 13) & 0x1;
-    let v77: bool = v76 == 1;
+    let v77: bool = v76 == 0;
     if !(v77) {
         return 1;
     }
@@ -561,7 +561,7 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 /// only as `invariants_hold` runs them, and the runner checks it that way
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
     let v76: u64 = (s[0] >> 13) & 0x1;
-    let v77: bool = v76 == 1;
+    let v77: bool = v76 == 0;
     if k == 1 {
         if !(v77) {
             return 1;
@@ -645,8 +645,8 @@ pub mod trace {
 
     fn u1<V: Visit>(i: u64, v: &mut V) {
         match i {
-            0 => { v.string("hi"); }
-            1 => { v.string("lo"); }
+            0 => { v.string("lo"); }
+            1 => { v.string("hi"); }
             _ => v.model_value("?"),
         }
     }
@@ -838,7 +838,7 @@ pub mod trace {
                 let v1: i64 = (v0 as i64) + 0;
                 let v2: i64 = v1.wrapping_add(1i64);
                 let v3: bool = 3i64 < v2;
-                let v4: u64 = if v3 { 0u64 } else { 1u64 };
+                let v4: u64 = if v3 { 1u64 } else { 0u64 };
                 let v27: bool = v2 == 1i64;
                 let v28: bool = v2 == 2i64;
                 let v30: bool = v2 == 3i64;
@@ -860,7 +860,7 @@ pub mod trace {
                 let v6: i64 = (v5 as i64) + 0;
                 let v7: i64 = v6.wrapping_add(2i64);
                 let v8: bool = 3i64 < v7;
-                let v9: u64 = if v8 { 0u64 } else { 1u64 };
+                let v9: u64 = if v8 { 1u64 } else { 0u64 };
                 let v59: bool = v7 == 2i64;
                 let v60: bool = v7 == 3i64;
                 let v62: bool = v7 == 4i64;

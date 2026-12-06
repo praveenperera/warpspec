@@ -3602,7 +3602,7 @@ fn rec_fields(v: &V) -> Option<Vec<(String, V)>> {
     if fs.is_empty() {
         return None;
     }
-    fs.sort_by(|a, b| a.0.cmp(&b.0));
+    crate::cv::sort_fields(&mut fs);
     Some(fs)
 }
 
@@ -3702,7 +3702,7 @@ fn rec_parts(v: &V) -> Option<(V, Vec<(String, V)>)> {
         };
         fs.push((n, x));
     }
-    fs.sort_by(|a, b| a.0.cmp(&b.0));
+    crate::cv::sort_fields(&mut fs);
     let names = CV::set(fs.iter().map(|(n, _)| CV::Str(n.clone())).collect());
     Some((V::C(names), fs))
 }
@@ -3851,8 +3851,9 @@ fn clash_error(a: &V, b: &V) -> String {
 /// strings the constants make, as TLC interns each string value it makes
 #[derive(Clone, Debug, Default)]
 pub struct TlcOrder {
-    /// The names TLC reads before evaluating anything, by when it read each
-    read: HashMap<String, usize>,
+    /// The names TLC reads before evaluating anything, by when it read each, which order
+    /// every value the generator makes (`crate::cv::name_cmp`)
+    read: Rc<HashMap<String, usize>>,
     /// The strings evaluating the constants made that TLC had not read, by when each was
     /// made; shared by every clone, as the generator and its builtins evaluate together
     made: Rc<RefCell<HashMap<String, usize>>>,
@@ -3867,9 +3868,15 @@ impl TlcOrder {
             read.entry(n).or_insert(next);
         }
         TlcOrder {
-            read,
+            read: Rc::new(read),
             made: Rc::default(),
         }
+    }
+
+    /// Orders every value this thread's generation makes from now on by the names TLC
+    /// reads before evaluating anything (`crate::cv::set_name_order`)
+    pub fn install(&self) {
+        crate::cv::set_name_order(self.read.clone());
     }
 
     /// When TLC interned `name`: among the names it read, or after them all among the
@@ -6549,7 +6556,7 @@ impl<'a> Gen<'a> {
         let y = self.enum_code(cx, &sb, &u)?;
         let code = self.t(cx, "u64", format!("if {cs} {{ {x} }} else {{ {y} }}"));
         let mut names: Vec<&String> = fa.iter().chain(&fb).map(|(n, _)| n).collect();
-        names.sort();
+        names.sort_by(|a, b| crate::cv::name_cmp(a, b));
         names.dedup();
         let mut out = Vec::new();
         for n in names {
@@ -10647,7 +10654,7 @@ impl<'a> Gen<'a> {
                         None => fields.push((n, t)),
                     }
                 }
-                fields.sort_by(|x, y| x.0.cmp(&y.0));
+                crate::cv::sort_fields(&mut fields);
                 Ty::Var {
                     shapes: Rc::new(Univ::new(list)),
                     fields,
@@ -17737,11 +17744,12 @@ impl<'a> Gen<'a> {
     /// DyadicRationals' Reduce as TLC's Java override computes it: the record [num, den]
     /// divided through by the gcd of its fields, which is the same record when that is 1
     fn dyadic_reduce(&self, cx: &mut Cx, r: &V) -> R<V> {
-        let fields: Vec<&str> = match r {
+        let mut fields: Vec<&str> = match r {
             V::Rec(fs) => fs.iter().map(|(n, _)| n.as_str()).collect(),
             V::C(CV::Rec(fs)) => fs.iter().map(|(n, _)| n.as_str()).collect(),
             _ => return Err(format!("DyadicRationals!Reduce of {r:?}")),
         };
+        fields.sort_unstable();
         if fields != ["den", "num"] {
             return Err(format!(
                 "DyadicRationals!Reduce of a record with fields {fields:?}"
@@ -17786,7 +17794,9 @@ impl<'a> Gen<'a> {
         let (nr, dr) = (shrink(&n), shrink(&d));
         let n2 = self.ti(cx, format!("({ni}) / ({gi}).max(1)"), nr);
         let d2 = self.ti(cx, format!("({di}) / ({gi}).max(1)"), dr);
-        Ok(V::Rec(vec![("den".into(), d2), ("num".into(), n2)]))
+        let mut fs = vec![("den".to_string(), d2), ("num".to_string(), n2)];
+        crate::cv::sort_fields(&mut fs);
+        Ok(V::Rec(fs))
     }
 
     /// Bitwise's shiftR as TLC's Java computes it: `n >>> pos` on 32-bit ints, with the
@@ -19777,7 +19787,7 @@ impl<'a> Gen<'a> {
             }
             out.push((n.clone(), v));
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
+        crate::cv::sort_fields(&mut out);
         cx.lazy_dom = (!nested.is_empty()).then_some(LazyDom::Nested(nested));
         cx.fn_origins = OriginTree {
             entries,
@@ -19798,7 +19808,7 @@ impl<'a> Gen<'a> {
             out.push((n.clone(), self.ev(cx, env, x)?));
         }
         // sorted like record values, so [x : S, y : T] and [y : T, x : S] are one set
-        out.sort_by(|a, b| a.0.cmp(&b.0));
+        crate::cv::sort_fields(&mut out);
         Ok(if out.iter().all(|(_, v)| is_const(v)) {
             C(CV::Sym(Box::new(Sym::RecSet(
                 out.into_iter()

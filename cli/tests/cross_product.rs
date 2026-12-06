@@ -1721,13 +1721,12 @@ fn tlc_gives_the_recorded_answers() {
     );
 }
 
-/// A divergence the matrix's fuzzing found on master: warpspec orders strings, model values
-/// and record fields by their text, where TLC orders them by when it interned them (the
-/// cfg's model values first, then the spec's names as they appear). TLC keeps the first
-/// member of a SYMMETRY orbit it generates, so an asymmetric invariant's verdict flips; of
-/// two invariants broken at one depth TLC names the one its order reaches first; and a trace
-/// prints sets and records in another order. Each case holds TLC 2026.11.28's answer and is
-/// ignored until the generator orders these values as TLC does
+/// TLC orders strings, model values and record fields by when it interned them (the cfg's
+/// model values first, then the spec's names as they appear), not by their text. TLC keeps
+/// the first member of a SYMMETRY orbit it generates, so an asymmetric invariant's verdict
+/// depends on it; of two invariants broken at one depth TLC names the one its order reaches
+/// first; and a trace prints sets and records in that order. Each case holds TLC
+/// 2026.11.28's answer
 mod tlc_value_order {
     use std::path::Path;
 
@@ -1777,7 +1776,6 @@ mod tlc_value_order {
     /// TLC generates `x = zb` first and drops `x = ya` as its copy: NotYa holds (2 distinct
     /// of 3 generated states, depth 2) and NotZb fails on `<<None, zb>>`
     #[test]
-    #[ignore = "warpspec orders model values by text, not TLC's intern order"]
     fn symmetry_keeps_the_orbit_member_tlc_generates_first() {
         let dir = tempfile::tempdir().expect("a temp dir");
         for b in BACKENDS {
@@ -1798,7 +1796,6 @@ mod tlc_value_order {
     /// Without SYMMETRY both invariants break at depth 2; TLC meets `x = zb` first and names
     /// NotZb, for model values and for strings alike
     #[test]
-    #[ignore = "warpspec orders strings and model values by text, not TLC's intern order"]
     fn invariants_broken_at_one_depth_are_named_in_tlc_order() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let strings = SPEC
@@ -1824,13 +1821,14 @@ mod tlc_value_order {
         }
     }
 
-    /// TLC prints `{"q", "zz", "m"}` and `[zed |-> 0, abc |-> 1]` in the order it interned
-    /// their strings and field names
+    /// TLC prints `{"zz1", "aa1"}`, `[zed |-> 0, abc |-> 1]`, a set of records and a function
+    /// on strings in the order it interned their strings and field names, the spec's as
+    /// they appear; `"m"` and `"q"` it interned earlier, as names in the standard modules it
+    /// loads with every spec, so `{"q", "zz", "m"}` prints as `{"m", "q", "zz"}`
     #[test]
-    #[ignore = "warpspec prints strings and record fields by text, not TLC's intern order"]
     fn trace_values_print_in_tlc_order() {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let tla = "---- MODULE Print ----\nVARIABLES x, r\nInit == x = {\"q\", \"zz\", \"m\"} /\\ r = [zed |-> 0, abc |-> 1]\nNext == UNCHANGED <<x, r>>\nInv == x = {}\n====\n";
+        let tla = "---- MODULE Print ----\nVARIABLES x, r, y, f, m\nInit == x = {\"zz1\", \"aa1\"} /\\ r = [zed |-> 0, abc |-> 1] /\\ y = {[zed |-> \"zz1\"], [zed |-> \"aa1\"]} /\\ f = [s \\in {\"zz1\", \"aa1\"} |-> s] /\\ m = {\"q\", \"zz\", \"m\"}\nNext == UNCHANGED <<x, r, y, f, m>>\nInv == x = {}\n====\n";
         for b in BACKENDS {
             let (code, v) = check(
                 dir.path(),
@@ -1840,14 +1838,15 @@ mod tlc_value_order {
                 b,
             );
             assert_eq!(code, Some(12), "{b}: {v}");
+            let tla = &v["trace"][0]["tla"];
+            assert_eq!(tla["x"], "{\"zz1\", \"aa1\"}", "{b}: {v}");
+            assert_eq!(tla["r"], "[zed |-> 0, abc |-> 1]", "{b}: {v}");
             assert_eq!(
-                v["trace"][0]["tla"]["x"], "{\"q\", \"zz\", \"m\"}",
+                tla["y"], "{[zed |-> \"zz1\"], [zed |-> \"aa1\"]}",
                 "{b}: {v}"
             );
-            assert_eq!(
-                v["trace"][0]["tla"]["r"], "[zed |-> 0, abc |-> 1]",
-                "{b}: {v}"
-            );
+            assert_eq!(tla["f"], "[zz1 |-> \"zz1\", aa1 |-> \"aa1\"]", "{b}: {v}");
+            assert_eq!(tla["m"], "{\"m\", \"q\", \"zz\"}", "{b}: {v}");
         }
     }
 }

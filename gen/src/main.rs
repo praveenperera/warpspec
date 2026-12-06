@@ -3641,6 +3641,9 @@ fn front(args: &Args) -> Result<Front> {
     // TLC reads the cfg before it parses the spec, so a malformed cfg is reported first
     let parsed = cfg::parse(&args.cfg, args.tlc_ints)?;
     let mut sources = check_spec(args, &mut uses)?;
+    // every value made from here on, the cfg's included, takes TLC's order of the names
+    let order = tlc_order(args, &sources);
+    order.install();
     let cfg::Cfg {
         base: mut cfg,
         scoped_values,
@@ -3972,7 +3975,6 @@ fn front(args: &Args) -> Result<Front> {
     let levels = std::mem::take(&mut sources.levels);
     let all_params = std::mem::take(&mut sources.all_params);
     let parsed = std::mem::take(&mut sources.parsed);
-    let order = tlc_order(args, &sources);
     Ok(Front {
         modules,
         option_scopes,
@@ -10196,12 +10198,12 @@ mod tests {
             &format!("{cfg_strings}VIEW V\n"),
         )
         .unwrap();
-        // x packs as its code in the enum, which lists the strings by their text: "aa_dropped"
-        // is 0 and "zz_kept" 1
-        assert_eq!(all.init, [[1], [0]], "x = \"zz_kept\" comes first");
+        // x packs as its code in the enum, which lists the strings in TLC's order: "zz_kept"
+        // is 0 and "aa_dropped" 1
+        assert_eq!(all.init, [[0], [1]], "x = \"zz_kept\" comes first");
         assert_eq!(m.init_generated, 2);
         // the first listed for the one view, at its place in Init's order
-        assert_eq!(m.init, [[1]], "the VIEW keeps x = \"zz_kept\"");
+        assert_eq!(m.init, [[0]], "the VIEW keeps x = \"zz_kept\"");
         assert_eq!((m.init_at.as_slice(), m.init_views), (&[0][..], 1));
         // a view shared by a later state leaves that state's place counted
         let later = strings
@@ -12187,13 +12189,36 @@ ASSUME (SUBSET (1..13)) \in SUBSET {E \in SUBSET (1..21) : \A e \in E : e <= 13}
                 assert_eq!(low.code.contains(call), reverses, "{name} {d:?}");
             }
         }
-        // a sparse set whose strings TLC interns out of text order reorders via a reversible
+        // a sparse set of strings TLC interns only as the constants make them, "zz" before
+        // "aa", which the values' order takes by their text, reorders via a reversible
         // TLC-order key and lowers to both GPU dialects
-        let out = std::env::temp_dir().join("tla-gpu-gen-msl-SparseMemberOrderNoView.rs");
+        let made = tempfile::tempdir().expect("a temp dir");
+        let spec = std::fs::read_to_string(format!("{dir}/SparseMemberOrder.tla"))
+            .expect("SparseMemberOrder.tla")
+            .replace(
+                "EXTENDS Naturals, FiniteSets",
+                "EXTENDS Naturals, FiniteSets, Sequences",
+            )
+            .replace(
+                "VARIABLES phase, x, s",
+                "ZZ == \"z\" \\o \"z\"\nAA == \"a\" \\o \"a\"\nVARIABLES phase, x, s",
+            )
+            .replace("\"zz\"", "ZZ")
+            .replace("\"aa\"", "AA");
+        assert!(spec.contains("{<<ZZ, 0>>, <<AA, 0>>}"), "{spec}");
+        let (tla, cfg) = (
+            made.path().join("SparseMemberOrder.tla"),
+            made.path().join("SparseMemberOrderNoView.cfg"),
+        );
+        std::fs::write(&tla, spec).expect("write the spec");
+        std::fs::copy(format!("{dir}/SparseMemberOrderNoView.cfg"), &cfg).expect("copy the cfg");
+        let out = made
+            .path()
+            .join("tla-gpu-gen-msl-SparseMemberOrderNoView.rs");
         let args = Args::parse_from([
             "tla-gpu-gen",
-            &format!("{dir}/SparseMemberOrder.tla"),
-            &format!("{dir}/SparseMemberOrderNoView.cfg"),
+            tla.to_str().unwrap(),
+            cfg.to_str().unwrap(),
             out.to_str().unwrap(),
         ]);
         let (model, report) = generate(&args).expect("SparseMemberOrderNoView");
@@ -12207,14 +12232,17 @@ ASSUME (SUBSET (1..13)) \in SUBSET {E \in SUBSET (1..21) : \A e \in E : e <= 13}
                 "SparseMemberOrderNoView {d:?}"
             );
         }
-        // a sparse set whose element type holds nested sets cannot be keyed in TLC order and
-        // is refused cleanly when enumerated in successor order
+        // a sparse set whose element type holds nested sets of strings out of the values'
+        // order, as the constants make them, cannot be keyed in TLC order and is refused
+        // cleanly when enumerated in successor order
         let unkeyable_set = "\
-EXTENDS Naturals, FiniteSets
+EXTENDS Naturals, FiniteSets, Sequences
+ZZ == \"z\" \\o \"z\"
+AA == \"a\" \\o \"a\"
 VARIABLES x, s
-Init == x = <<{\"zz\"}, 0>> /\\ s = {<<{\"zz\"}, 0>>, <<{\"aa\"}, 0>>}
+Init == x = <<{ZZ}, 0>> /\\ s = {<<{ZZ}, 0>>, <<{AA}, 0>>}
 Next == x' \\in s /\\ UNCHANGED s
-TypeOK == x \\in ((SUBSET {\"zz\", \"aa\"}) \\X (0..3000)) /\\ s \\subseteq ((SUBSET {\"zz\", \"aa\"}) \\X (0..3000)) /\\ Cardinality(s) <= 4
+TypeOK == x \\in ((SUBSET {ZZ, AA}) \\X (0..3000)) /\\ s \\subseteq ((SUBSET {ZZ, AA}) \\X (0..3000)) /\\ Cardinality(s) <= 4
 ";
         let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
         let err = match compile_model("sparse-unkeyable-set", &[("Main", unkeyable_set)], cfg) {

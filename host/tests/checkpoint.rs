@@ -346,10 +346,10 @@ fn recover_refuses_other_models_and_damaged_checkpoints() {
 
 #[test]
 fn a_nearly_full_compact_set_resumes_in_the_same_size() {
-    // 2156 buckets hold EWD998 N=2's 16354 states with almost none to spare, more than
+    // 2157 buckets hold EWD998 N=2's 16354 states with almost none to spare, more than
     // key-by-key inserts into the same geometry would fit, so the set must come back as it was
     let args = |extra: &[&str]| {
-        let mut a = vec!["gen-cpu-bfs", "--model", "ewd998big_n2", "--threads", "1", "--skip-liveness", "--slots", "131072", "--compact", "2156"];
+        let mut a = vec!["gen-cpu-bfs", "--model", "ewd998big_n2", "--threads", "1", "--skip-liveness", "--slots", "131072", "--compact", "2157"];
         a.extend_from_slice(extra);
         a.into_iter().map(String::from).collect::<Vec<_>>()
     };

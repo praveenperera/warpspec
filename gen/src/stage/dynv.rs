@@ -823,7 +823,7 @@ impl Gen<'_> {
                 ),
                 Sym::RecSet(fs) => {
                     let mut fs = fs.clone();
-                    fs.sort_by(|a, b| a.0.cmp(&b.0));
+                    crate::cv::sort_fields(&mut fs);
                     let mut parts = Vec::new();
                     for (n, x) in &fs {
                         parts.push(format!("({}u32, {})", self.h_str(n)?, self.lazy_code(x)?));

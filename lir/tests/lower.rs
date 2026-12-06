@@ -50,7 +50,7 @@ fn every_model_lowers_to_both_dialects() {
     assert_eq!(m.meta.init.len(), 192);
     // pending and token.pos are encoded from -1, since Next steps past TypeOK's lower bounds,
     // and TLC interns "white" before "black" so color = [i |-> "white"] comes first
-    assert_eq!(m.meta.init[..2], [0x1c249b739c, 0x1c449b739c]);
+    assert_eq!(m.meta.init[..2], [0x20249b739c, 0x20449b739c]);
     assert_eq!(m.meta.init_generated, 192);
     assert!(!m.meta.check_deadlock);
     assert_eq!(

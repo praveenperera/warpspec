@@ -369,7 +369,7 @@ impl Ty {
                     for (n, s) in fs {
                         out.push((n.clone(), Ty::of_set(s)?));
                     }
-                    out.sort_by(|a, b| a.0.cmp(&b.0));
+                    crate::cv::sort_fields(&mut out);
                     Ty::Rec(out)
                 }
                 // a union of record sets, such as message kinds, holds records of each kind
@@ -546,7 +546,7 @@ impl Ty {
                     None => out.push((n.clone(), t.clone())),
                 }
             }
-            out.sort_by(|x, y| x.0.cmp(&y.0));
+            crate::cv::sort_fields(&mut out);
             Some(out)
         };
         let var = |shapes: Rc<Univ>, fields: Vec<(String, Ty)>| {
@@ -913,7 +913,7 @@ impl Ty {
             return Ok(None);
         }
         let mut shapes = Vec::new();
-        let mut names: BTreeSet<&String> = BTreeSet::new();
+        let mut names: Vec<&String> = Vec::new();
         for x in all {
             match x {
                 CV::Rec(fs) => {
@@ -925,6 +925,9 @@ impl Ty {
                 atom => shapes.push(atom.clone()),
             }
         }
+        // the fields in the order every record keeps them
+        names.sort_by(|a, b| crate::cv::name_cmp(a, b));
+        names.dedup();
         shapes.sort();
         shapes.dedup();
         let bits = slack.unwrap_or(crate::DEFAULT_INT_BITS);
@@ -1493,7 +1496,7 @@ impl Ty {
             })?;
             out.push((n.clone(), t));
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
+        crate::cv::sort_fields(&mut out);
         Ok(Ty::Rec(out))
     }
 

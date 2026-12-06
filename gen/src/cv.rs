@@ -1,6 +1,6 @@
 //! Constant TLA+ values, known when the model is generated
 //!
-//! Sets are kept sorted and deduplicated, records sorted by field name, a function whose
+//! Sets are kept sorted and deduplicated, records sorted by field name (`name_cmp`), a function whose
 //! domain is 1..n is stored as a tuple, and one whose domain is a nonempty set of strings
 //! as a record, so derived equality is TLA+ equality as TLC decides it.
 //! Infinite or large sets that are only ever tested for membership stay symbolic
@@ -10,13 +10,15 @@
 //! element by element (a record's names before its values, a function's domain before
 //! its values), and tuples, records and functions against each other as functions. An
 //! untyped model value comes before any other value. Strings, record names and model
-//! values stay in lexicographic order where TLC uses the order it first saw them in, and
-//! values of other different kinds, which TLC stops on comparing, keep a fixed order
+//! values are ordered by when TLC interned each (`name_cmp`), so a record's fields are
+//! stored, packed and printed in that order, and values of other different kinds, which
+//! TLC stops on comparing, keep a fixed order
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::rc::Rc;
 
 use crate::stage::{Forms, TlcOrder, unknown_form};
 
@@ -151,6 +153,43 @@ impl EvalErrorKind {
             Self::Assert => "assert",
         }
     }
+}
+
+thread_local! {
+    /// The ranks of the names TLC interns before it evaluates anything, for the generation
+    /// under way on this thread (`set_name_order`)
+    static NAME_RANKS: RefCell<Rc<HashMap<String, usize>>> = RefCell::default();
+}
+
+/// Orders strings, model values and record field names for the generation under way on
+/// this thread as TLC orders them (`name_cmp`): the generator sets it from the spec and cfg
+/// before it makes any value, and every value it then sorts, lists or packs follows it
+pub fn set_name_order(ranks: Rc<HashMap<String, usize>>) {
+    NAME_RANKS.with(|r| *r.borrow_mut() = ranks);
+}
+
+/// TLC's order on two strings, model values or record field names (`UniqueString.compareTo`),
+/// which is when it interned each: the names it reads before evaluating anything by when it
+/// read each, then any other name, which it interns later, by its text
+pub fn name_cmp(a: &str, b: &str) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    NAME_RANKS.with(|r| {
+        let r = r.borrow();
+        match (r.get(a), r.get(b)) {
+            (Some(x), Some(y)) => x.cmp(y),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => a.cmp(b),
+        }
+    })
+}
+
+/// Sorts a record's fields in TLC's order of their names (`name_cmp`), the one order every
+/// record the generator holds keeps them in
+pub fn sort_fields<T>(fs: &mut [(String, T)]) {
+    fs.sort_by(|a, b| name_cmp(&a.0, &b.0));
 }
 
 thread_local! {
@@ -764,7 +803,7 @@ impl CV {
     }
 
     pub fn rec(mut fs: Vec<(String, CV)>) -> CV {
-        fs.sort_by(|a, b| a.0.cmp(&b.0));
+        sort_fields(&mut fs);
         CV::Rec(fs)
     }
 
@@ -1031,7 +1070,7 @@ impl CV {
             }
             Sym::RecSet(fs) => {
                 let mut fs = fs.clone();
-                fs.sort_by(|a, b| a.0.cmp(&b.0));
+                sort_fields(&mut fs);
                 let mut parts = Vec::new();
                 for (_, s) in &fs {
                     parts.push(s.elems()?);
@@ -1654,14 +1693,14 @@ impl Ord for CV {
         match (self, o) {
             (CV::Bool(a), CV::Bool(b)) => a.cmp(b),
             (CV::Int(a), CV::Int(b)) => a.cmp(b),
-            (CV::Str(a), CV::Str(b)) | (CV::Model(a), CV::Model(b)) => a.cmp(b),
+            (CV::Str(a), CV::Str(b)) | (CV::Model(a), CV::Model(b)) => name_cmp(a, b),
             (CV::Tup(a), CV::Tup(b)) | (CV::Set(a), CV::Set(b)) => {
                 a.len().cmp(&b.len()).then_with(|| a.cmp(b))
             }
             (CV::Rec(a), CV::Rec(b)) => cmp_fun(
                 a.len(),
                 b.len(),
-                |i| a[i].0.cmp(&b[i].0),
+                |i| name_cmp(&a[i].0, &b[i].0),
                 |i| a[i].1.cmp(&b[i].1),
             ),
             (CV::Fun(a), CV::Fun(b)) => cmp_fun(
