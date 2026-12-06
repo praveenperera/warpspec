@@ -374,7 +374,7 @@
       }
     },
     "eval_error": {
-      "description": "An error evaluating an ASSUME, the initial states, an invariant, a successor, a `[][A]_v` property, a PROPERTY's predicate on an initial state or the VIEW, or an INVARIANT or PROPERTY TLC refuses before it computes a state",
+      "description": "An error evaluating an ASSUME, a constant part of a temporal PROPERTY as the liveness checks are set up, a temporal PROPERTY or fairness condition on a state or step, the initial states, an invariant, a successor, a `[][A]_v` property, a PROPERTY's predicate on an initial state, the VIEW or a specification with no next-state action, or an INVARIANT or PROPERTY TLC refuses before it computes a state",
       "type": "object",
       "required": ["kind", "invariant", "message", "hint"],
       "properties": {
@@ -382,15 +382,16 @@
           "enum": [
             "assumption", "evaluation", "encoding_overflow", "view_evaluation",
             "int_overflow", "int_error", "number_too_big",
-            "assert", "next_evaluation", "init_evaluation",
-            "action_property_assert", "action_property_evaluation",
-            "property_evaluation", "temporal_evaluation",
+            "assert", "next_evaluation", "composed_evaluation", "incomplete_successor",
+            "init_evaluation", "no_next_action", "action_property_assert", "action_property_evaluation",
+            "liveness_evaluation", "property_evaluation", "temporal_evaluation",
             "invariant_level", "tautology"
           ]
         },
         "invariant": { "type": ["string", "null"], "description": "evaluation, encoding_overflow and int errors in an invariant, and invariant_level: the INVARIANT; temporal_evaluation on an initial state: the predicate that raised" },
-        "action": { "type": ["string", "null"], "description": "encoding_overflow, int_overflow and int_error at next, assert and next_evaluation: the action whose successor failed, when known" },
+        "action": { "type": ["string", "null"], "description": "encoding_overflow, int_overflow and int_error at next, assert, next_evaluation, composed_evaluation and incomplete_successor: the action whose successor failed, when known" },
         "property": { "type": "string", "description": "action_property_assert and action_property_evaluation: the PROPERTY whose `[][A]_v` conjunct failed; property_evaluation: the predicate that raised, such as `P: initial predicate` or `Q: state predicate 1`; temporal_evaluation without an initial state: the PROPERTY whose constant part failed to evaluate as TLC built its tableau" },
+        "atom": { "type": "string", "description": "liveness_evaluation only: the temporal PROPERTY's or fairness condition's part whose evaluation failed, such as `Live: state predicate 0`" },
         "computing": { "type": "string", "description": "int_overflow only: the operation TLC names, such as `2147483647+1`" },
         "numeral": { "type": "string", "description": "number_too_big only: the numeral outside TLC's integers" },
         "site": {
@@ -431,7 +432,7 @@
       "required": ["kind", "message", "hint"],
       "properties": {
         "kind": {
-          "enum": ["usage", "spec", "config", "generation", "build", "gpu_unavailable", "capacity", "runner"]
+          "enum": ["usage", "spec", "config", "generation", "build", "gpu_unavailable", "capacity", "recount_limit", "runner"]
         },
         "message": { "type": "string" },
         "hint": { "type": ["string", "null"] }
@@ -509,7 +510,7 @@
       "type": "object",
       "required": ["kind", "name", "states", "depth", "trace", "trace_error"],
       "properties": {
-        "kind": { "enum": ["invariant", "evaluation", "encoding_overflow", "assert", "next_evaluation", "init_evaluation", "deadlock"] },
+        "kind": { "enum": ["invariant", "evaluation", "encoding_overflow", "assert", "next_evaluation", "composed_evaluation", "incomplete_successor", "init_evaluation", "deadlock"] },
         "name": { "type": ["string", "null"] },
         "states": { "$ref": "#/$defs/count", "description": "States that failed this way" },
         "depth": { "$ref": "#/$defs/count", "description": "States in the shortest trace to one" },

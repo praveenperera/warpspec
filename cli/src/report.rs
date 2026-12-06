@@ -123,6 +123,8 @@ pub struct Draft {
     pub stopped_dfid: Option<Stats>,
     /// Where a breadth-first search was when a failure stopped it, which TLC reports
     pub stopped_bfs: Option<StoppedBfs>,
+    /// Generated initial states reported by the runner's summary, when present
+    pub init_generated: Option<u64>,
     /// What `--coverage` and `--dump-dot` reported
     pub diagnostics: Diagnostics,
     /// The cfg's ALIAS, which the traces are printed through
@@ -138,6 +140,8 @@ pub struct Draft {
     pub overflow_sites: Vec<crate::widen::Site>,
     /// A successor overflowed in the level where the reported invariant failed
     pub level_overflow: bool,
+    /// The model's SPECIFICATION has no `[][Next]_v`, from its generation
+    pub no_next_action: bool,
     /// Evaluating the constants read or wrote outside the spec and cfg
     pub effects: bool,
     /// What adaptive re-layout did, and the layout flags the last run had; set once the
@@ -178,6 +182,7 @@ impl Draft {
             continue_search: false,
             stopped_dfid: None,
             stopped_bfs: None,
+            init_generated: None,
             diagnostics: Diagnostics::default(),
             alias: None,
             trace_dumps: Vec::new(),
@@ -185,6 +190,7 @@ impl Draft {
             symmetry_liveness: None,
             overflow_sites: Vec::new(),
             level_overflow: false,
+            no_next_action: false,
             effects: false,
             auto_widen: None,
         }
@@ -240,6 +246,8 @@ impl Report {
                         raised: Raised::Error,
                         ..
                     } => ("next_evaluation", None),
+                    EvalError::Composed { .. } => ("composed_evaluation", None),
+                    EvalError::Incomplete { .. } => ("incomplete_successor", None),
                     EvalError::ActionProperty {
                         raised: Raised::Assert,
                         ..
@@ -250,6 +258,7 @@ impl Report {
                     } => ("action_property_evaluation", None),
                     EvalError::Init(_) => ("init_evaluation", None),
                     EvalError::InitView => ("view_evaluation", None),
+                    EvalError::NoNextAction => ("no_next_action", None),
                     EvalError::InvariantLevel(n) => ("invariant_level", Some(n.clone())),
                     EvalError::Tautology => ("tautology", None),
                     EvalError::Temporal { .. } => ("temporal_evaluation", None),
@@ -258,6 +267,11 @@ impl Report {
                         ("temporal_evaluation", Some(atom.clone()))
                     }
                     EvalError::NumberTooBig { .. } => ("number_too_big", None),
+                    EvalError::LivenessAtom {
+                        raised: Some(Raised::Assert),
+                        ..
+                    } => ("liveness_assert", None),
+                    EvalError::LivenessAtom { .. } => ("liveness_evaluation", None),
                     EvalError::Int { at, error } => (
                         match error {
                             IntError::Overflow { .. } => "int_overflow",
@@ -280,10 +294,13 @@ impl Report {
                         at: OverflowAt::Next { action },
                         ..
                     }
-                    | EvalError::Next { action, .. } => error["action"] = json!(action),
+                    | EvalError::Next { action, .. }
+                    | EvalError::Composed { action }
+                    | EvalError::Incomplete { action } => error["action"] = json!(action),
                     EvalError::ActionProperty { property, .. }
                     | EvalError::Temporal { property, .. } => error["property"] = json!(property),
                     EvalError::InitAtom(atom) => error["property"] = json!(atom),
+                    EvalError::LivenessAtom { atom, .. } => error["atom"] = json!(atom),
                     _ => {}
                 }
                 // the false check TLC reported with its state beside the atom's error
@@ -702,6 +719,13 @@ fn plural(n: u64) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
+/// The words naming the action a successor was computed with, if the trace names one
+fn with_action(action: Option<&str>) -> String {
+    action
+        .map(|a| format!(" with action {a}"))
+        .unwrap_or_default()
+}
+
 /// One failure of a `--continue` search, how often and how deep it first occurred
 fn found_line(f: &Found) -> String {
     let n = f.states;
@@ -729,6 +753,14 @@ fn found_line(f: &Found) -> String {
                 Raised::Error => format!("Evaluating a successor{with} failed in"),
             }
         }
+        Failure::Composed { action } => format!(
+            "Evaluating an action composition{} failed in",
+            with_action(action.as_deref())
+        ),
+        Failure::Incomplete { action } => format!(
+            "A successor{} leaves a variable unassigned in",
+            with_action(action.as_deref())
+        ),
         Failure::Deadlock => "Deadlock reached in".to_string(),
         Failure::Init(m) => return format!("{m}, after the initial states before it."),
     };
@@ -982,6 +1014,11 @@ pub fn describe(v: &Verdict) -> String {
                 Raised::Error => format!("Error: Evaluating Next failed computing a successor{with}."),
             }
         }
+        Verdict::Error(EvalError::Composed { action }) => format!("Error: Evaluating an action composition (\\cdot) failed computing a successor{}.", with_action(action.as_deref())),
+        Verdict::Error(EvalError::Incomplete { action }) => match action {
+            Some(a) => format!("Error: Successor state is not completely specified by action {a} of the next-state relation."),
+            None => "Error: Successor state is not completely specified by the next-state action.".to_string(),
+        },
         Verdict::Error(EvalError::ActionProperty { property, raised }) => match raised {
             Raised::Assert => format!("Error: Evaluating action property {property} failed: the first argument of Assert evaluated to FALSE."),
             Raised::Error => format!("Error: Evaluating action property {property} failed."),
@@ -990,6 +1027,11 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Error(EvalError::Tautology) => "Error: Temporal formula is a tautology (its negation is unsatisfiable).".to_string(),
         Verdict::Error(EvalError::Temporal { property, failure }) => format!("Error: Evaluating a constant part of the temporal property {property} failed as TLC builds its tableau: {}", failure.message()),
         Verdict::Error(EvalError::Init(m)) => format!("Error: {m}."),
+        Verdict::Error(EvalError::LivenessAtom { atom, raised }) => match raised {
+            Some(Raised::Assert) => format!("Error: Evaluating the liveness check {atom} failed: the first argument of Assert evaluated to FALSE."),
+            Some(Raised::Error) | None => format!("Error: Evaluating the liveness check {atom} failed."),
+        },
+        Verdict::Error(EvalError::NoNextAction) => "Error: No next state actions defined to generate successor states from.".to_string(),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a), .. })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed."),
         Verdict::Error(EvalError::Int { at: OverflowAt::Invariant { name, initial: false, .. }, error }) => format!("Error: Evaluating invariant {name} failed.\n{}", error.message()),
         Verdict::Error(EvalError::Int { error, .. }) => format!("Error: {}", error.message()),
@@ -1037,6 +1079,15 @@ pub fn eval_hint(
         (EvalError::PrunedInvariant { .. }, _) => Some(
             "TLC reports an error evaluating this invariant too, then replays the parent state's Next on the pruned successor as it prints the trace".to_string(),
         ),
+        (
+            EvalError::LivenessAtom {
+                raised: Some(Raised::Error) | None,
+                ..
+            },
+            _,
+        ) => Some(
+            "TLC stops with this error too as it checks the temporal PROPERTY or fairness condition on a state or step, such as a division by zero".to_string(),
+        ),
         (EvalError::InitView, _) => Some(
             "TLC stops with this error too, such as a function the view applies outside its domain".to_string(),
         ),
@@ -1049,11 +1100,15 @@ pub fn eval_hint(
         (EvalError::Init(_), _) => Some(
             "TLC stops computing the initial states with this error too; fix the expression Init evaluates".to_string(),
         ),
+        (EvalError::Incomplete { .. }, _) => Some(
+            "TLC stops with this error too: each branch of the action must assign every variable, such as with `UNCHANGED y`".to_string(),
+        ),
         (
             EvalError::Next {
                 raised: Raised::Error,
                 ..
             }
+            | EvalError::Composed { .. }
             | EvalError::ActionProperty {
                 raised: Raised::Error,
                 ..
@@ -1072,7 +1127,12 @@ pub fn eval_hint(
                 raised: Raised::Assert,
                 ..
             }
+            | EvalError::LivenessAtom {
+                raised: Some(Raised::Assert),
+                ..
+            }
             | EvalError::Assumption(_)
+            | EvalError::NoNextAction
             | EvalError::Int { .. }
             | EvalError::NumberTooBig { .. }
             | EvalError::InvariantLevel(_)

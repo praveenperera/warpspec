@@ -936,7 +936,7 @@ impl Gen<'_> {
         // raises them
         let rank = |k: &Kind| match k {
             Kind::Error | Kind::ModuleError => 0,
-            Kind::Overflow(_) => 1,
+            Kind::Overflow(_) | Kind::Incomplete => 1,
             Kind::Constrained => 2,
             Kind::Truncated => 3,
             Kind::Assert => 4,
@@ -1222,7 +1222,7 @@ impl<'a> Gen<'a> {
     /// atom's does, so an action inside it only tests the successor
     pub fn all_assigned(&self, br: &Cx) -> bool {
         match &self.layout {
-            Some(l) => l.vars.iter().all(|(n, _)| br.assigns.contains_key(n)),
+            Some(l) => !l.vars.is_empty() && l.vars.iter().all(|(n, _)| br.assigns.contains_key(n)),
             None => self.vars.iter().all(|n| br.assigns.contains_key(n)),
         }
     }
@@ -1263,6 +1263,8 @@ impl<'a> Gen<'a> {
             hs.push(self.lift(&mut b0, s)?);
         }
         let g = self.h_witness_nest(&mut b0, env, &tlc_levels(bounds, hs), body)?;
+        // each witness the loop found compared the subscript of an `ENABLED <<A>>_v`
+        b0.compared = std::mem::take(&mut b0.changed);
         Ok(Some((b0, g)))
     }
 
@@ -1285,7 +1287,17 @@ impl<'a> Gen<'a> {
             let brs = self.enumerate(body, &env2, start)?;
             let mut seen: HashSet<crate::stage::Stmt> = sub.stmts.iter().cloned().collect();
             let mut acc = V::C(CV::Bool(false));
-            for b in brs {
+            for mut b in brs {
+                // an `ENABLED <<A>>_v` takes a witness of A only where its step changes v,
+                // and the loop's guard is all that leaves it, so v is compared here
+                let mut changed = None;
+                if b.changed && !b.dead && b.failed.is_none() {
+                    match self.enabled_changed(&mut b)? {
+                        Some(c) => changed = Some(c),
+                        None if b.failed.is_none() => b.dead = true,
+                        None => {}
+                    }
+                }
                 for st in &b.stmts {
                     if seen.insert(st.clone()) {
                         sub.stmts.push(st.clone());
@@ -1301,6 +1313,9 @@ impl<'a> Gen<'a> {
                 }
                 if b.dead || b.failed.is_some() {
                     continue;
+                }
+                if let Some(c) = changed {
+                    g = self.and(sub, g, c)?;
                 }
                 acc = self.or(sub, acc, g)?;
                 if matches!(acc, V::C(CV::Bool(true))) {

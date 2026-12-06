@@ -675,6 +675,10 @@ pub enum Kind {
     Truncated,
     /// outside the encoding: the run must stop with an error, which names the site
     Overflow(SiteId),
+    /// a successor that leaves a variable unassigned, which TLC generates and then rejects
+    /// with its error (exit 75), at [`INCOMPLETE_SITE`]: placed and merged as an encoding
+    /// check, which no wider layout settles
+    Incomplete,
     /// an error TLC raises while building the successor, such as a function applied outside
     /// its domain: the run stops even if a CONSTRAINT or ACTION_CONSTRAINT would prune the
     /// successor
@@ -696,6 +700,7 @@ pub enum CheckClass {
     Constrained,
     Truncated,
     Overflow(Why),
+    Incomplete,
     Error,
     ModuleError,
     Assert,
@@ -718,6 +723,7 @@ impl Kind {
         match self {
             Kind::Truncated => cut(),
             Kind::Overflow(site) => Kind::Overflow(site),
+            Kind::Incomplete => Kind::Incomplete,
             Kind::Assert => Kind::Assert,
             Kind::ModuleError => Kind::ModuleError,
             Kind::Error | Kind::Constrained => Kind::Error,
@@ -726,7 +732,7 @@ impl Kind {
 
     /// Whether a failed check of this kind leaves the encoding, whatever its site
     pub fn overflows(self) -> bool {
-        matches!(self, Kind::Overflow(_))
+        matches!(self, Kind::Overflow(_) | Kind::Incomplete)
     }
 
     pub fn class(self) -> CheckClass {
@@ -736,6 +742,7 @@ impl Kind {
             Kind::Overflow(id) => {
                 CheckClass::Overflow(SITES.with(|t| t.borrow().0[id.0 as usize - 1].why))
             }
+            Kind::Incomplete => CheckClass::Incomplete,
             Kind::Error => CheckClass::Error,
             Kind::ModuleError => CheckClass::ModuleError,
             Kind::Assert => CheckClass::Assert,
@@ -1026,6 +1033,9 @@ pub struct Cx {
     /// Checks before this index are not merged into, so a check raised for one invariant
     /// stays apart from the invariants before it
     pub check_floor: usize,
+    /// The consumer the checks being raised belong to, which a memoized value staged for
+    /// another owner raises again
+    pub check_owner: CheckOwner,
     /// While set, checks are appended unmerged, so truncating `checks` undoes them
     pub no_merge: bool,
     /// How many checks were raised through `check`, and how many were pushed past it
@@ -1077,22 +1087,35 @@ pub struct Cx {
     pub over: Option<Rc<BTreeMap<String, V>>>,
     /// in the second action of `A \\cdot B`, which may not compose again
     pub cdot_second: bool,
+    /// The index in `checks` from which they are raised inside an action composition
+    /// `A \\cdot B`, whose errors TLC raises as its general error (`COMPOSED_SITE`)
+    pub composed_from: Option<usize>,
+    /// The index in `err_at` from which its errors are raised inside an action composition,
+    /// as `composed_from` is in `checks`
+    pub composed_err_from: Option<usize>,
+    /// walking the conjuncts after an action of `A \\cdot B`, where TLC hands a composition's
+    /// first successors to a vector that counts none as generated, so a composition there
+    /// builds no ghost
+    pub cdot_inner: bool,
+    /// the branch's assignments hold the successor of a step it is checked on, as a liveness
+    /// step atom's do, so `A \\cdot B` is evaluated as TLC evaluates it, not walked
+    pub step: bool,
     /// the level of the state being evaluated, when it is known while staging
     /// (`--explain-error`), which `TLCGet("level")` then reads as a constant
     pub level: Option<i64>,
+    /// The levels of the states an action composition's actions read, past the level of the
+    /// state being expanded
+    pub step_levels: StepLevels,
     /// a successor of the first action of `A \\cdot B`, which TLC counts as generated, and
     /// so against a deadlock, but does not explore
     pub ghost: bool,
     /// The TLC action this branch belongs to, for counterexample traces
     pub act: Act,
     /// each Error check raised, with how many guards over the current state, over primed
-    /// variables, and how many family levels preceded it: TLC raises it before evaluating
-    /// the guards and domains after it. Where no successor is built (`builds_nothing`) a
-    /// Truncated check is kept here too, with its kind, since the guards after it may read
-    /// the value it cut short
-    /// Error checks with `(pre.len(), post.len(), family.len(), effects.run().len())` at the
-    /// point each was raised, so a probe slot checks it under only the guards and runtime
-    /// effects that preceded it
+    /// variables, how many family levels, and how many runtime effects preceded it: TLC raises
+    /// it before evaluating the guards, domains and effects after it. Where no successor is
+    /// built (`builds_nothing`) a Truncated check is kept here too, with its kind, since the
+    /// guards after it may read the value it cut short
     pub err_at: Vec<(String, usize, usize, usize, usize, Kind)>,
     /// the branch ends at a guard that is false wherever it is evaluated, after raising errors
     /// that hold under the guards before them, so it yields only those errors
@@ -1112,6 +1135,17 @@ pub struct Cx {
     /// stops at the first branch that yields a successor, so a branch that fails even with no
     /// guard fails only where no earlier branch witnessed the action
     pub witness: bool,
+    /// Searching `ENABLED <<A>>_v` for a witness, whose subscript the step must change, as
+    /// TLC tests it after each of A's witnesses before it takes the next (Tool.java enabled,
+    /// CHANGED): a loop over the witnesses of A's last step compares it inside the loop
+    /// (`Gen::enabled_changed`)
+    pub changed: bool,
+    /// The branch's guard holds only where its step changes the subscript of the
+    /// `ENABLED <<A>>_v` being searched, which the loop over its witnesses compared
+    pub compared: bool,
+    /// Which of TLC's procedures walks the branch's action, which decides how it takes the
+    /// conjuncts left once every variable is assigned
+    pub walk: Walk,
     /// Inside an `ENABLED` that an instantiated module states (`I!Spec`'s fairness, or an
     /// invariant `I!CanGo`): the substituted variables of the instances that enclose the
     /// statement, each primed as a variable of its own, unbound until the action assigns it,
@@ -1125,6 +1159,12 @@ pub struct Cx {
     /// Staging a liveness atom, which unrolls each runtime domain into at most `LIVE_UNROLL`
     /// branches
     pub live: bool,
+    /// Inside an `ENABLED`, or a first action of `A \\cdot B` one reaches, where Print, PrintT
+    /// and TLCSet are refused, as a liveness atom refuses them: the search for a witness is
+    /// not where TLC does them. `A \\cdot B` in Next searches A as a witness too, but A's
+    /// effects happen there as Next's do, so the composition inherits this rather than
+    /// deriving it from `witness`
+    pub effects_barred: bool,
     /// Set when counting a fork collapsed a function or recursive operator applied to a
     /// loop level's value into one boolean, which counts its forks only for a constant
     /// argument; the family then unrolls instead
@@ -1199,11 +1239,85 @@ impl Cx {
     }
 }
 
+/// The procedure of TLC's that walks an action
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Walk {
+    /// The successor walk (Tool.java getNextStates): Next, and the first action of a
+    /// composition wherever it is, which once every variable is assigned tests the conjuncts
+    /// still to come as Booleans (getNextStatesAllAssigned)
+    #[default]
+    Successors,
+    /// The search ENABLED makes (Tool.java enabled), which walks every conjunct as it comes
+    Enabled,
+}
+
+/// The levels of the current and next state an action reads in Next, past the level of the
+/// state being expanded: 0 and 1, except inside an action composition. TLC takes the first
+/// action of `A \cdot B` into a state that keeps the current state's level, and the second
+/// from A's successor, one level deeper, into the state Next was building (Tool.java
+/// getNextStates, OPCODE_cdot), so `TLCGet("level")` reads these there
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepLevels {
+    pub now: i64,
+    pub next: NextLevel,
+}
+
+/// The level of the next state an action reads
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextLevel {
+    /// Past the level of the state being expanded
+    Past(i64),
+    /// This level whatever the current state's, as the empty state TLC evaluates the first
+    /// action of a Boolean `A \cdot B` into has its initial level (Tool.java eval, OPCODE_cdot)
+    Fixed(i64),
+}
+
+impl Default for StepLevels {
+    fn default() -> Self {
+        Self {
+            now: 0,
+            next: NextLevel::Past(1),
+        }
+    }
+}
+
+impl StepLevels {
+    /// The levels in the first action of a composition: its successor keeps the current
+    /// state's level (`s0.copyWith(s1)`)
+    pub fn first(self) -> Self {
+        Self {
+            now: self.now,
+            next: NextLevel::Past(self.now),
+        }
+    }
+
+    /// The levels in the second action of a composition and the conjuncts after it: its
+    /// current state is a successor of this one, and its next state the one Next was building
+    pub fn second(self) -> Self {
+        Self {
+            now: self.now + 1,
+            next: self.next,
+        }
+    }
+}
+
+/// The site a model names for a successor that leaves a variable unassigned
+/// ([`Kind::Incomplete`]), which TLC generates and then rejects; no entry of the site table.
+/// The host's and the trace readers' `INCOMPLETE_SITE`
+pub const INCOMPLETE_SITE: u64 = u64::MAX - 3;
+
+/// The site a model names for an error TLC raises inside an action composition `A \cdot B`,
+/// which TLC reports as its general error (exit 255) where the same error elsewhere in Next
+/// is its error computing a successor (exit 75); no entry of the site table. The host's and
+/// the trace readers' `COMPOSED_SITE`
+pub const COMPOSED_SITE: u64 = u64::MAX - 4;
+
 /// The overflow site a failed check of kind `k` leaves in `t[0]`: its entry in the site
-/// table, or 0 for an error TLC raises
-pub fn site_of(k: Kind) -> u32 {
+/// table, [`INCOMPLETE_SITE`], or 0 for an error TLC raises
+pub fn site_of(k: Kind) -> u64 {
     match k {
-        Kind::Overflow(site) => site.0,
+        Kind::Overflow(site) => u64::from(site.0),
+        Kind::Incomplete => INCOMPLETE_SITE,
         _ => 0,
     }
 }
@@ -1365,12 +1479,27 @@ pub struct Log {
     count: usize,
 }
 
+/// Who runs the checks a staging raises. Consumers that run in a fixed order, as the
+/// invariants do, share `Ordered`: a later one reusing an earlier one's value runs after its
+/// checks passed. A liveness state atom is evaluated only where its tableau node reaches it,
+/// so it is `Atom(k)` and runs the checks of every value it reads itself
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CheckOwner {
+    /// Invariants, actions and every other consumer whose checks run in staging order
+    #[default]
+    Ordered,
+    /// The liveness state atom of this index, which runs its checks on its own
+    Atom(usize),
+}
+
 /// A staged value with what staging it did that a reuse must repeat
 #[derive(Clone, Debug)]
 pub struct Memo {
     v: V,
     /// the checks staging it raised
     checks: Vec<Logged>,
+    /// the owner whose checks those were, so a reuse by another owner raises them again
+    owner: CheckOwner,
     /// the conds staging it was under, which guard those checks on the branch already
     conds: Vec<String>,
     /// whether staging it read a state variable
@@ -1821,6 +1950,13 @@ enum Replaced<'n> {
     Not,
 }
 
+impl Memo {
+    /// Whether staging the value read a primed variable
+    pub fn used_prime(&self) -> bool {
+        self.used_prime
+    }
+}
+
 #[derive(Clone)]
 pub enum Bind<'a> {
     Val(V),
@@ -2202,6 +2338,18 @@ pub(crate) fn op_scope_id(body: &Ast, env: &Env<'_>) -> u64 {
     }
 }
 
+/// The error reading `v'` before the action assigns it. TLC raises its evaluation error
+/// where the read is reached, as when a conjunct reads `v'` before a later one assigns it,
+/// in Next, ENABLED or the first action of a composition a property or invariant tests;
+/// Init reads no primes
+fn unassigned_prime(cx: &Cx, v: &str) -> String {
+    if !cx.init {
+        eval_error(format!("{UNDEFINED_IDENT}{v}{UNDEFINED_IDENT_END}"))
+    } else {
+        format!("{v}' read before it is assigned")
+    }
+}
+
 pub fn lookup<'e, 'a>(env: &'e Env<'a>, name: &str) -> Option<&'e Bind<'a>> {
     lookup_frame(env, name).map(|f| &f.b)
 }
@@ -2339,6 +2487,9 @@ pub struct Gen<'a> {
     /// Whether `eq` is staged for a caller that raises TLC's errors comparing sets itself,
     /// so it leaves them out (`Gen::same`)
     pub quiet_sets: Cell<bool>,
+    /// How many `ENABLED` expressions have been staged, so a caller can tell whether what it
+    /// staged searches an action
+    pub enabled_staged: Cell<u64>,
     /// How TLC holds the function each state variable holds, found once (`Gen::var_dom`)
     pub var_doms: RefCell<HashMap<String, IntDomain>>,
     /// How TLC holds the set each state variable holds, joined over the values the staged
@@ -2369,6 +2520,10 @@ pub struct Gen<'a> {
     /// Whether more conjuncts follow the action being enumerated that its continuation
     /// (`act::Cont`) does not carry, as for the body of an `\\E` a family slot walks
     pub cont: Cell<bool>,
+    /// `UNCHANGED v` for the subscript of the `ENABLED <<A>>_v` being searched, with its
+    /// scope, held without its lifetime, so `Gen` stays covariant in it
+    /// (`act::Gen::with_enabled_sub`)
+    pub enabled_sub: RefCell<Option<crate::act::SubErased>>,
     /// whether a module writes `\\cdot`, so `act::CDOT` is action composition
     pub cdot: bool,
     /// Boolean temps that test one bit of a runtime bitset word: temp -> (word code, bit),
@@ -2414,6 +2569,10 @@ pub struct Gen<'a> {
     /// Under `VIEW`, `v -> deps` recording which unprimed state variables' flatness `v'` relied
     /// on in `Next`, so transitive dependencies (`s' = t`, `x' \in s`) are checked together
     pub view_flat_flow: RefCell<BTreeMap<String, BTreeSet<String>>>,
+    /// Whether TLC's successor walk tests the conjuncts still to come as Booleans once every
+    /// variable is assigned, as it does unless run with -nowarning
+    /// (Tool.java `getNextStatesAllAssigned`)
+    pub assigned_shortcut: bool,
     /// Resolves a lowered expression node to SANY's `"line a, col b to line c, col d of
     /// module M"` location on demand (only called when reporting a tableau error)
     pub expr_loc: Option<ExprLoc<'a>>,
@@ -2450,6 +2609,19 @@ pub const NEG_EXPONENT: &str =
 
 /// Whether `m` is one of TLC's errors in its 32-bit integer arithmetic, which `--tlc-ints`
 /// checks as the model runs and the CLI reports with TLC's code
+/// TLC's error for a primed variable Next reads before it assigns it, around the name
+const UNDEFINED_IDENT: &str = "In evaluation, the identifier ";
+const UNDEFINED_IDENT_END: &str = " is either undefined or not an operator.";
+
+/// Whether `m` is TLC's error for a primed variable Next reads before it assigns it, which
+/// the spec raises wherever the read is reached, so it fails the branch with no guard too
+pub fn is_unassigned_prime(m: &str) -> bool {
+    m.strip_prefix(crate::cv::EVAL_ERROR)
+        .and_then(|m| m.strip_prefix(UNDEFINED_IDENT))
+        .and_then(|m| m.strip_suffix(UNDEFINED_IDENT_END))
+        .is_some_and(|v| !v.is_empty() && !v.contains(char::is_whitespace))
+}
+
 pub fn is_int_error(m: &str) -> bool {
     m.starts_with(OVERFLOW_PREFIX) || m == ZERO_POW || m.starts_with(NEG_EXPONENT)
 }
@@ -11185,7 +11357,7 @@ impl<'a> Gen<'a> {
                 .assigns
                 .get(v)
                 .cloned()
-                .ok_or_else(|| format!("{v}' read before it is assigned"));
+                .ok_or_else(|| unassigned_prime(cx, v));
         }
         if cx.init {
             cx.invalidate_held(v);
@@ -13740,9 +13912,10 @@ impl<'a> Gen<'a> {
                 self.mark_guarded();
             }
             // the checks staging raised must hold under this use's guards, as staging again
-            // would make them; under the same guards or more they hold already, but a
-            // staging in progress must still log them for its own later uses
-            let held = cx.conds.starts_with(&m.conds);
+            // would make them; under the same guards or more they hold already for the same
+            // owner, but a staging in progress must still log them for its own later uses.
+            // Another owner may run where the staging's owner did not, so it raises them
+            let held = cx.conds.starts_with(&m.conds) && m.owner == cx.check_owner;
             for (inner, c, k) in m.checks {
                 let n = cx.conds.len();
                 cx.conds.extend(inner);
@@ -13794,6 +13967,7 @@ impl<'a> Gen<'a> {
                 Memo {
                     v: v.clone(),
                     checks,
+                    owner: cx.check_owner,
                     conds: cx.conds.clone(),
                     read_state,
                     used_prime,
@@ -14166,6 +14340,14 @@ impl<'a> Gen<'a> {
     pub fn is_forkless(&self, e: &'a Ast, env: &Env<'a>) -> bool {
         !self.reaches(e, env, &|a| {
             matches!(a, Ast::Or(_) | Ast::Quant(..) | Ast::Bin("=>", ..))
+        })
+    }
+
+    /// Whether `e`, or a definition it names, calls TLC's `Print`, `PrintT` or `TLCSet`,
+    /// whose effects TLC runs each time it evaluates `e`
+    pub fn runs_effects(&self, e: &'a Ast, env: &Env<'a>) -> bool {
+        self.reaches(e, env, &|a| {
+            matches!(a, Ast::Apply(n, _) if matches!(n.as_str(), "Print" | "PrintT" | "TLCSet"))
         })
     }
 
@@ -15405,6 +15587,12 @@ impl<'a> Gen<'a> {
                 }
                 _ => {
                     let g = graph(s).ok_or("Tail of a non-sequence")?;
+                    // Init is constant, so Tail(<<>>) there is reached, and TLC reports it
+                    if g.is_empty() && cx.init {
+                        return Err(eval_error(
+                            "Attempted to apply Tail to the empty sequence".into(),
+                        ));
+                    }
                     // Tail(<<>>), or Tail of a function whose domain is not 1..n, is TLC's
                     // error where it is reached, so an unreached branch holding one still checks
                     if g.is_empty() || seq_graph(s).is_none() {
@@ -18717,7 +18905,7 @@ impl<'a> Gen<'a> {
                 cx.assigns
                     .get(v)
                     .cloned()
-                    .ok_or_else(|| format!("{v}' read before it is assigned"))
+                    .ok_or_else(|| unassigned_prime(cx, v))
             }
             _ if cx.init => Err(format!("prime of {x:?} in Init")),
             // e' for an expression: e with every variable read primed
@@ -19676,7 +19864,7 @@ impl<'a> Gen<'a> {
                 .assigns
                 .get(&v)
                 .cloned()
-                .ok_or_else(|| format!("{v}' read before it is assigned"))?;
+                .ok_or_else(|| unassigned_prime(cx, &v))?;
             let old = self.read_old(cx, &v)?;
             let same = self.eq(cx, &new, &old)?;
             acc = self.and(cx, acc, same)?;
@@ -21443,20 +21631,30 @@ impl<'a> Gen<'a> {
 
     /// ENABLED A in the current state: some branch of A has its guards hold
     fn enabled(&self, cx: &mut Cx, env: &Env<'a>, a: &'a Ast) -> R<V> {
+        self.enabled_staged.set(self.enabled_staged.get() + 1);
         // the branch enumeration below starts from the current state, so `(ENABLED A)'`
         // would be decided on the wrong state
         if cx.primed {
             return Err("ENABLED under a prime".into());
         }
-        if cx.init {
-            return Err("ENABLED in Init".into());
-        }
         // a state known only at run time in the second action of `A \\cdot B` is not
-        // searched; one held as constants, as an ALIAS's is, is searched from those values
-        let over = match &cx.over {
-            Some(o) if o.values().all(is_const) => Some(o.clone()),
-            Some(_) => return Err("ENABLED in the second action of \\cdot".into()),
-            None => None,
+        // searched; one held as constants, as an ALIAS's is or an initial state Init has
+        // assigned every variable of, is searched from those values
+        let over = if cx.init {
+            if !self
+                .vars
+                .iter()
+                .all(|v| cx.assigns.get(v).is_some_and(is_const))
+            {
+                return Err("ENABLED in Init before it assigns every variable a constant".into());
+            }
+            Some(Rc::new(cx.assigns.clone()))
+        } else {
+            match &cx.over {
+                Some(o) if o.values().all(is_const) => Some(o.clone()),
+                Some(_) => return Err("ENABLED in the second action of \\cdot".into()),
+                None => None,
+            }
         };
         let known_state = over.is_some();
         let base = Cx {
@@ -21474,12 +21672,14 @@ impl<'a> Gen<'a> {
             conds: cx.conds.clone(),
             cursor: Some(self.loop_cursor()),
             witness: true,
+            effects_barred: true,
+            walk: Walk::Enabled,
             // substitution does not reach the primes of an ENABLED that M states
             fresh: self.inst_scope.get(&(a as *const Ast as usize)).cloned(),
             enabled_at: frames_made(),
             ..Default::default()
         };
-        let brs = self.enumerate(a, env, base)?;
+        let brs = self.isolated(|| self.enumerate(a, env, base))?;
         let mut seen: std::collections::HashSet<Stmt> = cx.stmts.iter().cloned().collect();
         // TLC searches A only where the IF and CASE conditions around the ENABLED hold
         let mut reach = V::C(CV::Bool(true));
@@ -21531,6 +21731,127 @@ impl<'a> Gen<'a> {
                 continue;
             }
             acc = self.or(cx, acc, g)?;
+            if matches!(acc, V::C(CV::Bool(true))) {
+                break;
+            }
+        }
+        Ok(acc)
+    }
+
+    /// `A \\cdot B` on a step whose successor `cx` assigns every variable, as TLC evaluates it
+    /// (Tool.java eval, OPCODE_cdot): A from the current state into a state with nothing
+    /// assigned, then B as a Boolean from each of those states to the successor, until one
+    /// holds. Anywhere else the composition is outside an action
+    fn ev_cdot(&self, cx: &mut Cx, env: &Env<'a>, a: &'a Ast, b: &'a Ast) -> R<V> {
+        // TLC refuses a composition it reaches without its property, which a walk of Next
+        // stages where reached (`act::Gen::enumerate_cdot_cont`); a Boolean one stops here
+        if let Some(reason) = self.builtins.cdot_disabled() {
+            return Err(format!(
+                "action composition (\\cdot), which TLC evaluates only with -D{}=true, and {reason}",
+                crate::const_eval::CDOT_PROPERTY
+            ));
+        }
+        if cx.primed
+            || cx.init
+            || cx.over.is_some()
+            || !self.vars.iter().all(|v| cx.assigns.contains_key(v))
+        {
+            return Err("\\cdot outside an action".into());
+        }
+        let base = Cx {
+            stmts: Vec::new(),
+            src: cx.src,
+            cache: cx.cache.clone(),
+            memo: cx
+                .memo
+                .iter()
+                .filter(|(_, m)| !m.used_prime)
+                .map(|(k, m)| (k.clone(), m.clone()))
+                .collect(),
+            // A runs only where the step reaches the composition, so its effects are under the
+            // guards before it as well as the conditions it is under
+            conds: cx
+                .conds
+                .iter()
+                .chain(&cx.pre)
+                .chain(&cx.post)
+                .cloned()
+                .collect(),
+            no_family: true,
+            witness: true,
+            // A's effects happen where the composition is evaluated: in Next as Next's, and
+            // refused inside an ENABLED or a liveness atom
+            effects_barred: cx.effects_barred || cx.live,
+            when: cx.when,
+            level: cx.level,
+            // A's successor is a fresh state at TLC's initial level, not one past this one
+            step_levels: StepLevels {
+                now: cx.step_levels.now,
+                next: NextLevel::Fixed(1),
+            },
+            ..Default::default()
+        };
+        let brs = self.isolated(|| self.enumerate(a, env, base))?;
+        let mut seen: HashSet<Stmt> = cx.stmts.iter().cloned().collect();
+        let mut reach = V::C(CV::Bool(true));
+        for c in cx.conds.clone() {
+            reach = self.and(cx, reach, V::B(format!("({c})")))?;
+        }
+        // TLC collects all of A's successors before it evaluates B on any, so each of A's
+        // errors is raised wherever the composition is reached, whatever B gives
+        let mut held = Vec::new();
+        for br in brs {
+            if br.ghost {
+                return Err("\\cdot inside the first action of \\cdot".into());
+            }
+            for st in &br.stmts {
+                if seen.insert(st.clone()) {
+                    cx.stmts.push(st.clone());
+                }
+            }
+            // A's prints and register writes run as TLC collects A, whatever B gives
+            cx.effects.absorb(&br.effects);
+            let mut g = V::C(CV::Bool(true));
+            for c in br.pre.iter().chain(&br.post) {
+                g = self.and(cx, g, V::B(c.clone()))?;
+            }
+            for (c, k) in self.witness_checks(cx, &br, &g, &reach)? {
+                self.push_check(cx, c, k);
+            }
+            if br.dead || br.failed.is_some() {
+                continue;
+            }
+            held.push((br, g));
+        }
+        // then B as a Boolean from each of A's successors in turn, until one holds
+        let mut acc = V::C(CV::Bool(false));
+        for (br, g) in held {
+            let open = self.not(cx, acc.clone())?;
+            let open = self.and(cx, reach.clone(), open)?;
+            let at = self.and(cx, g, open)?;
+            let held = match &at {
+                V::C(CV::Bool(false)) => continue,
+                V::C(CV::Bool(true)) => None,
+                v => Some(bv(v)?),
+            };
+            // B reads the state A built as its unprimed variables, one level deeper, and
+            // nothing staged over the current state
+            let over = cx.over.replace(Rc::new(br.assigns.clone()));
+            let src = cx.src.take();
+            let memo = std::mem::take(&mut cx.memo);
+            let levels = cx.step_levels;
+            cx.step_levels = levels.second();
+            let r = match &held {
+                Some(cs) => Self::under(cx, cs, true, |cx| self.ev(cx, env, b)),
+                None => self.ev(cx, env, b),
+            };
+            cx.over = over;
+            cx.src = src;
+            cx.memo = memo;
+            cx.step_levels = levels;
+            let v = r?;
+            let v = self.and(cx, at, v)?;
+            acc = self.or(cx, acc, v)?;
             if matches!(acc, V::C(CV::Bool(true))) {
                 break;
             }
@@ -22716,6 +23037,12 @@ impl<'a> Gen<'a> {
         {
             return Ok(r);
         }
+        // an action composition evaluates its actions itself, A into fresh states and B from
+        // each until one holds, so neither may first be evaluated here as a Boolean over the
+        // step, which would run their effects and raise their errors where TLC does not
+        if op == crate::act::CDOT && self.cdot {
+            return self.ev_cdot(cx, env, a, b);
+        }
         // short-circuit forms first: TLC evaluates `=>` lazily
         if op == "=>" {
             let x = self.ev(cx, env, a)?;
@@ -22927,7 +23254,6 @@ impl<'a> Gen<'a> {
                     Ok(norm(V::Fun(kv)))
                 }
             }
-            op if op == crate::act::CDOT && self.cdot => Err("\\cdot outside an action".into()),
             _ => Err(format!("unsupported operator {op}")),
         }
     }

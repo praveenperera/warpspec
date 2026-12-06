@@ -253,9 +253,10 @@ pub fn compile_program(
             NvrtcError::Compile { log } => CompileError::Compile { log },
             e => CompileError::Nvrtc(e),
         })?;
-    // a cache that cannot be written costs the next check a compile, nothing more
+    // a cache that cannot be written costs the next check a compile, nothing more; a cubin
+    // that landed before the PTX failed still grew the cache, so the session trims it
     let cache_written = cache.is_some_and(|dir| {
-        write_cached(dir, &key, out.cubin.as_deref(), out.ptx.as_deref()).is_ok()
+        write_kernels(dir, &key, out.cubin.as_deref(), out.ptx.as_deref()).landed > 0
     });
     Ok(Kernels {
         model: model.clone(),
@@ -528,34 +529,64 @@ fn read_owned_kernel<T>(
     Some(parsed)
 }
 
+/// What [`write_kernels`] put in the cache. Each file lands whole or not at all, and the first
+/// that fails stops the write, so the files before it stay: a write that stops short may still
+/// have grown the cache
+pub(crate) struct KernelWrite {
+    /// How many files landed
+    pub(crate) landed: usize,
+    /// Why the write stopped short, when it did
+    pub(crate) error: Option<std::io::Error>,
+}
+
 /// Stores what NVRTC or direct PTX made under `key`, stamped with [`CUBIN_CACHE_MAGIC`] /
 /// [`PTX_CACHE_HEADER`]; each file goes in under a temporary name and is renamed into place
 /// through the root-anchored cache directory, so a concurrent check never reads half a file and
 /// a symlink is never followed or overwritten. A file at either name that [`is_kernel_head`]
 /// does not own is foreign and kept, failing the write
+pub(crate) fn write_kernels(
+    dir: &CacheDir,
+    key: &str,
+    cubin: Option<&[u8]>,
+    ptx: Option<&str>,
+) -> KernelWrite {
+    let mut landed = 0;
+    let mut write = |name: String, bytes: &[u8], cubin: bool| -> std::io::Result<()> {
+        let owns = |f: &mut std::fs::File| owns_kernel(cubin, f);
+        dir.write_atomic(name, bytes, Replace::Owned(&owns))?;
+        landed += 1;
+        Ok(())
+    };
+    let wrote = (|| -> std::io::Result<()> {
+        if let Some(c) = cubin {
+            let mut stamped = Vec::with_capacity(CUBIN_CACHE_MAGIC.len() + c.len());
+            stamped.extend_from_slice(CUBIN_CACHE_MAGIC);
+            stamped.extend_from_slice(c);
+            write(format!("{key}.cubin"), &stamped, true)?;
+        }
+        if let Some(p) = ptx {
+            let stamped = format!("{PTX_CACHE_HEADER}{p}");
+            write(format!("{key}.ptx"), stamped.as_bytes(), false)?;
+        }
+        Ok(())
+    })();
+    KernelWrite {
+        landed,
+        error: wrote.err(),
+    }
+}
+
+/// [`write_kernels`], as whether every file landed
 pub(crate) fn write_cached(
     dir: &CacheDir,
     key: &str,
     cubin: Option<&[u8]>,
     ptx: Option<&str>,
 ) -> std::io::Result<()> {
-    if let Some(c) = cubin {
-        let mut stamped = Vec::with_capacity(CUBIN_CACHE_MAGIC.len() + c.len());
-        stamped.extend_from_slice(CUBIN_CACHE_MAGIC);
-        stamped.extend_from_slice(c);
-        let owns = |f: &mut std::fs::File| owns_kernel(true, f);
-        dir.write_atomic(format!("{key}.cubin"), &stamped, Replace::Owned(&owns))?;
+    match write_kernels(dir, key, cubin, ptx).error {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    if let Some(p) = ptx {
-        let stamped = format!("{PTX_CACHE_HEADER}{p}");
-        let owns = |f: &mut std::fs::File| owns_kernel(false, f);
-        dir.write_atomic(
-            format!("{key}.ptx"),
-            stamped.as_bytes(),
-            Replace::Owned(&owns),
-        )?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -589,15 +620,23 @@ mod tests {
             std::fs::write(dir.path().join(&name), notes).unwrap();
         }
         assert!(read_cached(&cache, key).is_none());
-        let refused = write_cached(&cache, key, Some(cubin), Some(ptx)).unwrap_err();
+        // the foreign cubin stops the write before anything lands
+        let refused = write_kernels(&cache, key, Some(cubin), Some(ptx));
+        assert_eq!(refused.landed, 0);
+        let refused = refused.error.expect("the foreign cubin stops the write");
         assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(
             std::fs::read_to_string(dir.path().join(format!("{key}.cubin"))).unwrap(),
             notes
         );
         std::fs::remove_file(dir.path().join(format!("{key}.cubin"))).unwrap();
-        let refused = write_cached(&cache, key, Some(cubin), Some(ptx)).unwrap_err();
+        // the cubin lands before the foreign PTX stops the write, and the write says so, so
+        // the session that made it still trims the cache
+        let partial = write_kernels(&cache, key, Some(cubin), Some(ptx));
+        assert_eq!(partial.landed, 1);
+        let refused = partial.error.expect("the foreign PTX stops the write");
         assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(read_cached(&cache, key), Some((Some(cubin.to_vec()), None)));
         assert_eq!(
             std::fs::read_to_string(dir.path().join(format!("{key}.ptx"))).unwrap(),
             notes

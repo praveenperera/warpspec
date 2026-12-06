@@ -1,4 +1,4 @@
-/* The warpspec model ABI, version 12, for C99 (host/src/model_abi.rs is the reference)
+/* The warpspec model ABI, version 13, for C99 (host/src/model_abi.rs is the reference)
  *
  * A model library exports `warpspec_model_vtable`, returning a table that stays valid while
  * the library is loaded. A state is `words` 64-bit words. Every callback may run on many
@@ -25,7 +25,8 @@
  * for an older model. Version 12 appends init_at, the place in Init's order of each initial
  * state and pruned failure, numbers each effect runtime.start does by the place it follows,
  * and adds prints to ws_model_runtime so read-only runtime queries are not treated as printing.
- * A runner reads all twelve
+ * Version 13 appends live_solutions, which gives TLC's liveness solutions in evaluation order
+ * (checkAction, checkState, and ordered tableau node predicates). A runner reads all thirteen
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -34,7 +35,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 12u
+#define WS_ABI_VERSION 13u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -212,6 +213,19 @@ typedef struct {
 } ws_successor_batch;
 
 typedef struct {
+    ws_u32_slice action;
+    ws_u32_slice state;
+    size_t init_nodes;
+    const ws_u32_slice *nodes;
+    size_t n_nodes;
+} ws_live_solution;
+
+typedef struct {
+    const ws_live_solution *solutions;
+    size_t n_solutions;
+} ws_live_solutions;
+
+typedef struct {
     uint32_t abi_version; /* first in every version, so a runner reads it before the rest */
     const ws_model_meta *meta;
     void *ctx;
@@ -267,6 +281,11 @@ typedef struct {
        the states' own indices, kept states first; the effects still pass those places. A
        runner does every effect of an older table's start before it checks the first state */
     ws_u32_slice init_at;
+    /* version 13, with liveness: TLC's liveness solutions, in evaluation order, giving each
+       solution's checkAction (atom << 1 | step), checkState (state atoms), and ordered tableau
+       node predicates (first init_nodes initial, each literal atom << 1 | positive). NULL reads
+       as every non-initial state atom found on admission */
+    const ws_live_solutions *live_solutions;
 } ws_model_vtable;
 
 #endif

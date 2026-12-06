@@ -24,7 +24,7 @@ use warpspec_lir::gpu::{Blocker, Kind as BlockerKind, Location, SubjectKind};
 use warpspec_syntax::lower::Ast;
 
 use crate::cv::{CV, R, Univ, eval_error};
-use crate::stage::{Cx, Env, Gen, Kind, TlcOrder, V};
+use crate::stage::{Cx, Env, Gen, Kind, NextLevel, TlcOrder, V};
 use crate::ty::Ty;
 
 /// When TLC evaluates an expression, which decides what the runtime operators do there
@@ -111,6 +111,25 @@ impl Effects {
     /// Drops the effects the model runs, keeping those evaluated while generating
     pub fn clear_run(&mut self) {
         self.truncate_run(0);
+    }
+
+    /// Appends the effects `other` staged that these do not hold yet, in `other`'s order, as
+    /// where code evaluated on a branch of its own runs on this one too
+    pub fn absorb(&mut self, other: &Effects) {
+        let Some(o) = &other.0 else {
+            return;
+        };
+        let e = self.get();
+        for t in &o.run {
+            if !e.run.contains(t) {
+                e.run.push(t.clone());
+            }
+        }
+        for x in &o.start {
+            if !e.start.contains(x) {
+                e.start.push(x.clone());
+            }
+        }
     }
 
     /// Takes the effects the model runs
@@ -390,6 +409,19 @@ impl<'a> Gen<'a> {
     /// `None` to leave the call to the rest of the evaluator
     pub fn runtime_op(&self, cx: &mut Cx, env: &Env<'a>, n: &str, args: &'a [Ast]) -> Option<R<V>> {
         if cx.when == When::Other {
+            // a state whose level is known, as a trace's state an ALIAS reads, reads it, and
+            // under a prime the level of the state it steps to
+            if let (Some(l), ("TLCGet", [k])) = (cx.level, (n, args))
+                && let Ok(Some(Key::Level)) = self.tlc_key(cx, env, k)
+            {
+                self.volatile();
+                let level = match cx.step_levels.next {
+                    _ if !cx.primed => l,
+                    NextLevel::Past(p) => l + p,
+                    NextLevel::Fixed(f) => f,
+                };
+                return Some(Ok(V::C(CV::Int(level))));
+            }
             return None;
         }
         match (n, args) {
@@ -485,25 +517,32 @@ impl<'a> Gen<'a> {
         let max = i64::from(i32::MAX);
         // a state whose level is known reads it as a constant: Next's state and an
         // invariant's are both at it, and a successor is one level past it
+        // past the level of the state Next expands: its successor's under a prime, and an
+        // action composition's states inside one
+        let past = match cx.when {
+            When::Next if cx.primed => match cx.step_levels.next {
+                NextLevel::Past(p) => Some(p),
+                NextLevel::Fixed(f) => return Ok(V::C(CV::Int(f))),
+            },
+            When::Next => Some(cx.step_levels.now),
+            _ => None,
+        };
         if let Some(l) = cx.level {
-            return Ok(V::C(CV::Int(match cx.when {
-                When::Next if cx.primed => l + 1,
-                _ => l,
-            })));
+            return Ok(V::C(CV::Int(l + past.unwrap_or(0))));
         }
         Ok(match cx.when {
             When::Init => V::C(CV::Int(0)),
             When::InitState => V::C(CV::Int(1)),
             // `TLCGet("level")'` is the level of the successor, as TLC evaluates it there
-            When::Next if cx.primed => {
-                self.rt.note("TLCGet(\"level\")");
-                let l = self.ti(cx, "rt::level()".into(), Some((1, max - 1)));
-                let V::I(l) = l else { unreachable!() };
-                self.ti(cx, format!("{l} + 1"), Some((2, max)))
-            }
             When::Next => {
                 self.rt.note("TLCGet(\"level\")");
-                self.ti(cx, "rt::level()".into(), Some((1, max)))
+                let past = past.unwrap_or(0);
+                let l = self.ti(cx, "rt::level()".into(), Some((1, max - past.max(0))));
+                if past == 0 {
+                    return Ok(l);
+                }
+                let V::I(l) = l else { unreachable!() };
+                self.ti(cx, format!("{l} + {past}"), Some((1 + past, max)))
             }
             When::Successor => {
                 self.rt.note("TLCGet(\"level\")");
@@ -683,7 +722,7 @@ impl<'a> Gen<'a> {
     /// does: the IF arms and short-circuits around it, and in Next the guards of its branch
     /// evaluated before it
     fn effect_guard(&self, cx: &mut Cx) -> R<Option<String>> {
-        if cx.witness || cx.live {
+        if cx.effects_barred || cx.live {
             return Err(
                 "Print, PrintT or TLCSet inside ENABLED or a liveness PROPERTY is not supported"
                     .into(),

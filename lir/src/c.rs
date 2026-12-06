@@ -193,8 +193,9 @@ pub fn emit(m: &Module, d: Dialect) -> Result<String, Blocker> {
     emit_text(m, cxx).map_err(|why| Blocker::construct(d.backend(), why))
 }
 
-/// The model's functions only the CPU runner's traces call, left out of the kernels
-const CPU_TRACE_FNS: &[&str] = &["fault", "live_step_fault"];
+/// The model's functions only the CPU runner calls, for its traces and its replay of Init,
+/// left out of the kernels
+const CPU_TRACE_FNS: &[&str] = &["fault", "live_step_fault", "live_init", "live_atom_fault"];
 
 fn emit_text(m: &Module, d: Cxx) -> R<String> {
     let mut e = Emitter {

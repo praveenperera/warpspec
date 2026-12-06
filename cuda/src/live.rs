@@ -12,10 +12,12 @@
 //! graph before it reports it
 //!
 //! The caller sizes the recording from a safety search of the same model, so it needs no
-//! growth and a count that differs from that search's is an error. Failures are reported in
-//! the CPU pass's order: an invariant, deadlock or encoding overflow first, then per level a
-//! `[][A]_v` conjunct, a step atom's error and a state atom's error. The GPU keeps no order
-//! within a level, so a level where two steps fail different conjuncts, or two atoms err, is
+//! growth and a count that differs from that search's is an error. Init's states are checked
+//! in Init's order (`init_at`), as TLC checks them. Past Init, failures are reported in the CPU
+//! pass's order: an invariant, deadlock or encoding overflow first, then per level a step
+//! atom's error and a state atom's error. The GPU keeps no order within a level, so a level
+//! where a step fails a `[][A]_v` conjunct, which TLC counts the states only up to, where a
+//! safety stop and an atom error occur together, or where two atoms err, is
 //! [`Verdict::Unordered`], which the caller checks on the CPU instead
 //!
 //! The driver is generic over [`Device`], so the crate's tests run it on warpspec-ptx's host
@@ -385,25 +387,6 @@ impl Options {
     }
 }
 
-/// Which kind of property conjunct failed outside a liveness check
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PropertyKind {
-    /// A state predicate, on an initial state
-    Initial,
-    /// A `[][A]_v` conjunct, on a step Next generated
-    Action,
-}
-
-impl PropertyKind {
-    /// The runner's `kind`
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Initial => "initial",
-            Self::Action => "action",
-        }
-    }
-}
-
 /// How the pass ended
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -413,13 +396,8 @@ pub enum Verdict {
     Stopped(Stop),
     /// Evaluating a liveness atom raised an error
     AtomError(AtomError),
-    /// Evaluating this `[][A]_v` conjunct on a step raised an error
-    ActionError(String),
-    /// A property conjunct failed outside a liveness check
-    PropertyViolated {
-        kind: PropertyKind,
-        property: String,
-    },
+    /// The named PROPERTY's initial predicate is false on an initial state
+    InitialViolated(String),
     /// Check `check` of `property` failed, with a lasso the host checked against the graph
     Temporal {
         property: String,
@@ -1075,10 +1053,7 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
                         InitPropCheck::Holds => {}
                         InitPropCheck::Violated(k) => {
                             apply_cutoff(tot, cut, kept_seen);
-                            return Ok(Some(Verdict::PropertyViolated {
-                                kind: PropertyKind::Initial,
-                                property: live.init[k].0.clone(),
-                            }));
+                            return Ok(Some(Verdict::InitialViolated(live.init[k].0.clone())));
                         }
                         // `temp_err == 0` guarantees every ordinary temporal atom succeeded, so
                         // any error here is in a PROPERTY's initial predicate
@@ -1123,10 +1098,7 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
                             }
                             if let Some((name, _)) = live.init.get(k) {
                                 apply_cutoff(tot, cut, kept_seen);
-                                return Ok(Some(Verdict::PropertyViolated {
-                                    kind: PropertyKind::Initial,
-                                    property: name.clone(),
-                                }));
+                                return Ok(Some(Verdict::InitialViolated(name.clone())));
                             }
                         }
                     }
@@ -1158,9 +1130,7 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
         tot.gen_all = meta.init_generated + c[R_GEN_ALL];
         tot.gen_in = meta.init_states() as u64 + c[R_GEN_IN];
         tot.distinct = c[R_STATES];
-        if let Some(v) = stop(&c)? {
-            return Ok(Some(v));
-        }
+        let stopped = stop(&c)?;
         let depth = tot.depth;
         let unordered = |a: String, b: String| {
             Verdict::Unordered(format!("at depth {depth} one step {a} and another {b}"))
@@ -1177,35 +1147,70 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
                 )
             }
         };
-        // TLC checks a [][A]_v conjunct on each transition as it generates it, before it
-        // evaluates any liveness predicate on the states reached
-        if let Some((a, b)) = failures(&c, 0) {
-            if a != b {
-                return Ok(Some(unordered(step(a), step(b))));
+        let atom_err_msg = |base: u32, x: u64| {
+            format!(
+                "fails evaluating liveness atom {}",
+                live.atom_name(base, x as u32)
+            )
+        };
+        let step_err = failures(&c, 1);
+        let state_err = failures(&c, 2);
+        // TLC evaluates an atom no tableau reads on a state only as it expands the state, an
+        // order the recording keeps no record of
+        if let Some((a, b)) = state_err
+            && !(live.only_found_on_admission(a as u32) && live.only_found_on_admission(b as u32))
+        {
+            return Ok(Some(Verdict::Unordered(format!(
+                "at depth {depth} a new state {}, which TLC evaluates only as it expands the state",
+                atom_err_msg(0, a)
+            ))));
+        }
+        if let Some(v) = stopped {
+            // TLC stops at the first failure it meets in source-state order: a step's failed
+            // `[][A]_v` conjunct or an earlier source state's step/state atom error can come
+            // before a later source state's error, failed invariant or deadlock
+            if let Some((a, _)) = failures(&c, 0) {
+                return Ok(Some(unordered(step(a), "stops the search".into())));
             }
-            let key = a - 1;
-            let (name, _) = &live.action[(key / 2) as usize];
-            return Ok(Some(if key % 2 == 0 {
-                Verdict::PropertyViolated {
-                    kind: PropertyKind::Action,
-                    property: name.clone(),
-                }
+            if let Some((a, _)) = step_err {
+                return Ok(Some(unordered(
+                    atom_err_msg(live.state_atoms, a),
+                    "stops the search".into(),
+                )));
+            }
+            if let Some((a, _)) = state_err {
+                return Ok(Some(unordered(
+                    atom_err_msg(0, a),
+                    "stops the search".into(),
+                )));
+            }
+            return Ok(Some(v));
+        }
+        // TLC checks a [][A]_v conjunct on each transition as it generates it, before it
+        // evaluates any liveness predicate on the states reached, and counts the states only
+        // up to the first step that fails one, which the GPU keeps no order to find
+        if let Some((a, b)) = failures(&c, 0) {
+            return Ok(Some(if a != b {
+                unordered(step(a), step(b))
             } else {
-                Verdict::ActionError(name.clone())
+                Verdict::Unordered(format!(
+                    "at depth {depth} a step {}, and TLC counts the states only up to the first that does",
+                    step(a)
+                ))
             }));
         }
-        for (kind, base) in [(1, live.state_atoms), (2, 0)] {
-            if let Some((a, b)) = failures(&c, kind) {
+        if let (Some((a, _)), Some((b, _))) = (step_err, state_err) {
+            return Ok(Some(unordered(
+                atom_err_msg(live.state_atoms, a),
+                atom_err_msg(0, b),
+            )));
+        }
+        for (found, base) in [(step_err, live.state_atoms), (state_err, 0)] {
+            if let Some((a, b)) = found {
                 return Ok(Some(if a == b {
                     atom(base, a, AtomPhase::Search)
                 } else {
-                    let err = |x: u64| {
-                        format!(
-                            "fails evaluating liveness atom {}",
-                            live.atom_name(base, x as u32)
-                        )
-                    };
-                    unordered(err(a), err(b))
+                    unordered(atom_err_msg(base, a), atom_err_msg(base, b))
                 }));
             }
         }

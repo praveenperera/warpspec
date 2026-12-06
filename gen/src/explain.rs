@@ -118,12 +118,8 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
     let found = match site {
         Site::Next => {
             let next = match (&cfg.spec, &cfg.next) {
-                (Some(spec), _) => g
-                    .spec_parts(spec)
-                    .map_err(|m| eyre!(m))?
-                    .next
-                    .ok_or(eyre!("SPECIFICATION {spec} has no [][Next]_vars"))?,
-                (None, Some(n)) => &g.cfg_def(n).ok_or(eyre!("no NEXT {n}"))?.body,
+                (Some(spec), _) => g.spec_parts(spec).map_err(|m| eyre!("{m:?}"))?.next,
+                (None, Some(n)) => Some((&g.cfg_def(n).ok_or(eyre!("no NEXT {n}"))?.body, None)),
                 (None, None) => bail!("the cfg names no NEXT"),
             };
             let named = |names: &[String], what: &str| {
@@ -134,14 +130,21 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
             };
             let state_constraints = named(&cfg.constraints, "CONSTRAINT")?;
             let action_constraints = named(&cfg.action_constraints, "ACTION_CONSTRAINT")?;
-            next_error(
-                &g,
-                next,
-                &state_constraints,
-                &action_constraints,
-                state,
-                level,
-            )
+            match next {
+                Some(next) => next_error(
+                    &g,
+                    next,
+                    &state_constraints,
+                    &action_constraints,
+                    state,
+                    level,
+                ),
+                // TLC stops on the first state it would explore
+                None => Found::Error {
+                    message: crate::NO_NEXT.into(),
+                    kind: EvalErrorKind::Core,
+                },
+            }
         }
         // the cfg names the invariant, and a substitution (`Inv <- Alt`) replaces its body
         // as the model's check does
@@ -222,7 +225,7 @@ fn always_body(body: &Ast) -> &Ast {
 /// on a successor, in that order
 fn next_error<'a>(
     g: &Gen<'a>,
-    next: &'a Ast,
+    (next, next_env): crate::act::Scoped<'a>,
     state_constraints: &[&'a Ast],
     action_constraints: &[&'a Ast],
     state: BTreeMap<String, V>,
@@ -236,10 +239,12 @@ fn next_error<'a>(
         // every error ends its branch rather than the staging, and quantifiers are
         // enumerated over their constant domains
         witness: true,
+        // a search for the error Next raises does none of Next's prints or register writes
+        effects_barred: true,
         no_family: true,
         ..Default::default()
     };
-    let brs = match g.enumerate(next, &None, base) {
+    let brs = match g.enumerate(next, &next_env, base) {
         Ok(b) => b,
         Err(m) => return from_err(m),
     };

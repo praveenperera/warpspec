@@ -65,20 +65,22 @@ pub fn run(
     args: Vec<OsString>,
 ) -> std::io::Result<Captured> {
     let capture = capture::Capture::start()?;
-    let file_size = capture::FileSizeSignal::ignore();
-    let progress = Progress::hook();
-    let (model, cache) = (model.clone(), cache.map(Path::to_path_buf));
-    let ran = std::thread::Builder::new()
-        .name("runner".into())
-        // as a runner's main thread has, and more: the drivers recurse as the model nests
-        .stack_size(64 << 20)
-        .spawn(move || drivers(&model, cache.as_deref(), args))
-        .and_then(|t| {
-            t.join()
-                .map_err(|_| std::io::Error::other("the runner thread panicked"))
-        });
-    drop(progress);
-    drop(file_size);
+    // the guards go before the capture finishes, the progress hook first; scoped rather than
+    // dropped by name, since off Unix the signal guard holds nothing to drop
+    let ran = {
+        let _file_size = capture::FileSizeSignal::ignore();
+        let _progress = Progress::hook();
+        let (model, cache) = (model.clone(), cache.map(Path::to_path_buf));
+        std::thread::Builder::new()
+            .name("runner".into())
+            // as a runner's main thread has, and more: the drivers recurse as the model nests
+            .stack_size(64 << 20)
+            .spawn(move || drivers(&model, cache.as_deref(), args))
+            .and_then(|t| {
+                t.join()
+                    .map_err(|_| std::io::Error::other("the runner thread panicked"))
+            })
+    };
     let (stdout, stderr) = capture.finish()?;
     Ok(Captured {
         success: ran?,

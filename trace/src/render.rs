@@ -99,9 +99,11 @@ pub fn render(
         },
         // the host runner's words for the same failures (host/src/trace.rs)
         Failure::Raised { assert } => {
-            let End::Overflow(k, _) = path.end else {
+            let End::Overflow(k, at) = path.end else {
                 return Err("a raised error with no slot that raised it".into());
             };
+            // the site tells an error TLC raises inside an action composition from the rest
+            site = at;
             let a = op_name(layout.slot_name(k));
             if *assert {
                 (

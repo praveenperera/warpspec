@@ -89,7 +89,11 @@ fn every_kind_of_report_matches_the_schema() {
 
     let deadlock = check(
         &v,
-        &[dead, "cli/tests/specs/ContinueDeadlock.cfg", "--cpu"],
+        &[
+            "specs/regress/TraceDeadlock.tla",
+            "specs/regress/TraceDeadlock.cfg",
+            "--cpu",
+        ],
         11,
         "deadlock",
     );
@@ -435,6 +439,41 @@ fn every_kind_of_report_matches_the_schema() {
     let refused = check(&v, &["cli/tests/specs/SeqLimit.tla", "--cpu"], 75, "error");
     assert_eq!(refused["error"]["cause"]["kind"], "limit");
     assert!(refused["auto_widen"]["refused"].is_string());
+
+    let no_next = check(
+        &v,
+        &[
+            "cli/tests/specs/tlc/NoNextAction.tla",
+            "cli/tests/specs/tlc/NoNextAction.cfg",
+            "--cpu",
+        ],
+        75,
+        "error",
+    );
+    assert_eq!(no_next["error"]["kind"], "no_next_action");
+
+    let live_setup_dir = tempfile::tempdir().expect("temp dir");
+    let live_setup_tla = live_setup_dir.path().join("LiveSetupSchema.tla");
+    let live_setup_cfg = live_setup_dir.path().join("LiveSetupSchema.cfg");
+    std::fs::write(
+        &live_setup_tla,
+        "---- MODULE LiveSetupSchema ----\nEXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nP == <>(x = 0 \\/ Assert(FALSE, \"setup\"))\n====\n",
+    )
+    .expect("write LiveSetupSchema.tla");
+    std::fs::write(&live_setup_cfg, "INIT Init\nNEXT Next\nPROPERTY P\n")
+        .expect("write LiveSetupSchema.cfg");
+    let live_setup = check(
+        &v,
+        &[
+            live_setup_tla.to_str().expect("utf-8"),
+            live_setup_cfg.to_str().expect("utf-8"),
+            "--cpu",
+        ],
+        255,
+        "error",
+    );
+    assert_eq!(live_setup["error"]["kind"], "temporal_evaluation");
+    assert_eq!(live_setup["error"]["property"], "P");
 
     let no_cfg = check(&v, &["missing/Nope.tla"], 151, "stopped");
     assert_eq!(no_cfg["error"]["kind"], "config");

@@ -1,12 +1,18 @@
 //! Init's states are checked in the order Init generates them, kept and pruned alike, with
 //! Init's prints between them, as TLC checks each initial state when it generates it: the run
 //! stops at the first that fails, prints nothing Init or an invariant would print after it,
-//! and traces that state
+//! and traces that state. TLC counts every state Init generates, pruned and repeated ones
+//! included, so a stop among the initial states counts those before it too. After an error in
+//! an initial state's liveness atom TLC computes Init again with every check forced: a pruned
+//! or already found state's invariants and initial predicates can end that replay, with an
+//! error there being the run's (exit 75) and a false check ending it on the atom's error (exit
+//! 255). A successor whose invariant raises an error makes TLC expand its parent again, finding
+//! the level's other new states. A pruned successor that fails before a kept one ends the trace
 
 use std::path::Path;
 use std::process::Command;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::harness::{cache_dir, counts, generator, json, repo, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
@@ -424,8 +430,9 @@ Inv == TLCGet(0) = 0
 
 /// P1-2: initial-state PROPERTY predicates evaluate in cfg order before ordinary temporal
 /// atoms: an earlier false initial predicate beats a later erroring initial predicate
-/// (`PropOrder`, TLC exit 13), and an erroring temporal atom never falsely trips a true
-/// initial predicate (`UnseenAtomError`, TLC evaluation error)
+/// (`PropOrder`, TLC exit 13, naming the conjunct A; confirmed with TLC 2026.11.28), and an
+/// erroring temporal atom never falsely trips a true initial predicate (`UnseenAtomError`, TLC
+/// evaluation error)
 #[test]
 fn initial_property_checks_follow_cfg_order_before_temporal_atoms() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -449,7 +456,9 @@ Q == Bad /\\ []<>(x = 0)
             let (code, v) = check(dir.path(), "PropOrder", prop_order, cfg, b, extra);
             assert_eq!(code, Some(13), "{b} {extra:?}: {v}");
             assert_eq!(v["violation"]["kind"], "initial", "{b} {extra:?}: {v}");
-            assert_eq!(v["violation"]["property"], "P", "{b} {extra:?}: {v}");
+            // TLC names the violated conjunct by the operator it unfolds to ("Property A is
+            // violated by the initial state")
+            assert_eq!(v["violation"]["property"], "A", "{b} {extra:?}: {v}");
             assert_eq!(xs(&v), vec![0], "{b} {extra:?}: {v}");
         }
     }
@@ -465,18 +474,20 @@ Q == (x = 0) /\\ []<>(x = 0)
 ";
     for b in BACKENDS {
         for extra in [&[][..], &["--spill", arg(&spill), "--spill-ram", "0"][..]] {
-            // TLC exits 255 for a temporal atom's error on an initial state
+            // TLC evaluates P's atom only as it expands x = 0, so it exits 255 with that state's
+            // behavior, 2 generated and none left on the queue (TLC 2026.11.28)
             let (code, v) = check(dir.path(), "UnseenAtomError", unseen, cfg, b, extra);
             assert_eq!(code, Some(255), "{b} {extra:?}: {v}");
             assert_eq!(
-                v["error"]["kind"], "temporal_evaluation",
+                v["error"]["kind"], "liveness_evaluation",
                 "{b} {extra:?}: {v}"
             );
             assert_eq!(
-                v["error"]["invariant"], "P: state predicate 0",
+                v["error"]["atom"], "P: state predicate 0",
                 "{b} {extra:?}: {v}"
             );
             assert!(v["violation"].is_null(), "{b} {extra:?}: {v}");
+            assert_eq!(xs(&v), vec![0], "{b} {extra:?}: {v}");
         }
     }
 }
@@ -1914,5 +1925,296 @@ Inv == x # 1
         assert_eq!(v["violation"]["kind"], "initial", "order {backend}: {v}");
         assert_eq!(v["violation"]["property"], "P", "order {backend}: {v}");
         assert_eq!(xs(&v), vec![0], "order {backend}: {v}");
+    }
+}
+
+/// A spec and TLC's answer with one worker: exit code, (generated, distinct, queue, depth) and
+/// the trace's x, which a stop on a liveness atom's error leaves empty
+struct Case {
+    name: &'static str,
+    body: &'static str,
+    cfg: &'static str,
+    /// Whether the cfg has a PROPERTY the liveness pass checks, which runs in memory or spilled
+    /// rather than in the compact set
+    live: bool,
+    exit: i32,
+    totals: (u64, u64, u64, u64),
+    trace: &'static [i64],
+}
+
+const CASES: [Case; 10] = [
+    // Bad raises on x = 0; the replay forces Start on x = 0, which raises too
+    Case {
+        name: "InitReplaySame",
+        body: r"Init == x \in 0..2
+Next == UNCHANGED x
+Bad == x # 0 \/ 1 \div x = 1
+Live == <> Bad
+Start == x # 0 \/ 2 \div x = x",
+        cfg: "PROPERTIES Live Start\n",
+        live: true,
+        exit: 75,
+        totals: (1, 1, 1, 1),
+        trace: &[],
+    },
+    // Bad raises on x = 0; the replay checks the pruned x = 1, whose invariant raises, which
+    // the JSON traces as it does any initial state an evaluation error stops at
+    Case {
+        name: "InitReplayPruned",
+        body: r"Init == x \in 0..4
+Next == UNCHANGED x
+Keep == x # 1
+Bad == x # 0 \/ 1 \div x = 1
+Live == <> Bad
+Inv == x # 1 \/ x \div (x - 1) = 1",
+        cfg: "CONSTRAINT Keep\nINVARIANT Inv\nPROPERTY Live\n",
+        live: true,
+        exit: 75,
+        totals: (2, 1, 1, 1),
+        trace: &[1],
+    },
+    // Bad raises on x = 0, then again on x = 1 in the replay
+    Case {
+        name: "InitReplayRepeat",
+        body: r"Init == x \in 0..1
+Next == UNCHANGED x
+Bad == 1 \div (x - x) = x
+Live == <> Bad",
+        cfg: "PROPERTY Live\n",
+        live: true,
+        exit: 75,
+        totals: (2, 2, 2, 1),
+        trace: &[],
+    },
+    // Bad raises on x = 0; the replay finds x = 1 false for Inv, which TLC reports after
+    // Bad's error with that state
+    Case {
+        name: "InitReplayFalse",
+        body: r"Init == x \in 0..2
+Next == UNCHANGED x
+Bad == x # 0 \/ 1 \div x = 1
+Live == <> Bad
+Inv == x # 1",
+        cfg: "INVARIANT Inv\nPROPERTY Live\n",
+        live: true,
+        exit: 255,
+        totals: (2, 2, 2, 1),
+        trace: &[1],
+    },
+    // the pruned x = 0 counts as generated before x = 2 raises
+    Case {
+        name: "InitCountPruned",
+        body: r"Init == x \in 0..4
+Next == UNCHANGED x
+Keep == x # 0
+Inv == x # 2 \/ x \div (x - 2) = 1",
+        cfg: "CONSTRAINT Keep\nINVARIANT Inv\n",
+        live: false,
+        exit: 75,
+        totals: (3, 2, 2, 1),
+        trace: &[2],
+    },
+    Case {
+        name: "InitCountPrunedLive",
+        body: r"Init == x \in 0..4
+Next == UNCHANGED x
+Keep == x # 0
+Inv == x # 2 \/ x \div (x - 2) = 1
+Live == <> (x > 100)",
+        cfg: "CONSTRAINT Keep\nINVARIANT Inv\nPROPERTY Live\n",
+        live: true,
+        exit: 75,
+        totals: (3, 2, 2, 1),
+        trace: &[2],
+    },
+    // the second x = 0 counts as generated before x = 1 raises
+    Case {
+        name: "InitCountDuplicate",
+        body: r"Init == (x = 0) \/ (x = 0) \/ (x = 1) \/ (x = 2)
+Next == UNCHANGED x
+Inv == x # 1 \/ x \div (x - 1) = 1",
+        cfg: "INVARIANT Inv\n",
+        live: false,
+        exit: 75,
+        totals: (3, 2, 2, 1),
+        trace: &[1],
+    },
+    // the pruned x = 1 fails before the kept x = 2
+    Case {
+        name: "PrunedFirst",
+        body: r"Init == x = 0
+Next == IF x = 0 THEN (x' = 1 \/ x' = 2) ELSE UNCHANGED x
+Keep == x # 1
+Inv == x = 0",
+        cfg: "CONSTRAINT Keep\nINVARIANT Inv\n",
+        live: false,
+        exit: 12,
+        totals: (2, 1, 0, 1),
+        trace: &[0, 1],
+    },
+    // P raises on x = 1, so TLC expands x = 0 again and finds x = 2 too
+    Case {
+        name: "Atom021",
+        body: r"Init == x = 0
+Next == IF x = 0 THEN x' \in {1, 2} ELSE UNCHANGED x
+Bad == x # 1 \/ 1 \div (x - 1) = x
+Good == x = 0
+P == [](Bad \/ Good)",
+        cfg: "PROPERTY P\n",
+        live: false,
+        exit: 76,
+        totals: (2, 3, 1, 2),
+        trace: &[0, 1],
+    },
+    // P is false on x = 1, which stops TLC there
+    Case {
+        name: "Atom021False",
+        body: r"Init == x = 0
+Next == IF x = 0 THEN x' \in {1, 2} ELSE UNCHANGED x
+Bad == x # 1
+Good == x = 0
+P == [](Bad \/ Good)",
+        cfg: "PROPERTY P\n",
+        live: false,
+        exit: 12,
+        totals: (2, 2, 0, 2),
+        trace: &[0, 1],
+    },
+];
+
+/// The x of each state of the report's trace, none where it has no trace
+fn trace(v: &Value) -> Vec<Value> {
+    v["trace"]
+        .as_array()
+        .map(|t| t.iter().map(|s| s["vars"]["x"].clone()).collect())
+        .unwrap_or_default()
+}
+
+/// TLC's totals, where `check --json` reports where the search stopped
+fn stopped(v: &Value) -> (u64, u64, u64, u64) {
+    let s = &v["runner"]["stopped_bfs"];
+    let n = |k: &str| {
+        s[k].as_u64()
+            .unwrap_or_else(|| panic!("stopped_bfs.{k}: {v}"))
+    };
+    (n("generated"), n("distinct"), n("queue"), n("depth"))
+}
+
+/// TLC's exit code, totals and trace for each case, on both CPU backends, in memory, in the
+/// compact set and spilled, or beside the liveness pass in memory and spilled
+#[test]
+fn init_and_replays_follow_tlcs_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let safety: &[&[&str]] = &[
+        &[],
+        &["--compact", "64"],
+        &["--compact", "64", "--spill", spill, "--spill-ram", "0"],
+    ];
+    let liveness: &[&[&str]] = &[&[], &["--spill", spill, "--spill-ram", "0"]];
+    for b in BACKENDS {
+        for c in &CASES {
+            let tla = format!(
+                "---- MODULE {} ----\nEXTENDS Integers\nVARIABLE x\n{}\n====\n",
+                c.name, c.body
+            );
+            let cfg = format!("INIT Init\nNEXT Next\n{}", c.cfg);
+            let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
+            for extra in if c.live { liveness } else { safety } {
+                let mut args = vec![
+                    "check",
+                    arg(&p),
+                    arg(&f),
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(*extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{} {b} {extra:?}: {v}", c.name);
+                assert_eq!(out.status.code(), Some(c.exit), "{at}");
+                assert_eq!(stopped(&v), c.totals, "{at}");
+                let want: Vec<Value> = c.trace.iter().map(|x| json!(x)).collect();
+                assert_eq!(trace(&v), want, "{at}");
+            }
+        }
+    }
+}
+
+/// TLC adds an initial state to each PROPERTY's liveness graph through its tableau's initial
+/// nodes alone (`MaskForm`): on `x = 0` First's initial node skips Q once P is false, and
+/// Second's initial node evaluates R, which divides by zero, so TLC stops inside Init (exit 255,
+/// 1 generated, 1 distinct, 1 queued) for each way of writing Second. The Init walk once
+/// evaluated the atoms in a later state's order, met Q's error in First's later node first,
+/// set it aside as an error TLC meets only expanding `x = 0`, and so never reached R: the run
+/// passed. With First alone, Q's error comes as TLC expands `x = 0` (2 generated, 2 distinct,
+/// 1 queued, depth 2). Confirmed with TLC 2026.11.28
+#[test]
+fn an_initial_tableau_node_error_is_not_hidden_by_a_later_nodes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let spec = |name: &str, props: &str| {
+        format!(
+            "---- MODULE {name} ----
+EXTENDS Integers, TLC, Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+P == x = 1
+Q == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
+R == IF x = 0 THEN 1 \\div x = 0 ELSE FALSE
+First == P ~> Q
+{props}
+====
+"
+        )
+    };
+    // TLC's (generated, distinct, queue, depth) where the run stopped
+    let stopped = |v: &Value| {
+        let s = &v["runner"]["stopped_bfs"];
+        ["generated", "distinct", "queue", "depth"].map(|k| s[k].as_u64())
+    };
+    let forms = [
+        ("MaskForm0", "Second == ~<>(R)"),
+        ("MaskForm1", "Second == ~[](R)"),
+        ("MaskForm2", "Second == ~<>(~R)"),
+        ("MaskForm3", "Second == ~[]~R"),
+    ];
+    for b in BACKENDS {
+        for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"][..]] {
+            for (name, second) in forms {
+                let _ = std::fs::remove_dir_all(spill);
+                let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTIES First Second\n";
+                let (code, v) = check(dir.path(), name, &spec(name, second), cfg, b, extra);
+                let at = format!("{name} {b} {extra:?}: {v}");
+                assert_eq!(code, Some(255), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert_eq!(stopped(&v), [Some(1); 4], "{at}");
+                // TLC stops computing Init, before it counts the initial states
+                assert_eq!(v["runner"]["stopped_bfs"]["init"], Value::Null, "{at}");
+            }
+
+            let _ = std::fs::remove_dir_all(spill);
+            let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTIES First\n";
+            let (code, v) = check(
+                dir.path(),
+                "FirstOnly",
+                &spec("FirstOnly", ""),
+                cfg,
+                b,
+                extra,
+            );
+            let at = format!("FirstOnly {b} {extra:?}: {v}");
+            assert_eq!(code, Some(255), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(stopped(&v), [Some(2), Some(2), Some(1), Some(2)], "{at}");
+            assert_eq!(xs(&v), vec![0], "{at}");
+        }
     }
 }

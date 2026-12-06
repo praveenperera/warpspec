@@ -203,6 +203,18 @@ pub enum LiveInit {
     },
 }
 
+impl LiveInit {
+    /// The place in Init's order where TLC's first pass over Init stops, past which it does
+    /// none of Init's effects; None where every state passes
+    pub fn stop_at(&self) -> Option<u32> {
+        match self {
+            Self::Passed => None,
+            Self::Failed(stop) => Some(stop.at),
+            Self::Raised { atom, .. } => Some(atom.at),
+        }
+    }
+}
+
 /// The safety failure, if any, a pruned initial state's code gives
 fn pruned_safety<P: Spec>(code: u32) -> Option<Safety> {
     match PrunedFail::parse::<P>(code) {
@@ -335,9 +347,39 @@ pub enum InitPropCheck {
     Error(u32),
 }
 
+/// The PROPERTIES' initial predicates on `s`, as TLC checks them after the invariants: in
+/// `live.init`'s order, stopping at the first that is false or raises. `live_init` evaluates
+/// them alone, as `live_state` evaluates the tableau's atoms first, in TLC's order, so its
+/// first error may come before a predicate it left unevaluated. A model without `live_init`
+/// predates that order: its `live_state` evaluates the atoms in index order, predicates first
+pub fn init_props<P: Spec>(s: &P::St, bits: &mut [u64]) -> InitPropCheck {
+    let live = &P::meta().live;
+    bits.fill(0);
+    match P::live_init(s, bits) {
+        // the predicates before the one that raised were evaluated, and none after it
+        Some(err) => {
+            for (k, &(_, a)) in live.init.iter().enumerate() {
+                if err == a + 1 {
+                    return InitPropCheck::Error(err);
+                }
+                if bits[a as usize / 64] >> (a % 64) & 1 == 0 {
+                    return InitPropCheck::Violated(k);
+                }
+            }
+            InitPropCheck::Holds
+        }
+        None => {
+            bits.fill(0);
+            let err = P::live_state(s, true, bits);
+            check_init_props(live.init, bits, err)
+        }
+    }
+}
+
 /// Checks `init_props` in cfg order using `live_state`'s output `bits` and 1-based error code
-/// `err`. `live_state` evaluates state atoms in ascending index order and stops at the first
-/// error `err`, so an atom `a` was evaluated without error iff `err == 0 || a + 1 < err`
+/// `err`, for a model whose `live_state` evaluates state atoms in ascending index order and
+/// stops at the first error `err`, so an atom `a` was evaluated without error iff
+/// `err == 0 || a + 1 < err`
 pub fn check_init_props<T>(init_props: &[(T, u32)], bits: &[u64], err: u32) -> InitPropCheck {
     for (k, &(_, a)) in init_props.iter().enumerate() {
         if err != 0 && a + 1 >= err {
@@ -389,9 +431,7 @@ pub fn first_property_failure<P: Spec>(checks: PrunedChecks, candidates: Candida
     }
     let mut bits = vec![0u64; crate::fair::words(live.state_atoms)];
     let kept = |s: &P::St| {
-        bits.fill(0);
-        let e = P::live_state(s, true, &mut bits);
-        match check_init_props(live.init, &bits, e) {
+        match init_props::<P>(s, &mut bits) {
             InitPropCheck::Holds => None,
             InitPropCheck::Violated(k) => Some(Live::Property(k)),
             InitPropCheck::Error(code) => Some(Live::Error(code)),
@@ -474,17 +514,22 @@ impl<P: Spec> LiveEval<P> {
         }
     }
 
-    /// The `live_state` code of the first ordinary temporal atom that raises on `s`, which
-    /// leaves out the atoms only initial-state conjuncts read
+    /// The `live_state` code of the first ordinary temporal atom that raises on `s` where TLC
+    /// evaluates it as it adds the initial state to its liveness graph, in an initial tableau
+    /// node; this leaves out the atoms only initial-state conjuncts read, and those TLC first
+    /// evaluates only as it expands the state, whose error the search meets there. It walks
+    /// the atoms in the initial state's order, every solution's initial nodes first, as the
+    /// admission of the initial states does: a later node's atom that raises must not hide
+    /// an initial node's that TLC reaches first
     fn temporal(&mut self, s: &P::St) -> Option<u32> {
         if P::meta().live.state_atoms == 0 {
             return None;
         }
         self.bits.fill(0);
-        match P::live_state(s, false, &mut self.bits) {
-            0 => None,
-            code => Some(code),
-        }
+        let code = P::live_state(s, true, &mut self.bits);
+        let bits = &self.bits;
+        let bit = |a: u32| bits[a as usize / 64] >> (a % 64) & 1 == 1;
+        (P::meta().live.atom_at(code, true, bit) == Some(crate::generated::AtomAt::Found)).then_some(code)
     }
 
     /// The invariants, then each PROPERTY's state-predicate conjuncts
@@ -496,9 +541,7 @@ impl<P: Spec> LiveEval<P> {
         if live.init.is_empty() {
             return None;
         }
-        self.bits.fill(0);
-        let e = P::live_state(s, true, &mut self.bits);
-        match check_init_props(live.init, &self.bits, e) {
+        match init_props::<P>(s, &mut self.bits) {
             InitPropCheck::Holds => None,
             InitPropCheck::Violated(k) => Some(Live::Property(k)),
             InitPropCheck::Error(code) => Some(Live::Error(code)),
@@ -524,12 +567,11 @@ pub fn start_through<P: Spec>(at: u32) {
     crate::rt::start_through(P::meta().init_replay.effects_through(at));
 }
 
-/// `f` with every effect muted, as a search that did Init's effects already checks again
+/// `f` with no lasting effect ([`crate::rt::rehearse`]): nothing prints, and the registers
+/// and Init's pending effects are as they were after it, while the states it checks read the
+/// registers TLC's walk over Init sets before it checks them, the ASSUMEs' too
 fn muted<T>(f: impl FnOnce() -> T) -> T {
-    let was = crate::rt::mute(crate::rt::Mute::All);
-    let out = f();
-    crate::rt::mute(was);
-    out
+    crate::rt::rehearse(f)
 }
 
 /// The first of Init's states, in Init's order, that `kept` or `pruned` says fails, doing

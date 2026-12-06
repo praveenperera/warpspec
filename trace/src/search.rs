@@ -741,25 +741,23 @@ mod tests {
             let q = label(&mut c, states(&[0, 1]), Target::Invariant(1)).unwrap();
             assert_eq!((q.slots, q.end), (vec![0], End::Pruned(at)));
         }
-        // pruned from parent 1 (slot 1 -> 3) comes before parent 2's kept (slot 0 -> 3) in
-        // TLC's level order, so the pruned failure wins
-        let mut c = Counter {
-            prune: Some((3, Some(1))),
-            ..counter(&[0], 9, 3, 2)
-        };
-        let p = reconstruct(&mut c, Target::Invariant(1), 100).unwrap();
-        assert_eq!(
-            (p.states, p.end),
-            (
-                states(&[0, 1]),
-                End::Pruned(PrunedEnd::Successor {
-                    slot: 1,
-                    it: vec![1],
-                })
-            )
-        );
-        // conversely, when parent 1 keeps 3 (slot 1) and parent 2 prunes 3 (slot 0), parent 1's
-        // kept successor comes first and wins
+        // pruned only when slot 1 builds it, 3 is kept from 2 at the same depth, but 1 comes
+        // first in the level, so its pruned successor is the one TLC meets first
+        for run in [1, 2, 64] {
+            let mut c = Counter {
+                prune: Some((3, Some(1))),
+                ..counter(&[0], 9, 3, run)
+            };
+            let p = reconstruct(&mut c, Target::Invariant(1), 100).unwrap();
+            assert_eq!(p.states, states(&[0, 1]), "run {run}");
+            let at = PrunedEnd::Successor {
+                slot: 1,
+                it: vec![1],
+            };
+            assert_eq!(p.end, End::Pruned(at), "run {run}");
+        }
+        // pruned only when slot 0 builds it, 3 is kept from 1's slot 1 before 2's slot 0
+        // prunes it
         let mut c = Counter {
             prune: Some((3, Some(0))),
             ..counter(&[0], 9, 3, 2)
@@ -789,6 +787,81 @@ mod tests {
         };
         let p = reconstruct(&mut c, Target::Invariant(1), 100).unwrap();
         assert_eq!(p, pruned_init(0));
+    }
+
+    /// `PrunedFirst`: from x = 0, slot 0 builds x = 1, which the CONSTRAINT prunes, and slot 1
+    /// x = 2, which it keeps, both failing `Inv`; with `family` slot 0 builds both, the pruned
+    /// one first
+    struct TwoFailures {
+        family: bool,
+    }
+
+    impl Expand for TwoFailures {
+        type Error = String;
+
+        fn words(&self) -> usize {
+            1
+        }
+
+        fn init(&mut self) -> Result<States, String> {
+            Ok(States {
+                words: vec![0],
+                fingerprints: vec![0],
+                codes: vec![0],
+            })
+        }
+
+        fn expand(&mut self, states: &[u64]) -> Result<Expansion, String> {
+            let mut e = Expansion {
+                done: states.len(),
+                ..Expansion::default()
+            };
+            for (i, &x) in states.iter().enumerate() {
+                if x != 0 {
+                    continue;
+                }
+                e.pruned.push(PrunedKid {
+                    parent: i as u32,
+                    slot: 0,
+                    code: 1,
+                    after_kids: 0,
+                    it: vec![0],
+                });
+                e.kids.words.push(2);
+                e.kids.fingerprints.push(2);
+                e.kids.codes.push(1);
+                e.parents.push(i as u32);
+                e.slots.push(u32::from(!self.family));
+            }
+            Ok(e)
+        }
+
+        fn max_run(&self) -> usize {
+            64
+        }
+
+        fn init_pruned(&self) -> &[u32] {
+            &[]
+        }
+    }
+
+    /// TLC meets the pruned x = 1 of slot 0 before the kept x = 2 of slot 1 and ends its trace
+    /// there, as the CPU runner does; where one slot builds both, the kept successors emitted
+    /// before the pruned one (`after_kids`) order them the same way
+    #[test]
+    fn a_pruned_failure_of_an_earlier_slot_beats_a_later_kept_one() {
+        for family in [false, true] {
+            let p = reconstruct(&mut TwoFailures { family }, Target::Invariant(1), 100).unwrap();
+            assert_eq!(p.states, vec![vec![0]], "family {family}");
+            assert_eq!(
+                p.end,
+                End::Pruned(PrunedEnd::Successor {
+                    slot: 0,
+                    it: vec![0],
+                }),
+                "family {family}"
+            );
+        }
     }
 
     #[test]

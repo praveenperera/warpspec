@@ -32,7 +32,8 @@ pub const INTERVAL_ENV: &str = "WARPSPEC_PROGRESS_INTERVAL";
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Snapshot {
     /// A breadth-first search starting level `depth`, with `queue` states to expand, and
-    /// `init` distinct initial states once it has seen level 1 start
+    /// `init` distinct initial states and `init_generated` generated initial states once it
+    /// has seen level 1 start
     Bfs {
         depth: u64,
         generated: u64,

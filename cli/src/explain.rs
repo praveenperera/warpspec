@@ -121,6 +121,7 @@ pub fn apply(
     let site = match &*verdict {
         Verdict::Error(
             EvalError::EncodingOverflow(OverflowSite::Next { action, .. })
+            | EvalError::Composed { action }
             | EvalError::Next {
                 action,
                 raised: Raised::Error,

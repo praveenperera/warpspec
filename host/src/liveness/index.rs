@@ -34,6 +34,9 @@ impl Hasher for FpHasher {
 
 pub(super) type FpMap = HashMap<u64, u32, BuildHasherDefault<FpHasher>>;
 
+/// A set of fingerprints, hashed as they are
+pub(super) type FpSet = std::collections::HashSet<u64, BuildHasherDefault<FpHasher>>;
+
 /// Records a block of a run holds: (fingerprint, id) pairs, 64 KiB
 const BLOCK: usize = 4096;
 
@@ -172,6 +175,13 @@ impl Index {
         }
 
         Ok(())
+    }
+
+    /// Whether a run holds `fp`, reading the one block of each run that may
+    pub fn in_runs(&self, fp: u64) -> Result<bool> {
+        let mut found = FpMap::default();
+        self.resolve(&[fp], &mut found)?;
+        Ok(!found.is_empty())
     }
 
     /// Adds to `out` the id of each of `fps`, sorted and without repeats, that a run holds

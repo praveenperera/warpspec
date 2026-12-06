@@ -15,6 +15,10 @@ use crate::image::{Code, Export, Image};
 
 /// The optional export that tells the `[][A]_v` conjuncts' errors apart
 const FAULT: &str = "live_step_fault";
+/// The optional export that evaluates the PROPERTIES' initial predicates alone
+const INIT: &str = "live_init";
+/// The optional export that tells one atom's errors apart
+const ATOM_FAULT: &str = "live_atom_fault";
 
 /// `live_state(ctx, s, init, out)`: sets bit k of `out` when state atom k holds in `s`, an
 /// initial state when `init` is set; returns 0, or 1 + the index of an atom whose evaluation
@@ -27,6 +31,14 @@ pub type LiveStepFn =
 /// `live_step_fault(ctx, s, t)`: the `FAULT_*` code of the first check that fails among the
 /// PROPERTY's `[][A]_v` conjuncts on `s -> t`, or 0; `ctx` is ignored, as [`LiveStateFn`]'s
 pub type LiveStepFaultFn = unsafe extern "C" fn(*mut c_void, *const u64, *const u64) -> u32;
+/// `live_init(ctx, s, out)`: sets bit k of `out` for the state atom k of each PROPERTY's
+/// initial predicate that holds in `s`, evaluating no other atom; returns as
+/// [`LiveStateFn`]. `ctx` is ignored, as [`LiveStateFn`]'s
+pub type LiveInitFn = unsafe extern "C" fn(*mut c_void, *const u64, *mut u64) -> u32;
+/// `live_atom_fault(ctx, s, t, k)`: the `FAULT_*` code of the first check that fails in atom
+/// `k`, the state atoms counted first: a state atom on `s`, a step atom on `s -> t`; 0 when
+/// none does. `ctx` is ignored, as [`LiveStateFn`]'s
+pub type LiveAtomFaultFn = unsafe extern "C" fn(*mut c_void, *const u64, *const u64, u32) -> u32;
 
 /// A model's liveness atoms, compiled to native code
 pub struct LiveModel {
@@ -37,6 +49,8 @@ pub struct LiveModel {
     state: LiveStateFn,
     step: LiveStepFn,
     step_fault: Option<LiveStepFaultFn>,
+    init: Option<LiveInitFn>,
+    atom_fault: Option<LiveAtomFaultFn>,
 }
 
 // SAFETY: as CompiledModel's: the code is immutable once finalized
@@ -128,9 +142,56 @@ impl LiveImage {
                 ));
             }
         }
+        let init = live.funcs.iter().find(|f| f.name == INIT);
+        if let Some(f) = init {
+            let got: Vec<(Pass, Ty)> = f
+                .params
+                .iter()
+                .map(|p| Some((p.pass, f.locals.get(p.local.0 as usize)?.ty.clone())))
+                .collect::<Option<_>>()
+                .ok_or_else(|| Error::new(INIT, "a parameter local undeclared"))?;
+            if f.sink
+                || f.ret != Ty::Int(Int::U32)
+                || got != [(Pass::Ref, state.clone()), (Pass::RefMut, words(sw))]
+            {
+                return Err(Error::new(
+                    INIT,
+                    "not the signature the liveness pass calls",
+                ));
+            }
+        }
+        let atom_fault = live.funcs.iter().find(|f| f.name == ATOM_FAULT);
+        if let Some(f) = atom_fault {
+            let got: Vec<(Pass, Ty)> = f
+                .params
+                .iter()
+                .map(|p| Some((p.pass, f.locals.get(p.local.0 as usize)?.ty.clone())))
+                .collect::<Option<_>>()
+                .ok_or_else(|| Error::new(ATOM_FAULT, "a parameter local undeclared"))?;
+            if f.sink
+                || f.ret != Ty::Int(Int::U32)
+                || got
+                    != [
+                        (Pass::Ref, state.clone()),
+                        (Pass::Ref, state.clone()),
+                        (Pass::Value, Ty::Int(Int::U32)),
+                    ]
+            {
+                return Err(Error::new(
+                    ATOM_FAULT,
+                    "not the signature the liveness pass calls",
+                ));
+            }
+        }
         let mut exports = vec![Export::abi("live_state"), Export::abi("live_step")];
         if fault.is_some() {
             exports.push(Export::abi(FAULT));
+        }
+        if init.is_some() {
+            exports.push(Export::abi(INIT));
+        }
+        if atom_fault.is_some() {
+            exports.push(Export::abi(ATOM_FAULT));
         }
 
         // the atoms are ordinary functions of a module without a liveness pass of its own
@@ -173,6 +234,18 @@ impl LiveImage {
             .then(|| jit.ptr(FAULT))
             .transpose()?
             .map(|p| unsafe { std::mem::transmute::<*const u8, LiveStepFaultFn>(p) });
+        // SAFETY: as above
+        let init = jit
+            .has(INIT)
+            .then(|| jit.ptr(INIT))
+            .transpose()?
+            .map(|p| unsafe { std::mem::transmute::<*const u8, LiveInitFn>(p) });
+        // SAFETY: as above
+        let atom_fault = jit
+            .has(ATOM_FAULT)
+            .then(|| jit.ptr(ATOM_FAULT))
+            .transpose()?
+            .map(|p| unsafe { std::mem::transmute::<*const u8, LiveAtomFaultFn>(p) });
         Ok(LiveModel {
             _code: jit.code,
             words: self.words,
@@ -181,6 +254,8 @@ impl LiveImage {
             state,
             step,
             step_fault,
+            init,
+            atom_fault,
         })
     }
 
@@ -238,6 +313,30 @@ impl LiveModel {
     /// `[][A]_v` conjuncts tell their errors apart
     pub fn step_fault_entry(&self) -> Option<LiveStepFaultFn> {
         self.step_fault
+    }
+
+    /// The raw `live_init`, valid while `self` lives, for a model whose `live` module
+    /// evaluates the PROPERTIES' initial predicates alone
+    pub fn init_entry(&self) -> Option<LiveInitFn> {
+        self.init
+    }
+
+    /// The raw `live_atom_fault`, valid while `self` lives, for a model whose `live` module
+    /// tells one atom's errors apart
+    pub fn atom_fault_entry(&self) -> Option<LiveAtomFaultFn> {
+        self.atom_fault
+    }
+
+    /// The `FAULT_*` code of the first check that fails in atom `k`, the state atoms counted
+    /// first, on `s` or the step `s -> t`; 0 when none does or the model has no
+    /// `live_atom_fault`
+    pub fn atom_fault(&self, s: &[u64], t: &[u64], k: u32) -> u32 {
+        assert_eq!(s.len(), self.words, "a state of the model's width");
+        assert_eq!(t.len(), self.words, "a state of the model's width");
+        // SAFETY: `s` and `t` each hold one state
+        self.atom_fault.map_or(0, |f| unsafe {
+            f(std::ptr::null_mut(), s.as_ptr(), t.as_ptr(), k)
+        })
     }
 
     /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`

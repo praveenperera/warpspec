@@ -257,6 +257,9 @@ pub enum Target {
     /// walked: a state predicate on its initial state, or a `[][A]_v` conjunct on its last
     /// step. Only rendered, never searched for
     Property(PropertyKind, &'static str),
+    /// The named liveness atom, whose evaluation raised an error as TLC's search expanded
+    /// the path's last state. Only rendered, never searched for
+    Atom(&'static str),
 }
 
 impl Target {
@@ -266,7 +269,7 @@ impl Target {
             Self::Invariant(c) => Some((c, true, true)),
             Self::KeptInvariant(c) => Some((c, true, false)),
             Self::PrunedInvariant(c) => Some((c, false, true)),
-            Self::Deadlock | Self::Overflow | Self::Property(..) => None,
+            Self::Deadlock | Self::Overflow | Self::Property(..) | Self::Atom(_) => None,
         }
     }
 }
@@ -776,6 +779,9 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
                         *end = Some(End::PrunedOf(d, pi, want));
                     }
                 }
+            }
+            if ends.iter().all(Option::is_some) {
+                break 'search None;
             }
 
             total += next.len() as u64;
@@ -1538,6 +1544,7 @@ pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Prun
         (Target::Invariant(c) | Target::KeptInvariant(c) | Target::PrunedInvariant(c), None) => bail!("invariant code {c:#x} with no failure to name"),
         (Target::Property(PropertyKind::Initial, n), _) => ("initial property", Some(n), format!("Error: Property {n} is violated")),
         (Target::Property(PropertyKind::Action, n), _) => ("action property", Some(n), format!("Error: Action property {n} is violated")),
+        (Target::Atom(n), _) => ("liveness atom error", Some(n), format!("Error: Evaluating the liveness check {n} failed")),
     };
     // TLC words a false invariant or initial-state property on an initial state apart
     let lone_initial = matches!(inv, Some(InvFailure::Violated(_))) || matches!(path.target, Target::Property(PropertyKind::Initial, _));
@@ -1776,25 +1783,43 @@ pub fn render_step_failure<P: Spec>(head: &str, path: &Path<P::St>) -> Result<Re
     Ok(Rendered { text, json: Value::Array(steps) })
 }
 
-/// The initial state `item` (kept or pruned) that falsifies the state-predicate conjunct of
+/// An initial state a check fails on
+pub enum Initial<'a, St> {
+    /// One the search keeps
+    Kept(&'a St),
+    /// The one at this index of `SpecMeta::init_pruned`, which the CONSTRAINT prunes
+    Pruned(usize),
+}
+
+impl<St> Initial<'static, St> {
+    /// The initial state `item` names in Init's order
+    pub fn of<P: Spec<St = St>>(item: crate::init_order::Item) -> Self {
+        match item {
+            crate::init_order::Item::Kept(i) => Self::Kept(&P::init()[i]),
+            crate::init_order::Item::Pruned(j) => Self::Pruned(j),
+        }
+    }
+}
+
+/// The initial state `state` (kept or pruned) that falsifies the state-predicate conjunct of
 /// PROPERTY `property`, as TLC prints it inside its message, and its one-state trace
-pub fn render_initial_property<P: Spec>(property: &str, item: crate::init_order::Item) -> Result<Rendered> {
-    render_initial::<P>(&format!("Property {property}"), item)
+pub fn render_initial_property<P: Spec>(property: &str, state: Initial<'_, P::St>) -> Result<Rendered> {
+    render_initial::<P>(&format!("Property {property}"), state)
 }
 
 /// The one-state counterexample of an initial state, kept or pruned, that fails the invariant
 /// `name`, as TLC prints it where it reports that failure beside another error
 pub fn render_initial_invariant<P: Spec>(name: &str, item: crate::init_order::Item) -> Result<Rendered> {
-    render_initial::<P>(&format!("Invariant {name}"), item)
+    render_initial::<P>(&format!("Invariant {name}"), Initial::of::<P>(item))
 }
 
 /// The one-state counterexample of an initial state, kept or pruned, that `what` (`Property P`
 /// or `Invariant I`) says it violates
-fn render_initial<P: Spec>(what: &str, item: crate::init_order::Item) -> Result<Rendered> {
+fn render_initial<P: Spec>(what: &str, state: Initial<'_, P::St>) -> Result<Rendered> {
     crate::progress::pause();
-    let shown = match item {
-        crate::init_order::Item::Kept(i) => Shown::Kept(&P::init()[i]),
-        crate::init_order::Item::Pruned(j) => Shown::Init(j),
+    let shown = match state {
+        Initial::Kept(s) => Shown::Kept(s),
+        Initial::Pruned(j) => Shown::Init(j),
     };
     let text = format!(
         "Error: {what} is violated by the initial state:\n{}\n\n",
@@ -2024,7 +2049,7 @@ pub(crate) mod tests {
                 P::successors(s, false, &mut c);
                 c.overflowed
             }
-            Target::Property(..) => unreachable!("no search looks for a property's state"),
+            Target::Property(..) | Target::Atom(_) => unreachable!("no search looks for a property's state"),
         }
     }
 
@@ -2088,7 +2113,7 @@ pub(crate) mod tests {
             Target::Invariant(code) | Target::KeptInvariant(code) | Target::PrunedInvariant(code) => assert_eq!(P::invariants_hold(last), code),
             Target::Deadlock => assert_eq!(successors_of::<P>(last).0, 0),
             Target::Overflow => assert!(fails::<P>(last, target)),
-            Target::Property(..) => unreachable!("no search looks for a property's state"),
+            Target::Property(..) | Target::Atom(_) => unreachable!("no search looks for a property's state"),
         }
 
         // (d) it is as long as the BFS depth of the first failure

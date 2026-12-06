@@ -254,15 +254,28 @@ pub fn run(
                 SKIP,
             )));
         }
+        // the kernels evaluate no atom's checks apart, so the CPU pass tells a false Assert
+        // from another error the search meets, as TLC exits apart on them, and gives the
+        // behavior TLC prints
+        Verdict::AtomError(e) if e.phase == warpspec_lir::meta::AtomPhase::Search => {
+            return Ok(Live::Cpu(Blocker::new(
+                Kind::Liveness,
+                format!(
+                    "evaluating the liveness atom {} raised an error, which the CUDA liveness pass cannot tell apart as TLC does, nor trace",
+                    e.atom
+                ),
+                SKIP,
+            )));
+        }
         Verdict::AtomError(e) => {
             ran.stderr = format!("Error: {}", crate::outcome::liveness_atom_error(&e));
             if let warpspec_lir::meta::AtomPhase::Init(cut) = e.phase {
                 ran.stopped_bfs = Some(crate::outcome::StoppedBfs::of_init_cutoff(cut));
             }
         }
-        Verdict::PropertyViolated { kind, property } => {
+        Verdict::InitialViolated(property) => {
             summary["status"] = json!("property_violated");
-            summary["kind"] = json!(kind.as_str());
+            summary["kind"] = json!("initial");
             summary["property"] = json!(property);
             ran.stdout = summary.to_string();
         }
@@ -277,17 +290,6 @@ pub fn run(
             summary["check"] = json!(check);
             summary["lasso"] = json!({"stem": lasso.stem_steps(), "cycle": lasso.cycle_steps()});
             ran.stdout = summary.to_string();
-        }
-        Verdict::ActionError(property) => {
-            // TLC prints the behavior up to the step, which the CUDA pass keeps no record of,
-            // so the CPU checks the model again and reports the error with its trace
-            return Ok(Live::Cpu(Blocker::new(
-                Kind::Liveness,
-                format!(
-                    "the CUDA liveness pass found an error evaluating {property} on a step, whose trace only the CPU replays"
-                ),
-                SKIP,
-            )));
         }
         Verdict::Unordered(why) => {
             return Ok(Live::Cpu(Blocker::new(

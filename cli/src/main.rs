@@ -703,6 +703,7 @@ fn main() -> ExitCode {
                 init: generator::InitStates::Distinct,
                 // `-D` properties come only from a `java` command line (`warpspec java`)
                 jvm_properties: generator::JvmProperties::default(),
+                no_assigned_shortcut: false,
             };
             match check::gen_only(
                 &args.spec,
@@ -1013,6 +1014,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             init: generator::InitStates::Distinct,
             // `-D` properties come only from a `java` command line (`warpspec java`)
             jvm_properties: generator::JvmProperties::default(),
+            no_assigned_shortcut: false,
         },
         dfid: args.dfid,
         no_deadlock: args.no_deadlock,
@@ -1060,6 +1062,7 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 init: generator::InitStates::All,
                 // `-D` properties come only from a `java` command line (`warpspec java`)
                 jvm_properties: generator::JvmProperties::default(),
+                no_assigned_shortcut: false,
             },
             cache_dir: args.cache_dir,
             cache_max: args.cache_max,
