@@ -467,9 +467,10 @@ impl Stop {
     }
 
     /// The stop of a search that checked Init's states clean and stops where `INIT_ERROR`
-    /// says the VIEW of the next initial state fails
-    pub fn init_view() -> Self {
-        Self::new(ERR_INIT_VIEW, 0)
+    /// says the VIEW of the next initial state fails, inside Init, where TLC had counted
+    /// `cutoff`: every generated initial state and the distinct ones, all still queued
+    pub fn init_view(cutoff: InitCutoff) -> Self {
+        Self::in_init(ERR_INIT_VIEW, 0, cutoff)
     }
 }
 
@@ -793,6 +794,15 @@ mod tests {
         );
         assert_eq!(m.init_totals(&Stop::in_init(4, 0, cut)), Some(cut));
         assert_eq!(m.init_totals(&Stop::new(1, 2 | (1 << 30))), None);
+        // a GPU search that stops on the VIEW's error inside Init keeps the seed's counts, so
+        // the CLI prints TLC's totals there and no Init completion line
+        let view = Stop::init_view(cut);
+        assert_eq!(view.err, ERR_INIT_VIEW);
+        assert_eq!(m.init_totals(&view), Some(cut));
+        assert_eq!(
+            m.stop_message(&view),
+            format!("checker error: {INIT_VIEW_ERROR}")
+        );
     }
 
     /// Metadata from a generator that predates the liveness lowering never reads as a model

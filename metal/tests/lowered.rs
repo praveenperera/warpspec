@@ -241,9 +241,19 @@ fn init_error_stops_after_inits_level_through_a_growth() {
             ..Options::fixed(slots_log2, 1024)
         };
         let out = bfs::run(&model, &opts).expect("the search runs");
+        // TLC stops inside Init with its 42 states generated and the 41 distinct on the queue
+        let cut = warpspec_lir::meta::InitCutoff {
+            generated: 42,
+            distinct: 41,
+        };
         assert_eq!(
             out.stop,
-            Some(warpspec_metal::Stop::init_view()),
+            Some(warpspec_metal::Stop::init_view(cut)),
+            "2^{slots_log2} slots"
+        );
+        assert_eq!(
+            model.meta.init_totals(&out.stop.expect("a stop")),
+            Some(cut),
             "2^{slots_log2} slots"
         );
         assert_eq!(

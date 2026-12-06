@@ -72,8 +72,10 @@
 - `Init`, and an action's `x' \in S` over a set of records, functions, tuples or subsets, take strings in TLC's order too. `Init == x \in {"zz", "aa"}` under a `VIEW` every state shares kept `"aa"` and could pass a property TLC finds violated on `"zz"`; without a `VIEW` the first trace could differ from TLC's.
 - Under a `VIEW`, a liveness check also stops with an error when some shortest stem into the reported component, which TLC may replay in place of the reported one depending on its fingerprint order, reaches a concrete state with no step to the stem's next view, where TLC fails with "Failed to recover the next state from its fingerprint".
 - `--compact` and `--spill` no longer check an initial state that `SYMMETRY` folds into an earlier one, which TLC never checks and which could fail where TLC passes.
-- Under a `VIEW`, a check in one TLC worker's order stops on the first failure in TLC's order instead of a later one met in the same level.
-- `warpspec tlc -continue` prints TLC's totals where it stops (generated, distinct, left on queue and depth) instead of the whole search's, and stops with an error where it cannot tell them, as after spilling to disk.
+- Under a `VIEW`, a check in one TLC worker's order stops on the first failure in TLC's order instead of a later one met in the same level, and prints TLC's totals at that failure instead of the counts as its level started.
+- `warpspec tlc -continue` prints TLC's totals where it stops (generated, distinct, left on queue and depth) instead of the whole search's, and stops with an error where it cannot tell them, as after spilling to disk. Within one state's successors it follows the order Next generates them in, so an error stops it before a later successor's false or failing invariant, which it no longer reports, and the depth counts a successor queued before the stop.
+- A `VIEW` that fails on an initial state on Metal or CUDA prints TLC's totals inside Init, without the line saying Init finished.
+- The Cranelift JIT counts a successor the `CONSTRAINT` prunes as generated where Next builds it, so a check stopped on a failed check of a pruned successor prints TLC's count.
 - Metal's `--compact` and `--spill` size their default candidate buffer from the state's width and the GPU's limits, as the plain search sizes its frontier, so a wide state no longer asks for a 64 GiB buffer.
 
 ## [0.2.1] - 2026-12-03

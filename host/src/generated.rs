@@ -623,9 +623,40 @@ pub struct Stopped {
     /// so trace rendering builds its one-state trace directly without re-running the check under
     /// replay registers
     pub init_item: Option<crate::init_order::Item>,
-    /// When an error stopped the run inside Init, what TLC had counted there, which it reports
-    /// as its totals
-    pub cutoff: Option<crate::init_order::Cutoff>,
+    /// What TLC had counted where the error stopped the run, which it reports as its totals:
+    /// inside Init, or past it in a search that keeps one worker's order
+    pub cutoff: Option<Cutoff>,
+}
+
+/// What TLC had counted where an error stopped its breadth-first search
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cutoff {
+    /// Inside Init, which never finished
+    Init(crate::init_order::Cutoff),
+    /// Past Init, at the failure a search in one worker's order met first
+    Level(LevelCut),
+}
+
+impl Cutoff {
+    /// The runner's `stopped_bfs`: TLC's totals at the stop
+    pub fn stopped_bfs(self) -> Value {
+        match self {
+            Self::Init(c) => c.stopped_bfs(),
+            Self::Level(c) => json!({"depth": c.depth, "generated": c.generated, "distinct": c.distinct, "queue": c.queue, "init": c.init, "init_generated": c.init_generated}),
+        }
+    }
+}
+
+/// TLC's totals where its one-worker search stops past Init: the states generated and distinct
+/// up to the failing one, the ones still queued, and the depth of the last new state
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevelCut {
+    pub depth: u64,
+    pub generated: u64,
+    pub distinct: u64,
+    pub queue: u64,
+    pub init: u64,
+    pub init_generated: u64,
 }
 
 impl std::fmt::Display for Stopped {
@@ -717,7 +748,7 @@ pub(crate) fn check_init_with<P: Spec>(stop: crate::init_order::Stop<crate::init
                 summary: None,
                 initial: true,
                 init_item: Some(stop.item),
-                cutoff,
+                cutoff: cutoff.map(Cutoff::Init),
             }))
         }
         None => check_err(stop.fail.err),
@@ -2444,8 +2475,44 @@ struct CpuSink<'a, P: Spec> {
     /// Whether the sink keeps TLC's one-worker order: the first failure of the spec it meets
     /// stands, and nothing after it fails or is admitted, rather than the lowest code
     ordered: bool,
+    /// What the sink had counted at the failure it stops on, when it keeps TLC's order
+    cut: Option<SinkCut>,
+    /// Whether the last successor counted is not yet emitted or pruned, so a failure to
+    /// evaluate it now is that successor's
+    open: bool,
     /// Step atom words a worker evaluates a PROPERTY's `[][A]_v` conjuncts into
     steps: Vec<u64>,
+}
+
+/// What a sink that keeps TLC's order had counted when it met the failure it stops on
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SinkCut {
+    /// The successors generated, the new ones and the new ones queued, up to the failure
+    Counted { generated: u64, added: u64, queued: u64 },
+    /// The failure came from a slot too wide to count, which already emitted a successor, so
+    /// TLC's totals there are unknown
+    Uncounted,
+}
+
+impl SinkCut {
+    /// This cut of a sink that counted after `generated` successors and `added` new states
+    fn after(self, generated: u64, added: u64) -> Self {
+        match self {
+            Self::Counted { generated: g, added: a, queued: q } => Self::Counted { generated: g + generated, added: a + added, queued: q + added },
+            Self::Uncounted => Self::Uncounted,
+        }
+    }
+}
+
+/// Where a failure a sink records sits among what it counts, which sets TLC's totals there
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Site {
+    /// A new successor, generated and distinct but never queued
+    New,
+    /// A pruned successor, or the state being expanded: what the sink counted stands
+    Counted,
+    /// A successor that failed to evaluate, which TLC does not count as generated
+    Unevaluated,
 }
 
 impl<'a, P: Spec> CpuSink<'a, P> {
@@ -2455,7 +2522,7 @@ impl<'a, P: Spec> CpuSink<'a, P> {
 
     fn with_table(table: TableRef<'a>, room: NoRoom, defer: bool) -> Self {
         let probes = room.probes(table.table());
-        Self { table, probes, room, defer, next: Vec::new(), pending: Vec::new(), owed: Owed::default(), gen_all: 0, gen_in: 0, added: 0, err: 0, inv: 0, late: Faults::default(), ordered: false, steps: Vec::new() }
+        Self { table, probes, room, defer, next: Vec::new(), pending: Vec::new(), owed: Owed::default(), gen_all: 0, gen_in: 0, added: 0, err: 0, inv: 0, late: Faults::default(), ordered: false, cut: None, open: false, steps: Vec::new() }
     }
 
     /// The sink, keeping TLC's one-worker order when `ordered` (`CpuSink::ordered`)
@@ -2555,7 +2622,7 @@ impl<'a, P: Spec> CpuSink<'a, P> {
         if how == Admit::Check {
             match P::invariants_hold(s) {
                 0 => {}
-                c => self.fail_invariant(c),
+                c => self.fail_invariant(c, Site::New),
             }
         }
 
@@ -2570,7 +2637,7 @@ impl<'a, P: Spec> CpuSink<'a, P> {
         }
         match P::invariants_hold(s) {
             0 => {}
-            c => self.fail_invariant(c),
+            c => self.fail_invariant(c, Site::Counted),
         }
     }
 
@@ -2582,20 +2649,20 @@ impl<'a, P: Spec> CpuSink<'a, P> {
     /// Past a full fixed table a failure of the spec is the sink's late one, if it is the first
     /// ([`Late`])
     fn fail(&mut self, bit: u64) {
-        self.record(Faults { err: bit, inv: 0 });
+        self.record(Faults { err: bit, inv: 0 }, Site::Counted);
     }
 
-    /// Records an invariant failing with `code`, on a kept successor or a pruned one alike;
+    /// Records an invariant failing with `code` on a successor at `site`, kept or pruned alike;
     /// once a search that keeps TLC's order has halted, no later failure counts
-    fn fail_invariant(&mut self, code: u32) {
+    fn fail_invariant(&mut self, code: u32, site: Site) {
         if halted::<P>() {
             return;
         }
-        self.record(Faults { err: ERR_INVARIANT, inv: code });
+        self.record(Faults { err: ERR_INVARIANT, inv: code }, site);
     }
 
-    /// [`CpuSink::fail`] for the error bits and invariant code `f`
-    fn record(&mut self, f: Faults) {
+    /// [`CpuSink::fail`] for the error bits and invariant code `f`, met at `site`
+    fn record(&mut self, f: Faults, site: Site) {
         if self.stopped() {
             return;
         }
@@ -2617,31 +2684,50 @@ impl<'a, P: Spec> CpuSink<'a, P> {
         }
         self.err |= f.err;
         self.inv = first_failure(self.inv, f.inv);
+        if self.stopped() {
+            self.cut = Some(self.cut_at(site));
+        }
+    }
+
+    /// What TLC has counted when its one worker stops at a failure at `site`: the failing
+    /// successor counts as generated unless it failed to evaluate, and a new one as distinct,
+    /// but TLC never queues it
+    fn cut_at(&self, site: Site) -> SinkCut {
+        let (generated, added) = (self.gen_all, self.added);
+        match site {
+            Site::New => SinkCut::Counted { generated, added, queued: added - 1 },
+            Site::Counted => SinkCut::Counted { generated, added, queued: added },
+            Site::Unevaluated if self.open => SinkCut::Counted { generated: generated - 1, added, queued: added },
+            Site::Unevaluated => SinkCut::Uncounted,
+        }
     }
 }
 
 impl<P: Spec> GenSink<P::St> for CpuSink<'_, P> {
     fn generated(&mut self) {
         self.gen_all += 1;
+        self.open = true;
     }
 
     fn emit(&mut self, s: &P::St) {
+        self.open = false;
         self.gen_in += 1;
         self.admit(s);
     }
 
     fn overflow(&mut self) {
-        self.fail(ERR_ENCODING);
+        self.record(Faults { err: ERR_ENCODING, inv: 0 }, Site::Unevaluated);
     }
 
     // a pruned successor's failure stops a search that keeps TLC's order where Next generates
     // it, as a kept one's does, so no later action prints or fails
     fn pruned(&mut self, code: u32) {
+        self.open = false;
         if halted::<P>() || self.stopped() {
             return;
         }
         match PrunedFail::parse::<P>(code) {
-            PrunedFail::Invariant(c) => self.fail_invariant(c),
+            PrunedFail::Invariant(c) => self.fail_invariant(c, Site::Counted),
             PrunedFail::Truncated => self.fail(ERR_ENCODING),
             PrunedFail::Property { .. } => {}
         }
@@ -2676,16 +2762,22 @@ struct Part<St> {
     pending: Vec<St>,
     /// New successors the table had no room for, counted and checked
     owed: Owed<St>,
+    /// What the level had counted at the failure a sink that keeps TLC's order stopped on
+    cut: Option<SinkCut>,
 }
 
 impl<St> Default for Part<St> {
     fn default() -> Self {
-        Self { gen_all: 0, gen_in: 0, added: 0, err: 0, inv: 0, late: Faults::default(), next: Vec::new(), pending: Vec::new(), owed: Owed::default() }
+        Self { gen_all: 0, gen_in: 0, added: 0, err: 0, inv: 0, late: Faults::default(), next: Vec::new(), pending: Vec::new(), owed: Owed::default(), cut: None }
     }
 }
 
 impl<St: Copy> Part<St> {
     fn take<P: Spec<St = St>>(&mut self, s: CpuSink<'_, P>) {
+        // the sink counts from where the level's earlier sinks left off
+        if self.cut.is_none() {
+            self.cut = s.cut.map(|c| c.after(self.gen_all, self.added));
+        }
         self.gen_all += s.gen_all;
         self.gen_in += s.gen_in;
         self.added += s.added;
@@ -3577,9 +3669,28 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         if props == Props::Checked && part.err & ERR_TABLE_FULL != 0 {
             return Err(Report::new(ToLiveness));
         }
-        // a level's errors stop the run once all of it has run, whichever worker found them
+        // a level's errors stop the run once all of it has run, whichever worker found them;
+        // one that stopped in TLC's order reports TLC's totals at the failure it met
         let (err, inv) = weigh(part.err, part.inv, part.late);
-        check::<P>(err, inv)?;
+        if let Err(mut e) = check::<P>(err, inv) {
+            if stopped_in_order
+                && let Some(SinkCut::Counted { generated, added, queued }) = part.cut
+                && let Some(stop) = e.downcast_mut::<Stopped>()
+            {
+                // the states expanded through the one that met the failure leave the rest of
+                // the level queued, and TLC's depth is that of the last new state it found
+                let expanded = cur[..cursor.0].iter().map(|v| v.len() as u64).sum::<u64>() + cursor.1 as u64;
+                stop.cutoff = Some(Cutoff::Level(LevelCut {
+                    depth: tot.depth + u64::from(added > 0),
+                    generated: tot.gen_all + generated,
+                    distinct: tot.distinct + added,
+                    queue: width - expanded + queued,
+                    init: tot.init,
+                    init_generated: P::meta().init_generated,
+                }));
+            }
+            return Err(e);
+        }
         // the liveness pass checks a PROPERTY's steps after the level's invariants, deadlock
         // and errors, as TLC does, each level's once its new states hold them; the initial
         // states' predicates were checked as Init generated them

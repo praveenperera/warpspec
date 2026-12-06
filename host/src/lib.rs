@@ -922,10 +922,11 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                 if let (Some(o), Some(f)) = (out.as_object_mut(), stop.fault) {
                     o.insert("violation".into(), f.violation());
                 }
-                // a breadth-first search reports no summary, so its counts as the failing
-                // level started stand in for TLC's totals at the stop, or what it counted
-                // inside Init when an error stopped it there
-                let at = stop.cutoff.map(init_order::Cutoff::stopped_bfs).or_else(progress::last_level);
+                // a breadth-first search reports no summary, so TLC's totals at the stop come
+                // from what it counted inside Init, or past it in one worker's order, when an
+                // error stopped it there; otherwise its counts as the failing level started
+                // stand in for them
+                let at = stop.cutoff.map(generated::Cutoff::stopped_bfs).or_else(progress::last_level);
                 if stop.summary.is_none()
                     && let (Some(o), Some(at)) = (out.as_object_mut(), at)
                 {

@@ -9,7 +9,7 @@
 //! encoding, or a deadlock. A kind counts its states and the least depth one sits at, and
 //! one trace search after the run leads to the first such state at that depth
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::time::Instant;
 
@@ -396,14 +396,28 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
     let mut violations = report::<P>(&kinds, threads, t);
     // TLC's -continue stops at its first error, and its totals are the ones there; a spilled
     // search held more states than memory does, so it gives none, and `warpspec tlc` stops
-    // rather than print the whole search's
+    // rather than print the whole search's. Init that stopped or raised stops TLC there,
+    // before any successor. The replay in one worker's order places each kind against the
+    // stop by the order Next emits successors in, which the search's places, one per state
+    // expanded, cannot tell apart
     let spilled = extra["auto"]["spilled"] == json!(true);
     if !spilled
+        && end == InitEnd::Done
         && kinds.iter().any(|k| k.failures.iter().any(|&f| fatal::<P>(f)))
         && let Some(stop) = crate::generated::exploring_again::<P, _>(1, |_| stopping_totals::<P>(inline, deadlock, t.trace_limit))
-        && let Some(k) = kinds.iter().position(|k| k.failures.contains(&stop.failure))
+        && kinds.iter().any(|k| k.failures.contains(&stop.failure))
     {
-        violations[k]["stopped_bfs"] = stop.totals;
+        for (k, v) in kinds.iter().zip(violations.iter_mut()) {
+            let placed = if k.failures.contains(&stop.failure) {
+                v["stopped_bfs"] = stop.totals.clone();
+                "stop"
+            } else if k.failures.iter().any(|f| stop.before.contains(f)) {
+                "before"
+            } else {
+                "after"
+            };
+            v["tlc_cutoff"] = json!(placed);
+        }
     }
     let mut out = summary::<P>("cpu", &tot, secs, extra);
     out["status"] = json!(if kinds.is_empty() { "ok" } else { "violations" });
@@ -428,15 +442,19 @@ fn fatal<P: Spec>(f: Failure) -> bool {
 struct StopTotals {
     failure: Failure,
     totals: Value,
+    /// The false invariants TLC's -continue met before it stopped, which it reports
+    before: BTreeSet<Failure>,
 }
 
 /// Counts what one worker's breadth-first search generates expanding one state, up to the
 /// first failure TLC's -continue stops at, which ends the count: an error computing a
 /// successor, before which Next's earlier successors count, or a new successor whose
-/// invariant fails to evaluate, which counts as generated and distinct but is never queued
+/// invariant fails to evaluate, which counts as generated and distinct but is never queued.
+/// The false invariants met before the stop go in `before`
 struct StopCount<'a, P: Spec> {
     seen: &'a mut FpSet,
     next: &'a mut Vec<P::St>,
+    before: &'a mut BTreeSet<Failure>,
     generated: u64,
     /// The slot just counted a successor it has not yet emitted or pruned
     pending: bool,
@@ -460,7 +478,11 @@ impl<P: Spec> GenSink<P::St> for StopCount<'_, P> {
         }
         match P::invariants_hold(s) {
             c if fatal::<P>(Failure::Invariant(c)) => self.stop = Some(Failure::Invariant(c)),
-            _ => self.next.push(*s),
+            0 => self.next.push(*s),
+            c => {
+                self.before.insert(Failure::Invariant(c));
+                self.next.push(*s);
+            }
         }
     }
 
@@ -485,24 +507,44 @@ impl<P: Spec> GenSink<P::St> for StopCount<'_, P> {
         }
         match PrunedFail::parse::<P>(code) {
             PrunedFail::Invariant(c) if fatal::<P>(Failure::Invariant(c)) => self.stop = Some(Failure::Invariant(c)),
+            PrunedFail::Invariant(c) => {
+                self.before.insert(Failure::Invariant(c));
+            }
             PrunedFail::Truncated => self.stop = Some(Failure::Overflow),
-            PrunedFail::Invariant(_) | PrunedFail::Property { .. } => {}
+            PrunedFail::Property { .. } => {}
         }
     }
 }
 
 /// The first failure TLC's -continue stops at past Init's states, found by exploring again
 /// in one worker's order, with TLC's totals there: the states generated and distinct so far,
-/// the ones still on the queue, and the depth of the level being expanded. None where no
-/// such failure comes before the search holds `limit` states, or Init's states fail first,
-/// where TLC stops computing them and the search's own totals stand
+/// the ones still on the queue, and the depth of the last new state, and the false
+/// invariants it met before. None where no such failure comes before the search holds
+/// `limit` states, or Init's states fail first, where TLC stops computing them and the
+/// search's own totals stand
 fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64) -> Option<StopTotals> {
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     let mut seen = FpSet::default();
     let mut cur: Vec<P::St> = P::init().iter().filter(|s| seen.insert(P::fingerprint(s))).copied().collect();
-    let pruned_fatal = P::meta().init_pruned.iter().any(|&c| matches!(PrunedFail::parse::<P>(c), PrunedFail::Invariant(c) if fatal::<P>(Failure::Invariant(c))));
-    if pruned_fatal || cur.iter().any(|s| fatal::<P>(Failure::Invariant(P::invariants_hold(s)))) {
+    // TLC's -continue checks every invariant on an initial state, kept or pruned, and any
+    // that fails to evaluate stops it inside Init
+    let mut before = BTreeSet::new();
+    let mut init_fatal = false;
+    let mut init_failed = |code: u32| {
+        let f = Failure::Invariant(code);
+        init_fatal |= fatal::<P>(f);
+        before.insert(f);
+    };
+    for s in &cur {
+        P::invariant_failures(s, &mut init_failed);
+    }
+    for &c in P::meta().init_pruned {
+        if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(c) {
+            init_failed(c);
+        }
+    }
+    if init_fatal {
         return None;
     }
     let init = cur.len() as u64;
@@ -511,8 +553,11 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64) -> Option<
     while !cur.is_empty() {
         crate::rt::set_level(depth);
         let mut next = Vec::new();
+        // TLC's depth is that of the last new state it found, so one found in this level
+        // before the stop, queued or not, puts it a level deeper
+        let known = seen.len();
         for (p, s) in cur.iter().enumerate() {
-            let mut k = StopCount::<P> { seen: &mut seen, next: &mut next, generated: 0, pending: false, uncounted: false, stop: None };
+            let mut k = StopCount::<P> { seen: &mut seen, next: &mut next, before: &mut before, generated: 0, pending: false, uncounted: false, stop: None };
             let n = P::successors(s, inline, &mut k);
             if k.uncounted {
                 return None;
@@ -522,8 +567,9 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64) -> Option<
             let stop = stop.or((n == 0 && deadlock).then_some(Failure::Deadlock));
             if let Some(failure) = stop {
                 let queue = (cur.len() - p - 1 + next.len()) as u64;
+                let depth = depth + u64::from(seen.len() > known);
                 let totals = json!({"depth": depth, "generated": generated, "distinct": seen.len(), "queue": queue, "init": init, "init_generated": P::meta().init_generated});
-                return Some(StopTotals { failure, totals });
+                return Some(StopTotals { failure, totals, before });
             }
             if seen.len() as u64 > limit {
                 return None;

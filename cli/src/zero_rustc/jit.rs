@@ -748,9 +748,12 @@ unsafe extern "C" fn successors(
                     Forwarded::Overflow => unsafe { emit(user, SUCC_OVERFLOW, std::ptr::null()) },
                     // SAFETY: the ABI's emit contract; `t` is one aligned state
                     Forwarded::State(t) => unsafe { emit(user, SUCC_KEPT, t.as_ptr()) },
+                    // the pruned successor the check failed on counts as generated where Next
+                    // built it, before its failure, as the rustc runner counts it, so a stop
+                    // there counts TLC's totals
                     Forwarded::Pruned(code) => {
-                        // a failed check is no successor
-                        met -= 1;
+                        // SAFETY: the ABI's emit contract; a pruned state carries no state
+                        unsafe { emit(user, SUCC_CONSTRAINED, std::ptr::null()) };
                         let word = u64::from(code);
                         // SAFETY: the ABI's emit contract; the event's state is one word
                         unsafe { emit(user, SUCC_PRUNED, &word) }
@@ -764,7 +767,7 @@ unsafe extern "C" fn successors(
                     (m.entry.successors)(s, sink);
                 })
             };
-            // the ones the CONSTRAINT pruned
+            // the ones the CONSTRAINT pruned with no failed check
             for _ in 0..buf.generated_count().saturating_sub(met) {
                 // SAFETY: as above
                 unsafe { emit(user, SUCC_CONSTRAINED, std::ptr::null()) };
@@ -864,8 +867,8 @@ enum Event<'a> {
 
 /// The events of the successors in `buf`, in the order Next generated them: the kept ones
 /// with the overflows where the first came among them (the sink places only the first) and
-/// the failed checks on pruned successors where they came, then the ones the CONSTRAINT
-/// pruned
+/// each pruned successor with a failed check, then its failure, where they came, then the
+/// rest the CONSTRAINT pruned
 fn each_event(buf: &StateBuf, mut f: impl FnMut(Event<'_>)) {
     let at = buf.overflow_at().unwrap_or(usize::MAX);
     let mut pruned = buf.pruned().iter().peekable();
@@ -873,6 +876,8 @@ fn each_event(buf: &StateBuf, mut f: impl FnMut(Event<'_>)) {
         while let Some(p) =
             pruned.next_if(|p| p.at < i || (p.at == i && (p.overflows == 0 || after_overflow)))
         {
+            // the pruned successor counts as generated where Next built it, before its failure
+            f(Event::Constrained);
             f(Event::Pruned(p.code));
         }
     };
@@ -896,9 +901,10 @@ fn each_event(buf: &StateBuf, mut f: impl FnMut(Event<'_>)) {
         overflows(&mut f);
     }
     pruned_until(&mut f, usize::MAX, true);
+    // the successors the CONSTRAINT pruned with no failed check, which no event places
     let rest = buf
         .generated_count()
-        .saturating_sub(buf.len() as u64 + buf.overflow_count());
+        .saturating_sub(buf.len() as u64 + buf.overflow_count() + buf.pruned().len() as u64);
     for _ in 0..rest {
         f(Event::Constrained);
     }

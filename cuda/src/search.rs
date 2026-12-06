@@ -29,7 +29,7 @@ use crate::compile::Kernels;
 use crate::cset;
 use crate::driver::{Arg, Buffer, Device, Driver, DriverError, Function, Image};
 use crate::{Model, Stop};
-use warpspec_lir::meta::ViewMode;
+use warpspec_lir::meta::{InitCutoff, ViewMode};
 
 /// Threads a block
 const BLOCK: u32 = 256;
@@ -1039,7 +1039,11 @@ fn plain(
                     &p,
                     growth,
                 )?;
-                r.stop = Some(Stop::init_view());
+                // the seed's batch counted Init's states, where TLC stops
+                r.stop = Some(Stop::init_view(InitCutoff {
+                    generated: m.init_generated,
+                    distinct: r.totals.distinct,
+                }));
                 return Ok(r);
             }
         }

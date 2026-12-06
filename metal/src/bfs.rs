@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 
 use crate::runtime::{Arg, Batch, Buffer, Gpu, InFlight, Library};
 use crate::{Model, Stop};
+use warpspec_lir::meta::InitCutoff;
 
 /// How to size and run a search
 #[derive(Clone, Debug)]
@@ -555,7 +556,11 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         widest: u64::from(c[CTL_WIDEST]),
     };
     let stop = match st.err {
-        0 if init_only => Some(Stop::init_view()),
+        // the seed's batch counted Init's states, where TLC stops
+        0 if init_only => Some(Stop::init_view(InitCutoff {
+            generated: model.meta.init_generated,
+            distinct: tot.distinct,
+        })),
         0 => None,
         err if tot.depth == 0 => Some(resolve_init_stop(
             &gpu,

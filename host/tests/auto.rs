@@ -173,21 +173,29 @@ fn a_checkpointed_run_grows_its_table() {
 /// status and each kind of failure with its count, depth and trace. Where the search first met
 /// a failure in its level is left out: the spill tier, and a state that waited for room in the
 /// table, know no place, so `same_places` checks it apart. So are TLC's totals where its
-/// -continue stops, which a spilled search does not give, and `stops` checks apart
+/// -continue stops and where each failure sits against that stop, which a spilled search does
+/// not give, and `stops` checks apart
 fn continued(v: &Value) -> Value {
     let mut violations = v["violations"].clone();
     for f in violations.as_array_mut().into_iter().flatten() {
         if let Some(o) = f.as_object_mut() {
             o.remove("first");
             o.remove("stopped_bfs");
+            o.remove("tlc_cutoff");
         }
     }
     serde_json::json!({"counts": [v["distinct"], v["generated_all"], v["depth"]], "status": v["status"], "violations": violations})
 }
 
-/// TLC's totals where its -continue stops, for each kind of failure
+/// TLC's totals where its -continue stops, for each kind of failure, with where the kind sits
+/// against that stop; nulls where the search gave neither
 fn stops(v: &Value) -> Vec<Value> {
-    v["violations"].as_array().into_iter().flatten().map(|f| f["stopped_bfs"].clone()).collect()
+    v["violations"].as_array().into_iter().flatten().map(|f| serde_json::json!([f["stopped_bfs"], f["tlc_cutoff"]])).collect()
+}
+
+/// Whether the search gave no stop: no totals and no kind placed against them
+fn no_stop(stop: &Value) -> bool {
+    stop[0].is_null() && stop[1].is_null()
 }
 
 /// Each place `got` gives where the search first met a failure is the one `want`, a run on a
@@ -217,7 +225,7 @@ fn continue_grows_and_spills_its_table_and_keeps_every_failure() {
         }
         // a deadlock stops TLC's -continue, so the fixed table says where
         if model == "trace_deadlock" {
-            assert!(stops(&fixed.json).iter().any(Value::is_object), "{}", fixed.json);
+            assert!(stops(&fixed.json).iter().any(|s| s[0].is_object() && s[1] == "stop"), "{}", fixed.json);
         }
         let grown = gen_cpu(model, &["--continue", "--auto-start", "16"]);
         assert_eq!(continued(&grown.json), want, "{model} grown: {}", grown.stderr);
@@ -234,7 +242,7 @@ fn continue_grows_and_spills_its_table_and_keeps_every_failure() {
             assert_eq!(r.ok, fixed.ok, "{model} {ram}");
             let spill = r.json["extra"]["auto"]["spilled"] == true;
             if spill {
-                assert!(stops(&r.json).iter().all(Value::is_null), "{model} {ram}: {}", r.json);
+                assert!(stops(&r.json).iter().all(no_stop), "{model} {ram}: {}", r.json);
             } else {
                 assert_eq!(stops(&r.json), stops(&fixed.json), "{model} {ram}");
             }

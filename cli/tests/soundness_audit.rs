@@ -58,3 +58,6 @@ mod effect_order;
 
 #[path = "soundness_audit/init_tlc_order.rs"]
 mod init_tlc_order;
+
+#[path = "soundness_audit/stop_totals.rs"]
+mod stop_totals;

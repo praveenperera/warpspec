@@ -401,9 +401,36 @@ pub struct Found {
     /// Where the search first met one: the level it expanded and the place in that level of
     /// the state it expanded
     pub first: Option<(u64, u64)>,
-    /// TLC's totals where its `-continue` stops at this failure, the first it stops at in one
-    /// worker's order, when the runner could find them
-    pub stopped: Option<StoppedBfs>,
+    /// Where this failure sits against the one TLC's `-continue` stops at, when the runner
+    /// replayed the search in one worker's order to find that stop
+    pub placed: Option<Placed>,
+}
+
+/// Where a `--continue` failure sits against the first failure TLC's `-continue` stops at, in
+/// the order one worker's search generates and checks states
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placed {
+    /// A false invariant TLC met before it stopped, which it reports
+    Before,
+    /// The failure TLC stops at, with its totals there
+    Stop(StoppedBfs),
+    /// A failure TLC never reaches, as it stops first
+    After,
+}
+
+impl Placed {
+    /// The runner's `tlc_cutoff` and `stopped_bfs` fields of a failure
+    fn of(v: &Value) -> Option<Self> {
+        match v.get("tlc_cutoff")?.as_str()? {
+            "before" => Some(Self::Before),
+            "stop" => v
+                .get("stopped_bfs")
+                .and_then(StoppedBfs::of)
+                .map(Self::Stop),
+            "after" => Some(Self::After),
+            _ => None,
+        }
+    }
 }
 
 impl Found {
@@ -449,12 +476,20 @@ impl Violations {
     }
 
     /// The failure TLC's `-continue` stops at: it searches past a state that fails an
-    /// invariant, but stops at the first deadlock or error. TLC checks a state's invariants as
-    /// it generates the state, expanding the state before, and finds a deadlock or an error
+    /// invariant, but stops at the first deadlock or error. The runner's replay in one
+    /// worker's order names it where it ran. Otherwise TLC checks a state's invariants as it
+    /// generates the state, expanding the state before, and finds a deadlock or an error
     /// computing a successor as it expands the trace's last state, so the earliest level
     /// expanded decides, then the state the search expanded first in it; from one state, a
     /// deadlock before an invariant's error before a successor's
     pub fn tlc_stop(&self) -> Option<&Found> {
+        if let Some(stop) = self
+            .0
+            .iter()
+            .find(|f| matches!(f.placed, Some(Placed::Stop(_))))
+        {
+            return Some(stop);
+        }
         let rank = |f: &Found| match f.failure {
             Failure::Deadlock => 0,
             _ if f.failure.on_a_state() => 1,
@@ -466,16 +501,18 @@ impl Violations {
             .min_by(|a, b| a.met_before(b).then(rank(a).cmp(&rank(b))))
     }
 
-    /// The failures TLC's `-continue` reports: the false invariants found up to the level
-    /// it stops at, and what it stops at
+    /// The failures TLC's `-continue` reports: the false invariants found before it stops,
+    /// as the runner's replay placed them or, without one, up to the level it stops at, and
+    /// what it stops at
     pub fn tlc_reported(&self) -> Vec<&Found> {
         let stop = self.tlc_stop();
         self.0
             .iter()
-            .filter(|f| match (stop, &f.failure) {
-                (None, _) => true,
-                (Some(s), Failure::Invariant(_)) => f.met_before(s).is_le(),
-                (Some(s), _) => std::ptr::eq(*f, s),
+            .filter(|f| match (stop, &f.failure, f.placed) {
+                (None, _, _) => true,
+                (Some(_), Failure::Invariant(_), Some(p)) => p == Placed::Before,
+                (Some(s), Failure::Invariant(_), None) => f.met_before(s).is_le(),
+                (Some(s), _, _) => std::ptr::eq(*f, s),
             })
             .collect()
     }
@@ -491,7 +528,11 @@ impl Violations {
         if stop.failure.expanded_at(stop.depth) == 0 {
             return Ok(None);
         }
-        stop.stopped.map(Some).ok_or_else(|| {
+        let totals = match stop.placed {
+            Some(Placed::Stop(t)) => Some(t),
+            _ => None,
+        };
+        totals.map(Some).ok_or_else(|| {
             let what = match stop.failure.name() {
                 Some(n) => format!("{} {n}", stop.failure.kind().replace('_', " ")),
                 None => stop.failure.kind().replace('_', " "),
@@ -504,9 +545,13 @@ impl Violations {
 
     /// Why the search's order cannot settle what TLC's `-continue` reports: another failure
     /// met in the level that TLC stops in, where the search kept no place for one of the
-    /// two (the spill tier keeps none), may come before the stop or after it
+    /// two (the spill tier keeps none), may come before the stop or after it. The runner's
+    /// replay in one worker's order settles it where it ran
     pub fn unordered(&self) -> Option<String> {
         let stop = self.tlc_stop()?;
+        if stop.placed.is_some() {
+            return None;
+        }
         let level = |f: &Found| f.failure.expanded_at(f.depth);
         let other = self.0.iter().find(|f| {
             !std::ptr::eq(*f, stop)
@@ -1297,7 +1342,7 @@ fn continued(
         trace_text: None,
         trace_error: None,
         first: Some((0, u64::MAX)),
-        stopped: None,
+        placed: None,
     });
     let found = found.map(|f| f.into_iter().chain(init).collect::<Vec<_>>());
     let Some(found) = found.and_then(Violations::new) else {
@@ -1355,7 +1400,7 @@ fn found_of(v: &Value) -> Option<Found> {
         first: v
             .get("first")
             .and_then(|f| Some((f.get(0)?.as_u64()?, f.get(1)?.as_u64()?))),
-        stopped: v.get("stopped_bfs").and_then(StoppedBfs::of),
+        placed: Placed::of(v),
     })
 }
 
@@ -1698,7 +1743,7 @@ mod tests {
             trace_text: None,
             trace_error: None,
             first,
-            stopped: None,
+            placed: None,
         };
         let assert = |first| {
             found(
