@@ -6,7 +6,11 @@
 //! evaluation error testing `\subseteq` on an interval past the set bound, which TLC walks
 //! member by member. Tier 0 once took the first true arm of a disjunct inside ENABLED once
 //! every variable was assigned, evaluated an application's argument before the constructor's
-//! domain, and dropped TLC's totals for a non-Boolean invariant on an initial state
+//! domain, and dropped TLC's totals for a non-Boolean invariant on an initial state. It
+//! walked a union's sides one after the other for `CHOOSE` and the quantifiers, which TLC
+//! walk normalized, built `\cap`, `\` and `{x \in S : P}` of a union with its repeats,
+//! failed `x \subseteq S` where TLC assigns `x`, listed a function set for a quantifier past
+//! `-maxSetSize`, and dropped TLC's totals for a non-Boolean CONSTRAINT on an initial state
 
 use serde_json::json;
 
@@ -290,5 +294,95 @@ fn a_non_boolean_invariant_on_an_initial_state_keeps_tlcs_totals() {
             [json!(1), json!(1), json!(1), json!(1)],
             "{backend}: {v}"
         );
+    }
+}
+
+#[test]
+fn choose_and_quantifiers_walk_a_union_normalized() {
+    // TLC's CHOOSE, \E, \A and {e : x \in S} walk `(SUBSET {2}) \cup (SUBSET {1})` sorted
+    // and without the repeated {}, so CHOOSE takes {1}, the witness {1} comes first and Next
+    // generates 10 states, where walking the sides in turn takes {2} and generates 13
+    let chosen = [json!({ "x": [1] })];
+    assert_every_run(
+        "ChooseUnion",
+        &[],
+        &Expect::everywhere(Tlc::Violated("Inv", &chosen)),
+    );
+    let trace = [json!({ "x": [] }), json!({ "x": [1] })];
+    assert_every_run(
+        "QuantUnionTrace",
+        &[],
+        &Expect::everywhere(Tlc::Violated("Inv", &trace)),
+    );
+    assert_every_run(
+        "QuantUnion",
+        &[],
+        &Expect::everywhere(Tlc::Passed((3, 10, 2))),
+    );
+    // the witness {1} divides by zero (TLC's exit 255) before {2} would pass
+    let init = [json!({ "x": 0 })];
+    for backend in ["interp", "auto"] {
+        assert_tlc(
+            "WitnessOrder",
+            backend,
+            &Tlc::Successor(255, "next_evaluation", &init),
+        );
+    }
+    // `x' \in S` walks the sides in turn, {} twice, as TLC's elements() does: 13 generated
+    for backend in ["interp", "auto"] {
+        assert_tlc("NextInUnion", backend, &Tlc::Passed((3, 13, 2)));
+    }
+    // \cap, \ and {x \in S : P} of the union hold {} once, so each has 3 members
+    assert_every_run(
+        "UnionSetOps",
+        &[],
+        &Expect::everywhere(Tlc::Passed((1, 2, 1))),
+    );
+}
+
+#[test]
+fn an_unassigned_subseteq_assigns_each_subset() {
+    // TLC assigns x each subset of {1, 2} for `x \subseteq {1, 2}` in Init, Next and
+    // ENABLED, as for `x \in SUBSET {1, 2}`; the generator refuses all three
+    let cases: &[(&str, (u64, u64, u64))] = &[
+        ("InitSubset", (4, 8, 1)),
+        ("NextSubset", (4, 17, 2)),
+        ("EnabledSubset", (1, 2, 1)),
+    ];
+    for &(module, counts) in cases {
+        assert_every_run(
+            module,
+            &[],
+            &Expect {
+                tier0: Tlc::Passed(counts),
+                compiled: Tlc::Refused,
+                compact: Tlc::Refused,
+            },
+        );
+    }
+}
+
+#[test]
+fn a_quantifier_over_a_function_set_past_the_set_bound_is_tlcs_error() {
+    // `\E f \in [1..20 -> BOOLEAN]` lists 2^20 functions, past TLC's default bound of
+    // 1,000,000 (exit 75, x = 0 traced). The compiled tier walks the set and passes, so a
+    // cold default check stops on the dispute rather than pass
+    let v = assert_tlc("QuantSetCapLarge", "interp", &Tlc::Evaluation);
+    assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
+    let bfs = &v["stopped_bfs"];
+    let totals = ["generated", "distinct", "queue", "depth"].map(|k| bfs[k].clone());
+    assert_eq!(totals, [json!(1), json!(1), json!(1), json!(1)], "{v}");
+    assert_tlc("QuantSetCapLarge", "auto", &Tlc::Stopped("runner"));
+}
+
+#[test]
+fn a_non_boolean_constraint_on_an_initial_state_keeps_tlcs_totals() {
+    // TLC stops at x = 1, the first of Init's three states, with 1 generated, 0 distinct
+    // and 0 on the queue; the generator refuses the constraint
+    for backend in ["interp", "auto"] {
+        let v = assert_tlc("ConstraintNonBoolCounts", backend, &Tlc::InitEvaluation);
+        let bfs = &v["stopped_bfs"];
+        let totals = ["generated", "distinct", "queue"].map(|k| bfs[k].clone());
+        assert_eq!(totals, [json!(1), json!(0), json!(0)], "{backend}: {v}");
     }
 }

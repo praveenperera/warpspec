@@ -276,7 +276,7 @@ impl<'p> Machine<'p> {
                         budget.check_set_size(out.len() as u64)?;
                     }
                 }
-                Ok(Value::set_sorted(out))
+                ms.subset(out, budget)
             }
             Bi::SetMinus => {
                 let (a, b) = (ev(0)?, ev(1)?);
@@ -294,22 +294,13 @@ impl<'p> Machine<'p> {
                         budget.check_set_size(out.len() as u64)?;
                     }
                 }
-                Ok(Value::set_sorted(out))
+                ma.subset(out, budget)
             }
             Bi::Subseteq => {
                 let (a, b) = (ev(0)?, ev(1)?);
                 Ok(Value::Bool(value::subseteq(&a, &b, self.budget())?))
             }
-            Bi::Subset => {
-                let s = ev(0)?;
-                if !s.is_set() {
-                    return Err(Fault::eval(format!(
-                        "Attempted to compute SUBSET of {} {s}, which is not a set",
-                        s.describe()
-                    )));
-                }
-                Ok(Value::Lazy(Rc::new(Lazy::Subset(s))))
-            }
+            Bi::Subset => subset_of(ev(0)?),
             Bi::BigUnion => {
                 let s = ev(0)?;
                 let budget = self.budget();
@@ -657,4 +648,15 @@ fn tlc_eval(v: Value, budget: value::Budget<'_>) -> R<Value> {
         ))),
         l => value::materialize(l, budget),
     }
+}
+
+/// `SUBSET s`, held unlisted
+pub(crate) fn subset_of(s: Value) -> R<Value> {
+    if !s.is_set() {
+        return Err(Fault::eval(format!(
+            "Attempted to compute SUBSET of {} {s}, which is not a set",
+            s.describe()
+        )));
+    }
+    Ok(Value::Lazy(Rc::new(Lazy::Subset(s))))
 }

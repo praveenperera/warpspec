@@ -2549,6 +2549,40 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
 }
 
 #[test]
+fn a_quantifier_lists_its_set_under_max_set_size() {
+    // Under -maxSetSize 10 TLC 2026.12.01 lists the 16 functions of [1..4 -> BOOLEAN] for
+    // `\E f \in ...` and raises its evaluation error (exit 75). The compiled tier walks the
+    // set and passes, so a cold default check stops on the dispute (exit 1) rather than pass
+    for (backend, code) in [("interp", 75), ("auto", 1)] {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .arg("tlc")
+            .args([
+                "-workers",
+                "1",
+                "-maxSetSize",
+                "10",
+                "interp/tests/specs/QuantSetCapSmall",
+            ])
+            .env("WARPSPEC_CPU_BACKEND", backend)
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .env("WARPSPEC_NO_GPU", "1")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec tlc");
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(code), "{backend}: {text}");
+        if code == 75 {
+            assert!(
+                text.contains("Error: Evaluating invariant Inv failed on an initial state.")
+                    && text.contains("State 1: <Initial predicate>\nx = 0"),
+                "{backend}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn incomplete_initial_state_formats_as_tlc_2102_without_totals() {
     for backend in ["auto", "interp"] {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))

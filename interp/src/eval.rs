@@ -509,7 +509,7 @@ impl<'p> Machine<'p> {
             Expr::Choose(b, body) => {
                 let set = self.eval(&b.set, env, cx)?;
                 let budget = self.budget();
-                let members = Members::of(&set, budget)?;
+                let members = Members::normalized(&set, budget)?;
                 for i in 0..members.len() {
                     budget.tick()?;
                     let x = members.get(i);
@@ -546,8 +546,7 @@ impl<'p> Machine<'p> {
                         budget.check_set_size(out.len() as u64)?;
                     }
                 }
-                // a subset of a sorted set stays sorted
-                Ok(Value::set_sorted(out))
+                members.subset(out, budget)
             }
             Expr::SetMap(body, binds) => {
                 let sets = self.bind_sets(binds, env, cx)?;
@@ -1143,7 +1142,8 @@ impl<'p> Machine<'p> {
 
     /// Calls `f` with the environment of each binding of `binds` to members of `sets` until it
     /// returns false, in the order of TLC's `ContextEnumerator`, which varies the first bound
-    /// fastest, so a quantifier over two bounds meets an error or a witness when TLC does
+    /// fastest and walks each set normalized, so a quantifier over two bounds meets an error
+    /// or a witness when TLC does
     pub(crate) fn each_binding(
         &self,
         binds: &'p [Bind],
@@ -1154,7 +1154,7 @@ impl<'p> Machine<'p> {
         let budget = self.budget();
         let dims: Vec<Members> = sets
             .iter()
-            .map(|s| Members::of(s, budget))
+            .map(|s| Members::normalized(s, budget))
             .collect::<R<_>>()?;
         if dims.iter().any(|d| d.len() == 0) {
             return Ok(true);
@@ -1360,8 +1360,10 @@ impl<'p> Machine<'p> {
     }
 }
 
-/// The members of a set value, listed
-/// The members of a bound's set, an interval kept as its ends
+/// The members of a set value in one of TLC's enumeration orders, an interval kept as its
+/// ends. [`Members::of`] is TLC's `elements()`, which a membership assignment `x' \in S`
+/// walks; [`Members::normalized`] is TLC's `Ordering.NORMALIZED`, which `CHOOSE` and every
+/// bounded quantifier walk
 pub(crate) enum Members {
     Interval(i64, usize),
     /// `SUBSET` of a listed set, each subset made when it is reached, so a search that stops
@@ -1374,6 +1376,8 @@ pub(crate) enum Members {
 }
 
 impl Members {
+    /// The members in TLC's `elements()` order: a lazy union's sides one after the other,
+    /// a member of both met twice
     pub(crate) fn of(set: &Value, budget: value::Budget<'_>) -> R<Self> {
         if let Value::Lazy(l) = set {
             match &**l {
@@ -1398,6 +1402,36 @@ impl Members {
             }
         }
         Ok(Self::Listed(set.members_for_enum(budget)?))
+    }
+
+    /// The members in TLC's `Ordering.NORMALIZED`, sorted and without repeats, as
+    /// `CHOOSE`, `\E`, `\A` and `{e : x \in S}` walk them. TLC's `SubsetValue` walks its
+    /// subsets in that order and an interval is in it already; any other set it lists with
+    /// `toSetEnum`, whose `ValueVec` enforces `-maxSetSize`
+    pub(crate) fn normalized(set: &Value, budget: value::Budget<'_>) -> R<Self> {
+        if let Value::Lazy(l) = set
+            && matches!(&**l, Lazy::Interval(..) | Lazy::Subset(_))
+        {
+            return Self::of(set, budget);
+        }
+        Ok(Self::Listed(set.members(budget)?))
+    }
+
+    /// The set of `picked`, members taken from these in order: sorted as they are, unless
+    /// a union's sides left them unsorted or repeated
+    pub(crate) fn subset(&self, picked: Vec<Value>, budget: value::Budget<'_>) -> R<Value> {
+        if self.sorted() {
+            return Ok(Value::set_sorted(picked));
+        }
+        Value::set_unsized(picked, budget, false)
+    }
+
+    /// Whether the members are in TLC's order without repeats
+    fn sorted(&self) -> bool {
+        match self {
+            Self::Interval(..) | Self::Subset(..) | Self::Listed(_) => true,
+            Self::Pair(..) => false,
+        }
     }
 
     pub(crate) fn len(&self) -> usize {

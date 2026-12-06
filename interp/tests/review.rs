@@ -1634,3 +1634,66 @@ fn let_aliases_resolve_as_assignment_targets_in_init_next_unchanged_and_enabled(
     assert_eq!(trace_states(&r), ["x=0"]);
     assert_eq!(totals(&r), (None, 1, 1, 1, 1));
 }
+
+#[test]
+fn quantifiers_walk_a_union_normalized_and_subseteq_assigns() {
+    // TLC 2026.12.01: CHOOSE and \E walk `(SUBSET {2}) \cup (SUBSET {1})` sorted, without
+    // the repeated {}, so CHOOSE takes {1} and Next generates 10 states; `x' \in S` walks
+    // the sides in turn, {} twice, and generates 13
+    let r = run("ChooseUnion").expect("ChooseUnion checks");
+    assert_eq!(violated(Ok(r.clone())), "Inv");
+    assert_eq!(trace_states(&r), ["x={1}"]);
+    let r = run("QuantUnionTrace").expect("QuantUnionTrace checks");
+    assert_eq!(violated(Ok(r.clone())), "Inv");
+    assert_eq!(trace_states(&r), ["x={}", "x={1}"]);
+    assert_eq!(passed("QuantUnion"), (3, 10, 2));
+    assert_eq!(passed("NextInUnion"), (3, 13, 2));
+    // \cap, \ and {x \in S : P} of the union hold {} once
+    assert_eq!(passed("UnionSetOps"), (1, 2, 1));
+    // an unassigned `x \subseteq {1, 2}` takes each subset in Init, Next and ENABLED
+    assert_eq!(passed("InitSubset"), (4, 8, 1));
+    assert_eq!(passed("NextSubset"), (4, 17, 2));
+    assert_eq!(passed("EnabledSubset"), (1, 2, 1));
+}
+
+#[test]
+fn a_quantifier_lists_its_set_under_the_set_bound() {
+    // TLC lists [1..4 -> BOOLEAN] for `\E f \in ...`: 16 functions, past -maxSetSize 10,
+    // stop x = 0 with 1 generated, 1 distinct, 1 queued, depth 1 (exit 75)
+    let bound10 = Options {
+        max_set_size: 10,
+        ..Options::default()
+    };
+    let r = run_with("QuantSetCapSmall", "QuantSetCapSmall", &bound10).expect("checks");
+    assert!(
+        matches!(&r.verdict, Verdict::InvariantError { invariant, initial: Some(_), message, .. }
+            if invariant == "Inv" && message.contains("too many elements (>10)")),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(trace_states(&r), ["x=0"]);
+    assert_eq!(totals(&r), (None, 1, 1, 1, 1));
+    // the default bound lists its 16 functions
+    assert_eq!(passed("QuantSetCapSmall"), (1, 2, 1));
+}
+
+#[test]
+fn a_non_boolean_constraint_on_an_initial_state_stops_with_totals_so_far() {
+    // TLC stops at x = 1, the first initial state, with 1 generated and none kept
+    let r = run("ConstraintNonBoolCounts").expect("checks");
+    assert!(
+        matches!(
+            &r.verdict,
+            Verdict::InitError {
+                at: InitStep::State(InitTotals::SoFar),
+                ..
+            }
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.queue),
+        (1, 0, 0)
+    );
+}

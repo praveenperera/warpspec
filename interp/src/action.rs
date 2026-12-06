@@ -17,7 +17,7 @@ use crate::eval::{
     Binding, Closure, Ctx, Defer, Effects, Env, LetFrom, Machine, Members, St, let_frame, lookup,
     push,
 };
-use crate::ir::{Expr, OpId};
+use crate::ir::{Bi, Expr, OpId};
 use crate::load::AfterAssigned;
 use crate::value::{self, Value};
 
@@ -112,6 +112,7 @@ fn may_fork(e: &Expr) -> bool {
         | Expr::Quant(false, ..)
         | Expr::Implies(..)
         | Expr::In(..)
+        | Expr::Builtin(Bi::Subseteq, _)
         | Expr::Call(..)
         | Expr::CallLocal(..)
         | Expr::App(..) => true,
@@ -275,6 +276,19 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
 
     /// The variable an assignment's left side names, when it is one this mode assigns and
     /// it is not yet assigned
+    /// Assigns variable `i` each member of `set` in turn, in TLC's `elements()` order, until
+    /// the rest of the action asks to stop
+    fn assign_each(&mut self, i: u32, set: &Value, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
+        // each member is made as it is assigned, so a limit stops the walk
+        let ms = Members::of(set, self.m.budget())?;
+        for j in 0..ms.len() {
+            if !self.assign(i, ms.get(j), k, act)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn target(&self, lhs: &'p Expr, env: &Env<'p>) -> R<Option<u32>> {
         let Some((i, primed)) = self.var_of(lhs, env, false)? else {
             return Ok(None);
@@ -672,14 +686,25 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         let cx = self.cx();
                         self.m.eval(set, env, &cx)?
                     };
-                    // each member is made as it is assigned, so a limit stops the walk
-                    let ms = Members::of(&s, self.m.budget())?;
-                    for j in 0..ms.len() {
-                        if !self.assign(i, ms.get(j), k, &act)? {
-                            return Ok(false);
-                        }
-                    }
-                    return Ok(true);
+                    return self.assign_each(i, &s, k, &act);
+                }
+                self.guard(e, env, k, &act)
+            }
+            // TLC assigns an unassigned `x \subseteq S` (`x' \subseteq S` in Next or ENABLED)
+            // each member of `SUBSET S` as it does `x \in SUBSET S`, and tests an assigned
+            // one as a guard
+            Expr::Builtin(Bi::Subseteq, xs) => {
+                let act = act.fix();
+                let [lhs, set] = &xs[..] else {
+                    unreachable!("\\subseteq has two operands")
+                };
+                if let Some(i) = self.target(lhs, env)? {
+                    let s = {
+                        let cx = self.cx();
+                        self.m.eval(set, env, &cx)?
+                    };
+                    let subsets = crate::builtins::subset_of(s)?;
+                    return self.assign_each(i, &subsets, k, &act);
                 }
                 self.guard(e, env, k, &act)
             }

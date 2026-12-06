@@ -154,8 +154,9 @@ enum Raised {
     /// A standard module's error, such as `x \div 0`, or a failed `Assert`, which those
     /// operations never raise, as their operands are values already
     Module,
-    /// An invariant whose value is no Boolean, which TLC finds testing the value it got, past
-    /// any operation that could raise a `FingerprintException`
+    /// An invariant or an initial state's CONSTRAINT whose value is no Boolean, which TLC
+    /// finds testing the value it got, past any operation that could raise a
+    /// `FingerprintException`
     NotBoolean,
 }
 
@@ -752,6 +753,14 @@ struct Broken {
     successor: Option<(Rc<[Option<Value>]>, Label)>,
 }
 
+/// What checking an initial state found
+enum Initial {
+    /// The failure that stops the search there, if any
+    Checked(Option<Failure>),
+    /// An error TLC raises checking it, in TLC's words, and its kind
+    Raised(String, Raised),
+}
+
 /// How a successor fares with the CONSTRAINTs and ACTION_CONSTRAINTs
 enum InModel {
     Kept,
@@ -1067,19 +1076,23 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 let t: Rc<[Value]> = Rc::from(t);
                 this.stats.generated += 1;
-                *found = match this.initial(t, level) {
-                    Ok(f) => f,
+                let checked = match this.initial(t, level) {
+                    Ok(c) => c,
                     Err(f) => match Raised::of(&f) {
-                        Some(raised) => {
-                            *checking = Some((f.to_string(), raised));
-                            if raised.counts_past() {
-                                *past = Some(this.stats.generated);
-                                this.m.level.set(0);
-                            }
-                            return Ok(raised.counts_past());
-                        }
+                        Some(raised) => Initial::Raised(f.to_string(), raised),
                         None => return Err(f),
                     },
+                };
+                *found = match checked {
+                    Initial::Checked(f) => f,
+                    Initial::Raised(message, raised) => {
+                        *checking = Some((message, raised));
+                        if raised.counts_past() {
+                            *past = Some(this.stats.generated);
+                            this.m.level.set(0);
+                        }
+                        return Ok(raised.counts_past());
+                    }
                 };
                 if let Some(Failure::Invariant(_, _, Breach::Error { raised, .. })) = found
                     && raised.counts_past()
@@ -1232,19 +1245,19 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// Checks initial state `t` as TLC does when Init generates it, keeping it in `level`
     /// unless the CONSTRAINT prunes it or it was seen
-    fn initial(&mut self, t: Rc<[Value]>, level: &mut Vec<u32>) -> R<Option<Failure>> {
+    fn initial(&mut self, t: Rc<[Value]>, level: &mut Vec<u32>) -> R<Initial> {
         // an error evaluating the CONSTRAINT or VIEW of an initial state stops the run as
         // one computing Init does
         let kept = match self.in_model(None, &t, 1)? {
             InModel::Kept => Some(self.key(&t, 1)?),
             InModel::Pruned => None,
-            InModel::NotBoolean(why) => return Err(Fault::Eval(why)),
+            InModel::NotBoolean(why) => return Ok(Initial::Raised(why, Raised::NotBoolean)),
         };
         let at = match kept {
             Some(key) => {
                 self.room(level)?;
                 if !self.seen.insert(key) {
-                    return Ok(None);
+                    return Ok(Initial::Checked(None));
                 }
                 let id = self.keep(Node {
                     state: t.clone(),
@@ -1263,11 +1276,12 @@ impl<'m, 'p> Search<'m, 'p> {
         };
         // TLC checks a new initial state's invariants, then the PROPERTY's state predicates
         if let Some((k, breach)) = self.invariants(&t, 1)? {
-            return Ok(Some(Failure::Invariant(k, at, breach)));
+            return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
         }
-        Ok(self
-            .properties(PropertyKind::Initial, None, &t, 1)?
-            .map(|k| Failure::Property(PropertyKind::Initial, k, at)))
+        Ok(Initial::Checked(
+            self.properties(PropertyKind::Initial, None, &t, 1)?
+                .map(|k| Failure::Property(PropertyKind::Initial, k, at)),
+        ))
     }
 
     /// Checks successor `t` of kept state `i` as TLC does when it generates it: a state the
