@@ -9,6 +9,7 @@
 //! encoding, or a deadlock. A kind counts its states and the least depth one sits at, and
 //! one trace search after the run leads to the first such state at that depth
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::time::Instant;
@@ -59,19 +60,32 @@ struct Seen<St> {
     /// Where the search first met one
     first: Met,
     /// Whether the first one met was an initial, kept or pruned state, `Unknown` where the
-    /// search cannot order two met in one level
+    /// search cannot order two met in one level and they differ
     origin: RaisedOn,
     /// For a first one that is a pruned successor, the state that generated it and its code
     pruned: Option<(St, u32)>,
 }
 
-impl<St: Copy> Seen<St> {
+impl<St: Copy + AsRef<[u64]>> Seen<St> {
     /// Takes the failure met at `first` as the first one where the search met it earlier
     fn take_first(&mut self, first: Met, origin: RaisedOn, pruned: Option<(St, u32)>) {
         match self.first.order(first) {
             Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal) => {}
             Some(std::cmp::Ordering::Greater) => (self.origin, self.pruned) = (origin, pruned),
-            None => (self.origin, self.pruned) = (RaisedOn::Unknown, None),
+            // neither is known to come first, as for two the spill tier met in one level: what
+            // both share still holds of the first
+            None => {
+                if self.origin != origin {
+                    self.origin = RaisedOn::Unknown;
+                }
+                let same = match (&self.pruned, &pruned) {
+                    (Some((a, ca)), Some((b, cb))) => ca == cb && a.as_ref() == b.as_ref(),
+                    _ => false,
+                };
+                if !same {
+                    self.pruned = None;
+                }
+            }
         }
         self.first = self.first.earlier(first);
     }
@@ -137,20 +151,30 @@ impl<St> Default for Found<St> {
     }
 }
 
-impl<St: Copy> Found<St> {
+impl<St: Copy + AsRef<[u64]>> Found<St> {
     fn note(&mut self, f: Failure, depth: u64, at: Met, origin: RaisedOn, pruned: Option<(St, u32)>) {
-        let s = self.0.entry(f).or_insert(Seen { states: 0, depth, first: at, origin, pruned });
-        s.states += 1;
-        s.depth = s.depth.min(depth);
-        s.take_first(at, origin, pruned);
+        self.add(f, Seen { states: 1, depth, first: at, origin, pruned });
     }
 
     fn merge(&mut self, other: Found<St>) {
         for (f, o) in other.0 {
-            let s = self.0.entry(f).or_insert(Seen { states: 0, ..o });
-            s.states += o.states;
-            s.depth = s.depth.min(o.depth);
-            s.take_first(o.first, o.origin, o.pruned);
+            self.add(f, o);
+        }
+    }
+
+    /// Adds `o`'s failures of kind `f`; the first of a kind seen keeps its origin whole, as it
+    /// orders against no other
+    fn add(&mut self, f: Failure, o: Seen<St>) {
+        match self.0.entry(f) {
+            Entry::Vacant(v) => {
+                v.insert(o);
+            }
+            Entry::Occupied(mut s) => {
+                let s = s.get_mut();
+                s.states += o.states;
+                s.depth = s.depth.min(o.depth);
+                s.take_first(o.first, o.origin, o.pruned);
+            }
         }
     }
 }
@@ -1142,6 +1166,37 @@ mod tests {
                 (f["kind"].as_str().unwrap().to_string(), f["name"].clone(), f["states"].as_u64().unwrap(), f["depth"].as_u64().unwrap(), last)
             })
             .collect()
+    }
+
+    /// The spill tier meets failures at no place in their level: the first and only one keeps
+    /// its origin and state, two it cannot order keep only what they share, and a merge into
+    /// a worker that saw none keeps a failure whole
+    #[test]
+    fn a_failure_met_at_no_place_keeps_what_is_known() {
+        let inv = Failure::Invariant(7);
+        let pruned = |x: u64| Some(([x], 7));
+        let seen = |f: &Found<[u64; 1]>| f.0[&inv];
+        let mut f = Found::<[u64; 1]>::default();
+        f.note(inv, 3, Met::somewhere(2), RaisedOn::Pruned, pruned(1));
+        assert_eq!((seen(&f).states, seen(&f).origin, seen(&f).pruned), (1, RaisedOn::Pruned, pruned(1)));
+        // the same state's failure again keeps it
+        f.note(inv, 3, Met::somewhere(2), RaisedOn::Pruned, pruned(1));
+        assert_eq!((seen(&f).states, seen(&f).origin, seen(&f).pruned), (2, RaisedOn::Pruned, pruned(1)));
+        // another pruned state's: still a pruned failure, of a state unknown
+        f.note(inv, 3, Met::somewhere(2), RaisedOn::Pruned, pruned(2));
+        assert_eq!((seen(&f).states, seen(&f).origin, seen(&f).pruned), (3, RaisedOn::Pruned, None));
+        // a kept one in the level leaves the origin unknown
+        f.note(inv, 3, Met::somewhere(2), RaisedOn::Kept, None);
+        assert_eq!((seen(&f).states, seen(&f).origin), (4, RaisedOn::Unknown));
+        // an earlier level's failure is first whatever its place
+        f.note(inv, 2, Met::at(1, 4), RaisedOn::Kept, None);
+        assert_eq!((seen(&f).states, seen(&f).depth, seen(&f).origin, seen(&f).first), (5, 2, RaisedOn::Kept, Met::at(1, 4)));
+
+        let mut merged = Found::<[u64; 1]>::default();
+        let mut worker = Found::default();
+        worker.note(inv, 6, Met::somewhere(5), RaisedOn::Pruned, pruned(9));
+        merged.merge(worker);
+        assert_eq!((seen(&merged).states, seen(&merged).origin, seen(&merged).pruned), (1, RaisedOn::Pruned, pruned(9)));
     }
 
     #[test]
