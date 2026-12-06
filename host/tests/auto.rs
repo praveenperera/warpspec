@@ -172,13 +172,22 @@ fn a_checkpointed_run_grows_its_table() {
 /// What `--continue` reports that every sizing of its table must agree on: the counts, the
 /// status and each kind of failure with its count, depth and trace. Where the search first met
 /// a failure in its level is left out: the spill tier, and a state that waited for room in the
-/// table, know no place, so `same_places` checks it apart
+/// table, know no place, so `same_places` checks it apart. So are TLC's totals where its
+/// -continue stops, which a spilled search does not give, and `stops` checks apart
 fn continued(v: &Value) -> Value {
     let mut violations = v["violations"].clone();
     for f in violations.as_array_mut().into_iter().flatten() {
-        f.as_object_mut().map(|o| o.remove("first"));
+        f.as_object_mut().map(|o| {
+            o.remove("first");
+            o.remove("stopped_bfs");
+        });
     }
     serde_json::json!({"counts": [v["distinct"], v["generated_all"], v["depth"]], "status": v["status"], "violations": violations})
+}
+
+/// TLC's totals where its -continue stops, for each kind of failure
+fn stops(v: &Value) -> Vec<Value> {
+    v["violations"].as_array().into_iter().flatten().map(|f| f["stopped_bfs"].clone()).collect()
 }
 
 /// Each place `got` gives where the search first met a failure is the one `want`, a run on a
@@ -206,8 +215,13 @@ fn continue_grows_and_spills_its_table_and_keeps_every_failure() {
             let names: Vec<&Value> = want["violations"].as_array().unwrap().iter().map(|f| &f["name"]).collect();
             assert_eq!(names, [&serde_json::json!("A"), &serde_json::json!("B")], "{want}");
         }
+        // a deadlock stops TLC's -continue, so the fixed table says where
+        if model == "trace_deadlock" {
+            assert!(stops(&fixed.json).iter().any(Value::is_object), "{}", fixed.json);
+        }
         let grown = gen_cpu(model, &["--continue", "--auto-start", "16"]);
         assert_eq!(continued(&grown.json), want, "{model} grown: {}", grown.stderr);
+        assert_eq!(stops(&grown.json), stops(&fixed.json), "{model} grown");
         same_places(&grown.json, &fixed.json, &format!("{model} grown"));
         assert_eq!(grown.ok, fixed.ok, "{model}");
         let mut spilled = 0;
@@ -218,7 +232,13 @@ fn continue_grows_and_spills_its_table_and_keeps_every_failure() {
             assert_eq!(continued(&r.json), want, "{model} {ram}: {}", r.stderr);
             same_places(&r.json, &fixed.json, &format!("{model} {ram}"));
             assert_eq!(r.ok, fixed.ok, "{model} {ram}");
-            spilled += usize::from(r.json["extra"]["auto"]["spilled"] == true);
+            let spill = r.json["extra"]["auto"]["spilled"] == true;
+            if spill {
+                assert!(stops(&r.json).iter().all(Value::is_null), "{model} {ram}: {}", r.json);
+            } else {
+                assert_eq!(stops(&r.json), stops(&fixed.json), "{model} {ram}");
+            }
+            spilled += usize::from(spill);
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{model} {ram}: files left in {}", dir.display());
         }
         assert!(spilled > 0, "{model} never spilled");

@@ -28,6 +28,11 @@ pub trait Model {
     fn init_pruned(&self) -> &[u32] {
         &[]
     }
+    /// For each of `init_pruned`, how many of `init`'s states Init lists before it; None for a
+    /// model that does not say
+    fn init_pruned_at(&self) -> Option<&[u32]> {
+        Some(&[])
+    }
 }
 
 /// Why the search stopped early
@@ -86,7 +91,18 @@ pub fn search<M: Model + ?Sized>(m: &M) -> Counts {
         depth,
         stop,
     };
-    for s in m.init().chunks_exact(w) {
+    // TLC checks Init's states in Init's order, pruned or kept, and stops on the first that
+    // fails; every one of `init_pruned` fails, so the first of them is the one that can stop it
+    let pruned_at = match (m.init_pruned().first(), m.init_pruned_at()) {
+        (Some(&c), Some(at)) => at.first().map(|&a| (a as usize, c)),
+        _ => None,
+    };
+    for (i, s) in m.init().chunks_exact(w).enumerate() {
+        if let Some((a, c)) = pruned_at
+            && a <= i
+        {
+            return counts(&seen, generated, 1, Some(Stop::Pruned(c)));
+        }
         if !seen.insert(m.fingerprint(s)) {
             continue;
         }

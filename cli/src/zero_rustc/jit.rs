@@ -439,6 +439,7 @@ fn install_ready(ready: Ready) -> Result<()> {
     }
     let pruned_checks = image_meta.pruned_checks;
     let init_codes = leak_u32s(&image_meta.init_pruned);
+    let init_pruned_at = image_meta.init_pruned_at.as_deref();
     let compiled = artifact
         .model
         .load_in(&hosts)
@@ -562,7 +563,10 @@ fn install_ready(ready: Ready) -> Result<()> {
     let code = ModelCode::Generated(src.as_bytes());
     // SAFETY: the table, its names and the code it points at are leaked, so they live as long
     // as the process, and the callbacks below keep the ABI's contract
-    let extra = model_abi::Extra { init_error };
+    let extra = model_abi::Extra {
+        init_error,
+        init_pruned_at: init_pruned_at.map(|at| &*Vec::leak(at.to_vec())),
+    };
     unsafe { model_abi::install_with(vt, None, code, extra) }
 }
 

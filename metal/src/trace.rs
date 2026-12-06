@@ -14,7 +14,7 @@ use std::time::Instant;
 use eyre::{Result, eyre};
 use warpspec_lir::meta::PrunedFail;
 use warpspec_trace::twopass::{Counted, Emitted};
-use warpspec_trace::{Expand, Expansion, States};
+use warpspec_trace::{Expand, Expansion, PrunedPlaces, States};
 
 use crate::Model;
 use crate::runtime::{Arg, Buffer, Gpu, Kernel};
@@ -47,6 +47,8 @@ pub struct Tracer {
     init: Vec<u64>,
     /// Init's pruned states' invariant codes, 0 for any other check they fail
     init_pruned: Vec<u32>,
+    /// Where each of `init_pruned` falls among Init's kept states, when the model says
+    init_pruned_at: Option<Vec<u32>>,
     cursor_words: usize,
     check_deadlock: bool,
     max_run: usize,
@@ -87,6 +89,8 @@ impl Tracer {
                     })
                     .collect()
             }),
+            // with no codes there is no pruned state to place
+            init_pruned_at: codes.map_or(Some(Vec::new()), |c| c.init_at.clone()),
             cursor_words: codes.map_or(1, |c| c.cursor_words.max(1)),
             check_deadlock: model.meta.check_deadlock,
             max_run: max_run.clamp(1, MAX_RUN),
@@ -161,6 +165,12 @@ impl Expand for Tracer {
 
     fn init_pruned(&self) -> &[u32] {
         &self.init_pruned
+    }
+
+    fn init_pruned_places(&self) -> PrunedPlaces<'_> {
+        self.init_pruned_at
+            .as_deref()
+            .map_or(PrunedPlaces::Unknown, PrunedPlaces::Known)
     }
 
     fn expand(&mut self, states: &[u64]) -> Result<Expansion> {

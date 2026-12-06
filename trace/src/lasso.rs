@@ -241,6 +241,10 @@ mod tests {
             &[]
         }
 
+        fn init_pruned_places(&self) -> crate::PrunedPlaces<'_> {
+            crate::PrunedPlaces::Known(&[])
+        }
+
         fn expand(&mut self, states: &[u64]) -> Result<Expansion, String> {
             let mut e = Expansion {
                 done: states.len(),

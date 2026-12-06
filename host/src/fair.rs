@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::fairstep::{At, Desc, Flags, LiveModel, Need, PrunedCodes, Rec, Sweep, Tally, ctl};
 use crate::generated::{
-    Fault, GenSink, LiveCheck, PrunedFail, Spec, check, first_failure, init_kept_failure, init_pruned_inv, mask_deadlock, summary,
+    Fault, GenSink, LiveCheck, PrunedFail, Spec, check, init_batch_failure, mask_deadlock, summary,
 };
 use crate::trace::PrunedChecks;
 use crate::{ERR_ENCODING, Totals};
@@ -531,17 +531,14 @@ pub fn run<P: Spec, D: Dev>(
     tot.gen_all = P::meta().init_generated;
     // an invariant's failure comes before an atom's, as TLC checks invariants first, on the
     // initial states CONSTRAINT prunes too
-    let pruned = if init_pruned.is_empty() { 0 } else { init_pruned_inv::<P>() };
-    let err = if pruned != 0 { c[ctl::ERR] | crate::fairstep::ERR_INVARIANT } else { c[ctl::ERR] };
-    // the device checked Init's states as a batch, so the first to fail in Init's order stands
-    let kept = match inv_code(c[ctl::INV]) {
-        0 => 0,
-        c => match init_kept_failure::<P>() {
-            0 => c,
-            first => first,
-        },
+    // the device checked Init's states as a batch, so the first to fail in Init's order stands,
+    // and a state it failed that an earlier one of the same fingerprint stands for fails nothing
+    let inv = init_batch_failure::<P>(inv_code(c[ctl::INV]), !init_pruned.is_empty())?;
+    let err = match inv {
+        0 => c[ctl::ERR] & !crate::fairstep::ERR_INVARIANT,
+        _ => c[ctl::ERR] | crate::fairstep::ERR_INVARIANT,
     };
-    check::<P>(mask_deadlock(err, deadlock), first_failure(kept, pruned))?;
+    check::<P>(mask_deadlock(err, deadlock), inv)?;
     let (pred_err, atom_err) = match c[ctl::STATE_ERR] {
         ctl::NONE => (0, 0),
         _ => crate::liveness::init_atom_errors::<P>(firsts::<P>(0, checks).state),

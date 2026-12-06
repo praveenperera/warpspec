@@ -3,7 +3,9 @@
 //! while still admitting later states into the old table ahead of it, the next level expanded
 //! those later states first:
 //! - `WaitOrder`: `warpspec tlc -workers 1 -continue` hit an invariant eval error from `x = 3952`
-//!   (exit 76) instead of TLC's earlier `Assert(FALSE)` from `x = 3951` (exit 14)
+//!   (exit 76) instead of TLC's earlier `Assert(FALSE)` from `x = 3951` (exit 14), and once
+//!   it stopped there printed the whole search's totals instead of TLC's 5,001 generated,
+//!   5,001 distinct, 1,049 left on queue at depth 2
 //! - `ViewGrowOrder`: `x = 3952` claimed the shared view with the violating state `5002` before
 //!   `x = 3951` emitted the passing state `5001` (exit 12 instead of TLC's exit 0 with 5,002
 //!   distinct, 5,003 generated, depth 3)
@@ -101,6 +103,14 @@ fn table_growth_preserves_tlc_order_for_continue_failures() {
         );
         assert!(
             stdout.contains("Assert evaluated to FALSE") && stdout.contains("x = 3951"),
+            "{backend}:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        // TLC's totals where it stops, not the whole search's: x = 3951's failing successor
+        // is not counted, and 1,049 of Fan's states are still queued
+        assert!(
+            stdout.contains(
+                "5001 states generated, 5001 distinct states found, 1049 states left on queue."
+            ) && stdout.contains("The depth of the complete state graph search is 2."),
             "{backend}:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }

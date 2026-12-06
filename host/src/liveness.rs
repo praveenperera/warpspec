@@ -33,7 +33,7 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::generated::{
-    Fault, GenSink, PrunedFail, Spec, check, first_failure, init_error, init_kept_failure, init_pruned_inv,
+    Fault, GenSink, PrunedFail, Spec, check, first_failure, init_batch_failure, init_error,
     summary,
 };
 use crate::trace::{self, Lasso, PropertyKind, render_action, render_initial_property, render_lasso, render_step_failure};
@@ -760,21 +760,14 @@ fn explore<P: Spec>(
     // an invariant's failure comes before an atom's, as TLC checks invariants first, on the
     // initial states CONSTRAINT prunes too
     if safety {
-        let pruned = init_pruned_inv::<P>();
-        let err = if pruned != 0 {
-            err | ERR_INVARIANT
-        } else {
-            err
+        // the states were checked as a batch, so the first to fail in Init's order stands, and
+        // a state failed that an earlier one of the same fingerprint stands for fails nothing
+        let inv = init_batch_failure::<P>(inv, true)?;
+        let err = match inv {
+            0 => err & !ERR_INVARIANT,
+            _ => err | ERR_INVARIANT,
         };
-        // the states were checked as a batch, so the first to fail in Init's order stands
-        let inv = match inv {
-            0 => 0,
-            c => match init_kept_failure::<P>() {
-                0 => c,
-                first => first,
-            },
-        };
-        check::<P>(err, first_failure(inv, pruned))?;
+        check::<P>(err, inv)?;
     }
     let (pred_err, atom_err) = init_atom_errors::<P>(u64::from(aerr));
     atom_error::<P>(0, pred_err as u32, true)?;

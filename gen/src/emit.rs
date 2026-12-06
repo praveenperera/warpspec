@@ -921,7 +921,7 @@ pub const FAULT_ASSERT: u32 = 3;
     let init_pruned: Vec<String> = m
         .init_pruned
         .iter()
-        .map(|(f, _)| match f {
+        .map(|p| match p.fail {
             InitFail::Invariant { at, error: false } => (at + 1).to_string(),
             InitFail::Invariant { at, error: true } => format!("INV_EVAL_ERROR | {}", at + 1),
             InitFail::Property { at, error: false } => format!("PRUNED_PROPERTY | {}", at + 1),
@@ -930,7 +930,9 @@ pub const FAULT_ASSERT: u32 = 3;
             }
         })
         .collect();
-    writeln!(o, "/// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one\n/// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`\npub const INIT_PRUNED: &[u32] = &[{}];\n", init_pruned.join(", ")).unwrap();
+    writeln!(o, "/// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one\n/// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`\npub const INIT_PRUNED: &[u32] = &[{}];", init_pruned.join(", ")).unwrap();
+    let init_pruned_at: Vec<String> = m.init_pruned.iter().map(|p| p.at.to_string()).collect();
+    writeln!(o, "/// For each of `INIT_PRUNED`, how many of `INIT` Init lists before it, as TLC checks the\n/// initial states in Init's order and stops on the first that fails\npub const INIT_PRUNED_AT: &[u32] = &[{}];\n", init_pruned_at.join(", ")).unwrap();
     // the test gpu::oxide_pruned_checks makes: a `pruned_<k>` function or a pruned initial state
     let pruned_checks = m.slots.iter().any(|s| s.pruned.is_some()) || !m.init_pruned.is_empty();
     writeln!(o, "/// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks: a slot with a\n/// `pruned` check or an `INIT_PRUNED` state\npub const HAS_PRUNED_CHECKS: bool = {pruned_checks};\n").unwrap();
@@ -2459,8 +2461,8 @@ fn trace_module(m: &Model, families: bool) -> String {
         .unwrap();
     }
     let mut init_arms = String::new();
-    for (j, (_, vals)) in m.init_pruned.iter().enumerate() {
-        for (i, c) in vals.iter().enumerate() {
+    for (j, p) in m.init_pruned.iter().enumerate() {
+        for (i, c) in p.vals.iter().enumerate() {
             let mut calls = String::new();
             cv_calls(c, &mut calls);
             depth = depth.max(cv_depth(c));

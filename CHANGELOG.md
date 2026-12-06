@@ -62,6 +62,10 @@
 - Under a `VIEW`, a liveness check stops with an error when any fair accepting component, not only the one it reports, has a step whose concrete replay TLC can fail on, or when multiple incomparable fair accepting components make TLC's counterexample depend on its fingerprint order.
 - `Init`, and an action's `x' \in S` over a set of records, functions, tuples or subsets, take strings in TLC's order too. `Init == x \in {"zz", "aa"}` under a `VIEW` every state shares kept `"aa"` and could pass a property TLC finds violated on `"zz"`; without a `VIEW` the first trace could differ from TLC's.
 - Under a `VIEW`, a liveness check also stops with an error when some shortest stem into the reported component, which TLC may replay in place of the reported one depending on its fingerprint order, reaches a concrete state with no step to the stem's next view, where TLC fails with "Failed to recover the next state from its fingerprint".
+- Initial states are checked in Init's order, as TLC checks them, on every backend and storage mode: the first that fails stops the check, whether a `CONSTRAINT` keeps it or prunes it, rather than the failure with the lowest invariant code, and an initial state that `SYMMETRY` or a `VIEW` folds into an earlier one is never checked. `--compact` and `--spill` used to report a violation on such a discarded state, and CUDA and Metal reported an invariant that failed to evaluate on an initial state as an error during the search.
+- Under a `VIEW`, a check in one TLC worker's order stops on the first failure in TLC's order instead of a later one met in the same level.
+- `warpspec tlc -continue` prints TLC's totals where it stops (generated, distinct, left on queue and depth) instead of the whole search's, and refuses with a capacity error where it cannot tell them, as after spilling to disk.
+- Metal's `--compact` and `--spill` size their default candidate buffer from the state's width and the GPU's limits, as the plain search sizes its frontier, so a wide state no longer asks for a 64 GiB buffer.
 
 ## [0.2.1] - 2026-12-03
 

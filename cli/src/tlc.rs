@@ -817,10 +817,13 @@ pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
 }
 
 /// `report`, or under `-continue` a stop when the search's order cannot settle which failure
-/// TLC stops at, rather than a guess that could give another exit code
+/// TLC stops at, rather than a guess that could give another exit code, or what TLC's totals
+/// are there, rather than the whole search's
 fn unordered_stops(report: Report, continue_search: bool) -> Report {
     let why = match &report.verdict {
-        Verdict::Violations { found, .. } if continue_search => found.unordered(),
+        Verdict::Violations { found, .. } if continue_search => {
+            found.unordered().or_else(|| found.tlc_totals().err())
+        }
         _ => None,
     };
     match why {
@@ -1579,6 +1582,13 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBf
     // so it prints neither Init's total nor the search's
     if matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "initial") {
         return None;
+    }
+    // -continue stops at its first error, so its totals are the ones there, which
+    // `unordered_stops` made sure the runner gave
+    if let Verdict::Violations { found, .. } = verdict
+        && let Ok(Some(at)) = found.tlc_totals()
+    {
+        return Some(at);
     }
     match verdict.stats() {
         Some(s) => Some(StoppedBfs {

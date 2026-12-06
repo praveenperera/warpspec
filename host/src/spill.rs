@@ -94,7 +94,7 @@ pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usi
     };
     let inv = if pruned { init_pruned_inv::<P>() } else { 0 };
     // the tier checks Init's states as a batch, so TLC's first failure among them stops it first
-    init_in_order::<P>(inv)?;
+    init_in_order::<P>(pruned)?;
     let init_faults = Faults { err: if inv != 0 { crate::ERR_INVARIANT } else { 0 }, inv };
     let shape = Shape { w: P::W, init: &init, init_generated: P::meta().init_generated, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults, orbits: orbits::<P>() };
     let (t, report, paused) = tier::search(eng, &shape, cfg, threads, levels, ck.map(|c| c as &mut dyn Checkpoints))?;

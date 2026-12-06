@@ -133,11 +133,12 @@ fn canonical(v: &Value) -> String {
     }
 }
 
-/// The lines a model without a VIEW has that the generator emitted before VIEW support,
-/// which `source_hash` leaves out so that such a model's checkpoints still resume. The
-/// `INIT_EVAL_ERROR` line is hashed as any other: it came with the `fault` function, which
-/// changed every model's code, so no older model's checkpoint resumes past it either way
-const NO_VIEW_LINES: [&[u8]; 2] = [b"pub const INIT_ERROR: bool = false;", b"pub const VIEW: bool = false;"];
+/// The lines a model without a VIEW or a pruned initial state that fails has that the
+/// generator emitted before VIEW support and `INIT_PRUNED_AT`, which `source_hash` leaves out
+/// so that such a model's checkpoints still resume. The `INIT_EVAL_ERROR` line is hashed as
+/// any other: it came with the `fault` function, which changed every model's code, so no older
+/// model's checkpoint resumes past it either way
+const NO_VIEW_LINES: [&[u8]; 3] = [b"pub const INIT_ERROR: bool = false;", b"pub const VIEW: bool = false;", b"pub const INIT_PRUNED_AT: &[u32] = &[];"];
 
 /// The hash of a generated model's code: its lines without comments, since the header names
 /// the spec and cfg by path, and the same files elsewhere give the same model
@@ -1078,15 +1079,17 @@ pub(crate) fn reported(ck: Option<Session>, out: Value, paused: bool) -> Value {
 mod tests {
     use super::*;
 
-    /// A model without a VIEW keeps the identity it had before VIEW support added its two
-    /// flags, so a checkpoint an older warpspec saved resumes, while a VIEW model's flags count
+    /// A model without a VIEW or a failing pruned initial state keeps the identity it had
+    /// before VIEW support added its two flags and `INIT_PRUNED_AT` its places, so a checkpoint
+    /// an older warpspec saved resumes, while a VIEW model's flags and a pruned state's place
+    /// count
     #[test]
     fn a_model_without_a_view_hashes_as_before_view_support() {
         let src = include_str!("../../model/gen/trace_diehard.rs");
-        // the two flags, which the generator emitted nothing in place of; their doc comments
-        // are left out of the hash as every comment is
+        // the two flags and the empty places, which the generator emitted nothing in place of;
+        // their doc comments are left out of the hash as every comment is
         let flag = |l: &&str| NO_VIEW_LINES.contains(&l.as_bytes());
-        assert_eq!(src.split('\n').filter(flag).count(), 2, "INIT_ERROR and VIEW, each unset");
+        assert_eq!(src.split('\n').filter(flag).count(), 3, "INIT_ERROR and VIEW, each unset, and no INIT_PRUNED_AT");
         let before = src.split('\n').filter(|l| !flag(l)).collect::<Vec<_>>().join("\n");
         assert_eq!(source_hash(src.as_bytes()), source_hash(before.as_bytes()));
         for flag in ["INIT_ERROR", "VIEW"] {
@@ -1095,5 +1098,7 @@ mod tests {
         }
         let raised = src.replace("pub const INIT_EVAL_ERROR: &str = \"\";", "pub const INIT_EVAL_ERROR: &str = \"boom\";");
         assert_ne!(source_hash(raised.as_bytes()), source_hash(src.as_bytes()), "INIT_EVAL_ERROR");
+        let placed = src.replace("pub const INIT_PRUNED_AT: &[u32] = &[];", "pub const INIT_PRUNED_AT: &[u32] = &[0];");
+        assert_ne!(source_hash(placed.as_bytes()), source_hash(src.as_bytes()), "INIT_PRUNED_AT");
     }
 }

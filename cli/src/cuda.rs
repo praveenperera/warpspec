@@ -749,22 +749,23 @@ fn search(
         },
     };
     // the seed kernel checks Init's states as a batch, so where one fails, TLC's first in
-    // Init's order replaces the batch's lowest code; with no trace kernels to find it, the CPU
-    // runner, which checks them in that order, settles the failure
+    // Init's order replaces the batch's lowest code, and an error evaluating it is one computing
+    // the initial states (exit 75); where the trace kernels cannot place it, the CPU runner,
+    // which checks them in that order, settles the failure
     let mut init_unordered = false;
-    if let Some(stop) = ran.stop
-        && model.meta.init_generated > 1
-    {
-        let ordered = Tracer::open(kernels, opts.device())
+    if let Some(stop) = ran.stop {
+        let placed = Tracer::open(kernels, opts.device())
             .map_err(|e| format!("{e:#}"))
             .and_then(|mut t| gpu_trace::init_order(&mut t, &stop));
-        match ordered {
-            Ok(Some(s)) => {
-                ran.stderr = format!("Error: {}", model.meta.stop_message(&s));
+        match placed {
+            Ok(gpu_trace::InitPlaced::Later) => {}
+            Ok(gpu_trace::InitPlaced::Init(s)) => {
+                ran.stderr = format!("Error: {}", model.meta.stop_message_at(&s, true));
                 ran.stop = Some(s);
             }
-            Ok(None) => {}
-            Err(_) => init_unordered = stop.err & warpspec_lir::meta::ERR_INVARIANT != 0,
+            Ok(gpu_trace::InitPlaced::Cpu) | Err(_) => {
+                init_unordered = stop.err & warpspec_lir::meta::ERR_INVARIANT != 0
+            }
         }
     }
     report.timings.run_s = ran.seconds;

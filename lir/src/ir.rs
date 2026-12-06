@@ -879,6 +879,10 @@ pub struct Meta {
     /// each as `Sink::pruned` takes it, when the lowering kept the checks
     #[serde(default)]
     pub init_pruned: Vec<u32>,
+    /// For each of `init_pruned`, how many of Init's kept states Init lists before it, when
+    /// the model says
+    #[serde(default)]
+    pub init_pruned_at: Option<Vec<u32>>,
     /// The flag set in a pruned state's code when it fails a `[][A]_v` or initial `[]P`
     /// property rather than an invariant, when the lowering kept the checks
     #[serde(default)]

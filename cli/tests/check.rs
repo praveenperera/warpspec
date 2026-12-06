@@ -7976,11 +7976,11 @@ fn deadlock_outranks_an_overflow_in_the_same_level() {
 }
 
 #[test]
-fn deadlock_outranks_a_view_error_in_the_same_level() {
-    // the initial state other than Src deadlocks, and Src's successor has a failing view; TLC
-    // reports whichever it expands first, x = 0: 75 for Src = 0 and 11 for Src = 1. A level
-    // reports the deadlock either way, the shortest counterexample, as over an action's error
-    for (src, stuck) in [("0", 1), ("1", 0)] {
+fn one_worker_under_a_view_stops_where_tlc_does_between_a_deadlock_and_a_view_error() {
+    // the initial state other than Src deadlocks, and Src's successor has a view applied
+    // outside its domain; TLC reports whichever it expands first, x = 0: 75 for Src = 0 and 11
+    // for Src = 1. One worker under a VIEW expands in TLC's order, so it stops there too
+    for (src, code) in [("0", 75), ("1", 11)] {
         let cfg = format!("cli/tests/specs/ViewDeadlock{src}.cfg");
         let out = run(&[
             "check",
@@ -7992,9 +7992,11 @@ fn deadlock_outranks_a_view_error_in_the_same_level() {
             "--json",
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(11), "Src = {src}: {v}");
-        assert_eq!(v["result"], "deadlock", "Src = {src}: {v}");
-        assert_eq!(v["trace"][0]["vars"]["x"], stuck, "Src = {src}: {v}");
+        assert_eq!(out.status.code(), Some(code), "Src = {src}: {v}");
+        let result = if code == 11 { "deadlock" } else { "error" };
+        assert_eq!(v["result"], result, "Src = {src}: {v}");
+        assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "Src = {src}: {v}");
+        assert_eq!(v["trace"][0]["vars"]["x"], 0, "Src = {src}: {v}");
     }
 }
 

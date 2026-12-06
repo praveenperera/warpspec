@@ -221,7 +221,7 @@ impl Builder {
 
 /// The fingerprints are hashes already, so the set uses them as they are
 #[derive(Default)]
-struct FpHasher(u64);
+pub(crate) struct FpHasher(u64);
 
 impl Hasher for FpHasher {
     fn finish(&self) -> u64 {
@@ -237,7 +237,7 @@ impl Hasher for FpHasher {
     }
 }
 
-type FpSet = HashSet<u64, BuildHasherDefault<FpHasher>>;
+pub(crate) type FpSet = HashSet<u64, BuildHasherDefault<FpHasher>>;
 
 /// What stopped the run, which the trace leads to
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

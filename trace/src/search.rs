@@ -13,6 +13,8 @@ use std::collections::HashSet;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use crate::init_order::{InitFailure, PrunedPlaces, Unordered, first_init_failure};
+
 /// The most states a trace search keeps unless told otherwise, the runner's `--trace-limit`
 pub const DEFAULT_LIMIT: u64 = 1 << 26;
 
@@ -107,6 +109,9 @@ pub trait Expand {
     /// The checks Init's states the CONSTRAINT prunes fail, each 0 or its invariant code, in
     /// the order of the model's `init_pruned`
     fn init_pruned(&self) -> &[u32];
+
+    /// Where each of `init_pruned` falls among the states `init` returns, in Init's order
+    fn init_pruned_places(&self) -> PrunedPlaces<'_>;
 }
 
 /// A state the CONSTRAINT prunes that a path ends in, which no level of the search holds
@@ -324,26 +329,47 @@ enum Found {
     PrunedOf(usize, usize, PrunedEnd),
 }
 
+/// The first of Init's states, kept or pruned, to fail an invariant in Init's order, or None
+/// when every one holds them. TLC checks each initial state as Init finds it and stops on the
+/// first that fails, which a search that checks Init's states as a batch, on a GPU, does not
+/// keep: where one fails, the search's failure is this one
+pub fn first_initial_failure<X: Expand>(
+    x: &mut X,
+) -> Result<Option<InitFailure>, InitError<X::Error>> {
+    let init = x.init().map_err(InitError::Expand)?;
+    let mut seen = FpSet::default();
+    let kept = (0..init.len())
+        .filter(|&i| seen.insert(init.fingerprints[i]))
+        .map(|i| (i, init.codes[i]));
+    first_init_failure(kept, x.init_pruned(), x.init_pruned_places()).map_err(InitError::Unordered)
+}
+
+/// Why `first_initial_failure` found no answer
+#[derive(Debug)]
+pub enum InitError<E> {
+    /// The backend failed
+    Expand(E),
+    /// The model cannot order its kept and pruned initial states' failures
+    Unordered(Unordered),
+}
+
+impl<E: fmt::Display> fmt::Display for InitError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Expand(e) => e.fmt(f),
+            Self::Unordered(u) => u.fmt(f),
+        }
+    }
+}
+
 /// Finds a shortest path to a state that fails as `target` says, keeping at most `limit`
 /// states and buffering at most `limit` successors of a level, under the CPU runner's rules
 /// so both find a trace, or pass the limit, on the same models. A state failing with the
 /// reported invariant code ends the path even when another invariant fails at the same
 /// depth: the run may have stopped on it before it saw the rest of its level. A pruned state
 /// failing with it ends the path only where no kept state of the same depth does, as a kept
-/// one makes as short a trace
-/// The invariant code of the first of Init's kept states, in Init's order, that fails an
-/// invariant, or None when every one holds them. TLC checks each initial state as Init finds
-/// it and stops on the first that fails, which a search that checks Init's states as a batch,
-/// on a GPU, does not keep: where one fails, the search's failure is this one
-pub fn first_initial_failure<X: Expand>(x: &mut X) -> Result<Option<u32>, X::Error> {
-    let init = x.init()?;
-    let mut seen = FpSet::default();
-    Ok((0..init.len())
-        .filter(|&i| seen.insert(init.fingerprints[i]))
-        .map(|i| init.codes[i])
-        .find(|&c| c != 0))
-}
-
+/// one makes as short a trace, except among Init's states, where the first in Init's order
+/// that fails with it ends the path, as TLC stops there
 pub fn reconstruct<X: Expand>(
     x: &mut X,
     target: Target,
@@ -360,10 +386,13 @@ pub fn reconstruct<X: Expand>(
     let init = x.init().map_err(Error::Expand)?;
     let mut first = Level::default();
     let mut bad = None;
+    // the index into Init's states of the kept state `bad` names
+    let mut bad_at = usize::MAX;
     for i in 0..init.len() {
         if seen.insert(init.fingerprints[i]) {
             if bad.is_none() && hit(init.codes[i]) {
                 bad = Some(first.len(w));
+                bad_at = i;
             }
             first
                 .words
@@ -377,12 +406,17 @@ pub fn reconstruct<X: Expand>(
         return Err(Error::Limit(limit));
     }
     levels.push(first);
-    // TLC checks Init's pruned states with the rest, so a kept one failing the same way
-    // makes as short a trace
-    if bad.is_none()
-        && let Some(j) = x.init_pruned().iter().position(|&c| hit(c))
-    {
-        return Ok(pruned_init(j));
+    // TLC checks Init's pruned states with the rest, in Init's order, and stops on the first
+    // that fails; where the model cannot place them, a kept one failing the same way makes as
+    // short a trace
+    if let Some(j) = x.init_pruned().iter().position(|&c| hit(c)) {
+        let first = match x.init_pruned_places() {
+            PrunedPlaces::Known(at) => at.get(j).is_some_and(|&a| a as usize <= bad_at),
+            PrunedPlaces::Unknown => bad.is_none(),
+        };
+        if first {
+            return Ok(pruned_init(j));
+        }
     }
 
     let found = loop {
@@ -521,6 +555,8 @@ mod tests {
         /// The state whose slot 1 overflows
         over: Option<u64>,
         init_pruned: Vec<u32>,
+        /// `init_pruned`'s places, when known
+        init_pruned_at: Option<Vec<u32>>,
     }
 
     impl Expand for Counter {
@@ -593,6 +629,12 @@ mod tests {
         fn init_pruned(&self) -> &[u32] {
             &self.init_pruned
         }
+
+        fn init_pruned_places(&self) -> PrunedPlaces<'_> {
+            self.init_pruned_at
+                .as_deref()
+                .map_or(PrunedPlaces::Unknown, PrunedPlaces::Known)
+        }
     }
 
     fn counter(init: &[u64], top: u64, bad: u64, run: usize) -> Counter {
@@ -606,6 +648,7 @@ mod tests {
             prune: None,
             over: None,
             init_pruned: Vec::new(),
+            init_pruned_at: None,
         }
     }
 
@@ -653,6 +696,30 @@ mod tests {
         };
         let p = reconstruct(&mut c, Target::Invariant(1), 100).unwrap();
         assert_eq!((p.states, p.end), (states(&[3]), End::Last));
+        // placed among Init's states, the first in Init's order that fails ends the path
+        for (at, pruned_first) in [(0, true), (1, true), (2, false)] {
+            let mut c = Counter {
+                init_pruned: vec![1],
+                init_pruned_at: Some(vec![at]),
+                ..counter(&[0, 3], 9, 3, 2)
+            };
+            let p = reconstruct(&mut c, Target::Invariant(1), 100).unwrap();
+            if pruned_first {
+                assert_eq!(p, pruned_init(0), "at {at}");
+            } else {
+                assert_eq!((p.states, p.end), (states(&[3]), End::Last), "at {at}");
+            }
+            let first = first_initial_failure(&mut c).unwrap();
+            assert_eq!(
+                first,
+                Some(if pruned_first {
+                    InitFailure::Pruned { j: 0, code: 1 }
+                } else {
+                    InitFailure::Kept { index: 1, code: 1 }
+                }),
+                "at {at}"
+            );
+        }
     }
 
     #[test]

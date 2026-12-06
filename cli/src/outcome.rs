@@ -363,6 +363,9 @@ pub struct Found {
     /// Where the search first met one: the level it expanded and the place in that level of
     /// the state it expanded
     pub first: Option<(u64, u64)>,
+    /// TLC's totals where its `-continue` stops at this failure, the first it stops at in one
+    /// worker's order, when the runner could find them
+    pub stopped: Option<StoppedBfs>,
 }
 
 impl Found {
@@ -428,6 +431,28 @@ impl Violations {
                 (Some(s), _) => std::ptr::eq(*f, s),
             })
             .collect()
+    }
+
+    /// TLC's totals where its `-continue` stops: past Init's states, the ones at the failure it
+    /// stops at; None where it stops at none, as it searches every state then, or stops inside
+    /// Init, where the search's own totals stand. An error when the runner gave none for the
+    /// stop, as a search that spilled to disk, or that a fork too wide to count stops, does not
+    pub fn tlc_totals(&self) -> Result<Option<StoppedBfs>, String> {
+        let Some(stop) = self.tlc_stop() else {
+            return Ok(None);
+        };
+        if stop.failure.expanded_at(stop.depth) == 0 {
+            return Ok(None);
+        }
+        stop.stopped.map(Some).ok_or_else(|| {
+            let what = match stop.failure.name() {
+                Some(n) => format!("{} {n}", stop.failure.kind().replace('_', " ")),
+                None => stop.failure.kind().replace('_', " "),
+            };
+            format!(
+                "the --continue search cannot tell TLC's totals where -continue stops at the {what}, as it cannot once it spills to disk or a fork too wide to count stops it, so it prints none rather than the whole search's"
+            )
+        })
     }
 
     /// Why the search's order cannot settle what TLC's `-continue` reports: another failure
@@ -1173,6 +1198,7 @@ fn continued(
         trace_text: None,
         trace_error: None,
         first: Some((0, u64::MAX)),
+        stopped: None,
     });
     let found = found.map(|f| f.into_iter().chain(init).collect::<Vec<_>>());
     let Some(found) = found.and_then(Violations::new) else {
@@ -1226,6 +1252,7 @@ fn found_of(v: &Value) -> Option<Found> {
         first: v
             .get("first")
             .and_then(|f| Some((f.get(0)?.as_u64()?, f.get(1)?.as_u64()?))),
+        stopped: v.get("stopped_bfs").and_then(StoppedBfs::of),
     })
 }
 
@@ -1544,6 +1571,7 @@ mod tests {
             trace_text: None,
             trace_error: None,
             first,
+            stopped: None,
         };
         let assert = |first| {
             found(

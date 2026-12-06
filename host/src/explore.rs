@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::coverage::Coverage;
 use crate::dump::{DumpWriter, Format};
 use crate::generated::{
-    GenArgs, GenSink, PrunedFail, Spec, Stopped, check, first_failure, init_error, init_pruned_inv,
+    GenArgs, GenSink, PrunedFail, Spec, Stopped, check, first_failure, init_error, init_pruned_first, init_unordered,
     summary,
 };
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
@@ -544,7 +544,19 @@ fn search<P: Spec>(
     let mut tot = Totals::default();
     let (mut err, mut inv) = (0, 0);
     let mut level = Vec::new();
-    for s in P::init() {
+    // the initial states the CONSTRAINT prunes still have their invariants checked, as in TLC,
+    // each in its place in Init's order
+    let mut pruned = init_pruned_first::<P>();
+    for (i, s) in P::init().iter().enumerate() {
+        if let Some((Some(at), c)) = pruned
+            && at <= i
+        {
+            err |= ERR_INVARIANT;
+            inv = c;
+            pruned = None;
+            dump.stopped = true;
+            break;
+        }
         tot.gen_in += 1;
         let fp = P::fingerprint(s);
         if !seen.insert(fp) {
@@ -562,12 +574,16 @@ fn search<P: Spec>(
         }
     }
 
-    // the initial states the CONSTRAINT prunes still have their invariants checked, as in TLC
-    let pruned = init_pruned_inv::<P>();
-    if pruned != 0 {
-        err |= ERR_INVARIANT;
-        inv = first_failure(inv, pruned);
-        dump.stopped = true;
+    // one Init lists after its kept states, or one a model library cannot place, whose order
+    // with a kept state's failure is unknown
+    match pruned {
+        Some((None, _)) if inv != 0 => return Err(init_unordered::<P>()),
+        Some((_, c)) if inv == 0 => {
+            err |= ERR_INVARIANT;
+            inv = c;
+            dump.stopped = true;
+        }
+        _ => {}
     }
 
     // TLC writes Init's states once they all pass the invariants and, when the liveness pass

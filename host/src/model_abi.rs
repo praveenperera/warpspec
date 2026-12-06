@@ -618,6 +618,9 @@ pub struct Extra {
     /// states before it are checked (the generated model's `INIT_ERROR`), as the runner then
     /// does too; only a model with `has_view` sets it
     pub init_error: bool,
+    /// For each of the pruned table's `init_codes`, how many of the states `init` emits Init
+    /// lists before it (the generated model's `INIT_PRUNED_AT`), which the table cannot say
+    pub init_pruned_at: Option<&'static [u32]>,
 }
 
 /// `install`, for a model with `extra` besides its table
@@ -793,6 +796,9 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         ensure!(codes.iter().all(|&c| c != 0), "pruned.init_codes holds a 0, which is no failure");
         (Some(fns), &*Vec::leak(codes.to_vec()))
     };
+    if let Some(at) = extra.init_pruned_at {
+        ensure!(at.len() == init_pruned.len(), "{} places for {} pruned initial states", at.len(), init_pruned.len());
+    }
     let intern = if vt.intern.is_null() {
         None
     } else {
@@ -820,6 +826,8 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         pruned_property: if pruned.is_some() { PRUNED_PROPERTY } else { 0 },
         pruned_truncated: if pruned.is_some() { PRUNED_TRUNCATED } else { 0 },
         init_pruned,
+        // a library built some other way cannot place them among the kept states
+        init_pruned_at: extra.init_pruned_at,
         pruned_checks: pruned.is_some(),
         live,
         intern: intern.map(|_| crate::generated::InternHooks { export: dynamic_export, install: dynamic_install }),

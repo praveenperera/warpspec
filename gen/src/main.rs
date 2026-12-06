@@ -1854,13 +1854,24 @@ pub enum InitFail {
     Property { at: usize, error: bool },
 }
 
+/// An initial state the CONSTRAINT prunes that fails a check TLC makes on it
+pub struct InitPruned {
+    /// The check that fails
+    pub fail: InitFail,
+    /// How many of `Model::init` Init lists before it: TLC checks the initial states in
+    /// Init's order and stops on the first that fails, kept or pruned
+    pub at: usize,
+    /// The state's values in layout order, for the counterexample trace
+    pub vals: Vec<CV>,
+}
+
 pub struct Model {
     pub layout: Layout,
     pub init: Vec<Vec<u64>>,
     pub init_generated: usize,
-    /// The initial states the CONSTRAINT prunes that fail a check TLC makes on them: which
-    /// check, and the state's values in layout order, for the counterexample trace
-    pub init_pruned: Vec<(InitFail, Vec<CV>)>,
+    /// The initial states the CONSTRAINT prunes that fail a check TLC makes on them, in
+    /// Init's order
+    pub init_pruned: Vec<InitPruned>,
     pub slots: Vec<Slot>,
     pub invariants: Invariants,
     /// The cfg's CONSTRAINT and ACTION_CONSTRAINT operators, in its order, each with its
@@ -3394,7 +3405,11 @@ fn compile_staged(
                             _ => unreachable!("checked constant above"),
                         })
                         .collect();
-                    init_pruned.push((f, vals));
+                    init_pruned.push(InitPruned {
+                        fail: f,
+                        at: init.len(),
+                        vals,
+                    });
                 }
                 continue;
             }

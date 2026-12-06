@@ -40,3 +40,6 @@ mod table_growth_order;
 
 #[path = "soundness_audit/effect_order.rs"]
 mod effect_order;
+
+#[path = "soundness_audit/init_order.rs"]
+mod init_order;

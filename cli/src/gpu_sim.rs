@@ -367,6 +367,7 @@ mod tests {
         let pruned = |init: Vec<u32>| ModelMeta {
             pruned: warpspec_lir::meta::Pruned::Checked(warpspec_lir::meta::PrunedCodes {
                 init,
+                init_at: None,
                 property: 1 << 28,
                 truncated: 1 << 27,
                 cursor_words: 1,

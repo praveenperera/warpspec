@@ -86,6 +86,10 @@ impl Pruned {
 pub struct PrunedCodes {
     /// Init's states the CONSTRAINT prunes that fail a check, one code each
     pub init: Vec<u32>,
+    /// For each of `init`, how many of Init's kept states Init lists before it, as TLC checks
+    /// them in Init's order; None where the model does not say
+    #[serde(default)]
+    pub init_at: Option<Vec<u32>>,
     /// The flag set in the code of a failed PROPERTY conjunct rather than an invariant
     pub property: u32,
     /// The code of a successor whose sequence its slot cut short, 0 when no slot does
@@ -296,6 +300,10 @@ pub struct Stop {
 /// kernels and Metal's liveness pass use
 pub const ERR_INIT_VIEW: u64 = 1 << 9;
 
+/// What a checker error naming an invariant's evaluation error ends with when an initial
+/// state raised it, as host/src/generated.rs `INIT_SUFFIX` says
+pub const INIT_SUFFIX: &str = " on an initial state";
+
 /// What the runner says of `ERR_INIT_VIEW`, as host/src/generated.rs `INIT_VIEW_ERROR` does
 pub const INIT_VIEW_ERROR: &str = "error evaluating the cfg's VIEW on an initial state";
 
@@ -393,6 +401,7 @@ impl ModelMeta {
                 (true, false) => Pruned::Skipped,
                 (true, true) => Pruned::Checked(PrunedCodes {
                     init: m.init_pruned.clone(),
+                    init_at: m.init_pruned_at.clone(),
                     property: m.pruned_property,
                     truncated: m.pruned_truncated,
                     cursor_words: crate::traced::cursor_words(module),
@@ -476,9 +485,18 @@ impl ModelMeta {
     /// The runner's `checker error: ...` message for a stopped search, worded as the CPU and
     /// CUDA drivers word it (host/src/main.rs `err_message`), so the CLI ranks it the same way
     pub fn stop_message(&self, stop: &Stop) -> String {
-        let inv = self
-            .inv_failure(stop.inv)
-            .map_or_else(|| "invariant violated".to_string(), |f| f.to_string());
+        self.stop_message_at(stop, false)
+    }
+
+    /// `stop_message` for a search that stopped at Init's level when `initial`: an error
+    /// evaluating an invariant there is one TLC raises computing the initial states (exit 75),
+    /// which the message ends with [`INIT_SUFFIX`] to say, as the CPU runner's does
+    pub fn stop_message_at(&self, stop: &Stop, initial: bool) -> String {
+        let inv = match self.inv_failure(stop.inv) {
+            Some(f @ InvFailure::EvalError(_)) if initial => format!("{f}{INIT_SUFFIX}"),
+            Some(f) => f.to_string(),
+            None => "invariant violated".to_string(),
+        };
         let names: [(u64, &str); 7] = [
             (ERR_INVARIANT, &inv),
             (2, "frontier full"),
@@ -634,6 +652,19 @@ mod tests {
                 inv: 2 | (1 << 29)
             }),
             "checker error: encoding overflow in invariant Safe"
+        );
+        // at Init, an evaluation error is one computing the initial states
+        let eval = Stop {
+            err: 1,
+            inv: 1 | (1 << 30),
+        };
+        assert_eq!(
+            m.stop_message_at(&eval, true),
+            "checker error: error evaluating invariant TypeOK on an initial state"
+        );
+        assert_eq!(
+            m.stop_message_at(&Stop { err: 1, inv: 2 }, true),
+            "checker error: invariant violated: Safe"
         );
     }
 }

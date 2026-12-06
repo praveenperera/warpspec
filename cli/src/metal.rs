@@ -555,14 +555,68 @@ fn live(
     Ok(Searched::Ran(ran))
 }
 
-/// The candidate buffer of a compact search when `--frontier` leaves it out, 2^24 states as
-/// on CUDA
+/// The most candidates a compact search takes when `--frontier` leaves it out, 2^24 states
+/// as on CUDA, fewer where the GPU cannot hold that many of the model's states
 const DEFAULT_CANDS: u64 = 1 << 24;
+/// The fewest candidates [`default_cands`] halves to before it leaves the capacity check to
+/// say what does not fit
+const MIN_DEFAULT_CANDS: u64 = 1 << 10;
 /// Fewest buckets a compact set takes, model/cset.rs's `MIN_NB`
 const MIN_BUCKETS: u64 = warpspec_metal::cset::MIN_NB;
 /// A frontier chunk of a compact search is this fraction of the candidate buffer, so a
 /// chunk's level-new successors mostly fit in one dispatch
 const CHUNK_DIV: u64 = 8;
+
+/// log2 of the power of two at or above `n`, 64 when there is none in a u64
+fn ceil_log2(n: u64) -> u32 {
+    n.checked_next_power_of_two()
+        .map_or(64, u64::trailing_zeros)
+}
+
+/// A compact search's buffers for `cands` candidates, with a level table of 2^`slots_log2`
+/// slots or, when `--slots` leaves it out, four slots a candidate as far as the table goes (a
+/// smaller table only splits spans)
+fn compact_options(
+    buckets: u64,
+    slots_log2: Option<u32>,
+    cands: u64,
+    spill: Option<SpillOptions>,
+) -> compact::Options {
+    compact::Options {
+        buckets,
+        level_slots_log2: slots_log2.unwrap_or_else(|| {
+            ceil_log2(cands.saturating_mul(4)).clamp(MIN_SLOTS_LOG2, MAX_SLOTS_LOG2)
+        }),
+        chunk: (cands / CHUNK_DIV).max(1),
+        cands,
+        group: GROUP,
+        levels: false,
+        spill,
+    }
+}
+
+/// A compact search's buffers when `--frontier` leaves the candidates out: [`DEFAULT_CANDS`],
+/// halved until the candidate and frontier buffers, and the level table they size, fit one
+/// Metal buffer and the working set beside the compact set, as the exact search sizes its
+/// frontier by the state's width and the GPU's limits. Below [`MIN_DEFAULT_CANDS`] the
+/// capacity check says what does not fit
+fn default_cands(
+    gpu: &Limits,
+    words: usize,
+    buckets: u64,
+    slots_log2: Option<u32>,
+    spill: Option<SpillOptions>,
+) -> compact::Options {
+    let mut cands = DEFAULT_CANDS;
+    while cands > MIN_DEFAULT_CANDS {
+        let opts = compact_options(buckets, slots_log2, cands, None);
+        if fits_compact(gpu, &opts, words, slots_log2.is_some(), false).is_ok() {
+            break;
+        }
+        cands /= 2;
+    }
+    compact_options(buckets, slots_log2, cands, spill)
+}
 
 /// How a compact search ended
 pub enum Compacted {
@@ -613,13 +667,12 @@ pub fn run_compact(
         ))
         .with_hint(format!("pass --compact {MIN_BUCKETS} or more")));
     }
-    let cands = frontier.unwrap_or(DEFAULT_CANDS).max(1);
-    // log2 of the power of two at or above `n`, 64 when there is none in a u64
-    let ceil_log2 = |n: u64| {
-        n.checked_next_power_of_two()
-            .map_or(64, u64::trailing_zeros)
+    let limits = Limits {
+        max_buffer: gpu.max_buffer() as u64,
+        working_set: gpu.working_set(),
+        device: gpu.name(),
     };
-    let k = match slots {
+    let fixed = match slots {
         Some(s) => {
             let k = ceil_log2(s).max(MIN_SLOTS_LOG2);
             if k > MAX_SLOTS_LOG2 {
@@ -634,23 +687,20 @@ pub fn run_compact(
                     .about(SubjectKind::Flag, "--slots"),
                 ));
             }
-            k
+            Some(k)
         }
-        // four slots a candidate, as far as the table goes; a smaller table only splits spans
-        None => ceil_log2(cands.saturating_mul(4)).clamp(MIN_SLOTS_LOG2, MAX_SLOTS_LOG2),
+        None => None,
     };
-    let opts = compact::Options {
-        buckets,
-        level_slots_log2: k,
-        chunk: (cands / CHUNK_DIV).max(1),
-        cands,
-        group: GROUP,
-        levels: false,
-        spill: spill.map(|s| SpillOptions {
-            dir: s.dir.clone(),
-            ram: s.ram,
-        }),
+    let spill = spill.map(|s| SpillOptions {
+        dir: s.dir.clone(),
+        ram: s.ram,
+    });
+    let words = model.meta.words;
+    let opts = match frontier {
+        Some(f) => compact_options(buckets, fixed, f.max(1), spill),
+        None => default_cands(&limits, words, buckets, fixed, spill),
     };
+    let cands = opts.cands;
     if cands > MAX_CANDS {
         return Ok(Compacted::TooLarge(
             Blocker::new(
@@ -663,18 +713,7 @@ pub fn run_compact(
             .about(SubjectKind::Flag, "--frontier"),
         ));
     }
-    let limits = Limits {
-        max_buffer: gpu.max_buffer() as u64,
-        working_set: gpu.working_set(),
-        device: gpu.name(),
-    };
-    if let Err(b) = fits_compact(
-        &limits,
-        &opts,
-        model.meta.words,
-        slots.is_some(),
-        frontier.is_some(),
-    ) {
+    if let Err(b) = fits_compact(&limits, &opts, words, slots.is_some(), frontier.is_some()) {
         return Ok(Compacted::TooLarge(b));
     }
 
@@ -729,7 +768,7 @@ pub fn run_compact(
         "depth": t.depth, "widest_level": t.widest, "seconds": out.seconds,
         "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
         "extra": {
-            "device": out.device, "level_slots": 1u64 << k, "chunk": opts.chunk,
+            "device": out.device, "level_slots": 1u64 << opts.level_slots_log2, "chunk": opts.chunk,
             "candidates": cands, "compile_s": out.compile_s, "setup_s": out.setup_s,
             "gpu_s": out.gpu_s, "levels": out.per_level,
             "compact": {
@@ -1178,22 +1217,23 @@ pub fn stage(
         note_to(report, opts, n);
     }
     // the seed kernel checks Init's states as a batch, so where one fails, TLC's first in
-    // Init's order replaces the batch's lowest code; with no trace kernels to find it, the CPU
-    // runner, which checks them in that order, settles the failure
+    // Init's order replaces the batch's lowest code, and an error evaluating it is one computing
+    // the initial states (exit 75); where the trace kernels cannot place it, the CPU runner,
+    // which checks them in that order, settles the failure
     let mut init_unordered = false;
-    if let Some(stop) = ran.stop
-        && model.meta.init_generated > 1
-    {
-        let ordered = Tracer::new(&model)
+    if let Some(stop) = ran.stop {
+        let placed = Tracer::new(&model)
             .map_err(|e| format!("{e:#}"))
             .and_then(|mut t| gpu_trace::init_order(&mut t, &stop));
-        match ordered {
-            Ok(Some(s)) => {
-                ran.stderr = format!("Error: {}", model.meta.stop_message(&s));
+        match placed {
+            Ok(gpu_trace::InitPlaced::Later) => {}
+            Ok(gpu_trace::InitPlaced::Init(s)) => {
+                ran.stderr = format!("Error: {}", model.meta.stop_message_at(&s, true));
                 ran.stop = Some(s);
             }
-            Ok(None) => {}
-            Err(_) => init_unordered = stop.err & ERR_INVARIANT != 0,
+            Ok(gpu_trace::InitPlaced::Cpu) | Err(_) => {
+                init_unordered = stop.err & ERR_INVARIANT != 0
+            }
         }
     }
     let parsed = parse_runner(ran.success, &ran.stdout, &ran.stderr);
@@ -1636,6 +1676,34 @@ mod tests {
         let sum = fits_compact(&gpu, &sized(1 << 28, 26, 1 << 28), 4, false, true).unwrap_err();
         assert_eq!(subject(&sum), None);
         assert!(sum.reason.contains("working set"), "{}", sum.reason);
+    }
+
+    /// Without --frontier, a 512-word state takes fewer candidates than 2^24, whose 64 GiB
+    /// candidate buffer no Metal buffer holds, and a narrow state keeps 2^24
+    #[test]
+    fn default_candidates_fit_the_gpu_for_the_state_width() {
+        let gpu = m4_pro();
+        let narrow = default_cands(&gpu, 2, 1 << 24, None, None);
+        assert_eq!(narrow.cands, DEFAULT_CANDS);
+        assert_eq!(narrow.level_slots_log2, 26);
+
+        let wide = default_cands(&gpu, 512, 1 << 24, None, None);
+        assert_eq!(wide.cands, 1 << 22);
+        assert!(fits_compact(&gpu, &wide, 512, false, false).is_ok());
+        // 2^24 candidates at 512 words do not fit one buffer
+        let full = compact_options(1 << 24, None, DEFAULT_CANDS, None);
+        assert!(fits_compact(&gpu, &full, 512, false, false).is_err());
+
+        // a fixed --slots table keeps its size as the candidates halve
+        let fixed = default_cands(&gpu, 512, 1 << 24, Some(20), None);
+        assert_eq!(fixed.level_slots_log2, 20);
+        assert!(fits_compact(&gpu, &fixed, 512, true, false).is_ok());
+
+        // a compact set that alone fills the working set leaves the check to name it
+        let full_set = default_cands(&gpu, 2, 1 << 32, None, None);
+        assert_eq!(full_set.cands, MIN_DEFAULT_CANDS);
+        let b = fits_compact(&gpu, &full_set, 2, false, false).unwrap_err();
+        assert_eq!(subject(&b), Some("--compact"));
     }
 
     /// Where the Metal search kept x = 2 for the view of cli/tests/specs/ViewShared.tla and

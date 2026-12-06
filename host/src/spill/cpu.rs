@@ -245,7 +245,7 @@ pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: H
     // check the rest as a batch, so TLC's first failure among them stops it first; `--continue`
     // hands off through its own engine and keeps every failure
     if r.seed {
-        init_in_order::<P>(r.acc.expand.inv)?;
+        init_in_order::<P>(true)?;
     }
     let (store, ram, runs_s) = runs_of(table, a, threads)?;
     let (_, mut eng) = auto_engine::<P>(inline, threads, a)?;
