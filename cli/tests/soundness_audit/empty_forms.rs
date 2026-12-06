@@ -160,3 +160,56 @@ fn empty_function_domain_provenance_matches_tlc() {
         assert_verdict(what, &model(expr), CFG, &[], want);
     }
 }
+
+/// `\cap` and `\` keep the form of the empty function the set they keep members of holds:
+/// `[{} -> {0}]`'s and `[i \in {} |-> 0]`'s have a listed domain (exit 0, 2 distinct, 3
+/// generated), while `[1..0 -> {0}]`'s and `<<>>` have an interval one whose `toRcd()` stops
+/// TLC (exit 75, trace `x = 0`). Each confirmed with TLC 2026.11.28
+#[test]
+fn intersection_and_difference_keep_the_empty_function_form() {
+    let model = |set: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == [i \\in DOMAIN (CHOOSE f \\in ({set}): x = x) |-> x] \\notin [a: {{0}}]\n====\n"
+        )
+    };
+    for (what, set, want) in [
+        (
+            "cap_listed_forms",
+            r"[{} -> {0}] \cap {[i \in {} |-> 0]}",
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "cap_listed_forms_swapped",
+            r"{[i \in {} |-> 0]} \cap [{} -> {0}]",
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "diff_listed_form",
+            r"[{} -> {0}] \ {<<1>>}",
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "cap_interval_form",
+            r"[1..0 -> {0}] \cap {<<>>}",
+            Verdict::ErrorTrace(75, "x", &["0"]),
+        ),
+        (
+            "diff_interval_form",
+            r"[1..0 -> {0}] \ {<<1>>}",
+            Verdict::ErrorTrace(75, "x", &["0"]),
+        ),
+        (
+            "cap_keeps_the_listed_right_members",
+            r"[{} -> {0}] \cap {<<>>}",
+            Verdict::ErrorTrace(75, "x", &["0"]),
+        ),
+    ] {
+        assert_verdict(
+            what,
+            &model(set),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n",
+            &[],
+            want,
+        );
+    }
+}

@@ -1000,6 +1000,13 @@ impl CV {
                 if xs.is_empty() || same_prim {
                     return Ok(found);
                 }
+                // members of the value's own flat shape, such as integer pairs beside `<<i, 0>>`,
+                // compare with it without stopping; this pass allocates nothing, where
+                // `stops_eq` builds each member's graph, so a set of many tuples tested over
+                // and over stays as cheap as the copy each test already makes
+                if xs.iter().all(|m| same_flat_shape(m, self)) {
+                    return Ok(found);
+                }
                 let stops = xs.iter().filter(|x| stops_eq(x, self, ord)).count();
                 if stops == 0 {
                     return Ok(found);
@@ -1216,6 +1223,26 @@ impl CV {
             },
             _ => Err(format!("membership in a non-set {s}")),
         }
+    }
+}
+
+/// Whether `a` and `b` are scalars of one kind, or tuples or records whose parts are, field
+/// for field and position for position: TLC compares two such values part by part without
+/// meeting two it cannot compare. False for anything else, which callers test fully
+fn same_flat_shape(a: &CV, b: &CV) -> bool {
+    match (a, b) {
+        (CV::Bool(_), CV::Bool(_)) | (CV::Int(_), CV::Int(_)) | (CV::Str(_), CV::Str(_)) => true,
+        (CV::Tup(xs), CV::Tup(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_flat_shape(x, y))
+        }
+        (CV::Rec(xs), CV::Rec(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|((m, x), (n, y))| m == n && same_flat_shape(x, y))
+        }
+        _ => false,
     }
 }
 

@@ -409,3 +409,82 @@ fn set_filter_normalization_and_union_membership_match_tlc() {
         assert_verdict(what, &model(extra, inv), cfg, &[], want);
     }
 }
+
+/// The module the r20 cases share: `x` goes from 0 to 1, `Pass` passes its argument through,
+/// and `extra` holds further definitions
+fn r20_model(extra: &str, inv: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nPass(v) == v\n{extra}\nInv == {inv}\n====\n"
+    )
+}
+
+const R20_CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
+
+/// TLC builds a union with a lazy operand as a lazy `SetCupValue`, also where the lazy set
+/// reaches it through a name or an operator call, so `TRUE` is found in `{TRUE}` without
+/// comparing it with `SUBSET {2}`'s members. Each passes with 2 distinct and 3 generated
+/// states, confirmed with TLC 2026.11.28
+#[test]
+fn a_union_through_an_operator_or_name_stays_lazy() {
+    for (what, extra, inv) in [
+        (
+            "union_through_an_operator",
+            "",
+            r"(x = x) /\ (TRUE \in (Pass(SUBSET {2}) \cup {TRUE}))",
+        ),
+        (
+            "union_through_nested_operators",
+            "",
+            r"(x = x) /\ (TRUE \in (Pass(Pass(SUBSET {2})) \cup {TRUE}))",
+        ),
+        (
+            "union_through_a_name",
+            r"S == Pass(SUBSET {2})",
+            r"(x = x) /\ (TRUE \in (S \cup {TRUE}))",
+        ),
+    ] {
+        assert_verdict(
+            what,
+            &r20_model(extra, inv),
+            R20_CFG,
+            &[],
+            Verdict::Ok(2, 3),
+        );
+    }
+}
+
+/// A set of many tuples or records of one flat shape is searched without testing each
+/// member for a comparison TLC cannot make, while a value of another shape still stops TLC
+/// (exit 75, trace `x = 0`). The 4,096-pair set passes with 2 distinct and 3 generated
+/// states. Each confirmed with TLC 2026.11.28
+#[test]
+fn membership_in_a_constant_set_of_one_shape_matches_tlc() {
+    for (what, extra, inv, want) in [
+        (
+            "tuple_pairs",
+            "T == { <<i, 0>> : i \\in 1..4096 }\nASSUME \\A i \\in 1..4096 : <<i, 0>> \\in T",
+            r"(x = x) /\ (<<4097, 0>> \notin T)",
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "record_wrong_kind",
+            "T == {[a |-> 1], [a |-> 2]}",
+            r"(x = x) /\ ([a |-> TRUE] \notin T)",
+            Verdict::ErrorTrace(75, "x", &["0"]),
+        ),
+        (
+            "tuple_vs_string",
+            "T == {<<1, 0>>, <<2, 0>>}",
+            r#"(x = x) /\ ("a" \notin T)"#,
+            Verdict::ErrorTrace(75, "x", &["0"]),
+        ),
+        (
+            "runtime_member",
+            "T == {0, 1}",
+            r"x \in T",
+            Verdict::Ok(2, 3),
+        ),
+    ] {
+        assert_verdict(what, &r20_model(extra, inv), R20_CFG, &[], want);
+    }
+}

@@ -83,6 +83,21 @@ fn is_empty_fcn(v: &V) -> bool {
     }
 }
 
+/// A function set over an empty domain, such as `[2..1 -> R]`, as the one empty function it
+/// holds in the form it holds it, so a set operation on it keeps that form; any other value
+/// as it is
+fn unpack_empty_fn_set(v: V) -> V {
+    match &v {
+        V::X(sx)
+            if let SetX::FuncSet(V::C(CV::Set(ds)), _, repr) = &**sx
+                && ds.is_empty() =>
+        {
+            V::Elems(vec![empty_fcn(repr.clone())])
+        }
+        _ => v,
+    }
+}
+
 /// The empty function in TLC form `repr`
 pub(super) fn empty_fcn(repr: Repr) -> V {
     V::Map {
@@ -5655,6 +5670,33 @@ impl<'a> Gen<'a> {
         self.set_op_mode(cx, "\\cup", a, b, eager)
     }
 
+    /// `a \cap b` or `a \ b`, keeping the form of an empty function among the members the
+    /// result keeps: those of `b` where TLC asks a lazy `a` about each member of a listed `b`
+    /// (`a \cap b`, `keep_b`), else those of `a`. Each kept member stays under the condition
+    /// the other set holds it (or does not, for `\`), which a bitset over value-ordered
+    /// members would drop
+    fn set_op_keeping_forms(&self, cx: &mut Cx, op: &str, a: V, b: V, keep_b: bool) -> R<V> {
+        if Self::any_h(&a, &b) {
+            return self.set_op(cx, op, a, b);
+        }
+        let (a, b) = (unpack_empty_fn_set(a), unpack_empty_fn_set(b));
+        let (kept, other) = if keep_b { (&b, &a) } else { (&a, &b) };
+        if let V::Elems(xs) = kept
+            && self.empty_member_repr(kept).is_some()
+        {
+            let mut ms = Vec::with_capacity(xs.len());
+            for x in xs {
+                let m = self.mem(cx, x, other)?;
+                let g = if op == "\\cap" { m } else { self.not(cx, m)? };
+                if !matches!(g, V::C(CV::Bool(false))) {
+                    ms.push((x.clone(), g));
+                }
+            }
+            return Ok(V::X(Box::new(SetX::Guarded(ms))));
+        }
+        self.set_op(cx, op, a, b)
+    }
+
     fn set_op_mode(&self, cx: &mut Cx, op: &str, a: V, b: V, eager_cup: bool) -> R<V> {
         if Self::any_h(&a, &b) {
             return self.h_set_op(cx, op, &a, &b);
@@ -5690,16 +5732,7 @@ impl<'a> Gen<'a> {
         // (`empty_fcn`), so unioning it keeps that element's form without inflating to a
         // runtime bitset
         let (a, b) = if op == "\\cup" {
-            let unpack = |v: V| match &v {
-                V::X(sx)
-                    if let SetX::FuncSet(V::C(CV::Set(ds)), _, repr) = &**sx
-                        && ds.is_empty() =>
-                {
-                    V::Elems(vec![empty_fcn(repr.clone())])
-                }
-                _ => v,
-            };
-            (unpack(a), unpack(b))
+            (unpack_empty_fn_set(a), unpack_empty_fn_set(b))
         } else {
             (a, b)
         };
@@ -11708,6 +11741,11 @@ impl<'a> Gen<'a> {
                 .filter(|x| is_empty_fcn(x))
                 .map(|x| self.fcn_repr(x))
                 .reduce(|a, b| a.join(&b))?,
+            V::X(sx) if let SetX::Guarded(ms) = &**sx => ms
+                .iter()
+                .filter(|(x, g)| is_empty_fcn(x) && !matches!(g, V::C(CV::Bool(false))))
+                .map(|(x, _)| self.fcn_repr(x))
+                .reduce(|a, b| a.join(&b))?,
             _ => return None,
         };
         (r != self.untracked_repr()).then_some(r)
@@ -15570,6 +15608,17 @@ impl<'a> Gen<'a> {
     /// set of functions, records or tuples, `Seq` or `Nat`, TLC keeps the predicate and tests
     /// it on the elements a membership asks about
     fn listed_by_tlc(&self, env: &Env<'a>, t: &'a Ast) -> bool {
+        self.listed_by_tlc_at(env, t, 0)
+    }
+
+    /// `listed_by_tlc` through at most a bounded depth of names and operator calls, which it
+    /// follows to the set they stand for, so `Pass(SUBSET S)` with `Pass(s) == s` is the lazy
+    /// `SUBSET S`
+    fn listed_by_tlc_at(&self, env: &Env<'a>, t: &'a Ast, depth: u32) -> bool {
+        const MAX_DEPTH: u32 = 32;
+        if depth > MAX_DEPTH {
+            return true;
+        }
         match t {
             Ast::Prefix("SUBSET", _)
             | Ast::FuncSet(..)
@@ -15585,12 +15634,25 @@ impl<'a> Gen<'a> {
             {
                 false
             }
-            Ast::SetFilter(b, _) => self.listed_by_tlc(env, &b.set),
-            Ast::Bin("\\cup", a, b) => self.listed_by_tlc(env, a) && self.listed_by_tlc(env, b),
-            Ast::Ident(n) => match self.global_def(env, n) {
-                Some(body) => self.listed_by_tlc(&None, body),
+            Ast::SetFilter(b, _) => self.listed_by_tlc_at(env, &b.set, depth + 1),
+            Ast::Bin("\\cup", a, b) => {
+                self.listed_by_tlc_at(env, a, depth + 1) && self.listed_by_tlc_at(env, b, depth + 1)
+            }
+            Ast::Ident(n) => match self.nullary_body(env, n) {
+                Some((body, e)) => self.listed_by_tlc_at(&e, body, depth + 1),
                 None => true,
             },
+            Ast::Apply(n, args) => {
+                if let Some(Bind::Op(_, _, body, _)) = self.op_named(env, n)
+                    && self.is_recursive(n, body)
+                {
+                    return true;
+                }
+                match self.user_call(env, n, args) {
+                    Ok(Some((body, e))) => self.listed_by_tlc_at(&e, body, depth + 1),
+                    _ => true,
+                }
+            }
             _ => true,
         }
     }
@@ -16002,7 +16064,11 @@ impl<'a> Gen<'a> {
                 y,
                 self.listed_by_tlc(env, a) && self.listed_by_tlc(env, b),
             ),
-            "\\cap" | "\\" => self.set_op(cx, op, x, y),
+            "\\cap" | "\\" => {
+                let keep_b =
+                    op == "\\cap" && !self.listed_by_tlc(env, a) && self.listed_by_tlc(env, b);
+                self.set_op_keeping_forms(cx, op, x, y, keep_b)
+            }
             "\\subseteq" => self.subseteq(cx, &x, &y),
             "\\supseteq" => self.subseteq(cx, &y, &x),
             "\\subset" => {

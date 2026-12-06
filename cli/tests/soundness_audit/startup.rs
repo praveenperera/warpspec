@@ -9,7 +9,9 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, Verdict, arg, assert_verdict, check_modes, write_spec};
+use crate::support::{
+    BACKENDS, Verdict, arg, assert_verdict, assert_verdicts, check_modes, write_spec,
+};
 
 /// The exit code and report of checking module `M` with `tla` and `cfg` beside `helper`
 fn check(tla: &str, cfg: &str, helper: Option<&str>, backend: &str) -> (Option<i32>, Value) {
@@ -1039,4 +1041,35 @@ fn substituted_invariant_definition_evaluates_on_states() {
     assert_stops(&num_tla, direct_cfg, &[], 151);
     assert_stops(&num_tla, builtin_cfg, &[], 151);
     assert_stops(&num_tla, valued_cfg, &[], 151);
+}
+
+/// TLC builds its liveness tableau, and so evaluates the SPECIFICATION's temporal conjuncts,
+/// only where some PROPERTY has a conjunct it checks there (`Spec.livenessIsTrue`): with no
+/// PROPERTY, an INVARIANT, a `[][A]_v` PROPERTY, a state predicate or `[]P` of one, the
+/// failing `<>(1 \div 0 = 0)` is never evaluated and the safety check passes (exit 0, 2
+/// distinct, 3 generated), while a temporal PROPERTY makes TLC stop on it building the
+/// tableau (exit 255). Each confirmed with TLC 2026.11.28. Under `--skip-liveness` (compact
+/// and spill) no tableau is checked, and the run stops on the SPECIFICATION's `<>`, which
+/// it cannot check otherwise (exit 1)
+#[test]
+fn a_specification_temporal_conjunct_is_evaluated_only_with_a_tableau() {
+    let tla = "---- MODULE M ----\nEXTENDS Naturals, Sequences, FiniteSets, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nSpec == Init /\\ [][Next]_x /\\ <> (1 \\div 0 = 0)\nInv == x \\in {0, 1}\nP1 == <> (x = 1)\nP2 == [][x' >= x]_x\nP3 == x = 0\nP4 == [](x \\in {0, 1})\n====\n";
+    let head = "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n";
+    for (what, extra) in [
+        ("spec_only", ""),
+        ("invariant", "INVARIANT Inv\n"),
+        ("action_property", "PROPERTY P2\n"),
+        ("state_property", "PROPERTY P3\n"),
+        ("boxed_state_property", "PROPERTY P4\n"),
+    ] {
+        assert_verdict(what, tla, &format!("{head}{extra}"), &[], Verdict::Ok(2, 3));
+    }
+    assert_verdicts(
+        "temporal_property",
+        tla,
+        &format!("{head}PROPERTY P1\n"),
+        &[],
+        Verdict::Error(255),
+        Verdict::Error(1),
+    );
 }

@@ -1005,6 +1005,39 @@ impl<'a> Live<'a> {
         }
     }
 
+    /// Whether PROPERTY formula `a` has a conjunct TLC checks on its liveness tableau, which
+    /// it builds only for those (`Spec.livenessIsTrue`): one of temporal level that is not
+    /// `[][A]_v`, an action it checks on each step, or `[]P` of a state predicate, an
+    /// invariant. Its `\A`s are taken to range over some value, as one over none is refused
+    /// before this, and nothing is evaluated
+    pub fn has_temporal_conjunct(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> bool {
+        Self::temporal_conjunct_in(g, a, env, 0)
+    }
+
+    fn temporal_conjunct_in(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, depth: usize) -> bool {
+        // a recursive operator is not unrolled, as TLC keeps it whole
+        if depth > 256 {
+            return Self::level(g, a, env) == Level::Temporal;
+        }
+        if Self::level(g, a, env) != Level::Temporal {
+            return false;
+        }
+        match a {
+            Ast::And(xs) => xs
+                .iter()
+                .any(|x| Self::temporal_conjunct_in(g, x, env, depth + 1)),
+            Ast::Quant(true, _, body) => Self::temporal_conjunct_in(g, body, env, depth + 1),
+            Ast::Temporal("[]", xs) if xs.len() == 1 => match &xs[0] {
+                Ast::BoxAction(..) => false,
+                p => Self::level(g, p, env) != Level::State,
+            },
+            _ => match Self::unfold(g, a, env) {
+                Ok(Some((b, e))) => Self::temporal_conjunct_in(g, b, &e, depth + 1),
+                _ => true,
+            },
+        }
+    }
+
     /// The first conjunct TLC refuses as it splits a PROPERTY into what it checks: a
     /// zero-argument name or Boolean whose value is not TRUE, found through its conjuncts,
     /// the bounded `\A`s it unrolls and the definitions it calls, at any level, so

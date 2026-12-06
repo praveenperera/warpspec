@@ -1790,6 +1790,34 @@ const CASES: &[Case] = &[
         ],
         75,
     ),
+    // a union through an operator call stays lazy
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/lazy_union_alias/M",
+        ],
+        0,
+    ),
+    // an intersection keeps its empty function's listed domain
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/empty_form_sets_cap/M",
+        ],
+        0,
+    ),
+    // with no temporal PROPERTY, TLC builds no tableau and never evaluates the
+    // SPECIFICATION's temporal conjunct
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/spec_temporal_without_property/M",
+        ],
+        0,
+    ),
 ];
 
 /// Cases under `-continue`, where TLC searches past a violated invariant only, so its exit

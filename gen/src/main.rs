@@ -1781,6 +1781,15 @@ fn tableau(
     spec_temporal: &[SpecTemporal],
     skip_liveness: bool,
 ) -> Result<()> {
+    let temporal = temporal_properties(g, cfg, cfg_written, startup_true);
+    // TLC builds the tableau, and so reads the SPECIFICATION's temporal conjuncts, only where
+    // some PROPERTY has a conjunct it checks there (`Spec.livenessIsTrue`)
+    let builds = temporal
+        .iter()
+        .any(|(_, d)| liveness::Live::has_temporal_conjunct(g, &d.body, &None));
+    if !builds {
+        return Ok(());
+    }
     // TLC builds the tableau from the SPECIFICATION's temporal conjuncts before the
     // PROPERTYs (`Liveness.parseLiveness`), so an error in one stops it first
     if !skip_liveness
@@ -1806,7 +1815,6 @@ fn tableau(
     if skip_liveness {
         return Ok(());
     }
-    let temporal = temporal_properties(g, cfg, cfg_written, startup_true);
     let mut live = liveness::Live {
         classify: true,
         ..Default::default()
