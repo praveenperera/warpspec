@@ -10,9 +10,9 @@
 
 use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::{
-    AssignedSet, Bind, Cx, Env, FAMILY_COPY_BYTES, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh,
-    Gen, Kind, MAX_CALL_DEPTH, SetX, V, WITNESS_ELEMS, bind, bound_before_enabled, is_fresh,
-    lookup,
+    AssignedSet, Bind, CacheId, Cx, Env, FAMILY_COPY_BYTES, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN,
+    Fresh, Gen, Kind, MAX_CALL_DEPTH, OriginTree, SetX, V, ViewNorm, WITNESS_ELEMS, bind,
+    bound_before_enabled, is_fresh, lookup,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -343,6 +343,7 @@ impl<'a> Gen<'a> {
     /// The name a nullary definition such as `x == v` stands for, as INSTANCE's `contents <- v`
     /// defines one; `x` is then the variable `v` wherever it is assigned
     fn alias(&self, n: &str) -> Option<&'a Ast> {
+        let n = self.resolve_subst(n)?;
         match self.defs.get(n).copied() {
             Some(d) if d.params.is_empty() && matches!(d.body, Ast::Ident(_)) => Some(&d.body),
             _ => None,
@@ -865,10 +866,22 @@ impl<'a> Gen<'a> {
     /// for any other set. Kept out of `enumerate`, whose frame every nested call of an action
     /// stacks
     #[inline(never)]
-    fn pick_sparse(&self, b0: &mut Cx, v: &str, s: &V) -> R<Option<Vec<Cx>>> {
+    fn pick_sparse(
+        &self,
+        b0: &mut Cx,
+        v: &str,
+        env: &Env<'a>,
+        rhs: &'a Ast,
+        s: &V,
+        s_orig: &OriginTree,
+    ) -> R<Option<Vec<Cx>>> {
         let Some(members) = self.sparse_members(b0, s)? else {
             return Ok(None);
         };
+        // which runtime member holds a cached function is not known
+        let cond = s_orig.flatten_conditional();
+        self.record_fn_norm(b0, &cond)?;
+        self.record_stored(b0, v, &cond)?;
         b0.act.fixed = true;
         let mut out = Vec::new();
         for (i, (x, g)) in members.into_iter().enumerate() {
@@ -876,6 +889,7 @@ impl<'a> Gen<'a> {
                 continue;
             };
             b.label.push(format!("{v}'=<member {i}>"));
+            let x = self.stored_member(v, env, rhs, x);
             b.assigns.insert(v.to_string(), x);
             out.push(b);
         }
@@ -1284,6 +1298,7 @@ impl<'a> Gen<'a> {
             let mid = std::mem::replace(&mut b0.assigns, before.clone());
             b0.assigned_sets = before_sets.clone();
             b0.over = Some(Rc::new(mid));
+            b0.over_keeps = std::mem::take(&mut b0.keeps);
             b0.cdot_second = true;
             b0.src = None;
             b0.memo.clear();
@@ -1580,6 +1595,21 @@ impl<'a> Gen<'a> {
         self.run_cont(b, cont)
     }
 
+    /// Records that branch `b` stores a value holding the cached function bindings
+    /// `origins` in state variable `v`, which TLC normalizes when it fingerprints the state,
+    /// or under a VIEW only as far as the view fingerprints `v`
+    fn record_stored(&self, b: &mut Cx, v: &str, origins: &[(CacheId, bool)]) -> R<()> {
+        match self.view_norm(v) {
+            ViewNorm::Never => Ok(()),
+            ViewNorm::Maybe => {
+                let maybe: Vec<(CacheId, bool)> =
+                    origins.iter().map(|(id, _)| (id.clone(), true)).collect();
+                self.record_store_norm(b, &maybe)
+            }
+            ViewNorm::Always => self.record_store_norm(b, origins),
+        }
+    }
+
     /// `lhs \\in rhs`: one fork per member when it assigns a primed variable, else a guard
     fn enumerate_member(
         &self,
@@ -1601,13 +1631,65 @@ impl<'a> Gen<'a> {
         self.run_cont(b, cont)
     }
 
+    /// For the one branch `b0` standing for an initial state per member of `members`, the
+    /// members of `rhs` that `v \\in rhs` stores: what TLC's sort of the set normalizes, then
+    /// what every member's state stores, which only a binding each member holds is
+    /// normalized by in every state, and any other only in some
+    fn record_members_stored(
+        &self,
+        b0: &mut Cx,
+        v: &str,
+        env: &Env<'a>,
+        rhs: &'a Ast,
+        s_orig: &OriginTree,
+        members: &[CV],
+    ) -> R<()> {
+        if s_orig.is_empty() {
+            return Ok(());
+        }
+        let ms: Vec<Option<CV>> = members.iter().cloned().map(Some).collect();
+        let held = self.member_fn_origins(b0, env, rhs, s_orig, &ms);
+        self.record_fn_norm(b0, &held.sorted)?;
+        self.record_fn_norm(b0, &held.maybe)?;
+        let per_flat: Vec<Vec<(CacheId, bool)>> =
+            held.per.iter().map(OriginTree::flatten).collect();
+        let mut all: Vec<(CacheId, bool)> = Vec::new();
+        for per in &per_flat {
+            for (id, cond) in per {
+                let everywhere = !cond
+                    && per_flat
+                        .iter()
+                        .all(|p| p.iter().any(|(pid, pc)| pid == id && !pc));
+                if !all.iter().any(|(a, _)| a == id) {
+                    all.push((id.clone(), !everywhere));
+                }
+            }
+        }
+        self.record_stored(b0, v, &all)
+    }
+
     /// The one branch Init's last conjunct `v \\in S` over a constant set S with `members`
     /// leaves: every member's branch would be `b0` with `v` assigned, so it stays one branch
     /// listing them rather than a copy per member, which millions of initial states could not
-    /// hold (`Cx::init_states`)
-    fn init_members(mut b0: Cx, v: String, members: Vec<CV>) -> Cx {
+    /// hold (`Cx::init_states`). How TLC holds the sets among the members, which no member's
+    /// value carries, is kept beside them for `Gen::branch_set_reps`
+    fn init_members(
+        &self,
+        mut b0: Cx,
+        v: String,
+        env: &Env<'a>,
+        rhs: &'a Ast,
+        members: Vec<CV>,
+    ) -> Cx {
         b0.label.push(format!("{v}'=<{} members>", members.len()));
-        b0.init_members = Some((v, Rc::new(members)));
+        let rep = self.members_set_rep(&v, env, rhs, &members);
+        let nested = self.members_nested_reps(&v, &members);
+        b0.init_members = Some(crate::stage::InitMembers {
+            var: v,
+            members: Rc::new(members),
+            rep,
+            nested,
+        });
         b0
     }
 
@@ -1644,6 +1726,9 @@ impl<'a> Gen<'a> {
                         }
                     } else if let Some(m) = b.view_assigned_deps.as_mut() {
                         Rc::make_mut(m).remove(&v);
+                    }
+                    if !b.init && (b.over.is_none() || b.over_keeps.contains(&v)) {
+                        b.keeps.insert(v.clone());
                     }
                     b.assigns.insert(v, old);
                 }
@@ -1973,7 +2058,7 @@ impl<'a> Gen<'a> {
                     }
                     let (body, e2): (&'a Ast, Env<'a>) = match lookup(env, n) {
                         Some(Bind::Lazy(b, e2)) | Some(Bind::Op(_, _, b, e2)) => (*b, e2.clone()),
-                        Some(Bind::Val(_)) => return false,
+                        Some(Bind::Val(_) | Bind::AtBranches(_)) => return false,
                         None => {
                             let n2 = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
                             match g.defs.get(n2) {

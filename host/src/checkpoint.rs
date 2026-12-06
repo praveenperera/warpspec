@@ -834,6 +834,18 @@ impl Session {
         self.resume.take()
     }
 
+    /// The checkpoint the run will resume from, before it is taken, which sizes what the run
+    /// keeps its visited set in
+    pub(crate) fn resuming(&self) -> Option<&Loaded> {
+        self.resume.as_ref()
+    }
+
+    /// Records that the run now keeps its visited set as `mode` says, as an auto-sized search
+    /// does once it moves to the spill tier
+    pub(crate) fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+    }
+
     /// What the level boundary at `depth` does: pause when a signal or the testing hook asks,
     /// else save once the interval has passed since the last save
     fn step(&self, depth: u64) -> Step {

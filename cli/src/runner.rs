@@ -700,20 +700,10 @@ fn run_in_process(exe: &Exe, plan: &RunPlan, cmd: &Command) -> Option<RunOutput>
 
 /// The directory an auto-sized CPU table spills to, when `bfs` runs one
 fn auto_spill_dir(bfs: &Bfs) -> Option<&Path> {
-    // --continue and checkpoints keep a fixed table, and the dump and coverage's labeled search
-    // a visited set of its own, so only an auto-sized table spills there
-    let checkpointed = bfs
-        .checkpoint
-        .as_ref()
-        .is_some_and(|c| c.dir.is_some() || c.recover.is_some());
-    match (
-        bfs.gpu,
-        bfs.slots,
-        bfs.compact,
-        bfs.continue_search,
-        checkpointed || bfs.diagnostics.any(),
-    ) {
-        (false, None, None, false, false) => bfs.auto_spill_dir.as_deref(),
+    // the dump and coverage's labeled search keeps a visited set of its own, so only an
+    // auto-sized table spills there, plain, continued or checkpointed
+    match (bfs.gpu, bfs.slots, bfs.compact, bfs.diagnostics.any()) {
+        (false, None, None, false) => bfs.auto_spill_dir.as_deref(),
         _ => None,
     }
 }
@@ -1273,7 +1263,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_spill_dir_reaches_an_auto_sized_table_and_the_cpu_liveness_pass() {
+    fn the_cache_spill_dir_reaches_every_auto_sized_table_and_the_cpu_liveness_pass() {
         let with = |gpu, slots, continue_search, checkpoint: Option<Checkpoint>, diagnostics| {
             let plan = RunPlan {
                 threads: 4,
@@ -1333,7 +1323,7 @@ mod tests {
         );
         assert_eq!(
             args(false, None, true, None),
-            "gen-cpu-bfs --model user_spec --threads 4 --continue"
+            "gen-cpu-bfs --model user_spec --threads 4 --auto-spill-dir /c/spill --continue"
         );
         assert_eq!(
             args(true, None, false, None),
@@ -1346,7 +1336,7 @@ mod tests {
         };
         assert_eq!(
             args(false, None, false, Some(ck)),
-            "gen-cpu-bfs --model user_spec --threads 4 --live-spill-dir /c/spill --checkpoint /k"
+            "gen-cpu-bfs --model user_spec --threads 4 --auto-spill-dir /c/spill --live-spill-dir /c/spill --checkpoint /k"
         );
     }
 

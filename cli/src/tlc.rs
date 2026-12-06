@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use crate::backend::BackendChoice;
-use crate::check::{self, CheckOptions, Threads};
+use crate::check::{self, CheckOptions, Threads, ViewOrder};
 use crate::cpu_backend::{self, CpuBackendChoice};
 use crate::generator::{GenFlags, Ints, JvmProperties};
 use crate::java::ModulePath;
@@ -64,7 +64,7 @@ invariants do not set the exit code, as TLC's, so a search that found nothing el
 Options:
   -config FILE        the cfg [default: SPEC.cfg]
   -deadlock           do not check for deadlock
-  -workers N|auto     CPU worker threads [default: auto, where TLC's is 1]
+  -workers N|auto     CPU worker threads [default: auto, where TLC's is 1; 1 under a VIEW]
   -continue           keep checking past violations
   -dfid N             depth-first iterative deepening to behaviors of at most N states
   -simulate [num=N]   walk N random behaviors [default: 10000, where TLC's is unbounded]
@@ -212,7 +212,9 @@ pub struct Invocation {
     pub config: Option<PathBuf>,
     /// `-deadlock`: do not check for deadlock
     pub no_deadlock: bool,
-    pub workers: Threads,
+    /// `-workers`; absent, TLC runs one worker, and warpspec one per core where the order
+    /// cannot change the verdict, as it can under the cfg's VIEW (`ViewOrder`)
+    pub workers: Option<Threads>,
     pub continue_search: bool,
     pub dfid: Option<NonZeroU32>,
     pub simulate: Option<runner::Simulate>,
@@ -303,7 +305,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         spec: PathBuf::new(),
         config: None,
         no_deadlock: false,
-        workers: Threads::Auto,
+        workers: None,
         continue_search: false,
         dfid: None,
         simulate: None,
@@ -343,7 +345,8 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             "-deadlock" => inv.no_deadlock = true,
             "-workers" => {
                 let v = value("-workers")?;
-                inv.workers = check::parse_threads(&v).map_err(|why| bad("-workers", &v, why))?;
+                inv.workers =
+                    Some(check::parse_threads(&v).map_err(|why| bad("-workers", &v, why))?);
             }
             "-continue" => inv.continue_search = true,
             "-dfid" => {
@@ -681,7 +684,9 @@ impl Invocation {
             cpu_backend,
             simulate: self.simulate,
             replay: None,
-            threads: self.workers,
+            threads: self.workers.unwrap_or(Threads::Auto),
+            // TLC's default is one worker, whose order decides the state kept for each view
+            view_order: self.workers.map_or(ViewOrder::Queue, ViewOrder::of),
             slots: None,
             compact: None,
             frontier: None,
@@ -801,6 +806,7 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
             verdict: Stop::new(StopKind::Usage, e).into(),
         },
     };
+    let report = unordered_stops(report, inv.continue_search);
     let clock = Clock {
         started,
         finished: SystemTime::now(),
@@ -815,6 +821,29 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
     } else {
         report.verdict.exit_code()
     })
+}
+
+/// `report`, or under `-continue` a stop when the search's order cannot settle which failure
+/// TLC stops at, rather than a guess that could give another exit code, or what TLC's totals
+/// are there, rather than the whole search's
+fn unordered_stops(report: Report, continue_search: bool) -> Report {
+    let why = match &report.verdict {
+        Verdict::Violations { found, .. } if continue_search => {
+            found.unordered().or_else(|| found.tlc_totals().err())
+        }
+        _ => None,
+    };
+    match why {
+        Some(why) => Report {
+            verdict: Stop::new(StopKind::Capacity, why)
+                .with_hint(
+                    "give the search the memory to hold its fingerprints, or run without -continue",
+                )
+                .into(),
+            ..report
+        },
+        None => report,
+    }
 }
 
 /// How long TLC's search runs before its first progress report
@@ -1590,6 +1619,13 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBf
     if matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "initial") {
         return None;
     }
+    // -continue stops at its first error, so its totals are the ones there, which
+    // `unordered_stops` made sure the runner gave
+    if let Verdict::Violations { found, .. } = verdict
+        && let Ok(Some(at)) = found.tlc_totals()
+    {
+        return Some(at);
+    }
     match verdict.stats() {
         Some(s) => {
             // TLC's -continue stops inside Init when Init or an initial state's invariant
@@ -2130,7 +2166,10 @@ mod tests {
         assert_eq!(inv.spec, PathBuf::from("Spec.tla"));
         assert_eq!(inv.config, Some(PathBuf::from("M.cfg")));
         assert!(inv.no_deadlock && inv.continue_search && inv.tool && inv.no_warning);
-        assert_eq!(inv.workers, Threads::Fixed(NonZeroUsize::new(4).unwrap()));
+        assert_eq!(
+            inv.workers,
+            Some(Threads::Fixed(NonZeroUsize::new(4).unwrap()))
+        );
         let ignored: Vec<&str> = inv.ignored.iter().map(|(f, _)| f.as_str()).collect();
         assert_eq!(ignored, ["-cleanup", "-fpmem"]);
         assert!(!inv.coverage && inv.dump.is_none());

@@ -29,6 +29,14 @@ pub struct ModelMeta {
     pub liveness: Option<Liveness>,
     /// Whether the cfg has a SYMMETRY, under which Init's states are seeded in order
     pub symmetry: bool,
+    /// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for
+    /// several: a host refuses the modes that need one state per fingerprint. Absent when false
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub view: bool,
+    /// Whether TLC stops with an error evaluating the VIEW of an initial state once Init's
+    /// states before it are checked, as a host must stop too. Absent when false
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub view_init_error: bool,
     /// The widest integer the model's code holds, in bits, which decides whether a compiler
     /// without 128-bit integers can take it; 0 from a generator that predates it, whose
     /// lowerings held nothing wider than the platform's compiler
@@ -413,6 +421,59 @@ impl Stop {
     }
 }
 
+/// The error bit of a search its host stopped after Init's level, Init's own states having
+/// passed, because the model's `INIT_ERROR` says the cfg's VIEW fails on the initial state
+/// after them, where TLC stops (exit 75). No kernel sets it, and it sits above the bits the
+/// kernels and Metal's liveness pass use
+pub const ERR_INIT_VIEW: u64 = 1 << 9;
+
+/// What the runner says of `ERR_INIT_VIEW`, as host/src/generated.rs `INIT_VIEW_ERROR` does
+pub const INIT_VIEW_ERROR: &str = "error evaluating the cfg's VIEW on an initial state";
+
+/// States each of a GPU search's two frontier buffers holds by default, for a narrow state
+pub const DEFAULT_FRONTIER: u64 = 1 << 24;
+
+/// A search mode a VIEW breaks, which every backend refuses in the CPU runner's words
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    /// `--compact`, and so `--spill`, checks the invariants of states whose view the compact
+    /// set already holds
+    Compact,
+    /// `--simulate` would start walks only from the one initial state kept for each view
+    Simulate,
+}
+
+impl ViewMode {
+    /// Why the mode refuses a model with a VIEW, as host/src/generated.rs says it
+    pub fn why(self) -> &'static str {
+        match self {
+            ViewMode::Compact => {
+                "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+            }
+            ViewMode::Simulate => {
+                "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+            }
+        }
+    }
+}
+
+/// The error bit of a failed invariant, whose code `Stop::inv` holds, as every kernel sets it
+pub const ERR_INVARIANT: u64 = 1;
+
+impl Stop {
+    /// The stop of a search that failed the invariant with `code`
+    pub fn invariant(code: u32) -> Self {
+        Self::new(ERR_INVARIANT, code)
+    }
+
+    /// The stop of a search that checked Init's states clean and stops where `INIT_ERROR`
+    /// says the VIEW of the next initial state fails, inside Init, where TLC had counted
+    /// `cutoff`: every generated initial state and the distinct ones, all still queued
+    pub fn init_view(cutoff: InitCutoff) -> Self {
+        Self::in_init(ERR_INIT_VIEW, 0, cutoff)
+    }
+}
+
 /// Why a state failed the invariants, from a nonzero `invariants_hold` code
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InvFailure {
@@ -447,6 +508,8 @@ impl ModelMeta {
             inv_overflow: m.inv_overflow,
             liveness,
             symmetry: m.symmetry,
+            view: m.view,
+            view_init_error: m.view_init_error,
             int_bits: module.widest_int(),
             runtime: m.runtime.then_some(Runtime {
                 one_worker: m.one_worker,
@@ -608,6 +671,25 @@ impl ModelMeta {
         })
     }
 
+    /// The states each of a GPU search's two frontier buffers holds when `--frontier` leaves
+    /// it free, with `budget` bytes for the two: `DEFAULT_FRONTIER`, halved until two
+    /// frontiers of this model's states fit, so a wide state does not ask for more memory than
+    /// the GPU has before the search starts, and never fewer than Init's states. A search
+    /// whose frontier fills restarts with a bigger one where the backend can
+    pub fn default_frontier(&self, budget: u64) -> u64 {
+        let state = 8 * self.words.max(1) as u64;
+        let mut f = DEFAULT_FRONTIER;
+        while f > 1 && f.saturating_mul(2 * state) > budget {
+            f /= 2;
+        }
+        f.max((self.init_states() as u64).next_power_of_two())
+    }
+
+    /// Refuses `mode` for a model with a VIEW, with the reason
+    pub fn refuse_under_view(&self, mode: ViewMode) -> Result<(), &'static str> {
+        if self.view { Err(mode.why()) } else { Ok(()) }
+    }
+
     /// What TLC had counted when `stop` ended the search inside Init, which it reports as its
     /// totals after an error there (an invariant's evaluation error or overflow, or an
     /// encoding error), but not after a false invariant, as host/src/generated.rs
@@ -630,13 +712,14 @@ impl ModelMeta {
                 other => other.to_string(),
             },
         );
-        let names: [(u64, &str); 6] = [
-            (1, &inv),
+        let names: [(u64, &str); 7] = [
+            (ERR_INVARIANT, &inv),
             (2, "frontier full"),
             (4, "encoding overflow"),
             (8, "table full"),
             (16, "deadlock"),
             (32, "compact set full"),
+            (ERR_INIT_VIEW, INIT_VIEW_ERROR),
         ];
         let hit: Vec<&str> = names
             .iter()
@@ -650,6 +733,25 @@ impl ModelMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A narrow state takes the default frontier; a wide one halves it until two fit the
+    /// budget, never below Init's states
+    #[test]
+    fn the_default_frontier_fits_the_budget() {
+        let mut m = meta();
+        let budget = 16 << 30;
+        assert_eq!(m.default_frontier(budget), DEFAULT_FRONTIER);
+        // 70 words: 2^24 states of 560 bytes, two frontiers, take 18.8 GB
+        m.words = 70;
+        assert_eq!(m.default_frontier(budget), 1 << 23);
+        // 512 words: 4 KiB a state
+        m.words = 512;
+        assert_eq!(m.default_frontier(budget), 1 << 21);
+        assert!(2 * 8 * 512 * m.default_frontier(budget) <= budget);
+        // Init's states fit whatever the budget
+        m.init = vec![0; 512 * 3];
+        assert_eq!(m.default_frontier(0), 4);
+    }
 
     fn meta() -> ModelMeta {
         ModelMeta {
@@ -666,6 +768,8 @@ mod tests {
             pruned: Pruned::None,
             init_at: Vec::new(),
             symmetry: false,
+            view: false,
+            view_init_error: false,
             int_bits: 64,
         }
     }
@@ -690,6 +794,15 @@ mod tests {
         );
         assert_eq!(m.init_totals(&Stop::in_init(4, 0, cut)), Some(cut));
         assert_eq!(m.init_totals(&Stop::new(1, 2 | (1 << 30))), None);
+        // a GPU search that stops on the VIEW's error inside Init keeps the seed's counts, so
+        // the CLI prints TLC's totals there and no Init completion line
+        let view = Stop::init_view(cut);
+        assert_eq!(view.err, ERR_INIT_VIEW);
+        assert_eq!(m.init_totals(&view), Some(cut));
+        assert_eq!(
+            m.stop_message(&view),
+            format!("checker error: {INIT_VIEW_ERROR}")
+        );
     }
 
     /// Metadata from a generator that predates the liveness lowering never reads as a model

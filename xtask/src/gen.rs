@@ -535,6 +535,20 @@ pub const GEN_MODELS: &[GenModel] = &[
         &[],
     ),
     m(
+        "view_init_error",
+        "regress",
+        "ViewEvalError.tla",
+        "ViewEvalErrorInit.cfg",
+        &[],
+    ),
+    m(
+        "view_init_inv",
+        "regress",
+        "ViewEvalError.tla",
+        "ViewEvalErrorInitInv.cfg",
+        &[],
+    ),
+    m(
         "sym_sparse",
         "regress",
         "SymSparse.tla",

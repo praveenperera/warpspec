@@ -37,6 +37,15 @@ mod lazy_union;
 #[path = "soundness_audit/lazy_fingerprint.rs"]
 mod lazy_fingerprint;
 
+#[path = "soundness_audit/membership.rs"]
+mod membership;
+
+#[path = "soundness_audit/lazy_apply.rs"]
+mod lazy_apply;
+
+#[path = "soundness_audit/stored_sets.rs"]
+mod stored_sets;
+
 #[path = "soundness_audit/print_order.rs"]
 mod print_order;
 
@@ -63,3 +72,15 @@ mod primed_split;
 
 #[path = "soundness_audit/pruned_invariant.rs"]
 mod pruned_invariant;
+
+#[path = "soundness_audit/table_growth_order.rs"]
+mod table_growth_order;
+
+#[path = "soundness_audit/effect_order.rs"]
+mod effect_order;
+
+#[path = "soundness_audit/init_tlc_order.rs"]
+mod init_tlc_order;
+
+#[path = "soundness_audit/stop_totals.rs"]
+mod stop_totals;

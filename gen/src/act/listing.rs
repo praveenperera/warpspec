@@ -16,8 +16,8 @@ use crate::cv::{
     CV, CapSide, EVAL_ERROR, R, Sym, TlcEnumerableClass, UNDECIDED_ORDER, cap_enumerated_side,
 };
 use crate::stage::{
-    AssignedHeld, AssignedSet, Bind, BuiltOrder, Kind, SetX, SharedBuilt, SharedSet, bind,
-    is_const, lookup, norm, op_scope_id, sort_stops,
+    AssignedHeld, AssignedSet, Bind, BuiltOrder, Kind, OriginTree, SetX, SharedBuilt, SharedSet,
+    ViewNorm, bind, is_const, lookup, norm, op_scope_id, sort_stops,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
@@ -428,6 +428,16 @@ impl<'a> Gen<'a> {
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
         let (shape, deps) = self.set_shape_with_deps(&br, env, rhs);
+        // TLC lists a stored filter only where fingerprinting the state normalizes it, so one
+        // the VIEW may leave unfingerprinted is staged as it is, for `stored_value` to keep
+        // lazy, not walked into a list
+        let shape = if matches!(self.set_form(env, rhs), Some(Ast::SetFilter(..)))
+            && self.view_norm(v) != ViewNorm::Always
+        {
+            SetShape::Opaque
+        } else {
+            shape
+        };
         match shape {
             SetShape::BuiltFlat => self.assign_eq_built(br, v, env, rhs, &deps, cont),
             SetShape::LazyFlat
@@ -442,6 +452,7 @@ impl<'a> Gen<'a> {
                 let Some(val) = staged? else {
                     return Ok(vec![b].into());
                 };
+                let val = self.store_assigned(&mut b, v, env, rhs, val)?;
                 let aset = match shape {
                     SetShape::LazyFlat => AssignedSet::LazyFlat,
                     SetShape::Normalized => AssignedSet::Normalized,
@@ -492,10 +503,22 @@ impl<'a> Gen<'a> {
                 }
             }
         };
+        let val = self.store_assigned(&mut b, v, env, rhs, val)?;
         self.record_view_flow(&mut b, v, &aset, deps);
         b.assigned_sets.insert(v.to_string(), aset);
         b.assigns.insert(v.to_string(), val);
         self.run_cont(b, cont)
+    }
+
+    /// The value `val` that `v = rhs` stages, as the state variable stores it, with what the
+    /// branch keeps unchanged and which cached function bindings it stores noted on `b`
+    fn store_assigned(&self, b: &mut Cx, v: &str, env: &Env<'a>, rhs: &'a Ast, val: V) -> R<V> {
+        if !b.init && b.read_of.as_deref() == Some(v) {
+            b.keeps.insert(v.to_string());
+        }
+        let rhs_orig = std::mem::take(&mut b.fn_origins);
+        self.record_stored(b, v, &rhs_orig.flatten())?;
+        Ok(self.stored_value(v, env, rhs, val))
     }
 
     /// `assign_eq` arm for a set whose TLC form needs walking, outlined to keep `assign_eq`'s
@@ -541,6 +564,7 @@ impl<'a> Gen<'a> {
                     continue;
                 }
             };
+            let val = self.store_assigned(&mut b, v, env, rhs, val)?;
             let aset = match &h {
                 Held::Built(_, sb) => AssignedSet::Built(sb.clone()),
                 Held::Lazy(_) => AssignedSet::LazyFlat,
@@ -595,7 +619,7 @@ impl<'a> Gen<'a> {
                 out.push(b);
                 continue;
             };
-            let w = self.assign_held(e, b, v, &h, &elem, cont)?;
+            let w = self.assign_held(e, b, (v, env, rhs), &h, &elem, cont)?;
             if i + 1 == n {
                 return Ok(Walk::after(out, w));
             }
@@ -605,12 +629,13 @@ impl<'a> Gen<'a> {
         Ok(out.into())
     }
 
-    /// Enumerates `h` into `v`, running `cont` depth-first for each yielded member
+    /// Enumerates `h` into `v` (assigned from `rhs` in `env`), running `cont` depth-first for
+    /// each yielded member
     fn assign_held(
         &self,
         e: &'a Ast,
-        b0: Cx,
-        v: &str,
+        mut b0: Cx,
+        (v, env, rhs): (&str, &Env<'a>, &'a Ast),
         h: &Held<'a>,
         elem: &ElemForm,
         cont: &Rc<Cont<'a>>,
@@ -618,10 +643,10 @@ impl<'a> Gen<'a> {
         match h {
             Held::Built(s, sb) => {
                 sb.touch();
-                self.assign_value(e, b0, v, s.clone(), elem, cont)
+                self.assign_value(e, b0, (v, env, rhs), s.clone(), elem, cont)
             }
-            Held::Lazy(s) => self.assign_value(e, b0, v, s.clone(), elem, cont),
-            Held::Normalized(s) => self.assign_value(e, b0, v, s.clone(), elem, cont),
+            Held::Lazy(s) => self.assign_value(e, b0, (v, env, rhs), s.clone(), elem, cont),
+            Held::Normalized(s) => self.assign_value(e, b0, (v, env, rhs), s.clone(), elem, cont),
             _ => {
                 // TLC runs the conjuncts after `v' \in S` before it tests a lazy filter's next
                 // candidate, which a walk that does not carry them cannot order
@@ -632,6 +657,10 @@ impl<'a> Gen<'a> {
                     );
                 }
                 let opened = h.open_enumerator()?;
+                // which member holds a cached function is not known
+                let cond = std::mem::take(&mut b0.fn_origins).flatten_conditional();
+                self.record_fn_norm(&mut b0, &cond)?;
+                self.record_stored(&mut b0, v, &cond)?;
                 let mut produced = Vec::new();
                 let mut any_member = false;
                 let res = self.walk_held(b0.clone(), &opened, &mut |mut b, m| {
@@ -639,7 +668,8 @@ impl<'a> Gen<'a> {
                     b.label.push(format!("{v}'={m}"));
                     self.record_view_flow(&mut b, v, &elem.form, &elem.deps);
                     b.assigned_sets.insert(v.to_string(), elem.form.clone());
-                    b.assigns.insert(v.to_string(), V::C(m));
+                    let m = self.stored_member(v, env, rhs, V::C(m));
+                    b.assigns.insert(v.to_string(), m);
                     // the next candidate is tested only after this member's conjuncts ran
                     self.force(self.run_cont(b, cont)?)
                 })?;
@@ -660,12 +690,17 @@ impl<'a> Gen<'a> {
         &self,
         e: &'a Ast,
         mut b0: Cx,
-        v: &str,
+        (v, env, rhs): (&str, &Env<'a>, &'a Ast),
         s: V,
         elem: &ElemForm,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
+        let s_orig = std::mem::take(&mut b0.fn_origins);
         if let V::H(h) = &s {
+            // which interned member holds a cached function is not known
+            let cond = s_orig.flatten_conditional();
+            self.record_fn_norm(&mut b0, &cond)?;
+            self.record_stored(&mut b0, v, &cond)?;
             let witness = b0.witness;
             let outer = b0.family.len();
             let mut brs = self.assign_h_member(e, b0, v, h)?;
@@ -697,7 +732,7 @@ impl<'a> Gen<'a> {
             return Ok(out.into());
         }
         let mark = (b0.checks.len(), b0.err_at.len());
-        if let Some(mut out) = self.pick_sparse(&mut b0, v, &s)? {
+        if let Some(mut out) = self.pick_sparse(&mut b0, v, env, rhs, &s, &s_orig)? {
             for b in &mut out {
                 self.record_view_flow(b, v, &elem.form, &elem.deps);
                 if !matches!(elem.form, AssignedSet::Opaque) || b.assigned_sets.contains_key(v) {
@@ -722,7 +757,8 @@ impl<'a> Gen<'a> {
                 if !matches!(elem.form, AssignedSet::Opaque) || b0.assigned_sets.contains_key(v) {
                     b0.assigned_sets.insert(v.to_string(), elem.form.clone());
                 }
-                return self.run_cont(Self::init_members(b0, v.to_string(), xs), cont);
+                self.record_members_stored(&mut b0, v, env, rhs, &s_orig, &xs)?;
+                return self.run_cont(self.init_members(b0, v.to_string(), env, rhs, xs), cont);
             }
             s => s,
         };
@@ -744,15 +780,24 @@ impl<'a> Gen<'a> {
             && dom.len() > 1
             && dom.iter().all(|(_, g)| matches!(g, V::C(CV::Bool(true))))
         {
-            let members = dom.into_iter().map(|(x, _)| x).collect();
+            let members: Vec<CV> = dom.into_iter().map(|(x, _)| x).collect();
             if !matches!(elem.form, AssignedSet::Opaque) || b0.assigned_sets.contains_key(v) {
                 b0.assigned_sets.insert(v.to_string(), elem.form.clone());
             }
-            return self.run_cont(Self::init_members(b0, v.to_string(), members), cont);
+            self.record_members_stored(&mut b0, v, env, rhs, &s_orig, &members)?;
+            return self.run_cont(
+                self.init_members(b0, v.to_string(), env, rhs, members),
+                cont,
+            );
         }
+        let members: Vec<Option<CV>> = dom.iter().map(|(x, _)| Some(x.clone())).collect();
+        let held = self.member_fn_origins(&b0, env, rhs, &s_orig, &members);
+        // TLC sorts the set as it ranges over it, before any member's state exists
+        self.record_fn_norm(&mut b0, &held.sorted)?;
+        self.record_fn_norm(&mut b0, &held.maybe)?;
         let mut out = Vec::new();
         let n = dom.len();
-        for (i, (x, g)) in dom.into_iter().enumerate() {
+        for (i, ((x, g), origins)) in dom.into_iter().zip(held.per).enumerate() {
             let Some(mut b) = self.guard(b0.clone(), g)? else {
                 continue;
             };
@@ -760,12 +805,14 @@ impl<'a> Gen<'a> {
                 out.push(b);
                 continue;
             }
+            self.record_stored(&mut b, v, &origins.flatten())?;
             b.label.push(format!("{v}'={x}"));
             self.record_view_flow(&mut b, v, &elem.form, &elem.deps);
             if !matches!(elem.form, AssignedSet::Opaque) || b.assigned_sets.contains_key(v) {
                 b.assigned_sets.insert(v.to_string(), elem.form.clone());
             }
-            b.assigns.insert(v.to_string(), V::C(x));
+            let x = self.stored_member(v, env, rhs, V::C(x));
+            b.assigns.insert(v.to_string(), x);
             let w = self.run_cont(b, cont)?;
             if i + 1 == n {
                 return Ok(Walk::after(out, w));
@@ -1387,11 +1434,21 @@ impl<'a> Gen<'a> {
         match s {
             Ast::SetEnum(xs) => {
                 let mut vals = Vec::with_capacity(xs.len());
+                // each member's cached functions, as `ev_set_enum` keeps them, so the action
+                // that stores the set or one of its members records what TLC normalizes
+                let mut elems = Vec::with_capacity(xs.len());
                 for x in xs {
                     let Some(v) = self.ev_branch(&mut br, env, x)? else {
                         return Ok((br, None));
                     };
+                    elems.push((self.const_cv(&v), std::mem::take(&mut br.fn_origins)));
                     vals.push(v);
+                }
+                if elems.iter().any(|(_, o)| !o.is_empty()) {
+                    br.fn_origins = OriginTree {
+                        elems,
+                        ..Default::default()
+                    };
                 }
                 if vals.iter().all(|v| matches!(v, V::C(_))) {
                     let cs: Vec<CV> = vals

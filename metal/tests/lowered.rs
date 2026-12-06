@@ -218,3 +218,53 @@ fn gpu_trace_takes_tlc_actions() {
     let a = gpu_trace(&model, Target::Invariant(code_of(&model, "A")), MAX_RUN);
     assert_ne!(a.states[1], b.states[1]);
 }
+
+/// Under `INIT_ERROR` the search checks Init's level and stops with the VIEW's error, even
+/// where Init's states outgrow the table, whose growth would otherwise run the next level:
+/// ViewInitGrow's Next breaks Inv at depth 1, which TLC never reaches
+#[test]
+fn init_error_stops_after_inits_level_through_a_growth() {
+    let src = include_str!("fixtures/view_init_grow.rs");
+    let low = warpspec_lir::lower_model(src, "view_init_grow", Dialect::Msl).expect("lowers");
+    assert!(low.meta.view && low.meta.view_init_error);
+    let model = Model {
+        meta: low.meta,
+        msl: low.code,
+        defines: Vec::new(),
+        pipeline_cache: None,
+    };
+    // 2^18 slots at a load of 1e-4 grow past 26 states, so Init's 41 pause the step to grow
+    for (slots_log2, max, grow_load) in [(18, 20, 1e-4), (18, 18, 0.5)] {
+        let opts = Options {
+            max_slots_log2: max,
+            grow_load,
+            ..Options::fixed(slots_log2, 1024)
+        };
+        let out = bfs::run(&model, &opts).expect("the search runs");
+        // TLC stops inside Init with its 42 states generated and the 41 distinct on the queue
+        let cut = warpspec_lir::meta::InitCutoff {
+            generated: 42,
+            distinct: 41,
+        };
+        assert_eq!(
+            out.stop,
+            Some(warpspec_metal::Stop::init_view(cut)),
+            "2^{slots_log2} slots"
+        );
+        assert_eq!(
+            model.meta.init_totals(&out.stop.expect("a stop")),
+            Some(cut),
+            "2^{slots_log2} slots"
+        );
+        assert_eq!(
+            (out.totals.distinct, out.totals.depth),
+            // the step after the seed counts Init's level as depth 1, as TLC does
+            (41, 1),
+            "2^{slots_log2} slots"
+        );
+        assert_eq!(
+            model.meta.stop_message(&out.stop.expect("a stop")),
+            "checker error: error evaluating the cfg's VIEW on an initial state"
+        );
+    }
+}

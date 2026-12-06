@@ -526,6 +526,11 @@ const CONTINUE_CASES: &[Case] = &[
     // violations reported, before TLC stops on the error
     case(&["-continue", "cli/tests/specs/tlc/InitFaultOrder"], 75),
     case(&["-continue", "cli/tests/specs/tlc/InitPruned"], 75),
+    // from one state, the Assert Next raises first stops TLC before a later successor breaks
+    // the invariant or fails to evaluate it, and a successor queued before it still counts
+    case(&["-continue", "cli/tests/specs/tlc/LaterFalse"], 14),
+    case(&["-continue", "cli/tests/specs/tlc/LaterFatal"], 14),
+    case(&["-continue", "cli/tests/specs/tlc/TraceAfterFatal"], 14),
 ];
 
 /// `warpspec tlc` with TLC's command line `args`, on the CPU, sharing the tests' cache
@@ -694,6 +699,51 @@ fn tlc_and_check_exit_as_tlc_does() {
             }
         }
     });
+}
+
+/// Under the cfg's VIEW, `warpspec tlc` checks in one worker's queue order, as TLC's default of
+/// one worker does, whether `-workers 1` is given or not: TLC 2026.11.28 passes
+/// ViewSharedFrontier with 4 states generated and 3 distinct, reports ViewFrontierFail's Inv
+/// violated (exit 12) with its totals where it stopped, after x = 1's successor (1, 1), and
+/// stops on the error evaluating A on ViewInitRank's x = 0 (exit 75)
+#[test]
+fn a_view_checks_in_one_workers_order() {
+    let cases: [(&str, i32, &[&str]); 3] = [
+        (
+            "ViewSharedFrontier",
+            0,
+            &["4 states generated, 3 distinct states found"],
+        ),
+        (
+            "ViewFrontierFail",
+            12,
+            &[
+                "Error: Invariant Inv is violated.",
+                "3 states generated, 3 distinct states found, 1 states left on queue.",
+                "The depth of the complete state graph search is 2.",
+            ],
+        ),
+        (
+            "ViewInitRank",
+            75,
+            &["Evaluating invariant A failed on an initial state"],
+        ),
+    ];
+    for (name, exit, lines) in cases {
+        let spec = format!("cli/tests/specs/{name}");
+        for workers in [&[][..], &["-workers", "1"]] {
+            let out = tlc(&[workers, &[spec.as_str()]].concat());
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(exit), "{name} {workers:?}:\n{text}");
+            for line in lines {
+                assert!(text.contains(line), "{name} {workers:?}: {line}\n{text}");
+            }
+            assert!(
+                text.contains("with 1 worker on the CPU"),
+                "{name} {workers:?}:\n{text}"
+            );
+        }
+    }
 }
 
 /// TLC's jar, when it is at hand

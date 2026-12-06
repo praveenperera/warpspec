@@ -287,6 +287,8 @@ mod tests {
             inv_overflow: 1 << 29,
             liveness: None,
             symmetry: false,
+            view: false,
+            view_init_error: false,
             int_bits: 64,
             runtime: None,
             pruned: Default::default(),

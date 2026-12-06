@@ -18,6 +18,7 @@ use eyre::{Result, bail, eyre};
 use crate::Model;
 use crate::bfs::bytes_of;
 use crate::runtime::{ArchiveUse, Arg, Buffer, Gpu, Kernel};
+use warpspec_lir::meta::ViewMode;
 
 /// The error bits a walk fails with, the search's codes
 pub use crate::bfs::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
@@ -147,6 +148,10 @@ pub struct Simulator {
 impl Simulator {
     /// Compiles `model` with the simulation kernels
     pub fn new(model: &Model) -> Result<Self> {
+        model
+            .meta
+            .refuse_under_view(ViewMode::Simulate)
+            .map_err(|why| eyre!(why))?;
         let gpu = Gpu::new()?;
         let t = Instant::now();
         let lib = gpu.compile_cached(&model.sim_source(), model.pipeline_cache.as_ref())?;

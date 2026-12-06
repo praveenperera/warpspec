@@ -147,6 +147,7 @@ fn an_explicit_table_still_stops_when_full() {
 
 #[test]
 fn auto_flags_need_an_auto_sized_table() {
+    // --continue and --checkpoint take them, as they size their table the same way
     for extra in [&["--slots", "1024", "--auto-ram", "1M"][..], &["--compact", "1024", "--auto-start", "64"][..]] {
         let r = gen_cpu("lm_c6", extra);
         assert!(!r.ok, "{extra:?}");
@@ -155,20 +156,109 @@ fn auto_flags_need_an_auto_sized_table() {
 }
 
 #[test]
-fn a_checkpointed_run_keeps_a_fixed_table() {
-    // a checkpoint restores its visited set into a table of the size the run starts with
+fn a_checkpointed_run_grows_its_table() {
+    // a checkpoint holds fingerprints, so the table it restores into can be any size
     let dir = spill_dir("checkpoint").join("ck");
-    let r = gen_cpu("lm_c6", &["--checkpoint", dir.to_str().unwrap()]);
+    let r = gen_cpu("lm_c6", &["--checkpoint", dir.to_str().unwrap(), "--auto-start", "16", "--auto-ram", "1G"]);
     assert!(r.ok, "{}", r.stderr);
     assert_eq!(counts(&r.json), LM);
     let x = &r.json["extra"];
-    assert_eq!(x["slots"].as_u64(), Some(1 << 27), "{x}");
-    assert!(x["auto"].is_null(), "{x}");
-    assert_eq!(grows(&r.stderr), 0, "{}", r.stderr);
+    let n = x["auto"]["grows"].as_u64().unwrap();
+    assert!(n >= 10, "{x}");
+    assert_eq!(grows(&r.stderr) as u64, n, "{}", r.stderr);
+    assert_eq!(r.json["checkpoint"]["mode"], "plain", "{}", r.json);
+}
 
-    let bad = gen_cpu("lm_c6", &["--checkpoint", dir.to_str().unwrap(), "--auto-ram", "1M"]);
-    assert!(!bad.ok);
-    assert!(bad.stderr.contains("keep a fixed table"), "{}", bad.stderr);
+/// What `--continue` reports that every sizing of its table must agree on: the counts, the
+/// status and each kind of failure with its count, depth and trace. Where the search first met
+/// a failure in its level is left out: the spill tier, and a state that waited for room in the
+/// table, know no place, so `same_places` checks it apart. So are TLC's totals where its
+/// -continue stops and where each failure sits against that stop, which a spilled search does
+/// not give, and `stops` checks apart
+fn continued(v: &Value) -> Value {
+    let mut violations = v["violations"].clone();
+    for f in violations.as_array_mut().into_iter().flatten() {
+        if let Some(o) = f.as_object_mut() {
+            o.remove("first");
+            o.remove("stopped_bfs");
+            o.remove("tlc_cutoff");
+        }
+    }
+    serde_json::json!({"counts": [v["distinct"], v["generated_all"], v["depth"]], "status": v["status"], "violations": violations})
+}
+
+/// TLC's totals where its -continue stops, for each kind of failure, with where the kind sits
+/// against that stop; nulls where the search gave neither
+fn stops(v: &Value) -> Vec<Value> {
+    v["violations"].as_array().into_iter().flatten().map(|f| serde_json::json!([f["stopped_bfs"], f["tlc_cutoff"]])).collect()
+}
+
+/// Whether the search gave no stop: no totals and no kind placed against them
+fn no_stop(stop: &Value) -> bool {
+    stop[0].is_null() && stop[1].is_null()
+}
+
+/// Each place `got` gives where the search first met a failure is the one `want`, a run on a
+/// fixed table that knows every place, gives
+fn same_places(got: &Value, want: &Value, what: &str) {
+    let firsts = |v: &Value| -> Vec<Value> { v["violations"].as_array().into_iter().flatten().map(|f| f["first"].clone()).collect() };
+    let want = firsts(want);
+    assert!(want.iter().all(Value::is_array), "{what}: the fixed table knows every place: {want:?}");
+    for (g, w) in firsts(got).iter().zip(&want) {
+        assert!(g.is_null() || g == w, "{what}: first met at {g}, the fixed table at {w}");
+    }
+}
+
+#[test]
+fn continue_grows_and_spills_its_table_and_keeps_every_failure() {
+    // TLC -continue on TraceTwoInv: 7 generated, 3 distinct, depth 2, A and B violated once
+    // each; the other models' fixed-table runs match TLC in continue_check.rs and the CLI tests
+    let models = ["trace_twoinv", "continue_all", "trace_deadlock", "trace_pruned", "trace_pruned_init", "trace_hanoi", "trace_missionaries", "trace_invdepths"];
+    for model in models {
+        let fixed = gen_cpu(model, &["--continue", "--slots", "1048576"]);
+        assert!(fixed.json.is_object(), "{model}: {}", fixed.stderr);
+        let want = continued(&fixed.json);
+        if model == "trace_twoinv" {
+            assert_eq!(want["counts"], serde_json::json!([3, 7, 2]), "{want}");
+            let names: Vec<&Value> = want["violations"].as_array().unwrap().iter().map(|f| &f["name"]).collect();
+            assert_eq!(names, [&serde_json::json!("A"), &serde_json::json!("B")], "{want}");
+        }
+        // a deadlock stops TLC's -continue, so the fixed table says where
+        if model == "trace_deadlock" {
+            assert!(stops(&fixed.json).iter().any(|s| s[0].is_object() && s[1] == "stop"), "{}", fixed.json);
+        }
+        let grown = gen_cpu(model, &["--continue", "--auto-start", "16"]);
+        assert_eq!(continued(&grown.json), want, "{model} grown: {}", grown.stderr);
+        assert_eq!(stops(&grown.json), stops(&fixed.json), "{model} grown");
+        same_places(&grown.json, &fixed.json, &format!("{model} grown"));
+        assert_eq!(grown.ok, fixed.ok, "{model}");
+        let mut spilled = 0;
+        // from no budget at all, which spills before Init, up to a few tables
+        for ram in ["0", "256", "1K", "4K"] {
+            let dir = spill_dir(&format!("continue-{model}-{ram}"));
+            let r = gen_cpu(model, &["--continue", "--auto-start", "16", "--auto-ram", ram, "--auto-spill-dir", dir.to_str().unwrap()]);
+            assert_eq!(continued(&r.json), want, "{model} {ram}: {}", r.stderr);
+            same_places(&r.json, &fixed.json, &format!("{model} {ram}"));
+            assert_eq!(r.ok, fixed.ok, "{model} {ram}");
+            let spill = r.json["extra"]["auto"]["spilled"] == true;
+            if spill {
+                assert!(stops(&r.json).iter().all(no_stop), "{model} {ram}: {}", r.json);
+            } else {
+                assert_eq!(stops(&r.json), stops(&fixed.json), "{model} {ram}");
+            }
+            spilled += usize::from(spill);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{model} {ram}: files left in {}", dir.display());
+        }
+        assert!(spilled > 0, "{model} never spilled");
+    }
+
+    // a search too big for its budget spills and still finds every state
+    let dir = spill_dir("continue-lm-2M");
+    let r = gen_cpu("lm_c6", &["--continue", "--auto-start", "1024", "--auto-ram", "2M", "--auto-spill-dir", dir.to_str().unwrap()]);
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(counts(&r.json), LM);
+    assert_eq!(r.json["status"], "ok");
+    assert_eq!(r.json["extra"]["auto"]["spilled"], true, "{}", r.json);
 }
 
 #[test]
