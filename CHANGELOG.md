@@ -4,6 +4,7 @@
 
 ### Backends and performance
 
+- The CPU search without `--slots` keeps its frontier packed, each state XORed with the one before it and stored as its nonzero bytes in blocks of 1,024, so a large model's levels take about a tenth of the memory and the search goes much further before it spills.
 - NVIDIA GPUs check liveness `PROPERTIES` and initial-state and `[][A]_v` properties with the default direct PTX kernels. Some models, such as one with a `SYMMETRY` or kernels NVRTC builds, still go to the CPU, with a note.
 - Metal and CUDA check the states a `CONSTRAINT` or `ACTION_CONSTRAINT` prunes, as TLC does, instead of falling back to the CPU, and CUDA traces violations on the GPU, as Metal does.
 - `--simulate` on NVIDIA GPUs no longer needs NVRTC, and `--no-deadlock` runs on the GPU instead of the CPU.
