@@ -289,6 +289,7 @@ mod tests {
             symmetry: false,
             view: false,
             view_init_error: false,
+            inv_one_code: false,
             int_bits: 64,
             runtime: None,
             pruned: Default::default(),

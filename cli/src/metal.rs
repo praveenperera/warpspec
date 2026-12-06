@@ -995,8 +995,8 @@ fn trace(
     failure: &Failure,
     limit: u64,
     rs: &Path,
-) -> Result<gpu_trace::Traced, String> {
-    let traced = gpu_trace::ready(layout).and_then(|layout| {
+) -> Result<gpu_trace::Traced, NoTrace> {
+    gpu_trace::ready(layout).and_then(|layout| {
         let mut tracer = Tracer::new(model).map_err(gpu_trace::kernels)?;
         gpu_trace::search(
             &mut tracer,
@@ -1006,8 +1006,7 @@ fn trace(
             (limit, model.meta.view),
             rs,
         )
-    });
-    traced.map_err(|e| e.note())
+    })
 }
 
 /// The liveness pass's counterexample to `property`, decoded on the GPU with each step's
@@ -1337,28 +1336,42 @@ pub fn stage(
     }
     if let Some(f) = failed {
         let start = std::time::Instant::now();
-        // the trace is extra: Metal's verdict stands without it, as the CPU runner's does
-        match trace(
+        // the trace is extra: Metal's verdict stands without it, as the CPU runner's does,
+        // but for a failed invariant TLC may meet another failure before, which only a search
+        // in TLC's order settles
+        let traced = trace(
             &model,
             &layout,
             &f,
             opts.trace_limit.unwrap_or(DEFAULT_LIMIT),
             rs,
-        ) {
+        );
+        report.timings.run_s += start.elapsed().as_secs_f64();
+        match traced {
             Ok(t) => {
                 t.settle(&mut verdict);
                 let r = t.rendered;
                 report.trace = r.json.get("trace").cloned();
                 report.trace_text = Some(r.text.trim_end().to_string());
             }
-            // only the trace tells which failed invariant TLC meets first, and so the verdict
-            // and its exit code
-            Err(note) => match gpu_trace::unsettled(&verdict, &note) {
-                Some(stop) => verdict = stop.into(),
-                None => note_to(report, opts, note),
-            },
+            // the trace search passed its limit or could not run, so the CPU runner's search,
+            // which settles the failure past any trace limit, does, as CUDA's check does
+            Err(NoTrace::Final(why) | NoTrace::Gpu(why))
+                if gpu_trace::first_failure_unsettled(&model.meta, &verdict) =>
+            {
+                note_to(report, opts, gpu_trace::settled_on_cpu(&why));
+                describe(report, opts, &Backend::Cpu);
+                return Ok(Stage::Trace(crate::cuda::Found {
+                    gpu: crate::eligibility::Gpu::Metal,
+                    level: vec![verdict.clone()],
+                    verdict,
+                    replay: None,
+                    view: model.meta.view,
+                    level_overflow: report.level_overflow,
+                }));
+            }
+            Err(e) => note_to(report, opts, e.note()),
         }
-        report.timings.run_s += start.elapsed().as_secs_f64();
     }
     if let (Verdict::PropertyViolated { property, .. }, Some(at)) = (&verdict, &ran.violated)
         && !opts.no_trace
@@ -1832,7 +1845,7 @@ mod tests {
         assert_eq!(
             // the trace ends at a kept state, so it reads no generated Rust
             trace(&model, &layout, &inv, 1000, Path::new("unused.rs")).err(),
-            Some(gpu_trace::unreached_under_view())
+            Some(NoTrace::Final(gpu_trace::unreached_under_view()))
         );
     }
 

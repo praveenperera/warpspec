@@ -251,6 +251,10 @@ pub struct SpecMeta {
     /// The flags `invariants_hold` sets for an error or an overflow while evaluating one
     pub inv_eval_error: u32,
     pub inv_overflow: u32,
+    /// Whether `invariants_hold` fails with one code only: one invariant, whose evaluation
+    /// raises no error and gives no value outside the encoding. The lowest code a level
+    /// reports is then the first failure TLC meets, wherever no pruned state is checked too
+    pub inv_one_code: bool,
     /// The state variables, as `decode_var` numbers them
     pub var_names: &'static [&'static str],
     /// The TLC action of each slot
@@ -1031,6 +1035,13 @@ pub(crate) fn exploring_again<P: Spec, T>(threads: usize, f: impl FnOnce(usize) 
     r
 }
 
+/// Whether a stop on a failed invariant must explore again for the first failure TLC meets:
+/// a level reports the lowest code it saw, which is TLC's first only where the model fails
+/// with one code and no pruned state is checked
+pub(crate) fn settles_first_failure<P: Spec>(checks: trace::PrunedChecks) -> bool {
+    !P::meta().inv_one_code || (checks == trace::PrunedChecks::Checked && P::meta().pruned_checks)
+}
+
 /// `res` with a counterexample trace attached when the run stopped on the spec
 pub(crate) fn traced<P: Spec>(
     res: Result<Value>,
@@ -1050,9 +1061,17 @@ pub(crate) fn traced<P: Spec>(
     // stops at the first state in its order that fails any invariant, which decides the
     // invariant, how TLC reports it and its exit code
     // a failure Init's ordered walk found is already TLC's first ([`check_init`])
+    let mut settled_path = None;
     if stop.init_item.is_none() && matches!(stop.cause, Cause::Invariant { .. }) {
-        match exploring_again::<P, _>(threads, |threads| trace::first_inv_event::<P>(checks, threads))? {
-            Some(first) => {
+        let settled = if settles_first_failure::<P>(checks) {
+            // the path to the failure is kept as it is settled, so no third search finds it
+            let limit = (!t.no_trace).then_some(t.trace_limit);
+            exploring_again::<P, _>(threads, |threads| trace::first_inv_event::<P>(checks, threads, limit))?
+        } else {
+            None
+        };
+        match settled {
+            Some(trace::Settled { first, path }) => {
                 let code = first.code();
                 stop.cause = Cause::Invariant { code, failure: InvFailure::parse::<P>(code)? };
                 (stop.raised_on, stop.pruned_state) = match first {
@@ -1062,9 +1081,11 @@ pub(crate) fn traced<P: Spec>(
                         (RaisedOn::Pruned, exploring_again::<P, _>(threads, |_| trace::pruned_state_tla::<P>(&parent, code, level)))
                     }
                 };
+                settled_path = path;
             }
-            // the search found a failure the search in TLC's order never meets, as where
-            // several workers keep other states of a VIEW: its own stands
+            // one failure code, on a kept successor: the search's own is TLC's first; or the
+            // search found a failure the search in TLC's order never meets, as where several
+            // workers keep other states of a VIEW: its own stands
             None if stop.raised_on == RaisedOn::Unknown => stop.raised_on = RaisedOn::Kept,
             None => {}
         }
@@ -1074,7 +1095,9 @@ pub(crate) fn traced<P: Spec>(
         _ => None,
     };
     if !t.no_trace {
-        let found = if let Some(item) = stop.init_item
+        let found = if let Some(path) = settled_path {
+            path
+        } else if let Some(item) = stop.init_item
             && matches!(stop.cause, Cause::Invariant { .. })
         {
             if t.trace_limit == 0 {
@@ -1276,6 +1299,7 @@ macro_rules! models {
                         invariant_names: $name::INVARIANT_NAMES,
                         inv_eval_error: $name::INV_EVAL_ERROR,
                         inv_overflow: $name::INV_OVERFLOW,
+                        inv_one_code: $name::INV_ONE_CODE,
                         var_names: $name::VAR_NAMES,
                         slot_names: $name::SLOT_NAMES,
                         pruned_property: $name::PRUNED_PROPERTY,

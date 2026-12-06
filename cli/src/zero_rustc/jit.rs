@@ -565,7 +565,10 @@ fn install_ready(ready: Ready) -> Result<()> {
     let code = ModelCode::Generated(src.as_bytes());
     // SAFETY: the table, its names and the code it points at are leaked, so they live as long
     // as the process, and the callbacks below keep the ABI's contract
-    let extra = model_abi::Extra { init_error };
+    let extra = model_abi::Extra {
+        init_error,
+        inv_one_code: image_meta.inv_one_code,
+    };
     unsafe { model_abi::install_with(vt, None, code, extra) }
 }
 

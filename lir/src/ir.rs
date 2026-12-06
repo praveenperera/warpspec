@@ -867,6 +867,10 @@ pub struct Meta {
     /// states (those before it) are checked
     #[serde(default)]
     pub view_init_error: bool,
+    /// Whether `invariants_hold` fails with one code only (the generated model's
+    /// `INV_ONE_CODE`), so the lowest code a level reports is the first TLC meets
+    #[serde(default)]
+    pub inv_one_code: bool,
     /// Whether the model checks states CONSTRAINT or ACTION_CONSTRAINT prunes, as TLC does
     /// (a `pruned_<k>` function or a nonempty `INIT_PRUNED`). [`crate::lower`] leaves those
     /// checks out, so [`crate::lower_model`] refuses such a model

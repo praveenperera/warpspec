@@ -826,15 +826,16 @@ fn search(
             report.trace_text = Some(r.text.trim_end().to_string());
             Stage::Done(verdict)
         }
-        Err(NoTrace::Final(note)) => match gpu_trace::unsettled(&verdict, &note) {
-            // only the trace tells which failed invariant TLC meets first, and so the verdict
-            // and its exit code
-            Some(stop) => Stage::Done(stop.into()),
-            None => {
-                note_to(report, opts, note);
-                Stage::Done(verdict)
-            }
-        },
+        // only a search in TLC's order tells which failed invariant TLC meets first, and so
+        // the verdict and its exit code, which the CPU runner's settles past any trace limit
+        Err(NoTrace::Final(note)) if gpu_trace::first_failure_unsettled(&model.meta, &verdict) => {
+            note_to(report, opts, gpu_trace::settled_on_cpu(&note));
+            to_cpu_trace(verdict)
+        }
+        Err(NoTrace::Final(note)) => {
+            note_to(report, opts, note);
+            Stage::Done(verdict)
+        }
         Err(NoTrace::Gpu(why)) => {
             note_to(
                 report,

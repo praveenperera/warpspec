@@ -96,6 +96,8 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         // a generator that predates VIEW support writes neither flag, and lowers no VIEW model
         view: m.consts.contains_key("VIEW") && m.int_const("VIEW")? != 0,
         view_init_error: m.consts.contains_key("INIT_ERROR") && m.int_const("INIT_ERROR")? != 0,
+        // a generator that predates it writes none, and its models settle every failure
+        inv_one_code: m.consts.contains_key("INV_ONE_CODE") && m.int_const("INV_ONE_CODE")? != 0,
         pruned_checks: m.pruned_checks,
         pruned_lowered: keep_pruned,
         init_pruned: m.init_pruned.clone(),

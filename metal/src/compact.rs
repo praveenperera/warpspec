@@ -665,6 +665,7 @@ mod tests {
                 symmetry: false,
                 view: false,
                 view_init_error: false,
+                inv_one_code: false,
                 int_bits: 64,
             },
             msl: GOLDEN_EWD998.to_string(),

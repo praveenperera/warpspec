@@ -104,14 +104,22 @@ pub fn failure(meta: &ModelMeta, verdict: &Verdict, stop: &KernelStop) -> Option
 
 /// Whether the GPU traces a search's `verdict` even under `--no-trace`, as only its trace
 /// settles it: an overflow computing a successor, whose action, site and fault pick what a
-/// wider layout moves and TLC's exit code, and any failed invariant, as the kernels report a
-/// level's lowest invariant code while TLC stops at the first state in its order that fails
-/// any invariant, kept or pruned, which also decides TLC's exit code for an evaluation error
-pub fn settled_by_trace(_meta: &ModelMeta, verdict: &Verdict) -> bool {
+/// wider layout moves and TLC's exit code, and a failed invariant TLC may meet another
+/// failure before ([`first_failure_unsettled`])
+pub fn settled_by_trace(meta: &ModelMeta, verdict: &Verdict) -> bool {
     matches!(
         verdict,
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { .. }))
-    ) || invariant_failure(verdict)
+    ) || first_failure_unsettled(meta, verdict)
+}
+
+/// Whether the failed invariant `verdict` may not be the first failure TLC meets: the kernels
+/// report a level's lowest invariant code, while TLC stops at the first state in its order
+/// that fails any invariant, kept or pruned, which also decides TLC's exit code for an
+/// evaluation error. The lowest is that first one where the model fails with one code only
+/// and checks no pruned state
+pub fn first_failure_unsettled(meta: &ModelMeta, verdict: &Verdict) -> bool {
+    invariant_failure(verdict) && (!meta.inv_one_code || meta.pruned.codes().is_some())
 }
 
 /// Whether `verdict` is a failed invariant, which a trace settles in TLC's order
@@ -128,19 +136,12 @@ pub fn invariant_failure(verdict: &Verdict) -> bool {
     )
 }
 
-/// The check's stop for a failed invariant `verdict` whose trace could not settle which
-/// failure TLC meets first, with the `note` that says why; None for any other verdict, which
-/// stands without its trace
-pub fn unsettled(verdict: &Verdict, note: &str) -> Option<crate::outcome::Stop> {
-    invariant_failure(verdict).then(|| {
-        crate::outcome::Stop::new(
-            crate::outcome::StopKind::Runner,
-            format!(
-                "cannot determine which invariant failure TLC meets first, which decides the verdict and its exit code ({note})"
-            ),
-        )
-        .with_hint("raise --trace-limit or rerun with --cpu")
-    })
+/// The note for a failed invariant whose GPU trace search, which `why` says stopped, could not
+/// settle which failure TLC meets first, so the CPU runner's search in TLC's order does
+pub fn settled_on_cpu(why: &str) -> String {
+    format!(
+        "the GPU trace search could not settle which failed invariant TLC meets first ({why}); the CPU runner settles it"
+    )
 }
 
 /// A counterexample the GPU's trace search found: rendered, where its path ends, and the
@@ -581,6 +582,33 @@ mod tests {
             cpu_fault(&dir.join("trace_overflow.rs"), &[2]),
             Some(warpspec_trace::FAULT_EVAL)
         );
+    }
+
+    /// The kernels' lowest failed invariant code is TLC's first failure only where the model
+    /// fails one way and checks no pruned state, so only there the GPU skips the settling
+    /// trace; an overflow in Next always needs its trace
+    #[test]
+    fn only_a_one_code_model_skips_the_settling_trace() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../model/gen");
+        let text = std::fs::read_to_string(dir.join("trace_familycut.rs")).expect("read the model");
+        let m = warpspec_lir::lower(&text).expect("lowers");
+        let mut meta = ModelMeta::new("familycut", &m, None);
+        let violated = Verdict::Violated {
+            property: "Inv".into(),
+        };
+        let deadlock = Verdict::Deadlock;
+        meta.inv_one_code = true;
+        meta.pruned = warpspec_lir::meta::Pruned::None;
+        assert!(!settled_by_trace(&meta, &violated));
+        assert!(!settled_by_trace(&meta, &deadlock));
+        meta.pruned = warpspec_lir::meta::Pruned::Skipped;
+        assert!(!settled_by_trace(&meta, &violated));
+        meta.pruned = warpspec_lir::meta::Pruned::Checked(Default::default());
+        assert!(settled_by_trace(&meta, &violated));
+        meta.pruned = warpspec_lir::meta::Pruned::None;
+        meta.inv_one_code = false;
+        assert!(settled_by_trace(&meta, &violated));
+        assert!(!settled_by_trace(&meta, &deadlock));
     }
 
     #[test]

@@ -632,6 +632,9 @@ pub struct Extra {
     /// states before it are checked (the generated model's `INIT_ERROR`), as the runner then
     /// does too; only a model with `has_view` sets it
     pub init_error: bool,
+    /// Whether `invariants_hold` fails with one code only (the generated model's
+    /// `INV_ONE_CODE`); false for a library, whose every invariant failure is settled
+    pub inv_one_code: bool,
 }
 
 /// `install`, for a model with `extra` besides its table
@@ -857,6 +860,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         invariant_names,
         inv_eval_error: INV_EVAL_ERROR,
         inv_overflow: INV_OVERFLOW,
+        inv_one_code: extra.inv_one_code,
         var_names,
         slot_names,
         // a library without the pruned table reports no pruned state's failure

@@ -1212,7 +1212,19 @@ pub const PRUNED_PROPERTY: u32 = 1 << 28;
 /// its capacity, so no check can run on it: an encoding overflow
 pub const PRUNED_TRUNCATED: u32 = 1 << 27;
 
-/// The cfg's INVARIANTs in order: 0 when every one holds, else the 1-based index into
+"#,
+    );
+    // the search reports a level's lowest code, which is the first state TLC meets that
+    // fails only where every failing state fails with the same one
+    let one_code =
+        matches!(inv.each.as_slice(), [i] if i.errors.is_empty() && i.overflows.is_empty());
+    writeln!(
+        o,
+        "/// Whether `invariants_hold` fails with one code only: one invariant, whose evaluation\n/// raises no error and gives no value outside the encoding\npub const INV_ONE_CODE: bool = {one_code};\n"
+    )
+    .unwrap();
+    o.push_str(
+        r#"/// The cfg's INVARIANTs in order: 0 when every one holds, else the 1-based index into
 /// `INVARIANT_NAMES` of the first that fails, with `INV_OVERFLOW` or `INV_EVAL_ERROR` set
 /// when a check its evaluation raised failed
 #[inline(always)]
