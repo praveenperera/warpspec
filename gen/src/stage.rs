@@ -1327,6 +1327,9 @@ pub enum Bind<'a> {
     Lazy(&'a Ast, Env<'a>),
     /// an operator: parameters, their arities (None for a LAMBDA), body and scope
     Op(&'a [String], Option<&'a [usize]>, &'a Ast, Env<'a>),
+    /// `@` of an EXCEPT update whose key earlier updates may equal: the guarded values it
+    /// may take, each evaluated only where `@` is, as TLC keeps the overwritten value lazy
+    AtBranches(Vec<(V, ExceptVal<'a>)>),
 }
 
 pub struct Frame<'a> {
@@ -1348,7 +1351,7 @@ pub type Env<'a> = Option<Rc<Frame<'a>>>;
 /// it in, never the expression (a call, a name, `@`) that led there, whose names mean
 /// something else in that scope
 #[derive(Clone, Copy)]
-struct Cons<'a> {
+pub(crate) struct Cons<'a> {
     node: &'a Ast,
     bounds: &'a [Bound],
     body: &'a Ast,
@@ -1510,7 +1513,7 @@ impl ExceptDom {
 /// A value kept for an update in `Gen::apply_except`: either already evaluated, a lazy
 /// constructor whose domain sets were evaluated once in TLC order, or guarded branches
 #[derive(Clone)]
-enum ExceptVal<'a> {
+pub(crate) enum ExceptVal<'a> {
     Val(V),
     /// Constructor `cons` in its own scope `env`, its bounds' sets `sets`
     LazyCons {
@@ -12628,6 +12631,8 @@ impl<'a> Gen<'a> {
                     Ok(v)
                 }
                 Bind::Op(..) => Err(format!("operator {n} used as a value")),
+                // only `@` binds it, which no name reads
+                Bind::AtBranches(_) => Err(format!("{n} is no name")),
             };
         }
         if self.vars.iter().any(|v| v == n) {
@@ -12842,7 +12847,7 @@ impl<'a> Gen<'a> {
             if let Ast::Ident(n) | Ast::Apply(n, _) = a {
                 let body: Option<&'a Ast> = match lookup(env, n) {
                     Some(Bind::Lazy(b, _)) | Some(Bind::Op(_, _, b, _)) => Some(*b),
-                    Some(Bind::Val(_)) => None,
+                    Some(Bind::Val(_) | Bind::AtBranches(_)) => None,
                     None => g
                         .defs
                         .get(g.subst.get(n.as_str()).map(|s| s.as_str()).unwrap_or(n))
@@ -16971,6 +16976,13 @@ impl<'a> Gen<'a> {
                 Ok(v.clone())
             }
             Some(Bind::Lazy(ast, lenv)) => self.ev(cx, lenv, ast),
+            Some(Bind::AtBranches(bs)) => {
+                let v = self.apply_except_val(cx, ExceptVal::Branches(bs.clone()), &[])?;
+                cx.read_of = None;
+                cx.lazy_dom = cx.at_lazy.clone();
+                cx.fn_origins = cx.at_origins.clone();
+                Ok(v)
+            }
             _ => Err("@ outside EXCEPT".into()),
         }
     }
@@ -17902,6 +17914,15 @@ impl<'a> Gen<'a> {
         args: &'a [Ast],
         then: Then<'_, 'a>,
     ) -> R<V> {
+        // `@` over updates that may overwrite it applies each guarded value at the key alone
+        if let Ast::At = f
+            && let Some(Bind::AtBranches(bs)) = lookup(fenv, "@")
+        {
+            let mut more = Vec::with_capacity(then.len() + 1);
+            more.push((env.clone(), args));
+            more.extend_from_slice(then);
+            return self.apply_except_val(cx, ExceptVal::Branches(bs.clone()), &more);
+        }
         let Some((lenv, lazy, hops, global_ids)) = self.lazy_fn(cx, fenv, f, 0)? else {
             let fv = self.ev(cx, fenv, f)?;
             let fv_orig = std::mem::take(&mut cx.fn_origins);
@@ -18225,15 +18246,9 @@ impl<'a> Gen<'a> {
                     ExceptVal::LazyCons { env: le, cons, .. } => {
                         bind(xenv, "@", Bind::Lazy(cons.node, le.clone()))
                     }
-                    ExceptVal::Branches(_) => {
-                        let Some(v) = self.reached_with(cx, &kept, true, |cx| {
-                            self.apply_except_val(cx, old.clone(), &[])
-                        })?
-                        else {
-                            continue;
-                        };
-                        bind(xenv, "@", Bind::Val(v))
-                    }
+                    // forced only where the update evaluates `@`: an update that replaces
+                    // the value without reading it never evaluates the overwritten one
+                    ExceptVal::Branches(bs) => bind(xenv, "@", Bind::AtBranches(bs.clone())),
                 };
                 self.ev_except_val(cx, &with_at, &kept, rhs, keep_lazy)?
             };

@@ -998,3 +998,141 @@ fn sorting_a_literal_normalizes_the_functions_it_compares() {
         },
     );
 }
+
+/// TLC keeps an EXCEPT update's value lazy, so an update whose key a later one overwrites is
+/// never evaluated where the later one does not read `@`, and where it reads `@[k]` only at
+/// key k. TLC 2026.11.28 passes each (2 distinct, 3 generated, depth 2). The generator once
+/// built the overwritten value whole to bind `@` when a runtime key might match an earlier
+/// update, raising its division by zero (exit 76)
+#[test]
+fn an_overwritten_except_value_is_evaluated_only_where_at_reads_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let holds = Tlc::Holds((2, 3, 2));
+    let base = r"[[i \in {1, 2} |-> [j \in {1, 2} |-> i]] EXCEPT ![v] = ";
+    let cases = [
+        (
+            "NestedExceptDiscarded",
+            r"[j \in {1, 2} |-> IF j = v THEN 4 ELSE 1 \div 0], ![v] = [j \in {1, 2} |-> 5]][v][v] = 5",
+        ),
+        (
+            "NestedExceptAtOneKey",
+            r"[j \in {1, 2} |-> IF j = 1 THEN 4 ELSE 1 \div 0], ![v] = [j \in {1, 2} |-> @[1] + 1]][v][v] = 5",
+        ),
+        (
+            "NestedExceptAtEachKey",
+            r"[j \in {1, 2} |-> j + 1], ![v] = [j \in {1, 2} |-> @[j] * 10]][v][2] = 30",
+        ),
+        (
+            "NestedExceptAtWhole",
+            r"[j \in {1, 2} |-> j * 3], ![v] = IF v > 0 THEN @ ELSE 0][v][2] = 6",
+        ),
+        (
+            "NestedExceptAtInnerExcept",
+            r"[j \in {1, 2} |-> j + 1], ![v] = [@ EXCEPT ![1] = @ + 100]][v][1] = 102",
+        ),
+    ];
+    let invs: Vec<(&str, String)> = cases
+        .iter()
+        .map(|(name, rest)| (*name, format!("{base}{rest}")))
+        .collect();
+    let steps: Vec<Step<'_>> = invs
+        .iter()
+        .map(|(name, inv)| Step::new(name, inv, holds))
+        .collect();
+    steps_follow_tlc(dir.path(), &steps);
+}
+
+/// An overwritten EXCEPT value that writes a register runs only where a later update reads
+/// it through `@`. TLC 2026.11.28: `NestedExceptRegisterTrace` violates `v # 2` at `v = 1, 2`
+/// (the overwritten `TLCSet` never runs, so `TLCGet(0)` stays 0), `NestedExceptRegister
+/// Discarded` passes `v \in 1..2` (2 distinct, 2 generated, depth 2), and
+/// `NestedExceptRegisterAtKey`, whose later update reads `@[2]`, violates `v # 4` at
+/// `v = 1, 4`. The generator once ran the overwritten `TLCSet` at every key, stepping to
+/// `v = 4` in the first two. Compact and spill refuse `TLCSet`
+#[test]
+fn an_overwritten_except_value_writes_no_register() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let spec = |name: &str, later: &str, inv: &str| {
+        format!(
+            r"---- MODULE {name} ----
+EXTENDS Integers, TLC
+VARIABLE v
+ASSUME TLCSet(0, 0)
+Init == v = 1
+Next ==
+  /\ v = 1
+  /\ [[i \in {{1, 2}} |-> [j \in {{1, 2}} |-> i]]
+      EXCEPT ![v] = [j \in {{1, 2}} |-> IF TLCSet(0, j) THEN 4 ELSE 4],
+             ![v] = {later}][v][v] \in {{4, 5}}
+  /\ v' = TLCGet(0) + 2
+Inv == {inv}
+====
+"
+        )
+    };
+    /// What TLC answers: a violation with the values of `v` along its trace, or no error with
+    /// the distinct, generated and depth counts
+    enum Want {
+        Violates([i64; 2]),
+        Holds((u64, u64, u64)),
+    }
+    // the spec's name, its later update and invariant, and TLC's answer
+    let cases = [
+        (
+            "NestedExceptRegisterTrace",
+            r"[j \in {1, 2} |-> 5]",
+            "v # 2",
+            Want::Violates([1, 2]),
+        ),
+        (
+            "NestedExceptRegisterDiscarded",
+            r"[j \in {1, 2} |-> 5]",
+            r"v \in 1..2",
+            Want::Holds((2, 2, 2)),
+        ),
+        (
+            "NestedExceptRegisterAtKey",
+            r"[j \in {1, 2} |-> @[2]]",
+            "v # 4",
+            Want::Violates([1, 4]),
+        ),
+    ];
+    for (name, later, inv, want) in cases {
+        let (spec, conf) = write_spec(dir.path(), name, &spec(name, later, inv), cfg);
+        for backend in BACKENDS {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            let at = format!("{name} {backend}");
+            match want {
+                Want::Violates(trace) => {
+                    assert_eq!(out.status.code(), Some(12), "{at}: {v}");
+                    assert_eq!(v["result"], "violation", "{at}: {v}");
+                    assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+                    let vs: Vec<i64> = v["trace"]
+                        .as_array()
+                        .expect("a trace")
+                        .iter()
+                        .map(|s| s["vars"]["v"].as_i64().expect("v"))
+                        .collect();
+                    assert_eq!(vs, trace, "{at}: {v}");
+                }
+                Want::Holds(want) => {
+                    assert_eq!(out.status.code(), Some(0), "{at}: {v}");
+                    assert_eq!(v["result"], "ok", "{at}: {v}");
+                    assert_eq!(counts(&v), want, "{at}: {v}");
+                }
+            }
+        }
+    }
+}
