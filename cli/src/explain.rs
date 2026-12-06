@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 
 use crate::generator::{After, AfterCheck, EvalFailure};
 use crate::outcome::{
-    EvalError, Failure, IntError, OverflowAt, OverflowSite, PrunedCause, Raised, Stop, Verdict,
+    EvalError, Failure, IntError, OverflowAt, OverflowSite, PrunedCause, Raised, Stop, StopKind,
+    Verdict,
 };
 use crate::report::{Draft, describe};
 
@@ -64,6 +65,29 @@ fn pruned_cause(found: &Value) -> Option<PrunedCause> {
     }
 }
 
+/// The stop of a check whose error evaluating invariant `name` on a pruned successor cannot
+/// be classified, for `why`: TLC's exit code depends on the exception it raises, so the check
+/// never guesses one
+fn unclassified(name: &str, why: &str) -> Stop {
+    Stop::new(
+        StopKind::Generation,
+        format!(
+            "cannot tell which error TLC raises evaluating invariant {name} on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which decides TLC's exit code: {why}"
+        ),
+    )
+}
+
+/// TLC's exception class for the error the generator's staging `found` evaluating invariant
+/// `name` on a pruned successor, or the stop saying why there is none
+fn classified(name: &str, found: &Value) -> Result<PrunedCause, Stop> {
+    pruned_cause(found).ok_or_else(|| {
+        let why = found["refused"]
+            .as_str()
+            .unwrap_or("the generator finds no error there");
+        unclassified(name, why)
+    })
+}
+
 /// Rewrites `verdict` (and its trace heading in `draft`) when `--tlc-ints` sees TLC's integer
 /// overflow, and classifies pruned-successor invariant evaluation errors (`Assert` -> exit 14,
 /// module `EvalException` -> exit 255, core error -> exit 75) so BFS and `--continue` match
@@ -81,23 +105,16 @@ pub fn apply(
             };
             let Some((tla, level, _)) = state_and_level(f.trace.as_ref(), f.pruned_state.as_ref())
             else {
-                continue;
+                return Err(unclassified(name, "the run names no pruned state"));
             };
             let request =
                 json!({ "state": tla, "level": level, "site": "invariant", "invariant": name });
             let explained = match evaluate(run, &request) {
                 Ok(v) => v,
                 Err(EvalFailure::Generator(stop)) => return Err(stop),
-                Err(EvalFailure::Failed(e)) => {
-                    draft.notes.push(format!(
-                        "could not classify the pruned-successor invariant error in {name}: {e}"
-                    ));
-                    continue;
-                }
+                Err(EvalFailure::Failed(e)) => return Err(unclassified(name, &e)),
             };
-            if let Some(c) = pruned_cause(&explained) {
-                *cause = c;
-            }
+            *cause = classified(name, &explained)?;
         }
         return Ok(());
     }
@@ -129,7 +146,12 @@ pub fn apply(
         .and_then(|r| r.get("pruned_state"))
         .filter(|p| p.is_object());
     let Some((tla, level, initial)) = state_and_level(draft.trace.as_ref(), pruned_state) else {
-        return Ok(());
+        return match site {
+            Site::Invariant { name, pruned: true } => {
+                Err(unclassified(&name, "the run names no pruned state"))
+            }
+            _ => Ok(()),
+        };
     };
     let request = match &site {
         Site::Next { .. } => json!({ "state": tla, "level": level, "site": "next" }),
@@ -141,12 +163,12 @@ pub fn apply(
         Ok(v) => v,
         Err(EvalFailure::Generator(stop)) => return Err(stop),
         Err(EvalFailure::Failed(e)) => {
-            let what = if tlc_ints {
-                "--tlc-ints could not tell whether the trace ends in TLC's integer overflow"
-            } else {
-                "could not classify the pruned-successor invariant error"
-            };
-            draft.notes.push(format!("{what}: {e}"));
+            if let Site::Invariant { name, pruned: true } = &site {
+                return Err(unclassified(name, &e));
+            }
+            draft.notes.push(format!(
+                "--tlc-ints could not tell whether the trace ends in TLC's integer overflow: {e}"
+            ));
             return Ok(());
         }
     };
@@ -167,16 +189,8 @@ pub fn apply(
         }
         return Ok(());
     }
-    if let Verdict::Error(EvalError::PrunedInvariant { cause, .. }) = verdict {
-        if let Some(c) = pruned_cause(&found) {
-            *cause = c;
-            return Ok(());
-        }
-        if let Some(r) = found["refused"].as_str() {
-            draft.notes.push(format!(
-                "could not classify the pruned-successor invariant error: {r}"
-            ));
-        }
+    if let Verdict::Error(EvalError::PrunedInvariant { name, cause }) = verdict {
+        *cause = classified(name, &found)?;
         return Ok(());
     }
     if let Some(r) = found["refused"].as_str() {

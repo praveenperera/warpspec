@@ -255,8 +255,10 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
                 sink.found.note(Failure::Deadlock, depth, (depth, i as u64, 0), RaisedOn::Kept, None);
             }
 
+            // TLC meets the state's successors' invariant failures before an error computing
+            // one of them, as `-continue`'s report ranks them
             if sink.overflowed {
-                sink.found.note(Failure::Overflow, depth, (depth, i as u64, 0), RaisedOn::Kept, None);
+                sink.found.note(Failure::Overflow, depth, (depth, i as u64, u64::MAX), RaisedOn::Kept, None);
             }
         });
 
@@ -358,7 +360,7 @@ fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, t: TraceArgs) -> Vec<V
             (Err(_), Ok(_)) => p,
             _ => best,
         });
-        let mut v = json!({"kind": kind, "name": name, "states": k.seen.states, "depth": k.seen.depth, "first": [k.seen.first.0, k.seen.first.1], "trace": null, "text": null});
+        let mut v = json!({"kind": kind, "name": name, "states": k.seen.states, "depth": k.seen.depth, "first": [k.seen.first.0, k.seen.first.1, k.seen.first.2], "trace": null, "text": null});
         // origin comes directly from the search, independent of `--trace-limit` and `--no-trace`
         if matches!(k.inv, Some(InvFailure::EvalError(_))) && k.seen.first_origin == RaisedOn::Pruned {
             v["raised_on"] = json!("pruned");

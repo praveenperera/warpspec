@@ -94,10 +94,17 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
     }
     let models = model_values(&g);
     let mut state = BTreeMap::new();
+    // a variable the runner could not print is null: it is left out of the state, so the
+    // staging refuses the check only where it reads it
+    let mut unknown = Vec::new();
     for v in &g.vars {
+        if s[v].is_null() {
+            unknown.push(v.as_str());
+            continue;
+        }
         let text = s[v]
             .as_str()
-            .ok_or(eyre!("{v} is not given as TLA+ text"))?;
+            .ok_or(eyre!("{v} is not given as TLA+ text or null"))?;
         let cv = parse_value(text, &models).map_err(|m| eyre!("{v}: {m}"))?;
         state.insert(v.clone(), V::C(cv));
     }
@@ -108,7 +115,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         Site::Next => {
             let next = match (&cfg.spec, &cfg.next) {
                 (Some(spec), _) => g.spec_parts(spec).map_err(|m| eyre!(m))?.1,
-                (None, Some(n)) => &g.defs.get(n.as_str()).ok_or(eyre!("no NEXT {n}"))?.body,
+                (None, Some(n)) => &g.cfg_def(n).ok_or(eyre!("no NEXT {n}"))?.body,
                 (None, None) => bail!("the cfg names no NEXT"),
             };
             let named = |names: &[String], what: &str| {
@@ -128,7 +135,9 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
                 level,
             )
         }
-        Site::Invariant(n) => match g.defs.get(n.as_str()) {
+        // the cfg names the invariant, and a substitution (`Inv <- Alt`) replaces its body
+        // as the model's check does
+        Site::Invariant(n) => match g.cfg_def(&n) {
             Some(d) => invariant_error(&g, always_body(&d.body), state, level),
             None => Found::Refused(format!("{n} is not a definition of the spec")),
         },
@@ -136,7 +145,15 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
     let (error, kind, refused) = match found {
         Found::Error { message, kind } => (Some(message), Some(kind.as_str()), None),
         Found::Nothing => (None, None, None),
-        Found::Refused(m) => (None, None, Some(m)),
+        Found::Refused(m) if unknown.is_empty() => (None, None, Some(m)),
+        Found::Refused(m) => (
+            None,
+            None,
+            Some(format!(
+                "the state's {} could not be printed, which the check may read: {m}",
+                unknown.join(", ")
+            )),
+        ),
     };
     std::fs::write(
         &args.out,

@@ -1011,7 +1011,7 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
     }
 
     // past an overflow the spill search checks, in a fresh table, successors the others' full
-    // table never took, so it can name another invariant the level fails (TLC: EarlierSeen)
+    // table never took, and still names the first failing state in TLC's order (EarlierSeen)
     let (spec, cfg) = (
         "cli/tests/specs/LaterKept.tla",
         "cli/tests/specs/LaterKept.cfg",
@@ -1022,8 +1022,8 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
         (&["--compact", "4096"][..], "EarlierSeen", ["0", "2"]),
         (
             &["--compact", "4096", "--spill", spill][..],
-            "Preferred",
-            ["1", "7"],
+            "EarlierSeen",
+            ["0", "2"],
         ),
     ] {
         let args = [&["check", spec, cfg, "--cpu", "--json"][..], &small, mode].concat();

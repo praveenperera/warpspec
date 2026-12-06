@@ -148,9 +148,10 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
 /// A CONSTRAINT bound such as `x < 1` prunes the successor before TLC fingerprints the lazy
 /// set assigned beside it, however Next guards it. The generator once packed every variable
 /// before the bound's check, building the set and stopping with an evaluation error (exit 75)
-/// where TLC 2026.11.28 passes. An invariant that reads the set still raises TLC's error on
-/// the pruned successor, which TLC then cannot fingerprint to print, exiting 75 with no
-/// successor in the trace
+/// where TLC 2026.11.28 passes. An invariant that reads the set raises TLC's error on the
+/// pruned successor (exit 75); warpspec cannot print the set to tell that error from one the
+/// invariant raises later, as a read that does not enumerate the set raises nothing, so it
+/// stops with an error rather than guess TLC's exit code
 #[test]
 fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -199,9 +200,11 @@ fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
                         assert_eq!((d, g), want, "{what}");
                     }
                     None => {
-                        assert_eq!(code, Some(75), "{what}");
-                        assert_eq!(v["error"]["kind"], "evaluation", "{what}");
-                        assert_eq!(v["error"]["invariant"], "TypeOK", "{what}");
+                        assert_eq!(code, Some(1), "{what}");
+                        assert_eq!(v["error"]["kind"], "generation", "{what}");
+                        let message = v["error"]["message"].as_str().unwrap_or_default();
+                        assert!(message.contains("invariant TypeOK"), "{what}");
+                        assert!(message.contains("y could not be printed"), "{what}");
                         assert!(v["trace"].is_null(), "{what}");
                     }
                 }

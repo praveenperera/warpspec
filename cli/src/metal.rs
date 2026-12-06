@@ -936,7 +936,7 @@ fn trace(
 ) -> Result<gpu_trace::Traced, String> {
     let traced = gpu_trace::ready(layout).and_then(|layout| {
         let mut tracer = Tracer::new(model).map_err(gpu_trace::kernels)?;
-        gpu_trace::search(&mut tracer, layout, failure, limit, rs)
+        gpu_trace::search(&mut tracer, &model.meta, layout, failure, limit, rs)
     });
     traced.map_err(|e| e.note())
 }
@@ -1239,27 +1239,12 @@ pub fn stage(
                 report.trace = r.json.get("trace").cloned();
                 report.trace_text = Some(r.text.trim_end().to_string());
             }
-            Err(note) => {
-                // on a model with pruned checks, an invariant evaluation error's exit code
-                // depends on whether a kept or pruned successor raised it; never guess exit 76
-                // if tracing could not settle that origin
-                if matches!(
-                    verdict,
-                    Verdict::Error(crate::outcome::EvalError::Invariant(_))
-                ) && model.meta.pruned.codes().is_some()
-                {
-                    verdict = Stop::new(
-                        StopKind::Runner,
-                        format!(
-                            "cannot determine whether the invariant evaluation error occurred on a kept or pruned successor ({note})"
-                        ),
-                    )
-                    .with_hint("raise --trace-limit or rerun with --cpu")
-                    .into();
-                } else {
-                    note_to(report, opts, note);
-                }
-            }
+            // only the trace tells which failed invariant TLC meets first, and so the verdict
+            // and its exit code
+            Err(note) => match gpu_trace::unsettled(&verdict, &note) {
+                Some(stop) => verdict = stop.into(),
+                None => note_to(report, opts, note),
+            },
         }
         report.timings.run_s += start.elapsed().as_secs_f64();
     }
@@ -1365,7 +1350,7 @@ fn simulate(
             Err(e) => return sim_off_gpu(opts, report, e),
         },
     };
-    let init_failure = gpu_sim::init_failure(&codes, &model.meta);
+    let init_failure = gpu_sim::init_failure(&codes, &model.meta)?;
     // the runner's own words, which parse to the same stop
     if init_failure.is_none() && model.init_states() == 0 {
         let msg = "Error: no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk";

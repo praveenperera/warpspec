@@ -14,6 +14,9 @@ mod multiplicity;
 #[path = "soundness_audit/shadowing.rs"]
 mod shadowing;
 
+#[path = "soundness_audit/invariant_order.rs"]
+mod invariant_order;
+
 #[path = "soundness_audit/hostile_text.rs"]
 mod hostile_text;
 

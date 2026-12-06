@@ -57,8 +57,10 @@ from JAVA_TOOL_OPTIONS, JDK_JAVA_OPTIONS, the command line and _JAVA_OPTIONS in 
 the last value of a name winning. Only the properties given are set, as in plain java:
 TLCGet(\"-Dtlc2.tool.impl.Tool.cdot\") reads the key itself unless one sets it, and a spec
 that reaches action composition (\\cdot) without -Dtlc2.tool.impl.Tool.cdot=true exits 1
-with an error, as TLC evaluates it only with that property. A property the JVM or TLC sets
-itself, such as java.version, exits 1 with an error unless the command line sets it.
+with an error, as TLC evaluates it only with that property. A property the JVM owns, such
+as java.version, always exits 1 with an error when TLCGet reads it, even when -D sets it,
+as the JVM sets or overrides its value itself; another property TLC sets itself exits 1
+with an error unless -D sets it.
 Other JVM options (-X..., -XX:..., -ea, -server, --add-opens, ...) are skipped. An argument
 file (@FILE), options file (-XX:VMOptionsFile=, -XX:Flags=, -Xoptionsfile=), or startup
 agent (-javaagent:, -agentlib:, -agentpath:, -Xrun), on the command line or in those

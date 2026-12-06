@@ -30,7 +30,7 @@ use std::time::Instant;
 use color_eyre::eyre::{Report, Result};
 use serde_json::{Value, json};
 
-use crate::generated::{Cause, GenSink, InvFailure, PrunedFail, RaisedOn, Spec, Stopped, summary};
+use crate::generated::{Cause, GenSink, InitFailure, InvFailure, PrunedFail, RaisedOn, Spec, Stopped, summary};
 use crate::trace::{self, Target};
 use crate::Totals;
 
@@ -333,17 +333,18 @@ impl<P: Spec> Search<P> {
 
     /// Checks Init, then runs iterations `1..max_depth`; whether a last iteration found no
     /// state, so every reachable state was checked, and how many iterations ran
-    fn run(&mut self, max_depth: u32) -> Result<(bool, u32), Failure<P::St>> {
+    /// `init_failure` is the first initial state that fails an invariant, kept or pruned
+    fn run(&mut self, max_depth: u32, init_failure: Option<InitFailure>) -> Result<(bool, u32), Failure<P::St>> {
         // Init's states the CONSTRAINT rejects still count as generated, as in TLC
         self.tot.gen_all += P::meta().init_generated;
-        crate::rt::set_thread_level(Some(0));
         let mut roots = Vec::new();
-        for s in P::init() {
+        for (i, s) in P::init().iter().enumerate() {
             self.tot.gen_in += 1;
             let fp = P::fingerprint(s);
             if self.discover(fp, 0).1 {
-                let code = P::invariants_hold(s);
-                if code != 0 {
+                if let Some(InitFailure::Kept { index, code }) = init_failure
+                    && index == i
+                {
                     return Err(Failure::Invariant { code, states: vec![*s], beside: false });
                 }
 
@@ -352,10 +353,8 @@ impl<P: Spec> Search<P> {
         }
 
         // Init's states the CONSTRAINT prunes are checked too, as TLC checks them
-        for (j, &code) in P::meta().init_pruned.iter().enumerate() {
-            if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(code) {
-                return Err(Failure::PrunedInit(c, j));
-            }
+        if let Some(InitFailure::Pruned { index, code }) = init_failure {
+            return Err(Failure::PrunedInit(code, index));
         }
 
         if roots.is_empty() {
@@ -389,7 +388,9 @@ pub fn run<P: Spec>(inline: bool, max_depth: u32, trace: bool, deadlock: bool) -
     crate::generated::init_eval_error::<P>()?;
     let start = Instant::now();
     let mut search = Search::<P>::new(inline, deadlock);
-    let run = search.run(max_depth);
+    crate::rt::set_thread_level(Some(0));
+    let init_failure = crate::generated::first_init_failure::<P>(|c| PrunedFail::parse::<P>(c).invariant() != 0)?;
+    let run = search.run(max_depth, init_failure);
     let secs = start.elapsed().as_secs_f64();
     let mut tot = search.tot;
     tot.depth = search.widths.len() as u64;

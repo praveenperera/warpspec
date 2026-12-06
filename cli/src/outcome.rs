@@ -399,9 +399,10 @@ pub struct Found {
     pub trace_text: Option<String>,
     /// Why the trace search found no trace
     pub trace_error: Option<String>,
-    /// Where the search first met one: the level it expanded and the place in that level of
-    /// the state it expanded
-    pub first: Option<(u64, u64)>,
+    /// Where the search first met one: the level it expanded, the place in that level of
+    /// the state it expanded, and the order Next emitted it among that state's successors,
+    /// kept or pruned
+    pub first: Option<(u64, u64, u64)>,
     /// When `failure` is `PrunedEvaluation`, the failing pruned successor's TLA+ state and
     /// 1-based TLC level (`{"tla": ..., "level": ...}`) for `--explain-error` when no trace
     /// is available
@@ -410,7 +411,8 @@ pub struct Found {
 
 impl Found {
     /// Whether the search met this failure before `other`: by the level it expanded, then by
-    /// the state it expanded in it; a runner that gives no place leaves a level's failures equal
+    /// the state it expanded in it, then by the order Next emitted the successor failing; a
+    /// runner that gives no place leaves a level's failures equal
     fn met_before(&self, other: &Found) -> std::cmp::Ordering {
         let level = self
             .failure
@@ -1203,7 +1205,7 @@ fn continued(
         trace: None,
         trace_text: None,
         trace_error: None,
-        first: Some((0, u64::MAX)),
+        first: Some((0, u64::MAX, 0)),
         pruned_state: None,
     });
     let found = found.map(|f| f.into_iter().chain(init).collect::<Vec<_>>());
@@ -1261,9 +1263,10 @@ fn found_of(v: &Value) -> Option<Found> {
         trace: v.get("trace").filter(|t| t.is_array()).cloned(),
         trace_text: text("text").map(|t| t.trim_end().to_string()),
         trace_error: text("trace_error"),
-        first: v
-            .get("first")
-            .and_then(|f| Some((f.get(0)?.as_u64()?, f.get(1)?.as_u64()?))),
+        first: v.get("first").and_then(|f| {
+            let at = |i: usize| f.get(i).and_then(Value::as_u64);
+            Some((at(0)?, at(1)?, at(2)?))
+        }),
         pruned_state: v.get("pruned_state").filter(|p| p.is_object()).cloned(),
     })
 }

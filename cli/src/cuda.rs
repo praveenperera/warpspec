@@ -115,6 +115,17 @@ impl Found {
                     "the {gpu} search's last level failed more than one way; the CPU runner, in TLC's order, met this failure first"
                 ),
             )
+        } else if crate::gpu_trace::invariant_failure(&self.verdict)
+            && crate::gpu_trace::invariant_failure(&cpu.verdict)
+        {
+            // the kernels report a level's lowest invariant code, while the CPU runner
+            // settles the first failing state in TLC's order, which may fail another one
+            (
+                cpu.verdict.clone().with_stats_of(&self.verdict),
+                format!(
+                    "the {gpu} search's last level failed an invariant; the CPU runner, in TLC's order, met this failure first"
+                ),
+            )
         } else {
             return Err(Stop::new(
                 StopKind::Runner,
@@ -752,7 +763,7 @@ fn search(
     let traced = gpu_trace::ready(&traces.layout).and_then(|layout| {
         let mut tracer = Tracer::open(kernels, opts.device()).map_err(gpu_trace::kernels)?;
         let limit = opts.trace_limit.unwrap_or(DEFAULT_LIMIT);
-        gpu_trace::search(&mut tracer, layout, &failure, limit, traces.rs)
+        gpu_trace::search(&mut tracer, &model.meta, layout, &failure, limit, traces.rs)
     });
     report.timings.run_s += start.elapsed().as_secs_f64();
     let stage = match traced {
@@ -765,28 +776,15 @@ fn search(
             report.trace_text = Some(r.text.trim_end().to_string());
             Stage::Done(verdict)
         }
-        Err(NoTrace::Final(note)) => {
-            // on a model with pruned checks, an invariant evaluation error's exit code depends
-            // on whether a kept or pruned successor raised it; never guess exit 76 if tracing
-            // could not settle that origin
-            if matches!(verdict, Verdict::Error(EvalError::Invariant(_)))
-                && model.meta.pruned.codes().is_some()
-            {
-                Stage::Done(
-                    Stop::new(
-                        StopKind::Runner,
-                        format!(
-                            "cannot determine whether the invariant evaluation error occurred on a kept or pruned successor ({note})"
-                        ),
-                    )
-                    .with_hint("raise --trace-limit or rerun with --cpu")
-                    .into(),
-                )
-            } else {
+        Err(NoTrace::Final(note)) => match gpu_trace::unsettled(&verdict, &note) {
+            // only the trace tells which failed invariant TLC meets first, and so the verdict
+            // and its exit code
+            Some(stop) => Stage::Done(stop.into()),
+            None => {
                 note_to(report, opts, note);
                 Stage::Done(verdict)
             }
-        }
+        },
         Err(NoTrace::Gpu(why)) => {
             note_to(
                 report,
@@ -832,7 +830,7 @@ fn simulate(
             Err(e) => return sim_off_gpu(opts, report, e),
         },
     };
-    let init_failure = gpu_sim::init_failure(&codes, &model.meta);
+    let init_failure = gpu_sim::init_failure(&codes, &model.meta)?;
     // the runner's own words, which parse to the same stop
     if init_failure.is_none() && model.meta.init_states() == 0 {
         let msg = "Error: no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk";

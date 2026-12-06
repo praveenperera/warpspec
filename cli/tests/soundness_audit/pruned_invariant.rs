@@ -250,3 +250,62 @@ fn pruned_invariant_preserves_tlc_error_cause_and_search_mode_exits() {
         }
     }
 }
+
+/// The error a pruned successor raises in an invariant is classified on the invariant the
+/// model checks, on any state the run can name, and as the exception Java throws, as TLC
+/// 2026.12.01 exits: `OverridePruned` checks `Inv`, which the cfg replaces with `Alt`, whose
+/// Assert fails (14); `PrunedLazy`'s pruned successor holds a `y` TLC cannot print, which
+/// the invariant never reads (14); and `PrunedEmptyKey` reads `TLCGet("-D")`, whose empty
+/// property name throws Java's IllegalArgumentException (75). DFID exits 76 on all of them
+#[test]
+fn pruned_invariant_errors_are_classified_as_tlc_raises_them() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cases = [
+        (
+            "OverridePruned",
+            "VARIABLE x\nInit == x = 0\nNext == x' = x + 1\nKeep == x < 1\nInv == TRUE\nAlt == x = 0 \\/ Assert(FALSE, \"stop\")",
+            "CONSTANT Inv <- Alt\n",
+            14,
+        ),
+        (
+            "PrunedLazy",
+            "VARIABLES x, y\nBad == (Int \\cap Nat) \\cap ({1} \\X {1})\nInit == x = 0 /\\ y = {}\nNext == x' = 1 /\\ y' = Bad\nKeep == x = 0\nInv == x = 0 \\/ Assert(FALSE, \"stop\")",
+            "",
+            14,
+        ),
+        (
+            "PrunedEmptyKey",
+            "VARIABLE x\nInit == x = 0\nNext == x' = x + 1\nKeep == x < 1\nInv == x = 0 \\/ (TLCGet(\"-D\") = \"\")",
+            "",
+            75,
+        ),
+    ];
+    for (name, body, cfg, bfs_want) in cases {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\n{body}\n====\n"
+            ),
+            &format!(
+                "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nINVARIANT Inv\n{cfg}"
+            ),
+        );
+        let mut runs = modes(dir.path(), name).to_vec();
+        runs.push(vec!["--continue".into()]);
+        runs.push(vec![
+            "--no-trace".into(),
+            "--trace-limit".into(),
+            "1".into(),
+        ]);
+        for backend in BACKENDS {
+            for mode in &runs {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                let what = format!("{name} {mode:?} {backend}: {v}");
+                assert_eq!(code, Some(bfs_want), "{what}");
+            }
+            let (code, v) = check(&tla, &cfg, backend, &["--dfid".into(), "2".into()]);
+            assert_eq!(code, Some(76), "{name} dfid {backend}: {v}");
+        }
+    }
+}

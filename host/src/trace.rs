@@ -389,6 +389,24 @@ struct Expanded<St> {
     full: bool,
 }
 
+/// Which failing pruned successors an expansion records, the first of each code per chunk
+#[derive(Clone, Copy)]
+enum PrunedWant<'a> {
+    /// Those failing with one of these invariant codes
+    Codes(&'a [u32]),
+    /// Those failing any invariant
+    AnyInvariant,
+}
+
+impl PrunedWant<'_> {
+    fn wants<P: Spec>(self, code: u32) -> bool {
+        match self {
+            Self::Codes(codes) => codes.contains(&code),
+            Self::AnyInvariant => code != 0 && crate::generated::PrunedFail::parse::<P>(code).invariant() != 0,
+        }
+    }
+}
+
 /// Expands `level` on `threads` workers, keeping at most about `cap` successors so a wide
 /// level cannot exhaust memory; past the cap it stops, or with `scan` only looks on for
 /// states with no successor or an overflowing one, so every such state of the level is
@@ -399,7 +417,7 @@ fn expand<P: Spec>(
     threads: usize,
     cap: usize,
     scan: bool,
-    want: &[u32],
+    want: PrunedWant<'_>,
 ) -> Expanded<P::St> {
     let n = level.len().div_ceil(CHUNK);
     let idx = AtomicUsize::new(0);
@@ -438,7 +456,7 @@ fn expand<P: Spec>(
                             }
 
                             for &(code, seq) in &sink.pruned {
-                                if want.contains(&code) && !out.pruned.iter().any(|&(c, _, _)| c == code) {
+                                if want.wants::<P>(code) && !out.pruned.iter().any(|&(c, _, _)| c == code) {
                                     out.pruned.push((code, i, seq));
                                 }
                             }
@@ -539,7 +557,7 @@ impl<P: Spec> GenSink<P::St> for InOrder<'_, P> {
 /// every state reads the registers the search read; `regs` gets the registers each state
 /// of the level was expanded with. `want` holds the invariant codes a pruned successor may
 /// fail with, as for `expand`
-fn expand_in_order<P: Spec>(level: &[(P::St, usize)], seen: &FpSet, cap: usize, scan: bool, want: &[u32], regs: &mut Vec<BTreeMap<i64, i64>>) -> Expanded<P::St> {
+fn expand_in_order<P: Spec>(level: &[(P::St, usize)], seen: &FpSet, cap: usize, scan: bool, want: PrunedWant<'_>, regs: &mut Vec<BTreeMap<i64, i64>>) -> Expanded<P::St> {
     let mut sink = InOrder::<P> { seen, here: FpSet::default(), kids: Vec::new(), parent: 0, seq: 0, overflowed: false, cap, pruned: Vec::new() };
     let mut out = ChunkOut { kids: Vec::new(), dead: None, over: None, pruned: Vec::new() };
     for (i, (s, _)) in level.iter().enumerate() {
@@ -562,7 +580,7 @@ fn expand_in_order<P: Spec>(level: &[(P::St, usize)], seen: &FpSet, cap: usize, 
         }
 
         for &(code, seq) in &sink.pruned {
-            if want.contains(&code) && !out.pruned.iter().any(|&(c, _, _)| c == code) {
+            if want.wants::<P>(code) && !out.pruned.iter().any(|&(c, _, _)| c == code) {
                 out.pruned.push((code, i, seq));
             }
         }
@@ -678,9 +696,9 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
             crate::rt::set_level(d as u64 + 1);
             let level = if in_order {
                 regs.push(Vec::new());
-                expand_in_order::<P>(&levels[d], &seen, cap, dead || overflow, &want_pruned, &mut regs[d])
+                expand_in_order::<P>(&levels[d], &seen, cap, dead || overflow, PrunedWant::Codes(&want_pruned), &mut regs[d])
             } else {
-                expand::<P>(&levels[d], &seen, threads, cap, dead || overflow, &want_pruned)
+                expand::<P>(&levels[d], &seen, threads, cap, dead || overflow, PrunedWant::Codes(&want_pruned))
             };
             // the run reports a deadlock only when the level's successors hold every invariant,
             // so a deadlocked state in this level already ends the path
@@ -778,7 +796,7 @@ pub fn overflow_fault<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<F
     while !level.is_empty() {
         crate::rt::set_level(d + 1);
         let mut regs = Vec::new();
-        let expanded = if in_order { expand_in_order::<P>(&level, &seen, usize::MAX, true, &[], &mut regs) } else { expand::<P>(&level, &seen, threads, usize::MAX, true, &[]) };
+        let expanded = if in_order { expand_in_order::<P>(&level, &seen, usize::MAX, true, PrunedWant::Codes(&[]), &mut regs) } else { expand::<P>(&level, &seen, threads, usize::MAX, true, PrunedWant::Codes(&[])) };
         if let Some(i) = expanded.chunks.iter().find_map(|o| o.over) {
             // the slot that fails reads the registers the search expanded the state with
             if let Some(r) = regs.get(i) {
@@ -801,70 +819,90 @@ pub fn overflow_fault<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<F
     None
 }
 
-/// Where the first state failing an invariant with `code` came from, found frontier-only
-pub(crate) enum InvOrigin<St> {
-    Kept,
-    Pruned { parent: St, level: u64 },
+/// The first state, in TLC's order, that fails any invariant, found frontier-only
+#[derive(Debug)]
+pub(crate) enum FirstInv<St> {
+    /// An initial state, kept or pruned, fails with this code
+    Initial(u32),
+    /// A successor the search keeps fails with this code
+    Kept(u32),
+    /// A successor of `parent` that CONSTRAINT or ACTION_CONSTRAINT prunes fails with `code`
+    /// at 1-based TLC `level`
+    Pruned { code: u32, parent: St, level: u64 },
 }
 
-/// Whether the first successor failing an invariant with `code` in TLC's breadth-first
-/// emission order is kept or pruned, keeping only the current frontier level (independent of
-/// `--trace-limit`) so `--no-trace` and small trace limits still settle the failure's origin
-pub(crate) fn first_inv_origin<P: Spec>(code: u32, checks: PrunedChecks, threads: usize) -> Option<InvOrigin<P::St>> {
+impl<St> FirstInv<St> {
+    pub(crate) fn code(&self) -> u32 {
+        match *self {
+            Self::Initial(c) | Self::Kept(c) | Self::Pruned { code: c, .. } => c,
+        }
+    }
+}
+
+/// The first state, kept or pruned, that fails any invariant in TLC's breadth-first emission
+/// order, whatever its code. A search's level reports the lowest code it saw, while TLC stops
+/// at the first failing state it meets: a pruned successor that raises an error in a later
+/// invariant before a kept one violates an earlier invariant stops TLC on the error. Only the
+/// frontier is kept, so a run without a trace, or one past `--trace-limit`, settles it too.
+/// None when no state fails; an error when Init holds a kept state and a pruned one failing
+/// with different codes, whose order the model does not record
+pub(crate) fn first_inv_event<P: Spec>(checks: PrunedChecks, threads: usize) -> Result<Option<FirstInv<P::St>>> {
     let in_order = P::meta().runtime.is_some_and(|r| r.one_worker);
     let mut seen = FpSet::default();
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
-    let mut level: Vec<(P::St, usize)> = P::init().iter().filter(|s| seen.insert(P::fingerprint(s))).map(|s| (*s, usize::MAX)).collect();
-    let want_pruned = if checks == PrunedChecks::Checked { vec![code] } else { Vec::new() };
+    let want = if checks == PrunedChecks::Checked { PrunedWant::AnyInvariant } else { PrunedWant::Codes(&[]) };
+    if let Some(first) = crate::generated::first_init_failure::<P>(|c| want.wants::<P>(c))? {
+        return Ok(Some(FirstInv::Initial(first.code())));
+    }
+    let mut level = Vec::new();
+    for s in P::init() {
+        if seen.insert(P::fingerprint(s)) {
+            level.push((*s, usize::MAX));
+        }
+    }
+
     let mut d = 0u64;
     while !level.is_empty() {
         crate::rt::set_level(d + 1);
         let mut regs = Vec::new();
         let expanded = if in_order {
-            expand_in_order::<P>(&level, &seen, usize::MAX, false, &want_pruned, &mut regs)
+            expand_in_order::<P>(&level, &seen, usize::MAX, false, want, &mut regs)
         } else {
-            expand::<P>(&level, &seen, threads, usize::MAX, false, &want_pruned)
+            expand::<P>(&level, &seen, threads, usize::MAX, false, want)
         };
-        let pruned_first = expanded
-            .chunks
-            .iter()
-            .find_map(|o| o.pruned.iter().find(|&&(c, _, _)| c == code).map(|&(_, pi, pseq)| (pi, pseq)));
-        let mut kept_first: Option<(usize, usize)> = None;
+        // each chunk records the first pruned failure of each code, so the earliest of those
+        // is the level's first pruned failure
+        let pruned_first = expanded.chunks.iter().flat_map(|o| o.pruned.iter().copied()).min_by_key(|&(_, pi, pseq)| (pi, pseq));
+        let mut kept_first: Option<(u32, usize, usize)> = None;
         let mut next = Vec::new();
         for o in expanded.chunks {
             for (t, fp, c, parent, seq) in o.kids {
                 if seen.insert(fp) {
-                    if c == code && kept_first.is_none() {
-                        kept_first = Some((parent, seq));
+                    if c != 0 && kept_first.is_none() {
+                        kept_first = Some((c, parent, seq));
                     }
                     next.push((t, parent));
                 }
             }
         }
+        // a parent's kept and pruned successors share one emission ordinal
         match (pruned_first, kept_first) {
-            (Some((pi, pseq)), Some((ki, kseq))) => {
-                return Some(if (pi, pseq) < (ki, kseq) {
-                    InvOrigin::Pruned { parent: level[pi].0, level: d + 2 }
-                } else {
-                    InvOrigin::Kept
-                });
+            (Some((code, pi, pseq)), kept) if kept.is_none_or(|(_, ki, kseq)| (pi, pseq) < (ki, kseq)) => {
+                return Ok(Some(FirstInv::Pruned { code, parent: level[pi].0, level: d + 2 }));
             }
-            (Some((pi, _)), None) => {
-                return Some(InvOrigin::Pruned { parent: level[pi].0, level: d + 2 });
-            }
-            (None, Some(_)) => return Some(InvOrigin::Kept),
-            (None, None) => {}
+            (_, Some((code, _, _))) => return Ok(Some(FirstInv::Kept(code))),
+            _ => {}
         }
         level = next;
         d += 1;
     }
-    None
+    Ok(None)
 }
 
 /// The TLA+ variable values of the first pruned successor of `parent` failing with `code` at
 /// 1-based TLC `level` (Init is 1, its successors are 2, ...), for `--explain-error` when no
-/// trace is rendered
+/// trace is rendered; a value the model cannot print is null
 pub(crate) fn pruned_state_tla<P: Spec>(parent: &P::St, code: u32, level: u64) -> Option<Value> {
     let mut found: Option<(u32, Vec<u64>)> = None;
     let regs = crate::rt::snapshot();
@@ -878,11 +916,21 @@ pub(crate) fn pruned_state_tla<P: Spec>(parent: &P::St, code: u32, level: u64) -
             found = Some((k, it.to_vec()));
         }
     });
-    let res = found.and_then(|(slot, it)| {
-        Shown::Pruned { from: parent, slot, it: &it }
-            .vars_json::<P>()
-            .ok()
-            .map(|(_, tla)| json!({ "tla": tla, "level": level }))
+    // a variable the model cannot print, such as a set TLC cannot enumerate, is null, so the
+    // error is still classified where the invariant never reads it
+    let res = found.map(|(slot, it)| {
+        let shown = Shown::Pruned { from: parent, slot, it: &it };
+        let tla: Map<String, Value> = P::meta()
+            .var_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut text = String::new();
+                let v = shown.fmt::<P>(i, &mut text).map_or(Value::Null, |()| Value::String(text));
+                (name.to_string(), v)
+            })
+            .collect();
+        json!({ "tla": tla, "level": level })
     });
     crate::rt::mute(was);
     crate::rt::restore(&regs);

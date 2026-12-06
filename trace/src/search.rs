@@ -348,21 +348,79 @@ pub fn reconstruct<X: Expand>(
     target: Target,
     limit: u64,
 ) -> Result<Path, Error<X::Error>> {
+    let want = move |code: u32| matches!(target, Target::Invariant(w) if code == w);
+    let goal = match target {
+        Target::Deadlock => Goal::Deadlock,
+        Target::Overflow => Goal::Overflow,
+        Target::Invariant(_) => Goal::Invariant(&want),
+    };
+    search(x, goal, limit).map(|s| s.path)
+}
+
+/// The first state, kept or pruned, that fails any invariant in TLC's order, with the code
+/// it fails with
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirstInvariant {
+    pub path: Path,
+    pub code: u32,
+    /// False when Init holds a kept state and a pruned state failing with different codes,
+    /// whose order the model does not record, so TLC may meet either first
+    pub ordered: bool,
+}
+
+/// `reconstruct` for the first failure of any invariant in TLC's order, whatever its code:
+/// a run's level reports the lowest code it saw, while TLC stops at the first state, in its
+/// level and per-parent emission order, that fails any invariant. `is_invariant` tells a
+/// pruned successor's invariant code from the model's other pruned codes
+pub fn reconstruct_first_invariant<X: Expand>(
+    x: &mut X,
+    is_invariant: &dyn Fn(u32) -> bool,
+    limit: u64,
+) -> Result<FirstInvariant, Error<X::Error>> {
+    let want = |code: u32| code != 0 && is_invariant(code);
+    let s = search(x, Goal::Invariant(&want), limit)?;
+    let code = s.code.expect("an invariant search ends at a failing state");
+    Ok(FirstInvariant {
+        path: s.path,
+        code,
+        ordered: s.ordered,
+    })
+}
+
+/// What a search looks for
+#[derive(Clone, Copy)]
+enum Goal<'a> {
+    Deadlock,
+    Overflow,
+    /// A state whose invariant code passes the test
+    Invariant(&'a dyn Fn(u32) -> bool),
+}
+
+/// A search's path, with the invariant code it ends at for an invariant goal
+struct Searched {
+    path: Path,
+    code: Option<u32>,
+    ordered: bool,
+}
+
+fn search<X: Expand>(x: &mut X, goal: Goal<'_>, limit: u64) -> Result<Searched, Error<X::Error>> {
     let w = x.words().max(1);
-    let hit = |code: u32| matches!(target, Target::Invariant(want) if code == want);
+    let hit = |code: u32| matches!(goal, Goal::Invariant(want) if want(code));
     // deadlock and overflow searches look on past the limit within a level, for a state
     // with no successor or an overflowing one
-    let scan = matches!(target, Target::Deadlock | Target::Overflow);
+    let scan = matches!(goal, Goal::Deadlock | Goal::Overflow);
     let mut seen = FpSet::default();
     let mut levels: Vec<Level> = Vec::new();
 
     let init = x.init().map_err(Error::Expand)?;
     let mut first = Level::default();
     let mut bad = None;
+    let mut code = None;
     for i in 0..init.len() {
         if seen.insert(init.fingerprints[i]) {
             if bad.is_none() && hit(init.codes[i]) {
                 bad = Some(first.len(w));
+                code = Some(init.codes[i]);
             }
             first
                 .words
@@ -381,8 +439,15 @@ pub fn reconstruct<X: Expand>(
     if bad.is_none()
         && let Some(j) = x.init_pruned().iter().position(|&c| hit(c))
     {
-        return Ok(pruned_init(j));
+        return Ok(Searched {
+            path: pruned_init(j),
+            code: Some(x.init_pruned()[j]),
+            ordered: true,
+        });
     }
+    // the model keeps no order between Init's kept and pruned states, so a pruned one that
+    // fails otherwise than the first kept one may come first in TLC's
+    let ordered = code.is_none_or(|c| x.init_pruned().iter().all(|&p| !hit(p) || p == c));
 
     let found = loop {
         let d = levels.len() - 1;
@@ -401,10 +466,10 @@ pub fn reconstruct<X: Expand>(
         let mut fresh = FpSet::default();
         let mut held = 0u64;
         let mut stop = None;
-        // earliest kept match: ((parent_index, local_kid_index), next_index)
-        let mut kept_hit: Option<((usize, usize), usize)> = None;
-        // earliest pruned match: ((parent_index, after_kids), parent_index, PrunedEnd)
-        let mut pruned: Option<((usize, usize), usize, PrunedEnd)> = None;
+        // earliest kept match: ((parent_index, local_kid_index), next_index, code)
+        let mut kept_hit: Option<((usize, usize), usize, u32)> = None;
+        // earliest pruned match: ((parent_index, after_kids), parent_index, PrunedEnd, code)
+        let mut pruned: Option<((usize, usize), usize, PrunedEnd, u32)> = None;
         let run = x.max_run().max(1);
         let mut start = 0;
         while start < n {
@@ -420,9 +485,9 @@ pub fn reconstruct<X: Expand>(
             // the run reports a deadlock only when the level's successors hold every
             // invariant, so a deadlocked state in this level ends the path; an overflow
             // stops the run at the level it is found in too
-            match (target, out.dead, out.over) {
-                (Target::Deadlock, Some(i), _) => stop = Some(Found::Kept(d, start + i)),
-                (Target::Overflow, _, Some((i, k, site))) => {
+            match (goal, out.dead, out.over) {
+                (Goal::Deadlock, Some(i), _) => stop = Some(Found::Kept(d, start + i)),
+                (Goal::Overflow, _, Some((i, k, site))) => {
                     stop = Some(Found::Overflow(d, start + i, k, site))
                 }
                 _ => {}
@@ -438,7 +503,7 @@ pub fn reconstruct<X: Expand>(
                     slot: p.slot,
                     it: p.it,
                 };
-                pruned = Some(((parent, p.after_kids as usize), parent, end));
+                pruned = Some(((parent, p.after_kids as usize), parent, end, p.code));
             }
             let kids = &out.kids;
             let mut cur_parent = usize::MAX;
@@ -463,7 +528,7 @@ pub fn reconstruct<X: Expand>(
                     continue;
                 }
                 if kept_hit.is_none() && hit(kids.codes[k]) {
-                    kept_hit = Some(((parent, kid_pos), next.len(w)));
+                    kept_hit = Some(((parent, kid_pos), next.len(w), kids.codes[k]));
                 }
                 next.words
                     .extend_from_slice(&kids.words[k * w..(k + 1) * w]);
@@ -484,14 +549,17 @@ pub fn reconstruct<X: Expand>(
         // within a parent, a pruned successor with `after_kids = m` came before kept
         // successor `j` iff `m <= j`, so `(parent, after_kids, 0)` vs `(parent, kid_pos, 1)`
         // reproduces TLC's exact emission order
-        if let Some(((pp, pa), i, end)) = pruned {
-            let kept_earlier = kept_hit.is_some_and(|((kp, kj), _)| (kp, kj, 1u8) < (pp, pa, 0u8));
+        if let Some(((pp, pa), i, end, c)) = pruned {
+            let kept_earlier =
+                kept_hit.is_some_and(|((kp, kj), _, _)| (kp, kj, 1u8) < (pp, pa, 0u8));
             if !kept_earlier {
+                code = Some(c);
                 break Found::PrunedOf(d, i, end);
             }
         }
-        if let Some((_, idx)) = kept_hit {
+        if let Some((_, idx, c)) = kept_hit {
             bad = Some(idx);
+            code = Some(c);
         }
         seen.extend(fresh);
         total += next.len(w) as u64;
@@ -517,7 +585,11 @@ pub fn reconstruct<X: Expand>(
     }
     states.reverse();
     slots.reverse();
-    Ok(Path { states, slots, end })
+    Ok(Searched {
+        path: Path { states, slots, end },
+        code,
+        ordered,
+    })
 }
 
 #[cfg(test)]
@@ -873,6 +945,130 @@ mod tests {
         fn init_pruned(&self) -> &[u32] {
             &[]
         }
+    }
+
+    /// Init's state 0 emits, in order, an optional pruned successor failing with code 7, the
+    /// kept successor 1 failing with code 2, and the kept successor 2 failing with code 1;
+    /// Init holds a kept state failing with `init_code` and pruned states failing with
+    /// `init_pruned`
+    struct MixedCodes {
+        pruned_first: bool,
+        init_code: u32,
+        init_pruned: Vec<u32>,
+    }
+
+    impl Expand for MixedCodes {
+        type Error = String;
+
+        fn words(&self) -> usize {
+            1
+        }
+
+        fn init(&mut self) -> Result<States, String> {
+            Ok(States {
+                words: vec![0],
+                fingerprints: vec![0],
+                codes: vec![self.init_code],
+            })
+        }
+
+        fn expand(&mut self, states: &[u64]) -> Result<Expansion, String> {
+            let mut e = Expansion {
+                done: states.len(),
+                ..Expansion::default()
+            };
+            for (i, &x) in states.iter().enumerate() {
+                if x != 0 {
+                    continue;
+                }
+                if self.pruned_first {
+                    e.pruned.push(PrunedKid {
+                        parent: i as u32,
+                        slot: 0,
+                        code: 7,
+                        after_kids: 0,
+                        it: vec![3],
+                    });
+                }
+                for (t, code) in [(1, 2), (2, 1)] {
+                    e.kids.words.push(t);
+                    e.kids.fingerprints.push(t);
+                    e.kids.codes.push(code);
+                    e.parents.push(i as u32);
+                    e.slots.push(t as u32);
+                }
+            }
+            Ok(e)
+        }
+
+        fn max_run(&self) -> usize {
+            4
+        }
+
+        fn init_pruned(&self) -> &[u32] {
+            &self.init_pruned
+        }
+    }
+
+    #[test]
+    fn first_invariant_follows_emission_order_across_codes() {
+        let any = |c: u32| c != 0;
+        let mut kept = MixedCodes {
+            pruned_first: false,
+            init_code: 0,
+            init_pruned: Vec::new(),
+        };
+        // the lowest code is the later successor's, which a search for it still reaches
+        let low = reconstruct(&mut kept, Target::Invariant(1), 100).unwrap();
+        assert_eq!(low.states, vec![vec![0], vec![2]]);
+        let f = reconstruct_first_invariant(&mut kept, &any, 100).unwrap();
+        assert_eq!(
+            (f.code, f.ordered, f.path.states, f.path.slots, f.path.end),
+            (2, true, vec![vec![0], vec![1]], vec![1], End::Last)
+        );
+
+        let mut pruned = MixedCodes {
+            pruned_first: true,
+            init_code: 0,
+            init_pruned: Vec::new(),
+        };
+        let f = reconstruct_first_invariant(&mut pruned, &any, 100).unwrap();
+        assert_eq!(
+            (f.code, f.path.states, f.path.end),
+            (
+                7,
+                vec![vec![0]],
+                End::Pruned(PrunedEnd::Successor {
+                    slot: 0,
+                    it: vec![3],
+                })
+            )
+        );
+        // a pruned code the caller does not count as an invariant's is passed over
+        let f = reconstruct_first_invariant(&mut pruned, &|c| c != 7, 100).unwrap();
+        assert_eq!((f.code, f.path.states), (2, vec![vec![0], vec![1]]));
+
+        // Init's kept and pruned states keep no order between them
+        let mut init = MixedCodes {
+            pruned_first: false,
+            init_code: 1,
+            init_pruned: vec![0, 2],
+        };
+        let f = reconstruct_first_invariant(&mut init, &any, 100).unwrap();
+        assert_eq!(
+            (f.code, f.ordered, f.path.states),
+            (1, false, vec![vec![0]])
+        );
+        init.init_pruned = vec![1];
+        let f = reconstruct_first_invariant(&mut init, &any, 100).unwrap();
+        assert_eq!((f.code, f.ordered), (1, true));
+        init.init_code = 0;
+        init.init_pruned = vec![0, 2, 1];
+        let f = reconstruct_first_invariant(&mut init, &any, 100).unwrap();
+        assert_eq!(
+            (f.code, f.ordered, f.path.end),
+            (2, true, End::Pruned(PrunedEnd::Init(1)))
+        );
     }
 
     #[test]

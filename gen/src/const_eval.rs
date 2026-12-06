@@ -3525,8 +3525,9 @@ impl JvmProperties {
     fn get(&self, key: &str) -> R<CV> {
         let name = key.strip_prefix("-D").unwrap_or(key);
         if name.is_empty() {
-            // Java's `System.getProperty` throws IllegalArgumentException
-            return Err(eval_error("key can't be empty".into()));
+            // Java's `System.getProperty` throws IllegalArgumentException, no EvalException
+            // of a TLC module, which TLC reports as a core error
+            return Err(crate::cv::eval_error("key can't be empty".into()));
         }
         match PropertyPolicy::of(name) {
             PropertyPolicy::JvmOwned => Err(format!(

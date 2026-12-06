@@ -433,17 +433,17 @@ fn last_state(o: &Outcome, check: impl Fn(&Value) -> bool) -> Result<(), String>
     }
 }
 
-/// TraceTwoInv: x starts at 0 and steps to 1 or 2; A fails at 2 (B at 1, but A comes first
-/// in the cfg, and a level reports the earliest invariant whichever thread found it)
+/// TraceTwoInv: x starts at 0 and steps to 1 or 2; B fails at 1 and A at 2, and as in TLC the
+/// run reports B, as Next builds x = 1 first, whichever thread found which
 fn twoinv_valid(o: &Outcome) -> Result<(), String> {
     let xs = trace_of(o)?
         .iter()
         .map(|s| s["x"].as_i64().ok_or(format!("no x in {s}")))
         .collect::<Result<Vec<_>, _>>()?;
-    if xs == [0, 2] {
+    if xs == [0, 1] {
         Ok(())
     } else {
-        Err(format!("x goes {xs:?}, not 0 then 2"))
+        Err(format!("x goes {xs:?}, not 0 then 1"))
     }
 }
 
@@ -543,7 +543,7 @@ fn violations_stop_at_the_same_depth_with_a_valid_trace() {
                 .is_some_and(Vec::is_empty)
         })
     });
-    agree("trace_twoinv", s, "invariant A at 2", twoinv_valid);
+    agree("trace_twoinv", s, "invariant B at 2", twoinv_valid);
     // both processes hold one lock and wait on the other's
     agree("trace_deadlock", s, "deadlock at 3", deadlock_valid);
 }

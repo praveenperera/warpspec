@@ -11,8 +11,7 @@ use serde_json::{Value, json};
 use super::{Config, Counts, Engine, Expanded, Faults, Handed, MIN_PIECE, Misses, Store, decode, par_sort, search};
 use crate::checkpoint::{CheckpointArgs, Mode, Session};
 use crate::cset;
-use crate::generated::{Auto, CSet, Cause, FpTable, GenSink, LevelSink, RaisedOn, Spec, Stopped, first_failure, par_over, par_over_at, peak_rss, summary};
-use crate::trace;
+use crate::generated::{Auto, CSet, FpTable, GenSink, LevelSink, Spec, par_over, peak_rss, summary};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE};
 
 /// Probes after which a level-table insert overflows the span; linear probing at half load
@@ -28,48 +27,7 @@ pub(crate) struct Cpu<P: Spec> {
     /// Whether the level table doubles when one state's successors overflow it, as a search
     /// with an auto-sized table does, rather than stopping the run as `--slots` sets it
     grow: bool,
-    /// Current level depth (1-based for Next, 0 for Init), whether it is Init, and the
-    /// lowest invariant codes seen on pruned vs kept successors in this level
-    level_depth: u64,
-    level_seed: bool,
-    level_pruned: Option<(u32, P::St)>,
-    level_kept_inv: u32,
     _p: PhantomData<P>,
-}
-
-impl<P: Spec> Cpu<P> {
-    /// Attaches this level's search-time kept-vs-pruned origin to a stopped run so
-    /// `--trace-limit` and `--no-trace` never lose it
-    fn attach_origin(&self, err: color_eyre::Report) -> color_eyre::Report {
-        let mut stop = match err.downcast::<Stopped>() {
-            Ok(stop) => stop,
-            Err(err) => return err,
-        };
-        if let Cause::Invariant { code, .. } = stop.cause
-            && stop.raised_on == RaisedOn::Unknown
-        {
-            if self.level_seed {
-                stop.raised_on = RaisedOn::Initial;
-            } else {
-                let pruned_hit = self.level_pruned.filter(|&(c, _)| c == code);
-                let kept_hit = self.level_kept_inv == code;
-                match (pruned_hit, kept_hit) {
-                    (Some((_, parent)), false) => {
-                        stop.raised_on = RaisedOn::Pruned;
-                        stop.pruned_state = trace::pruned_state_tla::<P>(&parent, code, self.level_depth + 1);
-                    }
-                    (None, true) => {
-                        stop.raised_on = RaisedOn::Kept;
-                    }
-                    // both pruned and kept failed the same code in this level: leave
-                    // Unknown so `traced` settles emission order via `reconstruct` or
-                    // `first_inv_origin`
-                    _ => {}
-                }
-            }
-        }
-        color_eyre::Report::new(stop)
-    }
 }
 
 /// The filter's worker state: misses, packed, with their fingerprints
@@ -89,10 +47,6 @@ impl<P: Spec> Engine for Cpu<P> {
     }
 
     fn begin_level(&mut self, depth: u64) {
-        self.level_depth = depth;
-        self.level_seed = depth == 0;
-        self.level_pruned = None;
-        self.level_kept_inv = 0;
         crate::rt::set_level(depth);
     }
 
@@ -106,19 +60,17 @@ impl<P: Spec> Engine for Cpu<P> {
         let probes = if states[0].len() == 1 { MAX_PROBE } else { PROBES };
         let (level, inline) = (&self.level, self.inline);
         let sinks = if seed {
-            self.level_seed = true;
             let mut s = LevelSink::<P>::bounded(level, probes);
             for st in &states[0] {
                 s.emit(st);
             }
             vec![s]
         } else {
-            par_over_at(
+            par_over(
                 &states,
                 self.threads,
                 || LevelSink::<P>::bounded(level, probes),
-                |sink, i, s| {
-                    sink.set_parent(i as u64, *s);
+                |sink, s| {
                     if P::successors(s, inline, sink) == 0 && P::meta().check_deadlock {
                         sink.err |= ERR_DEADLOCK;
                     }
@@ -129,27 +81,13 @@ impl<P: Spec> Engine for Cpu<P> {
         let mut c = Counts::default();
         let mut full = false;
         let mut cands = Vec::with_capacity(sinks.len());
-        let mut chunk_pruned_at = (u64::MAX, u64::MAX);
-        let mut chunk_pruned: Option<(u32, P::St)> = None;
         for s in sinks {
             full |= s.err & ERR_TABLE_FULL != 0;
             c.gen_all += s.gen_all;
             c.gen_in += s.gen_in;
             // a successor CONSTRAINT pruned failed an invariant TLC still checks on it
             c.expand.add(Faults { err: s.err, inv: s.inv });
-            if s.inv != 0
-                && let Some(parent) = s.pruned_parent
-                && chunk_pruned.is_none_or(|(c, _)| s.inv < c || (s.inv == c && s.pruned_at < chunk_pruned_at))
-            {
-                chunk_pruned_at = s.pruned_at;
-                chunk_pruned = Some((s.inv, parent));
-            }
             cands.extend(s.cand.0);
-        }
-        if let Some((code, parent)) = chunk_pruned
-            && self.level_pruned.is_none_or(|(c, _)| code < c)
-        {
-            self.level_pruned = Some((code, parent));
         }
 
         let hot = &self.hot;
@@ -194,14 +132,10 @@ impl<P: Spec> Engine for Cpu<P> {
                 f.add(Faults { err: ERR_INVARIANT, inv: code });
             }
         });
-        let total = faults.into_iter().fold(Faults::default(), |mut a, f| {
+        Ok(faults.into_iter().fold(Faults::default(), |mut a, f| {
             a.add(f);
             a
-        });
-        if total.inv != 0 {
-            self.level_kept_inv = first_failure(self.level_kept_inv, total.inv);
-        }
-        Ok(total)
+        }))
     }
 
     fn checks_new(&self) -> bool {
@@ -285,8 +219,8 @@ pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: H
     // 8 bytes a slot
     let slots = floor_pow2(a.ram / 16 / 8, 1 << 20).min(1 << 26);
     let nb = floor_pow2(a.ram / 4 / cset::WORDS as u64 / 8, cset::MIN_NB).min(1 << 32);
-    let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8) as usize, grow: true, level_depth: r.tot.depth, level_seed: r.seed, level_pruned: None, level_kept_inv: 0, _p: PhantomData };
-    let (tot, spill) = super::resume::<P, _>(&mut eng, store, cfg.ram, threads, r).map_err(|e| eng.attach_origin(e))?;
+    let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8) as usize, grow: true, _p: PhantomData };
+    let (tot, spill) = super::resume::<P, _>(&mut eng, store, cfg.ram, threads, r)?;
     let secs = start.elapsed().as_secs_f64();
     let g = eng.hot.g;
     extra["level_slots"] = json!(slots);
@@ -302,10 +236,10 @@ pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: H
 pub(crate) fn run<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, cfg: &Config, ck: &CheckpointArgs, deadlock: bool) -> Result<Value> {
     let mut ck = Session::open::<P>(ck, Mode::Spill, deadlock)?;
     let t_alloc = Instant::now();
-    let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8).max(1) as usize, grow: false, level_depth: 0, level_seed: true, level_pruned: None, level_kept_inv: 0, _p: PhantomData };
+    let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8).max(1) as usize, grow: false, _p: PhantomData };
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
-    let (tot, spill, paused) = search::<P, _>(&mut eng, cfg, threads, false, ck.as_mut(), deadlock, true).map_err(|e| eng.attach_origin(e))?;
+    let (tot, spill, paused) = search::<P, _>(&mut eng, cfg, threads, false, ck.as_mut(), deadlock, true)?;
     let secs = start.elapsed().as_secs_f64();
     let g = eng.hot.g;
     let out = summary::<P>("cpu", &tot, secs, json!({"threads": threads, "level_slots": slots, "alloc_s": alloc_s, "inline": inline, "compact": {"buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes()}, "spill": spill}));
@@ -325,19 +259,7 @@ mod tests {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/spill-tests").join(dir);
         std::fs::create_dir_all(&dir)?;
         let cfg = Config { dir, ram: 1 << 30 };
-        let mut eng = Cpu::<P> {
-            level: FpTable::new(slots),
-            hot: CSet::new(1 << 16)?,
-            threads: 4,
-            inline: false,
-            chunk: 1024,
-            grow,
-            level_depth: 0,
-            level_seed: false,
-            level_pruned: None,
-            level_kept_inv: 0,
-            _p: PhantomData,
-        };
+        let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(1 << 16)?, threads: 4, inline: false, chunk: 1024, grow, _p: PhantomData };
         let (t, _, _) = search::<P, _>(&mut eng, &cfg, 4, false, None, P::meta().check_deadlock, true)?;
         Ok((t.distinct, t.gen_all, t.depth))
     }

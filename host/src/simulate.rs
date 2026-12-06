@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 
 use super::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 use crate::check_err;
-use crate::generated::{Cause, GenArgs, GenSink, PrunedFail, RaisedOn, SPEC_ERRORS, Spec, Stopped, first_failure};
+use crate::generated::{Cause, GenArgs, GenSink, InitFailure, PrunedFail, RaisedOn, SPEC_ERRORS, Spec, Stopped, first_failure, first_init_failure};
 use crate::liveness::{self, BehaviorViolation};
 use crate::trace::{self, PropertyKind, Target};
 
@@ -561,22 +561,15 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         })
     };
 
-    // TLC checks every initial state before it walks from any, so a failing one stops the run
-    // whatever the seed, the CONSTRAINT's pruned ones included
+    // TLC checks every initial state in Init's order before it walks from any, so the first
+    // that fails stops the run whatever the seed, the CONSTRAINT's pruned ones included
     crate::rt::set_thread_level(Some(0));
-    let (mut code, mut bad) = P::init().iter().fold((0, None), |(code, bad), s| {
-        let c = P::invariants_hold(s);
-        if c != 0 && first_failure(code, c) != code { (c, Some((vec![*s], End::Kept))) } else { (code, bad) }
-    });
-    for (j, &p) in P::meta().init_pruned.iter().enumerate() {
-        if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(p)
-            && first_failure(code, c) != code
-        {
-            (code, bad) = (c, Some((Vec::new(), End::PrunedInit(j))));
-        }
-    }
-    if let Some((states, end)) = bad {
-        let f = Failure { trace_id: 0, fault: Fault::Safety { err: ERR_INVARIANT, code }, states, end, regs: Vec::new() };
+    if let Some(first) = first_init_failure::<P>(|c| PrunedFail::parse::<P>(c).invariant() != 0)? {
+        let (states, end) = match first {
+            InitFailure::Kept { index, .. } => (vec![P::init()[index]], End::Kept),
+            InitFailure::Pruned { index, .. } => (Vec::new(), End::PrunedInit(index)),
+        };
+        let f = Failure { trace_id: 0, fault: Fault::Safety { err: ERR_INVARIANT, code: first.code() }, states, end, regs: Vec::new() };
         return finish::<P>(f, traced, summary(&Tally::default(), None));
     }
 
