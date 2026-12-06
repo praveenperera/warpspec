@@ -11,7 +11,7 @@ use crate::error::{Fault, R};
 use crate::ir::{Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot};
 use crate::load::Program;
 use crate::memory::Gate;
-use crate::value::{self, Dom, Lazy, Listed, Origin, Value};
+use crate::value::{self, Dom, Items, Lazy, Listed, Origin, Value};
 
 /// The frames of local names, innermost first
 pub(crate) type Env<'p> = Option<Rc<Frame<'p>>>;
@@ -600,7 +600,7 @@ impl<'p> Machine<'p> {
                 if reducible {
                     return members.subset(out, budget);
                 }
-                Ok(members.unreduced(out, Origin::Filter(set, Listed::default())))
+                members.unreduced(out, Origin::Filter(set, Listed::default()), budget)
             }
             Expr::SetMap(body, binds) => {
                 let sets = self.bind_sets(binds, env, cx)?;
@@ -624,7 +624,8 @@ impl<'p> Machine<'p> {
                     let k = if single {
                         keys[0].clone()
                     } else {
-                        Value::tuple(keys.to_vec())
+                        // one key a bound name
+                        Value::tuple(Items::small(keys.to_vec()))
                     };
                     // an outer label or build keeps its own, stricter mode
                     let was = self.effects.get();
@@ -1466,14 +1467,14 @@ pub(crate) enum Members {
     Interval(i64, usize),
     /// `SUBSET` of a listed set, each subset made when it is reached, so a search that stops
     /// at a limit never lists them all
-    Subset(Rc<[Value]>, usize),
+    Subset(Items<Value>, usize),
     /// A lazy union `a \cup b` whose sides are enumerated in order without deduplicating, as
     /// TLC's `SetCupValue.Enumerator` does
     Pair(Box<Members>, Box<Members>),
-    Listed(Rc<[Value]>),
+    Listed(Items<Value>),
     /// Members in TLC's `elements()` order, unsorted and with repeats, as a filter,
     /// intersection or difference built over a lazy union meets them
-    Walk(Rc<[Value]>),
+    Walk(Items<Value>),
 }
 
 impl Members {
@@ -1527,15 +1528,24 @@ impl Members {
     /// a union's sides left them unsorted or repeated
     pub(crate) fn subset(&self, picked: Vec<Value>, budget: value::Budget<'_>) -> R<Value> {
         if self.sorted() {
-            return Ok(Value::set_sorted(picked));
+            return Ok(Value::set_sorted(budget.items(picked)?));
         }
         Value::set_unsized(picked, budget, false)
     }
 
     /// The set TLC keeps lazy of `picked`, members taken from these in order, built from
     /// `origin`, which keeps the order these were met in where they are unsorted
-    pub(crate) fn unreduced(&self, picked: Vec<Value>, origin: Origin) -> Value {
-        Value::unreduced_walk(picked, self.sorted(), origin)
+    pub(crate) fn unreduced(
+        &self,
+        picked: Vec<Value>,
+        origin: Origin,
+        budget: value::Budget<'_>,
+    ) -> R<Value> {
+        Ok(Value::unreduced_walk(
+            budget.items(picked)?,
+            self.sorted(),
+            origin,
+        ))
     }
 
     /// Whether the members are in TLC's order without repeats
@@ -1618,29 +1628,29 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
     Ok(match f {
         Value::Seq(xs, dom) => {
             let i = k.as_int()? as usize - 1;
-            let mut v = xs.to_vec();
+            let mut v = budget.to_vec(xs)?;
             v[i] = new;
-            Value::Seq(Rc::from(v), *dom)
+            Value::Seq(budget.items(v)?, *dom)
         }
         Value::Rec(fs) => {
             let Value::Str(a) = k else {
                 unreachable!("a record's key is a string")
             };
-            let mut v = fs.to_vec();
+            let mut v = budget.to_vec(fs)?;
             if let Some(slot) = v.iter_mut().find(|(n, _)| n == a) {
                 slot.1 = new;
             }
-            Value::Rec(Rc::from(v))
+            Value::Rec(budget.items(v)?)
         }
         Value::Fun(kv, dom) => {
-            let mut v = kv.to_vec();
+            let mut v = budget.to_vec(kv)?;
             for slot in v.iter_mut() {
                 if value::eq(&slot.0, k, budget)? {
                     slot.1 = new;
                     break;
                 }
             }
-            Value::Fun(Rc::from(v), *dom)
+            Value::Fun(budget.items(v)?, *dom)
         }
         _ => unreachable!("only a function has a key in its domain"),
     })

@@ -615,8 +615,9 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     self.m.bind_sets(binds, env, &cx)?
                 };
                 let mut items: Vec<(&'p Expr, Env<'p>)> = Vec::new();
+                let budget = self.m.budget();
                 self.m.each_binding(binds, &sets, env, &mut |env| {
-                    items.push((&**body, env.clone()));
+                    budget.push(&mut items, (&**body, env.clone()))?;
                     Ok(true)
                 })?;
                 // TLC takes the first instance, then conses the others onto its list of

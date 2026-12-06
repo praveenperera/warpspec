@@ -205,6 +205,19 @@ fn address_space_limit() -> Option<u64> {
     None
 }
 
+/// Keeps every thread's allocations in the one heap glibc's `malloc` starts with when the
+/// process has an address-space limit: a thread's first allocation otherwise reserves a heap
+/// of 64 MiB of address space for it, and when the limit leaves no room for that, glibc maps
+/// each of the thread's allocations, however small, as a page of its own, so the
+/// interpreter's thread fills the limit and aborts before its memory gate measures anything
+pub(crate) fn one_heap_under_an_address_limit() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if address_space_limit().is_some() {
+        // SAFETY: mallopt sets one of malloc's tunables, under malloc's own lock
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
+    }
+}
+
 /// A number from the variable `name`, else `default`
 fn limit_var(name: &str, default: u64) -> u64 {
     std::env::var(name)

@@ -150,11 +150,71 @@ impl<'a> Budget<'a> {
         Ok(v)
     }
 
-    /// `xs` as the shared slice a value holds, which copies them: the copy is admitted as
+    /// `xs` as the entries a value holds, which copies them: the copy is admitted as
     /// [`Budget::push`] admits a growth
-    pub fn shared<T>(&self, xs: Vec<T>) -> R<Rc<[T]>> {
+    pub fn items<T>(&self, xs: Vec<T>) -> R<Items<T>> {
         self.admit_items::<T>(xs.len())?;
-        Ok(Rc::from(xs))
+        Ok(Items(Rc::from(xs)))
+    }
+
+    /// A copy of `xs` as the entries a value holds, admitted as [`Budget::items`] admits one,
+    /// with no vector between
+    pub fn items_of<T: Clone>(&self, xs: &[T]) -> R<Items<T>> {
+        self.admit_items::<T>(xs.len())?;
+        Ok(Items(Rc::from(xs)))
+    }
+
+    /// The `n` entries `xs` yields as the entries a value holds, admitted before any is
+    /// made: built in one allocation where `xs` knows its length exactly, as a chain or a map
+    /// over slices does
+    pub fn items_from<T>(&self, n: usize, xs: impl Iterator<Item = T>) -> R<Items<T>> {
+        self.admit_items::<T>(n)?;
+        Ok(Items(xs.collect()))
+    }
+
+    /// A copy of `xs` as a vector to build a value from, admitted as [`Budget::vec`] admits
+    /// one
+    pub fn to_vec<T: Clone>(&self, xs: &[T]) -> R<Vec<T>> {
+        let mut v = self.vec(xs.len())?;
+        v.extend_from_slice(xs);
+        Ok(v)
+    }
+
+    /// What `xs` yields, as a vector to build a value from, each growth admitted as
+    /// [`Budget::push`] admits it
+    pub fn collect<T>(&self, xs: impl IntoIterator<Item = T>) -> R<Vec<T>> {
+        let xs = xs.into_iter();
+        let mut v = self.vec(xs.size_hint().0)?;
+        for x in xs {
+            self.push(&mut v, x)?;
+        }
+        Ok(v)
+    }
+
+    /// The values `xs` yields until one fails, as a vector to build a value from, each growth
+    /// admitted as [`Budget::push`] admits it
+    pub fn try_collect<T>(&self, xs: impl IntoIterator<Item = R<T>>) -> R<Vec<T>> {
+        let xs = xs.into_iter();
+        let mut v = self.vec(xs.size_hint().0)?;
+        for x in xs {
+            self.push(&mut v, x?)?;
+        }
+        Ok(v)
+    }
+
+    /// Makes room in `s`, a string being built, for `n` more bytes, admitting the growth as
+    /// [`Budget::push`] admits one
+    pub fn reserve_str(&self, s: &mut String, n: usize) -> R<()> {
+        if s.capacity() - s.len() >= n {
+            return Ok(());
+        }
+        let want = s
+            .capacity()
+            .saturating_mul(2)
+            .max(s.len().saturating_add(n));
+        self.admit(want as u64)?;
+        s.try_reserve_exact(want - s.len())
+            .map_err(|_| self.failed::<u8>(want))
     }
 
     /// Stops the check where allocating `n` values of type `T` failed
@@ -267,6 +327,68 @@ impl Interner {
     }
 }
 
+/// The entries of a listed set, a sequence, a record or a function, shared by the values that
+/// hold them. Made only empty or by a [`Budget`] (`items`, `items_of`, `items_from`), which
+/// admits them against the memory the check may hold, so no value's entries are allocated
+/// past the memory gate
+pub struct Items<T>(Rc<[T]>);
+
+impl<T> Items<T> {
+    /// No entries
+    pub fn empty() -> Self {
+        Items(Rc::from(Vec::new()))
+    }
+
+    /// A few entries, which a fixed bound or the spec's text caps far below what the memory
+    /// gate admits, such as the members of `BOOLEAN` or a state's variables
+    pub(crate) fn small(xs: Vec<T>) -> Self {
+        Self::small_shared(Rc::from(xs))
+    }
+
+    /// [`Items::small`] of entries already shared, such as a state's variables
+    pub(crate) fn small_shared(xs: Rc<[T]>) -> Self {
+        assert!(
+            (xs.len() as u64).saturating_mul(size_of::<T>() as u64) < ADMIT_FROM,
+            "{} entries are too many to skip the memory gate",
+            xs.len()
+        );
+        Items(xs)
+    }
+
+    /// Whether `a` and `b` share their entries
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        Rc::ptr_eq(&a.0, &b.0)
+    }
+}
+
+impl<T> Clone for Items<T> {
+    fn clone(&self) -> Self {
+        Items(self.0.clone())
+    }
+}
+
+impl<T: PartialEq> PartialEq for Items<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Items::ptr_eq(self, other) || self[..] == other[..]
+    }
+}
+
+impl<T: Eq> Eq for Items<T> {}
+
+impl<T: Hash> Hash for Items<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self[..].hash(state);
+    }
+}
+
+impl<T> std::ops::Deref for Items<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
 /// A TLA+ value
 #[derive(Clone)]
 pub enum Value {
@@ -275,14 +397,14 @@ pub enum Value {
     Str(Atom),
     Model(Atom),
     /// Members sorted in TLC's order, without duplicates
-    Set(Rc<[Value]>),
+    Set(Items<Value>),
     /// A tuple, a sequence, or any function on `1..n`, with the form its domain was built in
-    Seq(Rc<[Value]>, Dom),
+    Seq(Items<Value>, Dom),
     /// A function on a nonempty set of strings, sorted by field
-    Rec(Rc<[(Atom, Value)]>),
+    Rec(Items<(Atom, Value)>),
     /// Any other function, sorted by key, with the form its domain was built in, which is
     /// [`Dom::Interval`] only when its keys are consecutive integers
-    Fun(Rc<[(Value, Value)]>, Dom),
+    Fun(Items<(Value, Value)>, Dom),
     /// A set not listed
     Lazy(Rc<Lazy>),
 }
@@ -346,13 +468,13 @@ pub enum Lazy {
     /// built it, in the order [`Walk`] says, with the sets TLC built it from. TLC's
     /// `-maxSetSize` bounds it only where TLC normalizes it, never in a membership test or an
     /// `x' \in` walk
-    Unreduced(Rc<[Value]>, Walk, Origin),
+    Unreduced(Items<Value>, Walk, Origin),
     /// A lazy set other than an interval kept inside a value or a state, listed sorted and
     /// without repeats, and the set TLC holds there, the second value. TLC holds no set
     /// enumeration there, so the set is never `Reducible`, and TLC tests a member against
     /// the set it holds rather than the listing. Listing it settled `-maxSetSize`, which
     /// bounds the same count wherever it is listed again
-    Held(Rc<[Value]>, Value),
+    Held(Items<Value>, Value),
 }
 
 /// The sets TLC built a [`Lazy::Unreduced`] set from, which it tests a member against
@@ -432,17 +554,17 @@ impl Value {
 
     /// The empty set
     pub fn empty_set() -> Value {
-        Value::Set(Rc::from(Vec::new()))
+        Value::Set(Items::empty())
     }
 
     /// The empty sequence
     pub fn empty_seq() -> Value {
-        Value::Seq(Rc::from(Vec::new()), Dom::Interval)
+        Value::Seq(Items::empty(), Dom::Interval)
     }
 
     /// A tuple, whose domain is the interval `1..n`
-    pub(crate) fn tuple(xs: impl Into<Rc<[Value]>>) -> Value {
-        Value::Seq(xs.into(), Dom::Interval)
+    pub(crate) fn tuple(xs: Items<Value>) -> Value {
+        Value::Seq(xs, Dom::Interval)
     }
 
     pub fn kind(&self) -> Kind {
@@ -506,22 +628,29 @@ impl Value {
     /// when it must) built from `origin`, whose members, `xs`, the interpreter met in TLC's
     /// `elements()` order: sorted and without repeats where `sorted` says the walk was. It is
     /// kept apart from a listed set so `-maxSetSize` bounds it only where TLC normalizes it
-    pub(crate) fn unreduced_walk(xs: Vec<Value>, sorted: bool, origin: Origin) -> Value {
+    pub(crate) fn unreduced_walk(xs: Items<Value>, sorted: bool, origin: Origin) -> Value {
         let walk = if sorted { Walk::Sorted } else { Walk::Elements };
-        Value::Lazy(Rc::new(Lazy::Unreduced(Rc::from(xs), walk, origin)))
+        Value::Lazy(Rc::new(Lazy::Unreduced(xs, walk, origin)))
     }
 
     /// A set enumeration or `{e : x \in S}` of `xs` as TLC builds it: sorted where its
     /// members compare, else held unsorted as [`Origin::Enum`], which TLC sorts only where it
     /// lists the set
     pub(crate) fn enumeration(xs: Vec<Value>, budget: Budget<'_>) -> R<Value> {
-        let written = (xs.len() > 1).then(|| xs.clone());
+        let written = match xs.len() > 1 {
+            true => Some(budget.to_vec(&xs)?),
+            false => None,
+        };
         match Self::set_unsized(xs, budget, false) {
             Err(Fault::MaybeEval(_)) if let Some(mut xs) = written => {
                 for x in &mut xs {
                     normalize_in_place(x, budget)?;
                 }
-                Ok(Value::unreduced_walk(xs, false, Origin::Enum))
+                Ok(Value::unreduced_walk(
+                    budget.items(xs)?,
+                    false,
+                    Origin::Enum,
+                ))
             }
             r => r,
         }
@@ -545,12 +674,12 @@ impl Value {
         } else {
             unsorted(r, "a set")?;
         }
-        Ok(Value::Set(budget.shared(xs)?))
+        Ok(Value::Set(budget.items(xs)?))
     }
 
     /// A set from members already sorted and deduplicated
-    pub(crate) fn set_sorted(xs: Vec<Value>) -> Value {
-        Value::Set(Rc::from(xs))
+    pub(crate) fn set_sorted(xs: Items<Value>) -> Value {
+        Value::Set(xs)
     }
 
     /// A sequence or tuple
@@ -558,7 +687,7 @@ impl Value {
         for x in &mut xs {
             normalize_in_place(x, budget)?;
         }
-        Ok(Value::tuple(budget.shared(xs)?))
+        Ok(Value::tuple(budget.items(xs)?))
     }
 
     /// A function from its graph, keys in any order and distinct, in its canonical form, its
@@ -572,9 +701,7 @@ impl Value {
             try_sort_by(&mut kv, budget, |a, b| cmp(&a.0, &b.0, budget)),
             "a function's keys",
         )?;
-        // its canonical form copies the graph once more
-        budget.admit_items::<(Value, Value)>(kv.len())?;
-        Ok(fun_sorted(kv, dom))
+        fun_sorted(kv, dom, budget)
     }
 
     /// A record from its fields, in any order and distinct
@@ -586,22 +713,22 @@ impl Value {
             return Ok(Value::empty_seq());
         }
         fs.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(Value::Rec(Rc::from(fs)))
+        Ok(Value::Rec(budget.items(fs)?))
     }
 
     /// The members of a set, listed under `budget` (enforcing TLC's `ValueVec` set bound, as
     /// `toSetEnum` does)
-    pub(crate) fn members(&self, budget: Budget<'_>) -> R<Rc<[Value]>> {
+    pub(crate) fn members(&self, budget: Budget<'_>) -> R<Items<Value>> {
         self.members_inner(budget, true)
     }
 
     /// The members of a set for lazy iteration (`.elements()` in TLC), which does not grow a
     /// `ValueVec` and therefore does not trigger `-maxSetSize`
-    pub(crate) fn members_for_enum(&self, budget: Budget<'_>) -> R<Rc<[Value]>> {
+    pub(crate) fn members_for_enum(&self, budget: Budget<'_>) -> R<Items<Value>> {
         self.members_inner(budget, false)
     }
 
-    fn members_inner(&self, budget: Budget<'_>, check_bound: bool) -> R<Rc<[Value]>> {
+    fn members_inner(&self, budget: Budget<'_>, check_bound: bool) -> R<Items<Value>> {
         match self {
             Value::Set(xs) => Ok(xs.clone()),
             Value::Lazy(l) => match materialize_inner(l, budget, check_bound)? {
@@ -635,7 +762,7 @@ impl Value {
 
     /// The members of a listed set: a set enumeration, or a set TLC holds lazily that the
     /// interpreter listed to keep inside a value or state, which equals its listing
-    pub(crate) fn listed(&self) -> Option<&Rc<[Value]>> {
+    pub(crate) fn listed(&self) -> Option<&Items<Value>> {
         match self {
             Value::Set(xs) => Some(xs),
             Value::Lazy(l) => match &**l {
@@ -666,16 +793,16 @@ impl Value {
     }
 
     /// The domain of a function, in the form it was built in
-    pub fn domain(&self) -> R<Value> {
+    pub(crate) fn domain(&self, budget: Budget<'_>) -> R<Value> {
         match self {
             Value::Seq(xs, Dom::Interval) => {
                 Ok(Value::Lazy(Rc::new(Lazy::Interval(1, xs.len() as i64))))
             }
             Value::Seq(xs, Dom::Listed | Dom::Unbuilt) => Ok(Value::set_sorted(
-                (1..=xs.len() as i64).map(Value::Int).collect(),
+                budget.items_from(xs.len(), (1..=xs.len() as i64).map(Value::Int))?,
             )),
             Value::Rec(fs) => Ok(Value::set_sorted(
-                fs.iter().map(|(a, _)| Value::Str(a.clone())).collect(),
+                budget.items_from(fs.len(), fs.iter().map(|(a, _)| Value::Str(a.clone())))?,
             )),
             Value::Fun(kv, Dom::Interval) => match (kv.first(), kv.last()) {
                 (Some((Value::Int(a), _)), Some((Value::Int(b), _))) => {
@@ -684,7 +811,7 @@ impl Value {
                 _ => unreachable!("a function on an interval has integer keys"),
             },
             Value::Fun(kv, Dom::Listed | Dom::Unbuilt) => Ok(Value::set_sorted(
-                kv.iter().map(|(k, _)| k.clone()).collect(),
+                budget.items_from(kv.len(), kv.iter().map(|(k, _)| k.clone()))?,
             )),
             v => Err(Fault::eval(format!(
                 "Attempted to compute the domain of {} {}, which is not a function",
@@ -695,20 +822,19 @@ impl Value {
     }
 
     /// The function's graph, in key order
-    pub fn graph(&self) -> Option<Vec<(Value, Value)>> {
-        Some(match self {
-            Value::Seq(xs, _) => xs
-                .iter()
-                .enumerate()
-                .map(|(i, x)| (Value::Int(i as i64 + 1), x.clone()))
-                .collect(),
-            Value::Rec(fs) => fs
-                .iter()
-                .map(|(a, v)| (Value::Str(a.clone()), v.clone()))
-                .collect(),
-            Value::Fun(kv, _) => kv.to_vec(),
-            _ => return None,
-        })
+    pub(crate) fn graph(&self, budget: Budget<'_>) -> R<Option<Vec<(Value, Value)>>> {
+        Ok(Some(match self {
+            Value::Seq(xs, _) => budget.collect(
+                xs.iter()
+                    .enumerate()
+                    .map(|(i, x)| (Value::Int(i as i64 + 1), x.clone())),
+            )?,
+            Value::Rec(fs) => {
+                budget.collect(fs.iter().map(|(a, v)| (Value::Str(a.clone()), v.clone())))?
+            }
+            Value::Fun(kv, _) => budget.to_vec(kv)?,
+            _ => return Ok(None),
+        }))
     }
 
     /// `f[k]`, or None when `k` is not in the domain; an error where TLC cannot compare `k`
@@ -777,6 +903,20 @@ impl Value {
     }
 
     fn write_as(&self, out: &mut String, mode: Writing<'_>) -> R<()> {
+        // `ToString` writes a string as large as the value, so in strict writing the text
+        // keeps room for the next leaf or delimiter, admitted as it grows; a message is
+        // written unadmitted, as it must not fail
+        let room = |out: &mut String, n: usize| match mode {
+            Writing::Strict(budget) => budget.reserve_str(out, WRITE_SLACK.saturating_add(n)),
+            Writing::Diagnostic => Ok(()),
+        };
+        // an escaped character takes at most two bytes per byte
+        let leaf = match self {
+            Value::Str(s) => s.as_str().len().saturating_mul(2),
+            Value::Model(s) => s.as_str().len(),
+            _ => 0,
+        };
+        room(out, leaf)?;
         let list = |out: &mut String, open: &str, xs: &[Value], close: &str| -> R<()> {
             out.push_str(open);
             for (i, x) in xs.iter().enumerate() {
@@ -784,6 +924,7 @@ impl Value {
                     out.push_str(", ");
                 }
                 x.write_as(out, mode)?;
+                room(out, 0)?;
             }
             out.push_str(close);
             Ok(())
@@ -803,9 +944,11 @@ impl Value {
                     if i > 0 {
                         out.push_str(", ");
                     }
+                    room(out, n.as_str().len())?;
                     out.push_str(n.as_str());
                     out.push_str(" |-> ");
                     v.write_as(out, mode)?;
+                    room(out, 0)?;
                 }
                 out.push(']');
             }
@@ -816,8 +959,10 @@ impl Value {
                         out.push_str(" @@ ");
                     }
                     k.write_as(out, mode)?;
+                    room(out, 0)?;
                     out.push_str(" :> ");
                     v.write_as(out, mode)?;
+                    room(out, 0)?;
                 }
                 out.push(')');
             }
@@ -833,6 +978,7 @@ impl Value {
                 Lazy::Seq(s) => {
                     out.push_str("Seq(");
                     s.write_as(out, mode)?;
+                    room(out, 0)?;
                     out.push(')');
                 }
                 l => match mode {
@@ -948,7 +1094,7 @@ impl PartialEq for Value {
                 (None, None) => {}
             }
             if let (Some(a), Some(b)) = (self.listed(), other.listed()) {
-                return Rc::ptr_eq(a, b) || a[..] == b[..];
+                return Items::ptr_eq(a, b) || a[..] == b[..];
             }
         }
         match (self, other) {
@@ -957,10 +1103,10 @@ impl PartialEq for Value {
             (Value::Str(a), Value::Str(b)) | (Value::Model(a), Value::Model(b)) => a == b,
             // a function's domain form is how TLC holds it, not part of the value
             (Value::Set(a), Value::Set(b)) | (Value::Seq(a, _), Value::Seq(b, _)) => {
-                Rc::ptr_eq(a, b) || a[..] == b[..]
+                Items::ptr_eq(a, b) || a[..] == b[..]
             }
-            (Value::Rec(a), Value::Rec(b)) => Rc::ptr_eq(a, b) || a[..] == b[..],
-            (Value::Fun(a, _), Value::Fun(b, _)) => Rc::ptr_eq(a, b) || a[..] == b[..],
+            (Value::Rec(a), Value::Rec(b)) => Items::ptr_eq(a, b) || a[..] == b[..],
+            (Value::Fun(a, _), Value::Fun(b, _)) => Items::ptr_eq(a, b) || a[..] == b[..],
             (Value::Lazy(a), Value::Lazy(b)) => a == b,
             _ => false,
         }
@@ -1070,9 +1216,11 @@ fn lists_interval(v: &Value, a: i64, b: i64) -> bool {
 /// compare them being unequal
 pub(crate) fn same(a: &Value, b: &Value, budget: Budget<'_>) -> bool {
     let shared = match (a, b) {
-        (Value::Set(x), Value::Set(y)) | (Value::Seq(x, _), Value::Seq(y, _)) => Rc::ptr_eq(x, y),
-        (Value::Rec(x), Value::Rec(y)) => Rc::ptr_eq(x, y),
-        (Value::Fun(x, _), Value::Fun(y, _)) => Rc::ptr_eq(x, y),
+        (Value::Set(x), Value::Set(y)) | (Value::Seq(x, _), Value::Seq(y, _)) => {
+            Items::ptr_eq(x, y)
+        }
+        (Value::Rec(x), Value::Rec(y)) => Items::ptr_eq(x, y),
+        (Value::Fun(x, _), Value::Fun(y, _)) => Items::ptr_eq(x, y),
         (Value::Lazy(x), Value::Lazy(y)) => Rc::ptr_eq(x, y),
         _ => false,
     };
@@ -1178,7 +1326,10 @@ pub(crate) fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
         }
         _ if a.is_fcn() && b.is_fcn() => {
             mixed(a, b)?;
-            let (g, h) = (a.graph().unwrap_or_default(), b.graph().unwrap_or_default());
+            let (g, h) = (
+                a.graph(budget)?.unwrap_or_default(),
+                b.graph(budget)?.unwrap_or_default(),
+            );
             match g.len().cmp(&h.len()) {
                 Ordering::Equal => {}
                 o => return Ok(o),
@@ -1279,7 +1430,7 @@ pub(crate) fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             }
         }
         (Value::Set(x), Value::Set(y)) => {
-            if Rc::ptr_eq(x, y) {
+            if Items::ptr_eq(x, y) {
                 return Ok(true);
             }
             if x.len() != y.len() {
@@ -1320,7 +1471,10 @@ pub(crate) fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
         }
         _ if a.is_fcn() && b.is_fcn() => {
             mixed(a, b)?;
-            let (g, h) = (a.graph().unwrap_or_default(), b.graph().unwrap_or_default());
+            let (g, h) = (
+                a.graph(budget)?.unwrap_or_default(),
+                b.graph(budget)?.unwrap_or_default(),
+            );
             if g.len() != h.len() {
                 return Ok(false);
             }
@@ -1654,6 +1808,10 @@ enum Writing<'a> {
     Diagnostic,
 }
 
+/// The room strict writing keeps for the delimiters and the number or name written next,
+/// beyond a string or name's own length
+const WRITE_SLACK: usize = 64;
+
 /// TLC's `enumBound`: TLC lists a set of functions, records or tuples it writes when it has
 /// fewer members than this, and writes it as an expression otherwise
 const TLC_ENUM_BOUND: u64 = 2000;
@@ -1667,7 +1825,11 @@ const TLC_LISTED_SUBSET_BASE: u64 = 7;
 /// the expression it writes otherwise
 fn write_strict_lazy(out: &mut String, l: &Lazy, budget: Budget<'_>) -> R<()> {
     let listed = |out: &mut String| materialize(l, budget)?.write_as(out, Writing::Strict(budget));
-    let written = |v: &Value, out: &mut String| v.write_as(out, Writing::Strict(budget));
+    // as in `Value::write_as`, the text keeps room for the delimiter after each part
+    let written = |v: &Value, out: &mut String| {
+        v.write_as(out, Writing::Strict(budget))?;
+        budget.reserve_str(out, WRITE_SLACK)
+    };
     match l {
         // TLC normalizes the set to write it, which -maxSetSize bounds
         Lazy::Unreduced(..) => listed(out),
@@ -1746,6 +1908,7 @@ fn write_strict_lazy(out: &mut String, l: &Lazy, budget: Budget<'_>) -> R<()> {
                 if i > 0 {
                     out.push_str(", ");
                 }
+                budget.reserve_str(out, WRITE_SLACK.saturating_add(n.as_str().len()))?;
                 out.push_str(n.as_str());
                 out.push_str(": ");
                 written(s, out)?;
@@ -2049,6 +2212,8 @@ pub(crate) fn try_sort_by<T>(
     if sorted {
         return Ok(());
     }
+    // the stable sort takes a scratch buffer of up to `v`'s length
+    budget.admit_items::<T>(v.len())?;
     let mut err = None;
     v.sort_by(|a, b| {
         if err.is_some() {
@@ -2074,34 +2239,38 @@ pub(crate) fn try_sort_by<T>(
 
 /// A function's canonical form from its graph sorted by key, keys distinct, its domain in
 /// form `dom`, which is kept as an interval only when the keys are consecutive integers
-pub(crate) fn fun_sorted(kv: Vec<(Value, Value)>, dom: Dom) -> Value {
+pub(crate) fn fun_sorted(kv: Vec<(Value, Value)>, dom: Dom, budget: Budget<'_>) -> R<Value> {
     if kv.is_empty() {
-        return Value::empty_seq();
+        return Ok(Value::empty_seq());
     }
     let consecutive_from = |lo: i64| {
         kv.iter()
             .enumerate()
             .all(|(i, (k, _))| matches!(k, Value::Int(n) if Some(*n) == lo.checked_add(i as i64)))
     };
+    // the canonical form copies the graph once more
+    let n = kv.len();
     if consecutive_from(1) {
-        return Value::Seq(kv.into_iter().map(|(_, v)| v).collect(), dom);
+        return Ok(Value::Seq(
+            budget.items_from(n, kv.into_iter().map(|(_, v)| v))?,
+            dom,
+        ));
     }
     if kv.iter().all(|(k, _)| matches!(k, Value::Str(_))) {
-        return Value::Rec(
-            kv.into_iter()
-                .map(|(k, v)| match k {
-                    Value::Str(a) => (a, v),
-                    _ => unreachable!("every key is a string"),
-                })
-                .collect(),
-        );
+        return Ok(Value::Rec(budget.items_from(
+            n,
+            kv.into_iter().map(|(k, v)| match k {
+                Value::Str(a) => (a, v),
+                _ => unreachable!("every key is a string"),
+            }),
+        )?));
     }
     let dom = match (dom, &kv[0].0) {
         (Dom::Interval, Value::Int(lo)) if consecutive_from(*lo) => Dom::Interval,
         (Dom::Unbuilt, _) => Dom::Unbuilt,
         _ => Dom::Listed,
     };
-    Value::Fun(Rc::from(kv), dom)
+    Ok(Value::Fun(budget.items(kv)?, dom))
 }
 
 /// `v` as TLC keeps it inside a value or a state: see [`Value::normalized`]. An interval
@@ -2150,7 +2319,7 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
 /// The members of `v` in the order written where `v` is a set enumeration whose members do
 /// not compare ([`Origin::Enum`]), a `SetEnumValue` TLC holds unsorted and walks in that order
 /// as a `Reducible` operand of `\cap` or `\`
-pub(crate) fn unsorted_enum(v: &Value) -> Option<&Rc<[Value]>> {
+pub(crate) fn unsorted_enum(v: &Value) -> Option<&Items<Value>> {
     match v {
         Value::Lazy(l) => match &**l {
             Lazy::Unreduced(xs, _, Origin::Enum) => Some(xs),
@@ -2293,7 +2462,7 @@ fn unsorted(r: R<()>, what: &str) -> R<()> {
 
 /// The `i`th subset of `base`, a listed set of fewer than 63 members, in TLC's order on sets: by size, then by members in order, so `SUBSET S` is walked without
 /// listing it
-pub fn subset_at(base: &[Value], mut i: u64) -> Value {
+pub(crate) fn subset_at(base: &[Value], mut i: u64) -> Value {
     let n = base.len() as u64;
     // binomials C(m, j) for m <= n, which fit as their sum, 2^n, does
     let choose = |m: u64, j: u64| -> u64 {
@@ -2323,7 +2492,8 @@ pub fn subset_at(base: &[Value], mut i: u64) -> Value {
         out.push(base[c as usize].clone());
         c += 1;
     }
-    Value::set_sorted(out)
+    // fewer than 63 members
+    Value::set_sorted(Items::small(out))
 }
 
 /// A lazy set listed under `budget` (enforcing TLC's `ValueVec` set bound), or Unsupported
@@ -2344,7 +2514,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         }
         return match walk {
             Walk::Sorted => Ok(Value::Set(xs.clone())),
-            Walk::Elements => Value::set_unsized(xs.to_vec(), budget, false),
+            Walk::Elements => Value::set_unsized(budget.to_vec(xs)?, budget, false),
         };
     }
     if let Lazy::Cup(a, b) = l {
@@ -2411,7 +2581,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 budget.tick()?;
                 out.push(Value::Int(i));
             }
-            Ok(Value::Set(budget.shared(out)?))
+            Ok(Value::Set(budget.items(out)?))
         }
         Lazy::Subset(s) => {
             let base = s.members_for_enum(budget)?;
@@ -2421,7 +2591,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 budget.tick()?;
                 out.push(subset_at(&base, i));
             }
-            Ok(Value::Set(budget.shared(out)?))
+            Ok(Value::Set(budget.items(out)?))
         }
         // the one function on an empty domain, whatever the range
         Lazy::FunSet(d, _) if is_empty(d) => {
@@ -2431,19 +2601,19 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         Lazy::FunSet(d, r) => {
             let (dom, rng) = (d.members_for_enum(budget)?, r.members_for_enum(budget)?);
             let mut out = Vec::new();
-            let mut idx = vec![0usize; dom.len()];
+            let mut idx = budget.collect(std::iter::repeat_n(0usize, dom.len()))?;
             if !dom.is_empty() && rng.is_empty() {
                 return Ok(Value::empty_set());
             }
             loop {
                 budget.tick()?;
-                let kv: Vec<(Value, Value)> = dom
-                    .iter()
-                    .zip(&idx)
-                    .map(|(k, &i)| (k.clone(), rng[i].clone()))
-                    .collect();
+                let kv = budget.collect(
+                    dom.iter()
+                        .zip(&idx)
+                        .map(|(k, &i)| (k.clone(), rng[i].clone())),
+                )?;
                 // TLC builds each function on the domain as the set of functions holds it
-                budget.push(&mut out, fun_sorted(kv, Dom::of(d)))?;
+                budget.push(&mut out, fun_sorted(kv, Dom::of(d), budget)?)?;
                 // the last key changes fastest
                 let mut j = dom.len();
                 loop {
@@ -2460,7 +2630,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
             }
         }
         Lazy::RecSet(fs) => {
-            let mut sets: Vec<Rc<[Value]>> = Vec::with_capacity(fs.len());
+            let mut sets: Vec<Items<Value>> = Vec::with_capacity(fs.len());
             for (_, s) in fs {
                 let m = s.members_for_enum(budget)?;
                 if m.is_empty() {
@@ -2472,14 +2642,14 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
             let mut idx = vec![0usize; fs.len()];
             loop {
                 budget.tick()?;
-                let mut rec: Vec<(Atom, Value)> = fs
-                    .iter()
-                    .zip(&idx)
-                    .zip(&sets)
-                    .map(|(((a, _), &i), s)| (a.clone(), s[i].clone()))
-                    .collect();
+                let mut rec = budget.collect(
+                    fs.iter()
+                        .zip(&idx)
+                        .zip(&sets)
+                        .map(|(((a, _), &i), s)| (a.clone(), s[i].clone())),
+                )?;
                 rec.sort_by(|a, b| a.0.cmp(&b.0));
-                budget.push(&mut out, Value::Rec(Rc::from(rec)))?;
+                budget.push(&mut out, Value::Rec(budget.items(rec)?))?;
                 let mut j = fs.len();
                 loop {
                     if j == 0 {
@@ -2495,7 +2665,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
             }
         }
         Lazy::Product(ss) => {
-            let mut sets: Vec<Rc<[Value]>> = Vec::with_capacity(ss.len());
+            let mut sets: Vec<Items<Value>> = Vec::with_capacity(ss.len());
             for s in ss {
                 let m = s.members_for_enum(budget)?;
                 if m.is_empty() {
@@ -2508,10 +2678,8 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
             loop {
                 budget.tick()?;
                 let tuple = Value::tuple(
-                    idx.iter()
-                        .zip(&sets)
-                        .map(|(&i, s)| s[i].clone())
-                        .collect::<Vec<_>>(),
+                    budget
+                        .items_from(idx.len(), idx.iter().zip(&sets).map(|(&i, s)| s[i].clone()))?,
                 );
                 budget.push(&mut out, tuple)?;
                 let mut j = ss.len();
@@ -2628,10 +2796,10 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             if !x.is_fcn() {
                 return wrong();
             }
-            if !eq(&x.domain()?, d, budget).map_err(Fault::demote_module)? {
+            if !eq(&x.domain(budget)?, d, budget).map_err(Fault::demote_module)? {
                 return Ok(false);
             }
-            for (_, v) in x.graph().unwrap_or_default() {
+            for (_, v) in x.graph(budget)?.unwrap_or_default() {
                 if !member(&v, r, budget).map_err(Fault::demote_module)? {
                     return Ok(false);
                 }
@@ -2718,7 +2886,7 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
 /// from, which may raise an error where the listing holds no member like `x`
 fn unreduced_member(
     x: &Value,
-    xs: &Rc<[Value]>,
+    xs: &Items<Value>,
     walk: Walk,
     origin: &Origin,
     s: &Value,
@@ -2754,7 +2922,8 @@ fn unreduced_member(
                 match walk {
                     Walk::Sorted => member(x, &Value::Set(xs.clone()), budget),
                     Walk::Elements => {
-                        member(x, &Value::set_unsized(xs.to_vec(), budget, false)?, budget)
+                        let listed = Value::set_unsized(budget.to_vec(xs)?, budget, false)?;
+                        member(x, &listed, budget)
                     }
                 }
             };
@@ -2888,7 +3057,7 @@ mod tests {
             h.finish()
         };
         assert_eq!(hash(&listed), hash(&tuple));
-        let show = |v: &Value| v.domain().unwrap().to_tla_string(B).unwrap();
+        let show = |v: &Value| v.domain(B).unwrap().to_tla_string(B).unwrap();
         assert_eq!(show(&listed), "{1, 2}");
         assert_eq!(show(&tuple), "1..2");
         let shifted = Value::fun(graph(2), Dom::Interval, B).unwrap();
@@ -2962,7 +3131,7 @@ mod tests {
             listed.to_string(),
             "{<<1, 1>>, <<1, 2>>, <<2, 1>>, <<2, 2>>}"
         );
-        let plain = Value::tuple(vec![listed.clone()]);
+        let plain = Value::tuple(Items::small(vec![listed.clone()]));
         assert_eq!(kept, plain);
         let hash = |v: &Value| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2977,14 +3146,22 @@ mod tests {
     #[test]
     fn membership_in_a_lazy_set_tests_the_sets_tlc_built_it_from() {
         let i = Interner::default();
-        let odd = Value::tuple(vec![Value::Int(1), Value::Str(i.atom("a"))]);
-        let two_one = Value::tuple(vec![Value::Int(2), Value::Int(1)]);
-        let two_two = Value::tuple(vec![Value::Int(2), Value::Int(2)]);
+        let odd = Value::tuple(Items::small(vec![Value::Int(1), Value::Str(i.atom("a"))]));
+        let two_one = Value::tuple(Items::small(vec![Value::Int(2), Value::Int(1)]));
+        let two_two = Value::tuple(Items::small(vec![Value::Int(2), Value::Int(2)]));
         let firsts_two = vec![two_one.clone(), two_two.clone()];
-        let unreduced = |origin: Origin| Value::unreduced_walk(firsts_two.clone(), true, origin);
+        let unreduced =
+            |origin: Origin| Value::unreduced_walk(Items::small(firsts_two.clone()), true, origin);
         // TLC tests the second component against 1..2, which raises, where the listing
         // compares only the first
-        assert!(!member(&odd, &Value::set_sorted(firsts_two.clone()), B).unwrap());
+        assert!(
+            !member(
+                &odd,
+                &Value::set_sorted(Items::small(firsts_two.clone())),
+                B
+            )
+            .unwrap()
+        );
         let tail = Value::Lazy(Rc::new(Lazy::Product(vec![interval(2, 2), interval(1, 2)])));
         let cap = unreduced(Origin::Cap(square(), tail.clone()));
         assert!(matches!(member(&odd, &cap, B), Err(Fault::Eval(_))));
@@ -2999,7 +3176,7 @@ mod tests {
         // fingerprint a state holding it, and declines before then where the two differ
         let filter = unreduced(Origin::Filter(square(), Listed::default()));
         assert!(member(&two_one, &filter, B).unwrap());
-        let three = Value::tuple(vec![Value::Int(3), Value::Str(i.atom("a"))]);
+        let three = Value::tuple(Items::small(vec![Value::Int(3), Value::Str(i.atom("a"))]));
         assert!(!member(&three, &filter, B).unwrap());
         assert!(matches!(
             member(&odd, &filter, B),

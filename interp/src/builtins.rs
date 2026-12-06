@@ -5,7 +5,9 @@ use std::rc::Rc;
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, lookup};
 use crate::ir::{Bi, Expr};
-use crate::value::{self, Dom, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted};
+use crate::value::{
+    self, Dom, Items, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
+};
 
 /// TLC's integers are 32-bit, and leaving that range raises TLC's module `EvalException`
 fn int(n: i64, what: &str) -> R<Value> {
@@ -77,7 +79,7 @@ fn listing<T>(r: R<T>, reducible: bool, what: &str) -> R<T> {
 /// SubSeq's first argument: a string's UTF-16 units, or a sequence's members
 enum Chars {
     Str(Vec<u16>),
-    Seq(Rc<[Value]>),
+    Seq(Items<Value>),
 }
 
 impl Machine<'_> {
@@ -87,6 +89,9 @@ impl Machine<'_> {
     /// so such a string is refused rather than replaced by U+FFFD, which would compare equal
     /// to other such strings and unequal to what TLC compares it with
     fn string(&self, units: &[u16]) -> R<Value> {
+        // the string, and the interner's copy of it, take up to three bytes a unit
+        self.budget()
+            .admit((units.len() as u64).saturating_mul(6))?;
         let s = String::from_utf16(units).map_err(|_| {
             Fault::unsupported(
                 "a string Tail or SubSeq cuts inside a character outside the BMP, which TLC keeps as a lone UTF-16 surrogate",
@@ -96,7 +101,7 @@ impl Machine<'_> {
     }
 }
 
-fn seq_of(v: &Value, op: &str) -> R<Rc<[Value]>> {
+fn seq_of(v: &Value, op: &str) -> R<Items<Value>> {
     match v {
         Value::Seq(xs, _) => Ok(xs.clone()),
         v => Err(Fault::module(format!(
@@ -224,7 +229,10 @@ impl<'p> Machine<'p> {
                 "Real, which TLC holds as a placeholder rather than a set",
             )),
             Bi::Strings => Ok(Value::Lazy(Rc::new(Lazy::Strings))),
-            Bi::Boolean => Ok(Value::set_sorted(vec![Value::FALSE, Value::TRUE])),
+            Bi::Boolean => Ok(Value::set_sorted(Items::small(vec![
+                Value::FALSE,
+                Value::TRUE,
+            ]))),
             Bi::Union => {
                 let (a, b) = (ev(0)?, ev(1)?);
                 // TLC's SetEnumValue.cup lists the other side's members with elements(), which
@@ -320,7 +328,7 @@ impl<'p> Machine<'p> {
                     }
                 }
                 match origin {
-                    Some(origin) => Ok(ms.unreduced(out, origin)),
+                    Some(origin) => ms.unreduced(out, origin, budget),
                     None if written.is_some() => Value::enumeration(out, budget),
                     None => ms.subset(out, budget),
                 }
@@ -359,7 +367,7 @@ impl<'p> Machine<'p> {
                 if reducible {
                     return ma.subset(out, budget);
                 }
-                Ok(ma.unreduced(out, Origin::Diff(a, b)))
+                ma.unreduced(out, Origin::Diff(a, b), budget)
             }
             Bi::Subseteq => {
                 let (a, b) = (ev(0)?, ev(1)?);
@@ -394,7 +402,11 @@ impl<'p> Machine<'p> {
                     // a lazy UnionValue walks each member's members in turn, repeats and all,
                     // and lists that walk to normalize it
                     let sorted = value::strictly_sorted(&xs, budget)?;
-                    return Ok(Value::unreduced_walk(xs, sorted, Origin::Union(s)));
+                    return Ok(Value::unreduced_walk(
+                        budget.items(xs)?,
+                        sorted,
+                        Origin::Union(s),
+                    ));
                 }
                 let union = Value::set_unsized(xs, budget, nonempty_sets >= 2)?;
                 if let Value::Set(u) = &union {
@@ -402,7 +414,7 @@ impl<'p> Machine<'p> {
                 }
                 Ok(union)
             }
-            Bi::Domain => ev(0)?.domain(),
+            Bi::Domain => ev(0)?.domain(self.budget()),
             Bi::Seq => {
                 // TLC checks that the base is a set only when an operation inspects it
                 Ok(Value::Lazy(Rc::new(Lazy::Seq(ev(0)?))))
@@ -415,20 +427,30 @@ impl<'p> Machine<'p> {
             },
             Bi::Concat => match (ev(0)?, ev(1)?) {
                 (Value::Str(a), Value::Str(b)) => {
-                    let s = format!("{}{}", a.as_str(), b.as_str());
+                    let budget = self.budget();
+                    let (a, b) = (a.as_str(), b.as_str());
+                    let mut s = String::new();
+                    budget.reserve_str(&mut s, a.len().saturating_add(b.len()))?;
+                    s.push_str(a);
+                    s.push_str(b);
+                    // interning keeps a copy of its own
+                    budget.admit(s.len() as u64)?;
                     Ok(Value::Str(self.prog.interner.atom(&s)))
                 }
                 (a, b) => {
-                    let mut xs = seq_of(&a, "\\o")?.to_vec();
-                    xs.extend(seq_of(&b, "\\o")?.iter().cloned());
-                    Ok(Value::tuple(xs))
+                    let (xs, ys) = (seq_of(&a, "\\o")?, seq_of(&b, "\\o")?);
+                    let n = xs.len().saturating_add(ys.len());
+                    let joined = xs.iter().chain(ys.iter()).cloned();
+                    Ok(Value::tuple(self.budget().items_from(n, joined)?))
                 }
             },
             Bi::Append => {
                 let (s, x) = both()?;
-                let mut xs = seq_of(&s, "Append")?.to_vec();
-                xs.push(x.normalized(self.budget())?);
-                Ok(Value::tuple(xs))
+                let xs = seq_of(&s, "Append")?;
+                let x = x.normalized(self.budget())?;
+                let n = xs.len().saturating_add(1);
+                let appended = xs.iter().cloned().chain(std::iter::once(x));
+                Ok(Value::tuple(self.budget().items_from(n, appended)?))
             }
             Bi::Head => {
                 let xs = seq_of(&ev(0)?, "Head")?;
@@ -439,7 +461,7 @@ impl<'p> Machine<'p> {
             Bi::Tail => {
                 let v = ev(0)?;
                 if let Value::Str(a) = &v {
-                    let units: Vec<u16> = a.as_str().encode_utf16().collect();
+                    let units = self.budget().collect(a.as_str().encode_utf16())?;
                     if units.is_empty() {
                         return Err(Fault::module(
                             "Attempted to apply Tail to the empty sequence.",
@@ -453,13 +475,13 @@ impl<'p> Machine<'p> {
                         "Attempted to apply Tail to the empty sequence.",
                     ));
                 }
-                Ok(Value::tuple(&xs[1..]))
+                Ok(Value::tuple(self.budget().items_of(&xs[1..])?))
             }
             Bi::SubSeq => {
                 let (v, m, n) = (ev(0)?, ev(1)?, ev(2)?);
                 let (m, n) = (mod_int(&m)?, mod_int(&n)?);
                 let whole = match &v {
-                    Value::Str(a) => Chars::Str(a.as_str().encode_utf16().collect()),
+                    Value::Str(a) => Chars::Str(self.budget().collect(a.as_str().encode_utf16())?),
                     v => Chars::Seq(seq_of(v, "SubSeq")?),
                 };
                 let len = match &whole {
@@ -482,12 +504,13 @@ impl<'p> Machine<'p> {
                 };
                 match whole {
                     Chars::Str(u) => self.string(&u[range]),
-                    Chars::Seq(xs) => Ok(Value::tuple(&xs[range])),
+                    Chars::Seq(xs) => Ok(Value::tuple(self.budget().items_of(&xs[range])?)),
                 }
             }
             Bi::SelectSeq => {
                 let xs = seq_of(&ev(0)?, "SelectSeq")?;
                 let test = self.closure_of(&args[1], env)?;
+                let budget = self.budget();
                 let mut out = Vec::new();
                 for x in xs.iter() {
                     if self
@@ -498,10 +521,10 @@ impl<'p> Machine<'p> {
                             other => other,
                         })?
                     {
-                        out.push(x.clone());
+                        budget.push(&mut out, x.clone())?;
                     }
                 }
-                Ok(Value::tuple(out))
+                Ok(Value::tuple(budget.items(out)?))
             }
             Bi::IsFiniteSet => match ev(0)? {
                 Value::Lazy(l) => Ok(Value::Bool(value::finite(&l, self.budget())?)),
@@ -588,14 +611,14 @@ impl<'p> Machine<'p> {
             }
             Bi::AtAt => {
                 let (f, g) = (ev(0)?, ev(1)?);
-                let (Some(mut kv), Some(gv)) = (f.graph(), g.graph()) else {
+                let budget = self.budget();
+                let (Some(mut kv), Some(gv)) = (f.graph(budget)?, g.graph(budget)?) else {
                     return Err(Fault::module(format!(
                         "Attempted to apply @@ to {f} and {g}, which are not both functions"
                     )));
                 };
                 // TLC's CombineFcn asks each key of g whether it equals a key of f, in turn,
                 // which compares sets as built rather than by their listings
-                let budget = self.budget();
                 let n = kv.len();
                 for (k, v) in gv {
                     let mut found = false;
@@ -607,10 +630,10 @@ impl<'p> Machine<'p> {
                         }
                     }
                     if !found {
-                        kv.push((k, v));
+                        budget.push(&mut kv, (k, v))?;
                     }
                 }
-                Value::fun(kv, Dom::Listed, self.budget())
+                Value::fun(kv, Dom::Listed, budget)
             }
             Bi::Permutations => {
                 let s = ev(0)?.members(self.budget()).map_err(|f| match f {
@@ -629,14 +652,9 @@ impl<'p> Machine<'p> {
                 let budget = self.budget();
                 permute(&mut idx, 0, &mut |p| {
                     budget.tick()?;
-                    out.push(value::fun_sorted(
-                        s.iter()
-                            .zip(p)
-                            .map(|(k, &j)| (k.clone(), s[j].clone()))
-                            .collect(),
-                        Dom::Listed,
-                    ));
-                    Ok(())
+                    let kv =
+                        budget.collect(s.iter().zip(p).map(|(k, &j)| (k.clone(), s[j].clone())))?;
+                    budget.push(&mut out, value::fun_sorted(kv, Dom::Listed, budget)?)
                 })?;
                 // TLC's Permutations pre-sizes `new ValueVec(n!)`, which -maxSetSize never
                 // bounds
@@ -645,7 +663,8 @@ impl<'p> Machine<'p> {
             Bi::SortSeq => {
                 let xs = seq_of(&ev(0)?, "SortSeq")?;
                 let lt = self.closure_of(&args[1], env)?;
-                let mut v = xs.to_vec();
+                let budget = self.budget();
+                let mut v = budget.to_vec(&xs)?;
                 // an insertion sort: stable, and asks the order only of neighbours
                 for i in 1..v.len() {
                     let mut j = i;
@@ -662,7 +681,7 @@ impl<'p> Machine<'p> {
                         j -= 1;
                     }
                 }
-                Ok(Value::tuple(v))
+                Ok(Value::tuple(budget.items(v)?))
             }
             Bi::ToString => {
                 let v = ev(0)?;
@@ -736,7 +755,7 @@ impl<'p> Machine<'p> {
                         "{name} of a function TLC holds unbuilt, which it folds in the order of the set it was built on"
                     )));
                 }
-                let dom = Members::of(&fun.domain()?, budget)?;
+                let dom = Members::of(&fun.domain(budget)?, budget)?;
                 self.fold_function(op, base.clone(), fun, &dom, cx)
             }
             (Bi::FoldFunctionOnSet, [base, fun, set]) => {
@@ -799,7 +818,7 @@ impl<'p> Machine<'p> {
             }
             (Bi::SelectInSeq | Bi::SelectLastInSeq, [seq]) => {
                 let xs = java_tuple(seq, "first", name)?;
-                let mut at: Vec<usize> = (0..xs.len()).collect();
+                let mut at = budget.collect(0..xs.len())?;
                 if bi == Bi::SelectLastInSeq {
                     at.reverse();
                 }
@@ -824,7 +843,7 @@ impl<'p> Machine<'p> {
                         )));
                     }
                 }
-                let mut at: Vec<usize> = (f as usize - 1..t as usize).collect();
+                let mut at = budget.collect(f as usize - 1..t as usize)?;
                 if bi == Bi::SelectLastInSubSeq {
                     at.reverse();
                 }
@@ -832,7 +851,7 @@ impl<'p> Machine<'p> {
             }
             (Bi::RemoveFirstMatch, [seq]) => {
                 let xs = java_tuple(seq, "first", name)?;
-                let mut out = Vec::with_capacity(xs.len());
+                let mut out = budget.vec(xs.len())?;
                 let mut found = false;
                 for x in xs.iter() {
                     budget.tick()?;
@@ -842,7 +861,7 @@ impl<'p> Machine<'p> {
                     }
                     out.push(x.clone());
                 }
-                Ok(Value::tuple(out))
+                Ok(Value::tuple(budget.items(out)?))
             }
             _ => Err(Fault::unsupported(format!(
                 "{name} applied to {} values",
@@ -934,7 +953,7 @@ fn index(i: usize) -> R<Value> {
 }
 
 /// The elements of `v`, an argument a Java override takes as a sequence (`toTuple`)
-fn java_tuple(v: &Value, which: &str, name: &str) -> R<Rc<[Value]>> {
+fn java_tuple(v: &Value, which: &str, name: &str) -> R<Items<Value>> {
     match v {
         Value::Seq(xs, _) => Ok(xs.clone()),
         v => Err(arg_error(which, name, "sequence", v)),

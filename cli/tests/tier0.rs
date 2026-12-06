@@ -622,21 +622,24 @@ fn both_tiers_agree_with_tlc_on_the_review_repros() {
         }
     }
 
-    // the generator refuses `Nat \ Nat`, and the interpreter reaches TLC's exit 75, as TLC
-    // cannot tell whether it is finite
-    let out = tier0(&[
-        "check",
-        &format!("{SPECS}/InfiniteDiff.tla"),
-        "--cpu",
-        "--no-cache",
-        "--json",
-    ])
-    .output()
-    .expect("run warpspec");
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(75), "{v}");
-    assert_eq!(outcome(&v), "fallback", "{v}");
-    assert_eq!(v["error"]["invariant"], "Inv", "{v}");
+    // TLC cannot tell whether `Nat \ Nat` is finite, so Inv fails to evaluate on the initial
+    // state (exit 75, 1 generated, 1 distinct, 1 left, depth 1): the interpreter reaches that
+    // error and hands it to the compiled tier, which reports it, and alone reports it too
+    let infinite_diff = format!("{SPECS}/InfiniteDiff.tla");
+    for backend in ["auto", "interp"] {
+        let mut args = vec!["check", &infinite_diff, "--cpu", "--no-cache", "--json"];
+        args.extend(["--cpu-backend", backend]);
+        let out = tier0(&args).output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{backend}: {v}");
+        let stopped =
+            ["generated", "distinct", "queue", "depth"].map(|k| v["stopped_bfs"][k].as_u64());
+        assert_eq!(stopped, [Some(1); 4], "{backend}: {v}");
+        if backend == "auto" {
+            assert_eq!(outcome(&v), "declined", "{v}");
+        }
+    }
 }
 
 /// Repros where the interpreter once passed where TLC fails: the default backend, cold, gives
@@ -1983,18 +1986,19 @@ fn a_search_past_the_memory_it_may_hold_stops_with_a_report() {
     assert!(reason.contains("near its limit of 1536 MiB"), "{v}");
 }
 
+/// Checks `name`, whose one state passes as TLC's does with 1 distinct state, 2 generated and
+/// depth 1, under address-space limits on tier 0 alone and the default backend: with room
+/// for the interpreter's stack and the value it passes, with less (an unoptimized binary holds
+/// more) it stops with a report and no totals, and it never aborts
 #[cfg(target_os = "linux")]
-#[test]
-fn a_value_past_the_memory_it_may_hold_stops_with_a_report() {
+fn passes_or_stops_under_a_memory_limit(name: &str) {
     use std::os::unix::process::ExitStatusExt;
-    // TLC 2026.11.28: OneBig's one state of a million entries passes with 1 distinct state,
-    // 2 generated, depth 1 and none queued
-    let out = cold("OneBig", &[]);
+    let out = cold(name, &[]);
     let v = json(&out);
-    assert_eq!(out.status.code(), Some(0), "{v}");
-    assert_eq!(v["result"], "ok", "{v}");
-    assert_eq!(counts(&v), (1, 2, 1), "{v}");
-    let s = spec("OneBig");
+    assert_eq!(out.status.code(), Some(0), "{name}: {v}");
+    assert_eq!(v["result"], "ok", "{name}: {v}");
+    assert_eq!(counts(&v), (1, 2, 1), "{name}: {v}");
+    let s = spec(name);
     let check = |backend: &str, mib: u64| {
         let mut cmd = tier0(&[
             "check",
@@ -2007,15 +2011,13 @@ fn a_value_past_the_memory_it_may_hold_stops_with_a_report() {
         ]);
         harness::limit_address_space(&mut cmd, mib << 20);
         let out = cmd.output().expect("run warpspec");
-        let at = format!("{backend} under {mib} MiB");
+        let at = format!("{name} on {backend} under {mib} MiB");
         // building the value once aborted the process (exit 134, no JSON) before the search
         // measured what it held, with the interpreter's 256 MiB stack taking most of the limit
         assert_eq!(out.status.signal(), None, "{at}: {out:?}");
         (at, out.status.code(), json(&out))
     };
     for backend in ["interp", "auto"] {
-        // with room for its stack and the value, the check passes as TLC's does; with less
-        // (an unoptimized binary holds more), it stops with a report and no totals
         for mib in [320, 350] {
             match check(backend, mib) {
                 (at, Some(0), v) => assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}"),
@@ -2026,23 +2028,42 @@ fn a_value_past_the_memory_it_may_hold_stops_with_a_report() {
                 (at, code, v) => panic!("{at}: exit {code:?}: {v}"),
             }
         }
-        // with no room for the value, it stops short of the limit
-        let (at, code, v) = check(backend, 160);
-        assert_eq!(code, Some(1), "{at}: {v}");
-        assert_eq!(v["result"], "stopped", "{at}: {v}");
-        assert!(v["stopped_bfs"].is_null(), "{at}: {v}");
-        let tier0 = match backend {
-            "interp" => {
-                assert_eq!(v["error"]["kind"], "capacity", "{at}: {v}");
-                v["error"]["message"].as_str()
-            }
-            _ => v["tier0"]["reason"].as_str(),
-        };
-        assert!(
-            tier0.is_some_and(|m| m.contains("near its limit of 160 MiB")),
-            "{at}: {v}"
-        );
+        // with no room for the value, it stops short of the limit (the unoptimized binary's
+        // own code takes 120 MiB, so a tighter limit stops its loader before `main`)
+        {
+            let mib = 160;
+            let (at, code, v) = check(backend, mib);
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert!(v["stopped_bfs"].is_null(), "{at}: {v}");
+            let tier0 = match backend {
+                "interp" => {
+                    assert_eq!(v["error"]["kind"], "capacity", "{at}: {v}");
+                    v["error"]["message"].as_str()
+                }
+                _ => v["tier0"]["reason"].as_str(),
+            };
+            let limit = format!("near its limit of {mib} MiB");
+            assert!(tier0.is_some_and(|m| m.contains(&limit)), "{at}: {v}");
+        }
     }
+}
+
+// TLC 2026.11.28: OneBig's one state of a million entries passes with 1 distinct state,
+// 2 generated, depth 1 and none queued
+#[cfg(target_os = "linux")]
+#[test]
+fn a_value_past_the_memory_it_may_hold_stops_with_a_report() {
+    passes_or_stops_under_a_memory_limit("OneBig");
+}
+
+// TLC 2026.11.28: ConcatBig, whose `\o` doubles a sequence to 4194304 entries, passes with
+// 1 distinct state, 2 generated, depth 1 and none queued; its last concatenation once
+// aborted on a 96 MiB allocation under every limit up to 350 MiB
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sequence_doubled_past_the_memory_it_may_hold_stops_with_a_report() {
+    passes_or_stops_under_a_memory_limit("ConcatBig");
 }
 
 /// Tier 0 raises an interval TLC cannot size, an unset or negative `TLCGet` register and an

@@ -24,7 +24,7 @@ use crate::compile::{Compiler, Globals};
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Env, lookup};
 use crate::ir::{Bi, Expr, OpDef, OpId, PathEl, Slot};
-use crate::value::{Budget, Interner, Value};
+use crate::value::{Budget, Interner, Items, Value};
 
 /// Modules TLC builds in, whose operators are evaluated natively and never read from source
 const STANDARD: &[&str] = &[
@@ -2142,10 +2142,10 @@ fn literal(n: &str) -> Option<R<Value>> {
     match n {
         "TRUE" => Some(Ok(Value::Bool(true))),
         "FALSE" => Some(Ok(Value::Bool(false))),
-        "BOOLEAN" => Some(Ok(Value::set_sorted(vec![
+        "BOOLEAN" => Some(Ok(Value::set_sorted(Items::small(vec![
             Value::Bool(false),
             Value::Bool(true),
-        ]))),
+        ])))),
         _ => None,
     }
 }

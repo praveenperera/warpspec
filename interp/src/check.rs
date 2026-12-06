@@ -14,7 +14,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine};
 use crate::ir::Expr;
 use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant};
-use crate::value::{self, Atom, Budget, Lazy, Value};
+use crate::value::{self, Atom, Budget, Items, Lazy, Value};
 
 /// When the interpreter gives a search up for the compiled pipeline
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -663,7 +663,7 @@ fn permutations(m: &Machine<'_>, e: &Expr) -> R<Vec<HashMap<Atom, Value>>> {
     for p in members.iter() {
         let mut map = HashMap::new();
         let graph = p
-            .graph()
+            .graph(m.budget())?
             .ok_or_else(|| Fault::unsupported("a SYMMETRY whose members are not functions"))?;
         for (k, v) in graph.iter() {
             match (k, v) {
@@ -775,28 +775,27 @@ fn permute(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> 
         Value::Model(a) => p.get(a).cloned().unwrap_or_else(|| v.clone()),
         Value::Bool(_) | Value::Int(_) | Value::Str(_) => v.clone(),
         Value::Set(xs) => Value::set(
-            xs.iter().map(|x| permute(x, p, budget)).collect::<R<_>>()?,
+            budget.try_collect(xs.iter().map(|x| permute(x, p, budget)))?,
             budget,
             false,
         )?,
         // a permutation keeps the form a function's domain was built in, as TLC's does
         Value::Seq(xs, dom) => Value::Seq(
-            xs.iter()
-                .map(|x| permute(x, p, budget))
-                .collect::<R<Vec<_>>>()?
-                .into(),
+            budget.items(budget.try_collect(xs.iter().map(|x| permute(x, p, budget)))?)?,
             *dom,
         ),
         Value::Rec(fs) => Value::rec(
-            fs.iter()
-                .map(|(n, x)| Ok((n.clone(), permute(x, p, budget)?)))
-                .collect::<R<_>>()?,
+            budget.try_collect(
+                fs.iter()
+                    .map(|(n, x)| Ok((n.clone(), permute(x, p, budget)?))),
+            )?,
             budget,
         )?,
         Value::Fun(kv, dom) => Value::fun(
-            kv.iter()
-                .map(|(k, x)| Ok((permute(k, p, budget)?, permute(x, p, budget)?)))
-                .collect::<R<_>>()?,
+            budget.try_collect(
+                kv.iter()
+                    .map(|(k, x)| Ok((permute(k, p, budget)?, permute(x, p, budget)?))),
+            )?,
             *dom,
             budget,
         )?,
@@ -806,7 +805,7 @@ fn permute(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> 
         Value::Lazy(_) => {
             let listed = v.clone().normalized(budget)?;
             let xs = listed.listed().expect("a set kept in a state is listed");
-            permute(&Value::set_sorted(xs.to_vec()), p, budget)?
+            permute(&Value::set_sorted(xs.clone()), p, budget)?
         }
     })
 }
@@ -893,7 +892,8 @@ impl<'m, 'p> Search<'m, 'p> {
         // TLC fingerprints the state, or permutes each value under SYMMETRY, either of
         // which lists the filters it holds
         t.iter().for_each(value::fingerprinted);
-        let plain = Value::tuple(t.clone());
+        // one entry a variable
+        let plain = Value::tuple(Items::small_shared(t.clone()));
         if self.perms.is_empty() {
             return Ok(plain);
         }
