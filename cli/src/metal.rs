@@ -52,8 +52,6 @@ use crate::runner::{Simulate, Spill};
 /// grows whenever it is half full. A small model then never allocates or clears
 /// more than it needs
 const START_SLOTS_LOG2: u32 = 22;
-/// The CUDA driver's default frontier, 2^24 states a buffer
-const DEFAULT_FRONTIER: u64 = 1 << 24;
 /// Threads per threadgroup
 const GROUP: usize = 256;
 
@@ -136,6 +134,11 @@ pub struct Ran {
     pub notes: Vec<String>,
     /// The liveness pass's counterexample, when a temporal property failed
     pub lasso: Option<warpspec_trace::Lasso>,
+    /// The initial state, in Init's order, on which a PROPERTY's initial predicate is false,
+    /// when one is
+    pub initial_violation: Option<warpspec_lir::meta::InitItem>,
+    /// TLC's counts when an error stopped the search inside Init
+    pub stopped_bfs: Option<crate::outcome::StoppedBfs>,
 }
 
 impl Ran {
@@ -150,6 +153,8 @@ impl Ran {
             run_s: 0.0,
             notes: Vec::new(),
             lasso: None,
+            initial_violation: None,
+            stopped_bfs: None,
         }
     }
 }
@@ -226,6 +231,7 @@ pub fn run(
     }
     if let Some(stop) = out.stop {
         ran.stderr = format!("Error: {}", model.meta.stop_message(&stop));
+        ran.stopped_bfs = crate::outcome::StoppedBfs::of_stop(&model.meta, &stop);
         ran.stop = Some(stop);
         return Ok(Searched::Ran(ran));
     }
@@ -234,7 +240,8 @@ pub fn run(
     let secs = out.seconds.max(1e-9);
     let summary = json!({
         "spec": model.meta.name, "mode": "metal", "generated_model": true,
-        "state_bytes": 8 * model.meta.words as u64, "init": init, "init_generated": model.meta.init_generated, "distinct": t.distinct,
+        "state_bytes": 8 * model.meta.words as u64, "init": t.init,
+        "init_generated": model.meta.init_generated, "distinct": t.distinct,
         "generated_all": t.gen_all, "generated_in_model": t.gen_in,
         "depth": t.depth, "widest_level": t.widest, "seconds": out.seconds,
         "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
@@ -262,7 +269,6 @@ fn safety(
     ran: &mut Ran,
 ) -> Result<Option<(bfs::Outcome, u64)>, Stop> {
     let state_bytes = 8 * model.meta.words as u64;
-    let init = model.init_states() as u64;
 
     let fixed = match slots {
         // the table is a power of two; a count between two is rounded up
@@ -286,7 +292,10 @@ fn safety(
     if let Some(b) = frontier.and_then(frontier_too_large) {
         return Err(Stop::new(StopKind::Capacity, b.reason).with_hint(b.hint));
     }
-    let mut cap = frontier.unwrap_or(DEFAULT_FRONTIER.max(init.next_power_of_two()));
+    // the two frontiers take at most half the working set and a buffer each, so a wide
+    // state starts with fewer states a frontier, which a full frontier quadruples below
+    let budget = (gpu.working_set() / 2).min(2 * gpu.max_buffer() as u64);
+    let mut cap = frontier.unwrap_or_else(|| model.meta.default_frontier(budget));
     // a growing table briefly holds the old table beside the new one, at most half its size
     let fits = |k: u32, cap: u64| {
         let table = 8u64 << k;
@@ -475,7 +484,7 @@ fn live(
     let per_s = secs.max(1e-9);
     let mut summary = json!({
         "spec": model.meta.name, "mode": "metal-liveness", "generated_model": true,
-        "state_bytes": 8 * model.meta.words as u64, "init": model.init_states(),
+        "state_bytes": 8 * model.meta.words as u64, "init": tot.init,
         "init_generated": model.meta.init_generated,
         "distinct": tot.distinct, "generated_all": tot.gen_all, "generated_in_model": tot.gen_in,
         "depth": tot.depth, "widest_level": tot.widest, "seconds": secs,
@@ -500,24 +509,46 @@ fn live(
         }
         live::Verdict::Stopped(stop) => {
             ran.stderr = format!("Error: {}", model.meta.stop_message(&stop));
+            ran.stopped_bfs = crate::outcome::StoppedBfs::of_stop(&model.meta, &stop);
             ran.stop = Some(stop);
         }
-        // the kernels evaluate no atom's checks apart, so the CPU pass tells a false Assert
-        // from another error, as TLC exits apart on them, and gives the behavior TLC prints
-        live::Verdict::AtomError(name) => {
+        // TLC follows a temporal atom's error on an initial state with a second pass over
+        // Init, with every check forced, which decides its report: the CPU replays it
+        live::Verdict::AtomError(e) if e.phase == warpspec_lir::meta::AtomPhase::Initial => {
             return Ok(Searched::Cpu(Blocker::new(
                 Kind::Liveness,
                 format!(
-                    "evaluating the liveness atom {name} raised an error, which the Metal liveness pass cannot tell apart as TLC does, nor trace"
+                    "the Metal liveness pass found an error evaluating {} on an initial state, after which TLC checks Init again, which only the CPU replays",
+                    e.atom
                 ),
                 "rerun with --skip-liveness to check safety only on the GPU",
             )));
         }
-        live::Verdict::InitialViolated(property) => {
+        // the kernels evaluate no atom's checks apart, so the CPU pass tells a false Assert
+        // from another error the search meets, as TLC exits apart on them, and gives the
+        // behavior TLC prints
+        live::Verdict::AtomError(e) if e.phase == warpspec_lir::meta::AtomPhase::Search => {
+            return Ok(Searched::Cpu(Blocker::new(
+                Kind::Liveness,
+                format!(
+                    "evaluating the liveness atom {} raised an error, which the Metal liveness pass cannot tell apart as TLC does, nor trace",
+                    e.atom
+                ),
+                "rerun with --skip-liveness to check safety only on the GPU",
+            )));
+        }
+        live::Verdict::AtomError(e) => {
+            ran.stderr = format!("Error: {}", crate::outcome::liveness_atom_error(&e));
+            if let warpspec_lir::meta::AtomPhase::Init(cut) = e.phase {
+                ran.stopped_bfs = Some(crate::outcome::StoppedBfs::of_init_cutoff(cut));
+            }
+        }
+        live::Verdict::InitialViolated { property, at } => {
             summary["status"] = json!("property_violated");
             summary["kind"] = json!("initial");
             summary["property"] = json!(property);
             ran.stdout = summary.to_string();
+            ran.initial_violation = Some(at);
         }
         live::Verdict::Temporal {
             property,
@@ -546,14 +577,68 @@ fn live(
     Ok(Searched::Ran(ran))
 }
 
-/// The candidate buffer of a compact search when `--frontier` leaves it out, 2^24 states as
-/// on CUDA
+/// The most candidates a compact search takes when `--frontier` leaves it out, 2^24 states
+/// as on CUDA, fewer where the GPU cannot hold that many of the model's states
 const DEFAULT_CANDS: u64 = 1 << 24;
+/// The fewest candidates [`default_cands`] halves to before it leaves the capacity check to
+/// say what does not fit
+const MIN_DEFAULT_CANDS: u64 = 1 << 10;
 /// Fewest buckets a compact set takes, model/cset.rs's `MIN_NB`
 const MIN_BUCKETS: u64 = warpspec_metal::cset::MIN_NB;
 /// A frontier chunk of a compact search is this fraction of the candidate buffer, so a
 /// chunk's level-new successors mostly fit in one dispatch
 const CHUNK_DIV: u64 = 8;
+
+/// log2 of the power of two at or above `n`, 64 when there is none in a u64
+fn ceil_log2(n: u64) -> u32 {
+    n.checked_next_power_of_two()
+        .map_or(64, u64::trailing_zeros)
+}
+
+/// A compact search's buffers for `cands` candidates, with a level table of 2^`slots_log2`
+/// slots or, when `--slots` leaves it out, four slots a candidate as far as the table goes (a
+/// smaller table only splits spans)
+fn compact_options(
+    buckets: u64,
+    slots_log2: Option<u32>,
+    cands: u64,
+    spill: Option<SpillOptions>,
+) -> compact::Options {
+    compact::Options {
+        buckets,
+        level_slots_log2: slots_log2.unwrap_or_else(|| {
+            ceil_log2(cands.saturating_mul(4)).clamp(MIN_SLOTS_LOG2, MAX_SLOTS_LOG2)
+        }),
+        chunk: (cands / CHUNK_DIV).max(1),
+        cands,
+        group: GROUP,
+        levels: false,
+        spill,
+    }
+}
+
+/// A compact search's buffers when `--frontier` leaves the candidates out: [`DEFAULT_CANDS`],
+/// halved until the candidate and frontier buffers, and the level table they size, fit one
+/// Metal buffer and the working set beside the compact set, as the exact search sizes its
+/// frontier by the state's width and the GPU's limits. Below [`MIN_DEFAULT_CANDS`] the
+/// capacity check says what does not fit
+fn default_cands(
+    gpu: &Limits,
+    words: usize,
+    buckets: u64,
+    slots_log2: Option<u32>,
+    spill: Option<SpillOptions>,
+) -> compact::Options {
+    let mut cands = DEFAULT_CANDS;
+    while cands > MIN_DEFAULT_CANDS {
+        let opts = compact_options(buckets, slots_log2, cands, None);
+        if fits_compact(gpu, &opts, words, slots_log2.is_some(), false).is_ok() {
+            break;
+        }
+        cands /= 2;
+    }
+    compact_options(buckets, slots_log2, cands, spill)
+}
 
 /// How a compact search ended
 pub enum Compacted {
@@ -595,6 +680,8 @@ pub fn run_compact(
             run_s: 0.0,
             notes: Vec::new(),
             lasso: None,
+            initial_violation: None,
+            stopped_bfs: None,
         }));
     }
     if !(MIN_BUCKETS..=1 << 32).contains(&buckets) {
@@ -603,13 +690,12 @@ pub fn run_compact(
         ))
         .with_hint(format!("pass --compact {MIN_BUCKETS} or more")));
     }
-    let cands = frontier.unwrap_or(DEFAULT_CANDS).max(1);
-    // log2 of the power of two at or above `n`, 64 when there is none in a u64
-    let ceil_log2 = |n: u64| {
-        n.checked_next_power_of_two()
-            .map_or(64, u64::trailing_zeros)
+    let limits = Limits {
+        max_buffer: gpu.max_buffer() as u64,
+        working_set: gpu.working_set(),
+        device: gpu.name(),
     };
-    let k = match slots {
+    let fixed = match slots {
         Some(s) => {
             let k = ceil_log2(s).max(MIN_SLOTS_LOG2);
             if k > MAX_SLOTS_LOG2 {
@@ -624,23 +710,20 @@ pub fn run_compact(
                     .about(SubjectKind::Flag, "--slots"),
                 ));
             }
-            k
+            Some(k)
         }
-        // four slots a candidate, as far as the table goes; a smaller table only splits spans
-        None => ceil_log2(cands.saturating_mul(4)).clamp(MIN_SLOTS_LOG2, MAX_SLOTS_LOG2),
+        None => None,
     };
-    let opts = compact::Options {
-        buckets,
-        level_slots_log2: k,
-        chunk: (cands / CHUNK_DIV).max(1),
-        cands,
-        group: GROUP,
-        levels: false,
-        spill: spill.map(|s| SpillOptions {
-            dir: s.dir.clone(),
-            ram: s.ram,
-        }),
+    let spill = spill.map(|s| SpillOptions {
+        dir: s.dir.clone(),
+        ram: s.ram,
+    });
+    let words = model.meta.words;
+    let opts = match frontier {
+        Some(f) => compact_options(buckets, fixed, f.max(1), spill),
+        None => default_cands(&limits, words, buckets, fixed, spill),
     };
+    let cands = opts.cands;
     if cands > MAX_CANDS {
         return Ok(Compacted::TooLarge(
             Blocker::new(
@@ -653,18 +736,7 @@ pub fn run_compact(
             .about(SubjectKind::Flag, "--frontier"),
         ));
     }
-    let limits = Limits {
-        max_buffer: gpu.max_buffer() as u64,
-        working_set: gpu.working_set(),
-        device: gpu.name(),
-    };
-    if let Err(b) = fits_compact(
-        &limits,
-        &opts,
-        model.meta.words,
-        slots.is_some(),
-        frontier.is_some(),
-    ) {
+    if let Err(b) = fits_compact(&limits, &opts, words, slots.is_some(), frontier.is_some()) {
         return Ok(Compacted::TooLarge(b));
     }
 
@@ -689,6 +761,8 @@ pub fn run_compact(
                     run_s: 0.0,
                     notes: Vec::new(),
                     lasso: None,
+                    initial_violation: None,
+                    stopped_bfs: None,
                 }))
             };
         }
@@ -699,11 +773,13 @@ pub fn run_compact(
             success: false,
             stdout: String::new(),
             stderr: format!("Error: {}", model.meta.stop_message(&stop)),
+            stopped_bfs: crate::outcome::StoppedBfs::of_stop(&model.meta, &stop),
             stop: Some(stop),
             compile_s,
             run_s,
             notes: Vec::new(),
             lasso: None,
+            initial_violation: None,
         }));
     }
 
@@ -712,13 +788,13 @@ pub fn run_compact(
     let secs = out.seconds.max(1e-9);
     let summary = json!({
         "spec": model.meta.name, "mode": "metal", "generated_model": true,
-        "state_bytes": 8 * model.meta.words as u64, "init": model.init_states(),
+        "state_bytes": 8 * model.meta.words as u64, "init": t.init,
         "init_generated": model.meta.init_generated, "distinct": t.distinct,
         "generated_all": t.gen_all, "generated_in_model": t.gen_in,
         "depth": t.depth, "widest_level": t.widest, "seconds": out.seconds,
         "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
         "extra": {
-            "device": out.device, "level_slots": 1u64 << k, "chunk": opts.chunk,
+            "device": out.device, "level_slots": 1u64 << opts.level_slots_log2, "chunk": opts.chunk,
             "candidates": cands, "compile_s": out.compile_s, "setup_s": out.setup_s,
             "gpu_s": out.gpu_s, "levels": out.per_level,
             "compact": {
@@ -737,6 +813,8 @@ pub fn run_compact(
         run_s,
         notes: Vec::new(),
         lasso: None,
+        initial_violation: None,
+        stopped_bfs: None,
     }))
 }
 
@@ -924,7 +1002,7 @@ fn trace(
 ) -> Result<Rendered, String> {
     let traced = gpu_trace::ready(layout).and_then(|layout| {
         let mut tracer = Tracer::new(model).map_err(gpu_trace::kernels)?;
-        gpu_trace::search(&mut tracer, layout, failure, limit, rs)
+        gpu_trace::search(&mut tracer, layout, failure, (limit, model.meta.view), rs)
     });
     traced.map_err(|e| e.note())
 }
@@ -955,6 +1033,42 @@ fn lasso_trace(
         }
         e => format!("no counterexample trace: {e}, a bug in the Metal liveness pass; {cpu}"),
     })
+}
+
+/// The initial state, at `item` in Init's order, that violates an initial-state conjunct of
+/// the PROPERTY `property`, decoded on the host, or the note saying why there is none
+fn initial_trace(
+    model: &Model,
+    layout: &TraceLayout,
+    property: &str,
+    item: warpspec_lir::meta::InitItem,
+) -> Result<Rendered, String> {
+    let cpu = "rerun with --cpu for the CPU runner's trace";
+    let layout = match layout {
+        TraceLayout::Ready(l) => l,
+        TraceLayout::Unavailable(why) => {
+            return Err(format!(
+                "no counterexample trace: the GPU cannot decode this model's states ({why}); {cpu}"
+            ));
+        }
+    };
+    let w = model.meta.words;
+    match item {
+        warpspec_lir::meta::InitItem::Kept(i) => model
+            .meta
+            .init
+            .get(i * w..(i + 1) * w)
+            .map(|state| warpspec_trace::render_initial(layout, property, state))
+            .ok_or_else(|| {
+                format!(
+                    "no counterexample trace: Init has no state {i}, a bug in the Metal liveness pass; {cpu}"
+                )
+            }),
+        // the liveness lowering refuses a model that checks pruned states
+        warpspec_lir::meta::InitItem::Pruned(_) => Err(format!(
+            "no counterexample trace: the Metal liveness pass does not hold the pruned initial state that violates {property}; {cpu}"
+        )),
+    }
 }
 
 /// The cache key of the model directory, `models/<key>/`, that keeps the compiled Metal
@@ -1011,6 +1125,9 @@ pub fn stage(
     // the kernels take deadlock at run time, so --no-deadlock turns the cfg's check off in
     // the model the searches, the walks and the tracer all read it from
     model.meta.check_deadlock = gpu_sim::deadlock(opts, &model.meta);
+    if let Some(stop) = crate::eligibility::view_mode(opts, &model.meta) {
+        return Err(stop);
+    }
     if let Some(plan) = &opts.simulate {
         return simulate(opts, plan, &model, &layout, rs, report);
     }
@@ -1142,7 +1259,7 @@ pub fn stage(
     }
     report.runner_log = parsed.log;
     report.runner = parsed.raw;
-    report.stopped_bfs = parsed.stopped_bfs;
+    report.stopped_bfs = parsed.stopped_bfs.or(ran.stopped_bfs);
     report.init_generated = parsed.init_generated;
     let mut verdict = parsed.verdict;
     let stop_err = ran.stop.as_ref().map_or(0, |s| s.err);
@@ -1157,6 +1274,8 @@ pub fn stage(
             level: crate::cuda::level_verdicts(&model.meta, &ran.stderr, stop_err),
             verdict,
             replay: None,
+            view: model.meta.view,
+            level_overflow: report.level_overflow,
         }));
     }
     let failed = ran
@@ -1180,6 +1299,8 @@ pub fn stage(
             level: crate::cuda::level_verdicts(&model.meta, &ran.stderr, stop_err),
             verdict,
             replay: None,
+            view: model.meta.view,
+            level_overflow: report.level_overflow,
         }));
     }
     if let Some(f) = failed {
@@ -1194,6 +1315,21 @@ pub fn stage(
         ) {
             Ok(r) => {
                 gpu_trace::name_overflow(&mut verdict, &r);
+                report.trace = r.json.get("trace").cloned();
+                report.trace_text = Some(r.text.trim_end().to_string());
+            }
+            Err(note) => note_to(report, opts, note),
+        }
+        report.timings.run_s += start.elapsed().as_secs_f64();
+    }
+    if let (Verdict::PropertyViolated { property, .. }, Some(item)) =
+        (&verdict, ran.initial_violation)
+        && !opts.no_trace
+    {
+        let start = std::time::Instant::now();
+        // as for a safety trace, the verdict stands without it
+        match initial_trace(&model, &layout, property, item) {
+            Ok(r) => {
                 report.trace = r.json.get("trace").cloned();
                 report.trace_text = Some(r.text.trim_end().to_string());
             }
@@ -1450,6 +1586,66 @@ mod tests {
         crate::check_options(*args, crate::cpu_backend::CpuBackendChoice::Auto)
     }
 
+    /// A PROPERTY's initial predicate false on x = 1, Init's second state: the liveness pass
+    /// carries that state, which the check traces as TLC prints it, and the summary parses to
+    /// the initial property's violation (exit 13), with or without the trace
+    #[test]
+    fn an_initial_property_violation_traces_the_state_the_pass_carries() {
+        use warpspec_lir::meta::InitItem;
+        use warpspec_trace::layout::{Lay, Pos, Ty, Var};
+        let meta = ModelMeta::parse(json!({
+            "name": "M", "words": 1, "init": [0, 1, 2], "init_generated": 3,
+            "check_deadlock": false, "invariant_names": [],
+            "inv_eval_error": 1u32 << 31, "inv_overflow": 1u32 << 30, "liveness": null,
+            "symmetry": false,
+        }))
+        .expect("metadata");
+        let model = Model {
+            meta,
+            msl: String::new(),
+            defines: Vec::new(),
+            pipeline_cache: None,
+        };
+        let x = Var {
+            name: "x".into(),
+            lay: Lay::Leaf {
+                at: Pos {
+                    word: 0,
+                    off: 0,
+                    width: 2,
+                },
+                ty: Ty::Int { lo: 0 },
+            },
+        };
+        let layout = TraceLayout::Ready(
+            warpspec_trace::Layout::new(1, vec![x], vec!["Next".into()], vec![]).expect("a layout"),
+        );
+        let at = live::Violated::Initial(InitItem::Kept(1));
+        let summary = json!({
+            "init": 3, "distinct": 2, "generated_all": 2, "depth": 1, "widest_level": 0,
+            "seconds": 0.01, "distinct_per_s": 200.0, "generated_per_s": 200.0,
+            "status": "property_violated", "kind": at.kind(), "property": "P",
+        });
+        let verdict = parse_runner(false, &summary.to_string(), "").verdict;
+        assert_eq!(verdict.exit_code(), 13);
+        assert!(
+            matches!(&verdict, Verdict::PropertyViolated { kind, property, .. } if kind == "initial" && property == "P"),
+            "{verdict:?}"
+        );
+        let live::Violated::Initial(item) = at else {
+            unreachable!("an initial state")
+        };
+        let r = initial_trace(&model, &layout, "P", item).expect("a trace");
+        assert_eq!(
+            r.text,
+            "Error: Property P is violated by the initial state:\nx = 1\n\n"
+        );
+        assert_eq!(r.json["trace"][0]["vars"], json!({"x": 1}));
+        assert_eq!(r.json["trace"][0]["action"], "Initial predicate");
+        // the pass never carries a pruned state, which the lowering refuses
+        assert!(initial_trace(&model, &layout, "P", InitItem::Pruned(0)).is_err());
+    }
+
     /// Walks whose buffers Metal cannot give go to the CPU with a capacity blocker under the
     /// auto choice, as the CUDA simulation's do, and `--gpu` refuses them with it; any other
     /// failure stops the check
@@ -1543,6 +1739,60 @@ mod tests {
         let sum = fits_compact(&gpu, &sized(1 << 28, 26, 1 << 28), 4, false, true).unwrap_err();
         assert_eq!(subject(&sum), None);
         assert!(sum.reason.contains("working set"), "{}", sum.reason);
+    }
+
+    /// Without --frontier, a 512-word state takes fewer candidates than 2^24, whose 64 GiB
+    /// candidate buffer no Metal buffer holds, and a narrow state keeps 2^24
+    #[test]
+    fn default_candidates_fit_the_gpu_for_the_state_width() {
+        let gpu = m4_pro();
+        let narrow = default_cands(&gpu, 2, 1 << 24, None, None);
+        assert_eq!(narrow.cands, DEFAULT_CANDS);
+        assert_eq!(narrow.level_slots_log2, 26);
+
+        let wide = default_cands(&gpu, 512, 1 << 24, None, None);
+        assert_eq!(wide.cands, 1 << 22);
+        assert!(fits_compact(&gpu, &wide, 512, false, false).is_ok());
+        // 2^24 candidates at 512 words do not fit one buffer
+        let full = compact_options(1 << 24, None, DEFAULT_CANDS, None);
+        assert!(fits_compact(&gpu, &full, 512, false, false).is_err());
+
+        // a fixed --slots table keeps its size as the candidates halve
+        let fixed = default_cands(&gpu, 512, 1 << 24, Some(20), None);
+        assert_eq!(fixed.level_slots_log2, 20);
+        assert!(fits_compact(&gpu, &fixed, 512, true, false).is_ok());
+
+        // a compact set that alone fills the working set leaves the check to name it
+        let full_set = default_cands(&gpu, 2, 1 << 32, None, None);
+        assert_eq!(full_set.cands, MIN_DEFAULT_CANDS);
+        let b = fits_compact(&gpu, &full_set, 2, false, false).unwrap_err();
+        assert_eq!(subject(&b), Some("--compact"));
+    }
+
+    /// Where the Metal search kept x = 2 for the view of cli/tests/specs/ViewShared.tla and
+    /// failed Inv, the trace search, in Next's order, keeps x = 1 and cannot reach it: it
+    /// says so, and leaves the violation standing, rather than call it a bug
+    #[test]
+    fn a_trace_that_keeps_another_state_for_a_view_says_so() {
+        let msl = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/view_shared.metal");
+        let (model, layout) = load(&msl).map_err(|s| s.message).expect("loads");
+        assert!(model.meta.view);
+        // the trace runs on the GPU, which a VM's paravirtual device is not one Metal accepts;
+        // gpu_trace's tests check the note on every platform
+        if let Err(e) = MetalGpu::new() {
+            eprintln!("skipping: {e:#}");
+            return;
+        }
+        let inv = Failure::Invariant {
+            code: 1,
+            kind: warpspec_trace::InvKind::Violated,
+            name: "Inv".into(),
+        };
+        assert_eq!(
+            // the trace ends at a kept state, so it reads no generated Rust
+            trace(&model, &layout, &inv, 1000, Path::new("unused.rs")).err(),
+            Some(gpu_trace::unreached_under_view())
+        );
     }
 
     /// The count limits hold whatever memory the GPU has

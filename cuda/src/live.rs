@@ -12,13 +12,13 @@
 //! graph before it reports it
 //!
 //! The caller sizes the recording from a safety search of the same model, so it needs no
-//! growth and a count that differs from that search's is an error. Failures are reported in
-//! the CPU pass's order: an invariant, deadlock or encoding overflow first, then per level a
-//! step atom's error and a state atom's error. The GPU keeps no order within a level, so a
-//! level where a step fails a `[][A]_v` conjunct, which TLC counts the states only up to,
-//! where a safety stop and an atom error occur together, or where two atoms err, is
-//! [`Verdict::Unordered`], which the caller checks on the CPU instead. So are initial states that fail two kinds of check (an invariant, an
-//! atom, a PROPERTY's initial predicate), which TLC meets in Init's order
+//! growth and a count that differs from that search's is an error. Init's states are checked
+//! in Init's order (`init_at`), as TLC checks them. Past Init, failures are reported in the CPU
+//! pass's order: an invariant, deadlock or encoding overflow first, then per level a step
+//! atom's error and a state atom's error. The GPU keeps no order within a level, so a level
+//! where a step fails a `[][A]_v` conjunct, which TLC counts the states only up to, where a
+//! safety stop and an atom error occur together, or where two atoms err, is
+//! [`Verdict::Unordered`], which the caller checks on the CPU instead
 //!
 //! The driver is generic over [`Device`], so the crate's tests run it on warpspec-ptx's host
 //! simulator with no GPU
@@ -29,7 +29,9 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use warpspec_lir::gpu::Blocker;
-use warpspec_lir::meta::{Check, Fair, LiveMeta};
+use warpspec_lir::meta::{
+    AtomError, AtomPhase, Check, Fair, InitCutoff, InitItem, InitPropCheck, LiveMeta, PrunedFail,
+};
 use warpspec_ptx::live::{
     self as abi, ERR_EDGES_FULL, ERR_INIT, ERR_STATES_FULL, F_CYCLIC, HERE, NEED_ACCEPT,
     NEED_ANY_EDGE, NEED_CELL, NEED_DISABLED, NEED_TAKEN, P_ACTIVE, P_AGAIN, P_CHANGED, P_CUR,
@@ -392,8 +394,8 @@ pub enum Verdict {
     Holds,
     /// The search stopped on an invariant, a deadlock or an encoding overflow
     Stopped(Stop),
-    /// Evaluating the liveness atom of this label raised an error
-    AtomError(String),
+    /// Evaluating a liveness atom raised an error
+    AtomError(AtomError),
     /// The named PROPERTY's initial predicate is false on an initial state
     InitialViolated(String),
     /// Check `check` of `property` failed, with a lasso the host checked against the graph
@@ -531,6 +533,8 @@ struct Run<'a, D: Device> {
     n: u32,
     m: u32,
     n_init: u32,
+    /// For each kept state in `model.meta.init`, its deduplicated id in `0..n_init`
+    kept_id: Vec<usize>,
     /// Every BFS level, and the bands the fixed points visit
     levels: Vec<Band>,
     bands: Vec<Band>,
@@ -719,16 +723,22 @@ impl<D: Device> Run<'_, D> {
     }
 }
 
-/// Words per state of Init's distinct states, in Init's order
-fn distinct_init(model: &Model) -> Vec<&[u64]> {
+/// Words per state of Init's distinct states in Init's order, and for each kept initial state
+/// its deduplicated id in `0..distinct.len()`
+fn distinct_init(model: &Model) -> (Vec<&[u64]>, Vec<usize>) {
     let w = model.meta.words.max(1);
-    let mut seen = HashSet::new();
-    model
-        .meta
-        .init
-        .chunks(w)
-        .filter(|s| seen.insert(*s))
-        .collect()
+    let mut seen: HashMap<&[u64], usize> = HashMap::new();
+    let mut distinct = Vec::new();
+    let mut ids = Vec::with_capacity(model.meta.init_states());
+    for s in model.meta.init.chunks(w) {
+        let id = *seen.entry(s).or_insert_with(|| {
+            let id = distinct.len();
+            distinct.push(s);
+            id
+        });
+        ids.push(id);
+    }
+    (distinct, ids)
 }
 
 /// Bytes of `n` entries of `words` u64s; None when they overflow
@@ -747,7 +757,7 @@ pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
     let t_setup = Instant::now();
     let w = model.meta.words as u64;
     let (sw, ew) = (live.state_words() as u64, live.step_words() as u64);
-    let init = distinct_init(model);
+    let (init, kept_id) = distinct_init(model);
     let n_init = init.len() as u64;
     let cap_states = opts.states.max(n_init);
     let k_max = live
@@ -826,7 +836,7 @@ pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
         dst: alloc(words32(total_edges))?,
         ebits: alloc(total_edges * ew)?,
         ctl: alloc(R_WORDS as u64)?,
-        init_err: alloc(words32(n_init))?,
+        init_err: alloc(words32(n_init * 3))?,
         slots,
         cap_states,
         cap_edges: opts.edges,
@@ -841,6 +851,7 @@ pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
         n: 0,
         m: 0,
         n_init: n_init as u32,
+        kept_id,
         levels: Vec::new(),
         bands: Vec::new(),
         launches: 0,
@@ -951,17 +962,12 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
         if err & ERR_INIT != 0 {
             return Err(checker("two initial states share a fingerprint"));
         }
-        Ok(
-            (err & (ERR_INVARIANT | ERR_DEADLOCK | ERR_ENCODING) != 0).then(|| {
-                Verdict::Stopped(Stop {
-                    err,
-                    inv: inv_code(c[R_INV]),
-                })
-            }),
-        )
+        Ok((err & (ERR_INVARIANT | ERR_DEADLOCK | ERR_ENCODING) != 0)
+            .then(|| Verdict::Stopped(Stop::new(err, inv_code(c[R_INV])))))
     };
-    let atom =
-        |base: u32, code: u64| Verdict::AtomError(live.atom_name(base, code as u32).to_string());
+    let atom = |base: u32, code: u64, phase: AtomPhase| {
+        Verdict::AtomError(live.atom_error(base, code as u32, phase))
+    };
     let reset_mins = |run: &mut Run<D>| {
         let mut pairs = Vec::new();
         for _ in 0..3 {
@@ -975,51 +981,141 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
     let n_init = u64::from(run.n_init);
     run.rec(abi::SEED, 0, n_init, Arg::Buf(&run.init_err))?;
     let c = run.ctl()?;
-    let stopped = stop(&c)?;
-    tot.distinct = c[R_STATES];
-    let init_err = run.u32s(&run.init_err, 0, n_init)?;
-    let atom_err = init_err.iter().find(|&&e| e != 0);
-    // the first initial state's failed PROPERTY, in Init's order
-    let mut property = None;
-    if !live.init.is_empty() {
-        let sw = live.state_words() as u64;
-        let bits = run.dev.download(&run.sbits, 0, n_init * sw)?;
-        property = bits
-            .chunks(sw as usize)
-            .find_map(|s| live.init.iter().find(|(_, a)| !bit(s, *a)));
+    // capacity or duplicate-fingerprint errors abort before reading per-state Init arrays
+    {
+        let err = c[R_ERR];
+        if err & FULL == ERR_TABLE_FULL {
+            return Err(LiveError::TableFull { slots });
+        }
+        if err & FULL != 0 {
+            return Err(checker(format!(
+                "the liveness recording outgrew the safety search's sizes (error bits {err:#x})"
+            )));
+        }
+        if err & ERR_INIT != 0 {
+            return Err(checker("two initial states share a fingerprint"));
+        }
     }
-    // TLC checks each initial state's invariants and then its properties' initial predicates
-    // before the next state, and stops at the first failure; the seed keeps no order among
-    // its states' failures, so two kinds of them are the CPU's to order
-    // an error in an atom TLC evaluates only as it expands a state, not as it finds it nor as
-    // a PROPERTY's initial predicate, comes in an order the seed keeps no record of
-    let expanded =
-        |e: u32| !live.only_found_on_init(e) && !live.init.iter().any(|(_, a)| a + 1 == e);
-    if init_err.iter().any(|&e| e != 0 && expanded(e)) {
-        return Ok(Some(Verdict::Unordered(
-            "an initial state raises an error in an atom TLC evaluates only as it expands the state".into(),
-        )));
+    tot.init = c[R_STATES];
+    tot.distinct = tot.init;
+    let init_err = run.u32s(&run.init_err, 0, n_init * 3)?;
+    let sw = live.state_words();
+    let init_bits = if !live.init.is_empty() && n_init > 0 {
+        run.dev.download(&run.sbits, 0, n_init * sw as u64)?
+    } else {
+        Vec::new()
+    };
+    // walk kept and pruned initial states in Init's generation order (`init_at`), checking
+    // temporal state atoms first (matching CPU `host/src/init_order.rs:LiveEval::first`), then
+    // invariants and initial-state PROPERTY predicates as TLC does. A temporal atom's error
+    // (`AtomPhase::Initial`) goes to the CPU, which replays TLC's second pass over Init
+    let mut seen_ids = HashSet::with_capacity(n_init as usize);
+    let mut kept_seen: u64 = 0;
+    let pruned = meta.pruned.codes();
+    let cutoff = |at: u32, distinct: usize| InitCutoff {
+        generated: (u64::from(at) + 1).min(meta.init_generated),
+        distinct: distinct as u64,
+    };
+    let apply_cutoff = |tot: &mut Totals, cut: InitCutoff, kept: u64| {
+        tot.gen_all = cut.generated;
+        tot.gen_in = kept;
+        tot.distinct = cut.distinct;
+        tot.depth = 1;
+    };
+    for (at, item) in meta.init_items() {
+        match item {
+            InitItem::Kept(i) => {
+                let Some(&id) = run.kept_id.get(i) else {
+                    continue;
+                };
+                if !seen_ids.insert(id) {
+                    continue;
+                }
+                kept_seen += 1;
+                let cut = cutoff(at, seen_ids.len());
+                let temp_err = init_err[3 * id];
+                let state_err = init_err[3 * id + 1];
+                let inv = init_err[3 * id + 2];
+                if temp_err != 0 {
+                    return Ok(Some(atom(0, u64::from(temp_err), AtomPhase::Initial)));
+                }
+                if inv != 0 {
+                    apply_cutoff(tot, cut, kept_seen);
+                    return Ok(Some(Verdict::Stopped(Stop::in_init(
+                        ERR_INVARIANT,
+                        inv,
+                        cut,
+                    ))));
+                }
+                if !live.init.is_empty() {
+                    let bits = &init_bits[id * sw..(id + 1) * sw];
+                    match live.check_init_props(bits, state_err) {
+                        InitPropCheck::Holds => {}
+                        InitPropCheck::Violated(k) => {
+                            apply_cutoff(tot, cut, kept_seen);
+                            return Ok(Some(Verdict::InitialViolated(live.init[k].0.clone())));
+                        }
+                        // `temp_err == 0` guarantees every ordinary temporal atom succeeded, so
+                        // any error here is in a PROPERTY's initial predicate
+                        InitPropCheck::Error(e) => {
+                            apply_cutoff(tot, cut, kept_seen);
+                            return Ok(Some(atom(0, u64::from(e), AtomPhase::Init(cut))));
+                        }
+                    }
+                }
+                if state_err != 0 {
+                    return Ok(Some(atom(0, u64::from(state_err), AtomPhase::Initial)));
+                }
+            }
+            InitItem::Pruned(j) => {
+                let Some(p) = pruned else { continue };
+                let code = p.init.get(j).copied().unwrap_or(0);
+                if code == 0 {
+                    continue;
+                }
+                let cut = cutoff(at, seen_ids.len());
+                match p.parse(code) {
+                    PrunedFail::Invariant(inv) => {
+                        apply_cutoff(tot, cut, kept_seen);
+                        return Ok(Some(Verdict::Stopped(Stop::in_init(
+                            ERR_INVARIANT,
+                            inv,
+                            cut,
+                        ))));
+                    }
+                    PrunedFail::Truncated => {
+                        apply_cutoff(tot, cut, kept_seen);
+                        return Ok(Some(Verdict::Stopped(Stop::in_init(ERR_ENCODING, 0, cut))));
+                    }
+                    PrunedFail::Property => {
+                        if let Some((k, is_err)) =
+                            p.parse_property(code, meta.inv_eval_error, meta.inv_overflow)
+                        {
+                            if is_err {
+                                let a = live.init.get(k).map_or(0, |&(_, a)| a + 1);
+                                apply_cutoff(tot, cut, kept_seen);
+                                return Ok(Some(atom(0, u64::from(a), AtomPhase::Init(cut))));
+                            }
+                            if let Some((name, _)) = live.init.get(k) {
+                                apply_cutoff(tot, cut, kept_seen);
+                                return Ok(Some(Verdict::InitialViolated(name.clone())));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    // after an error in an initial state's atom TLC computes Init again, checking each state's
-    // invariants and initial predicates as it comes, and the first that fails or raises there
-    // decides its exit code and totals; that needs Init's order, the pruned states included,
-    // which the CPU keeps (host/src/init_order.rs `replay_after_atom_error`)
-    if atom_err.is_some() {
-        return Ok(Some(Verdict::Unordered(
-            "an initial state raises an error in a liveness atom, after which TLC computes Init again in its order".into(),
-        )));
-    }
-    if stopped.is_some() && property.is_some() {
-        return Ok(Some(Verdict::Unordered(
-            "among the initial states one fails an invariant and another an initial predicate"
-                .into(),
-        )));
-    }
-    if let Some(v) = stopped {
+    if let Some(v) = stop(&c)? {
         return Ok(Some(v));
     }
-    if let Some((name, _)) = property {
-        return Ok(Some(Verdict::InitialViolated(name.clone())));
+    if let Some(e) = (0..n_init as usize)
+        .map(|id| init_err[3 * id])
+        .find(|&e| e != 0)
+    {
+        // an ordinary temporal atom on an initial state, whose error TLC follows with a second
+        // pass over Init the CPU replays
+        return Ok(Some(atom(0, u64::from(e), AtomPhase::Initial)));
     }
 
     let (mut lo, mut hi) = (0u64, c[R_STATES]);
@@ -1112,7 +1208,7 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
         for (found, base) in [(step_err, live.state_atoms), (state_err, 0)] {
             if let Some((a, b)) = found {
                 return Ok(Some(if a == b {
-                    atom(base, a)
+                    atom(base, a, AtomPhase::Search)
                 } else {
                     unordered(atom_err_msg(base, a), atom_err_msg(base, b))
                 }));

@@ -111,15 +111,15 @@ pub const INIT_EVAL_ERROR: &str = "";
 /// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several
 pub const VIEW: bool = false;
 
-/// Every state Init generates, in its order, up to where TLC stops: runs of a count or an
-/// index above a two-bit tag, 0 for that many of `INIT` in turn, 1 for that many states TLC
-/// checks no differently from one before or finds no failure on, 2 for the state at that
-/// index of `INIT_PRUNED`, 3 for that many kept states whose VIEW repeats an earlier one's
-pub const INIT_ORDER: &[u64] = &[4];
-
 /// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one
 /// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`
 pub const INIT_PRUNED: &[u32] = &[];
+
+/// The place in Init's order of each of `INIT`'s states, then of each `INIT_PRUNED` entry:
+/// how many initial states Init generated before its state, so the run checks them, and runs
+/// the effects `rt_start` numbers by the same places, in the order TLC does. Empty when the
+/// places are the states' own indices
+pub const INIT_AT: &[u32] = &[];
 
 /// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks: a slot with a
 /// `pruned` check or an `INIT_PRUNED` state
@@ -176,9 +176,9 @@ pub fn pruned(s: &State, k: u32, it: &[u64]) -> u32 {
 #[cfg_attr(not(warpspec_gpu_pruned_checks), cold, inline(never))]
 fn pruned_0(s: &State, it: &[u64]) -> u32 {
     let _ = it;
-    let v38: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-    let v39: u64 = v38 & 0xf;
-    if !((!(true) || (v39 < 12))) {
+    let v50: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+    let v51: u64 = v50 & 0xf;
+    if !((!(true) || (v51 < 12))) {
         return PRUNED_PROPERTY | INV_OVERFLOW | 1;
     }
     0
@@ -655,9 +655,9 @@ pub mod live {
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         if real {
-            let v82: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v83: u64 = v82 & 0xf;
-            if !((!(true) || (v83 < 12))) {
+            let v106: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v107: u64 = v106 & 0xf;
+            if !((!(true) || (v107 < 12))) {
                 return 1;
             }
             if true {
@@ -671,9 +671,9 @@ pub mod live {
     /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
     pub fn step_fault(s: &State, t: &State) -> u32 {
         {
-            let v82: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v83: u64 = v82 & 0xf;
-            if !(!(true) || (v83 < 12)) {
+            let v106: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v107: u64 = v106 & 0xf;
+            if !(!(true) || (v107 < 12)) {
                 return FAULT_OVERFLOW;
             }
         }
@@ -685,9 +685,9 @@ pub mod live {
     /// atom on the step `s -> t`; 0 when none does
     pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {
         if k == 0 {
-            let v82: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v83: u64 = v82 & 0xf;
-            if !(!(true) || (v83 < 12)) {
+            let v106: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v107: u64 = v106 & 0xf;
+            if !(!(true) || (v107 < 12)) {
                 return FAULT_OVERFLOW;
             }
         }

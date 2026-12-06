@@ -768,7 +768,7 @@ impl<'a> Gen<'a> {
             let mut out = Vec::new();
             for (k, a) in at.iter().enumerate() {
                 if let Some(j) = a {
-                    self.write_lay(cx, &lay.vars[*j].1, &next[k], &mut out)?;
+                    self.write_lay(cx, &lay.vars[*j].1, &next[k], Store::Scratch, &mut out)?;
                 }
             }
             words = Self::rec_words(lay.words, &out);
@@ -837,7 +837,7 @@ impl<'a> Gen<'a> {
             let mut out = Vec::new();
             for (k, a) in at.iter().enumerate() {
                 if let Some(j) = a {
-                    self.write_lay(cx, &lay.vars[*j].1, &init[k], &mut out)?;
+                    self.write_lay(cx, &lay.vars[*j].1, &init[k], Store::Scratch, &mut out)?;
                 }
             }
             let first = Self::rec_words(lay.words, &out);
@@ -1103,10 +1103,10 @@ impl<'a> Gen<'a> {
                     cap: Some(d),
                     ..
                 },
-            ) if matches!(&**x, Ty::Enum(u) if u.len() == 0)
-                || matches!(&**y, Ty::Enum(u) if u.len() == 0) =>
+            ) if matches!(&**x, Ty::Enum(u) if u.is_empty())
+                || matches!(&**y, Ty::Enum(u) if u.is_empty()) =>
             {
-                let elem = if matches!(&**x, Ty::Enum(u) if u.len() == 0) {
+                let elem = if matches!(&**x, Ty::Enum(u) if u.is_empty()) {
                     y
                 } else {
                     x

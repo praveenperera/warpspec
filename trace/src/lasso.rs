@@ -132,6 +132,24 @@ pub fn render_lasso<X: Expand>(
     })
 }
 
+/// The initial state `state` that violates an initial-state conjunct of the PROPERTY
+/// `property`, decoded with `layout`, as TLC prints it (host/src/trace.rs
+/// `render_initial_property`) and as JSON (`{"violation": {"kind": "initial", "name"},
+/// "trace": [step]}`, a safety trace's shape)
+pub fn render_initial(layout: &Layout, property: &str, state: &[u64]) -> Rendered {
+    let action = "Initial predicate";
+    Rendered {
+        text: format!(
+            "Error: Property {property} is violated by the initial state:\n{}\n\n",
+            layout.fmt_state(state)
+        ),
+        json: json!({
+            "trace": [step_json(&layout.decode(state), 1, action, None)],
+            "violation": {"kind": "initial", "name": property},
+        }),
+    }
+}
+
 /// For each step `(from, to)`, the first slot whose successor of `from` is `to`, expanding
 /// each distinct `from` once
 fn slots_between<X: Expand>(
@@ -293,6 +311,24 @@ mod tests {
             render_lasso(&mut Ring, &ring(), "Stops", &bad),
             Err(Error::NoStep { to: 2 })
         ));
+    }
+
+    /// An initial state that violates a PROPERTY's initial predicate prints as the CPU
+    /// runner's `render_initial_property` prints it, and as a one-state safety trace
+    #[test]
+    fn renders_an_initial_property_as_tlc() {
+        let r = render_initial(&ring(), "P", &[1]);
+        assert_eq!(
+            r.text,
+            "Error: Property P is violated by the initial state:\nx = 1\n\n"
+        );
+        assert_eq!(
+            r.json,
+            json!({
+                "trace": [{"state": 1, "action": "Initial predicate", "tla": {"x": "1"}, "vars": {"x": 1}}],
+                "violation": {"kind": "initial", "name": "P"},
+            })
+        );
     }
 
     /// A slot named by a call with constant arguments prints as its operator, as the CPU

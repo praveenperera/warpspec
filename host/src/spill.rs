@@ -19,9 +19,9 @@ use serde_json::Value;
 
 use crate::Totals;
 use crate::checkpoint::{Kind, Loaded, Out, Session, Stage};
-use crate::generated::{Spec, StopReplay, check_init_stop, check_level_stop, init_error, init_pruned_inv, mask_deadlock, recount_stop};
+use crate::generated::{Spec, StopReplay, check, check_level_stop, init_error, mask_deadlock, recount_stop};
 use tier::{Checkpoints, Handover, Put, Resume, Save, Shape};
-pub(crate) use tier::{Config, Counts, Engine, Expanded, Faults, MIN_PIECE, Misses, SpillTotals, Store, as_bytes, as_bytes_mut, decode, first_failure, par_sort};
+pub(crate) use tier::{Config, Counts, Engine, Expanded, Faults, MIN_PIECE, Misses, Overflowed, SeedChecks, SpillTotals, Store, as_bytes, as_bytes_mut, decode, first_failure, par_sort};
 
 /// `--spill` and `--spill-ram`, as the command line gives them
 #[derive(clap::Args, Clone, Debug, Default)]
@@ -77,10 +77,11 @@ pub(crate) fn fingerprints<P: Spec>(words: &[u64], threads: usize) -> Vec<u64> {
 }
 
 /// Runs the shared level loop on `eng` for the model `P`, as `tier::search` describes,
-/// reporting deadlocks when `deadlock`; the engines find them as the cfg says. `pruned` when
-/// the engine checks the states CONSTRAINT prunes, so Init's pruned states join them
+/// reporting deadlocks when `deadlock`; the engines find them as the cfg says. `gate` says how
+/// Init's walk runs before the seed: with Init's effects, or muted, checking Init's pruned
+/// states when the engine checks the states CONSTRAINT prunes
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usize, levels: bool, ck: Option<&mut Session>, deadlock: bool, pruned: bool) -> Result<(Totals, Value, bool)> {
+pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usize, levels: bool, ck: Option<&mut Session>, deadlock: bool, gate: crate::init_order::Gate) -> Result<(Totals, Value, bool)> {
     let init: Vec<u64> = P::init().iter().flat_map(|x| x.as_ref().iter().copied()).collect();
     // the first level the tier checks is Init's, after which TLC stops where a later branch
     // of Init raises its error, or evaluating the VIEW of the next initial state fails
@@ -91,15 +92,17 @@ pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usi
         if seeded.get() {
             return stop_level::<P>(&found, err, inv, deadlock);
         }
-        check_init_stop::<P>(err, inv)?;
+        check::<P>(err, inv)?;
         if !seeded.replace(true) {
             init_error::<P>()?;
         }
         Ok(())
     };
-    let inv = if pruned { init_pruned_inv::<P>() } else { 0 };
-    let init_faults = Faults { err: if inv != 0 { crate::ERR_INVARIANT } else { 0 }, inv };
-    let shape = Shape { w: P::W, init: &init, init_generated: P::meta().init_generated, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults, orbits: orbits::<P>() };
+    // the tier checks a level's states in no fixed order, so Init's walk stops the run at the
+    // first of Init's failures in TLC's order first, pruned ones too when the engine checks them
+    let seed_checks = crate::init_order::stop_first::<P>(gate)?;
+    let init_faults = Faults { err: 0, inv: 0 };
+    let shape = Shape { w: P::W, init: &init, init_generated: P::meta().init_generated, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults, orbits: orbits::<P>(), seed_checks };
     let (t, report, paused) = tier::search(eng, &shape, cfg, threads, levels, ck.map(|c| c as &mut dyn Checkpoints))?;
     Ok((totals(&t), report, paused))
 }
@@ -126,6 +129,8 @@ pub(crate) struct Handed<P: Spec> {
     pub next: Vec<Vec<P::St>>,
     /// Successors found so far that the table had no room for, which may be new or not
     pub pending: Vec<P::St>,
+    /// Waiting successors the level's end found new, whose invariants it checked
+    pub checked: Vec<P::St>,
     /// What expanding the states before `at` counted, its errors as expansion errors
     pub acc: Counts,
     /// Whether the run reports a state with no successor as a deadlock
@@ -133,8 +138,9 @@ pub(crate) struct Handed<P: Spec> {
 }
 
 /// Carries on the search `r` hands over on `eng`, whose `store` holds every state visited so
-/// far in its runs while the hot tier is empty; the totals and the tier's report
-pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, threads: usize, r: Handed<P>) -> Result<(Totals, Value)> {
+/// far in its runs while the hot tier is empty, checkpointing through `ck`; the totals, the
+/// tier's report and whether the run paused at a checkpoint
+pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, threads: usize, r: Handed<P>, ck: Option<&mut Session>) -> Result<(Totals, Value, bool)> {
     // the waiting successors are misses of the empty hot tier, whose invariants the tier checks
     // once the runs show which are new
     let mut pending = Misses::default();
@@ -144,6 +150,12 @@ pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, th
     }
 
     drop(r.pending);
+    let mut checked = Misses::default();
+    for st in &r.checked {
+        checked.words.extend_from_slice(st.as_ref());
+        checked.fps.push(P::fingerprint(st));
+    }
+    drop(r.checked);
     let (g0, a0) = r.at;
     let cur = r.cur;
     let next = r.next;
@@ -164,24 +176,30 @@ pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, th
             Ok(())
         }),
         pending,
+        checked,
         acc: r.acc,
     };
     let deadlock = r.deadlock;
     let at_init = std::cell::Cell::new(r.seed);
     let found = std::cell::OnceCell::new();
+    // a later branch of Init that raises, or a VIEW that fails on the next initial state, stops
+    // TLC once Init's level is checked, as `search` stops; a later level's failure replays in
+    // TLC's order for its totals
     let check = |err: u64, inv: u32| {
         let err = mask_deadlock(err, deadlock);
         if !at_init.get() {
             return stop_level::<P>(&found, err, inv, deadlock);
         }
-        check_init_stop::<P>(err, inv)?;
+        check::<P>(err, inv)?;
+        init_error::<P>()?;
         at_init.set(false);
         Ok(())
     };
-    // Init's pruned failures, when this is Init's level, are among the handed-over counts
-    let shape = Shape { w: P::W, init: &[], init_generated: 0, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults: Faults::default(), orbits: orbits::<P>() };
-    let (t, report) = tier::resume(eng, &shape, store, ram, threads, h)?;
-    Ok((totals(&t), report))
+    // Init's pruned failures, when this is Init's level, are among the handed-over counts, and
+    // the plain search's walk over Init checked its states with their effects before it
+    let shape = Shape { w: P::W, init: &[], init_generated: 0, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults: Faults::default(), orbits: orbits::<P>(), seed_checks: SeedChecks::Checked };
+    let (t, report, paused) = tier::resume(eng, &shape, store, ram, threads, h, ck.map(|c| c as &mut dyn Checkpoints))?;
+    Ok((totals(&t), report, paused))
 }
 
 /// Puts `states` packed 2^16 at a time
@@ -191,9 +209,10 @@ fn orbits<P: Spec>() -> bool {
 }
 
 fn put_states<P: Spec>(out: &mut dyn Put, states: &[P::St]) -> Result<()> {
-    const PIECE: usize = 1 << 16;
-    let mut words = Vec::with_capacity(PIECE.min(states.len()) * P::W);
-    for part in states.chunks(PIECE) {
+    // cap the packing buffer at ~16 MiB so wide states (up to 512 words) stay bounded
+    let piece = ((16 << 20) / (P::W * 8).max(1)).clamp(1, 1 << 16);
+    let mut words = Vec::with_capacity(piece.min(states.len()) * P::W);
+    for part in states.chunks(piece) {
         words.clear();
         for st in part {
             words.extend_from_slice(st.as_ref());
@@ -206,11 +225,11 @@ fn put_states<P: Spec>(out: &mut dyn Put, states: &[P::St]) -> Result<()> {
 }
 
 fn totals(t: &SpillTotals) -> Totals {
-    Totals { gen_all: t.gen_all, gen_in: t.gen_in, distinct: t.distinct, depth: t.depth, widest: t.widest }
+    Totals { init: t.init, gen_all: t.gen_all, gen_in: t.gen_in, distinct: t.distinct, depth: t.depth, widest: t.widest }
 }
 
 fn spill_totals(t: &Totals) -> SpillTotals {
-    SpillTotals { gen_all: t.gen_all, gen_in: t.gen_in, distinct: t.distinct, depth: t.depth, widest: t.widest }
+    SpillTotals { init: t.init, gen_all: t.gen_all, gen_in: t.gen_in, distinct: t.distinct, depth: t.depth, widest: t.widest }
 }
 
 impl Checkpoints for Session {

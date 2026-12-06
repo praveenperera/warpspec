@@ -28,8 +28,8 @@ const TICK: Duration = Duration::from_millis(250);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Snapshot {
     /// A breadth-first search at the start of expanding level `depth`, or where it stopped in
-    /// it (`stopped`), with `init` distinct
-    /// initial states and `init_generated` generated initial states once it has seen level 1 start
+    /// it (`stopped`), with `init` distinct initial states and `init_generated` generated
+    /// initial states once level 1 starts
     Bfs { depth: u64, generated: u64, distinct: u64, queue: u64, init: Option<u64>, init_generated: Option<u64> },
     /// A depth-first search with `init` distinct initial states, iterating to behaviors of
     /// `depth` states
@@ -67,7 +67,7 @@ struct Latest {
     dirty: bool,
     /// Distinct initial states, once level 1 started
     init: Option<u64>,
-    /// Generated initial states, once level 1 started
+    /// Generated initial states (including pruned/duplicate ones), once level 1 started
     init_generated: Option<u64>,
     /// The counts of the level a breadth-first search last started, which `stopped` may
     /// replace in `snapshot` with where the search stopped in it
@@ -175,7 +175,7 @@ pub fn level(depth: u64, generated: u64, distinct: u64, queue: u64) {
     let on = hook.is_none() && enabled();
     let snapshot = {
         let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
-        // as level 1 starts, every distinct state is an initial one, and generated is Init's
+        // as level 1 starts, every distinct and generated state is from Init
         if depth == 1 {
             l.init = Some(distinct);
             l.init_generated = Some(generated);

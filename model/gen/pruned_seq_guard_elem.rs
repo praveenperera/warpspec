@@ -114,15 +114,15 @@ pub const INIT_EVAL_ERROR: &str = "";
 /// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several
 pub const VIEW: bool = false;
 
-/// Every state Init generates, in its order, up to where TLC stops: runs of a count or an
-/// index above a two-bit tag, 0 for that many of `INIT` in turn, 1 for that many states TLC
-/// checks no differently from one before or finds no failure on, 2 for the state at that
-/// index of `INIT_PRUNED`, 3 for that many kept states whose VIEW repeats an earlier one's
-pub const INIT_ORDER: &[u64] = &[4];
-
 /// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one
 /// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`
 pub const INIT_PRUNED: &[u32] = &[];
+
+/// The place in Init's order of each of `INIT`'s states, then of each `INIT_PRUNED` entry:
+/// how many initial states Init generated before its state, so the run checks them, and runs
+/// the effects `rt_start` numbers by the same places, in the order TLC does. Empty when the
+/// places are the states' own indices
+pub const INIT_AT: &[u32] = &[];
 
 /// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks: a slot with a
 /// `pruned` check or an `INIT_PRUNED` state
@@ -181,28 +181,28 @@ fn pruned_0(s: &State, it: &[u64]) -> u32 {
     let _ = it;
     let v1: u64 = (s[1] >> 0) & 0xf;
     let v2: i64 = (v1 as i64) + 1;
-    let v40: bool = (v2 >= 1) & (v2 <= 13);
-    let v42: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-    let v43: u64 = v42 & 0xf;
-    let v44: u64 = ((((v42 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v43) as u32))) | (v43 + 1)) & 0xffffffffffffffff);
-    let v45: u64 = (s[1] >> 0) & 0xf;
-    let v46: i64 = (v45 as i64) + 1;
-    let v47: i64 = (v44 & 0xf) as i64;
-    let v48: bool = v46 <= v47;
-    let v49: u64 = v44.wrapping_shr(((4 + 5 * (v46 - 1)) as u32)) & 0x1f;
-    let v50: i64 = (v49 as i64) + -16;
-    let v51: bool = v50 == 1i64;
-    let v52: bool = !v51;
-    if !(v40) {
+    let v52: bool = (v2 >= 1) & (v2 <= 13);
+    let v54: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+    let v55: u64 = v54 & 0xf;
+    let v56: u64 = ((((v54 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v55) as u32))) | (v55 + 1)) & 0xffffffffffffffff);
+    let v57: u64 = (s[1] >> 0) & 0xf;
+    let v58: i64 = (v57 as i64) + 1;
+    let v59: i64 = (v56 & 0xf) as i64;
+    let v60: bool = v58 <= v59;
+    let v61: u64 = v56.wrapping_shr(((4 + 5 * (v58 - 1)) as u32)) & 0x1f;
+    let v62: i64 = (v61 as i64) + -16;
+    let v63: bool = v62 == 1i64;
+    let v64: bool = !v63;
+    if !(v52) {
         return 1;
     }
-    if !((!(true) || (!(true) || (v48)))) {
+    if !((!(true) || (!(true) || (v60)))) {
         return PRUNED_PROPERTY | INV_EVAL_ERROR | 1;
     }
-    if !((!(v52) || (!(true) || (v43 < 12)))) {
+    if !((!(v64) || (!(true) || (v55 < 12)))) {
         return PRUNED_PROPERTY | INV_OVERFLOW | 1;
     }
-    if !(v52) {
+    if !(v64) {
         return PRUNED_PROPERTY | 1;
     }
     0
@@ -321,10 +321,10 @@ pub const PRUNED_TRUNCATED: u32 = 1 << 27;
 /// when a check its evaluation raised failed
 #[inline(always)]
 pub fn invariants_hold(s: &State, p: &Params) -> u32 {
-    let v92: u64 = (s[1] >> 0) & 0xf;
-    let v93: i64 = (v92 as i64) + 1;
-    let v94: bool = (v93 >= 1) & (v93 <= 13);
-    if !(v94) {
+    let v116: u64 = (s[1] >> 0) & 0xf;
+    let v117: i64 = (v116 as i64) + 1;
+    let v118: bool = (v117 >= 1) & (v117 <= 13);
+    if !(v118) {
         return 1;
     }
     0
@@ -335,11 +335,11 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 /// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
 /// only as `invariants_hold` runs them, and the runner checks it that way
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
-    let v92: u64 = (s[1] >> 0) & 0xf;
-    let v93: i64 = (v92 as i64) + 1;
-    let v94: bool = (v93 >= 1) & (v93 <= 13);
+    let v116: u64 = (s[1] >> 0) & 0xf;
+    let v117: i64 = (v116 as i64) + 1;
+    let v118: bool = (v117 >= 1) & (v117 <= 13);
     if k == 1 {
-        if !(v94) {
+        if !(v118) {
             return 1;
         }
     }
@@ -698,18 +698,18 @@ pub mod live {
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         if real {
-            let v100: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v101: u64 = v100 & 0xf;
-            let v102: u64 = ((((v100 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v101) as u32))) | (v101 + 1)) & 0xffffffffffffffff);
-            let v103: u64 = (s[1] >> 0) & 0xf;
-            let v104: i64 = (v103 as i64) + 1;
-            let v105: i64 = (v102 & 0xf) as i64;
-            let v106: bool = v104 <= v105;
-            let v107: u64 = v102.wrapping_shr(((4 + 5 * (v104 - 1)) as u32)) & 0x1f;
-            let v108: i64 = (v107 as i64) + -16;
-            let v109: bool = v108 == 1i64;
-            let v110: bool = !v109;
-            if !((!(true) || (!(true) || (v106))) && (!(v110) || (!(true) || (v101 < 12)))) {
+            let v124: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v125: u64 = v124 & 0xf;
+            let v126: u64 = ((((v124 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v125) as u32))) | (v125 + 1)) & 0xffffffffffffffff);
+            let v127: u64 = (s[1] >> 0) & 0xf;
+            let v128: i64 = (v127 as i64) + 1;
+            let v129: i64 = (v126 & 0xf) as i64;
+            let v130: bool = v128 <= v129;
+            let v131: u64 = v126.wrapping_shr(((4 + 5 * (v128 - 1)) as u32)) & 0x1f;
+            let v132: i64 = (v131 as i64) + -16;
+            let v133: bool = v132 == 1i64;
+            let v134: bool = !v133;
+            if !((!(true) || (!(true) || (v130))) && (!(v134) || (!(true) || (v125 < 12)))) {
                 return 1;
             }
             if true {
@@ -723,21 +723,21 @@ pub mod live {
     /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
     pub fn step_fault(s: &State, t: &State) -> u32 {
         {
-            let v100: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v101: u64 = v100 & 0xf;
-            let v102: u64 = ((((v100 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v101) as u32))) | (v101 + 1)) & 0xffffffffffffffff);
-            let v103: u64 = (s[1] >> 0) & 0xf;
-            let v104: i64 = (v103 as i64) + 1;
-            let v105: i64 = (v102 & 0xf) as i64;
-            let v106: bool = v104 <= v105;
-            let v107: u64 = v102.wrapping_shr(((4 + 5 * (v104 - 1)) as u32)) & 0x1f;
-            let v108: i64 = (v107 as i64) + -16;
-            let v109: bool = v108 == 1i64;
-            let v110: bool = !v109;
-            if !(!(true) || (!(true) || (v106))) {
+            let v124: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v125: u64 = v124 & 0xf;
+            let v126: u64 = ((((v124 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v125) as u32))) | (v125 + 1)) & 0xffffffffffffffff);
+            let v127: u64 = (s[1] >> 0) & 0xf;
+            let v128: i64 = (v127 as i64) + 1;
+            let v129: i64 = (v126 & 0xf) as i64;
+            let v130: bool = v128 <= v129;
+            let v131: u64 = v126.wrapping_shr(((4 + 5 * (v128 - 1)) as u32)) & 0x1f;
+            let v132: i64 = (v131 as i64) + -16;
+            let v133: bool = v132 == 1i64;
+            let v134: bool = !v133;
+            if !(!(true) || (!(true) || (v130))) {
                 return FAULT_EVAL;
             }
-            if !(!(v110) || (!(true) || (v101 < 12))) {
+            if !(!(v134) || (!(true) || (v125 < 12))) {
                 return FAULT_OVERFLOW;
             }
         }
@@ -749,21 +749,21 @@ pub mod live {
     /// atom on the step `s -> t`; 0 when none does
     pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {
         if k == 0 {
-            let v100: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v101: u64 = v100 & 0xf;
-            let v102: u64 = ((((v100 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v101) as u32))) | (v101 + 1)) & 0xffffffffffffffff);
-            let v103: u64 = (s[1] >> 0) & 0xf;
-            let v104: i64 = (v103 as i64) + 1;
-            let v105: i64 = (v102 & 0xf) as i64;
-            let v106: bool = v104 <= v105;
-            let v107: u64 = v102.wrapping_shr(((4 + 5 * (v104 - 1)) as u32)) & 0x1f;
-            let v108: i64 = (v107 as i64) + -16;
-            let v109: bool = v108 == 1i64;
-            let v110: bool = !v109;
-            if !(!(true) || (!(true) || (v106))) {
+            let v124: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v125: u64 = v124 & 0xf;
+            let v126: u64 = ((((v124 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v125) as u32))) | (v125 + 1)) & 0xffffffffffffffff);
+            let v127: u64 = (s[1] >> 0) & 0xf;
+            let v128: i64 = (v127 as i64) + 1;
+            let v129: i64 = (v126 & 0xf) as i64;
+            let v130: bool = v128 <= v129;
+            let v131: u64 = v126.wrapping_shr(((4 + 5 * (v128 - 1)) as u32)) & 0x1f;
+            let v132: i64 = (v131 as i64) + -16;
+            let v133: bool = v132 == 1i64;
+            let v134: bool = !v133;
+            if !(!(true) || (!(true) || (v130))) {
                 return FAULT_EVAL;
             }
-            if !(!(v110) || (!(true) || (v101 < 12))) {
+            if !(!(v134) || (!(true) || (v125 < 12))) {
                 return FAULT_OVERFLOW;
             }
         }

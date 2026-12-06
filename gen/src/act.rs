@@ -10,8 +10,9 @@
 
 use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::{
-    Bind, Cx, Env, FAMILY_COPY_BYTES, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh, Gen, Kind,
-    SetX, V, WITNESS_ELEMS, Walk, bind, bound_before_enabled, is_fresh, lookup,
+    Bind, CacheId, Cx, Env, FAMILY_COPY_BYTES, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh, Gen,
+    Kind, OriginTree, SetX, V, ViewNorm, WITNESS_ELEMS, Walk, bind, bound_before_enabled, is_fresh,
+    lookup,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -40,18 +41,6 @@ const SPEC_DEPTH: usize = 64;
 /// A scoped part of the SPECIFICATION
 pub type Scoped<'a> = (&'a Ast, Env<'a>);
 
-/// The cfg's SPECIFICATION split as TLC splits it
-#[derive(Default)]
-pub struct SpecParts<'a> {
-    /// state predicates, which TLC conjoins into Init
-    pub init: Vec<Scoped<'a>>,
-    /// Next of `[][Next]_v`; TLC takes a spec without one, and stops once it has an initial
-    /// state to explore
-    pub next: Option<Scoped<'a>>,
-    /// fairness conjuncts
-    pub fair: Vec<Scoped<'a>>,
-}
-
 /// Conjuncts still to come after an action, with their scope
 pub type Rest<'a> = Option<(&'a [Ast], Env<'a>)>;
 
@@ -77,6 +66,20 @@ pub enum SpecRefusal {
     Config(String),
     /// outside what the generator lowers
     Unsupported(String),
+}
+
+/// What TLC's top-level `defns` table holds for a name in the cfg file
+#[derive(Clone, Copy, Debug)]
+pub enum CfgBinding<'s, 'a> {
+    /// A standard module Java method (directly, even with a cfg value override, or via `x <- StdOp`)
+    JavaMethod(&'s str),
+    /// A spec definition, declared constant, cfg table, or user/built-in `<-` substitution
+    Def(&'a Def),
+    /// Defined in the root scope by an unlowered non-Java module (such as `TLAPS` or `Reals`),
+    /// which TLC evaluates as a TLA+ definition but the generator skips
+    Skipped(&'s str),
+    /// Not defined in the spec
+    Undefined,
 }
 
 impl<'a> Gen<'a> {
@@ -314,7 +317,7 @@ impl<'a> Gen<'a> {
     ///
     /// So is `a == x'`, whose use `a = e` assigns x as TLC's getPrimedVar finds it
     fn alias(&self, n: &str) -> Option<&'a Ast> {
-        let n = self.subst.get(n).map_or(n, String::as_str);
+        let n = self.resolve_subst(n)?;
         match self.defs.get(n).copied() {
             Some(d)
                 if d.params.is_empty()
@@ -716,10 +719,22 @@ impl<'a> Gen<'a> {
     /// for any other set. Kept out of `enumerate`, whose frame every nested call of an action
     /// stacks
     #[inline(never)]
-    fn pick_sparse(&self, b0: &mut Cx, v: &str, s: &V) -> R<Option<Vec<Cx>>> {
+    fn pick_sparse(
+        &self,
+        b0: &mut Cx,
+        v: &str,
+        env: &Env<'a>,
+        rhs: &'a Ast,
+        s: &V,
+        s_orig: &OriginTree,
+    ) -> R<Option<Vec<Cx>>> {
         let Some(members) = self.sparse_members(b0, s)? else {
             return Ok(None);
         };
+        // which runtime member holds a cached function is not known
+        let cond = s_orig.flatten_conditional();
+        self.record_fn_norm(b0, &cond)?;
+        self.record_stored(b0, v, &cond)?;
         b0.act.fixed = true;
         let mut out = Vec::new();
         for (i, (x, g)) in members.into_iter().enumerate() {
@@ -727,6 +742,7 @@ impl<'a> Gen<'a> {
                 continue;
             };
             b.label.push(format!("{v}'=<member {i}>"));
+            let x = self.stored_member(v, env, rhs, x);
             b.assigns.insert(v.to_string(), x);
             out.push(b);
         }
@@ -753,6 +769,22 @@ impl<'a> Gen<'a> {
         {
             return Ok(brs);
         }
+        // once Init has assigned every state variable, TLC evaluates remaining disjuncts,
+        // existentials, implications and IF/CASE as boolean predicates rather than forking
+        // extra initial states
+        if br.init
+            && self.all_assigned(&br)
+            && matches!(
+                e,
+                Ast::Or(_)
+                    | Ast::Quant(false, ..)
+                    | Ast::Bin("=>", ..)
+                    | Ast::If(..)
+                    | Ast::Case(..)
+            )
+        {
+            return self.guard_expr(br, env, e).map(|b| b.into_iter().collect());
+        }
         match e {
             Ast::And(xs) => self.enumerate_and(xs, env, br, Entered::Directly),
             // on a step whose successor is known, the composition is a Boolean
@@ -760,13 +792,7 @@ impl<'a> Gen<'a> {
                 self.guard_expr(br, env, e).map(|b| b.into_iter().collect())
             }
             Ast::Bin(op, a, b) if *op == CDOT && self.cdot => self.enumerate_cdot(a, b, env, br),
-            Ast::Or(xs) => {
-                let mut out = Vec::new();
-                for x in xs {
-                    out.extend(self.enumerate(x, env, br.clone())?);
-                }
-                Ok(out)
-            }
+            Ast::Or(xs) => self.enumerate_or(xs, env, br),
             Ast::Quant(false, bounds, body) => self.enumerate_exists(e, bounds, body, env, br),
             Ast::Quant(true, bounds, body) => self.enumerate_every(bounds, body, env, br),
             Ast::If(c, a, b) => self.enumerate_if(br, env, c, a, Some(b)),
@@ -783,22 +809,7 @@ impl<'a> Gen<'a> {
                 self.enumerate_fn_app(f, &args[0], env, br)
             }
             Ast::Ident(n) => self.enumerate_ident(e, n, env, br),
-            Ast::Bin("=", lhs, rhs) => {
-                if let Some(v) = self.target(&br, env, lhs)
-                    && !br.assigns.contains_key(&v)
-                {
-                    let mut b = br;
-                    let ty = self.var_ty(&v);
-                    let staged =
-                        crate::stage::assigning(ty.as_ref(), || self.ev_branch(&mut b, env, rhs));
-                    let Some(val) = staged? else {
-                        return Ok(vec![b]);
-                    };
-                    b.assigns.insert(v, val);
-                    return Ok(vec![b]);
-                }
-                self.guard_expr(br, env, e).map(|b| b.into_iter().collect())
-            }
+            Ast::Bin("=", lhs, rhs) => self.enumerate_eq(e, lhs, rhs, env, br),
             Ast::Bin("\\in", lhs, rhs) => self.enumerate_member(e, lhs, rhs, env, br),
             Ast::Unchanged(x) => self.enumerate_unchanged(x, env, br),
             Ast::Bool(true) => Ok(vec![br]),
@@ -809,64 +820,112 @@ impl<'a> Gen<'a> {
             }
             // [A]_v in an action is A \/ UNCHANGED v: TLC walks A's successors, then the
             // one leaving v unchanged (Tool.java getNextStates, OPCODE_sa)
-            Ast::BoxAction(a, v) => {
-                let mut out = self.enumerate(a, env, br.clone())?;
-                let mut b = br;
-                let mark = (b.checks.len(), b.err_at.len());
-                match self.enumerate_unchanged(v, env, b.clone()) {
-                    Ok(bs) => out.extend(bs),
-                    // a search for a witness reaches UNCHANGED v only where A has none
-                    // (Tool.java enabled, OPCODE_sa), so a v it cannot read there is an
-                    // error of that state, which TLC never raises while A has a witness
-                    Err(m)
-                        if b.witness
-                            && (m.ends_with("read before it is assigned")
-                                || crate::stage::is_unassigned_prime(&m)) =>
-                    {
-                        let m = if m.starts_with(EVAL_ERROR) {
-                            m
-                        } else {
-                            format!("{EVAL_ERROR}{m}")
-                        };
-                        self.fail_branch(&mut b, mark, m)?;
-                        out.push(b);
-                    }
-                    Err(m) => {
-                        self.fail_branch(&mut b, mark, m)?;
-                        out.push(b);
-                    }
-                }
-                Ok(out)
-            }
+            Ast::BoxAction(a, v) => self.enumerate_box(a, v, env, br),
             // <<A>>_v walks A's successors, then keeps the ones that change v before the
             // conjuncts after it (Tool.java getNextStates and enabled, OPCODE_aa)
             Ast::Temporal("<<>>_", xs) if xs.len() == 2 => {
-                let mut out = Vec::new();
-                for mut b in self.enumerate(&xs[0], env, br)? {
-                    if b.dead || b.failed.is_some() {
-                        out.push(b);
-                        continue;
-                    }
-                    let mark = (b.checks.len(), b.err_at.len());
-                    let moved = self
-                        .unchanged(&mut b, env, &xs[1])
-                        .and_then(|same| self.not(&mut b, same));
-                    match moved {
-                        Ok(moved) => {
-                            b.used_prime = true;
-                            out.extend(self.guard(b, moved)?);
-                        }
-                        Err(m) => {
-                            self.fail_branch(&mut b, mark, m)?;
-                            out.push(b);
-                        }
-                    }
-                }
-                Ok(out)
+                self.enumerate_angle(&xs[0], &xs[1], env, br)
             }
             Ast::Temporal(..) => Err("temporal operator inside an action".into()),
             _ => self.guard_expr(br, env, e).map(|b| b.into_iter().collect()),
         }
+    }
+
+    /// `A1 \/ A2 \/ ...`: each disjunct's successors, in order
+    fn enumerate_or(&self, xs: &'a [Ast], env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
+        let mut out = Vec::new();
+        for x in xs {
+            out.extend(self.enumerate(x, env, br.clone())?);
+        }
+        Ok(out)
+    }
+
+    /// `lhs = rhs`: an assignment where `lhs` is a primed variable not yet assigned, else a
+    /// guard
+    fn enumerate_eq(
+        &self,
+        e: &'a Ast,
+        lhs: &'a Ast,
+        rhs: &'a Ast,
+        env: &Env<'a>,
+        br: Cx,
+    ) -> R<Vec<Cx>> {
+        if let Some(v) = self.target(&br, env, lhs)
+            && !br.assigns.contains_key(&v)
+        {
+            let mut b = br;
+            let ty = self.var_ty(&v);
+            let staged = crate::stage::assigning(ty.as_ref(), || self.ev_branch(&mut b, env, rhs));
+            let Some(val) = staged? else {
+                return Ok(vec![b]);
+            };
+            if !b.init && b.read_of.as_deref() == Some(v.as_str()) {
+                b.keeps.insert(v.clone());
+            }
+            let rhs_orig = std::mem::take(&mut b.fn_origins);
+            self.record_stored(&mut b, &v, &rhs_orig.flatten())?;
+            let val = self.stored_value(&v, env, rhs, val);
+            b.assigns.insert(v, val);
+            return Ok(vec![b]);
+        }
+        self.guard_expr(br, env, e).map(|b| b.into_iter().collect())
+    }
+
+    /// `[A]_v`
+    fn enumerate_box(&self, a: &'a Ast, v: &'a Ast, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
+        let mut out = self.enumerate(a, env, br.clone())?;
+        let mut b = br;
+        let mark = (b.checks.len(), b.err_at.len());
+        match self.enumerate_unchanged(v, env, b.clone()) {
+            Ok(bs) => out.extend(bs),
+            // a search for a witness reaches UNCHANGED v only where A has none
+            // (Tool.java enabled, OPCODE_sa), so a v it cannot read there is an
+            // error of that state, which TLC never raises while A has a witness
+            Err(m)
+                if b.witness
+                    && (m.ends_with("read before it is assigned")
+                        || crate::stage::is_unassigned_prime(&m)) =>
+            {
+                let m = if m.starts_with(EVAL_ERROR) {
+                    m
+                } else {
+                    format!("{EVAL_ERROR}{m}")
+                };
+                self.fail_branch(&mut b, mark, m)?;
+                out.push(b);
+            }
+            Err(m) => {
+                self.fail_branch(&mut b, mark, m)?;
+                out.push(b);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `<<A>>_v`
+    fn enumerate_angle(&self, a: &'a Ast, v: &'a Ast, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
+        let mut out = Vec::new();
+        for mut b in self.enumerate(a, env, br)? {
+            if b.dead || b.failed.is_some() {
+                out.push(b);
+                continue;
+            }
+            let mark = (b.checks.len(), b.err_at.len());
+            let moved = self
+                .unchanged(&mut b, env, v)
+                .and_then(|same| self.not(&mut b, same));
+            match moved {
+                Ok(moved) => {
+                    b.used_prime = true;
+                    out.extend(self.guard(b, moved)?);
+                }
+                Err(m) => {
+                    self.fail_branch(&mut b, mark, m)?;
+                    out.push(b);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The branches folding the primeless fork `e` leaves, or None to enumerate it instead
@@ -1322,6 +1381,7 @@ impl<'a> Gen<'a> {
             let mut b0 = t;
             let mid = std::mem::replace(&mut b0.assigns, before.clone());
             b0.over = Some(Rc::new(mid));
+            b0.over_keeps = std::mem::take(&mut b0.keeps);
             b0.cdot_second = true;
             b0.walk = walk;
             b0.changed = changed;
@@ -1739,7 +1799,7 @@ impl<'a> Gen<'a> {
         };
         match (&k, &d) {
             (V::C(kc), V::C(dc)) => {
-                if !kc.member(dc)? {
+                if !kc.member(dc, &self.order)? {
                     self.fail_branch(
                         &mut b,
                         mark,
@@ -1791,6 +1851,21 @@ impl<'a> Gen<'a> {
         self.guard_expr(br, env, e).map(|b| b.into_iter().collect())
     }
 
+    /// Records that branch `b` stores a value holding the cached function bindings
+    /// `origins` in state variable `v`, which TLC normalizes when it fingerprints the state,
+    /// or under a VIEW only as far as the view fingerprints `v`
+    fn record_stored(&self, b: &mut Cx, v: &str, origins: &[(CacheId, bool)]) -> R<()> {
+        match self.view_norm(v) {
+            ViewNorm::Never => Ok(()),
+            ViewNorm::Maybe => {
+                let maybe: Vec<(CacheId, bool)> =
+                    origins.iter().map(|(id, _)| (id.clone(), true)).collect();
+                self.record_store_norm(b, &maybe)
+            }
+            ViewNorm::Always => self.record_store_norm(b, origins),
+        }
+    }
+
     /// `lhs \\in rhs`: one fork per member when it assigns a primed variable, else a guard
     fn enumerate_member(
         &self,
@@ -1807,11 +1882,16 @@ impl<'a> Gen<'a> {
             let Some(s) = self.ev_branch(&mut b0, env, rhs)? else {
                 return Ok(vec![b0]);
             };
+            let s_orig = std::mem::take(&mut b0.fn_origins);
             if let V::H(h) = &s {
+                // which interned member holds a cached function is not known
+                let cond = s_orig.flatten_conditional();
+                self.record_fn_norm(&mut b0, &cond)?;
+                self.record_stored(&mut b0, &v, &cond)?;
                 return self.assign_h_member(e, b0, &v, h);
             }
             let mark = (b0.checks.len(), b0.err_at.len());
-            if let Some(out) = self.pick_sparse(&mut b0, &v, &s)? {
+            if let Some(out) = self.pick_sparse(&mut b0, &v, env, rhs, &s, &s_orig)? {
                 return Ok(out);
             }
             // a listed set's members are taken as they are, not copied, unless TLC lists them
@@ -1823,7 +1903,8 @@ impl<'a> Gen<'a> {
                         None => xs,
                         Some(order) => order.into_iter().map(|i| xs[i].clone()).collect(),
                     };
-                    return Ok(vec![Self::init_members(b0, v, xs)]);
+                    self.record_members_stored(&mut b0, &v, env, rhs, &s_orig, &xs)?;
+                    return Ok(vec![self.init_members(b0, v, env, rhs, xs)]);
                 }
                 s => s,
             };
@@ -1845,21 +1926,38 @@ impl<'a> Gen<'a> {
             if dom.is_empty() {
                 return Ok(self.guard(b0, V::C(CV::Bool(false)))?.into_iter().collect());
             }
-            if b0.init
+            let empty = self.empty_member_repr(&s);
+            // an empty function with a form of its own is assigned as that form, which a
+            // listed member cannot carry
+            if empty.is_none()
+                && b0.init
                 && !self.cont.get()
                 && dom.len() > 1
                 && dom.iter().all(|(_, g)| matches!(g, V::C(CV::Bool(true))))
             {
-                let members = dom.into_iter().map(|(x, _)| x).collect();
-                return Ok(vec![Self::init_members(b0, v, members)]);
+                let members: Vec<CV> = dom.into_iter().map(|(x, _)| x).collect();
+                self.record_members_stored(&mut b0, &v, env, rhs, &s_orig, &members)?;
+                return Ok(vec![self.init_members(b0, v, env, rhs, members)]);
             }
+            let members: Vec<Option<CV>> = dom.iter().map(|(x, _)| Some(x.clone())).collect();
+            let held = self.member_fn_origins(&b0, env, rhs, &s_orig, &members);
+            // TLC sorts the set as it ranges over it, before any member's state exists
+            self.record_fn_norm(&mut b0, &held.sorted)?;
+            self.record_fn_norm(&mut b0, &held.maybe)?;
             let mut out = Vec::new();
-            for (x, g) in dom {
+            for ((x, g), origins) in dom.into_iter().zip(held.per) {
                 let Some(mut b) = self.guard(b0.clone(), g)? else {
                     continue;
                 };
+                self.record_stored(&mut b, &v, &origins.flatten())?;
                 b.label.push(format!("{v}'={x}"));
-                b.assigns.insert(v.clone(), V::C(x));
+                let val = match &empty {
+                    Some(r) if matches!(&x, CV::Tup(xs) if xs.is_empty()) => {
+                        crate::stage::empty_fcn(r.clone())
+                    }
+                    _ => self.stored_member(&v, env, rhs, V::C(x)),
+                };
+                b.assigns.insert(v.clone(), val);
                 out.push(b);
             }
             return Ok(out);
@@ -1867,19 +1965,75 @@ impl<'a> Gen<'a> {
         self.guard_expr(br, env, e).map(|b| b.into_iter().collect())
     }
 
+    /// For the one branch `b0` standing for an initial state per member of `members`, the
+    /// members of `rhs` that `v \\in rhs` stores: what TLC's sort of the set normalizes, then
+    /// what every member's state stores, which only a binding each member holds is
+    /// normalized by in every state, and any other only in some
+    fn record_members_stored(
+        &self,
+        b0: &mut Cx,
+        v: &str,
+        env: &Env<'a>,
+        rhs: &'a Ast,
+        s_orig: &OriginTree,
+        members: &[CV],
+    ) -> R<()> {
+        if s_orig.is_empty() {
+            return Ok(());
+        }
+        let ms: Vec<Option<CV>> = members.iter().cloned().map(Some).collect();
+        let held = self.member_fn_origins(b0, env, rhs, s_orig, &ms);
+        self.record_fn_norm(b0, &held.sorted)?;
+        self.record_fn_norm(b0, &held.maybe)?;
+        let per_flat: Vec<Vec<(CacheId, bool)>> =
+            held.per.iter().map(OriginTree::flatten).collect();
+        let mut all: Vec<(CacheId, bool)> = Vec::new();
+        for per in &per_flat {
+            for (id, cond) in per {
+                let everywhere = !cond
+                    && per_flat
+                        .iter()
+                        .all(|p| p.iter().any(|(pid, pc)| pid == id && !pc));
+                if !all.iter().any(|(a, _)| a == id) {
+                    all.push((id.clone(), !everywhere));
+                }
+            }
+        }
+        self.record_stored(b0, v, &all)
+    }
+
     /// The one branch Init's last conjunct `v \\in S` over a constant set S with `members`
     /// leaves: every member's branch would be `b0` with `v` assigned, so it stays one branch
     /// listing them rather than a copy per member, which millions of initial states could not
-    /// hold (`Cx::init_states`)
-    fn init_members(mut b0: Cx, v: String, members: Vec<CV>) -> Cx {
+    /// hold (`Cx::init_states`). How TLC holds the sets among the members, which no member's
+    /// value carries, is kept beside them for `Gen::branch_set_reps`
+    fn init_members(
+        &self,
+        mut b0: Cx,
+        v: String,
+        env: &Env<'a>,
+        rhs: &'a Ast,
+        members: Vec<CV>,
+    ) -> Cx {
         b0.label.push(format!("{v}'=<{} members>", members.len()));
-        b0.init_members = Some((v, Rc::new(members)));
+        let rep = self.members_set_rep(&v, env, rhs, &members);
+        let nested = self.members_nested_reps(&v, &members);
+        b0.init_members = Some(crate::stage::InitMembers {
+            var: v,
+            members: Rc::new(members),
+            rep,
+            nested,
+        });
         b0
     }
 
     /// UNCHANGED `x`: assigns each variable not yet assigned and guards the others
     fn enumerate_unchanged(&self, x: &'a Ast, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
         let mut b = br;
+        // TLC's Init has no next state, so it stops where it reaches the `UNCHANGED`
+        if b.init {
+            self.check(&mut b, "false".into(), Kind::Error);
+        }
         let mut guards = Vec::new();
         let (mut vars, mut exprs) = (Vec::new(), Vec::new());
         self.unchanged_parts(env, x, &b.fresh, &mut vars, &mut exprs);
@@ -1887,6 +2041,9 @@ impl<'a> Gen<'a> {
             let old = self.read_old(&mut b, &v)?;
             match b.assigns.get(&v).cloned() {
                 None => {
+                    if !b.init && (b.over.is_none() || b.over_keeps.contains(&v)) {
+                        b.keeps.insert(v.clone());
+                    }
                     b.assigns.insert(v, old);
                 }
                 Some(new) => {
@@ -2231,7 +2388,7 @@ impl<'a> Gen<'a> {
                     }
                     let (body, e2): (&'a Ast, Env<'a>) = match lookup(env, n) {
                         Some(Bind::Lazy(b, e2)) | Some(Bind::Op(_, _, b, e2)) => (*b, e2.clone()),
-                        Some(Bind::Val(_)) => return false,
+                        Some(Bind::Val(_) | Bind::AtBranches(_)) => return false,
                         None => {
                             let n2 = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
                             match g.defs.get(n2) {
@@ -2476,26 +2633,54 @@ impl<'a> Gen<'a> {
         self.defs.get(n).copied().filter(|d| d.params.is_empty())
     }
 
+    /// What TLC's top-level `defns` table holds for a name in the cfg file: a standard Java
+    /// method (even when the cfg gives it an expression-level value, or via `x <- StdOp`), a
+    /// spec/substituted definition, a skipped non-Java module definition, or nothing
+    pub fn cfg_binding<'s>(&'s self, n: &str) -> CfgBinding<'s, 'a> {
+        if let Some(op) = self.java_methods.get(n) {
+            return CfgBinding::JavaMethod(op.as_str());
+        }
+        if let Some(r) = self.subst.get(n) {
+            if let Some(d) = self.defs.get(r.as_str()).copied() {
+                return CfgBinding::Def(d);
+            }
+            if let Some(m) = self.skipped_defs.get(r.as_str()) {
+                return CfgBinding::Skipped(m.as_str());
+            }
+        }
+        if let Some(d) = self.defs.get(n).copied() {
+            return CfgBinding::Def(d);
+        }
+        if let Some(m) = self.skipped_defs.get(n) {
+            return CfgBinding::Skipped(m.as_str());
+        }
+        CfgBinding::Undefined
+    }
+
     /// The definition an INVARIANT, PROPERTY or constraint of the cfg names: the one a `<-`
     /// puts in place of that name, constant or definition, which TLC checks under the name,
-    /// else the definition of that name
+    /// else the definition of that name; none for a standard Java method or skipped module def
     pub fn cfg_def(&self, n: &str) -> Option<&'a Def> {
-        self.subst
-            .get(n)
-            .and_then(|r| self.defs.get(r.as_str()))
-            .or_else(|| self.defs.get(n))
-            .copied()
+        match self.cfg_binding(n) {
+            CfgBinding::Def(d) => Some(d),
+            CfgBinding::JavaMethod(_) | CfgBinding::Skipped(_) | CfgBinding::Undefined => None,
+        }
     }
 
     /// The parts of the cfg's SPECIFICATION as TLC's `processConfigSpec` splits it: its state
-    /// predicates (conjoined into Init), its `[][Next]_v`, and its fairness conjuncts, each with
-    /// the scope it evaluates in. The walk goes through names, LET, and calls of operators,
+    /// predicates (conjoined into Init), its `[][Next]_v`, and its temporal conjuncts in order,
+    /// each with the scope it evaluates in. Fails only where TLC fails while it splits the
+    /// formula; a part TLC leaves for later, a missing Init or Next or a temporal conjunct the
+    /// generator cannot check, is left for the caller to refuse in TLC's order. The walk goes through names, LET, and calls of operators,
     /// such as `id(Init /\ [][Next]_v)` or a parameterized instance's `P(7)!Spec`, binding
     /// their parameters to the arguments, as TLC inlines them
     pub fn spec_parts(&self, spec: &str) -> Result<SpecParts<'a>, SpecRefusal> {
-        let d = self.spec_def(spec).ok_or_else(|| {
-            SpecRefusal::Unsupported(format!("no definition {spec} without parameters"))
-        })?;
+        let d = self
+            .cfg_def(spec)
+            .filter(|d| !self.consts.contains_key(spec) && d.params.is_empty())
+            .ok_or_else(|| {
+                SpecRefusal::Unsupported(format!("no definition {spec} without parameters"))
+            })?;
         let mut parts = SpecParts::default();
         self.spec_walk(&d.body, &None, &mut parts, 0)?;
         Ok(parts)
@@ -2516,7 +2701,7 @@ impl<'a> Gen<'a> {
         }
         // fairness matters only for liveness, which liveness.rs lowers when a property needs it
         if self.spec_fairness(a, env, depth) {
-            parts.fair.push((a, env.clone()));
+            parts.temporal.push(SpecTemporal::Fair((a, env.clone())));
             return Ok(());
         }
         let walk = |a: &'a Ast, env: &Env<'a>, parts: &mut SpecParts<'a>| {
@@ -2552,15 +2737,28 @@ impl<'a> Gen<'a> {
                     parts.next = Some((n, env.clone()));
                     Ok(())
                 }
+                // TLC takes `[]F` for a temporal F as a temporal conjunct and refuses one
+                // over a state predicate as it splits the formula
+                x if self.spec_temporal(x, env, depth + 1) => {
+                    parts.temporal.push(SpecTemporal::Unsupported(
+                        a,
+                        "a [] of a temporal formula in SPECIFICATION".into(),
+                    ));
+                    Ok(())
+                }
                 _ => Err(Unsupported("[] of something other than [Next]_vars".into())),
             },
             // ENABLED makes a state predicate, which TLC conjoins into Init
             Ast::Temporal("ENABLED", _) => init(a, env, parts),
             // an action outside [][Next]_v, as `x' = 0` is
             Ast::Temporal("<<>>_", _) | Ast::BoxAction(..) => Err(cant_handle()),
-            Ast::Temporal(op, _) => Err(Unsupported(format!(
-                "unsupported temporal operator {op} in SPECIFICATION"
-            ))),
+            Ast::Temporal(op, _) => {
+                parts.temporal.push(SpecTemporal::Unsupported(
+                    a,
+                    format!("unsupported temporal operator {op} in SPECIFICATION"),
+                ));
+                Ok(())
+            }
             // a constant conjunct TLC computed at startup: TRUE drops out, FALSE makes the
             // spec trivially false, and any other value cannot be a spec
             Ast::Bool(true) => Ok(()),
@@ -2724,6 +2922,36 @@ impl<'a> Gen<'a> {
                 out.push((e, env.clone()));
                 Ok(())
             }
+        }
+    }
+}
+
+/// A SPECIFICATION as TLC splits it (`Gen::spec_parts`), each part with its scope
+#[derive(Default)]
+pub struct SpecParts<'a> {
+    /// Its state predicates, which TLC conjoins into Init
+    pub init: Vec<Scoped<'a>>,
+    /// The action of its `[][Next]_v`; TLC takes a spec without one, and stops once it has an
+    /// initial state to explore
+    pub next: Option<Scoped<'a>>,
+    /// Its temporal conjuncts, in the order TLC builds its tableau from them
+    pub temporal: Vec<SpecTemporal<'a>>,
+}
+
+/// A temporal conjunct of the SPECIFICATION
+pub enum SpecTemporal<'a> {
+    /// Fairness, which liveness.rs lowers
+    Fair(Scoped<'a>),
+    /// A conjunct TLC takes as a liveness assumption and the generator cannot check, with
+    /// why; refused once TLC would have stopped on an earlier error
+    Unsupported(&'a Ast, String),
+}
+
+impl SpecTemporal<'_> {
+    /// The conjunct
+    pub fn ast(&self) -> &Ast {
+        match self {
+            Self::Fair((a, _)) | Self::Unsupported(a, _) => a,
         }
     }
 }

@@ -104,18 +104,38 @@ fn a_fairness_witness_walks_on_past_an_unchanged_subscript() {
 /// An error TLC raises evaluating a temporal PROPERTY's or fairness condition's atom as it
 /// adds a state or step to the liveness graph is its general error (exit 255), with its
 /// totals where the search stopped, on an initial state too: TLC 2.19's (generated, distinct,
-/// queue, depth) with one worker, in memory and spilled, with and without a trace
+/// queue, depth) with one worker, in memory and spilled, with and without a trace. On an
+/// initial state TLC then computes Init again, and `LiveInitPruneDiv`'s second pass meets the
+/// pruned x = 1 failing Inv, which TLC prints after the atom's error (`temporal_evaluation`,
+/// the atom in `invariant`)
 #[test]
 fn a_liveness_atom_error_exits_255_with_tlcs_totals() {
     let regress = crate::harness::repo().join("specs/regress");
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
     let spill = arg(&spill);
+    // the spec, the error's kind and the field naming the atom, and TLC's totals
     let cases = [
-        ("LiveFairWalk", (2, 1, 0, 1)),
-        ("LiveInitPruneDiv", (2, 1, 1, 1)),
-        ("LiveSourceAtom", (5, 4, 1, 2)),
-        ("LiveSquareOrder", (2, 2, 1, 2)),
+        (
+            "LiveFairWalk",
+            ("liveness_evaluation", "atom"),
+            (2, 1, 0, 1),
+        ),
+        (
+            "LiveInitPruneDiv",
+            ("temporal_evaluation", "invariant"),
+            (2, 1, 1, 1),
+        ),
+        (
+            "LiveSourceAtom",
+            ("liveness_evaluation", "atom"),
+            (5, 4, 1, 2),
+        ),
+        (
+            "LiveSquareOrder",
+            ("liveness_evaluation", "atom"),
+            (2, 2, 1, 2),
+        ),
     ];
     let modes: &[&[&str]] = &[
         &[],
@@ -124,7 +144,7 @@ fn a_liveness_atom_error_exits_255_with_tlcs_totals() {
         &["--spill", spill, "--spill-ram", "0", "--no-trace"],
     ];
     for b in BACKENDS {
-        for (name, totals) in cases {
+        for (name, (kind, atom), totals) in cases {
             let spec = regress.join(format!("{name}.tla"));
             let cfg = regress.join(format!("{name}.cfg"));
             for extra in modes {
@@ -146,8 +166,8 @@ fn a_liveness_atom_error_exits_255_with_tlcs_totals() {
                 let at = format!("{name} {b} {extra:?}: {v}");
                 assert_eq!(out.status.code(), Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
-                assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
-                assert!(v["error"]["atom"].is_string(), "{at}");
+                assert_eq!(v["error"]["kind"], kind, "{at}");
+                assert!(v["error"][atom].is_string(), "{at}");
                 let s = &v["runner"]["stopped_bfs"];
                 let got = ["generated", "distinct", "queue", "depth"]
                     .map(|k| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {at}")));
@@ -423,8 +443,10 @@ fn enabled_square_action_masks_failing_subscript_when_action_has_witness() {
 }
 
 /// Initial-state liveness atom errors replay `Init` as TLC does and report TLC's exact
-/// `(generated, distinct, queue, depth)` totals at the stop, and initial-state property /
-/// invariant evaluation errors populate those totals and omit the trace (matching TLC `[]`)
+/// `(generated, distinct, queue, depth)` totals at the stop, with the initial state the replay
+/// finds failing an invariant as TLC prints it, and initial-state property / invariant
+/// evaluation errors populate those totals and omit the trace (matching TLC `[]`). Confirmed
+/// with TLC 2026.11.28
 #[test]
 fn initial_liveness_atom_and_property_errors_match_tlc() {
     struct InitCase {
@@ -435,6 +457,9 @@ fn initial_liveness_atom_and_property_errors_match_tlc() {
         kind: &'static str,
         totals: (u64, u64, u64, u64),
         safety_only: bool,
+        /// The initial state TLC's replay of Init finds failing Inv after a temporal atom's
+        /// error, which it prints as the counterexample
+        inv_at: Option<i64>,
     }
 
     let cases = [
@@ -451,9 +476,10 @@ Prop == <> Bad
 "#,
             cfg: "INIT Init\nNEXT Next\nPROPERTY Prop\n",
             exit: 255,
-            kind: "liveness_evaluation",
+            kind: "temporal_evaluation",
             totals: (5, 5, 5, 1),
             safety_only: false,
+            inv_at: None,
         },
         InitCase {
             name: "LiveInitAtomAndFirstCount",
@@ -469,9 +495,10 @@ Inv == x < 4
 "#,
             cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n",
             exit: 255,
-            kind: "liveness_evaluation",
+            kind: "temporal_evaluation",
             totals: (5, 5, 5, 1),
             safety_only: false,
+            inv_at: Some(4),
         },
         InitCase {
             name: "LiveFuzz09",
@@ -488,9 +515,10 @@ Prop == <>((<>([]((x = 0))) /\ <>(<>((x # 0 \/ x \div x = 1)))))
 "#,
             cfg: "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n",
             exit: 255,
-            kind: "liveness_evaluation",
+            kind: "temporal_evaluation",
             totals: (2, 2, 2, 1),
             safety_only: false,
+            inv_at: Some(2),
         },
         InitCase {
             name: "LiveInitAtomInvAt3",
@@ -506,9 +534,10 @@ Inv == x < 3
 "#,
             cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n",
             exit: 255,
-            kind: "liveness_evaluation",
+            kind: "temporal_evaluation",
             totals: (4, 4, 4, 1),
             safety_only: false,
+            inv_at: Some(3),
         },
         InitCase {
             name: "LiveInitAtomNestedErr",
@@ -523,9 +552,10 @@ Prop == <> Bad
 "#,
             cfg: "INIT Init\nNEXT Next\nPROPERTY Prop\n",
             exit: 75,
-            kind: "init_evaluation",
+            kind: "property_evaluation",
             totals: (4, 4, 4, 1),
             safety_only: false,
+            inv_at: None,
         },
         InitCase {
             name: "InitialConjOrderRev",
@@ -541,9 +571,10 @@ Inv == x # 1
 "#,
             cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n",
             exit: 75,
-            kind: "evaluation",
+            kind: "property_evaluation",
             totals: (1, 1, 1, 1),
             safety_only: false,
+            inv_at: None,
         },
         InitCase {
             name: "LiveTautologyError",
@@ -561,6 +592,7 @@ Prop == [] (Bad \/ ~Bad)
             kind: "evaluation",
             totals: (1, 1, 1, 1),
             safety_only: true,
+            inv_at: None,
         },
         InitCase {
             name: "InitInvErrSecond",
@@ -577,6 +609,7 @@ Inv == x \div x = 1
             kind: "evaluation",
             totals: (2, 2, 2, 1),
             safety_only: true,
+            inv_at: None,
         },
     ];
 
@@ -633,8 +666,21 @@ Inv == x \div x = 1
                 assert_eq!(out.status.code(), Some(c.exit), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert_eq!(v["error"]["kind"], c.kind, "{at}");
-                if !c.safety_only || extra.contains(&"--no-trace") {
-                    assert!(v["trace"].is_null(), "expected empty trace: {at}");
+                match c.inv_at {
+                    Some(x) if !extra.contains(&"--no-trace") => {
+                        assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                        let xs: Vec<_> = v["trace"]
+                            .as_array()
+                            .unwrap_or_else(|| panic!("a trace: {at}"))
+                            .iter()
+                            .map(|s| s["vars"]["x"].clone())
+                            .collect();
+                        assert_eq!(xs, [serde_json::json!(x)], "{at}");
+                    }
+                    _ if !c.safety_only || extra.contains(&"--no-trace") => {
+                        assert!(v["trace"].is_null(), "expected empty trace: {at}");
+                    }
+                    _ => {}
                 }
                 let s = &v["runner"]["stopped_bfs"];
                 let got = ["generated", "distinct", "queue", "depth"]

@@ -5,7 +5,7 @@
 //! compact table of model/cset.rs and run each level in three phases: expand into a
 //! level-only 8-byte table, filter out what the compact set holds, insert the rest
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE, Totals, check_err, cset, err_message};
 use crate::checkpoint::{self, CheckpointArgs, Mode, Session};
 pub(crate) use crate::spill::first_failure;
+use crate::spill::Faults;
 use crate::trace;
 
 /// Refuses liveness PROPERTIES under both a VIEW and a SYMMETRY. Under a VIEW the graph's
@@ -295,10 +296,6 @@ pub struct SpecMeta {
     pub symmetry: bool,
     /// Init's states as TLC counts them generated, before the CONSTRAINT
     pub init_generated: u64,
-    /// Every state Init generates, in the order TLC meets them, which places a stop among
-    /// Init's states and orders TLC's replay of Init ([`crate::init_order`]): none for a model
-    /// library and a generator older than `INIT_ORDER`
-    pub init_order: crate::init_order::InitOrder,
     /// Where TLC stops computing the initial states after the last of `init()`, once those are
     /// checked (`init_error`)
     pub init_error: Option<InitStop>,
@@ -320,6 +317,9 @@ pub struct SpecMeta {
     /// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one
     /// failure code each
     pub init_pruned: &'static [u32],
+    /// How Init's states are ordered and when the model's start effects run among their
+    /// checks ([`crate::init_order`])
+    pub init_replay: InitReplay,
     /// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks, which GPU
     /// kernels built without `--cfg warpspec_gpu_pruned_checks` skip
     pub pruned_checks: bool,
@@ -334,6 +334,40 @@ pub struct SpecMeta {
     /// `--dump-dot` and `--coverage` reads: every generated model, and a model library of ABI
     /// version 3 on
     pub labels_each_copy: bool,
+}
+
+/// How a model places Init's states in Init's order and numbers the effects its start does
+/// (`RuntimeMeta::start`), which decides when a search does each among Init's checks
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitReplay {
+    /// Each effect is numbered by the place in Init's order of the state Init generated after
+    /// it, so the search does it once the states before that place are checked. Holds the place
+    /// of each of `init()`'s states, then of each `init_pruned` entry: how many initial states
+    /// Init generated before it; empty when the places are the states' own indices, kept states
+    /// first. Every generated model, and a model library of ABI version 12 on
+    Indexed(&'static [u32]),
+    /// A model library before ABI version 12, whose effect numbers say nothing of Init's
+    /// order: its kept states come first, and every effect of its start is done before the
+    /// first state is checked, as those versions promise
+    AllBeforeFirstCheck,
+}
+
+impl InitReplay {
+    /// The place in Init's order of item `k`: `init()[k]`, or `init_pruned[k - init().len()]`
+    pub fn place(self, k: usize) -> u32 {
+        match self {
+            Self::Indexed(at) => at.get(k).copied().unwrap_or(k as u32),
+            Self::AllBeforeFirstCheck => k as u32,
+        }
+    }
+
+    /// The highest effect number a search does before it checks the state at place `at`
+    pub fn effects_through(self, at: u32) -> crate::rt::EffectCut {
+        match self {
+            Self::Indexed(_) => crate::rt::EffectCut::through(u64::from(at)),
+            Self::AllBeforeFirstCheck => crate::rt::EffectCut::ALL,
+        }
+    }
 }
 
 /// The arena of a generated model whose states hold handles into it, as the generator's
@@ -577,14 +611,6 @@ impl PrunedFail {
         Self::Property { k, error }
     }
 
-    /// The invariant code, or 0 for anything else
-    pub(crate) fn invariant(self) -> u32 {
-        match self {
-            Self::Invariant(c) => c,
-            Self::Property { .. } | Self::Truncated => 0,
-        }
-    }
-
     /// Adds the failure to a safety sink's error bits and lowest invariant code; a PROPERTY
     /// conjunct is the liveness pass's, so the safety search leaves it
     pub(crate) fn fold_safety(self, err: &mut u64, inv: &mut u32) {
@@ -597,14 +623,6 @@ impl PrunedFail {
             Self::Property { .. } => {}
         }
     }
-}
-
-/// The lowest invariant code among Init's pruned states, or 0
-pub(crate) fn init_pruned_inv<P: Spec>() -> u32 {
-    P::meta().init_pruned
-        .iter()
-        .map(|&c| PrunedFail::parse::<P>(c).invariant())
-        .fold(0, first_failure)
 }
 
 /// Why a state failed the invariants, parsed from a nonzero `invariants_hold` code
@@ -715,6 +733,44 @@ pub struct Stopped {
     /// Whether an initial state raised the invariant's evaluation error, which TLC reports as
     /// an error computing the initial states (exit 75) rather than evaluating the invariant
     pub initial: bool,
+    /// When Init's ordered walk stopped the run, the initial state (kept or pruned) that failed,
+    /// so trace rendering builds its one-state trace directly without re-running the check under
+    /// replay registers
+    pub init_item: Option<crate::init_order::Item>,
+    /// What TLC had counted where the error stopped the run, which it reports as its totals:
+    /// inside Init, or past it in a search that keeps one worker's order
+    pub cutoff: Option<Cutoff>,
+}
+
+/// What TLC had counted where an error stopped its breadth-first search
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cutoff {
+    /// Inside Init, which never finished
+    Init(crate::init_order::Cutoff),
+    /// Past Init, at the failure a search in one worker's order met first
+    Level(LevelCut),
+}
+
+impl Cutoff {
+    /// The runner's `stopped_bfs`: TLC's totals at the stop
+    pub fn stopped_bfs(self) -> Value {
+        match self {
+            Self::Init(c) => c.stopped_bfs(),
+            Self::Level(c) => json!({"depth": c.depth, "generated": c.generated, "distinct": c.distinct, "queue": c.queue, "init": c.init, "init_generated": c.init_generated}),
+        }
+    }
+}
+
+/// TLC's totals where its one-worker search stops past Init: the states generated and distinct
+/// up to the failing one, the ones still queued, and the depth of the last new state
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevelCut {
+    pub depth: u64,
+    pub generated: u64,
+    pub distinct: u64,
+    pub queue: u64,
+    pub init: u64,
+    pub init_generated: u64,
 }
 
 impl std::fmt::Display for Stopped {
@@ -741,12 +797,29 @@ pub(crate) fn fails_initially<P: Spec>(threads: usize, code: u32) -> bool {
     exploring_again::<P, _>(threads, |_| {
         crate::rt::set_thread_level(None);
         crate::rt::set_level(0);
-        P::meta().init_pruned.contains(&code)
-            || P::init().iter().any(|s| {
-                let mut hit = false;
-                P::invariant_failures(s, &mut |c| hit |= c == code);
-                hit
-            })
+        let mut seen = std::collections::HashSet::with_capacity(P::init().len());
+        for (at, item) in crate::init_order::items::<P>() {
+            crate::init_order::start_through::<P>(at);
+            match item {
+                crate::init_order::Item::Kept(i) => {
+                    let s = &P::init()[i];
+                    if !seen.insert(P::fingerprint(s)) {
+                        continue;
+                    }
+                    let mut hit = false;
+                    P::invariant_failures(s, &mut |c| hit |= c == code);
+                    if hit {
+                        return true;
+                    }
+                }
+                crate::init_order::Item::Pruned(j) => {
+                    if P::meta().init_pruned[j] == code {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     })
 }
 
@@ -760,7 +833,7 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
     match Cause::of::<P>(err, inv)? {
         Some(cause) => {
             let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
-            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, initial: false }))
+            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, initial: false, init_item: None, cutoff: None }))
         }
         None => check_err(err),
     }
@@ -863,37 +936,6 @@ impl std::fmt::Display for RecountLimit {
 }
 
 impl std::error::Error for RecountLimit {}
-
-/// Stops Init with error bits `err` and lowest failing invariant code `inv` on the first
-/// initial state that fails in TLC's order, kept or pruned, recording TLC's totals there
-pub(crate) fn check_init_stop<P: Spec>(err: u64, inv: u32) -> Result<()> {
-    if err & ERR_INVARIANT != 0 {
-        let found = if P::meta().runtime.is_none() {
-            crate::init_order::first_invariant_failure::<P>()
-        } else {
-            let saved = crate::rt::snapshot();
-            let old_level = crate::rt::level();
-            let was = crate::rt::mute(crate::rt::Mute::Prints);
-            crate::rt::replay_from_start();
-            crate::rt::set_level(0);
-            let r = crate::init_order::first_invariant_failure::<P>();
-            crate::rt::restore(&saved);
-            crate::rt::mute(was);
-            crate::rt::set_level(u64::try_from(old_level).unwrap_or(0));
-            r
-        };
-        if let Some((c, at)) = found {
-            // TLC prints closing totals on an initial-state evaluation error, not on an
-            // initial-state invariant violation
-            if matches!(InvFailure::parse::<P>(c), Ok(InvFailure::EvalError(_))) {
-                at.record();
-            }
-            let capacity = err & !SPEC_ERRORS;
-            return check::<P>(ERR_INVARIANT | capacity, c);
-        }
-    }
-    check::<P>(err, inv)
-}
 
 /// A level's expansion on one worker in TLC's order: where it stopped, or the next level
 pub(crate) enum LevelRun<St> {
@@ -1083,7 +1125,7 @@ pub(crate) fn replay_quietly<P: Spec, R>(regs: Option<&std::collections::BTreeMa
 /// (`--compact`, `--spill`, several workers). A model that writes TLC's registers cannot be
 /// searched again from Init, as its registers were Init's only once
 pub(crate) fn recount_stop<P: Spec>(deadlock: bool) -> StopReplay {
-    if P::meta().runtime.is_some_and(|r| r.one_worker) || init_pruned_inv::<P>() != 0 {
+    if P::meta().runtime.is_some_and(|r| r.one_worker) || crate::init_order::first_failure::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Distinct).is_some() {
         return StopReplay::NoFailure;
     }
     replay_quietly::<P, _>(None, || recount_from_init::<P>(deadlock))
@@ -1122,6 +1164,36 @@ fn recount_from_init<P: Spec>(deadlock: bool) -> StopReplay {
     StopReplay::NoFailure
 }
 
+/// [`check`] for a failure found by Init's ordered walk, preserving the failing initial state
+/// so trace rendering decodes it directly even when Init halted after writing registers
+pub(crate) fn check_init<P: Spec>(stop: crate::init_order::Stop<crate::init_order::Safety>) -> Result<()> {
+    check_init_with::<P>(stop, None)
+}
+
+/// [`check_init`] for a failure TLC counted `cutoff` at, or, without one, what the walk that
+/// stopped there counted ([`crate::init_order::Stop::cutoff`])
+pub(crate) fn check_init_with<P: Spec>(stop: crate::init_order::Stop<crate::init_order::Safety>, cutoff: Option<crate::init_order::Cutoff>) -> Result<()> {
+    match Cause::of::<P>(stop.fail.err, stop.fail.inv)? {
+        Some(cause) => {
+            // TLC reports its totals after an error inside Init, but none after a false
+            // invariant there
+            let cutoff = (!matches!(cause, Cause::Invariant { failure: InvFailure::Violated(_), .. })).then(|| cutoff.unwrap_or_else(|| stop.cutoff::<P>()));
+            let beside = if matches!(cause, Cause::Invariant { .. }) { stop.fail.err & ERR_ENCODING } else { 0 };
+            Err(Report::new(Stopped {
+                cause,
+                other: (stop.fail.err & !SPEC_ERRORS) | beside,
+                trace: None,
+                fault: None,
+                summary: None,
+                initial: true,
+                init_item: Some(stop.item),
+                cutoff: cutoff.map(Cutoff::Init),
+            }))
+        }
+        None => check_err(stop.fail.err),
+    }
+}
+
 /// `err` with its deadlock bit cleared unless the run checks deadlock: the kernels and the
 /// spilling search find deadlocks as the cfg says, and `--no-deadlock` drops them here
 pub(crate) fn mask_deadlock(err: u64, deadlock: bool) -> u64 {
@@ -1158,15 +1230,37 @@ impl InitStop {
     }
 }
 
-/// Stops the run where TLC stops computing the initial states after the last of `init()`:
-/// once those are checked in a search that checks each state as Init finds it, or at once in
-/// one that computes all of Init first (`--dfid`, `--simulate`)
-pub(crate) fn init_error<P: Spec>() -> Result<()> {
-    match P::meta().init_error {
-        None => Ok(()),
-        Some(InitStop::View) => bail!("checker error: {INIT_VIEW_ERROR}"),
-        Some(InitStop::Eval(m)) => bail!("checker error: {m}"),
+/// An error evaluating a later branch of Init or the cfg's VIEW on an initial state, carrying
+/// the generated/distinct totals TLC had counted when it stopped
+#[derive(Debug)]
+pub struct InitError {
+    pub stop: InitStop,
+    pub cutoff: crate::init_order::Cutoff,
+}
+
+impl std::fmt::Display for InitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.stop {
+            InitStop::View => write!(f, "checker error: {INIT_VIEW_ERROR}"),
+            InitStop::Eval(m) => write!(f, "checker error: {m}"),
+        }
     }
+}
+
+impl std::error::Error for InitError {}
+
+/// Stops the run where TLC stops computing the initial states after the last of `init()`:
+/// once those are checked in a search that checks each state as Init finds it, carrying the
+/// generated and distinct counts TLC reports when it stops
+pub(crate) fn init_error<P: Spec>() -> Result<()> {
+    let Some(stop) = P::meta().init_error else {
+        return Ok(());
+    };
+    let cutoff = crate::init_order::Cutoff {
+        generated: P::meta().init_generated,
+        distinct: crate::init_order::distinct_init::<P>(),
+    };
+    Err(Report::new(InitError { stop, cutoff }))
 }
 
 /// [`init_error`] for a search that computes all of Init before it checks any state, as
@@ -1206,30 +1300,66 @@ pub(crate) const RUNTIME_OPERATORS: &str = "the model calls TLC's TLCGet, TLCSet
 /// Why a search that checks out of TLC's order refuses a model that writes registers
 pub(crate) const WRITES_REGISTERS: &str = "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it";
 
+/// Why a search on one worker cannot move to the compact set or spill, at its budget or by
+/// `--compact`, for a model that prints
+const PRINTS_IN_ORDER: &str = "the model prints with Print or PrintT as it searches on one worker, so each successor's CONSTRAINT and invariants must be checked as Next generates it for its prints and first failure to be TLC's";
+
+/// Why a search on `threads` workers must check each successor as Next generates it, in TLC's
+/// order, so it cannot move to the compact set and spill, which check a chunk's successors
+/// once its states are expanded: a model that writes registers, or one that prints on one
+/// worker, whose prints and first failure are then TLC's. With more workers TLC's own prints
+/// and first failure follow no fixed order
+pub(crate) fn in_order<P: Spec>(threads: usize) -> Option<&'static str> {
+    match P::meta().runtime? {
+        r if r.one_worker => Some(WRITES_REGISTERS),
+        r if r.prints && threads == 1 => Some(PRINTS_IN_ORDER),
+        _ => None,
+    }
+}
+
+/// When a search does what the ASSUMEs set and Init printed and set ([`rt_begin`])
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InitEffects {
+    /// All of it before the search, for one that computes all of Init before it checks a
+    /// state, as TLC's `-dfid` and `-simulate` do, or checks out of TLC's order
+    Upfront,
+    /// Each as it checks Init's states in TLC's order ([`crate::init_order`]), which does the
+    /// rest and records the registers once Init is checked
+    InOrder,
+    /// The register writes alone, before the search: a search resumed from a checkpoint
+    /// printed Init's lines before it, but still reads the registers the ASSUMEs set
+    Resumed,
+}
+
 /// Readies the checker's runtime (`crate::rt`) for a model that calls it, before its search:
-/// replays what the ASSUMEs set and Init printed and set, printing nothing again when the
-/// search resumes from a checkpoint, and gives the workers the search runs on, one when the model writes TLC's
-/// registers, which every state's expansion shares
-pub(crate) fn rt_begin<P: Spec>(threads: usize, recover: bool) -> Result<usize> {
+/// keeps what the ASSUMEs set and Init printed and set, and does it as `fx` says, and gives
+/// the workers the search runs on, one when the model writes TLC's registers, which every
+/// state's expansion shares
+pub(crate) fn rt_begin<P: Spec>(threads: usize, fx: InitEffects) -> Result<usize> {
     let Some(rt) = P::meta().runtime else {
         return Ok(threads);
     };
-    if recover && rt.one_worker {
+    if fx == InitEffects::Resumed && rt.one_worker {
         bail!("a checkpoint does not save TLC's registers, so a model that calls TLCSet cannot resume from one; rerun it from the start");
     }
     crate::rt::set_level(0);
     // a run in the same process, as the host API's tests make, starts with no register set
     crate::rt::begin();
-    // a resumed search printed Init's lines before its checkpoint, but still reads the
-    // registers the ASSUMEs set
-    if recover {
-        let was = crate::rt::mute(crate::rt::Mute::Prints);
-        (rt.start)();
-        crate::rt::mute(was);
-    } else {
-        (rt.start)();
+    crate::rt::set_init_in_order(matches!(fx, InitEffects::InOrder));
+    crate::rt::record_start(rt.start);
+    match fx {
+        InitEffects::InOrder => {}
+        InitEffects::Upfront => {
+            crate::rt::start_rest();
+            crate::rt::started();
+        }
+        InitEffects::Resumed => {
+            let was = crate::rt::mute(crate::rt::Mute::Prints);
+            crate::rt::start_rest();
+            crate::rt::mute(was);
+            crate::rt::started();
+        }
     }
-    crate::rt::started();
     if rt.one_worker && threads > 1 {
         eprintln!("note: the model writes TLC's registers with TLCSet, so the search runs on one worker, as TLC's does");
         return Ok(1);
@@ -1245,7 +1375,7 @@ pub(crate) fn exploring_again<P: Spec, T>(threads: usize, f: impl FnOnce(usize) 
     let writes = writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
     if writes {
-        crate::rt::replay_from_start();
+        crate::rt::replay_from_init();
     }
     let r = f(if writes { 1 } else { threads });
     crate::rt::mute(was);
@@ -1267,7 +1397,9 @@ pub(crate) fn traced<P: Spec>(
     // running while its states are explored again
     crate::progress::pause();
     let mut stop = e.downcast::<Stopped>()?;
-    if let Cause::Invariant { code, failure: InvFailure::EvalError(_) } = stop.cause {
+    if !stop.initial
+        && let Cause::Invariant { code, failure: InvFailure::EvalError(_) } = stop.cause
+    {
         stop.initial = fails_initially::<P>(threads, code);
     }
     let inv = match stop.cause {
@@ -1275,7 +1407,28 @@ pub(crate) fn traced<P: Spec>(
         _ => None,
     };
     if !t.no_trace {
-        let found = exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(stop.cause.target(), checks, threads, t.trace_limit));
+        let found = if let Some(item) = stop.init_item
+            && matches!(stop.cause, Cause::Invariant { .. })
+        {
+            if t.trace_limit == 0 {
+                Err(eyre!(
+                    "the trace search reached its --trace-limit of 0 states; raise --trace-limit or pass --no-trace"
+                ))
+            } else {
+                Ok(match item {
+                    crate::init_order::Item::Kept(i) => trace::Path {
+                        target: stop.cause.target(),
+                        states: vec![P::init()[i]],
+                        slots: Vec::new(),
+                        end: Some(0),
+                        pruned: None,
+                    },
+                    crate::init_order::Item::Pruned(j) => trace::pruned_init(stop.cause.target(), j),
+                })
+            }
+        } else {
+            exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(stop.cause.target(), checks, threads, t.trace_limit))
+        };
         match found.and_then(|p| trace::render::<P>(&p, inv, checks)) {
             Ok(r) => stop.trace = Some(r),
             Err(e) => eprintln!("no counterexample trace: {e}"),
@@ -1451,7 +1604,6 @@ macro_rules! models {
                         check_deadlock: $name::CHECK_DEADLOCK,
                         symmetry: $crate::symmetry_of!($name),
                         init_generated: $name::INIT_GENERATED,
-                        init_order: $crate::init_order::InitOrder::new($name::INIT_ORDER),
                         init_error: $crate::init_stop_of!($name),
                         view: $name::VIEW,
                         invariant_names: $name::INVARIANT_NAMES,
@@ -1462,6 +1614,7 @@ macro_rules! models {
                         pruned_property: $name::PRUNED_PROPERTY,
                         pruned_truncated: $name::PRUNED_TRUNCATED,
                         init_pruned: $name::INIT_PRUNED,
+                        init_replay: $crate::generated::InitReplay::Indexed($name::INIT_AT),
                         pruned_checks: $name::HAS_PRUNED_CHECKS,
                         live: $crate::generated::LiveMeta {
                             on: $name::live::ON,
@@ -1644,6 +1797,7 @@ macro_rules! __runtime_meta {
     ($name:ident runtime) => {
         Some($crate::rt::RuntimeMeta {
             one_worker: $name::RT_ONE_WORKER,
+            prints: $name::RT_PRINTS,
             start: || {
                 $name::rt_start();
             },
@@ -1695,6 +1849,8 @@ models! {
     trace_widenext => "../../model/gen/trace_widenext.rs",
     trace_samelevel => "../../model/gen/trace_samelevel.rs",
     trace_invdepths => "../../model/gen/trace_invdepths.rs",
+    view_init_error => "../../model/gen/view_init_error.rs",
+    view_init_inv => "../../model/gen/view_init_inv.rs",
     live_stayslow => "../../model/gen/live_stayslow.rs",
     live_weak => "../../model/gen/live_weak.rs",
     live_strong => "../../model/gen/live_strong.rs",
@@ -1725,6 +1881,8 @@ models! {
     trace_pruned => "../../model/gen/trace_pruned.rs",
     trace_pruned_init => "../../model/gen/trace_pruned_init.rs",
     pruned_seq_prop => "../../model/gen/pruned_seq_prop.rs",
+    init_prop_error => "../../model/gen/init_prop_error.rs",
+    init_prop_error_pruned => "../../model/gen/init_prop_error_pruned.rs",
     seq_cap_enabled => "../../model/gen/seq_cap_enabled.rs",
     pruned_seq_guard_fold => "../../model/gen/pruned_seq_guard_fold.rs",
     pruned_seq_guard_fork => "../../model/gen/pruned_seq_guard_fork.rs",
@@ -1857,16 +2015,17 @@ impl FpTable {
 
     /// `insert`, with the slot the key sits in
     fn insert_at<P: Spec>(&self, fp: u64) -> (u32, usize) {
-        self.insert_within::<P>(fp, MAX_PROBE)
+        self.insert_within::<P>(fp, MAX_PROBE.into())
     }
 
-    /// The first of `states` with each fingerprint the table lacks. States wait for room only
-    /// once the table is nearly full, where probing for each absent fingerprint could cross
-    /// most of the table, so one pass over its slots finds the fingerprints it holds instead
+    /// The first of `states` with each fingerprint the table lacks, in `states`'s order. States
+    /// wait for room only once the table is nearly full, where probing for each absent
+    /// fingerprint could cross most of the table, so one pass over its slots finds the
+    /// fingerprints it holds instead
     fn lacks<'s, P: Spec>(&self, states: &'s [P::St], threads: usize) -> Vec<&'s P::St> {
-        let mut first: HashMap<u64, &P::St> = HashMap::with_capacity(states.len());
-        for s in states {
-            first.entry(P::fingerprint(s)).or_insert(s);
+        let mut first: HashMap<u64, usize> = HashMap::with_capacity(states.len());
+        for (i, s) in states.iter().enumerate() {
+            first.entry(P::fingerprint(s)).or_insert(i);
         }
         if first.is_empty() {
             return Vec::new();
@@ -1881,11 +2040,13 @@ impl FpTable {
         for k in held.into_iter().flatten() {
             first.remove(&k);
         }
-        first.into_values().collect()
+        let mut idx: Vec<usize> = first.into_values().collect();
+        idx.sort_unstable();
+        idx.into_iter().map(|i| &states[i]).collect()
     }
 
     /// `insert_at`, reporting the table full after `probes` probes
-    fn insert_within<P: Spec>(&self, fp: u64, probes: u32) -> (u32, usize) {
+    pub(crate) fn insert_within<P: Spec>(&self, fp: u64, probes: u64) -> (u32, usize) {
         let cap = self.0.len() as u64;
         let mut i = P::slot_of(fp, cap);
         for _ in 0..probes {
@@ -2016,13 +2177,27 @@ pub(crate) fn par_over_at<T: Sync, S: Send, V: AsRef<[T]> + Sync>(segs: &[V], th
     })
 }
 
-/// Append-only storage in chunks of fixed capacity: a level's buffers stay within one chunk
+/// Append-only storage in chunks of bounded capacity: a level's buffers stay within one chunk
 /// a thread of their length, where a vector that doubles briefly holds both copies, which is
-/// what a run under a memory cap has to budget for
+/// what a run under a memory cap has to budget for. Wide states cap a chunk's length by a byte
+/// budget so one thread does not reserve gigabytes for a small level, and the first chunk
+/// grows on demand up to that cap
 pub(crate) struct Chunks<T>(pub(crate) Vec<Vec<T>>);
 
 impl<T> Chunks<T> {
-    const LEN: usize = 1 << 20;
+    const MAX_LEN: usize = 1 << 20;
+    const MAX_BYTES: usize = 16 << 20;
+    const LEN: usize = Self::chunk_len();
+
+    const fn chunk_len() -> usize {
+        let size = std::mem::size_of::<T>();
+        if size == 0 {
+            return Self::MAX_LEN;
+        }
+        let by_bytes = Self::MAX_BYTES / size;
+        let capped = if by_bytes < Self::MAX_LEN { by_bytes } else { Self::MAX_LEN };
+        if capped == 0 { 1 } else { 1 << (usize::BITS - 1 - capped.leading_zeros()) }
+    }
 
     fn new() -> Self {
         Self(Vec::new())
@@ -2032,7 +2207,9 @@ impl<T> Chunks<T> {
         match self.0.last_mut() {
             Some(c) if c.len() < Self::LEN => c.push(x),
             _ => {
-                let mut c = Vec::with_capacity(Self::LEN);
+                // let the first chunk grow on demand so a small level (or a 512-word model)
+                // allocates only what it holds; once a full chunk is filled, preallocate
+                let mut c = if self.0.is_empty() { Vec::new() } else { Vec::with_capacity(Self::LEN) };
                 c.push(x);
                 self.0.push(c);
             }
@@ -2052,6 +2229,8 @@ pub(crate) struct LevelSink<'a, P: Spec> {
     pub(crate) err: u64,
     /// the lowest invariant code a pruned successor failed
     pub(crate) inv: u32,
+    /// The first failure past a full level table ([`Late`])
+    pub(crate) late: Faults,
 }
 
 impl<'a, P: Spec> LevelSink<'a, P> {
@@ -2063,8 +2242,85 @@ impl<'a, P: Spec> LevelSink<'a, P> {
     /// fills its level table, and stopping at a few probes keeps that cheap, where linear
     /// probing near full load costs up to the table's size per insert
     pub(crate) fn bounded(table: &'a FpTable, probes: u32) -> Self {
-        Self { table, probes, cand: Chunks::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0 }
+        Self { table, probes, cand: Chunks::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, late: Faults::default() }
     }
+
+    /// Records a failure the expansion met: before the level table filled, as the level's own,
+    /// and past that point as its first late one, if it is the first ([`Late`])
+    fn fail(&mut self, f: Faults) {
+        match Late::of::<P>(self.err, self.late) {
+            Late::Open => {
+                self.err |= f.err;
+                self.inv = first_failure(self.inv, f.inv);
+            }
+            Late::First => self.late = f,
+            Late::Settled => {}
+        }
+    }
+
+    /// Records a state that has no successors, which fails a run that checks deadlock
+    pub(crate) fn deadlock(&mut self) {
+        self.fail(Faults { err: ERR_DEADLOCK, inv: 0 });
+    }
+
+    /// A successor the full level table has no slot for, which the filter never sees: a state
+    /// seen before passed, so one that fails here is new, and fails as TLC finds it unless a
+    /// state before it did ([`Late`])
+    fn unfit(&mut self, s: &P::St) {
+        if Late::of::<P>(self.err, self.late) != Late::First {
+            return;
+        }
+        match P::invariants_hold(s) {
+            0 => {}
+            c => self.fail(Faults { err: ERR_INVARIANT, inv: c }),
+        }
+    }
+}
+
+/// Where a sink stands with failures once it may have a full table. With one worker a table
+/// takes successors in Next's order and none once full, so every state it checked before it
+/// filled precedes every state past that point, the kept ones a level's filter checks later
+/// included: a failure past it counts only where none of theirs does, and only the first, as
+/// TLC stops there. The level weighs the sinks' late failures after all their others
+/// ([`weigh`]). Under a SYMMETRY or VIEW, or with runtime operators, a full table stops
+/// everything after it ([`full_stops`])
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Late {
+    /// The table has room: a failure is the level's own
+    Open,
+    /// The table is full and nothing past it failed yet: a failure is the sink's late one
+    First,
+    /// Nothing more counts: the late failure is found, or the model stops on a full table
+    Settled,
+}
+
+impl Late {
+    fn of<P: Spec>(err: u64, late: Faults) -> Self {
+        if err & ERR_TABLE_FULL == 0 {
+            Self::Open
+        } else if full_stops::<P>(err) || late.err & SPEC_ERRORS != 0 {
+            Self::Settled
+        } else {
+            Self::First
+        }
+    }
+}
+
+/// A level's failures: the ones its sinks met before their tables filled, or, where none of
+/// them fails, the late ones they met past that point ([`Late`])
+fn weigh(err: u64, inv: u32, late: Faults) -> (u64, u32) {
+    if err & SPEC_ERRORS != 0 { (err, inv) } else { (err | late.err, first_failure(inv, late.inv)) }
+}
+
+/// Whether a full table, which `err` records, stops a sink's later checks: for a model with
+/// runtime operators, whose later prints and register writes would run out of TLC's order,
+/// and for one whose fingerprint stands for several states (SYMMETRY, VIEW), where a state
+/// with no slot may be a copy of one dropped earlier, which TLC never checks. Any other
+/// model's level goes on, checking each successor, since a state whose fingerprint was seen is
+/// that same state and passed, so its first failure is the one a table with room finds
+fn full_stops<P: Spec>(err: u64) -> bool {
+    let meta = P::meta();
+    err & ERR_TABLE_FULL != 0 && (meta.runtime.is_some() || meta.symmetry || meta.view)
 }
 
 impl<P: Spec> GenSink<P::St> for LevelSink<'_, P> {
@@ -2077,23 +2333,31 @@ impl<P: Spec> GenSink<P::St> for LevelSink<'_, P> {
         // a full table fails each insert only after MAX_PROBE probes, and the level stops (or,
         // spilling, runs again in parts) either way
         if self.err & ERR_TABLE_FULL != 0 {
+            self.unfit(s);
             return;
         }
 
         let fp = P::fingerprint(s);
-        match self.table.insert_within::<P>(fp, self.probes) {
+        match self.table.insert_within::<P>(fp, self.probes.into()) {
             (0, _) => {}
             (1, slot) => self.cand.push((*s, fp, slot)),
-            _ => self.err |= ERR_TABLE_FULL,
+            _ => {
+                self.err |= ERR_TABLE_FULL;
+                self.unfit(s);
+            }
         }
     }
 
     fn overflow(&mut self) {
-        self.err |= ERR_ENCODING;
+        self.fail(Faults { err: ERR_ENCODING, inv: 0 });
     }
 
     fn pruned(&mut self, code: u32) {
-        PrunedFail::parse::<P>(code).fold_safety(&mut self.err, &mut self.inv);
+        let mut f = Faults::default();
+        PrunedFail::parse::<P>(code).fold_safety(&mut f.err, &mut f.inv);
+        if f.err != 0 {
+            self.fail(f);
+        }
     }
 }
 
@@ -2102,6 +2366,23 @@ impl<P: Spec> GenSink<P::St> for LevelSink<'_, P> {
 fn set_full(g: &cset::Geo, depth: u64, held: u64, lost: u64) -> Report {
     let cap = g.nb * g.per as u64;
     eyre!("checker error: compact set full at depth {depth}: {lost} states found no entry with {held} of {cap} held (load {:.4}, {} buckets of {})", held as f64 / cap as f64, g.nb, g.per)
+}
+
+/// What expanding a level found before its filter: the sinks' error bits and lowest invariant
+/// code, and their late failures past a full level table ([`Late`])
+#[derive(Clone, Copy, Debug, Default)]
+struct Expansion {
+    err: u64,
+    inv: u32,
+    late: Faults,
+}
+
+impl Expansion {
+    fn add<P: Spec>(&mut self, s: &LevelSink<'_, P>) {
+        self.err |= s.err;
+        self.inv = first_failure(self.inv, s.inv);
+        self.late.add(s.late);
+    }
 }
 
 /// The filter phase's worker state: new states and their fingerprints
@@ -2119,19 +2400,25 @@ struct Fresh<St> {
 /// for Init's. `expanded`
 /// holds the error bits and the lowest invariant code expanding the level set, a pruned state's
 /// failed invariant, a deadlock or a full level table among them, so the level weighs them
-/// with the filter's invariants as the plain search weighs one level's failures (`check`).
-/// The level's states are gone by then, so a failure past Init takes TLC's totals at it from
-/// a search from Init again (`recount_stop`), which reports deadlocks when `deadlock`
+/// with the filter's invariants as the plain search weighs one level's failures (`check`),
+/// and the late failures the expansion met past a full level table, which every candidate
+/// precedes ([`Late`]). `checks` says whether the new candidates' invariants are checked here,
+/// or, for Init's states, were checked with their effects by Init's walk before. The level's
+/// states are gone by then, so a failure past Init takes TLC's totals at it from a search from
+/// Init again (`recount_stop`), which reports deadlocks when `deadlock`
+#[allow(clippy::too_many_arguments)]
 fn filter_insert<P: Spec>(
     cands: &[Vec<(P::St, u64, usize)>],
     level: &FpTable,
     v: &CSet,
     threads: usize,
     tot: &Totals,
-    expanded: (u64, u32),
+    expanded: Expansion,
+    checks: crate::spill::SeedChecks,
     deadlock: bool,
 ) -> Result<Vec<Vec<P::St>>> {
     let (before, depth) = (tot.distinct, tot.depth);
+    let check_new = checks == crate::spill::SeedChecks::Check;
     let fresh = par_over(
         cands,
         threads,
@@ -2144,7 +2431,7 @@ fn filter_insert<P: Spec>(
         |f, &(s, fp, slot)| {
             level.0[slot].store(0, Ordering::Relaxed);
             if !v.has(fp) {
-                let c = P::invariants_hold(&s);
+                let c = if check_new { P::invariants_hold(&s) } else { 0 };
                 if c != 0 {
                     f.err |= ERR_INVARIANT;
                     f.inv = first_failure(f.inv, c);
@@ -2156,24 +2443,22 @@ fn filter_insert<P: Spec>(
         },
     );
     let mut multi_inv = false;
-    let inv = fresh.iter().fold(expanded.1, |a, f| {
+    let inv = fresh.iter().fold(expanded.inv, |a, f| {
         if a != 0 && f.inv != 0 && a != f.inv {
             multi_inv = true;
         }
         first_failure(a, f.inv)
     });
-    let err = fresh
-        .iter()
-        .fold(expanded.0, |a, f| {
-            a | f.err
-        });
+    let err = fresh.iter().fold(expanded.err, |a, f| a | f.err);
+    let (err, inv) = weigh(err, inv, expanded.late);
     if depth > 0 {
         // also treat multiple configured invariants in a single worker bucket as ambiguous if
         // recount_stop ever passes RECOUNT_STATES
         let multi = multi_inv || P::meta().invariant_names.len() > 1;
         check_level_stop::<P>(err, inv, multi, || recount_stop::<P>(deadlock))?;
     } else {
-        check_init_stop::<P>(err, inv)?;
+        // Init's walk stopped at the first of Init's failures in TLC's order before the seed
+        check::<P>(err, inv)?;
     }
 
     // the filter phase has ended, so these inserts race only with each other, and every key is
@@ -2193,7 +2478,7 @@ fn filter_insert<P: Spec>(
     Ok(states)
 }
 
-fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck: &CheckpointArgs, deadlock: bool) -> Result<Value> {
+fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck: &CheckpointArgs, deadlock: bool, gate: crate::init_order::Gate) -> Result<Value> {
     let mut ck = Session::open::<P>(ck, Mode::Compact, deadlock)?;
     let t_alloc = Instant::now();
     let level = FpTable::new(slots);
@@ -2207,6 +2492,9 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
         }
         None => {
             let mut tot = Totals::default();
+            // the level's filter checks the initial states in no fixed order, so Init's walk
+            // stops the run at the first failure in TLC's order first
+            let seed_checks = crate::init_order::stop_first::<P>(gate)?;
             let mut seed = LevelSink::<P>::new(&level);
             for s in P::init() {
                 seed.emit(s);
@@ -2215,14 +2503,14 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
             // Init's states the CONSTRAINT rejects still count as generated, as in TLC
             tot.gen_all += P::meta().init_generated;
             tot.gen_in += seed.gen_in;
-            // an initial state the CONSTRAINT prunes still has its invariants checked, as in TLC;
-            // a full level table stops the run after the filter, which checks the initial states
-            // the table kept, so a failed invariant among them still outranks it
-            let inv = init_pruned_inv::<P>();
-            let expanded = (seed.err | if inv != 0 { ERR_INVARIANT } else { 0 }, inv);
-            let cur = filter_insert::<P>(&seed.cand.0, &level, &v, threads, &tot, expanded, deadlock)?;
+            // Init's walk checked the initial states the CONSTRAINT prunes; a full level table
+            // stops the run after the filter
+            let mut found = Expansion::default();
+            found.add(&seed);
+            let cur = filter_insert::<P>(&seed.cand.0, &level, &v, threads, &tot, Expansion { inv: 0, ..found }, seed_checks, deadlock)?;
             init_error::<P>()?;
-            tot.distinct += cur.iter().map(|c| c.len() as u64).sum::<u64>();
+            tot.init = cur.iter().map(|c| c.len() as u64).sum::<u64>();
+            tot.distinct += tot.init;
             (tot, cur)
         }
     };
@@ -2250,15 +2538,14 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
         crate::progress::level(tot.depth, gen_all0, tot.distinct, width as u64);
         let sinks = par_over(&cur, threads, || LevelSink::<P>::new(&level), |sink, s| {
             if P::successors(s, inline, sink) == 0 && deadlock {
-                sink.err |= ERR_DEADLOCK;
+                sink.deadlock();
             }
         });
         let mut cands = Vec::with_capacity(sinks.len());
         // a pruned state's failed invariant is reported with the filter's, as one level's
-        let inv = sinks.iter().fold(0, |a, s| first_failure(a, s.inv));
-        let mut err = 0;
+        let mut found = Expansion::default();
         for s in sinks {
-            err |= s.err;
+            found.add(&s);
             tot.gen_all += s.gen_all;
             tot.gen_in += s.gen_in;
             cands.extend(s.cand.0);
@@ -2267,8 +2554,8 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
         // a deadlock ends the level before the filter: replay in TLC's one-worker order to pick
         // whichever failure TLC meets first along with its totals (`cur` is already in that order
         // on one worker; with several workers, recount from Init)
-        if err & ERR_DEADLOCK != 0 {
-            check_level_stop::<P>(err, inv, P::meta().invariant_names.len() > 1, || {
+        if found.err & ERR_DEADLOCK != 0 {
+            check_level_stop::<P>(found.err, found.inv, P::meta().invariant_names.len() > 1, || {
                 if threads == 1 {
                     // --compact refuses a model that writes TLC's registers
                     let run = || run_level::<P>(cur.iter().flatten(), width as u64, (tot.depth, gen_all0, tot.distinct), &|fp| !v.has(fp), false, deadlock);
@@ -2284,7 +2571,7 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
 
         // this level's states are expanded; free them before the filter allocates the next
         drop(std::mem::take(&mut cur));
-        cur = filter_insert::<P>(&cands, &level, &v, threads, &tot, (err, inv), deadlock)?;
+        cur = filter_insert::<P>(&cands, &level, &v, threads, &tot, found, crate::spill::SeedChecks::Check, deadlock)?;
         tot.distinct += cur.iter().map(|c| c.len() as u64).sum::<u64>();
     }
 
@@ -2292,6 +2579,17 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
     let g = v.g;
     let out = summary::<P>("cpu", &tot, secs, json!({"threads": threads, "level_slots": slots, "alloc_s": alloc_s, "inline": inline, "compact": {"buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes(), "bytes_per_state": g.bytes() as f64 / tot.distinct.max(1) as f64, "load": tot.distinct as f64 / (g.nb * g.per as u64) as f64}}));
     Ok(checkpoint::reported(ck, out, paused))
+}
+
+/// The safety search a `gen-cpu-bfs` run makes, settled before the runtime starts so that a
+/// refused one prints nothing
+enum SafetyPlan {
+    /// `--compact` with `--spill`: the compact set of `.0` buckets beside the spill tier
+    Spill(u64, crate::spill::Config),
+    /// `--compact` alone: the compact set of `.0` buckets
+    Compact(u64),
+    /// The plain search, its table sized so
+    Plain(Sizing),
 }
 
 /// How the plain CPU search (no `--compact`) sizes its fingerprint table
@@ -2340,14 +2638,14 @@ pub struct AutoArgs {
     /// before the run moves to the compact set and spills to files, in bytes with an optional K,
     /// M, G or T suffix [default: half the memory available when the run starts, from
     /// /proc/meminfo, else 4G]
-    #[arg(long, value_name = "BYTES", value_parser = crate::spill::parse_bytes, conflicts_with_all = ["slots", "compact", "continue_search"])]
+    #[arg(long, value_name = "BYTES", value_parser = crate::spill::parse_bytes, conflicts_with_all = ["slots", "compact"])]
     pub auto_ram: Option<u64>,
     /// Where such a run spills, in a directory of its own removed when it ends [default: the
     /// system temp directory]
-    #[arg(long, value_name = "DIR", conflicts_with_all = ["slots", "compact", "continue_search"])]
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["slots", "compact"])]
     pub auto_spill_dir: Option<std::path::PathBuf>,
     /// Slots the auto-sized table starts with, at least 16
-    #[arg(long, value_name = "SLOTS", default_value_t = AUTO_START, hide = true, conflicts_with_all = ["slots", "compact", "continue_search"])]
+    #[arg(long, value_name = "SLOTS", default_value_t = AUTO_START, hide = true, conflicts_with_all = ["slots", "compact"])]
     pub auto_start: u64,
 }
 
@@ -2393,138 +2691,503 @@ pub(crate) fn peak_rss() -> Option<u64> {
     Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
 }
 
-/// What an auto-sized table may grow into while a level runs: the memory budget, and the
-/// frontier held before this expansion began
-#[derive(Clone, Copy)]
-struct Room {
-    ram: u64,
-    /// Bytes of the level being expanded and of the next level so far, which stay in memory
-    frontier: u64,
-    st_bytes: u64,
+/// What an insert does with a state the table has no room for
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum NoRoom {
+    /// A fixed table stops the run with `table full`
+    Stop,
+    /// An auto-sized table keeps the state waiting, not yet known to be new, for after the
+    /// table grows, giving up after `AUTO_PROBES` probes so a nearly full table stays cheap
+    Wait,
+    /// An auto-sized table of a model with runtime operators on one worker probes the whole
+    /// table, so a state that finds no room is new: its invariants are checked at once, in
+    /// Next's order, so what they print or read follows TLC's order, before a later
+    /// successor's TLCSet can change what they read or a failure stops the search, and it is
+    /// owed its insert for after the table grows. The owed states are each worker's own, so
+    /// only one worker may owe them
+    Owe,
+}
+
+impl NoRoom {
+    /// The rule for the model `P` in a table that is auto-sized when `auto`, searched on
+    /// `threads` workers: one whose search keeps TLC's order of its effects ([`in_order`]) or,
+    /// a VIEW search on one worker, of its failures ([`in_tlc_order`]) has each state that
+    /// finds no room checked where TLC checks it
+    pub(crate) fn of<P: Spec>(auto: bool, threads: usize) -> Self {
+        let ordered = in_order::<P>(threads).is_some() || in_tlc_order::<P>(threads);
+        match (auto, ordered) {
+            (false, _) => NoRoom::Stop,
+            (true, false) => NoRoom::Wait,
+            (true, true) => NoRoom::Owe,
+        }
+    }
+
+    /// Probes after which an insert into `table` finds no room
+    pub(crate) fn probes(self, table: &FpTable) -> u64 {
+        match self {
+            NoRoom::Stop => MAX_PROBE.into(),
+            NoRoom::Wait => AUTO_PROBES.into(),
+            NoRoom::Owe => table.0.len() as u64,
+        }
+    }
+}
+
+/// Whether a search on `threads` workers stops on the first failure of the spec in TLC's
+/// one-worker order, as TLC with one worker does, rather than on a level's lowest invariant
+/// code: a VIEW search on one worker, whose views TLC's one worker keeps in its queue's order,
+/// as `warpspec tlc` runs one by default
+pub(crate) fn in_tlc_order<P: Spec>(threads: usize) -> bool {
+    P::meta().view && threads == 1
+}
+
+/// States an insert owed to the table, new and checked, once it had no room for them, with
+/// their fingerprints, so a later copy in the same level is a duplicate, as it would be in a
+/// table with room
+pub(crate) struct Owed<St> {
+    states: Vec<(St, u64)>,
+    fps: HashSet<u64>,
+}
+
+impl<St> Default for Owed<St> {
+    fn default() -> Self {
+        Self { states: Vec::new(), fps: HashSet::new() }
+    }
+}
+
+impl<St: Copy> Owed<St> {
+    /// Takes `s`, of fingerprint `fp`, unless a state of that fingerprint is owed already;
+    /// whether it was new
+    pub(crate) fn take(&mut self, s: &St, fp: u64) -> bool {
+        let new = self.fps.insert(fp);
+        if new {
+            self.states.push((*s, fp));
+        }
+
+        new
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
+    pub(crate) fn extend(&mut self, o: Owed<St>) {
+        for (s, fp) in o.states {
+            self.take(&s, fp);
+        }
+    }
+
+    /// Inserts every owed fingerprint into `table`, grown so it has room for them
+    pub(crate) fn pay<P: Spec<St = St>>(self, table: &FpTable) -> Result<()> {
+        for (_, fp) in self.states {
+            if table.insert::<P>(fp) == 2 {
+                bail!("checker error: a grown fingerprint table had no room for a state it was owed");
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Table access for a sink: either shared across sibling workers (`Shared`), or uniquely owned
+/// by the sole worker (`Unique`), which can double the table in place within `auto`'s budget
+/// so inserts never reorder the frontier or defer checks behind later states
+pub(crate) enum TableRef<'a> {
+    Shared(&'a FpTable),
+    Unique {
+        table: &'a mut FpTable,
+        auto: Option<&'a Auto>,
+        /// Distinct states already in `table` before this sink started
+        base_distinct: u64,
+        /// States of this level and its already-collected next/pending buffers
+        base_states: u64,
+        depth: u64,
+        grows: &'a mut u32,
+        grow_s: &'a mut f64,
+        /// `added` threshold at which to grow proactively at `GROW_LOAD`
+        grow_at: u64,
+        /// `added + pending` threshold at which `Room::of` may leave `Room::Fill`
+        check_at: u64,
+        /// Error from a failed growth, reported once the expansion returns
+        grow_err: Option<Report>,
+    },
+}
+
+impl<'a> TableRef<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn unique<P: Spec>(table: &'a mut FpTable, auto: Option<&'a Auto>, base_distinct: u64, base_states: u64, depth: u64, grows: &'a mut u32, grow_s: &'a mut f64) -> Self {
+        let st_bytes = std::mem::size_of::<P::St>() as u64;
+        let (grow_at, check_at) = Self::thresholds(auto, table, base_distinct, base_states, 0, st_bytes);
+        Self::Unique { table, auto, base_distinct, base_states, depth, grows, grow_s, grow_at, check_at, grow_err: None }
+    }
+
+    fn thresholds(auto: Option<&Auto>, table: &FpTable, base_distinct: u64, base_states: u64, added: u64, st_bytes: u64) -> (u64, u64) {
+        let Some(a) = auto else {
+            return (u64::MAX, u64::MAX);
+        };
+        let cap = table.0.len() as u64;
+        let base_frontier = base_states.saturating_mul(st_bytes);
+        let frontier = base_frontier.saturating_add(added.saturating_mul(st_bytes));
+        let Limits { can_grow, fill, over } = Limits::of(a, cap, frontier);
+        let fill_at = fill.saturating_sub(base_distinct);
+        let grow_at = if can_grow && !over { fill_at } else { u64::MAX };
+        let table_bytes = cap.saturating_mul(8);
+        let rem = a.ram.saturating_sub(table_bytes).saturating_sub(base_frontier);
+        let over_at = if rem == 0 {
+            0
+        } else if st_bytes == 0 {
+            u64::MAX
+        } else {
+            rem.div_ceil(st_bytes)
+        };
+        (grow_at, over_at.min(fill_at))
+    }
+
+    #[inline(always)]
+    pub(crate) fn table(&self) -> &FpTable {
+        match self {
+            Self::Shared(t) => t,
+            Self::Unique { table, .. } => table,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn failed(&self) -> bool {
+        matches!(self, Self::Unique { grow_err: Some(_), .. })
+    }
+
+    #[inline(always)]
+    pub(crate) fn should_proactive_grow(&self, added: u64) -> bool {
+        matches!(self, Self::Unique { grow_at, .. } if added >= *grow_at)
+    }
+
+    /// Doubles the table in place if this is a uniquely owned auto-sized table within budget;
+    /// returns whether the table grew
+    pub(crate) fn try_grow<P: Spec>(&mut self, added: u64, pending: usize, probes: &mut u64, room: NoRoom) -> bool {
+        let Self::Unique { table, auto: Some(a), base_distinct, base_states, depth, grows, grow_s, grow_at, check_at, grow_err } = self else {
+            return false;
+        };
+        if grow_err.is_some() {
+            return false;
+        }
+        let st_bytes = std::mem::size_of::<P::St>() as u64;
+        let held = *base_distinct + added;
+        let frontier = (*base_states + added + pending as u64).saturating_mul(st_bytes);
+        let Limits { can_grow, over, .. } = Limits::of(a, table.0.len() as u64, frontier);
+        if over || !can_grow {
+            let (g, c) = Self::thresholds(Some(a), table, *base_distinct, *base_states, added, st_bytes);
+            *grow_at = g;
+            *check_at = c;
+            return false;
+        }
+
+        let t = Instant::now();
+        match grown::<P>(table, 1, held, *depth) {
+            Ok(new) => {
+                **table = new;
+                **grow_s += t.elapsed().as_secs_f64();
+                **grows += 1;
+                *probes = room.probes(table);
+                let (g, c) = Self::thresholds(Some(a), table, *base_distinct, *base_states, added, st_bytes);
+                *grow_at = g;
+                *check_at = c;
+                true
+            }
+            Err(e) => {
+                *grow_err = Some(e);
+                *grow_at = u64::MAX;
+                *check_at = 0;
+                false
+            }
+        }
+    }
+
+    /// After expanding one state on a single worker, returns whether the table cannot grow
+    /// further and must hand off to `Room::Spill` (growing in place first if `Room::Grow`)
+    #[inline(always)]
+    pub(crate) fn must_spill<P: Spec>(&mut self, added: u64, pending: usize, waiting: bool, probes: &mut u64, room: NoRoom) -> bool {
+        let Self::Unique { table, auto: Some(a), base_distinct, base_states, grow_at, check_at, grow_err, .. } = self else {
+            return false;
+        };
+        if grow_err.is_some() {
+            return true;
+        }
+        let pending_u64 = pending as u64;
+        if !waiting && added + pending_u64 < *check_at {
+            return false;
+        }
+        let st_bytes = std::mem::size_of::<P::St>() as u64;
+        let held = *base_distinct + added;
+        let frontier = (*base_states + added + pending_u64).saturating_mul(st_bytes);
+        match Room::of(a, table, held, frontier, waiting, st_bytes) {
+            Room::Spill(_) => true,
+            Room::Grow => !self.try_grow::<P>(added, pending, probes, room),
+            Room::Fill(_) => {
+                let (g, c) = Self::thresholds(Some(a), table, *base_distinct, *base_states, added, st_bytes);
+                *grow_at = g;
+                *check_at = c;
+                false
+            }
+        }
+    }
+
+    pub(crate) fn take_err(&mut self) -> Result<()> {
+        match self {
+            Self::Unique { grow_err, .. } => match grow_err.take() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            },
+            Self::Shared(_) => Ok(()),
+        }
+    }
 }
 
 struct CpuSink<'a, P: Spec> {
-    table: &'a FpTable,
-    /// The table this sink doubled `table` into when it had no room, which holds every key
-    /// `table` did and replaces it once the work ends ([`CpuSink::grow`])
-    own: Option<FpTable>,
-    /// How often `own` doubled, and the seconds it took
-    grows: u32,
-    grow_s: f64,
-    /// Probes after which an insert finds the table full
-    probes: u32,
-    /// Whether a state the table has no room for waits in `pending` for a bigger table, rather
-    /// than stopping the run with `table full`
-    keep: bool,
-    /// The budget the table grows within here, mid-level, when it has no room, rather than the
-    /// state waiting: for a model that writes TLC's registers, alone on its worker
-    grow_here: Option<Room>,
-    /// Why the table could not grow here, which stops the run
-    no_room: Option<&'static str>,
+    table: TableRef<'a>,
+    /// Probes after which an insert finds no room
+    probes: u64,
+    room: NoRoom,
+    /// Whether an earlier chunk already left states waiting in `pending`, so later inserts
+    /// must queue behind them instead of overtaking them in the table
+    defer: bool,
     next: Vec<P::St>,
+    /// Successors the table had no room for, not yet known to be new (`NoRoom::Wait`)
     pending: Vec<P::St>,
+    /// New successors the table had no room for (`NoRoom::Owe`)
+    owed: Owed<P::St>,
     gen_all: u64,
     gen_in: u64,
     added: u64,
-    /// `added` as the worker last reported it to the level's count
-    told: u64,
     err: u64,
     inv: u32,
+    /// The first failure past a full fixed table ([`Late`])
+    late: Faults,
+    /// Whether the sink keeps TLC's one-worker order: the first failure of the spec it meets
+    /// stands, and nothing after it fails or is admitted, rather than the lowest code
+    ordered: bool,
+    /// What the sink had counted at the failure it stops on, when it keeps TLC's order
+    cut: Option<SinkCut>,
+    /// Whether the last successor counted is not yet emitted or pruned, so a failure to
+    /// evaluate it now is that successor's
+    open: bool,
     /// Step atom words a worker evaluates a PROPERTY's `[][A]_v` conjuncts into
     steps: Vec<u64>,
 }
 
+/// What a sink that keeps TLC's order had counted when it met the failure it stops on
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SinkCut {
+    /// The successors generated, the new ones and the new ones queued, up to the failure
+    Counted { generated: u64, added: u64, queued: u64 },
+    /// The failure came from a slot too wide to count, which already emitted a successor, so
+    /// TLC's totals there are unknown
+    Uncounted,
+}
+
+impl SinkCut {
+    /// This cut of a sink that counted after `generated` successors and `added` new states
+    fn after(self, generated: u64, added: u64) -> Self {
+        match self {
+            Self::Counted { generated: g, added: a, queued: q } => Self::Counted { generated: g + generated, added: a + added, queued: q + added },
+            Self::Uncounted => Self::Uncounted,
+        }
+    }
+}
+
+/// Where a failure a sink records sits among what it counts, which sets TLC's totals there
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Site {
+    /// A new successor, generated and distinct but never queued
+    New,
+    /// A pruned successor, or the state being expanded: what the sink counted stands
+    Counted,
+    /// A successor that failed to evaluate, which TLC does not count as generated
+    Unevaluated,
+}
+
 impl<'a, P: Spec> CpuSink<'a, P> {
-    /// A sink inserting into `table`, which may grow within `room` when it is auto-sized;
-    /// `solo` says no other sink inserts into it at once
-    fn new(table: &'a FpTable, room: Option<Room>, solo: bool) -> Self {
-        let keep = room.is_some();
-        // a successor left waiting for room has its invariants checked at the level's end, after
-        // every later state's TLCSet, where TLC checks it as Next generates it with the
-        // registers as they are then; a model that writes registers runs on one worker, so its
-        // sink grows the table instead and no successor of it waits
-        let grow_here = room.filter(|_| solo && writes_registers::<P>());
-        let probes = if keep { AUTO_PROBES } else { MAX_PROBE };
-        Self { table, own: None, grows: 0, grow_s: 0.0, probes, keep, grow_here, no_room: None, next: Vec::new(), pending: Vec::new(), gen_all: 0, gen_in: 0, added: 0, told: 0, err: 0, inv: 0, steps: Vec::new() }
+    fn shared(table: &'a FpTable, room: NoRoom, defer: bool) -> Self {
+        Self::with_table(TableRef::Shared(table), room, defer)
+    }
+
+    fn with_table(table: TableRef<'a>, room: NoRoom, defer: bool) -> Self {
+        let probes = room.probes(table.table());
+        Self { table, probes, room, defer, next: Vec::new(), pending: Vec::new(), owed: Owed::default(), gen_all: 0, gen_in: 0, added: 0, err: 0, inv: 0, late: Faults::default(), ordered: false, cut: None, open: false, steps: Vec::new() }
+    }
+
+    /// The sink, keeping TLC's one-worker order when `ordered` (`CpuSink::ordered`)
+    fn in_order(mut self, ordered: bool) -> Self {
+        self.ordered = ordered;
+        self
+    }
+
+    /// Whether the sink keeps TLC's order and has met the failure it stops on
+    fn stopped(&self) -> bool {
+        self.ordered && self.err & SPEC_ERRORS != 0
+    }
+
+    /// Whether nothing the sink meets from here on counts: a model with runtime operators
+    /// halted at a failure, a full table stopped a model [`full_stops`] names, or the sink
+    /// keeps TLC's order and met its failure
+    fn done(&self) -> bool {
+        halted::<P>() || full_stops::<P>(self.err) || self.stopped()
     }
 
     /// Adds `s` to the table and, when it is new, to the next level
     #[inline(always)]
     fn admit(&mut self, s: &P::St) {
-        if halted::<P>() {
+        self.admit_as(s, Admit::Check);
+    }
+
+    /// Puts `s`, an initial state Init's walk checked in TLC's order ([`crate::init_order`]),
+    /// through the emit site without checking it again
+    fn seed(&mut self, s: &P::St) {
+        self.gen_in += 1;
+        self.admit_as(s, Admit::Seed);
+    }
+
+    /// [`CpuSink::admit`] for a state `how` says is or is not checked once new
+    #[inline(always)]
+    fn admit_as(&mut self, s: &P::St, how: Admit) {
+        if self.table.failed() || self.done() {
+            return;
+        }
+        // a full fixed table takes no later state, even one whose probes would find a slot, so
+        // every state it took precedes the ones it has no room for ([`Late`])
+        if self.err & ERR_TABLE_FULL != 0 {
+            self.unfit(s, how);
+            return;
+        }
+        // once a state waits for room in `pending`, queue every later state behind it so
+        // table growth preserves exact FIFO order
+        if self.room == NoRoom::Wait && (self.defer || !self.pending.is_empty()) {
+            self.pending.push(*s);
             return;
         }
         let fp = P::fingerprint(s);
         loop {
-            let table = self.own.as_ref().unwrap_or(self.table);
-            match table.insert_within::<P>(fp, self.probes).0 {
-                0 => {}
+            match self.table.table().insert_within::<P>(fp, self.probes).0 {
+                0 => return,
                 1 => {
-                    self.added += 1;
-                    let c = P::invariants_hold(s);
-                    if c != 0 {
-                        self.fail(ERR_INVARIANT);
-                        self.inv = first_failure(self.inv, c);
+                    self.fresh(s, how);
+                    if self.err == 0 && self.table.should_proactive_grow(self.added) {
+                        let _ = self.table.try_grow::<P>(self.added, self.pending.len(), &mut self.probes, self.room);
                     }
-
-                    self.next.push(*s);
+                    return;
                 }
-                _ if let Some(room) = self.grow_here => {
-                    match self.grow(room) {
-                        Ok(()) => continue,
-                        Err(why) => {
-                            // the first failure is the one the run reports
-                            if !halted::<P>() {
-                                self.no_room = Some(why);
-                            }
+                _ => {
+                    if self.err == 0 && self.table.try_grow::<P>(self.added, self.pending.len(), &mut self.probes, self.room) {
+                        continue;
+                    }
+                    if self.table.failed() {
+                        return;
+                    }
+                    match self.room {
+                        // a full fixed table has no slot for this state, which TLC would check
+                        // now: a model [`full_stops`] names stops here rather than letting later
+                        // effects run or checking a copy of a dropped state, and any other
+                        // checks it and goes on
+                        NoRoom::Stop => {
                             self.fail(ERR_TABLE_FULL);
+                            self.unfit(s, how);
+                        }
+                        NoRoom::Wait => self.pending.push(*s),
+                        NoRoom::Owe => {
+                            if self.owed.take(s, fp) {
+                                self.fresh(s, how);
+                            }
                         }
                     }
+                    return;
                 }
-                _ => self.full(s),
             }
-            return;
         }
     }
 
-    /// Doubles the table this sink inserts into, for a model that writes registers; no other
-    /// sink inserts into it meanwhile (`grow_here`). It doubles only while the old and the
-    /// doubled table and the frontier fit `room`'s budget, as between chunks; else why not
-    #[cold]
-    fn grow(&mut self, room: Room) -> Result<(), &'static str> {
-        let t = self.own.as_ref().unwrap_or(self.table);
-        let cap = t.0.len() as u64;
-        let frontier = room.frontier + self.added * room.st_bytes;
-        if cap * 2 > MAX_AUTO_SLOTS || 3 * cap * 8 + frontier > room.ram {
-            return Err("the fingerprint table can grow no further within");
+    /// Counts the new state `s`, checks its invariants unless `how` says they were, and keeps
+    /// it for the next level
+    #[inline(always)]
+    fn fresh(&mut self, s: &P::St, how: Admit) {
+        self.added += 1;
+        if how == Admit::Check {
+            match P::invariants_hold(s) {
+                0 => {}
+                c => self.fail_invariant(c, Site::New),
+            }
         }
-        let start = Instant::now();
-        let bigger = doubled::<P>(t, 1).map_err(|_| "the fingerprint table could not be allocated within")?;
-        self.own = Some(bigger);
-        self.grows += 1;
-        self.grow_s += start.elapsed().as_secs_f64();
-        Ok(())
+
+        self.next.push(*s);
+    }
+
+    /// A state a full fixed table has no slot for: a state seen before passed, so one that
+    /// fails here is new, and fails as TLC finds it unless a state before it did ([`Late`])
+    fn unfit(&mut self, s: &P::St, how: Admit) {
+        if how != Admit::Check || Late::of::<P>(self.err, self.late) != Late::First {
+            return;
+        }
+        match P::invariants_hold(s) {
+            0 => {}
+            c => self.fail_invariant(c, Site::Counted),
+        }
     }
 
     /// Records a failure of the spec. TLC stops at the first, so a model with runtime
     /// operators, whose search keeps TLC's order, halts there: what the search evaluates after
-    /// it, to the level's end, neither fails, nor prints or sets anything, nor is admitted
+    /// it, to the level's end, neither fails, nor prints or sets anything, nor is admitted. A
+    /// sink that keeps TLC's order (`ordered`) keeps only the first too
+    ///
+    /// Past a full fixed table a failure of the spec is the sink's late one, if it is the first
+    /// ([`Late`])
     fn fail(&mut self, bit: u64) {
+        self.record(Faults { err: bit, inv: 0 }, Site::Counted);
+    }
+
+    /// Records an invariant failing with `code` on a successor at `site`, kept or pruned alike;
+    /// once a search that keeps TLC's order has halted, no later failure counts
+    fn fail_invariant(&mut self, code: u32, site: Site) {
+        if halted::<P>() {
+            return;
+        }
+        self.record(Faults { err: ERR_INVARIANT, inv: code }, site);
+    }
+
+    /// [`CpuSink::fail`] for the error bits and invariant code `f`, met at `site`
+    fn record(&mut self, f: Faults, site: Site) {
+        if self.stopped() {
+            return;
+        }
+        if f.err & ERR_TABLE_FULL == 0 {
+            match Late::of::<P>(self.err, self.late) {
+                Late::Open => {}
+                Late::First => {
+                    self.late = f;
+                    return;
+                }
+                Late::Settled => return,
+            }
+        }
         if P::meta().runtime.is_some() {
             if crate::rt::halted() {
                 return;
             }
             crate::rt::halt();
         }
-        self.err |= bit;
+        self.err |= f.err;
+        self.inv = first_failure(self.inv, f.inv);
+        if self.stopped() {
+            self.cut = Some(self.cut_at(site));
+        }
     }
 
-    #[cold]
-    fn full(&mut self, s: &P::St) {
-        if self.keep {
-            self.pending.push(*s);
-        } else {
-            self.err |= ERR_TABLE_FULL;
+    /// What TLC has counted when its one worker stops at a failure at `site`: the failing
+    /// successor counts as generated unless it failed to evaluate, and a new one as distinct,
+    /// but TLC never queues it
+    fn cut_at(&self, site: Site) -> SinkCut {
+        let (generated, added) = (self.gen_all, self.added);
+        match site {
+            Site::New => SinkCut::Counted { generated, added, queued: added - 1 },
+            Site::Counted => SinkCut::Counted { generated, added, queued: added },
+            Site::Unevaluated if self.open => SinkCut::Counted { generated: generated - 1, added, queued: added },
+            Site::Unevaluated => SinkCut::Uncounted,
         }
     }
 }
@@ -2532,20 +3195,41 @@ impl<'a, P: Spec> CpuSink<'a, P> {
 impl<P: Spec> GenSink<P::St> for CpuSink<'_, P> {
     fn generated(&mut self) {
         self.gen_all += 1;
+        self.open = true;
     }
 
     fn emit(&mut self, s: &P::St) {
+        self.open = false;
         self.gen_in += 1;
         self.admit(s);
     }
 
     fn overflow(&mut self) {
-        self.fail(ERR_ENCODING);
+        self.record(Faults { err: ERR_ENCODING, inv: 0 }, Site::Unevaluated);
     }
 
+    // a pruned successor's failure stops a search that keeps TLC's order where Next generates
+    // it, as a kept one's does, so no later action prints or fails
     fn pruned(&mut self, code: u32) {
-        PrunedFail::parse::<P>(code).fold_safety(&mut self.err, &mut self.inv);
+        self.open = false;
+        if halted::<P>() || self.stopped() {
+            return;
+        }
+        match PrunedFail::parse::<P>(code) {
+            PrunedFail::Invariant(c) => self.fail_invariant(c, Site::Counted),
+            PrunedFail::Truncated => self.fail(ERR_ENCODING),
+            PrunedFail::Property { .. } => {}
+        }
     }
+}
+
+/// How [`CpuSink::admit_as`] treats a state
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admit {
+    /// A successor: its invariants are checked once it is new
+    Check,
+    /// An initial state Init's walk checked ([`crate::init_order`])
+    Seed,
 }
 
 /// Whether a model with runtime operators has stopped its search at a failure
@@ -2560,62 +3244,130 @@ struct Part<St> {
     added: u64,
     err: u64,
     inv: u32,
+    /// The sinks' late failures past a full fixed table ([`Late`])
+    late: Faults,
     next: Vec<Vec<St>>,
     /// Successors the table had no room for, not yet known to be new
     pending: Vec<St>,
+    /// New successors the table had no room for, counted and checked
+    owed: Owed<St>,
+    /// What the level had counted at the failure a sink that keeps TLC's order stopped on
+    cut: Option<SinkCut>,
 }
 
 impl<St> Default for Part<St> {
     fn default() -> Self {
-        Self { gen_all: 0, gen_in: 0, added: 0, err: 0, inv: 0, next: Vec::new(), pending: Vec::new() }
+        Self { gen_all: 0, gen_in: 0, added: 0, err: 0, inv: 0, late: Faults::default(), next: Vec::new(), pending: Vec::new(), owed: Owed::default(), cut: None }
     }
 }
 
-impl<St> Part<St> {
+impl<St: Copy> Part<St> {
     fn take<P: Spec<St = St>>(&mut self, s: CpuSink<'_, P>) {
+        // the sink counts from where the level's earlier sinks left off
+        if self.cut.is_none() {
+            self.cut = s.cut.map(|c| c.after(self.gen_all, self.added));
+        }
         self.gen_all += s.gen_all;
         self.gen_in += s.gen_in;
         self.added += s.added;
         self.err |= s.err;
         self.inv = first_failure(self.inv, s.inv);
+        self.late.add(s.late);
         if !s.next.is_empty() {
             self.next.push(s.next);
         }
 
         self.pending.extend(s.pending);
+        self.owed.extend(s.owed);
+    }
+
+    /// Whether a state waits for room in the table, new or not yet known to be
+    fn waiting(&self) -> bool {
+        !self.pending.is_empty() || !self.owed.is_empty()
     }
 }
 
 /// A level's states, in segments, and the chunks of at most `CHUNK` states of one segment
 /// they are handed out in, as (segment, first index)
-struct Level<'a, V> {
-    segs: &'a [V],
-    chunks: &'a [(usize, usize)],
+pub(crate) struct Level<'a, V> {
+    pub(crate) segs: &'a [V],
+    pub(crate) chunks: &'a [(usize, usize)],
 }
 
-/// Runs `work` on the states of `level.chunks[from..]` across `threads` workers inserting into
-/// `table`. Once the states they add reach `trip`, or an insert finds no room, the workers stop
-/// at the end of their chunks. Returns the workers' sinks and the first chunk left; every chunk
-/// before it ran in full
-fn expand_from<'t, P: Spec, V: AsRef<[P::St]> + Sync>(table: &'t FpTable, room: Option<Room>, level: Level<'_, V>, from: usize, threads: usize, trip: u64, work: impl Fn(&mut CpuSink<'t, P>, &P::St) + Sync) -> (Vec<CpuSink<'t, P>>, usize) {
+/// The chunks of at most `CHUNK` states `cur`'s segments are handed out in, as `Level` takes them
+pub(crate) fn chunks_of<St>(cur: &[Vec<St>]) -> Vec<(usize, usize)> {
+    cur.iter().enumerate().flat_map(|(g, v)| (0..v.len()).step_by(CHUNK).map(move |a| (g, a))).collect()
+}
+
+/// A worker's sink as `expand_from` runs it
+pub(crate) trait Worker {
+    /// States it has added to the table
+    fn added(&self) -> u64;
+    /// Whether a state it found waits for room in the table
+    fn waiting(&self) -> bool;
+    /// Whether nothing more it meets counts, so the level stops at once
+    fn halts(&self) -> bool {
+        false
+    }
+}
+
+impl<P: Spec> Worker for CpuSink<'_, P> {
+    fn added(&self) -> u64 {
+        self.added
+    }
+
+    fn waiting(&self) -> bool {
+        !self.pending.is_empty() || !self.owed.is_empty()
+    }
+
+    fn halts(&self) -> bool {
+        self.done()
+    }
+}
+
+/// Runs `work` on the states of `level.chunks[from..]` across `threads` workers, each with the
+/// sink `sink` makes. Once the states they add reach `trip`, or a state waits for room in the
+/// table, the workers stop at the end of their chunks; once a sink halts (a model with runtime
+/// operators stopped at a failure, or a full table stops one [`full_stops`] names), its worker
+/// stops at once and the others at the end of their chunks. Returns the workers' sinks and the
+/// first chunk left; every chunk before it ran in full
+pub(crate) fn expand_from<St: Sync, S: Worker + Send, V: AsRef<[St]> + Sync>(level: Level<'_, V>, from: usize, threads: usize, trip: u64, sink: impl Fn() -> S + Sync, work: impl Fn(&mut S, &St) + Sync) -> (Vec<S>, usize) {
+    expand_from_at(level, from, threads, trip, sink, |sink, _, s| work(sink, s))
+}
+
+/// `expand_from`, giving `work` each state's place in the level's segments laid end to end too
+pub(crate) fn expand_from_at<St: Sync, S: Worker + Send, V: AsRef<[St]> + Sync>(level: Level<'_, V>, from: usize, threads: usize, trip: u64, sink: impl Fn() -> S + Sync, work: impl Fn(&mut S, usize, &St) + Sync) -> (Vec<S>, usize) {
     let Level { segs, chunks } = level;
+    let base: Vec<usize> = segs
+        .iter()
+        .scan(0, |at, v| {
+            let b = *at;
+            *at += v.as_ref().len();
+            Some(b)
+        })
+        .collect();
     let idx = AtomicUsize::new(from);
     let added = AtomicU64::new(0);
     let stop = AtomicBool::new(false);
     let workers = threads.min(chunks.len().saturating_sub(from)).max(1);
     let run = || {
-        let mut sink = CpuSink::<P>::new(table, room, workers == 1);
+        let mut sink = sink();
+        // what this worker last added to the level's count
+        let mut told = 0;
         while !stop.load(Ordering::Relaxed) {
             let k = idx.fetch_add(1, Ordering::Relaxed);
             let Some(&(g, a)) = chunks.get(k) else { break };
             let seg = segs[g].as_ref();
-            for s in &seg[a..(a + CHUNK).min(seg.len())] {
-                work(&mut sink, s);
+            for (j, s) in seg[a..(a + CHUNK).min(seg.len())].iter().enumerate() {
+                if sink.halts() {
+                    break;
+                }
+                work(&mut sink, base[g] + a + j, s);
             }
 
-            let d = sink.added - sink.told;
-            sink.told = sink.added;
-            if added.fetch_add(d, Ordering::Relaxed) + d >= trip || !sink.pending.is_empty() {
+            let d = sink.added() - told;
+            told = sink.added();
+            if added.fetch_add(d, Ordering::Relaxed) + d >= trip || sink.waiting() || sink.halts() {
                 stop.store(true, Ordering::Relaxed);
             }
         }
@@ -2636,13 +3388,73 @@ fn expand_from<'t, P: Spec, V: AsRef<[P::St]> + Sync>(table: &'t FpTable, room: 
     (sinks, idx.load(Ordering::Relaxed).min(chunks.len()))
 }
 
+/// What an auto-sized table does at the end of a chunk of a level
+pub(crate) enum Room {
+    /// The table can grow no further within the memory budget, for the reason given: the
+    /// search moves to the compact set and the spill tier
+    Spill(&'static str),
+    /// The table reached its load, or a state waits for room: it doubles
+    Grow,
+    /// The workers may add this many more states before the table reaches its load or the
+    /// frontier the budget
+    Fill(u64),
+}
+
+impl Room {
+    /// What the table `table` of the auto-sized run `a` does holding `held` states, beside a
+    /// frontier of `frontier` bytes in states of `st_bytes`, `waiting` when a state found no
+    /// room in it
+    pub(crate) fn of(a: &Auto, table: &FpTable, held: u64, frontier: u64, waiting: bool, st_bytes: u64) -> Room {
+        let cap = table.0.len() as u64;
+        let Limits { can_grow, fill, over } = Limits::of(a, cap, frontier);
+        let need = held >= fill || waiting;
+        if over {
+            Room::Spill("the fingerprint table and frontier reached")
+        } else if need && !can_grow {
+            Room::Spill("the fingerprint table can grow no further within")
+        } else if need {
+            Room::Grow
+        } else {
+            Room::Fill((fill - held).min((a.ram - cap * 8 - frontier) / st_bytes))
+        }
+    }
+}
+
+/// What an auto-sized table of `cap` slots beside a frontier of `frontier` bytes may do within
+/// its budget, which the search and a resumed checkpoint size it by alike
+struct Limits {
+    /// Whether it may double: the old table stays until the doubled one holds its keys, and
+    /// `slot_of` takes at most 2^32 slots
+    can_grow: bool,
+    /// The states it holds before it doubles or, when it cannot, before the search spills
+    fill: u64,
+    /// Whether it and the frontier have reached the budget
+    over: bool,
+}
+
+impl Limits {
+    fn of(a: &Auto, cap: u64, frontier: u64) -> Self {
+        let can_grow = 3 * cap * 8 + frontier <= a.ram && cap * 2 <= MAX_AUTO_SLOTS;
+        let fill = (cap as f64 * if can_grow { GROW_LOAD } else { FULL_LOAD }) as u64;
+        Self { can_grow, fill, over: cap * 8 + frontier >= a.ram }
+    }
+}
+
+/// `t` doubled, reporting the growth of a run holding `held` states at `depth`
+pub(crate) fn grown<P: Spec>(t: &FpTable, threads: usize, held: u64, depth: u64) -> Result<FpTable> {
+    let table = doubled::<P>(t, threads)?;
+    let cap = table.0.len() as u64;
+    eprintln!("fingerprint table grown to {} slots ({}) at depth {depth} with {held} states", pow2(cap), human_bytes(cap * 8));
+    Ok(table)
+}
+
 /// `t` with twice the slots, its keys inserted across `threads`
 fn doubled<P: Spec>(t: &FpTable, threads: usize) -> Result<FpTable> {
     let new = FpTable::new(t.0.len() as u64 * 2);
     let lost: u64 = par_over(&[&t.0[..]], threads, || 0u64, |lost, a| {
         let fp = a.load(Ordering::Relaxed);
         if fp != 0 {
-            *lost += u64::from(new.insert_within::<P>(fp, MAX_PROBE).0 == 2);
+            *lost += u64::from(new.insert_within::<P>(fp, MAX_PROBE.into()).0 == 2);
         }
     })
     .into_iter()
@@ -2662,7 +3474,7 @@ fn pow2(n: u64) -> String {
 pub(crate) fn summary<P: Spec>(mode: &str, t: &Totals, secs: f64, extra: Value) -> Value {
     json!({
         "spec": P::meta().name, "mode": mode, "generated_model": true, "state_bytes": P::W * 8,
-        "init": P::init().len(), "init_generated": P::meta().init_generated, "distinct": t.distinct,
+        "init": t.init, "init_generated": P::meta().init_generated, "distinct": t.distinct,
         "generated_all": t.gen_all, "generated_in_model": t.gen_in,
         "depth": t.depth, "widest_level": t.widest, "seconds": secs,
         "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
@@ -2724,9 +3536,26 @@ impl WithModel for CpuBfs<'_> {
             return traced::<P>(crate::explore::run::<P>(args, threads, diag, &live), t, trace::PrunedChecks::Checked, threads);
         }
 
-        let threads = rt_begin::<P>(threads, ck.recover.is_some())?;
+        // the compact set checks a level's invariants once its expansion ends, so they would
+        // read registers its later states wrote, or print after the prints of Next they follow
+        // and fail out of TLC's order, where TLC checks each successor as found; the same rule
+        // stops an auto-sized search before it moves to the compact set. Refused before Init's
+        // effects run, so a refused run prints nothing; `rt_begin` lowers the workers only for a
+        // model that writes registers, which `in_order` refuses whatever their number
+        if compact.is_some()
+            && let Some(why) = in_order::<P>(threads)
+        {
+            bail!("{why}, which --compact and --spill check out of TLC's order; run without them");
+        }
+        // every search here checks Init's states in TLC's order, doing Init's effects as it
+        // goes: the plain search as it seeds its table, and the compact set and the spill tier
+        // in a walk before they seed theirs ([`crate::init_order::Gate`]). Those two check a
+        // level's successors in no fixed order, so they take only a model that prints nothing
+        // as it searches on one worker (`in_order`), whatever Init printed
+        let fx = if ck.recover.is_some() { InitEffects::Resumed } else { InitEffects::InOrder };
         let mut props = Props::Off;
-        if !args.skip_liveness && P::meta().live.on {
+        let live_on = !args.skip_liveness && P::meta().live.on;
+        if live_on {
             view_liveness_ok::<P>()?;
 
             // PROPERTIES of initial-state and [][A]_v conjuncts alone need no state graph, so
@@ -2758,33 +3587,33 @@ impl WithModel for CpuBfs<'_> {
             if spill.spill.is_some() && args.liveness_engine == crate::fair::LiveEngine::Coloring {
                 bail!("the coloring liveness pass keeps its graph in memory; --spill without --compact spills the tarjan pass's (--liveness-engine tarjan)");
             }
-
-            if props == Props::Off
-                && let Some(run) = cpu_live::<P>(args, threads, slots.unwrap_or(LEVEL_SLOTS), &live)
-            {
-                return traced::<P>(run, t, trace::PrunedChecks::Checked, threads);
-            }
+        }
+        // every refusal comes before the runtime replays what Init printed, so a refused run
+        // prints nothing
+        let to_live = live_on && props == Props::Off && P::LIVE;
+        let plan = match (compact, spill.config()?) {
+            (Some(nb), Some(cfg)) => SafetyPlan::Spill(nb, cfg),
+            (Some(nb), None) => SafetyPlan::Compact(nb),
+            (None, Some(_)) if !to_live => bail!("--spill without --compact spills the liveness pass's state graph, and this run has no liveness pass; --spill keeps the hot tier of the safety search's visited set in the compact set, so it needs --compact"),
+            (None, _) => SafetyPlan::Plain(match slots {
+                Some(s) => Sizing::Fixed(s),
+                None => Sizing::Auto(auto.config()?),
+            }),
+        };
+        let threads = rt_begin::<P>(threads, fx)?;
+        if to_live && let Some(run) = cpu_live::<P>(args, threads, slots.unwrap_or(LEVEL_SLOTS), &live) {
+            return traced::<P>(run, t, trace::PrunedChecks::Checked, threads);
         }
 
         let level = slots.unwrap_or(LEVEL_SLOTS);
-        // the compact set checks a level's invariants once its expansion ends, so they would
-        // read registers its later states wrote, where TLC checks each successor as found
-        if compact.is_some() && writes_registers::<P>() {
-            bail!("{WRITES_REGISTERS}, which --compact and --spill check out of TLC's order; run without them");
-        }
-        match (compact, spill.config()?) {
-            (Some(nb), Some(cfg)) => traced::<P>(crate::spill::cpu::run::<P>(args.inline, threads, level, nb, &cfg, ck, args.deadlock::<P>()), t, trace::PrunedChecks::Checked, threads),
-            (Some(nb), None) => traced::<P>(cpu_compact_of::<P>(args.inline, threads, level, nb, ck, args.deadlock::<P>()), t, trace::PrunedChecks::Checked, threads),
-            (None, Some(_)) => bail!("--spill without --compact spills the liveness pass's state graph, and this run has no liveness pass; --spill keeps the hot tier of the safety search's visited set in the compact set, so it needs --compact"),
-            (None, None) => {
-                // a checkpoint restores its visited set into a table of the size the run starts
-                // with, so a checkpointed run keeps a fixed table, the size it had before tables
-                // grew on their own
-                let sizing = match slots {
-                    Some(s) => Sizing::Fixed(s),
-                    None if ck.active() => Sizing::Fixed(LEVEL_SLOTS),
-                    None => Sizing::Auto(auto.config()?),
-                };
+        let gate = match fx {
+            InitEffects::InOrder => crate::init_order::Gate::Effects,
+            InitEffects::Upfront | InitEffects::Resumed => crate::init_order::Gate::Muted(trace::PrunedChecks::Checked),
+        };
+        match plan {
+            SafetyPlan::Spill(nb, cfg) => traced::<P>(crate::spill::cpu::run::<P>(args.inline, threads, crate::spill::cpu::Tables { slots: level, buckets: nb }, &cfg, ck, args.deadlock::<P>(), gate), t, trace::PrunedChecks::Checked, threads),
+            SafetyPlan::Compact(nb) => traced::<P>(cpu_compact_of::<P>(args.inline, threads, level, nb, ck, args.deadlock::<P>(), gate), t, trace::PrunedChecks::Checked, threads),
+            SafetyPlan::Plain(sizing) => {
                 let run = match cpu_bfs_of::<P>(args.inline, threads, &sizing, ck, args.deadlock::<P>(), props) {
                     Err(e) if e.is::<ToLiveness>() => cpu_live::<P>(args, threads, level, &live).ok_or_else(|| eyre!("the model's build has no liveness pass to report its PROPERTY"))?,
                     run => run,
@@ -2809,7 +3638,7 @@ fn cpu_live<P: Spec>(args: &GenArgs, threads: usize, slots: u64, live: &dyn Fn()
             _ if P::meta().symmetry => Err(eyre!("the coloring pass does not check liveness under SYMMETRY; use --liveness-engine tarjan")),
             // its graph's nodes are states, where TLC's under a VIEW are views
             _ if P::meta().view => Err(eyre!("the coloring pass does not check liveness under a VIEW; use --liveness-engine tarjan")),
-            LiveEngine::Coloring => crate::fair::cpu::<P>(inline, threads, slots, caps, deadlock),
+            LiveEngine::Coloring => crate::fair::cpu::<P>(inline, threads, slots, caps, decode, deadlock),
             LiveEngine::Cross => live().and_then(|l| crate::fair::cross::<P>(inline, threads, slots, caps, decode, deadlock, &l)),
         })
     } else {
@@ -2863,14 +3692,14 @@ pub(crate) fn cpu_run<M: Registry>(args: &GenArgs, threads: usize, slots: u64, c
 pub struct CpuContinue<'a> {
     pub args: &'a GenArgs,
     pub threads: usize,
-    pub slots: u64,
+    pub sizing: &'a Sizing,
 }
 
 impl WithModel for CpuContinue<'_> {
     type Out = Result<Value>;
 
     fn run<P: Spec>(self) -> Result<Value> {
-        let Self { args, threads, slots } = self;
+        let Self { args, threads, sizing } = self;
         if !args.skip_liveness && P::meta().live.on {
             bail!("--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked");
         }
@@ -2879,9 +3708,9 @@ impl WithModel for CpuContinue<'_> {
         if P::meta().view {
             bail!("--continue under the cfg's VIEW is not supported: it would step past an error evaluating the view, where TLC stops");
         }
-        let threads = rt_begin::<P>(threads, false)?;
+        let threads = rt_begin::<P>(threads, InitEffects::InOrder)?;
 
-        crate::continue_check::run::<P>(args.inline, threads, slots, args.trace, args.deadlock::<P>())
+        crate::continue_check::run::<P>(args.inline, threads, sizing, args.trace, args.deadlock::<P>())
     }
 }
 
@@ -2909,7 +3738,7 @@ impl WithModel for CpuDfid<'_> {
         if writes_registers::<P>() {
             bail!("{WRITES_REGISTERS}, which --dfid checks once a state's successors are all found; run without --dfid");
         }
-        rt_begin::<P>(1, false)?;
+        rt_begin::<P>(1, InitEffects::Upfront)?;
 
         crate::dfid::run::<P>(args.inline, max_depth, !args.trace.no_trace, args.deadlock::<P>())
     }
@@ -2931,8 +3760,29 @@ impl WithModel for Simulate<'_> {
             bail!("--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one");
         }
 
-        let threads = rt_begin::<P>(self.threads, false)?;
+        let threads = rt_begin::<P>(self.threads, InitEffects::Upfront)?;
         crate::simulate::run::<P>(self.args, threads, self.sim)
+    }
+}
+
+/// The slots an auto-sized table resuming a checkpoint of `distinct` states and a frontier of
+/// `frontier` bytes starts with: the fewest, at least `a.start`, that the search would fill no
+/// further than it holds (`Limits`: below half load while it may still double, below 0.85 once
+/// the budget stops it doubling). None when no such table fits the budget beside the frontier,
+/// where the search would move to the spill tier at once
+fn recover_slots(a: &Auto, distinct: u64, frontier: u64) -> Option<u64> {
+    let mut cap = a.start;
+    loop {
+        let l = Limits::of(a, cap, frontier);
+        if l.over || cap > MAX_AUTO_SLOTS {
+            return None;
+        }
+
+        if distinct < l.fill {
+            return Some(cap);
+        }
+
+        cap = cap.checked_mul(2)?;
     }
 }
 
@@ -2940,19 +3790,38 @@ impl WithModel for Simulate<'_> {
 /// fingerprint table. An auto-sized table stops the level's workers at the end of their chunks
 /// once it passes its load, doubles, and lets them carry on where they stopped, so no state is
 /// expanded or counted twice; when doubling would pass the memory budget the search, mid-level,
-/// moves to the compact set and the spill tier (`spill::cpu::resume`). A fixed table may save
-/// and resume the search at level boundaries through `ck`
+/// moves to the compact set and the spill tier (`spill::cpu::resume`). Either table may save and
+/// resume the search at level boundaries through `ck`, and goes on saving once it spills: a
+/// checkpoint holds fingerprints, so an auto-sized table resumes one at the size that holds it,
+/// or on the spill tier when that size would pass the budget
 pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, ck: &CheckpointArgs, deadlock: bool, props: Props) -> Result<Value> {
-    let (slots, auto) = match sizing {
-        Sizing::Fixed(s) => (*s, None),
-        Sizing::Auto(a) => (a.start, Some(a)),
+    let auto = match sizing {
+        Sizing::Fixed(_) => None,
+        Sizing::Auto(a) => Some(a),
     };
-    let keep = auto.is_some();
-    if keep && ck.active() {
-        bail!("a checkpoint restores into a table of fixed size; --checkpoint and --recover need a fixed table");
-    }
-
+    let room = NoRoom::of::<P>(auto.is_some(), threads);
+    let st_bytes = std::mem::size_of::<P::St>() as u64;
     let mut ck = Session::open::<P>(ck, Mode::Plain, deadlock)?;
+    let slots = match (sizing, ck.as_ref().and_then(Session::resuming)) {
+        (Sizing::Fixed(s), _) => *s,
+        (Sizing::Auto(a), None) => a.start,
+        (Sizing::Auto(a), Some(l)) => match recover_slots(a, l.tot.distinct, l.states * st_bytes) {
+            Some(s) => s,
+            None => {
+                if P::meta().view {
+                    bail!("the checkpoint's {} states and frontier reach the {} memory budget, and a run under the cfg's VIEW cannot move to the compact set and spill; raise --auto-ram, or set a fixed table with --slots", l.tot.distinct, human_bytes(a.ram));
+                }
+
+                if let Some(order) = in_order::<P>(threads) {
+                    bail!("the checkpoint's {} states and frontier reach the {} memory budget; {order}, which the compact set and spilling do not; raise --auto-ram", l.tot.distinct, human_bytes(a.ram));
+                }
+
+                eprintln!("the checkpoint's {} states and frontier reach the {} memory budget; resuming on the compact set and spilling to {}", l.tot.distinct, human_bytes(a.ram), a.dir.display());
+                let ck = ck.expect("a checkpoint to resume");
+                return crate::spill::cpu::recover::<P>(inline, threads, a, ck, deadlock);
+            }
+        },
+    };
     let t_alloc = Instant::now();
     let mut table = FpTable::new(slots);
     let alloc_s = t_alloc.elapsed().as_secs_f64();
@@ -2960,7 +3829,6 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
     let mut tot = Totals::default();
     let mut grows = 0u32;
     let mut grow_s = 0.0;
-    let st_bytes = std::mem::size_of::<P::St>() as u64;
     let extra = |table: &FpTable, grows: u32, grow_s: f64| {
         let mut x = json!({"threads": threads, "slots": table.0.len(), "alloc_s": alloc_s, "inline": inline, "peak_rss": peak_rss()});
         if let Some(a) = auto {
@@ -2982,19 +3850,66 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             // Init's states the CONSTRAINT rejects still count as generated, as in TLC, even
             // when it rejects them all
             tot.gen_all += P::meta().init_generated;
-            // TLC checks a PROPERTY's state predicates on those too: the generator refuses a
-            // conjunct that is not a constant there, so one listed has failed
-            if props == Props::Checked && P::meta().init_pruned.iter().any(|&c| matches!(PrunedFail::parse::<P>(c), PrunedFail::Property { .. })) {
-                return Err(Report::new(ToLiveness));
+            // TLC checks each initial state's invariants and then a PROPERTY's state predicates
+            // as Init generates it, a pruned one's too, so a predicate failing on an earlier
+            // state comes before a later state's invariant: any failing predicate hands the run
+            // to the liveness pass, which checks them in that order ([`crate::init_order::live_init`]).
+            // The generator refuses a pruned state's conjunct that is not a constant there, so
+            // one listed has failed
+            if props == Props::Checked {
+                let mut bits = vec![0u64; P::meta().live.state_atoms.div_ceil(64).max(1)];
+                if P::meta().init_pruned.iter().any(|&c| matches!(PrunedFail::parse::<P>(c), PrunedFail::Property { .. })) || P::init().iter().any(|s| fails_initial::<P>(s, &mut bits)) {
+                    return Err(Report::new(ToLiveness));
+                }
             }
-            let init = P::init().to_vec();
-            // with every initial state pruned no level is expanded, so the invariants the
-            // pruned ones fail stop the run here, at the one TLC meets first in Init's order
-            if init.is_empty() {
-                let code = init_pruned_inv::<P>();
-                check_init_stop::<P>(if code != 0 { ERR_INVARIANT } else { 0 }, code)?;
+            if auto.is_none() {
+                // fixed table: admit each kept initial state in the same ordered walk that runs
+                // Init's effects and safety checks. Models `full_stops` names (runtime effects,
+                // SYMMETRY, or VIEW) stop immediately on capacity so later states are never
+                // printed, checked, or reported; any other model checks the state that did not
+                // fit and finishes Init so an initial invariant violation still wins over capacity
+                let mut next = Vec::with_capacity(P::init().len());
+                let mut full = false;
+                let stop_on_full = full_stops::<P>(ERR_TABLE_FULL);
+                match crate::init_order::check_and_admit::<P>(|s| {
+                    tot.gen_in += 1;
+                    match table.insert_within::<P>(P::fingerprint(s), MAX_PROBE.into()).0 {
+                        0 => crate::init_order::Admit::Duplicate,
+                        1 => {
+                            tot.distinct += 1;
+                            next.push(*s);
+                            crate::init_order::Admit::New
+                        }
+                        _ if stop_on_full => crate::init_order::Admit::Full,
+                        _ => {
+                            full = true;
+                            crate::init_order::Admit::New
+                        }
+                    }
+                }) {
+                    crate::init_order::Checked::Passed => {}
+                    crate::init_order::Checked::Failed(stop) => check_init::<P>(stop)?,
+                    crate::init_order::Checked::Full if props == Props::Checked => return Err(Report::new(ToLiveness)),
+                    crate::init_order::Checked::Full => check_err(ERR_TABLE_FULL)?,
+                }
+                if full {
+                    if props == Props::Checked {
+                        return Err(Report::new(ToLiveness));
+                    }
+                    check_err(ERR_TABLE_FULL)?;
+                }
+                init_error::<P>()?;
+                tot.init = tot.distinct;
+                (if next.is_empty() { Vec::new() } else { vec![next] }, false)
+            } else {
+                // TLC checks each initial state, kept or pruned, as Init generates it, between
+                // Init's prints, and stops at the first that fails; the seed level then admits
+                // them unchecked
+                if let Some(stop) = crate::init_order::check::<P>() {
+                    check_init::<P>(stop)?;
+                }
+                (vec![P::init().to_vec()], true)
             }
-            (vec![init], true)
         }
     };
     let mut paused = false;
@@ -3032,33 +3947,37 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         // TLC's registers as the level starts, which a replay of the level reads again
         let regs = P::meta().runtime.filter(|r| r.one_worker).map(|_| crate::rt::snapshot());
 
-        let chunks: Vec<(usize, usize)> = cur.iter().enumerate().flat_map(|(g, v)| (0..v.len()).step_by(CHUNK).map(move |a| (g, a))).collect();
+        let single = seed || threads == 1;
+        let chunks = if single { Vec::new() } else { chunks_of(&cur) };
         let mut part = Part::<P::St>::default();
-        // an initial state the CONSTRAINT prunes still has its invariants checked, as in TLC
-        if seed {
-            let code = init_pruned_inv::<P>();
-            if code != 0 {
-                part.err |= ERR_INVARIANT;
-                part.inv = first_failure(part.inv, code);
-            }
-        }
         let mut from = 0;
+        let mut cursor = (0usize, 0usize);
+        // whether the level keeps TLC's one-worker order: every level of a VIEW search on one
+        // worker. Init's walk checked Init's states in that order, so the seed level checks none
+        let ordered = !seed && in_tlc_order::<P>(threads);
+        // whether the level met its first failure in that order, which ends it there
+        let mut stopped_in_order = false;
         loop {
-            // a finished level reports its errors before the table grows or spills, counting the
-            // states still waiting for room that are new: under a VIEW or SYMMETRY a waiting state
-            // may share its fingerprint with a visited state, or an earlier waiting one, and break
-            // an invariant that state holds, and TLC checks only the state it keeps; the next
-            // level grows the table first if it needs to
-            if from == chunks.len() {
-                for s in table.lacks::<P>(&part.pending, threads) {
-                    let code = P::invariants_hold(s);
-                    if code != 0 {
-                        part.err |= ERR_INVARIANT;
-                        part.inv = first_failure(part.inv, code);
-                    }
+            let done = if single { cursor.0 == cur.len() } else { from == chunks.len() };
+            // a finished level with a stopping error checks any waiting states before breaking
+            // so their invariants rank with the level's other failures; otherwise, if the table
+            // will grow or spill, those paths check each new waiting state once in order
+            if done {
+                if !part.waiting() {
+                    break;
                 }
-
-                if part.pending.is_empty() || part.err != 0 {
+                if part.err != 0 {
+                    for s in table.lacks::<P>(&part.pending, threads) {
+                        if halted::<P>() {
+                            break;
+                        }
+                        // Init's walk checked the initial states
+                        let code = if seed { 0 } else { P::invariants_hold(s) };
+                        if code != 0 {
+                            part.err |= ERR_INVARIANT;
+                            part.inv = first_failure(part.inv, code);
+                        }
+                    }
                     break;
                 }
             }
@@ -3069,75 +3988,154 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             // nothing goes to disk, where a failing write could take the failure's place
             let stops = part.err != 0 && check::<P>(part.err, part.inv).is_err();
             if let Some(a) = auto.filter(|_| !stops) {
-                let cap = table.0.len() as u64;
                 // the level being expanded stays in memory until it ends
                 let frontier = (width + part.added + part.pending.len() as u64) * st_bytes;
-                // the old table stays until the doubled one holds its keys, and slot_of takes at
-                // most 2^32 slots
-                let can_grow = 3 * cap * 8 + frontier <= a.ram && cap * 2 <= MAX_AUTO_SLOTS;
-                let fill = (cap as f64 * if can_grow { GROW_LOAD } else { FULL_LOAD }) as u64;
                 let held = tot.distinct + part.added;
-                let over = cap * 8 + frontier >= a.ram;
-                let need = held >= fill || !part.pending.is_empty();
-                if over || (need && !can_grow) {
-                    let why = if over { "the fingerprint table and frontier reached" } else { "the fingerprint table can grow no further within" };
-                    // the compact set checks the invariants of states whose view it already
-                    // holds, as `compact_view` says, so a VIEW run stops at the budget
-                    if P::meta().view {
-                        bail!("{why} the {} memory budget at depth {} with {held} states, and a run under the cfg's VIEW cannot move to the compact set and spill; raise --auto-ram, or set a fixed table with --slots", human_bytes(a.ram), tot.depth);
-                    }
+                match Room::of(a, &table, held, frontier, part.waiting(), st_bytes) {
+                    Room::Spill(why) => {
+                        let cannot_spill = P::meta().view || in_order::<P>(threads).is_some() || props == Props::Checked;
+                        // a finished level that cannot spill still reports a violation among
+                        // its waiting states rather than stopping on the memory budget
+                        if cannot_spill && done && !part.pending.is_empty() {
+                            for s in table.lacks::<P>(&part.pending, threads) {
+                                if halted::<P>() {
+                                    break;
+                                }
+                                let code = if seed { 0 } else { P::invariants_hold(s) };
+                                if code != 0 {
+                                    part.err |= ERR_INVARIANT;
+                                    part.inv = first_failure(part.inv, code);
+                                }
+                            }
+                            if part.err != 0 {
+                                break;
+                            }
+                        }
 
-                    if writes_registers::<P>() {
-                        bail!("checker error: {why} the {} memory budget at depth {} with {held} states; {WRITES_REGISTERS}, which the compact set and spilling do not, so the search stops here", human_bytes(a.ram), tot.depth);
+                        // the compact set checks the invariants of states whose view it already
+                        // holds, as `compact_view` says, so a VIEW run stops at the budget
+                        if P::meta().view {
+                            bail!("{why} the {} memory budget at depth {} with {held} states, and a run under the cfg's VIEW cannot move to the compact set and spill; raise --auto-ram, or set a fixed table with --slots", human_bytes(a.ram), tot.depth);
+                        }
+
+                        if let Some(order) = in_order::<P>(threads) {
+                            bail!("checker error: {why} the {} memory budget at depth {} with {held} states; {order}, which the compact set and spilling do not, so the search stops here", human_bytes(a.ram), tot.depth);
+                        }
+
+                        // the spilling search checks no PROPERTY, so the liveness pass runs the spec
+                        if props == Props::Checked {
+                            return Err(Report::new(ToLiveness));
+                        }
+
+                        eprintln!("{why} the {} memory budget at depth {} with {held} states; moving to the compact set and spilling to {}", human_bytes(a.ram), tot.depth, a.dir.display());
+                        let at = if single { cursor } else { chunks.get(from).copied().unwrap_or((cur.len(), 0)) };
+                        let acc = crate::spill::Counts { gen_all: part.gen_all, gen_in: part.gen_in, expand: crate::spill::Faults { err: part.err, inv: part.inv }, ..Default::default() };
+                        // a growth checks the waiting states, so none waits here checked
+                        let r = crate::spill::Handed::<P> { tot, seed, cur, at, next: part.next, pending: part.pending, checked: Vec::new(), acc, deadlock };
+                        let mut x = extra(&table, grows, grow_s);
+                        x["auto"]["spilled"] = json!(true);
+                        x["auto"]["spill_depth"] = json!(r.tot.depth);
+                        x["auto"]["spill_states"] = json!(held);
+                        return crate::spill::cpu::resume::<P>(inline, threads, table, r, a, start, x, ck);
                     }
-                    // the spilling search checks no PROPERTY, so the liveness pass runs the spec
-                    if props == Props::Checked {
-                        return Err(Report::new(ToLiveness));
+                    Room::Grow => {
+                        let t = Instant::now();
+                        table = grown::<P>(&table, threads, held, tot.depth)?;
+                        grow_s += t.elapsed().as_secs_f64();
+                        grows += 1;
+                        // the states that found no room go in now, as if their inserts had waited
+                        std::mem::take(&mut part.owed).pay::<P>(&table)?;
+                        let mut sink = CpuSink::<P>::shared(&table, room, false).in_order(ordered);
+                        // Init's walk checked the waiting initial states
+                        let how = if seed { Admit::Seed } else { Admit::Check };
+                        for s in std::mem::take(&mut part.pending) {
+                            sink.admit_as(&s, how);
+                            // the waiting states are checked in TLC's order too
+                            if sink.stopped() {
+                                stopped_in_order = true;
+                                break;
+                            }
+                        }
+                        part.take(sink);
+                        if stopped_in_order {
+                            break;
+                        }
+                        continue;
                     }
-                    eprintln!("{why} the {} memory budget at depth {} with {held} states; moving to the compact set and spilling to {}", human_bytes(a.ram), tot.depth, a.dir.display());
-                    let at = chunks.get(from).copied().unwrap_or((cur.len(), 0));
-                    let acc = crate::spill::Counts { gen_all: part.gen_all, gen_in: part.gen_in, expand: crate::spill::Faults { err: part.err, inv: part.inv }, ..Default::default() };
-                    let r = crate::spill::Handed::<P> { tot, seed, cur, at, next: part.next, pending: part.pending, acc, deadlock };
-                    let mut x = extra(&table, grows, grow_s);
-                    x["auto"]["spilled"] = json!(true);
-                    x["auto"]["spill_depth"] = json!(r.tot.depth);
-                    x["auto"]["spill_states"] = json!(held);
-                    return crate::spill::cpu::resume::<P>(inline, threads, table, r, a, start, x);
+                    Room::Fill(t) => trip = t,
                 }
-
-                if need {
-                    let t = Instant::now();
-                    table = doubled::<P>(&table, threads)?;
-                    grow_s += t.elapsed().as_secs_f64();
-                    grows += 1;
-                    let cap = table.0.len() as u64;
-                    eprintln!("fingerprint table grown to {} slots ({}) at depth {} with {held} states", pow2(cap), human_bytes(cap * 8), tot.depth);
-                    // the states that found no room go in now, as if their inserts had waited
-                    let room = Room { ram: a.ram, frontier: (width + part.added) * st_bytes, st_bytes };
-                    let mut sink = CpuSink::<P>::new(&table, Some(room), true);
-                    for s in std::mem::take(&mut part.pending) {
-                        sink.admit(&s);
-                    }
-                    part.take(sink);
-                    continue;
-                }
-
-                // the workers stop once the table reaches its load or the frontier the budget
-                trip = (fill - held).min((a.ram - cap * 8 - frontier) / st_bytes);
             }
 
-            if from == chunks.len() {
+            if done {
                 break;
             }
 
-            let level = Level { segs: &cur, chunks: &chunks };
-            let room = auto.map(|a| Room { ram: a.ram, frontier: (width + part.added + part.pending.len() as u64) * st_bytes, st_bytes });
-            let (sinks, at) = if seed {
-                // Init's states go in on one thread, in the order Init lists them, so under a
-                // SYMMETRY the member of an orbit the search keeps is the one TLC keeps, the first
-                expand_from::<P, _>(&table, room, level, from, 1, trip, |sink, s| sink.emit(s))
+            if single {
+                let base_states = width + part.added + part.pending.len() as u64;
+                let t_ref = TableRef::unique::<P>(&mut table, auto.filter(|_| !stops), tot.distinct + part.added, base_states, tot.depth, &mut grows, &mut grow_s);
+                let mut sink = CpuSink::<P>::with_table(t_ref, room, !part.pending.is_empty()).in_order(ordered);
+                let (mut g, mut j) = cursor;
+                let mut stop_now = false;
+                while g < cur.len() {
+                    let seg = &cur[g];
+                    while j < seg.len() {
+                        let s = &seg[j];
+                        if seed {
+                            // Init's walk checked them
+                            sink.seed(s);
+                        } else {
+                            let n = match props {
+                                Props::Off => P::successors(s, inline, &mut sink),
+                                Props::Checked => {
+                                    let mut bits = std::mem::take(&mut sink.steps);
+                                    bits.resize(step_words, 0);
+                                    let n = P::successors(s, inline, &mut StepCheck::<P, _> { cur: s, inner: &mut sink, failed: &failed, bits: &mut bits });
+                                    sink.steps = bits;
+                                    n
+                                }
+                            };
+                            if n == 0 && deadlock {
+                                sink.fail(ERR_DEADLOCK);
+                            }
+                        }
+                        j += 1;
+                        if sink.table.failed() {
+                            stop_now = true;
+                            break;
+                        }
+                        // with one worker TLC checks each successor as Next generates it, and
+                        // stops on the first that fails, so no later one's failure may outrank
+                        // it; a model that halted, or one a full table stops, stops here too
+                        if sink.done() {
+                            stopped_in_order = sink.stopped();
+                            stop_now = true;
+                            break;
+                        }
+                        if !stops && sink.err == 0 && (sink.waiting() || sink.table.must_spill::<P>(sink.added, sink.pending.len(), sink.waiting(), &mut sink.probes, sink.room)) {
+                            stop_now = true;
+                            break;
+                        }
+                    }
+                    if j == seg.len() {
+                        g += 1;
+                        j = 0;
+                    }
+                    if stop_now {
+                        break;
+                    }
+                }
+                cursor = (g, j);
+                let grow_err = sink.table.take_err();
+                part.take(sink);
+                grow_err?;
+                if stopped_in_order {
+                    break;
+                }
             } else {
-                expand_from::<P, _>(&table, room, level, from, threads, trip, |sink, s| {
+                let level = Level { segs: &cur, chunks: &chunks };
+                let defer = !part.pending.is_empty();
+                let sink = || CpuSink::<P>::shared(&table, room, defer);
+                let (sinks, at) = expand_from(level, from, threads, trip, sink, |sink, s| {
                     let n = match props {
                         Props::Off => P::successors(s, inline, sink),
                         Props::Checked => {
@@ -3151,51 +4149,50 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     if n == 0 && deadlock {
                         sink.fail(ERR_DEADLOCK);
                     }
-                })
-            };
-            from = at;
-            let mut grown = None;
-            let mut no_room = None;
-            for mut s in sinks {
-                if let Some(t) = s.own.take() {
-                    grows += s.grows;
-                    grow_s += s.grow_s;
-                    grown = Some(t);
+                });
+                from = at;
+                for s in sinks {
+                    part.take(s);
                 }
-                no_room = no_room.or(s.no_room);
-                part.take(s);
-            }
-            if let (Some(why), Some(a)) = (no_room, auto) {
-                bail!("checker error: {why} the {} memory budget at depth {} with {} states; {WRITES_REGISTERS}, which the compact set and spilling do not, so the search stops here", human_bytes(a.ram), tot.depth, tot.distinct + part.added);
-            }
-            // a sink that grew the table mid-level ran alone, so its table holds every key
-            if let Some(t) = grown {
-                table = t;
-                let cap = table.0.len() as u64;
-                eprintln!("fingerprint table grown to {} slots ({}) at depth {} with {} states", pow2(cap), human_bytes(cap * 8), tot.depth, tot.distinct + part.added);
             }
         }
 
         // the liveness pass sizes its own graph, which --slots does not bound, so a full table
-        // hands the run to it rather than stop where the pass would not; likewise any PROPERTY
-        // failure hands off to the pass so TLC's exact per-state failure order and counts win
-        if props == Props::Checked {
-            if part.err & ERR_TABLE_FULL != 0 {
-                return Err(Report::new(ToLiveness));
-            }
-            let mut bits = vec![0u64; P::meta().live.state_atoms.div_ceil(64).max(1)];
-            if failed.load(Ordering::Relaxed) || (seed && part.next.iter().flatten().any(|s| fails_initial::<P>(s, &mut bits))) {
-                return Err(Report::new(ToLiveness));
-            }
+        // hands the run to it rather than stop where the pass would not; likewise a step that
+        // failed a PROPERTY hands off to the pass so TLC's exact per-state failure order and
+        // counts win
+        if props == Props::Checked && (part.err & ERR_TABLE_FULL != 0 || failed.load(Ordering::Relaxed)) {
+            return Err(Report::new(ToLiveness));
         }
-        // a level's errors stop the run once all of it has run, whichever worker found them,
-        // replaying in TLC's one-worker order so verdict, trace and totals agree: on one worker
-        // `cur` is already in that order (with new states in `part.next` and `part.pending`);
-        // with several workers, recount from Init so worker chunk order cannot change the stop.
-        // A model with runtime operators halted at its first failure, admitting nothing after
-        // it, so the replay stops there too, with no effect
-        if !seed {
-            check_level_stop::<P>(part.err, part.inv, P::meta().invariant_names.len() > 1, || {
+        let (err, inv) = weigh(part.err, part.inv, part.late);
+        if seed || stopped_in_order {
+            // a level's errors stop the run once all of it has run; one that stopped in TLC's
+            // order reports TLC's totals at the failure it met
+            if let Err(mut e) = check::<P>(err, inv) {
+                if stopped_in_order
+                    && let Some(SinkCut::Counted { generated, added, queued }) = part.cut
+                    && let Some(stop) = e.downcast_mut::<Stopped>()
+                {
+                    // the states expanded through the one that met the failure leave the rest of
+                    // the level queued, and TLC's depth is that of the last new state it found
+                    let expanded = cur[..cursor.0].iter().map(|v| v.len() as u64).sum::<u64>() + cursor.1 as u64;
+                    stop.cutoff = Some(Cutoff::Level(LevelCut {
+                        depth: tot.depth + u64::from(added > 0),
+                        generated: tot.gen_all + generated,
+                        distinct: tot.distinct + added,
+                        queue: width - expanded + queued,
+                        init: tot.init,
+                        init_generated: P::meta().init_generated,
+                    }));
+                }
+                return Err(e);
+            }
+        } else {
+            // any other level's errors, whichever worker found them, replay in TLC's one-worker
+            // order so verdict, trace and totals agree: on one worker `cur` is already in that
+            // order (with new states in `part.next` and `part.pending`); with several workers,
+            // recount from Init so worker chunk order cannot change the stop
+            check_level_stop::<P>(err, inv, P::meta().invariant_names.len() > 1, || {
                 if threads == 1 {
                     let mut new: std::collections::HashSet<u64> = part.next.iter().flatten().map(P::fingerprint).collect();
                     new.extend(table.lacks::<P>(&part.pending, threads).into_iter().map(P::fingerprint));
@@ -3208,9 +4205,10 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     recount_stop::<P>(deadlock)
                 }
             })?;
-        } else {
-            check_init_stop::<P>(part.err, part.inv)?;
+        }
+        if seed {
             init_error::<P>()?;
+            tot.init = part.added;
         }
         // Init's states go through the emit site unexpanded, so the seed level counts none
         tot.gen_all += part.gen_all;
@@ -3264,7 +4262,7 @@ pub mod gpu {
     fn gpu_live<P: Spec>(args: &GenArgs, slots: u64) -> Option<Result<Value>> {
         if P::LIVE {
             let name = P::meta().name;
-            Some(ptx_with(&format!("{name}_lexpand"), name).and_then(|ptx| crate::fair::gpu::run::<P>(ptx, slots, &args.live_caps, args.deadlock::<P>())))
+            Some(ptx_with(&format!("{name}_lexpand"), name).and_then(|ptx| crate::fair::gpu::run::<P>(ptx, slots, &args.live_caps, !args.trace.no_trace, args.deadlock::<P>())))
         } else {
             None
         }
@@ -3282,21 +4280,25 @@ pub mod gpu {
     /// has verified it
     pub(crate) const PRUNED_CHECKS: bool = matches!(trace::PrunedChecks::GPU, trace::PrunedChecks::Checked);
 
-    /// `check` over a launch's stats, with Init's pruned failures folded in: no kernel sees
-    /// a pruned initial state, since the generated model decides those when it is generated
+    /// `check` over a launch's stats. No kernel sees a pruned initial state, since the
+    /// generated model decides those when it is generated: Init's walk stops the run at the
+    /// first of Init's failures before the seed ([`seed_checks`]). A later level's failure
+    /// replays in TLC's order for its totals ([`check_level_stop`])
     fn check_stats<P: Spec>(st: &[u64], depth: u64, deadlock: bool) -> Result<()> {
-        let pruned = if PRUNED_CHECKS && depth == 0 {
-            init_pruned_inv::<P>()
-        } else {
-            0
-        };
-        let err = mask_deadlock(st[3], deadlock) | if pruned != 0 { ERR_INVARIANT } else { 0 };
-        let inv = first_failure(inv_code(st[4]), pruned);
+        let (err, inv) = (mask_deadlock(st[3], deadlock), inv_code(st[4]));
         if depth > 0 {
             check_level_stop::<P>(err, inv, P::meta().invariant_names.len() > 1, || recount_stop::<P>(deadlock))
         } else {
-            check_init_stop::<P>(err, inv)
+            check::<P>(err, inv)
         }
+    }
+
+    /// Init's states in TLC's order, before the kernels seed them, stopping at the first
+    /// failure, kept or pruned, as TLC does rather than at the lowest code. The walk is muted,
+    /// and the kernels check the states again as they seed them
+    fn seed_checks<P: Spec>() -> Result<()> {
+        crate::init_order::stop_first::<P>(crate::init_order::Gate::Muted(if PRUNED_CHECKS { trace::PrunedChecks::Checked } else { trace::PrunedChecks::Unchecked }))?;
+        Ok(())
     }
 
     pub(crate) fn cfg(threads: u64) -> LaunchConfig {
@@ -3360,6 +4362,7 @@ pub mod gpu {
         let filter_fn = module.load_function(&format!("{}_filter", P::meta().name))?;
         let insert_fn = module.load_function(&format!("{}_vinsert", P::meta().name))?;
         let init = P::init();
+        seed_checks::<P>()?;
         if init.len() as u64 > frontier.min(cands) {
             bail!("frontier or candidate buffer smaller than Init");
         }
@@ -3414,6 +4417,9 @@ pub mod gpu {
             }
 
             let n_next = stream.clone_dtoh(&next_len)?[0];
+            if tot.depth == 0 {
+                tot.init = n_next;
+            }
             check_err(stream.clone_dtoh(&fstats)?[3])?;
             if n_next > frontier {
                 bail!("frontier overflow: {n_next} > {frontier}");
@@ -3476,6 +4482,7 @@ pub mod gpu {
         let seed_fn = module.load_function(&format!("{}_seed", P::meta().name))?;
         let expand_fn = module.load_function(&format!("{}_expand{}", P::meta().name, if inline { "_inline" } else { "" }))?;
         let init = P::init();
+        seed_checks::<P>()?;
         if init.len() as u64 > frontier {
             bail!("frontier smaller than Init");
         }
@@ -3510,6 +4517,7 @@ pub mod gpu {
             check_stats::<P>(&st, tot.depth, deadlock)?;
             if tot.depth == 0 {
                 init_error::<P>()?;
+                tot.init = n_cur;
             }
             if n_cur > frontier {
                 bail!("frontier overflow: {n_cur} > {frontier}");
@@ -3580,5 +4588,38 @@ mod tests {
             e.to_string(),
             "checker error: encoding overflow in invariant Inv"
         );
+    }
+
+    #[test]
+    fn a_resumed_table_takes_the_load_the_search_would_fill_it_to() {
+        // a 16-slot table beside 72 bytes of frontier cannot double within 230 bytes, so the
+        // search fills it to 13 states before it spills: a checkpoint of 9 resumes in it
+        let a = Auto { start: 16, ram: 230, dir: std::env::temp_dir() };
+        let table = FpTable::new(16);
+        assert!(matches!(Room::of(&a, &table, 9, 72, false, 8), Room::Fill(_)));
+        assert_eq!(recover_slots(&a, 9, 72), Some(16));
+        // 14 states pass that fill, and 32 slots do not fit, so the run resumes spilled
+        assert!(matches!(Room::of(&a, &table, 14, 72, false, 8), Room::Spill(_)));
+        assert_eq!(recover_slots(&a, 14, 72), None);
+        // with room to double, a table holds states below half load
+        let roomy = Auto { start: 16, ram: 1 << 20, dir: std::env::temp_dir() };
+        assert_eq!(recover_slots(&roomy, 7, 72), Some(16));
+        assert_eq!(recover_slots(&roomy, 8, 72), Some(32));
+        assert_eq!(recover_slots(&roomy, 1000, 72), Some(2048));
+    }
+
+    #[test]
+    fn chunks_cap_wide_entries_by_byte_budget_and_grow_first_chunk_on_demand() {
+        type WideCand = ([u64; 512], u64, usize);
+        const {
+            assert!(Chunks::<u64>::LEN == 1 << 20);
+            assert!(Chunks::<WideCand>::LEN * std::mem::size_of::<WideCand>() <= Chunks::<WideCand>::MAX_BYTES);
+            assert!(Chunks::<WideCand>::LEN >= 1024);
+        }
+
+        let mut c = Chunks::<WideCand>::new();
+        c.push(([0; 512], 1, 0));
+        assert_eq!(c.0.len(), 1);
+        assert!(c.0[0].capacity() < 64, "first chunk grew on demand, got cap {}", c.0[0].capacity());
     }
 }

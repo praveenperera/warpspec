@@ -68,25 +68,21 @@ P == <>(x = 0)
 ";
 
 /// TLC prints 100, 110, 101, 111 and stops on Inv at x = 1 (exit 12), with the liveness
-/// pass and with the safety search alone. The search runs all of Init's prints before any
-/// invariant's, so warpspec once printed 100, 101, 102, 110, 111; it refuses the check
+/// pass and with the safety search alone. warpspec once ran all of Init's prints before any
+/// invariant's, printing 100, 101, 102, 110, 111; it now checks each initial state as Init
+/// generates it
 #[test]
-fn an_invariant_that_prints_after_init_prints_is_refused() {
+fn an_invariant_prints_after_each_init_print_in_tlcs_order() {
     let dir = tempfile::tempdir().expect("temp dir");
     for b in BACKENDS {
         for live in [WITH_LIVENESS, ""] {
             let cfg = format!("INIT Init\nNEXT Next\nINVARIANT Inv\n{live}");
             let (code, v) = check(dir.path(), "PrintInitOrder", PRINT_ORDER, &cfg, b, &[]);
             let at = format!("{live:?} {b}: {v}");
-            assert_eq!(code, Some(1), "{at}");
-            assert_eq!(v["result"], "stopped", "{at}");
-            assert!(prints(&v).is_empty(), "{at}");
-            let m = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(
-                m.contains("invariant Inv on an initial state")
-                    && m.contains("runs TLC's TLCGet, TLCSet, Print or PrintT"),
-                "{at}"
-            );
+            assert_eq!(code, Some(12), "{at}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}");
+            assert_eq!(trace(&v), [json!({"x": 1})], "{at}");
+            assert_eq!(prints(&v), ["100", "110", "101", "111"], "{at}");
         }
     }
 }
@@ -229,9 +225,9 @@ fn a_printing_state_predicate_in_a_property_is_refused() {
 }
 
 /// Init prints 100 + x while the initial tableau atom for `P` divides by zero at x = 0.
-/// TLC prints 100, reports the error, replays Init (printing 100 again), checks `Inv` (or
-/// finishes Init when no invariant fails), and exits 255. Because warpspec does not replay
-/// Init's effects a second time, it refuses the combination cleanly before printing anything
+/// TLC prints 100, reports the error, computes Init again (printing 100 and stopping on
+/// `Inv`, or printing 100, 101 and 102 with no invariant), and exits 255. warpspec writes
+/// its errors after its prints, so it stops before printing anything
 const INIT_EFFECT_REPLAY: &str = r"---- MODULE InitEffectReplay ----
 EXTENDS Integers, TLC
 VARIABLE x
@@ -264,7 +260,7 @@ fn init_effects_with_failing_initial_tableau_atom_are_refused() {
                 assert_eq!(v["result"], "stopped", "{at}");
                 assert!(prints(&v).is_empty(), "{at}");
                 let m = v["error"]["message"].as_str().unwrap_or_default();
-                assert!(m.contains("replay Init a second time"), "{at}");
+                assert!(m.contains("does its prints a second time"), "{at}");
             }
         }
     }

@@ -20,7 +20,7 @@ pub mod search;
 pub mod twopass;
 pub mod value;
 
-pub use lasso::{Lasso, render_lasso};
+pub use lasso::{Lasso, render_initial, render_lasso};
 pub use layout::Layout;
 pub use render::{FAULT_ASSERT, FAULT_EVAL, Failure, InvKind, Rendered, render};
 pub use search::{
@@ -36,4 +36,16 @@ pub use value::Val;
 /// write what warpspec misreads, such as a first state word that is no overflow site. Bump it
 /// with any change that either side reads differently. It moves apart from the model ABI
 /// (`warpspec_abi.h`), whose older versions a `--lib` model may still be built against
-pub const GENERATOR_CONTRACT: u32 = 3;
+///
+/// - 2: liveness tables list `TABLEAU_ATOMS` and models emit `live::tableau` for VIEW liveness
+/// - 3: each initial state's place in Init's order (`init_at`), which a model without it
+///   lists kept states first, so a search reports a later state's failure before an earlier
+///   pruned one's; `--emitted-init`, which keeps every state Init emits for simulation; and
+///   the typed tableau error a PROPERTY's startup check reports (`TableauError`)
+/// - 4: exit 77 for PROPERTYs TLC refuses as a tautology, exit 255 for a PROPERTY whose
+///   tableau TLC fails to build, and the cfg predicates the generator checks, such as a cfg
+///   name written in a body, which a generator of contract 3 passes where TLC fails it
+/// - 5: the action walk of a composition (`\cdot`), the `no-next-action` line for a
+///   SPECIFICATION with no `[][Next]_v`, TLC's liveness solutions in evaluation order
+///   (`LIVE_SOLUTIONS`), `live::init` and `live::atom_fault`
+pub const GENERATOR_CONTRACT: u32 = 5;

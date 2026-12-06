@@ -182,7 +182,7 @@ pub fn apply(
             *verdict = Verdict::PostconditionFailed {
                 postcondition: c.name.clone(),
                 message: c.tlc_error().unwrap_or_default(),
-                stats: verdict.stats().cloned(),
+                stats: verdict.stats().cloned().map(Box::new),
             };
         } else if let Some(r) = report.refusal() {
             *verdict = Verdict::Stopped(Stop::new(StopKind::Generation, r).with_hint(

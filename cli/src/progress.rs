@@ -199,7 +199,7 @@ fn record(mut s: Snapshot) {
         ..
     } = &mut s
     {
-        // as level 1 starts, every distinct state is an initial one, and generated is Init's
+        // as level 1 starts, every distinct and generated state is from Init
         if *depth == 1 {
             m.init = Some(*distinct);
             m.init_generated = Some(*generated);
@@ -672,7 +672,7 @@ mod tests {
                 distinct: 1234,
                 queue: 56,
                 init: Some(1),
-                init_generated: Some(1),
+                init_generated: None,
             },
             &tick,
         );

@@ -544,23 +544,71 @@ fn regression_aggregate_comparisons_refused() {
 }
 
 /// Recursion without end overflowed the thread's stack before the interpreter's fuel ran
-/// out; nested calls now stop at a stack budget and report running out
+/// out; nested calls and nested blocks now stop at a stack budget and report running out.
+/// Every statement and expression checks the budget, so an unoptimized build, whose frames are several times larger on
+/// macOS than on Linux, still stops before a thread of 512 KiB overflows
 #[test]
 fn regression_interpreter_bounds_recursion() {
     let src = format!(
-        "{}\nfn rec(a: u32) -> u32 {{ if a == 0 {{ 0 }} else {{ 1 + h_mix(a as u64, (rec(a - 1) as u64).wrapping_mul(3)) as u32 }} }}\n",
+        "{}\nfn rec(a: u32) -> u32 {{ if a == 0 {{ 0 }} else {{ 1 + h_mix(a as u64, (rec(a - 1) as u64).wrapping_mul(3)) as u32 }} }}\nfn down(a: u32) -> u32 {{ if a == 0 {{ 7 }} else {{ down(a - 1) }} }}\n",
         case::PRELUDE
     );
     let m = lower(&src).expect("lowers");
     let it = Interp::new(&m).unwrap();
     let call = |a: u32| it.call("rec", &mut [Value::Int(I::U32, a.into())], None);
     assert_eq!(call(0), Ok(Value::Int(I::U32, 0)));
-    assert!(call(2).is_ok());
+    // a shallow recursion returns: an unoptimized build takes about 38 KiB a level of `down`
+    // on Linux, and the budget keeps room for a few times that
+    let down = it.call("down", &mut [Value::Int(I::U32, 1)], None);
+    assert_eq!(down, Ok(Value::Int(I::U32, 7)));
     assert_eq!(call(u32::MAX), Err(warpspec_lir::interp::Error::OutOfFuel));
     // the budget leaves a thread of 512 KiB room to return
     let small = std::thread::Builder::new().stack_size(512 << 10);
     let r = std::thread::scope(|s| small.spawn_scoped(s, || call(u32::MAX)).unwrap().join());
     assert_eq!(r.unwrap(), Err(warpspec_lir::interp::Error::OutOfFuel));
+
+    // nested blocks recurse with no expression or call between them, so each statement
+    // checks the budget too: 64 levels overflowed a thread of 512 KiB
+    let nest = |depth: usize| {
+        let src = format!(
+            "{}\nfn nest(a: bool, b: bool) -> bool {{\n{}let inner: bool = a;\n{}a & b\n}}\n",
+            case::PRELUDE,
+            "{\n".repeat(depth),
+            "};\n".repeat(depth)
+        );
+        // the lowering recurses once a block too, and runs on a stack with room for it
+        let big = std::thread::Builder::new().stack_size(256 << 20);
+        let m = std::thread::scope(|s| {
+            big.spawn_scoped(s, || lower(&src).expect("lowers"))
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        let it = Interp::new(&m).unwrap();
+        let small = std::thread::Builder::new().stack_size(512 << 10);
+        std::thread::scope(|s| {
+            small
+                .spawn_scoped(s, || {
+                    it.call("nest", &mut [Value::Bool(true), Value::Bool(true)], None)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    };
+    assert_eq!(nest(4), Ok(Value::Bool(true)));
+    // an optimized build's frames are small enough to return from 64 levels, and an
+    // unoptimized one's stop at the budget; either way the thread does not overflow
+    let bounded = nest(64);
+    assert!(
+        matches!(
+            bounded,
+            Ok(Value::Bool(true)) | Err(warpspec_lir::interp::Error::OutOfFuel)
+        ),
+        "{bounded:?}"
+    );
+    // far past the budget in any build, so the budget, not the thread's end, stops it
+    assert_eq!(nest(8192), Err(warpspec_lir::interp::Error::OutOfFuel));
 }
 
 /// A write through a shared reference changed the caller's value; Rust refuses it, so the

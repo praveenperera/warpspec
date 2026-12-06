@@ -542,6 +542,20 @@ pub const GEN_MODELS: &[GenModel] = &[
         &[],
     ),
     m(
+        "init_prop_error",
+        "regress",
+        "InitPropError.tla",
+        "InitPropError.cfg",
+        &[],
+    ),
+    m(
+        "init_prop_error_pruned",
+        "regress",
+        "InitPropError.tla",
+        "InitPropErrorPruned.cfg",
+        &[],
+    ),
+    m(
         "seq_cap_enabled",
         "regress",
         "SeqCapEnabled.tla",
@@ -581,6 +595,20 @@ pub const GEN_MODELS: &[GenModel] = &[
         "regress",
         "SpillFullPruned.tla",
         "SpillFullPruned.cfg",
+        &[],
+    ),
+    m(
+        "view_init_error",
+        "regress",
+        "ViewEvalError.tla",
+        "ViewEvalErrorInit.cfg",
+        &[],
+    ),
+    m(
+        "view_init_inv",
+        "regress",
+        "ViewEvalError.tla",
+        "ViewEvalErrorInitInv.cfg",
         &[],
     ),
     m(

@@ -50,14 +50,26 @@ pub struct GenFlags {
     /// successor the CONSTRAINT prunes keeps the element TLC reads on it
     pub seq_cap_room: bool,
     pub skip_liveness: bool,
-    /// Keep every initial state, not one per VIEW (`--all-init`), as `warpspec conform` does
-    pub all_init: bool,
     /// Walk Next's conjuncts as actions once every variable is assigned
     /// (`--no-assigned-shortcut`), as TLC does under -nowarning
     pub no_assigned_shortcut: bool,
-    /// Keep every initial state's failure (`--continue`), for a search that goes on past a
-    /// failed invariant, rather than only TLC's first
-    pub continue_search: bool,
+    /// Which of the states Init emits the model keeps
+    pub init: InitStates,
+}
+
+/// Which of the states Init emits a generated model keeps
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InitStates {
+    /// Each state once, with each VIEW evaluated as TLC's search fingerprints them; the search
+    /// keeps the first state of each view
+    #[default]
+    Distinct,
+    /// Each state once with no VIEW evaluated (`--all-init`), as `warpspec conform` matches a
+    /// log that may start in any of them
+    All,
+    /// Every state Init emits, in its order, repeats included (`--emitted-init`), as TLC's
+    /// simulator checks each emission and picks a behavior's first state among them
+    Emitted,
 }
 
 /// What one generator run does with the effects of evaluating the constants: TLC's prints, the
@@ -620,14 +632,17 @@ fn run(
     if flags.skip_liveness {
         cmd.arg("--skip-liveness");
     }
-    if flags.all_init {
-        cmd.arg("--all-init");
+    match flags.init {
+        InitStates::Distinct => {}
+        InitStates::All => {
+            cmd.arg("--all-init");
+        }
+        InitStates::Emitted => {
+            cmd.arg("--emitted-init");
+        }
     }
     if flags.no_assigned_shortcut {
         cmd.arg("--no-assigned-shortcut");
-    }
-    if flags.continue_search {
-        cmd.arg("--continue");
     }
     let record = match effects {
         EffectMode::Perform => None,
@@ -1043,14 +1058,13 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {:?} {} {} {} {} {}",
+            "{:?} {:?} {} {} {:?} {}",
             flags.ints,
             flags.seq_words,
             flags.seq_cap_room,
             flags.skip_liveness,
-            flags.all_init,
-            flags.no_assigned_shortcut,
-            flags.continue_search
+            flags.init,
+            flags.no_assigned_shortcut
         )
         .as_bytes(),
     );

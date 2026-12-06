@@ -506,7 +506,8 @@ type Ordered<'a> = (
 /// (3, 3, 1, 2) and trace 0 -> 2, with its liveness PROPERTY or without it (`SafeFirst`).
 /// `CdotConstraintLevel`'s ACTION_CONSTRAINT reads `TLCGet("level")'`, and its x = 2 fails
 /// Inv two levels down, (3, 3, 0, 3) and trace 0 -> 1 -> 2. In memory, in the compact set and
-/// spilled, with and without a trace
+/// spilled, with and without a trace; a model that prints refuses the compact set and the
+/// spill tier on one worker, which check a level's successors out of TLC's order
 #[test]
 fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
     let regress = crate::harness::repo().join("specs/regress");
@@ -528,6 +529,8 @@ fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
         &["--compact", "64", "--no-trace"],
         &["--compact", "64", "--spill", spill, "--spill-ram", "0"],
     ];
+    // SafeFirst prints, so the compact set and the spill tier refuse it
+    let in_order: &[&[&str]] = &[&[], &["--no-trace"]];
     let liveness: &[&[&str]] = &[
         &[],
         &["--no-trace"],
@@ -547,7 +550,14 @@ fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
             (3, 3, 1, 2),
             &[0, 2],
         ),
-        ("SafeFirst", &safe_p, &safe_f, safety, (3, 3, 1, 2), &[0, 2]),
+        (
+            "SafeFirst",
+            &safe_p,
+            &safe_f,
+            in_order,
+            (3, 3, 1, 2),
+            &[0, 2],
+        ),
         (
             "CdotConstraintLevel",
             &level,
@@ -583,12 +593,34 @@ fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
                     let want: Vec<Value> = xs.iter().map(|x| json!(x)).collect();
                     assert_eq!(trace(&v), want, "{at}");
                 }
-                // TLC stops before the disjunct after the failing one prints; the compact set
-                // still expands the failing level whole before it replays it, a known gap
-                if !extra.contains(&"--compact") {
-                    assert_eq!(v["prints"], json!([]), "{at}");
-                }
+                // TLC stops before the disjunct after the failing one prints
+                assert_eq!(v["prints"], json!([]), "{at}");
             }
+        }
+        for extra in &safety[2..] {
+            let _ = std::fs::remove_dir_all(spill);
+            let mut args = vec![
+                "check",
+                arg(&safe_p),
+                arg(&safe_f),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                b,
+                "--json",
+            ];
+            args.extend(*extra);
+            let out = run(&args);
+            let v = json(&out);
+            let at = format!("SafeFirst {b} {extra:?}: {v}");
+            assert_eq!(out.status.code(), Some(1), "{at}");
+            assert_eq!(v["prints"], json!([]), "{at}");
+            let m = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                m.contains("--compact and --spill check out of TLC's order"),
+                "{at}"
+            );
         }
     }
 }

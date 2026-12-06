@@ -426,6 +426,11 @@ fn install_ready(ready: Ready) -> Result<()> {
     // means the same value to each
     let hosts = artifact.model.hosts(image_meta.runtime.then(runtime));
     let meta = &desc.meta;
+    // the code's own VIEW flags, which its description must not drop
+    let (view, init_error) = (image_meta.view, image_meta.view_init_error);
+    if (view, init_error) != (meta.view, meta.view_init_error) {
+        return Err(eyre!("the model's VIEW and its description's disagree"));
+    }
     if image_meta.words as usize != meta.words {
         return Err(eyre!(
             "the model has {}-word states and its description {}",
@@ -435,7 +440,7 @@ fn install_ready(ready: Ready) -> Result<()> {
     }
     let pruned_checks = image_meta.pruned_checks;
     let init_codes = leak_u32s(&image_meta.init_pruned);
-    let init_order: &'static [u64] = Vec::leak(image_meta.init_order.clone());
+    let init_at = leak_u32s(&image_meta.init_at);
     let compiled = artifact
         .model
         .load_in(&hosts)
@@ -456,6 +461,13 @@ fn install_ready(ready: Ready) -> Result<()> {
             ));
         }
     };
+    // TLC checks PROPERTIES under a VIEW on its graph of views, whose tableau atoms only the
+    // rustc runner tests alone (`live_tableau`), so the generator never lowers such a model
+    if view && !liveness.is_null() {
+        return Err(eyre!(
+            "the model checks liveness PROPERTIES under its VIEW, which only the rustc runner does"
+        ));
+    }
     let (var_names, n_vars) = leak_names(desc.layout.var_names());
     let (slot_names, n_slots) = leak_names(desc.layout.slot_names().iter().map(String::as_str));
     let (invariant_names, n_invariants) =
@@ -465,7 +477,7 @@ fn install_ready(ready: Ready) -> Result<()> {
         name: leak_str(&meta.name),
         check_deadlock: meta.check_deadlock,
         has_symmetry: meta.symmetry,
-        has_view: false,
+        has_view: view,
         init_generated: meta.init_generated,
         var_names,
         n_vars,
@@ -509,7 +521,7 @@ fn install_ready(ready: Ready) -> Result<()> {
         overflow_slot: Some(overflow_slot),
         overflow_fault: Some(overflow_fault),
         action_fault: jit._live.as_ref().and_then(LiveModel::step_fault_entry),
-        // the JIT runs no model with a VIEW, the only one that tests tableau atoms alone
+        // the JIT runs no liveness pass under a VIEW, the only one that tests tableau atoms alone
         live_tableau: None,
         init_error: leak_str(&image_meta.init_error),
         runtime: match &meta.runtime {
@@ -517,6 +529,7 @@ fn install_ready(ready: Ready) -> Result<()> {
                 install: Some(rt_install),
                 start: Some(rt_start),
                 one_worker: rt.one_worker,
+                prints: rt.prints,
             })),
             None => std::ptr::null(),
         },
@@ -573,13 +586,14 @@ fn install_ready(ready: Ready) -> Result<()> {
             }
             _ => std::ptr::null(),
         },
+        init_at,
     }));
     // a checkpoint is the generated model's, whichever backend compiled it
     let code = ModelCode::Generated(src.as_bytes());
-    // the C table has no room for Init's order, the initial predicates alone or an atom's
-    // checks told apart, which a model compiled here hands the runner beside it
+    // the C table has no room for a VIEW's error on Init, the initial predicates alone or an
+    // atom's checks told apart, which a model compiled here hands the runner beside it
     let extras = model_abi::Extras {
-        init_order,
+        init_error,
         live_init: jit._live.as_ref().and_then(LiveModel::init_entry),
         live_atom_fault: jit._live.as_ref().and_then(LiveModel::atom_fault_entry),
     };

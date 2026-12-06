@@ -114,15 +114,15 @@ pub const INIT_EVAL_ERROR: &str = "";
 /// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several
 pub const VIEW: bool = false;
 
-/// Every state Init generates, in its order, up to where TLC stops: runs of a count or an
-/// index above a two-bit tag, 0 for that many of `INIT` in turn, 1 for that many states TLC
-/// checks no differently from one before or finds no failure on, 2 for the state at that
-/// index of `INIT_PRUNED`, 3 for that many kept states whose VIEW repeats an earlier one's
-pub const INIT_ORDER: &[u64] = &[4];
-
 /// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one
 /// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`
 pub const INIT_PRUNED: &[u32] = &[];
+
+/// The place in Init's order of each of `INIT`'s states, then of each `INIT_PRUNED` entry:
+/// how many initial states Init generated before its state, so the run checks them, and runs
+/// the effects `rt_start` numbers by the same places, in the order TLC does. Empty when the
+/// places are the states' own indices
+pub const INIT_AT: &[u32] = &[];
 
 /// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks: a slot with a
 /// `pruned` check or an `INIT_PRUNED` state
@@ -181,13 +181,13 @@ fn pruned_0(s: &State, it: &[u64]) -> u32 {
     let _ = it;
     let v1: u64 = (s[1] >> 0) & 0xf;
     let v2: i64 = (v1 as i64) + 1;
-    let v40: bool = (v2 >= 1) & (v2 <= 13);
-    let v46: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-    let v47: u64 = v46 & 0xf;
-    if !(v40) {
+    let v52: bool = (v2 >= 1) & (v2 <= 13);
+    let v58: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+    let v59: u64 = v58 & 0xf;
+    if !(v52) {
         return 1;
     }
-    if !((!(true) || (!(true) || (v47 < 12)))) {
+    if !((!(true) || (!(true) || (v59 < 12)))) {
         return PRUNED_PROPERTY | INV_OVERFLOW | 1;
     }
     0
@@ -306,10 +306,10 @@ pub const PRUNED_TRUNCATED: u32 = 1 << 27;
 /// when a check its evaluation raised failed
 #[inline(always)]
 pub fn invariants_hold(s: &State, p: &Params) -> u32 {
-    let v88: u64 = (s[1] >> 0) & 0xf;
-    let v89: i64 = (v88 as i64) + 1;
-    let v90: bool = (v89 >= 1) & (v89 <= 13);
-    if !(v90) {
+    let v112: u64 = (s[1] >> 0) & 0xf;
+    let v113: i64 = (v112 as i64) + 1;
+    let v114: bool = (v113 >= 1) & (v113 <= 13);
+    if !(v114) {
         return 1;
     }
     0
@@ -320,11 +320,11 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 /// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
 /// only as `invariants_hold` runs them, and the runner checks it that way
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
-    let v88: u64 = (s[1] >> 0) & 0xf;
-    let v89: i64 = (v88 as i64) + 1;
-    let v90: bool = (v89 >= 1) & (v89 <= 13);
+    let v112: u64 = (s[1] >> 0) & 0xf;
+    let v113: i64 = (v112 as i64) + 1;
+    let v114: bool = (v113 >= 1) & (v113 <= 13);
     if k == 1 {
-        if !(v90) {
+        if !(v114) {
             return 1;
         }
     }
@@ -683,9 +683,9 @@ pub mod live {
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         if real {
-            let v100: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v101: u64 = v100 & 0xf;
-            if !((!(true) || (!(true) || (v101 < 12)))) {
+            let v124: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v125: u64 = v124 & 0xf;
+            if !((!(true) || (!(true) || (v125 < 12)))) {
                 return 1;
             }
             if true {
@@ -699,9 +699,9 @@ pub mod live {
     /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
     pub fn step_fault(s: &State, t: &State) -> u32 {
         {
-            let v100: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v101: u64 = v100 & 0xf;
-            if !(!(true) || (!(true) || (v101 < 12))) {
+            let v124: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v125: u64 = v124 & 0xf;
+            if !(!(true) || (!(true) || (v125 < 12))) {
                 return FAULT_OVERFLOW;
             }
         }
@@ -713,9 +713,9 @@ pub mod live {
     /// atom on the step `s -> t`; 0 when none does
     pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {
         if k == 0 {
-            let v100: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v101: u64 = v100 & 0xf;
-            if !(!(true) || (!(true) || (v101 < 12))) {
+            let v124: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v125: u64 = v124 & 0xf;
+            if !(!(true) || (!(true) || (v125 < 12))) {
                 return FAULT_OVERFLOW;
             }
         }

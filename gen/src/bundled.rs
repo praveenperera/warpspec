@@ -235,6 +235,14 @@ pub fn refused(module: &str, op: &str) -> bool {
         .any(|(m, ops)| *m == module && ops.contains(&op))
 }
 
+/// Whether the Java of refused operator `op` (`Module!Op`) evaluates its arguments itself and
+/// catches their errors, as `AssertError(msg, e)` holds exactly when evaluating `e` fails with
+/// `msg`: an argument's error is then no error of the call, so the call is refused before its
+/// arguments are evaluated
+pub fn catches_argument_errors(op: &str) -> bool {
+    op == "TLCExt!AssertError"
+}
+
 const OVERRIDE_ERROR: &str = "is implemented by TLC in Java";
 
 /// Why the generator does not reproduce the Java of refused operator `op` (`Module!Op`) for

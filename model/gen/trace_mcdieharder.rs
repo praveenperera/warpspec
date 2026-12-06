@@ -116,15 +116,15 @@ pub const INIT_EVAL_ERROR: &str = "";
 /// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several
 pub const VIEW: bool = false;
 
-/// Every state Init generates, in its order, up to where TLC stops: runs of a count or an
-/// index above a two-bit tag, 0 for that many of `INIT` in turn, 1 for that many states TLC
-/// checks no differently from one before or finds no failure on, 2 for the state at that
-/// index of `INIT_PRUNED`, 3 for that many kept states whose VIEW repeats an earlier one's
-pub const INIT_ORDER: &[u64] = &[4];
-
 /// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one
 /// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`
 pub const INIT_PRUNED: &[u32] = &[];
+
+/// The place in Init's order of each of `INIT`'s states, then of each `INIT_PRUNED` entry:
+/// how many initial states Init generated before its state, so the run checks them, and runs
+/// the effects `rt_start` numbers by the same places, in the order TLC does. Empty when the
+/// places are the states' own indices
+pub const INIT_AT: &[u32] = &[];
 
 /// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks: a slot with a
 /// `pruned` check or an `INIT_PRUNED` state
@@ -173,10 +173,10 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v14: i64 = if v13 { v9 } else { v12 };
             let v15: i64 = v9.wrapping_sub(v14);
             let v16: i64 = v11.wrapping_add(v14);
-            if !(v15 >= -31) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
-            if !(v15 <= 31) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
-            if !(v16 >= -31) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
-            if !(v16 <= 31) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v15 >= -31) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v15 <= 31) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v16 >= -31) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v16 <= 31) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f) | (((v15 - -31) as u64) << 0);
             t[0] = (t[0] & !0xfc0) | (((v16 - -31) as u64) << 6);
             (1 << 2) | BUILT
@@ -199,10 +199,10 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v31: i64 = if v30 { v28 } else { v29 };
             let v32: i64 = v28.wrapping_sub(v31);
             let v33: i64 = v26.wrapping_add(v31);
-            if !(v33 >= -31) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
-            if !(v33 <= 31) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
-            if !(v32 >= -31) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
-            if !(v32 <= 31) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v33 >= -31) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v33 <= 31) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v32 >= -31) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v32 <= 31) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f) | (((v33 - -31) as u64) << 0);
             t[0] = (t[0] & !0xfc0) | (((v32 - -31) as u64) << 6);
             (1 << 2) | BUILT
@@ -393,10 +393,10 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v14: i64 = if v13 { v9 } else { v12 };
             let v15: i64 = v9.wrapping_sub(v14);
             let v16: i64 = v11.wrapping_add(v14);
-            if !(v15 >= -31) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
-            if !(v15 <= 31) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
-            if !(v16 >= -31) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
-            if !(v16 <= 31) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v15 >= -31) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v15 <= 31) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v16 >= -31) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v16 <= 31) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f) | (((v15 - -31) as u64) << 0);
             t[0] = (t[0] & !0xfc0) | (((v16 - -31) as u64) << 6);
             (1 << 2) | BUILT
@@ -488,10 +488,10 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v31: i64 = if v30 { v28 } else { v29 };
             let v32: i64 = v28.wrapping_sub(v31);
             let v33: i64 = v26.wrapping_add(v31);
-            if !(v33 >= -31) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
-            if !(v33 <= 31) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
-            if !(v32 >= -31) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
-            if !(v32 <= 31) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v33 >= -31) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v33 <= 31) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v32 >= -31) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v32 <= 31) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f) | (((v33 - -31) as u64) << 0);
             t[0] = (t[0] & !0xfc0) | (((v32 - -31) as u64) << 6);
             (1 << 2) | BUILT

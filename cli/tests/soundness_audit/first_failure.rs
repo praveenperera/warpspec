@@ -487,7 +487,7 @@ fn a_source_state_atom_is_evaluated_when_the_state_is_expanded() {
 
 /// TLC adds an initial state to the liveness graph, evaluating the tableau's state
 /// predicates, before it checks the invariants, so x = 0's division by zero in P stops the
-/// run (TLC exits 255) before Inv's violation is reported
+/// run (TLC exits 255) and is reported first, then Inv's violation its replay of Init finds
 const INIT_GRAPH_BEFORE_INV: &str = r"---- MODULE InitGraphBeforeInv ----
 EXTENDS Integers
 VARIABLE x
@@ -511,12 +511,13 @@ fn an_initial_tableau_atom_error_comes_before_the_initial_invariant() {
             let at = format!("{b} {extra:?}: {v}");
             assert_eq!(code, Some(255), "{at}");
             assert_eq!(v["result"], "error", "{at}");
-            assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
-            assert!(v["violation"].is_null(), "{at}");
+            assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}");
+            assert_eq!(trace(&v), [json!({"x": 0})], "{at}");
             assert!(
                 v["error"]["message"]
                     .as_str()
-                    .is_some_and(|m| m.contains("P: ") && !m.contains("Inv")),
+                    .is_some_and(|m| m.contains("P: ") && m.contains("invariant Inv")),
                 "{at}"
             );
         }
@@ -547,31 +548,44 @@ P == <>((1 \div (x - x)) = 0)
 
 /// Once an initial state's tableau atom raises, TLC prints the error and computes Init again
 /// to find the expression that raised it, checking each state it already found and adding
-/// the rest to the liveness graph: a failed invariant there ends the replay and the run stops
-/// on the atom's error (exit 255), and an error there, Init's own or
-/// another state's atom's, is the run's error (TLC's exit 75)
+/// the rest to the liveness graph: a failed invariant there ends the replay, reported after the
+/// atom's error (exit 255), and an error there, Init's own or another state's atom's, is the
+/// run's error (TLC's exit 75, `init_evaluation` or `property_evaluation`). Confirmed with TLC
+/// 2026.11.28
 #[test]
 fn an_initial_tableau_atom_error_stops_where_tlcs_replay_of_init_does() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cases = [
-        ("InitAfterAtom", INIT_AFTER_ATOM, "", 75),
-        ("InitAfterAtom", INIT_AFTER_ATOM, "INVARIANT Inv\n", 255),
-        ("TwoAtoms", TWO_ATOMS, "", 75),
-        ("TwoAtoms", TWO_ATOMS, "INVARIANT Inv\n", 75),
+        ("InitAfterAtom", INIT_AFTER_ATOM, "", 75, "init_evaluation"),
+        (
+            "InitAfterAtom",
+            INIT_AFTER_ATOM,
+            "INVARIANT Inv\n",
+            255,
+            "temporal_evaluation",
+        ),
+        ("TwoAtoms", TWO_ATOMS, "", 75, "property_evaluation"),
+        (
+            "TwoAtoms",
+            TWO_ATOMS,
+            "INVARIANT Inv\n",
+            75,
+            "property_evaluation",
+        ),
     ];
     for b in BACKENDS {
-        for (name, tla, inv, want) in cases {
+        for (name, tla, inv, want, kind) in cases {
             let cfg = format!("INIT Init\nNEXT Next\n{inv}PROPERTY P\n");
             let (code, v) = check(dir.path(), name, tla, &cfg, b, &[]);
             let at = format!("{name} {b} {inv:?}: {v}");
             assert_eq!(code, Some(want), "{at}");
-            let kind = if want == 75 {
-                "init_evaluation"
-            } else {
-                "liveness_evaluation"
-            };
             assert_eq!(v["error"]["kind"], kind, "{at}");
-            assert!(v["violation"].is_null(), "{at}");
+            if want == 75 {
+                assert!(v["violation"].is_null(), "{at}");
+            } else {
+                assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                assert_eq!(trace(&v), [json!({"x": 0})], "{at}");
+            }
         }
     }
 }
@@ -591,10 +605,10 @@ Keep == x # 1
 ";
 
 /// TLC adds x = 0 to the liveness graph, whose tableau atom raises, before it checks the
-/// next initial state, so the run stops on the atom's error (exit 255)
-/// whether the CONSTRAINT prunes the x = 1 that fails Inv or keeps it: a pruned state's
-/// failed invariant never comes before an earlier kept state's tableau error. In memory and
-/// with the liveness graph spilled
+/// next initial state, so the run stops on the atom's error (exit 255) and then reports the
+/// x = 1 that fails Inv in its replay of Init, whether the CONSTRAINT prunes it or keeps it:
+/// a pruned state's failed invariant never comes before an earlier kept state's tableau
+/// error. In memory and with the liveness graph spilled
 #[test]
 fn a_kept_initial_states_tableau_error_comes_before_a_later_pruned_failure() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -607,12 +621,13 @@ fn a_kept_initial_states_tableau_error_comes_before_a_later_pruned_failure() {
                 let (code, v) = check(dir.path(), "InitOrderDiv", INIT_ORDER_DIV, &cfg, b, extra);
                 let at = format!("{constraint:?} {b} {extra:?}: {v}");
                 assert_eq!(code, Some(255), "{at}");
-                assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
-                assert!(v["violation"].is_null(), "{at}");
+                assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                assert_eq!(trace(&v), [json!({"x": 1})], "{at}");
                 assert!(
                     v["error"]["message"]
                         .as_str()
-                        .is_some_and(|m| m.contains("P: ") && !m.contains("Inv")),
+                        .is_some_and(|m| m.contains("P: ") && m.contains("invariant Inv")),
                     "{at}"
                 );
             }

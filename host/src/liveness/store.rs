@@ -885,7 +885,7 @@ mod tests {
             }
         }
         assert_eq!(c.range(490, 510).unwrap().as_ref(), (490..510).collect::<Vec<_>>());
-        assert_eq!(c.range(999, 1000).unwrap()[0], 999);
+        assert_eq!(c.range(999, 1000).unwrap().as_ref(), [999]);
         let a = c.finish(&mem).unwrap();
         assert!(matches!(a, Arr::Map(_)));
         assert_eq!(&a[..], (0..1000).collect::<Vec<_>>());

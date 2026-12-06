@@ -84,7 +84,8 @@ fn a_false_constant_in_a_property_stops_before_the_search() {
                 let at = format!("{name} {b} {extra:?}: {v}");
                 assert_eq!(out.status.code(), Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
-                assert_eq!(v["error"]["kind"], "liveness_setup", "{at}");
+                assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
+                assert_eq!(v["error"]["property"], "Goal", "{at}");
                 assert!(v["violation"].is_null(), "{at}");
                 assert!(v["trace"].as_array().is_none_or(Vec::is_empty), "{at}");
                 assert!(v["runner"]["stopped_bfs"].is_null(), "{at}");

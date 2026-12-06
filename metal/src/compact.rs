@@ -26,6 +26,7 @@ use crate::spill::{
 };
 pub use crate::spill::{Full, Limit};
 use crate::{Model, Stop, cset};
+use warpspec_lir::meta::ViewMode;
 
 /// Where `--spill` keeps what the GPU cannot, and the host memory it may fill first
 #[derive(Clone, Debug)]
@@ -534,6 +535,10 @@ impl Engine for Metal<'_> {
 /// Compiles `model` with the compact kernels and searches it
 pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     checks_pruned(&model.meta)?;
+    model
+        .meta
+        .refuse_under_view(ViewMode::Compact)
+        .map_err(|why| eyre!(why))?;
     if !(cset::MIN_NB..=1 << 32).contains(&opts.buckets) {
         bail!("--compact takes {}..=2^32 buckets", cset::MIN_NB);
     }
@@ -607,7 +612,14 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
             spill,
             levels,
         } => (totals, spill, levels, None),
-        Searched::Stopped(stop) => (Totals::default(), None, Vec::new(), Some(stop)),
+        Searched::Stopped { stop, initial } => {
+            let stop = if initial {
+                crate::bfs::resolve_init_stop(&gpu, &lib, &model.meta, stop)?
+            } else {
+                stop
+            };
+            (Totals::default(), None, Vec::new(), Some(stop))
+        }
     };
     Ok(Outcome {
         totals,
@@ -649,7 +661,10 @@ mod tests {
                 liveness: None,
                 runtime: None,
                 pruned: Default::default(),
+                init_at: Vec::new(),
                 symmetry: false,
+                view: false,
+                view_init_error: false,
                 int_bits: 64,
             },
             msl: GOLDEN_EWD998.to_string(),

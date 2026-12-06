@@ -859,6 +859,14 @@ pub struct Meta {
     pub inv_overflow: u32,
     /// Whether the cfg has a SYMMETRY
     pub symmetry: bool,
+    /// Whether the cfg's VIEW fingerprints the states (`fingerprint` hashes the view), so one
+    /// fingerprint can stand for several states
+    #[serde(default)]
+    pub view: bool,
+    /// Whether TLC stops with an error evaluating the VIEW of an initial state, once Init's
+    /// states (those before it) are checked
+    #[serde(default)]
+    pub view_init_error: bool,
     /// Whether the model checks states CONSTRAINT or ACTION_CONSTRAINT prunes, as TLC does
     /// (a `pruned_<k>` function or a nonempty `INIT_PRUNED`). [`crate::lower`] leaves those
     /// checks out, so [`crate::lower_model`] refuses such a model
@@ -871,6 +879,12 @@ pub struct Meta {
     /// each as `Sink::pruned` takes it, when the lowering kept the checks
     #[serde(default)]
     pub init_pruned: Vec<u32>,
+    /// The place in Init's order of each of `init`'s states, then of each `init_pruned` entry:
+    /// how many initial states Init generated before its state. Empty when they are the
+    /// kept states' own indices with none pruned, and for a model from a generator before it,
+    /// whose kept states come first
+    #[serde(default)]
+    pub init_at: Vec<u32>,
     /// The flag set in a pruned state's code when it fails a `[][A]_v` or initial `[]P`
     /// property rather than an invariant, when the lowering kept the checks
     #[serde(default)]
@@ -884,6 +898,9 @@ pub struct Meta {
     pub runtime: bool,
     /// Whether the search must run on one worker, as the model writes TLC's registers
     pub one_worker: bool,
+    /// Whether the model prints with Print or PrintT, so one worker checks in TLC's order
+    #[serde(default)]
+    pub prints: bool,
     /// Whether the functions and liveness atoms are [`crate::opt::optimize`]d already
     /// ([`crate::opt::optimize_lowered`]), so a backend compiles them as they are
     #[serde(default)]
@@ -892,10 +909,6 @@ pub struct Meta {
     /// those states are checked, or empty where none does
     #[serde(default)]
     pub init_error: String,
-    /// Every state Init generates, in its order, as the generator's `INIT_ORDER` runs give
-    /// it; empty from a generator older than it
-    #[serde(default)]
-    pub init_order: Vec<u64>,
 }
 
 /// The liveness pass a model's PROPERTIES need, as the generator's `live` module gives it

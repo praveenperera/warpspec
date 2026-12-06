@@ -15,6 +15,7 @@ use crate::compile::Kernels;
 use crate::driver::{Arg, Buffer, Device, Driver, Function, Image};
 use crate::search::{R, SearchError};
 use crate::{Model, Program};
+use warpspec_lir::meta::ViewMode;
 
 /// The error bits a walk fails with, the search's codes
 pub use crate::search::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
@@ -151,6 +152,10 @@ impl Simulator {
         }
         let t = Instant::now();
         let model: &Model = kernels.model();
+        model
+            .meta
+            .refuse_under_view(ViewMode::Simulate)
+            .map_err(|why| SearchError::Stopped(why.into()))?;
         let drv = Driver::load().map_err(|e| SearchError::Device(e.to_string()))?;
         let dev = drv
             .device(device)

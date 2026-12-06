@@ -24,7 +24,7 @@ use warpspec_lir::gpu::{Blocker, Kind as BlockerKind, Location, SubjectKind};
 use warpspec_syntax::lower::Ast;
 
 use crate::cv::{CV, R, Univ, eval_error};
-use crate::stage::{Cx, Env, Gen, Kind, NextLevel, V};
+use crate::stage::{Cx, Env, Gen, Kind, NextLevel, TlcOrder, V};
 use crate::ty::Ty;
 
 /// When TLC evaluates an expression, which decides what the runtime operators do there
@@ -150,6 +150,11 @@ pub struct Runtime {
     calls: RefCell<Vec<String>>,
     /// Whether the model writes a register as it runs, which needs one worker
     writes: Cell<bool>,
+    /// Whether the model prints with Print or PrintT as it searches, in Next, a CONSTRAINT,
+    /// an invariant or a property, which fixes one-worker check order; a print the generator
+    /// does, in Init or an ASSUME, is one of the start's effects, which every search does in
+    /// Init's order
+    prints: Cell<bool>,
     /// The last effect number given out; 0 names no effect
     fx: Cell<u64>,
     /// The registers the ASSUMEs set, as the model sets them when a run starts
@@ -164,6 +169,9 @@ pub struct Runtime {
     /// How many uses of an operator have been staged where it runs, so a caller can tell
     /// whether what it staged runs one
     uses: Cell<u64>,
+    /// Nesting depth of speculative `probe` calls: while non-zero, global generator caches
+    /// for function normalization must not be mutated
+    probing: Cell<u32>,
 }
 
 impl Runtime {
@@ -237,6 +245,11 @@ impl Runtime {
         self.writes.get()
     }
 
+    /// Whether the model prints with Print or PrintT as it searches
+    pub fn prints(&self) -> bool {
+        self.prints.get()
+    }
+
     /// How many register reads have been staged so far
     pub fn reads(&self) -> u64 {
         self.reads.get()
@@ -260,6 +273,7 @@ impl Runtime {
             regs: self.regs.borrow().clone(),
             calls: self.calls.borrow().clone(),
             writes: self.writes.get(),
+            prints: self.prints.get(),
             fx: self.fx.get(),
             reads: self.reads.get(),
             sets: self.sets.get(),
@@ -273,17 +287,26 @@ impl Runtime {
         *self.regs.borrow_mut() = snap.regs.clone();
         *self.calls.borrow_mut() = snap.calls.clone();
         self.writes.set(snap.writes);
+        self.prints.set(snap.prints);
         self.fx.set(snap.fx);
         self.reads.set(snap.reads);
         self.sets.set(snap.sets);
         self.uses.set(snap.uses);
     }
 
+    /// Whether staging is currently inside a speculative [`Runtime::probe`]
+    pub fn probing(&self) -> bool {
+        self.probing.get() > 0
+    }
+
     /// Whether `f` stages a use of an operator where it runs, with what it staged forgotten,
     /// so a caller can choose how to stage an expression before staging it in earnest
     pub fn probe<T>(&self, f: impl FnOnce() -> T) -> (T, bool) {
         let snap = self.snap();
+        let depth = self.probing.get();
+        self.probing.set(depth + 1);
         let r = f();
+        self.probing.set(depth);
         let used = self.uses.get() != snap.uses;
         self.restore(&snap);
         (r, used)
@@ -296,6 +319,7 @@ pub struct RuntimeSnap {
     regs: BTreeMap<i64, i64>,
     calls: Vec<String>,
     writes: bool,
+    prints: bool,
     fx: u64,
     reads: u64,
     sets: u64,
@@ -323,10 +347,14 @@ pub fn names(ops: &[RtOp]) -> String {
 /// What a model that runs TLC's runtime operators needs from the checker
 #[derive(Clone, Debug, Default)]
 pub struct RtModel {
-    /// What Init and the CONSTRAINT on its states printed and set, in order
-    pub start: Vec<Start>,
+    /// What Init and the CONSTRAINT on its states printed and set, in order, each with how
+    /// many initial states Init generated before it, whose checks TLC runs first
+    pub start: Vec<(u32, Start)>,
     /// The search must run on one worker, as registers written as it runs are shared
     pub one_worker: bool,
+    /// The model prints with Print or PrintT as it searches, so one worker checks in TLC's
+    /// order; Init's prints alone are `start`'s
+    pub prints: bool,
     /// The operators the model runs
     pub ops: Vec<RtOp>,
     /// The residual CONSTRAINT, when it or an invariant runs an operator here, staged on the
@@ -412,13 +440,23 @@ impl<'a> Gen<'a> {
             }
             ("PrintT", [x]) => Some((|| {
                 let x = self.ev(cx, env, x)?;
+                let x_orig = std::mem::take(&mut cx.fn_origins);
+                self.record_print_norm(cx, &x, &x_orig)?;
                 self.print(cx, "PrintT", &[x])?;
                 Ok(V::C(CV::Bool(true)))
             })()),
             ("Print", [o, x]) => Some((|| {
                 let o = self.ev(cx, env, o)?;
+                let o_orig = std::mem::take(&mut cx.fn_origins);
                 let x = self.ev(cx, env, x)?;
+                let x_orig = std::mem::take(&mut cx.fn_origins);
+                let x_lazy = cx.lazy_dom.take();
+                // TLC evaluates both arguments before `Print` formats the first, so the
+                // second sees a function the first holds as it was
+                self.record_print_norm(cx, &o, &o_orig)?;
                 self.print(cx, "Print", &[o, x.clone()])?;
+                cx.fn_origins = x_orig;
+                cx.lazy_dom = x_lazy;
                 Ok(x)
             })()),
             _ => None,
@@ -605,6 +643,9 @@ impl<'a> Gen<'a> {
             }
             return Ok(());
         }
+        // a print the search runs, whose place among the successors' checks is TLC's only
+        // while one worker checks each as Next generates it
+        self.rt.prints.set(true);
         let Some(on) = self.effect_guard(cx)? else {
             return Ok(());
         };
@@ -788,7 +829,7 @@ impl<'a> Gen<'a> {
                 self.print_fun(cx, o, on, &kv)?;
             }
             V::Fun(kv) => self.print_fun(cx, o, on, kv)?,
-            V::Seq(t, c) => {
+            V::Seq(t, c, _) => {
                 let Ty::Seq { cap: Some(cap), .. } = &**t else {
                     return Err(format!("printing a sequence of type {t:?}"));
                 };
@@ -832,7 +873,11 @@ impl<'a> Gen<'a> {
                     }
                     let kv: Vec<(CV, V)> = fields
                         .iter()
-                        .filter(|(n, _)| CV::Str(n.clone()).member(shape).unwrap_or(false))
+                        .filter(|(n, _)| {
+                            CV::Str(n.clone())
+                                .member(shape, &TlcOrder::default())
+                                .unwrap_or(false)
+                        })
                         .map(|(n, x)| (CV::Str(n.clone()), x.clone()))
                         .collect();
                     self.print_fun(cx, o, &g, &kv)?;

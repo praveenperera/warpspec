@@ -10,7 +10,7 @@
 //! view-colliding step whose concrete target cannot continue replay, or multiple incomparable
 //! fair accepting components make TLC's counterexample depend on its fingerprint order, or
 //! some shortest stem into the selected component, which TLC may replay in place of the
-//! check's own, cannot be replayed concretely; it never substitutes an alternate stem. Only the rustc runner checks a VIEW; the JIT refuses it
+//! check's own, cannot be replayed concretely; it never substitutes an alternate stem. Only the rustc runner checks liveness under a VIEW; the JIT refuses it
 
 use serde_json::Value;
 
