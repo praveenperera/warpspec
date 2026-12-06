@@ -6730,6 +6730,35 @@
         {
           "path": "specs/regress/InternEnabledBad.cfg",
           "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/InternEnabledUnassigned.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/InternEnabledUnassignedPlain.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/EnabledUnassigned.tla",
+      "models": [
+        {
+          "path": "specs/regress/EnabledUnassignedPlain.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/EnabledUnassignedDom.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/EnabledUnassignedLoop.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/EnabledUnassignedCase.cfg",
+          "result": "evaluation error"
         }
       ]
     }

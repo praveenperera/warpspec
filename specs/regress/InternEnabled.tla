@@ -50,6 +50,13 @@ MergeSpec == Init /\ [][MergeNext]_vars /\ WF_vars(MergeNext)
 MergeStrong == Init /\ [][MergeNext]_vars /\ SF_vars(MergeNext)
 \* Next only stutters, so no step evaluates Bad, which only ENABLED searches
 BadSpec == Init /\ [][\E m \in msgs : Idle(m)]_vars /\ WF_vars(\E m \in msgs : Bad(m))
+\* leave y, which vars holds, unassigned: TLC compares v once a member's branch has assigned, so
+\* its search fails at the first member, "does not specify the primed value of the variable y",
+\* with Len(m)'s check or without one
+Lazy(m) == x' = (IF Len(m) = 2 THEN 1 - x ELSE x) /\ UNCHANGED q
+LazyPlain(m) == x' = 1 - x /\ UNCHANGED q
+LazySpec == Init /\ [][PickNext]_vars /\ WF_vars(\E m \in msgs : Lazy(m))
+LazyPlainSpec == Init /\ [][PickNext]_vars /\ WF_vars(\E m \in msgs : LazyPlain(m))
 
 Flips == []<>(x = 1) /\ []<>(x = 0)
 Touched == <>(x = 1)

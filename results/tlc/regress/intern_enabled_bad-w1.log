@@ -1,13 +1,13 @@
 TLC2 Version 2026.12.04.215226 (rev: faafd17)
-Running breadth-first search Model-Checking with fp 64 and seed 9157328346034350787 with 1 worker on 40 cores with 27305MB heap and 64MB offheap memory [pid: 3544909] (Linux 5.4.0-228-generic amd64, Private Build 14.0.2 64bit, MSBDiskFPSet, DiskStateQueue).
+Running breadth-first search Model-Checking with fp 52 and seed 3820491526177330083 with 1 worker on 40 cores with 27305MB heap and 64MB offheap memory [pid: 3614803] (Linux 5.4.0-228-generic amd64, Private Build 14.0.2 64bit, MSBDiskFPSet, DiskStateQueue).
 Parsing file <repo>/specs/regress/InternEnabled.tla
-Parsing file /tmp/tlc-14935612584922028589/Naturals.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
-Parsing file /tmp/tlc-14935612584922028589/Sequences.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
-Parsing file /tmp/tlc-14935612584922028589/_TLCTrace.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
-Parsing file /tmp/tlc-14935612584922028589/TLC.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
-Parsing file /tmp/tlc-14935612584922028589/TLCExt.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
-Parsing file /tmp/tlc-14935612584922028589/FiniteSets.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
-Parsing file /tmp/tlc-14935612584922028589/Integers.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /tmp/tlc-14201563019100274211/Naturals.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-14201563019100274211/Sequences.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-14201563019100274211/_TLCTrace.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-14201563019100274211/TLC.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-14201563019100274211/TLCExt.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file /tmp/tlc-14201563019100274211/FiniteSets.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-14201563019100274211/Integers.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
 Semantic processing of module Naturals
 Semantic processing of module Sequences
 Semantic processing of module FiniteSets
@@ -19,10 +19,10 @@ Semantic processing of module InternEnabled
 Linting of module TLCExt
 Linting of module _TLCTrace
 Linting of module InternEnabled
-Starting... (2026-12-05 09:32:53)
+Starting... (2026-12-05 09:44:27)
 Implied-temporal checking--satisfiability problem has 1 branches.
 Computing initial states...
-Finished computing initial states: 1 distinct state generated at 2026-12-05 09:32:54.
+Finished computing initial states: 1 distinct state generated at 2026-12-05 09:44:29.
 Error: The error occurred when TLC was evaluating the nested
 expressions at the following positions:
 0. Line 52, column 64 to line 52, column 85 in InternEnabled
@@ -49,4 +49,4 @@ State 1: <Initial predicate>
 3 states generated, 1 distinct states found, 0 states left on queue.
 The depth of the complete state graph search is 1.
 The average outdegree of the complete state graph is 0 (minimum is 0, the maximum 0 and the 95th percentile is 0).
-Finished in 00s at (2026-12-05 09:32:54)
+Finished in 04s at (2026-12-05 09:44:29)

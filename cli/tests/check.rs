@@ -10731,6 +10731,56 @@ fn cpu_backends_agree_on_liveness() {
         // ENABLED <<A>>_v over an interned set reaches an error past a stuttering member on the
         // initial state, where TLC exits 255
         (r, "InternEnabled", "InternEnabledBad", &[], "error", 255),
+        // ENABLED <<A>>_v of an A that leaves a variable of v unassigned is TLC's error, on the
+        // initial state where TLC exits 255, and at x = 1 for the CASE with no arm there
+        (
+            r,
+            "EnabledUnassigned",
+            "EnabledUnassignedPlain",
+            &[],
+            "error",
+            255,
+        ),
+        (
+            r,
+            "EnabledUnassigned",
+            "EnabledUnassignedDom",
+            &[],
+            "error",
+            255,
+        ),
+        (
+            r,
+            "EnabledUnassigned",
+            "EnabledUnassignedLoop",
+            &[],
+            "error",
+            255,
+        ),
+        (
+            r,
+            "EnabledUnassigned",
+            "EnabledUnassignedCase",
+            &[],
+            "error",
+            76,
+        ),
+        (
+            r,
+            "InternEnabled",
+            "InternEnabledUnassigned",
+            &[],
+            "error",
+            255,
+        ),
+        (
+            r,
+            "InternEnabled",
+            "InternEnabledUnassignedPlain",
+            &[],
+            "error",
+            255,
+        ),
         (t, "MiniLock", "MiniLock", &[], "ok", 0),
         (t, "MiniLock", "MiniLockWeak", &[], "violation", 13),
         (t, "MiniLock", "MiniLockWeak", &["--skip-liveness"], "ok", 0),
