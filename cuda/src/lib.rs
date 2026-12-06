@@ -41,6 +41,12 @@ macro_rules! unroll_full {
 #[allow(dead_code)]
 mod cset;
 
+// the codec the spill tier packs its frontier chunks with, shared with host/
+#[rustfmt::skip]
+#[path = "../../model/packed.rs"]
+#[allow(dead_code)]
+mod packed;
+
 pub use compile::{
     CompileError, Compiler, Kernels, compile, compile_direct, compile_direct_program,
     compile_program,

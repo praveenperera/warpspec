@@ -10,8 +10,10 @@
 //! Encoding and decoding take a few bit operations a word, far below the cost of expanding a
 //! state, and the states come back bit for bit as they went in.
 //!
-//! The plain CPU search keeps its levels this way. The file is shared by path, as
-//! model/cset.rs is, and uses nothing outside std.
+//! The plain CPU search keeps its levels this way, as `Level`s of blocks, and the spill tier
+//! (model/spill.rs) its frontier chunks, each one buffer of blocks (`Packer::into_bytes`) in
+//! host memory or in a file. The file is shared by path, as model/cset.rs is, and uses nothing
+//! outside std.
 
 use std::sync::Mutex;
 
@@ -32,34 +34,59 @@ impl Block {
 
     /// Calls `f` with each state's words in order; `buf` holds one state of `w` words
     #[inline]
-    pub fn each(&self, w: usize, buf: &mut [u64], mut f: impl FnMut(&[u64])) {
-        debug_assert_eq!(buf.len(), w);
-        buf.fill(0);
-        let mut at = 0usize;
-        let d = &self.data[..];
-        for _ in 0..self.n {
-            for g in 0..w.div_ceil(64) {
-                let mut hdr = u64::from_le_bytes(d[at..at + 8].try_into().unwrap());
-                at += 8;
-                while hdr != 0 {
-                    let i = g * 64 + hdr.trailing_zeros() as usize;
-                    hdr &= hdr - 1;
-                    let m = d[at];
+    pub fn each(&self, w: usize, buf: &mut [u64], f: impl FnMut(&[u64])) {
+        let at = decode(&self.data, self.n, w, buf, f);
+        debug_assert_eq!(at, self.data.len());
+    }
+}
+
+/// Calls `f` with each of the `n` states `d` packs, `w` words each, in order, `buf` holding one
+/// state; the bytes of `d` they took
+#[inline]
+fn decode(d: &[u8], n: u32, w: usize, buf: &mut [u64], mut f: impl FnMut(&[u64])) -> usize {
+    debug_assert_eq!(buf.len(), w);
+    buf.fill(0);
+    let mut at = 0usize;
+    for _ in 0..n {
+        for g in 0..w.div_ceil(64) {
+            let mut hdr = u64::from_le_bytes(d[at..at + 8].try_into().unwrap());
+            at += 8;
+            while hdr != 0 {
+                let i = g * 64 + hdr.trailing_zeros() as usize;
+                hdr &= hdr - 1;
+                let m = d[at];
+                at += 1;
+                let mut x = 0u64;
+                let mut bm = m;
+                while bm != 0 {
+                    let b = bm.trailing_zeros();
+                    bm &= bm - 1;
+                    x |= (d[at] as u64) << (8 * b);
                     at += 1;
-                    let mut x = 0u64;
-                    let mut bm = m;
-                    while bm != 0 {
-                        let b = bm.trailing_zeros();
-                        bm &= bm - 1;
-                        x |= (d[at] as u64) << (8 * b);
-                        at += 1;
-                    }
-                    buf[i] ^= x;
                 }
+                buf[i] ^= x;
             }
-            f(buf);
         }
-        debug_assert_eq!(at, d.len());
+        f(buf);
+    }
+    at
+}
+
+/// Bytes a block's header takes in a buffer of blocks (`Packer::into_bytes`): its state count
+/// and its length in bytes, each a little-endian u32
+pub(crate) const HEADER: usize = 8;
+
+/// Calls `f` with each state of a buffer of blocks `Packer::into_bytes` made, `w` words each,
+/// in order, `buf` holding one state
+pub(crate) fn each_in(bytes: &[u8], w: usize, buf: &mut [u64], mut f: impl FnMut(&[u64])) {
+    let mut at = 0;
+    while at < bytes.len() {
+        let n = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let len = u32::from_le_bytes(bytes[at + 4..at + HEADER].try_into().unwrap()) as usize;
+        at += HEADER;
+        let used = decode(&bytes[at..at + len], n, w, buf, &mut f);
+        debug_assert_eq!(used, len);
+        at += len;
     }
 }
 
@@ -137,6 +164,27 @@ impl Packer {
     pub fn finish(mut self) -> (Vec<Block>, u64) {
         self.seal();
         (self.blocks, self.bytes)
+    }
+
+    /// Calls `f` with each state packed so far, in order, `buf` holding one state
+    pub fn each(&self, buf: &mut [u64], mut f: impl FnMut(&[u64])) {
+        for b in &self.blocks {
+            b.each(self.w, buf, &mut f);
+        }
+        decode(&self.scratch, self.n, self.w, buf, f);
+    }
+
+    /// Every state packed, as one buffer of blocks that `each_in` reads: each block's header
+    /// (`HEADER`) and then its bytes. Each block is freed once copied in
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        self.seal();
+        let mut out = Vec::with_capacity(self.bytes as usize + HEADER * self.blocks.len());
+        for b in self.blocks {
+            out.extend_from_slice(&b.n.to_le_bytes());
+            out.extend_from_slice(&(b.data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&b.data);
+        }
+        out
     }
 }
 
@@ -261,5 +309,32 @@ mod tests {
             b.each(w, &mut buf, |s| got.push(s.to_vec()));
         }
         assert_eq!(got, states[100..]);
+    }
+
+    #[test]
+    fn a_buffer_of_blocks_and_a_packer_so_far_give_back_their_states() {
+        for &w in &[1usize, 3, 64, 65] {
+            let states: Vec<Vec<u64>> = (0..(2 * BLOCK + 5) as u64).map(|i| (0..w as u64).map(|j| (i / 3) ^ (j << 40) ^ (i * j)).collect()).collect();
+            let mut p = Packer::new(w);
+            let mut buf = vec![0u64; w];
+            for (k, s) in states.iter().enumerate() {
+                p.push(s);
+                if k % 700 == 0 {
+                    // what has been packed so far, the block being built included
+                    let mut got = Vec::new();
+                    p.each(&mut buf, |x| got.push(x.to_vec()));
+                    assert_eq!(got, states[..=k]);
+                }
+            }
+
+            let bytes = p.into_bytes();
+            let mut got = Vec::new();
+            each_in(&bytes, w, &mut buf, |x| got.push(x.to_vec()));
+            assert_eq!(got, states);
+        }
+
+        let mut got = 0;
+        each_in(&Packer::new(4).into_bytes(), 4, &mut [0; 4], |_| got += 1);
+        assert_eq!(got, 0);
     }
 }

@@ -31,6 +31,7 @@ pub const CRATES_IO_LIMIT: u64 = 10 << 20;
 pub const KNOWN_BLOCKERS: &[(&str, &str, &str)] = &[
     ("warpspec-cuda", "src/lib.rs", "../../host/src/memory.rs"),
     ("warpspec-cuda", "src/lib.rs", "../../model/cset.rs"),
+    ("warpspec-cuda", "src/lib.rs", "../../model/packed.rs"),
     ("warpspec-cuda", "src/spill.rs", "../../model/spill.rs"),
     ("warpspec-metal", "src/lib.rs", "../../model/cset.rs"),
     ("warpspec-metal", "src/lib.rs", "../../host/src/memory.rs"),
