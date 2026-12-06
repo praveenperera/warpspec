@@ -878,3 +878,185 @@ fn a_raising_liveness_atom_stops_with_tlcs_error_and_trace() {
         }
     }
 }
+
+/// One TLC-confirmed run of a shared-predicate spec
+#[derive(Clone, Copy)]
+struct SharedCase {
+    name: &'static str,
+    text: &'static str,
+    /// The cfg's PROPERTIES
+    props: &'static str,
+    exit: i32,
+    /// TLC's (generated, distinct, queue)
+    totals: [u64; 3],
+    /// x in each state of TLC's trace
+    trace: &'static [i64],
+    /// The property whose copy of the predicate TLC's error points at
+    owner: &'static str,
+}
+
+/// Two PROPERTIES share the state predicate `Q`, whose evaluation fails on the state named;
+/// the first property's `<>P` holds on the initial state, so its tableau never evaluates its
+/// copy of `Q`
+const SHARED: &str = r#"---- MODULE SharedError ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+P == x = 0
+Q == 1 \div x = 0
+R == Assert(x # 0, "bad")
+First == <>P \/ <>Q
+Second == []<>Q
+Combined == First /\ Second
+Eventually == <>Q
+Leads == P ~> Q
+Asserted == <>P \/ <>R
+AlwaysAsserted == []<>R
+====
+"#;
+
+/// `Q` fails only on the successor x = 1, which `P ~> Q`'s tableau reaches first
+const SHARED_SUCCESSOR: &str = r"---- MODULE PropOrder5 ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+P == x = 2
+Q == 1 \div (1 - x) = 0
+Prop == []<>Q
+PropB == P ~> Q
+====
+";
+
+/// A state predicate two liveness atoms share carries its evaluation's checks into each atom
+/// that reads it, so a tableau that skips the first copy still stops at the second with TLC's
+/// error, never passing on the value a failed check leaves. TLC 2.19's exit, (generated,
+/// distinct, queue) and trace with one worker, in memory and spilled, where warpspec once
+/// passed (exit 0) or, for `PropOrder5`, stopped a state late (3 generated, trace 0, 1)
+#[test]
+fn a_shared_predicate_keeps_its_checks_in_every_atom() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let cases = [
+        SharedCase {
+            name: "SharedError",
+            text: SHARED,
+            props: "First Second",
+            exit: 255,
+            totals: [2, 1, 0],
+            trace: &[0],
+            owner: "Second",
+        },
+        SharedCase {
+            name: "SharedError",
+            text: SHARED,
+            props: "Combined",
+            exit: 255,
+            totals: [2, 1, 0],
+            trace: &[0],
+            owner: "Combined",
+        },
+        SharedCase {
+            name: "SharedError",
+            text: SHARED,
+            props: "First Eventually",
+            exit: 255,
+            totals: [1, 1, 1],
+            trace: &[],
+            owner: "Eventually",
+        },
+        SharedCase {
+            name: "SharedError",
+            text: SHARED,
+            props: "First Leads",
+            exit: 255,
+            totals: [1, 1, 1],
+            trace: &[],
+            owner: "Leads",
+        },
+        SharedCase {
+            name: "SharedError",
+            text: SHARED,
+            props: "Asserted AlwaysAsserted",
+            exit: 14,
+            totals: [2, 1, 0],
+            trace: &[0],
+            owner: "AlwaysAsserted",
+        },
+        SharedCase {
+            name: "PropOrder5",
+            text: SHARED_SUCCESSOR,
+            props: "Prop PropB",
+            exit: 255,
+            totals: [2, 2, 1],
+            trace: &[0],
+            owner: "PropB",
+        },
+        SharedCase {
+            name: "PropOrder5",
+            text: SHARED_SUCCESSOR,
+            props: "PropB Prop",
+            exit: 255,
+            totals: [2, 2, 1],
+            trace: &[0],
+            owner: "PropB",
+        },
+    ];
+    for b in BACKENDS {
+        for SharedCase {
+            name,
+            text,
+            props,
+            exit,
+            totals,
+            trace,
+            owner,
+        } in cases
+        {
+            let cfg = format!("INIT Init\nNEXT Next\nPROPERTIES {props}\n");
+            let (spec, conf) = write_spec(dir.path(), name, text, &cfg);
+            for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+                let _ = std::fs::remove_dir_all(spill);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&conf),
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{name} {props} {b} {extra:?}: {v}");
+                assert_eq!(out.status.code(), Some(exit), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert!(v["violation"].is_null(), "{at}");
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains(&format!("{owner}: state predicate"))),
+                    "{at}"
+                );
+                let s = &v["runner"]["stopped_bfs"];
+                let got = ["generated", "distinct", "queue"]
+                    .map(|k| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {at}")));
+                assert_eq!(got, totals, "{at}");
+                let xs: Vec<i64> = v["trace"]
+                    .as_array()
+                    .map(|t| {
+                        t.iter()
+                            .map(|st| st["vars"]["x"].as_i64().unwrap())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                assert_eq!(xs, trace, "{at}");
+            }
+        }
+    }
+}

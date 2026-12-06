@@ -865,6 +865,9 @@ pub struct Cx {
     /// Checks before this index are not merged into, so a check raised for one invariant
     /// stays apart from the invariants before it
     pub check_floor: usize,
+    /// The consumer the checks being raised belong to, which a memoized value staged for
+    /// another owner raises again
+    pub check_owner: CheckOwner,
     /// While set, checks are appended unmerged, so truncating `checks` undoes them
     pub no_merge: bool,
     /// How many checks were raised through `check`, and how many were pushed past it
@@ -1280,12 +1283,27 @@ pub struct Log {
     count: usize,
 }
 
+/// Who runs the checks a staging raises. Consumers that run in a fixed order, as the
+/// invariants do, share `Ordered`: a later one reusing an earlier one's value runs after its
+/// checks passed. A liveness state atom is evaluated only where its tableau node reaches it,
+/// so it is `Atom(k)` and runs the checks of every value it reads itself
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CheckOwner {
+    /// Invariants, actions and every other consumer whose checks run in staging order
+    #[default]
+    Ordered,
+    /// The liveness state atom of this index, which runs its checks on its own
+    Atom(usize),
+}
+
 /// A staged value with what staging it did that a reuse must repeat
 #[derive(Clone, Debug)]
 pub struct Memo {
     v: V,
     /// the checks staging it raised
     checks: Vec<Logged>,
+    /// the owner whose checks those were, so a reuse by another owner raises them again
+    owner: CheckOwner,
     /// the conds staging it was under, which guard those checks on the branch already
     conds: Vec<String>,
     /// whether staging it read a state variable
@@ -13529,9 +13547,10 @@ impl<'a> Gen<'a> {
                 self.mark_guarded();
             }
             // the checks staging raised must hold under this use's guards, as staging again
-            // would make them; under the same guards or more they hold already, but a
-            // staging in progress must still log them for its own later uses
-            let held = cx.conds.starts_with(&m.conds);
+            // would make them; under the same guards or more they hold already for the same
+            // owner, but a staging in progress must still log them for its own later uses.
+            // Another owner may run where the staging's owner did not, so it raises them
+            let held = cx.conds.starts_with(&m.conds) && m.owner == cx.check_owner;
             for (inner, c, k) in m.checks {
                 let n = cx.conds.len();
                 cx.conds.extend(inner);
@@ -13583,6 +13602,7 @@ impl<'a> Gen<'a> {
                 Memo {
                     v: v.clone(),
                     checks,
+                    owner: cx.check_owner,
                     conds: cx.conds.clone(),
                     read_state,
                     used_prime,

@@ -2481,9 +2481,12 @@ impl<'a> Live<'a> {
         }
         let mut state = Vec::new();
         let enabled_before = g.enabled_staged.get();
-        for at in &self.state {
+        for (k, at) in self.state.iter().enumerate() {
             let first = cx.checks.len();
             cx.check_floor = first;
+            // the emitter evaluates an atom only where its tableau node reaches it, so it
+            // carries the checks of every value it reads, even one an earlier atom staged
+            cx.check_owner = crate::stage::CheckOwner::Atom(k);
             let lowered = match at.kind {
                 AtomKind::Pred => match g.ev(&mut cx, &at.env, at.ast) {
                     Ok(v) => {
