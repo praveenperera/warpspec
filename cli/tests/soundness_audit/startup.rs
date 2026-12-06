@@ -376,23 +376,34 @@ fn a_substitution_of_an_overridden_definition_is_refused() {
 }
 
 /// TLC checks the cfg's INVARIANT, POSTCONDITION and the like by the definition's written
-/// body, past a module-scoped override of it: `Inv <-[M] Other` leaves `Inv` failing (exit
-/// 12), `PC <-[M] R` leaves the POSTCONDITION false (exit 10), and `K <-[Helper] Step` leaves
-/// `INVARIANT K` a constant whose value TLC fails on (exit 75). The generator refuses each
-/// (exit 1)
+/// TLC checks a cfg-named invariant or postcondition by its own written body, past a
+/// module-scoped override of it: `Inv <-[M] Other` keeps `Inv`'s written body and fails on
+/// the initial state (exit 12), `K <-[Helper] Step` keeps `K == 0` and stops evaluating
+/// invariant `K` on the initial state (exit 75), and `PC <-[M] R` is still refused (exit 1,
+/// since POSTCONDITION does not keep a separate written body)
 #[test]
 fn a_cfg_name_with_a_scoped_override_is_refused() {
     let tla = "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nOther == TRUE\nInv == x = 1\nPC == TLCGet(\"distinct\") = 2\nR == TRUE\n====\n";
-    for cfg in [
-        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT Inv <-[M] Other\n",
-        "INIT Init\nNEXT Next\nPOSTCONDITION PC\nCONSTANT PC <-[M] R\n",
-    ] {
-        assert_stops(tla, cfg, &[], 1);
+    let cfg_inv = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT Inv <-[M] Other\n";
+    for b in BACKENDS {
+        for (at, (code, v)) in check_modes(tla, cfg_inv, &[], b) {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+            assert_eq!(xs(&v), [0], "{at}: {v}");
+        }
     }
+    let cfg_pc = "INIT Init\nNEXT Next\nPOSTCONDITION PC\nCONSTANT PC <-[M] R\n";
+    assert_stops(tla, cfg_pc, &[], 1);
     let helper = "---- MODULE Helper ----\nK == 0\n====\n";
     let tla = "---- MODULE M ----\nEXTENDS Naturals, Helper\nVARIABLE x\nInit == x = 0\nNext == x' = x\nStep == x' = x\n====\n";
     let cfg = "INIT Init\nNEXT Next\nINVARIANT K\nCONSTANT K <-[Helper] Step\n";
-    assert_stops(tla, cfg, &[("Helper", helper)], 1);
+    assert_verdict(
+        "scoped override on non-boolean constant invariant",
+        tla,
+        cfg,
+        &[("Helper", helper)],
+        Verdict::ErrorTrace(75, "x", &["0"]),
+    );
 }
 
 /// TLC refuses each of these as it reads the cfg (exit 151): an INVARIANT substituted by a

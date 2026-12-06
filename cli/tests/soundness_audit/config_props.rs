@@ -410,3 +410,61 @@ fn cfg_substituted_property_eval_error_stops_at_runtime() {
         }
     }
 }
+
+/// Module-scoped overrides (`CONSTANT Z = [M]TRUE`) do not replace the written body TLC checks
+/// when the cfg names `Z` as an `INVARIANT`, `PROPERTY` or `CONSTRAINT`: `Z == x = x` passes
+/// (exit 0, 2 distinct, 3 generated) and `Z == x = 1` violates invariant `Z` (exit 12)
+#[test]
+fn scoped_overrides_keep_written_bodies_for_checks() {
+    let tla_ok = "---- MODULE M ----\nEXTENDS Integers, TLC, Sequences\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nZ == x = x\n====\n";
+    for (what, kind) in [
+        ("inv_scoped_same", "INVARIANT Z"),
+        ("prop_scoped_same", "PROPERTY Z"),
+        ("constraint_scoped_same", "CONSTRAINT Z"),
+    ] {
+        let cfg =
+            format!("INIT Init\nNEXT Next\n{kind}\nCONSTANT Z = [M]TRUE\nCHECK_DEADLOCK FALSE\n");
+        assert_verdict(what, tla_ok, &cfg, &[], Verdict::Ok(2, 3));
+    }
+    let tla_bad = "---- MODULE M ----\nEXTENDS Integers, TLC, Sequences\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nZ == x = 1\n====\n";
+    let cfg_bad = "INIT Init\nNEXT Next\nINVARIANT Z\nCONSTANT Z = [M]TRUE\nCHECK_DEADLOCK FALSE\n";
+    assert_verdict(
+        "inv_scoped_false_written",
+        tla_bad,
+        cfg_bad,
+        &[],
+        Verdict::Violated(12, "Z"),
+    );
+}
+
+/// TLC checks each cfg `PROPERTY` in cfg order before checking cfg `CONSTRAINT` names or later
+/// properties: a tautological `\A i \in {}` property exits 77 before an undefined `CONSTRAINT`
+/// or a later parameterized `PROPERTY` exits 151, while an earlier parameterized `PROPERTY`
+/// still exits 151 first
+#[test]
+fn property_tautology_precedes_missing_constraint_and_later_param_property() {
+    let tla = "---- MODULE M ----\nEXTENDS Integers, TLC, Sequences\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nP == \\A i \\in {} : x = i\nQ(a) == x = a\n====\n";
+    assert_verdicts(
+        "order_empty_property_missing_constraint",
+        tla,
+        "INIT Init\nNEXT Next\nPROPERTY P\nCONSTRAINT Missing\nCHECK_DEADLOCK FALSE\n",
+        &[],
+        Verdict::Error(77),
+        Verdict::Error(151),
+    );
+    assert_verdicts(
+        "order_empty_property_before_param_property",
+        tla,
+        "INIT Init\nNEXT Next\nPROPERTY P\nPROPERTY Q\nCHECK_DEADLOCK FALSE\n",
+        &[],
+        Verdict::Error(77),
+        Verdict::Error(151),
+    );
+    assert_verdict(
+        "order_param_property_before_empty_property",
+        tla,
+        "INIT Init\nNEXT Next\nPROPERTY Q\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+        &[],
+        Verdict::Error(151),
+    );
+}

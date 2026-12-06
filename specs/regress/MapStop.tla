@@ -12,7 +12,7 @@ CONSTANTS m, n
 VARIABLE f
 Init == f \in {<<>>, [i \in {0} |-> 4], [i \in {1} |-> 5]}
 Next == UNCHANGED f
-Union == DOMAIN f = {0} => f \in ([{0} -> Nat] \cup Nat)
+Union == LET u == ([{0} -> Nat] \cup Nat) IN DOMAIN f = {0} => f \in u
 ExceptEmpty == DOMAIN f = {} => [f EXCEPT !["a"] = 1] = f
 FieldOrder == LET d == IF DOMAIN f = {0} THEN {"a", "b"} ELSE {"a"}
               IN [i \in d |-> IF i = "a" THEN -1 ELSE [j \in {0} |-> 3]] \notin [a: Nat, b: Nat]

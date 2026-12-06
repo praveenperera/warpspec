@@ -2433,7 +2433,7 @@ impl<'a> Gen<'a> {
     /// of two classes it cannot compare, two of which any sort compares, are its error, while
     /// two functions or sets TLC may not order (`order_stops`), such as a record and a tuple,
     /// stop the run, as a sort need not compare that pair, nor in a known direction
-    fn check_sortable(&self, cx: &mut Cx, keys: &Univ, ws: &[(String, u64)]) -> R<()> {
+    pub(super) fn check_sortable(&self, cx: &mut Cx, keys: &Univ, ws: &[(String, u64)]) -> R<()> {
         let (sure, unsure) = self.unsortable(cx, keys, ws)?;
         self.raise_sure(cx, (sure, unsure))
     }

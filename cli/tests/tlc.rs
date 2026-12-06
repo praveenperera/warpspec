@@ -1773,6 +1773,23 @@ const CASES: &[Case] = &[
         ],
         75,
     ),
+    // cfg-named invariants keep their written bodies past module-scoped overrides
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/cfg_name_written_body/M",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/cfg_name_scoped_level/M",
+        ],
+        75,
+    ),
 ];
 
 /// Cases under `-continue`, where TLC searches past a violated invariant only, so its exit
@@ -2000,9 +2017,8 @@ fn exit_as_tlc_does(cases: &[Case]) {
 
 /// Specs TLC stops on, or checks, in a way warpspec cannot reproduce, which it refuses as
 /// unsupported rather than check: a call the cfg's substitution makes endless, `AssertError`, whose Java catches the error of
-/// its argument, a `TLCGet` key warpspec does not compute before checking, and a definition TLC
-/// reads as written past the cfg's module-scoped override of it, or a `<-` whose right side
-/// is overridden too (TLC exits 12, or 75 for `cfg_name_scoped_level`)
+/// its argument, a `TLCGet` key warpspec does not compute before checking, and a `<-` whose right side
+/// is overridden too
 #[test]
 fn refuses_errors_it_cannot_reproduce() {
     for (cfg, spec, want) in [
@@ -2014,8 +2030,6 @@ fn refuses_errors_it_cannot_reproduce() {
         ),
         ("M", "cases/rhs_cfg_value/M", "also overrides"),
         ("M", "cases/rhs_scoped_override/M", "also overrides"),
-        ("M", "cases/cfg_name_written_body/M", "by its written body"),
-        ("M", "cases/cfg_name_scoped_level/M", "by its written body"),
         (
             "TLCGetUndefinedRevision",
             "TLCGetUndefined",
@@ -2454,6 +2468,16 @@ fn tool_frames_tableau_errors_as_tlc_does() {
             "tautology_non_bool",
             2215,
             "TLC expected a boolean value, but did not find one. 42",
+        ),
+        (
+            "constant_computed_guard",
+            2215,
+            "TLC expected a boolean value, but did not find one. line 8, col 10 to line 8, col 14 of module M",
+        ),
+        (
+            "constant_numeric_guard",
+            2215,
+            "TLC expected a boolean value, but did not find one. line 8, col 9 to line 8, col 9 of module M",
         ),
         (
             "temporal_angle_plain",

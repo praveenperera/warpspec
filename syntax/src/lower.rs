@@ -49,7 +49,9 @@ use std::rc::Rc;
 use crate::ast;
 use crate::diag::{Diagnostic, Range};
 
-pub use from_ast::{Selections, Step, canonical_name, selection_name, spelling};
+pub use from_ast::{
+    AstStep, Selections, Step, ast_path, canonical_name, expr_range, selection_name, spelling,
+};
 pub use instance::{Expanded, constant_arity, expand, operator_substitute};
 pub use symbols::{resolve_def_symbols, resolve_symbols};
 

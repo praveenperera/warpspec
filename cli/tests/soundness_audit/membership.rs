@@ -332,3 +332,80 @@ fn empty_set_in_subset_of_mixed_set_matches_tlc() {
         assert_verdict(inv, &spec(inv), cfg, &[], Verdict::Refused);
     }
 }
+
+/// Set filters over unsortable listed domains normalize their domain in TLC before filtering,
+/// raising exit 75 at runtime (in subsets and products) and exit 10 in `ASSUME`, while a filter
+/// over a lazy `SUBSET` stays lazy (exit 0)
+#[test]
+fn set_filter_normalization_and_union_membership_match_tlc() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let model = |extra: &str, inv: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLC, Sequences\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\n{extra}\nInv == {inv}\n====\n"
+        )
+    };
+    for (what, extra, inv, want) in [
+        (
+            "lazy_subset_true",
+            "",
+            r"{0} \subseteq {i \in {0, TRUE} : x = x}",
+            Verdict::Error(75),
+        ),
+        (
+            "subset_filter_product_empty",
+            "",
+            r"{} \subseteq ({i \in {0, TRUE} : x = x} \X {})",
+            Verdict::Error(75),
+        ),
+        (
+            "assume_lazy_filter",
+            r"ASSUME {} \in SUBSET {i \in {1, TRUE} : FALSE}",
+            "TRUE",
+            Verdict::Error(10),
+        ),
+        (
+            "filter_over_lazy_subset_stays_lazy",
+            "",
+            r"{} \in {i \in SUBSET {0, TRUE} : x = x}",
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "interval_union_true",
+            "",
+            r"TRUE \in (x..0 \cup {TRUE})",
+            Verdict::Error(75),
+        ),
+        (
+            "interval_union_right_true",
+            "",
+            r"TRUE \in ({TRUE} \cup x..0)",
+            Verdict::Error(75),
+        ),
+        (
+            "interval_union_empty_left",
+            "",
+            r"TRUE \in ((2..1) \cup {TRUE})",
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "interval_union_subset_x0",
+            "",
+            r"{} \in ((x..0) \cup SUBSET {0})",
+            Verdict::Error(75),
+        ),
+        (
+            "interval_union_subset_x1",
+            "",
+            r"x = 0 \/ ({} \in ((x..0) \cup SUBSET {0}))",
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "union_subset_true",
+            "",
+            r"TRUE \in ((SUBSET {0}) \cup {TRUE})",
+            Verdict::Ok(2, 3),
+        ),
+    ] {
+        assert_verdict(what, &model(extra, inv), cfg, &[], want);
+    }
+}

@@ -24,8 +24,8 @@ use warpspec_syntax::lower::Ast;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TableauError {
     /// A constant part that is no Boolean (`EC.TLC_EXPECTED_VALUE`), with the expression as
-    /// SANY prints it: a numeral's image, else TLC's value for it, as the generator keeps no
-    /// source location of an expression, which SANY prints for any other
+    /// SANY prints it: a numeral's image, else its source location (`line a, col b to line c,
+    /// col d of module M`), falling back to TLC's value where no source span is known
     NotBoolean(String),
     /// `<><<A>>_v` under no `[]` (`EC.TLC_LIVE_WRONG_FORMULA_FORMAT`)
     ActionForm,
@@ -47,10 +47,10 @@ impl TableauError {
     pub const DIVISION_BY_ZERO: &str = "The second argument of \\div is 0.";
 
     /// The error of a constant part that is the value `v`, no Boolean, written as `a`
-    fn not_boolean(a: &Ast, v: &CV) -> Self {
+    fn not_boolean(g: &Gen<'_>, a: &Ast, v: &CV) -> Self {
         Self::NotBoolean(match a {
             Ast::Num(n) => n.to_string(),
-            _ => v.to_string(),
+            _ => g.expr_loc(a).unwrap_or_else(|| v.to_string()),
         })
     }
 }
@@ -1298,7 +1298,7 @@ impl<'a> Live<'a> {
         match r {
             Ok(V::C(CV::Bool(b))) => Ok(Some(b)),
             // TLC builds a guard that is no Boolean as an atom, and stops on it there
-            Ok(V::C(v)) => Err(TableauError::not_boolean(c, &v)),
+            Ok(V::C(v)) => Err(TableauError::not_boolean(g, c, &v)),
             Err(m) if m.starts_with(EVAL_ERROR) => Err(m.into()),
             _ => Ok(None),
         }
@@ -1322,7 +1322,7 @@ impl<'a> Live<'a> {
         }
         match r {
             Ok(V::C(CV::Bool(b))) => Ok((Some(b), Level::State)),
-            Ok(V::C(v)) => Err(TableauError::not_boolean(a, &v)),
+            Ok(V::C(v)) => Err(TableauError::not_boolean(g, a, &v)),
             Err(m) if m.starts_with(EVAL_ERROR) => Err(m.into()),
             _ => Ok((None, level)),
         }

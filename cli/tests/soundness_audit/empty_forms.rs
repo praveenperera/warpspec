@@ -112,3 +112,51 @@ fn a_form_stored_alone_is_read_back() {
         Verdict::Error(75),
     );
 }
+
+/// Domain provenance for empty functions from `Permutations({})`, tuple-binder function
+/// constructors, empty-domain function sets, and `<<>> @@ <<>>` (each confirmed against TLC):
+/// `Permutations({})`, `[i, j \in 2..1 |-> i]`, `[{} -> {0}]`, and `<<>> @@ <<>>` build listed
+/// `FcnRcdValue`s (exit 0, 2 distinct, 3 generated), whereas `[<<i, j>> \in (2..1) |-> i]` and
+/// `[2..1 -> {0}]` keep an `IntervalValue` domain so `toRcd()` stops with exit 75
+#[test]
+fn empty_function_domain_provenance_matches_tlc() {
+    let model = |expr: &str| {
+        spec(&format!(
+            "VARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nInv == [i \\in {expr} |-> x] \\notin [a: {{0}}]"
+        ))
+    };
+    for (what, expr, want) in [
+        (
+            "forms_domain_of_permutations",
+            "DOMAIN (CHOOSE f \\in Permutations({}): TRUE)",
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "forms_domain_of_function_tuple_bound",
+            "DOMAIN [<<i, j>> \\in (2..1) |-> i]",
+            Verdict::Error(75),
+        ),
+        (
+            "forms_domain_of_function_multi_bound",
+            "DOMAIN [i, j \\in (2..1) |-> i]",
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "forms_domain_of_empty_funcset_listed",
+            "DOMAIN (CHOOSE f \\in [{} -> {0}]: TRUE)",
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "forms_domain_of_empty_funcset_interval",
+            "DOMAIN (CHOOSE f \\in [2..1 -> {0}]: TRUE)",
+            Verdict::Error(75),
+        ),
+        (
+            "forms_domain_of_empty_atat",
+            "DOMAIN (<<>> @@ <<>>)",
+            Verdict::Ok(2, 3),
+        ),
+    ] {
+        assert_verdict(what, &model(expr), CFG, &[], want);
+    }
+}
