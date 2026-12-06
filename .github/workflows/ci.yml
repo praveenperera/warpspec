@@ -9,11 +9,13 @@
 #            (trace validation and fuzz diff) need java and tla2tools.jar and stay out
 #   host     the host's unit tests and its chaos-sizing suite on Linux: every thread count and
 #            capacity must give the same counts and verdicts
-#   macos    on Apple silicon: the generator's tests, warpspec's unit tests and the CLI suites
-#            that need no corpus (CLI_TESTS below), and the Metal crate's unit tests, then,
-#            when the runner's GPU is one the Metal backend accepts, the Metal crate's smoke
-#            tests and check.rs's Metal module; without one, the tests named for Metal skip
-#   windows  the generator's tests, warpspec's unit tests and the same CLI suites on Windows
+#   macos    on Apple silicon: the generator's tests, the cache-file crate's tests, warpspec's
+#            unit tests and the CLI suites that need no corpus (CLI_TESTS below, the cache
+#            suites included), and the Metal crate's unit tests, then, when the runner's GPU is
+#            one the Metal backend accepts, the Metal crate's smoke tests and check.rs's Metal
+#            module; without one, the tests named for Metal skip
+#   windows  the generator's tests, the cache-file crate's tests (junctions included),
+#            warpspec's unit tests and the same CLI suites on Windows
 #   action   the repository's action.yml installs the released warpspec on Linux, macOS and
 #            Windows and checks the skill's example with it
 #
@@ -45,9 +47,12 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
-  # warpspec's integration suites that read only cli/tests/specs and specs/, not the corpus;
-  # tlc.rs skips its TLC comparisons without tla2tools.jar
-  CLI_TESTS: --test alias --test conform --test dfid --test metamorphic --test progress --test schema --test seq_errors --test tlc --test upgrade
+  # warpspec's integration suites that read only cli/tests/specs and specs/, not the corpus,
+  # the cache suites among them; tlc.rs skips its TLC comparisons without tla2tools.jar
+  CLI_TESTS: --test alias --test cache_doctor --test cache_eviction --test code_cache --test conform --test dfid --test metamorphic --test progress --test schema --test seq_errors --test tlc --test upgrade
+  # the tests named real_rustc compile a runner with cargo from a cold cache, which takes
+  # minutes on the macOS and Windows runners; Linux runs them in its workspace pass
+  SKIP_SLOW: --skip real_rustc
 
 jobs:
   lint:
@@ -122,7 +127,14 @@ jobs:
           ln -s tlapm-src/library tools/tlapm-lib
 
       - name: Workspace tests
-        run: cargo test --locked --workspace
+        env:
+          # keep the shared CLI test cache outside target/ so Swatinem/rust-cache never strips
+          # its markers and bundled modules into empty directories (the runner context is not
+          # available in job-level env)
+          WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
+        run: |
+          rm -rf target/cli-test-cache target/cli-test-cache-build-target
+          cargo test --locked --workspace
 
       # every test file but trace_validate.rs and fuzz_diff.rs, which run TLC (java and
       # tla2tools.jar, which the runner lacks; fuzztla-nightly.yml runs fuzz_diff.rs); a new
@@ -207,16 +219,21 @@ jobs:
           # without a usable GPU, the Metal crate's unit tests and the CLI suites' tests that
           # need a Metal device, each named for it, are skipped; the rest need no device
           SKIP: ${{ steps.metal.outputs.supported != 'true' && '--skip metal' || '' }}
+          WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
         run: |
+          rm -rf target/cli-test-cache target/cli-test-cache-build-target
           cargo test --locked -p tla-gpu-gen
+          cargo test --locked -p warpspec-cachefile
           cargo test --locked -p warpspec --bins
           # shellcheck disable=SC2086 # the list is words
           cargo test --locked -p warpspec-metal --lib -- $SKIP
           # shellcheck disable=SC2086 # the lists are words
-          cargo test --locked -p warpspec $CLI_TESTS -- $SKIP
+          cargo test --locked -p warpspec $CLI_TESTS -- $SKIP $SKIP_SLOW
 
       - name: Metal tests
         if: steps.metal.outputs.supported == 'true'
+        env:
+          WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
         run: |
           cargo test --locked -p warpspec-metal --test golden --test sim -- --test-threads 2
           cargo test --locked -p warpspec-metal --test lowered every_model_lowers_and_compiles
@@ -243,10 +260,14 @@ jobs:
           shared-key: windows
 
       - name: Generator, unit and CLI tests
+        env:
+          WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
         run: |
+          rm -rf target/cli-test-cache target/cli-test-cache-build-target
           cargo test --locked -p tla-gpu-gen
+          cargo test --locked -p warpspec-cachefile
           # shellcheck disable=SC2086 # the list is words
-          cargo test --locked -p warpspec --bins $CLI_TESTS
+          cargo test --locked -p warpspec --bins $CLI_TESTS -- $SKIP_SLOW
 
   # the action as a workflow uses it, from this checkout: it installs the release matching
   # the workspace version (or the latest one before that version is released), and runs it

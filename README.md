@@ -91,7 +91,7 @@ warpspec pcal -wf -termination Spec.tla
 warpspec conform Spec.tla Spec.cfg run.jsonl
 ```
 
-`warpspec cache status`, `clean` and `prune` report and trim the cache of generated models, compiled code and GPU kernels. See [docs/cli.md](docs/cli.md) for all of these.
+`warpspec cache status`, `clean` and `prune` report and trim the cache of generated models, compiled code and GPU kernels (kept to 128 MiB by default via `WARPSPEC_CACHE_MAX`, trimmed when a check that wrote to it finishes; the cargo build directory a rustc check just compiled in, downloaded `nvrtc/` and what releases before 0.3 wrote are never evicted by that check). See [docs/cli.md](docs/cli.md) for all of these.
 
 ## Benchmarks
 
