@@ -152,6 +152,13 @@ pub enum ArgError {
         source: OptionSource,
         option: String,
     },
+    /// An environment variable the JVM reads options from whose value is not UTF-8 text, so
+    /// the system properties its options set cannot be told; `option` is the first option
+    /// holding such bytes, with each replaced by U+FFFD
+    NotUtf8 {
+        source: OptionSource,
+        option: String,
+    },
 }
 
 /// Where the JVM read an option from
@@ -251,6 +258,10 @@ impl fmt::Display for ArgError {
                 f,
                 "{source} holds {option}, which may set or mutate Java system properties warpspec java cannot read; give the options without quotes, argument files, options files or JVM startup agents"
             ),
+            Self::NotUtf8 { source, option } => write!(
+                f,
+                "{source} holds {option}, whose bytes are not UTF-8, so warpspec java cannot read the Java system properties it sets; give the options as UTF-8 text"
+            ),
         }
     }
 }
@@ -307,16 +318,26 @@ fn is_jvm_env_whitespace(c: char) -> bool {
 
 /// Sets the system properties the options of environment variable `var` set, as the JVM
 /// splits them at white space; an option whose properties that split cannot tell (quoting, an
-/// options file, or a startup agent, see [`JvmOption::Unreadable`]) is refused
+/// options file, or a startup agent, see [`JvmOption::Unreadable`]) is refused, as is a value
+/// that is not UTF-8, whose properties the JVM decodes in a charset warpspec does not know
 fn env_properties(
     var: &'static str,
-    env: &dyn Fn(&str) -> Option<String>,
+    env: &dyn Fn(&str) -> Option<OsString>,
     properties: &mut JvmProperties,
 ) -> Result<(), ArgError> {
     let Some(value) = env(var) else {
         return Ok(());
     };
     let source = OptionSource::Env(var);
+    let value = value.into_string().map_err(|raw| {
+        let lossy = raw.to_string_lossy();
+        let option = lossy
+            .split(is_jvm_env_whitespace)
+            .find(|o| o.contains(char::REPLACEMENT_CHARACTER))
+            .unwrap_or(&lossy)
+            .to_string();
+        ArgError::NotUtf8 { source, option }
+    })?;
     for option in value.split(is_jvm_env_whitespace).filter(|s| !s.is_empty()) {
         if option.contains(['"', '\'']) {
             return Err(ArgError::Unreadable {
@@ -339,7 +360,7 @@ fn split(list: &str) -> impl Iterator<Item = PathBuf> + '_ {
 /// `_JAVA_OPTIONS`)
 pub fn parse(
     args: &[OsString],
-    env: &dyn Fn(&str) -> Option<String>,
+    env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<Invocation, ArgError> {
     // like any system property, and like the classpath, the last one given wins
     let mut classpath: Option<String> = None;
@@ -434,7 +455,7 @@ pub fn parse(
 /// `warpspec java`: runs the tool the `java` command line `args` names, exiting with its exit
 /// code, or 1 when there is none to run
 pub fn main(args: &[OsString]) -> ExitCode {
-    match parse(args, &|var| std::env::var(var).ok()) {
+    match parse(args, &|var| std::env::var_os(var)) {
         Ok(Invocation {
             tool: Tool::Tlc,
             path,
@@ -650,7 +671,7 @@ mod tests {
             ]
         );
         // a library the environment gives is the module search path too
-        let env = |var: &str| (var == "JAVA_TOOL_OPTIONS").then(|| library(&["lib"]));
+        let env = |var: &str| (var == "JAVA_TOOL_OPTIONS").then(|| library(&["lib"]).into());
         let inv = super::parse(&args(&["tlc2.TLC", "S"]), &env).expect("the arguments parse");
         assert_eq!(inv.path.library, vec![PathBuf::from("lib")]);
         for option in [
@@ -664,7 +685,7 @@ mod tests {
             "-agentpath:/tmp/libagent.so",
             "-Xrunhprof",
         ] {
-            let env = |var: &str| (var == "_JAVA_OPTIONS").then(|| option.to_string());
+            let env = |var: &str| (var == "_JAVA_OPTIONS").then(|| option.into());
             assert_eq!(
                 super::parse(&args(&["tlc2.TLC", "S"]), &env),
                 Err(ArgError::Unreadable {
@@ -784,6 +805,43 @@ mod tests {
         assert_eq!(inv.properties.get("os.name"), None);
     }
 
+    /// A JVM environment variable holding bytes that are not UTF-8 is refused, naming the
+    /// option that holds them, rather than read as absent, which lost the valid `-D` options
+    /// beside it and turned TLC's passing check into a false violation
+    #[test]
+    fn refuses_jvm_env_options_that_are_not_utf8() {
+        #[cfg(unix)]
+        let raw = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(b"-Dreview.mode=on -Dreview.other=\xff".to_vec())
+        };
+        #[cfg(windows)]
+        let raw = {
+            use std::os::windows::ffi::OsStringExt;
+            let mut wide: Vec<u16> = "-Dreview.mode=on -Dreview.other=".encode_utf16().collect();
+            wide.push(0xd800);
+            OsString::from_wide(&wide)
+        };
+        for var in ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
+            let env = |name: &str| (name == var).then(|| raw.clone());
+            let err = super::parse(&args(&["tlc2.TLC", "S"]), &env).expect_err("refused");
+            assert_eq!(
+                err,
+                ArgError::NotUtf8 {
+                    source: OptionSource::Env(var),
+                    option: "-Dreview.other=\u{fffd}".into(),
+                },
+                "{var}"
+            );
+            assert!(err.to_string().contains("not UTF-8"), "{var}: {err}");
+        }
+        // the valid options alone still set their properties
+        let env =
+            |name: &str| (name == "JAVA_TOOL_OPTIONS").then(|| OsString::from("-Dreview.mode=on"));
+        let inv = super::parse(&args(&["tlc2.TLC", "S"]), &env).expect("the arguments parse");
+        assert_eq!(inv.properties.get("review.mode"), Some("on"));
+    }
+
     /// OpenJDK's `isspace()` splits `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS` and `_JAVA_OPTIONS`
     /// on vertical tab (`\x0b`) and form feed (`\x0c`) in addition to spaces, tabs and newlines
     #[test]
@@ -791,7 +849,7 @@ mod tests {
         for var in ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
             for sep in ['\x0b', '\x0c'] {
                 let raw = format!("-Xmx512m{sep}-Dreview.mode=enabled");
-                let env = |name: &str| (name == var).then(|| raw.clone());
+                let env = |name: &str| (name == var).then(|| raw.clone().into());
                 let inv =
                     super::parse(&args(&["tlc2.TLC", "S"]), &env).expect("the arguments parse");
                 assert_eq!(
@@ -802,7 +860,7 @@ mod tests {
             }
             for unreadable in ["@args.txt", "-XX:VMOptionsFile=o.txt"] {
                 let raw = format!("-Xmx512m\x0b{unreadable}");
-                let env = |name: &str| (name == var).then(|| raw.clone());
+                let env = |name: &str| (name == var).then(|| raw.clone().into());
                 assert_eq!(
                     super::parse(&args(&["tlc2.TLC", "S"]), &env),
                     Err(ArgError::Unreadable {

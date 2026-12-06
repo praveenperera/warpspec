@@ -220,6 +220,12 @@ pub const INCOMPLETE_SITE: u64 = u64::MAX - 3;
 /// table
 pub const COMPOSED_SITE: u64 = u64::MAX - 4;
 
+/// The overflow site a model names for an error TLC raises on a successor it has already
+/// counted as generated: one its CONSTRAINT, an ACTION_CONSTRAINT or fingerprinting it
+/// raises, all of which TLC's worker evaluates after it counts the successor; no entry of the
+/// generator's `site:` table
+pub const GENERATED_SITE: u64 = u64::MAX - 5;
+
 /// The registers a state's expansion starts from, taken before the model's `successors` runs,
 /// which [`overflow_counts`] expands the state again from; none for a model that writes no
 /// register, whose expansion reads the same registers whenever it runs
@@ -233,8 +239,9 @@ impl ExpandFrom {
 }
 
 /// Whether the build that overflowed from `s`, the first in Next's order, is a successor TLC
-/// generates and then rejects, one that leaves a variable unassigned, which counts as
-/// generated where one whose evaluation raised an error does not. It expands `s` again, so a
+/// generates and then rejects, one that leaves a variable unassigned or raises an error in
+/// its CONSTRAINT, an ACTION_CONSTRAINT or fingerprinting, which counts as generated where one
+/// whose evaluation raised an error building it does not. It expands `s` again, so a
 /// sink asks only once the model's `successors` returned, printing nothing, from the
 /// registers `from` the expansion started with: a register the expansion wrote before the
 /// overflow is read again as the expansion read it, so the walk meets the same build. The
@@ -254,7 +261,7 @@ pub(crate) fn overflow_counts<P: Spec>(s: &P::St, from: &ExpandFrom) -> bool {
     if let Some(r) = &after {
         crate::rt::restore(r);
     }
-    matches!(action, Some(OverflowAction::Slot { site: Some(INCOMPLETE_SITE), .. }))
+    matches!(action, Some(OverflowAction::Slot { site: Some(INCOMPLETE_SITE | GENERATED_SITE), .. }))
 }
 
 /// The action of Next that overflowed from a state, as far as the model can name it
@@ -1115,8 +1122,9 @@ impl<P: Spec> GenSink<P::St> for OrderSink<'_, P> {
     }
 
     fn overflow(&mut self) {
-        // TLC never generates the successor whose evaluation raised its error; a value past
-        // the layout's limit is the layout's, which a wider one settles
+        // TLC never generates the successor whose evaluation raised its error building it; a
+        // value past the layout's limit is the layout's, which a wider one settles, and one
+        // TLC counted before it failed is given back once the level stops
         if self.stop.is_none() && std::mem::take(&mut self.building) {
             self.generated -= 1;
             self.uncounted = true;

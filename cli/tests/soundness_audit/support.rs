@@ -297,3 +297,15 @@ pub fn steps_follow_tlc(dir: &Path, cases: &[Step<'_>]) {
         });
     }
 }
+
+/// TLC's (distinct, generated, depth) where a check stopped: the final stats where the report
+/// has them, else the totals where the search stopped (`runner.stopped_bfs`)
+pub fn stopped_counts(v: &Value) -> (u64, u64, u64) {
+    let s = if v["stats"].is_null() {
+        &v["runner"]["stopped_bfs"]
+    } else {
+        &v["stats"]
+    };
+    let n = |k: &str| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {v}"));
+    (n("distinct"), n("generated"), n("depth"))
+}

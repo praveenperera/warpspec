@@ -313,8 +313,10 @@ fn a_non_integer_override_argument_exits_as_tlc_classifies_it() {
 /// model checks, on any state the run can name, and as the exception Java throws, as TLC
 /// 2026.12.01 exits: `OverridePruned` checks `Inv`, which the cfg replaces with `Alt`, whose
 /// Assert fails (14); `PrunedLazy`'s pruned successor holds a `y` TLC cannot print, which
-/// the invariant never reads (14); and `PrunedEmptyKey` reads `TLCGet("-D")`, whose empty
-/// property name throws Java's IllegalArgumentException (75). DFID exits 76 on all of them
+/// the invariant never reads (14); `PrunedEmptyKey` reads `TLCGet("-D")`, whose empty
+/// property name throws Java's IllegalArgumentException (75); and `PrunedGetBool` reads
+/// `TLCGet(TRUE)`, whose argument TLC refuses with its core EvalException (75), not a module's
+/// (255). DFID exits 76 on all of them
 #[test]
 fn pruned_invariant_errors_are_classified_as_tlc_raises_them() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -334,6 +336,12 @@ fn pruned_invariant_errors_are_classified_as_tlc_raises_them() {
         (
             "PrunedEmptyKey",
             "VARIABLE x\nInit == x = 0\nNext == x' = x + 1\nKeep == x < 1\nInv == x = 0 \\/ (TLCGet(\"-D\") = \"\")",
+            "",
+            75,
+        ),
+        (
+            "PrunedGetBool",
+            "VARIABLE x\nInit == x = 0\nNext == x' = x + 1\nKeep == x = 0\nInv == x = 0 \\/ TLCGet(TRUE) = 0",
             "",
             75,
         ),

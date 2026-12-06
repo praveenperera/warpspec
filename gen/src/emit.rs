@@ -131,7 +131,8 @@ fn fault_code(kind: Kind) -> &'static str {
 
 /// The site a failed check `i` of kind `k` in slot `sl` leaves in `t[0]`: an error TLC raises
 /// inside an action composition, a module's included, is its general error, which no other
-/// error of Next is
+/// error of Next is, and one it raises past building the successor is on a successor it
+/// counted
 fn check_site(sl: &crate::Slot, i: usize, k: Kind) -> u64 {
     match k.stopping() {
         Kind::Error | Kind::ModuleError
@@ -139,6 +140,8 @@ fn check_site(sl: &crate::Slot, i: usize, k: Kind) -> u64 {
         {
             crate::stage::COMPOSED_SITE
         }
+        // TLC counts the successor before it checks the ACTION_CONSTRAINTs and fingerprints it
+        k if i >= sl.ac_from => crate::stage::generated_site_of(k),
         k => crate::stage::site_of(k),
     }
 }
@@ -386,7 +389,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         let checks: Vec<_> = c
             .checks
             .iter()
-            .map(|(c, k)| (c.clone(), *k, crate::stage::site_of(k.stopping())))
+            .map(|(c, k)| (c.clone(), *k, crate::stage::generated_site_of(k.stopping())))
             .collect();
         stop(&mut o, &checks);
         if c.holds != "true" {
@@ -1178,7 +1181,7 @@ pub const FAULT_ASSERT: u32 = 3;
         // TLC checks the invariants on a successor the CONSTRAINT prunes too, so what they
         // print is printed; the pruned checks leave out an invariant that runs TLC's
         // operators, which the generator refuses where it may fail
-        writeln!(o, "/// The CONSTRAINT conjuncts not compiled into bounds, evaluated as TLC evaluates them:\n/// 0 when they hold, 1 when they prune the state, 2 + the overflow site of the first check\n/// they raised that fails (0 for an error TLC raises)\n#[inline(always)]\nfn constraint_status(t: &State) -> u64 {{").unwrap();
+        writeln!(o, "/// The CONSTRAINT conjuncts not compiled into bounds, evaluated as TLC evaluates them:\n/// 0 when they hold, 1 when they prune the state, 2 + the overflow site of the first check\n/// they raised that fails (GENERATED_SITE for an error TLC raises)\n#[inline(always)]\nfn constraint_status(t: &State) -> u64 {{").unwrap();
         let mut roots: Vec<&str> = vec![&c.holds];
         roots.extend(c.checks.iter().map(|(c, _)| c.as_str()));
         roots.extend(c.effects.iter().map(String::as_str));
@@ -1192,7 +1195,7 @@ pub const FAULT_ASSERT: u32 = 3;
         for (ok, k) in c.checks.iter().rev() {
             status = format!(
                 "if !{ok} {{\n        {}\n    }} else {status}",
-                crate::stage::site_of(k.stopping()) + 2
+                crate::stage::generated_site_of(k.stopping()) + 2
             );
         }
         writeln!(o, "    {status}\n}}\n").unwrap();

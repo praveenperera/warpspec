@@ -102,7 +102,7 @@ impl Cause {
             }
             Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { site, .. })) => {
                 Some(match site {
-                    Some(0) => Cause::EvalError,
+                    Some(0 | tla_gpu_host::generated::GENERATED_SITE) => Cause::EvalError,
                     Some(tla_gpu_host::generated::FORK_SITE) => Cause::Fork,
                     Some(tla_gpu_host::generated::TRUNCATED_SITE) => Cause::Site(Site {
                         id: tla_gpu_host::generated::TRUNCATED_SITE,

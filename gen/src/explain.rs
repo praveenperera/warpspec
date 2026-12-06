@@ -8,9 +8,9 @@
 //! instead, so the check (`--tlc-ints`) can report the integer overflow TLC reports, with its
 //! exit code, whichever backend ran the model. Next's branches are tried in the order TLC
 //! evaluates its disjuncts: the first whose guards before its error hold raises it. TLC
-//! computes all of a state's successors before it checks the ACTION_CONSTRAINTs on each, so
-//! those come after every branch. A property `[]P` is checked as TLC checks it, as the
-//! invariant `P`
+//! checks the CONSTRAINT and ACTION_CONSTRAINTs on each successor and fingerprints it as
+//! Next builds it, before the next branch, so those errors come in the same walk. A property
+//! `[]P` is checked as TLC checks it, as the invariant `P`
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -220,9 +220,9 @@ fn always_body(body: &Ast) -> &Ast {
     }
 }
 
-/// The first error Next raises from `state`, at `level`, in the order TLC evaluates its
-/// branches, and then the first the CONSTRAINT, an ACTION_CONSTRAINT or fingerprinting raises
-/// on a successor, in that order
+/// The first error Next raises from `state`, at `level`, walking its branches in the order
+/// TLC evaluates them, each successor's CONSTRAINT, ACTION_CONSTRAINTs and fingerprint checked
+/// before the next branch, as TLC's worker does
 fn next_error<'a>(
     g: &Gen<'a>,
     (next, next_env): crate::act::Scoped<'a>,
@@ -248,8 +248,10 @@ fn next_error<'a>(
         Ok(b) => b,
         Err(m) => return from_err(m),
     };
-    let mut successors = Vec::new();
-    for b in brs {
+    // TLC hands each successor to its worker as Next builds it, which checks the CONSTRAINT,
+    // the ACTION_CONSTRAINTs and fingerprints it before Next builds the next, so a later
+    // branch's error never comes before an earlier successor's
+    for mut b in brs {
         // the guards the branch evaluated before it ended, all constants over a known state
         let mut held = true;
         for c in b.pre.iter().chain(&b.post) {
@@ -279,52 +281,74 @@ fn next_error<'a>(
                 "Next raises an error whose message the staging does not keep".into(),
             );
         }
-        // A's successor in `A \\cdot B` is not explored, so no ACTION_CONSTRAINT applies
-        if !b.ghost {
-            successors.push(b);
+        // A's successor in `A \cdot B` is not explored, so no constraint applies
+        if b.ghost {
+            continue;
         }
-    }
-    for mut b in successors {
-        // the CONSTRAINT reads the successor as a state, so its variables are the successor's
-        let mut cx = Cx {
-            assigns: b.assigns.clone(),
-            primed: true,
-            no_family: true,
-            level: Some(level),
-            when: rt::When::Successor,
-            ..Default::default()
-        };
-        match holds(g, &mut cx, state_constraints, "a CONSTRAINT") {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(found) => return found,
-        }
-        // an ACTION_CONSTRAINT's unprimed variables are the source state's, even after a
-        // composition, and its primed ones the successor's
-        b.over = Some(state.clone());
-        b.memo.clear();
-        b.checks.clear();
-        b.failed = None;
-        match holds(g, &mut b, action_constraints, "an ACTION_CONSTRAINT") {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(found) => return found,
-        }
-        // TLC fingerprints a successor both keep, which evaluates any lazy \cap or \ in it
-        if g.holds_lazy_sets(&b) {
-            match g.materialize_assigned(&mut b) {
-                Err(m) => return from_err(m),
-                Ok(Some(why)) => {
-                    return Found::Error {
-                        message: why,
-                        kind: EvalErrorKind::Core,
-                    };
-                }
-                Ok(None) => {}
-            }
+        if let Some(found) = successor_error(
+            g,
+            &mut b,
+            &state,
+            state_constraints,
+            action_constraints,
+            level,
+        ) {
+            return found;
         }
     }
     Found::Nothing
+}
+
+/// The first error the CONSTRAINT, an ACTION_CONSTRAINT or fingerprinting raises on the
+/// successor branch `b` built from `state`, in that order, or None where none does or a
+/// constraint prunes it first
+fn successor_error<'a>(
+    g: &Gen<'a>,
+    b: &mut Cx,
+    state: &Rc<BTreeMap<String, V>>,
+    state_constraints: &[&'a Ast],
+    action_constraints: &[&'a Ast],
+    level: i64,
+) -> Option<Found> {
+    // the CONSTRAINT reads the successor as a state, so its variables are the successor's
+    let mut cx = Cx {
+        assigns: b.assigns.clone(),
+        primed: true,
+        no_family: true,
+        level: Some(level),
+        when: rt::When::Successor,
+        ..Default::default()
+    };
+    match holds(g, &mut cx, state_constraints, "a CONSTRAINT") {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(found) => return Some(found),
+    }
+    // an ACTION_CONSTRAINT's unprimed variables are the source state's, even after a
+    // composition, and its primed ones the successor's
+    b.over = Some(state.clone());
+    b.memo.clear();
+    b.checks.clear();
+    b.failed = None;
+    match holds(g, b, action_constraints, "an ACTION_CONSTRAINT") {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(found) => return Some(found),
+    }
+    // TLC fingerprints a successor both keep, which evaluates any lazy \cap or \ in it
+    if g.holds_lazy_sets(b) {
+        match g.materialize_assigned(b) {
+            Err(m) => return Some(from_err(m)),
+            Ok(Some(why)) => {
+                return Some(Found::Error {
+                    message: why,
+                    kind: EvalErrorKind::Core,
+                });
+            }
+            Ok(None) => {}
+        }
+    }
+    None
 }
 
 /// Whether the constraints `cs` all hold in `cx`, evaluated in order as TLC does, stopping at

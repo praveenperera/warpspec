@@ -1322,6 +1322,22 @@ pub fn site_of(k: Kind) -> u64 {
     }
 }
 
+/// The site a model names for an error TLC raises on a successor it has already counted as
+/// generated: one its CONSTRAINT, an ACTION_CONSTRAINT or fingerprinting it raises, which
+/// TLC's worker evaluates after it counts the successor, where an error building it leaves
+/// it uncounted; no entry of the site table. The host's `GENERATED_SITE`
+pub const GENERATED_SITE: u64 = u64::MAX - 5;
+
+/// The site a failed check of kind `k` leaves in `t[0]` where TLC evaluates it on a successor
+/// it has generated: [`GENERATED_SITE`] for an error TLC raises, else as [`site_of`]
+pub fn generated_site_of(k: Kind) -> u64 {
+    if k.raises() {
+        GENERATED_SITE
+    } else {
+        site_of(k)
+    }
+}
+
 /// The kind of a raised check on a sequence an Append cut short at its CONSTRAINT cap, which
 /// stops the run where TLC reads the longer value
 pub fn cut() -> Kind {

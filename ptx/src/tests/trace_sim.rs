@@ -577,6 +577,34 @@ fn trace_kernels_name_a_composition_error_and_an_incomplete_successor() {
     assert_eq!(seen, [(0, 0), (0, 1), (1, 0), (1, 1)]);
 }
 
+/// generated_site from each initial state: A's successor fails to fingerprint its lazy y from
+/// x = 0, B's fails the CONSTRAINT from x = 1 and C's the ACTION_CONSTRAINT from x = 2, each
+/// an error TLC raises once it has counted the successor generated. The kernels name the
+/// generated site as the slot functions do, so the host counts that successor as TLC does
+#[test]
+fn trace_kernels_name_an_error_on_a_generated_successor() {
+    // the host's `generated::GENERATED_SITE`
+    const GENERATED_SITE: u64 = u64::MAX - 5;
+    let m = model("generated_site");
+    let it = Interp::new(&m).expect("an interpreter");
+    let p = ptx(&m);
+    let w = m.meta.words as usize;
+    let mut seen = Vec::new();
+    for s in m.meta.init.chunks_exact(w) {
+        let x = s[0] & 31;
+        let got = ptx_traced(&p, m.meta.words, 1, s).expect("no trap");
+        assert_eq!(Some(&got), interp_traced(&m, &it, s).as_ref(), "x = {x}");
+        assert_eq!(
+            (got.over, got.site),
+            (x as u32, GENERATED_SITE),
+            "x = {x}: {got:?}"
+        );
+        seen.push(x);
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, [0, 1, 2]);
+}
+
 // ---- the simulation kernels
 
 const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;

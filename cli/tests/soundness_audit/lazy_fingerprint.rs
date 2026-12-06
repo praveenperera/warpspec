@@ -8,7 +8,7 @@
 //! overflowing the generator's stack and growing its memory a thousandfold
 
 use crate::harness::counts;
-use crate::support::{BACKENDS, check, modes, write_spec};
+use crate::support::{BACKENDS, check, modes, stopped_counts, write_spec};
 
 /// A spec over `x` and `y` with the definitions `defs`
 fn spec(name: &str, defs: &str) -> String {
@@ -575,6 +575,104 @@ fn a_union_keeps_a_lazy_operand_until_its_fingerprint() {
                         assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
                     }
                 }
+            }
+        }
+    }
+}
+
+/// TLC's worker counts a successor generated before it checks its CONSTRAINT and
+/// ACTION_CONSTRAINTs and fingerprints it, and handles each successor so before Next builds
+/// the next. A fingerprint error once took the successor back out of the count, as an error
+/// building one does (`FingerprintCount`: 1 generated where TLC 2026.11.28 has 2), as did an
+/// error in the CONSTRAINT (`ConstraintError`) or an ACTION_CONSTRAINT (`ActionError`), while
+/// an error building the successor (`BuildError`) is never counted. `FingerprintFirst`'s
+/// action A fails to fingerprint its successor before B overflows TLC's integers: the error
+/// explanation once looked at every action's build first, reporting B's overflow as A's (exit
+/// 255) where TLC exits 75. Each runs on both CPU backends under exact, `--compact`,
+/// `--spill` and `--no-trace`
+#[test]
+fn an_error_past_building_a_successor_counts_it_and_comes_in_tlcs_order() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let built = "Init == x = 0 /\\ y = 0\nNext == x' = x + 1 /\\ y' = 0";
+    // (name, spec body, cfg lines, extra flags, TLC's (distinct, generated, depth), its trace's
+    // x where warpspec prints TLC's: after an error in a constraint TLC also prints the
+    // successor that raised it, which warpspec's trace leaves out)
+    let cases = [
+        (
+            "FingerprintCount",
+            format!("Init == x = 0 /\\ y = {{}}\nNext == x = 0 /\\ x' = 1 /\\ y' = {CAP}"),
+            "",
+            &[][..],
+            (1, 2, 1),
+            Some(&["0"][..]),
+        ),
+        (
+            "FingerprintFirst",
+            format!(
+                "Init == x = 0 /\\ y = {{}}\nA == x' = 1 /\\ y' = {CAP}\nB == x' = 2147483647 + (x + 1) /\\ y' = {{}}\nNext == A \\/ B"
+            ),
+            "",
+            &["--tlc-ints"][..],
+            (1, 2, 1),
+            Some(&["0"][..]),
+        ),
+        (
+            "ConstraintError",
+            format!("{built}\nKeep == x = 0 \\/ <<1>>[x] = 1"),
+            "CONSTRAINT Keep",
+            &[][..],
+            (2, 3, 2),
+            None,
+        ),
+        (
+            "ActionError",
+            format!("{built}\nKeep == <<1>>[x'] = 1"),
+            "ACTION_CONSTRAINT Keep",
+            &[][..],
+            (2, 3, 2),
+            None,
+        ),
+        (
+            "BuildError",
+            "Init == x = 0 /\\ y = 0\nNext == x' = <<1>>[x + 1] /\\ y' = 0".to_string(),
+            "",
+            &[][..],
+            (2, 2, 2),
+            Some(&["0", "1"][..]),
+        ),
+    ];
+    for (name, defs, cfg, extra, want, xs) in cases {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &spec(name, &defs),
+            &format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{cfg}\n"),
+        );
+        let mut runs = modes(dir.path(), name).to_vec();
+        runs.push(vec!["--no-trace".to_string()]);
+        for backend in BACKENDS {
+            for mode in &runs {
+                let mode: Vec<String> = mode
+                    .iter()
+                    .cloned()
+                    .chain(extra.iter().map(|a| a.to_string()))
+                    .collect();
+                let (code, v) = check(&tla, &cfg, backend, &mode);
+                let what = format!("{name} {backend} {mode:?}: {v}");
+                assert_eq!(code, Some(75), "{what}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
+                assert_eq!(stopped_counts(&v), want, "{what}");
+                if name == "FingerprintFirst" {
+                    assert_eq!(v["error"]["action"], "A", "{what}");
+                }
+                let Some(xs) = xs.filter(|_| !mode.iter().any(|a| a == "--no-trace")) else {
+                    continue;
+                };
+                let trace = v["trace"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("a trace: {what}"));
+                let got: Vec<_> = trace.iter().map(|s| s["tla"]["x"].clone()).collect();
+                assert_eq!(got, xs, "{what}");
             }
         }
     }

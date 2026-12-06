@@ -1108,7 +1108,11 @@ impl Builtins {
                 "action" if self.in_assume() => Ok(unnamed_action()),
                 _ => Err(format!("TLCGet(\"{s}\") is not supported")),
             },
-            _ => Err(eval_error(format!("TLCGet of {k}"))),
+            // TLC's EvalException, not a module's, for a key that is no string or
+            // nonnegative integer
+            _ => Err(crate::cv::eval_error(format!(
+                "The argument of TLCGet should be a nonnegative integer, but instead it is:\n{k}"
+            ))),
         }
     }
 
@@ -1129,7 +1133,11 @@ impl Builtins {
                 // a counter, the run's records, a register or a key TLC does not know
                 _ => undefined(s),
             },
-            _ => Err(eval_error(format!("TLCGet of {k}"))),
+            // TLC's EvalException, not a module's, for a key that is no string or
+            // nonnegative integer
+            _ => Err(crate::cv::eval_error(format!(
+                "The argument of TLCGet should be a nonnegative integer, but instead it is:\n{k}"
+            ))),
         }
     }
 
