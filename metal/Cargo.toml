@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+warpspec-cachefile = { workspace = true }
 warpspec-lir = { workspace = true }
 
 # the backend itself exists only on macOS; elsewhere the crate is its platform-independent

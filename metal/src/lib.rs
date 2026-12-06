@@ -12,6 +12,7 @@
 //! whose threads each walk one random behavior (`sim::Simulator`). The searches and the
 //! tracer exist only on macOS; elsewhere this crate is just the platform-independent metadata
 
+pub use warpspec_cachefile::CacheDir;
 pub use warpspec_lir::meta::{Check, Fair, InvFailure, LiveMeta, Liveness, ModelMeta, Node, Stop};
 
 #[cfg(target_os = "macos")]
@@ -74,7 +75,7 @@ pub struct Model {
     /// Where the compiled pipelines of its programs are kept between runs, as binary archives
     /// (`runtime::Gpu::compile_cached`); None compiles them each run, leaving reuse to the OS's
     /// shader cache
-    pub pipeline_cache: Option<std::path::PathBuf>,
+    pub pipeline_cache: Option<CacheDir>,
 }
 
 impl Model {

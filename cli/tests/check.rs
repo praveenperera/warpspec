@@ -1086,12 +1086,12 @@ fn a_pruned_runtime_tree_is_rewritten() {
     // only a rustc build reads the tree, so a JIT check never writes it
     let jit = check("cli/tests/specs/Jugs.tla", "jit");
     assert_eq!(jit["result"], "violation", "{jit}");
-    assert!(!cache.path().join("runtime").exists());
+    assert!(!cache.path().join("v1/runtime").exists());
 
     // another spec builds the tree, so the racing Jugs checks below each build a runner
     let first = check("cli/tests/specs/Countdown.tla", "rustc");
     assert_eq!(first["result"], "deadlock", "{first}");
-    let trees: Vec<PathBuf> = std::fs::read_dir(cache.path().join("runtime"))
+    let trees: Vec<PathBuf> = std::fs::read_dir(cache.path().join("v1/runtime"))
         .expect("a runtime directory")
         .map(|e| e.expect("an entry").path())
         .collect();
@@ -2169,7 +2169,7 @@ fn the_default_cuda_backend_writes_ptx_and_fetches_nothing() {
         assert_eq!(v["result"], "built", "{v}");
         assert_eq!(
             Path::new(v["cache"]["dir"].as_str().expect("a dir")),
-            cache.path().join("ptx"),
+            cache.path().join("v1/ptx"),
             "{v}"
         );
         let notes = v["notes"].to_string();
@@ -2182,7 +2182,7 @@ fn the_default_cuda_backend_writes_ptx_and_fetches_nothing() {
             "{v}"
         );
     }
-    assert!(!cache.path().join("cuda").exists());
+    assert!(!cache.path().join("v1/cuda").exists());
     assert!(!cache.path().join("nvrtc").exists());
 }
 
@@ -2269,7 +2269,7 @@ fn the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses() {
         assert_eq!(v["result"], "built", "{v}");
         assert_eq!(
             Path::new(v["cache"]["dir"].as_str().expect("a dir")),
-            cache.path().join("cuda"),
+            cache.path().join("v1/cuda"),
             "{v}"
         );
         assert!(
@@ -2291,7 +2291,7 @@ fn the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses() {
         assert!(reasons.contains(&refusal), "{v}");
     }
     assert!(!cache.path().join("nvrtc").exists());
-    let ptx = cache.path().join("ptx");
+    let ptx = cache.path().join("v1/ptx");
     assert!(
         !ptx.exists() || std::fs::read_dir(&ptx).expect("ptx/").next().is_none(),
         "{v}"
@@ -2315,7 +2315,7 @@ fn direct_ptx_writes_a_128_bit_model() {
     assert!(v["gpu_ineligible"].is_null(), "{v}");
     let key = v["cache"]["key"].as_str().expect("a key");
     let text =
-        std::fs::read_to_string(cache.path().join(format!("ptx/{key}.ptx"))).expect("the PTX");
+        std::fs::read_to_string(cache.path().join(format!("v1/ptx/{key}.ptx"))).expect("the PTX");
     // the 128-bit subtraction in Next borrows from the low half into the high
     assert!(
         text.contains("sub.cc.u64") && text.contains("subc.u64"),
@@ -2354,8 +2354,8 @@ fn direct_ptx_writes_the_simulation_without_nvrtc() {
     for backend in [None, Some("ptx")] {
         let v = build(backend, &["--simulate", "--json"]);
         let key = v["cache"]["key"].as_str().expect("a key");
-        let text =
-            std::fs::read_to_string(cache.path().join(format!("ptx/{key}.ptx"))).expect("the PTX");
+        let text = std::fs::read_to_string(cache.path().join(format!("v1/ptx/{key}.ptx")))
+            .expect("the PTX");
         for k in [
             "ws_sim_init",
             "ws_sim_start",
@@ -2373,7 +2373,7 @@ fn direct_ptx_writes_the_simulation_without_nvrtc() {
     let simulate = build(Some("ptx"), &["--simulate", "--json"]);
     assert_eq!(simulate["cache"]["hit"], true, "{simulate}");
     assert_ne!(search["cache"]["key"], simulate["cache"]["key"]);
-    assert!(!cache.path().join("cuda").exists());
+    assert!(!cache.path().join("v1/cuda").exists());
 }
 
 /// `WARPSPEC_CUDA_BACKEND=ptx` writes the kernels as PTX even where NVRTC is installed, and
@@ -2401,7 +2401,7 @@ fn direct_ptx_kernels_cache_apart_from_nvrtc() {
     let cold = ptx();
     assert_eq!(cold["result"], "built", "{cold}");
     assert_eq!(cold["cache"]["hit"], false, "{cold}");
-    let dir = cache.path().join("ptx");
+    let dir = cache.path().join("v1/ptx");
     assert_eq!(
         Path::new(cold["cache"]["dir"].as_str().expect("a dir")),
         dir,
@@ -2426,7 +2426,7 @@ fn direct_ptx_kernels_cache_apart_from_nvrtc() {
         notes.contains("with the built-in direct PTX emitter"),
         "{cold}"
     );
-    assert!(!cache.path().join("cuda").exists());
+    assert!(!cache.path().join("v1/cuda").exists());
     let warm = ptx();
     assert_eq!(warm["cache"]["hit"], true, "{warm}");
     assert_eq!(warm["cache"]["key"], key.as_str(), "{warm}");
@@ -2449,7 +2449,7 @@ fn direct_ptx_kernels_cache_apart_from_nvrtc() {
     assert_ne!(v["cache"]["key"], key.as_str(), "{v}");
     assert_eq!(
         Path::new(v["cache"]["dir"].as_str().expect("a dir")),
-        cache.path().join("cuda"),
+        cache.path().join("v1/cuda"),
         "{v}"
     );
 }
@@ -2568,13 +2568,13 @@ fn nvrtc_builds_kernels_ahead_without_a_gpu() {
     assert_eq!(cold["backend"], "gpu", "{cold}");
     assert_eq!(cold["cache"]["hit"], false, "{cold}");
     let key = cold["cache"]["key"].as_str().expect("a cache key");
-    let kernels = cache.path().join("cuda");
+    let kernels = cache.path().join("v1/cuda");
     assert_eq!(
         Path::new(cold["cache"]["dir"].as_str().expect("a dir")),
         kernels
     );
     let cubin = std::fs::read(kernels.join(format!("{key}.cubin"))).expect("the CUBIN");
-    assert_eq!(&cubin[..4], b"\x7fELF");
+    assert_eq!(&cubin[..12], b"WSCUBIN1\x7fELF");
     let ptx = std::fs::read_to_string(kernels.join(format!("{key}.ptx"))).expect("the PTX");
     for k in [
         "ws_seed",
@@ -2590,8 +2590,8 @@ fn nvrtc_builds_kernels_ahead_without_a_gpu() {
         );
     }
     // nothing of the per-spec runner: no model directory and no cargo target
-    assert!(!cache.path().join("models").exists());
-    assert!(!cache.path().join("target").exists());
+    assert!(!cache.path().join("v1/models").exists());
+    assert!(!cache.path().join("v1/target").exists());
 
     let warm = build();
     assert_eq!(warm["cache"]["hit"], true, "{warm}");
@@ -2713,8 +2713,9 @@ fn pruned_state_checks_run_on_the_gpu() {
         assert_eq!(v["result"], "built", "{v}");
         assert!(v["gpu_ineligible"].is_null(), "{v}");
         let key = v["cache"]["key"].as_str().expect("a cache key");
-        let ptx = std::fs::read_to_string(cache.path().join(dir).join(format!("{key}.ptx")))
-            .expect("the PTX");
+        let ptx =
+            std::fs::read_to_string(cache.path().join("v1").join(dir).join(format!("{key}.ptx")))
+                .expect("the PTX");
         for k in ["ws_expand", "ws_tr_eval", "ws_tr_count", "ws_tr_emit"] {
             assert!(
                 ptx.contains(&format!(".entry {k}(")),
@@ -3990,7 +3991,7 @@ State 6: <Send>
         };
         let archives = || {
             let mut n = 0;
-            for model in std::fs::read_dir(dir.path().join("models"))
+            for model in std::fs::read_dir(dir.path().join("v1/models"))
                 .into_iter()
                 .flatten()
             {
@@ -4437,9 +4438,9 @@ fn cargo_build_target_config_still_runs_this_spec() {
         .lines()
         .find_map(|l| l.strip_prefix("host: ").map(str::to_string))
         .expect("rustc reports its host");
-    let cache = target().join("cli-test-cache-build-target");
+    let cache = harness::cache_dir().with_file_name("cli-test-cache-build-target");
     // the cache outlives the test, and another warpspec build left its own target directory
-    match std::fs::remove_dir_all(cache.join("targets")) {
+    match std::fs::remove_dir_all(cache.join("v1/targets")) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("clear targets/: {e}"),
         _ => {}
     }
@@ -4470,7 +4471,7 @@ fn cargo_build_target_config_still_runs_this_spec() {
     assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
     assert_eq!(json(&out)["violation"]["property"], "NotSolved");
     // one runtime, so one target directory, keyed by its hash
-    let targets: Vec<PathBuf> = std::fs::read_dir(cache.join("targets"))
+    let targets: Vec<PathBuf> = std::fs::read_dir(cache.join("v1/targets"))
         .expect("read targets/")
         .map(|e| e.expect("directory entry").path())
         .collect();
@@ -9958,7 +9959,7 @@ fn zero_rustc_backends_cache_their_model() {
     assert_eq!(cold["cache"]["hit"], false, "{cold}");
     assert_eq!(warm["cache"]["hit"], true, "{warm}");
     // the hit is the code cache's: one compiled model there, which the warm check read
-    let code: Vec<_> = std::fs::read_dir(cache_dir().join("code"))
+    let code: Vec<_> = std::fs::read_dir(cache_dir().join("v1/code"))
         .expect("the code cache")
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().ends_with(".wscode"))
@@ -10008,9 +10009,9 @@ fn a_cached_lowering_cannot_drop_a_liveness_check() {
             .output()
             .expect("run warpspec")
     };
-    // models/<key>/zero/<lowering>/, each with its model.json and model.lir
+    // v1/models/<key>/zero/<lowering>/, each with its model.json and model.lir
     let lowerings = || -> Vec<PathBuf> {
-        std::fs::read_dir(cache.path().join("models"))
+        std::fs::read_dir(cache.path().join("v1/models"))
             .expect("the cache's models")
             .filter_map(|m| std::fs::read_dir(m.ok()?.path().join("zero")).ok())
             .flatten()
