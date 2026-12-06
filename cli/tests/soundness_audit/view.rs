@@ -55,17 +55,6 @@ fn a_view_prints_as_tlc_or_stops() {
              Next == a' = 1 /\\ b' = 1\nI == a = 0\nV == <<a, b, C, D, E, F>>",
             "CONSTANTS C = 2 D = 3 E = 4 F = 5\n",
         );
-        if b == "jit" {
-            // the JIT lowers no VIEW, so it stops before the search
-            for (name, (code, text)) in [("rec", rec), ("tuple", tuple), ("order", order)] {
-                assert_eq!(code, Some(1), "{b} {name}: {text}");
-                assert!(
-                    text.contains("cannot lower this model: the cfg's VIEW V"),
-                    "{b} {name}: {text}"
-                );
-            }
-            continue;
-        }
         let (code, text) = rec;
         assert_eq!(code, Some(12), "{b} rec: {text}");
         assert_eq!(

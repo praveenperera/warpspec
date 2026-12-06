@@ -174,6 +174,28 @@ fn a_constant_substitution_fails_where_computing_it_fails() {
     );
 }
 
+/// TLC computes `W` for `C <- W` while it reads the spec, before its checker exists, so
+/// `TLCGet("config")` is undefined there and so is each of its fields, read on its own or
+/// through the record: "TLCGet(config) was undefined." and a non-constant substitution
+/// (exit 151). Checked against TLC 2026.11.28
+#[test]
+fn a_config_field_is_undefined_in_a_constant_substitution() {
+    let cfg = "CONSTANT C <- W\nINIT Init\nNEXT Next\n";
+    for w in [
+        "TLCGet(\"config\").worker",
+        "TLCGet(\"config\").deadlock",
+        "TLCGet(\"config\").mode",
+        "TLCGet(\"config\")[\"worker\"]",
+        "TLCGet(\"config\")",
+        "LET G == TLCGet(\"config\") IN G.worker",
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS TLC\nCONSTANT C\nVARIABLE x\nW == {w}\nInit == x = C\nNext == UNCHANGED x\n====\n"
+        );
+        assert_verdict(w, &tla, cfg, &[], Verdict::Error(151));
+    }
+}
+
 /// TLC keeps a Java method in its cfg `defns` table for standard nullary operators such as
 /// `Nat`, `Int`, and `Any`: giving one a cfg value (`CONSTANT Nat = TRUE`) overrides
 /// expression evaluation (`Inv == Nat`), not the top-level cfg entry, so `INVARIANT Nat`,

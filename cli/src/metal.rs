@@ -1830,7 +1830,7 @@ mod tests {
         assert_eq!(
             // the trace ends at a kept state, so it reads no generated Rust
             trace(&model, &layout, &inv, 1000, Path::new("unused.rs")).err(),
-            Some(gpu_trace::unreached_under_view())
+            Some(NoTrace::Final(gpu_trace::unreached_under_view()))
         );
     }
 

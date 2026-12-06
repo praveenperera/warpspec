@@ -151,6 +151,18 @@ impl Default for Config {
 }
 
 /// A field of `TLCGet("config")` whose value TLC reports but warpspec does not know
+/// When TLC evaluates a `TLCGet`, which decides what each of its keys reads
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GetPhase {
+    /// A POSTCONDITION, which reads the finished run
+    Post,
+    /// A definition a cfg substitution names, which TLC computes while it reads the spec,
+    /// before its checker exists
+    Parse,
+    /// An ASSUME, a definition TLC computes before it, or the search
+    Run,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unknown {
     /// TLC picks its seed at random unless the command line gives one
@@ -1356,13 +1368,29 @@ impl Builtins {
         }
     }
 
-    fn tlc_get(&self, k: &CV) -> R<CV> {
+    /// When TLC evaluates the current `TLCGet`, which decides what each key reads; the field
+    /// shortcuts take it from here too, so a read of one field never answers where the
+    /// whole record would not
+    fn get_phase(&self) -> GetPhase {
         if self.in_post() {
-            return self.post_get(k);
+            GetPhase::Post
+        } else if self.substituting.get() && !self.in_assume() {
+            GetPhase::Parse
+        } else {
+            GetPhase::Run
         }
-        if self.substituting.get() && !self.in_assume() {
-            return self.parse_time_get(k);
+    }
+
+    fn tlc_get(&self, k: &CV) -> R<CV> {
+        match self.get_phase() {
+            GetPhase::Post => self.post_get(k),
+            GetPhase::Parse => self.parse_time_get(k),
+            GetPhase::Run => self.run_get(k),
         }
+    }
+
+    /// `TLCGet(k)` in an ASSUME, a definition TLC computes before it, or a state's evaluation
+    fn run_get(&self, k: &CV) -> R<CV> {
         match k {
             CV::Int(i) if *i >= 0 => {
                 if !self.in_assume() {
@@ -1635,7 +1663,7 @@ impl Builtins {
     /// other fields are unknown; None outside one, or for a field TLC's record lacks, which
     /// the whole record's access then reports
     pub fn stats_field(&self, name: &str) -> Option<R<CV>> {
-        if !self.in_post() {
+        if self.get_phase() != GetPhase::Post {
             return None;
         }
         let run = self.finished.borrow();
@@ -1643,8 +1671,13 @@ impl Builtins {
     }
 
     /// `TLCGet("config").name`, read on its own, so that a field whose value is not known
-    /// leaves the others readable; None when the record has no such field
+    /// leaves the others readable; None when the record has no such field. Where the whole
+    /// record is undefined, as in a cfg substitution, so is each field
     pub fn config_field(&self, name: &str) -> Option<R<CV>> {
+        match self.get_phase() {
+            GetPhase::Parse => return Some(self.parse_time_get(&CV::Str("config".into()))),
+            GetPhase::Post | GetPhase::Run => {}
+        }
         let (_, v) = self.config_fields().into_iter().find(|(k, _)| *k == name)?;
         Some(v.map_err(Unknown::why))
     }
