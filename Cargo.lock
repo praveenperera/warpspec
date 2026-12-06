@@ -1465,6 +1465,7 @@ dependencies = [
  "tempfile",
  "tla-gpu-host",
  "toml",
+ "warpspec-cachefile",
  "warpspec-cranelift",
  "warpspec-cuda",
  "warpspec-intern",
@@ -1475,6 +1476,14 @@ dependencies = [
  "warpspec-syntax",
  "warpspec-trace",
  "windows-sys",
+]
+
+[[package]]
+name = "warpspec-cachefile"
+version = "0.2.1"
+dependencies = [
+ "libc",
+ "tempfile",
 ]
 
 [[package]]
@@ -1500,6 +1509,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "warpspec-cachefile",
  "warpspec-lir",
  "warpspec-ptx",
  "warpspec-trace",
@@ -1530,6 +1540,7 @@ dependencies = [
  "objc2-metal",
  "serde_json",
  "sha2",
+ "warpspec-cachefile",
  "warpspec-lir",
  "warpspec-trace",
 ]
