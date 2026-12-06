@@ -774,7 +774,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         let acc = Counts { gen_all: part.gen_all, gen_in: part.gen_in, ..Default::default() };
                         // the walk over Init noted Init's states, and a growth notes the
                         // waiting successors, so none waits here noted
-                        let r = Handed::<P> { tot, seed, cur, at, next: part.next, pending: part.pending.into_iter().map(|(s, _)| s).collect(), checked: Vec::new(), acc, deadlock };
+                        let r = Handed::<P> { tot, seed, cur, at, next: part.next, pending: part.pending.into_iter().map(|(s, _)| s).collect(), checked: Vec::new(), acc, deadlock, held: 0 };
                         let (tot, notes) = spilled::<P>(inline, threads, table, r, a, deadlock, &mut x)?;
                         found.merge(notes);
                         return Ok((tot, found, x, end));
@@ -945,13 +945,10 @@ impl<P: Spec> Engine for NotingCpu<P> {
 /// Carries on in the compact set and the spill tier the search `r` hands over once `table`
 /// can grow no further within `a.ram`, as `spill::cpu::resume` carries on the plain search;
 /// the totals and the failures found from there, with the tier's fields added to `extra`
-fn spilled<P: Spec>(inline: bool, threads: usize, table: FpTable, r: Handed<P>, a: &Auto, deadlock: bool, extra: &mut Value) -> Result<(Totals, Found)> {
-    let (mut store, ram, runs_s) = crate::spill::cpu::runs_of(table, a, threads, r.frontier_bytes())?;
-    let (_, cpu) = crate::spill::cpu::auto_engine::<P>(inline, threads, a)?;
-    crate::spill::cpu::tier_budget(&mut store, &cpu, a, ram);
+fn spilled<P: Spec>(inline: bool, threads: usize, table: FpTable, mut r: Handed<P>, a: &Auto, deadlock: bool, extra: &mut Value) -> Result<(Totals, Found)> {
+    let (cpu, store, ram) = crate::spill::cpu::tier_of::<P>(inline, threads, table, &mut r, a, extra)?;
     let mut eng = NotingCpu { cpu, inline, deadlock, threads, depth: 0, found: Found::default() };
     let (tot, spill, _) = crate::spill::resume::<P, _>(&mut eng, store, ram, threads, r, None)?;
-    extra["auto"]["table_to_runs_s"] = json!(runs_s);
     crate::spill::cpu::tier_extra(&eng.cpu, spill, extra);
     Ok((tot, eng.found))
 }

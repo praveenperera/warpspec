@@ -4,6 +4,7 @@
 
 ### Backends and performance
 
+- A CPU search whose fingerprint table fills at its most slots, 2^32, with memory to spare goes on in memory: the table's keys go into a compact hot tier, about 6 bytes a state, that starts 0.4 full and doubles as it fills, instead of into sorted runs that went to disk.
 - A CPU search that moves to the compact set and spills keeps its runs and frontier chunks in memory as far as the budget leaves room (about 0.6 of it, where it was a quarter), so a model whose fingerprint table fills with memory to spare no longer writes tens of GB to disk at once.
 - NVIDIA GPUs check liveness `PROPERTIES` and initial-state and `[][A]_v` properties with the default direct PTX kernels. Some models, such as one with a `SYMMETRY` or kernels NVRTC builds, still go to the CPU, with a note.
 - Metal and CUDA check the states a `CONSTRAINT` or `ACTION_CONSTRAINT` prunes, as TLC does, instead of falling back to the CPU, and CUDA traces violations on the GPU, as Metal does.

@@ -123,6 +123,9 @@ pub(crate) struct Handed<P: Spec> {
     pub acc: Counts,
     /// Whether the run reports a state with no successor as a deadlock
     pub deadlock: bool,
+    /// Keys the engine's hot tier holds already, the table's keys it took; the rest of the
+    /// visited states are in the store's runs
+    pub held: u64,
 }
 
 impl<P: Spec> Handed<P> {
@@ -134,12 +137,12 @@ impl<P: Spec> Handed<P> {
     }
 }
 
-/// Carries on the search `r` hands over on `eng`, whose `store` holds every state visited so
-/// far in its runs while the hot tier is empty, checkpointing through `ck`; the totals, the
+/// Carries on the search `r` hands over on `eng`, whose `store`'s runs and hot tier (with
+/// `r.held` keys) hold every state visited so far, checkpointing through `ck`; the totals, the
 /// tier's report and whether the run paused at a checkpoint
 pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, threads: usize, r: Handed<P>, ck: Option<&mut Session>) -> Result<(Totals, Value, bool)> {
-    // the waiting successors are misses of the empty hot tier, whose invariants the tier checks
-    // once the runs show which are new
+    // the waiting successors are misses of the hot tier (the engine dropped those it holds),
+    // whose invariants the tier checks once the runs show which are new
     let mut pending = Misses::default();
     for st in &r.pending {
         pending.words.extend_from_slice(st.as_ref());
@@ -175,6 +178,7 @@ pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, th
         pending,
         checked,
         acc: r.acc,
+        held: r.held,
     };
     let (deadlock, seed) = (r.deadlock, r.seed);
     // a later branch of Init that raises, or a VIEW that fails on the next initial state, stops

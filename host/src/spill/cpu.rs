@@ -214,14 +214,19 @@ fn floor_pow2(n: u64, lo: u64) -> u64 {
     1 << (63 - n.leading_zeros())
 }
 
+/// The level table's slots in the spill tier an auto-sized search moves to within `a.ram`:
+/// `a.ram / 16` bytes, 8 a slot, 2^20..=2^26 of them
+fn level_slots(a: &Auto) -> u64 {
+    floor_pow2(a.ram / 16 / 8, 1 << 20).min(1 << 26)
+}
+
 /// The spill tier an auto-sized search moves to within `a.ram`: runs and frontier chunks may
 /// take `a.ram / 4` before they go to files under `a.dir`, beside a level table of `a.ram / 16`
 /// bytes (2^20..=2^26 slots) and a hot tier of `a.ram / 4` bytes, the level table doubling when
 /// one state's successors overflow it
 pub(crate) fn auto_engine<P: Spec>(inline: bool, threads: usize, a: &Auto) -> Result<(Config, Cpu<P>)> {
     let cfg = Config { dir: a.dir.clone(), ram: a.ram / 4 };
-    // 8 bytes a slot
-    let slots = floor_pow2(a.ram / 16 / 8, 1 << 20).min(1 << 26);
+    let slots = level_slots(a);
     let nb = floor_pow2(a.ram / 4 / cset::WORDS as u64 / 8, cset::MIN_NB).min(1 << 32);
     let eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: chunk_len::<P>(slots), grow: true, _p: PhantomData };
     Ok((cfg, eng))
@@ -236,26 +241,97 @@ pub(crate) fn tier_extra<P: Spec>(eng: &Cpu<P>, spill: Value, extra: &mut Value)
     extra["peak_rss"] = json!(peak_rss());
 }
 
-/// Carries on with the compact set and the spill tier (`auto_engine`) a plain CPU search
+/// Carries on with the compact set and the spill tier (`tier_of`) a plain CPU search
 /// (`gen-cpu-bfs` without `--slots`) whose table can grow no further within `a.ram`,
-/// checkpointing through `ck` from the next level boundary on: the table's keys become sorted
-/// runs a piece at a time (`runs_of`), then the table is freed for the tier's, and runs and
-/// frontier chunks may take what the budget leaves beside the tier's tables and the level
-/// loop's working memory (`tier_budget`). `start` is when the search began, and `extra` its
-/// summary's extra fields so far
+/// checkpointing through `ck` from the next level boundary on. `start` is when the search
+/// began, and `extra` its summary's extra fields so far
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: Handed<P>, a: &Auto, start: Instant, mut extra: Value, mut ck: Option<Session>) -> Result<Value> {
-    let (mut store, ram, runs_s) = runs_of(table, a, threads, r.frontier_bytes())?;
-    let (_, mut eng) = auto_engine::<P>(inline, threads, a)?;
-    tier_budget(&mut store, &eng, a, ram);
+pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, mut r: Handed<P>, a: &Auto, start: Instant, mut extra: Value, mut ck: Option<Session>) -> Result<Value> {
+    let (mut eng, store, ram) = tier_of::<P>(inline, threads, table, &mut r, a, &mut extra)?;
     if let Some(ck) = &mut ck {
         ck.set_mode(Mode::Spill);
     }
     let (tot, spill, paused) = super::resume::<P, _>(&mut eng, store, ram, threads, r, ck.as_mut())?;
     let secs = start.elapsed().as_secs_f64();
-    extra["auto"]["table_to_runs_s"] = json!(runs_s);
     tier_extra(&eng, spill, &mut extra);
     Ok(crate::checkpoint::reported(ck, summary::<P>("cpu", &tot, secs, extra), paused))
+}
+
+/// Load at most at which the table's keys go into a hot tier of their own: the hot tier
+/// flushes at 0.85, so this leaves room for the search to go on in memory
+const HOT_TAKES_LOAD: f64 = 0.7;
+
+/// The spill tier a search hands `table`, an auto-sized table that can grow no further within
+/// `a.ram`, over to with the rest of `r`, as the plain search and `--continue` do: the engine,
+/// under a level table of `a.ram / 16` bytes (2^20..=2^26 slots), its store, and the quarter of
+/// the budget the level loop sizes its batches and flush pieces from. The fields it adds to
+/// `extra.auto` say which way the keys went and how long they took.
+///
+/// When the budget leaves room beside the table, the frontier, the level table and the level
+/// loop's working memory for a hot tier that holds the table's keys at most `HOT_TAKES_LOAD`
+/// full, as it does when the table filled at its most slots with memory to spare, the hot tier
+/// takes that room, up to what leaves a quarter of the budget for runs and frontier chunks, and
+/// the keys go into it (`hot_of`), so the visited set stays in memory at about 6 bytes a state
+/// rather than the table's 8 bytes a slot; a key it finds no entry for goes to a run, and
+/// `r.held` counts the rest. Otherwise the table's keys become sorted runs a piece at a time
+/// (`runs_of`) and the hot tier takes `a.ram / 4` (`auto_engine`), and runs and frontier chunks
+/// may take what the budget leaves beside the tier's tables and the level loop's working memory
+/// (`tier_budget`). Either way the table is freed
+pub(crate) fn tier_of<P: Spec>(inline: bool, threads: usize, table: FpTable, r: &mut Handed<P>, a: &Auto, extra: &mut Value) -> Result<(Cpu<P>, Store, u64)> {
+    let sizing = a.ram / 4;
+    let slots = level_slots(a);
+    let chunk = chunk_len::<P>(slots) as u64;
+    let keys: u64 = par_over(&[&table.0[..]], threads, || 0u64, |n, s| *n += u64::from(s.load(Ordering::Relaxed) != 0)).into_iter().sum();
+    // the hot tier is allocated while the table still holds its keys, and leaves runs and
+    // frontier chunks at least a quarter of the budget once the table is freed, as the frontier
+    // grows level by level
+    let loop_ram = working(slots, 0, chunk, P::W, sizing);
+    let room = a.ram.saturating_sub(table.0.len() as u64 * 8 + r.frontier_bytes() + loop_ram).min(a.ram.saturating_sub(sizing + loop_ram));
+    let nb = (room / (cset::WORDS as u64 * 8)).min(1 << 32);
+    if nb >= cset::MIN_NB && keys as f64 <= (nb * cset::Geo::new(nb).per as u64) as f64 * HOT_TAKES_LOAD {
+        return hot_of::<P>(inline, threads, table, keys, nb, r, a, extra);
+    }
+
+    let (mut store, ram, runs_s) = runs_of(table, a, threads, r.frontier_bytes())?;
+    let (_, eng) = auto_engine::<P>(inline, threads, a)?;
+    tier_budget(&mut store, &eng, a, ram);
+    r.held = 0;
+    extra["auto"]["table_to_runs_s"] = json!(runs_s);
+    Ok((eng, store, ram))
+}
+
+/// `tier_of` with a hot tier of `nb` buckets that takes the table's `keys` keys
+#[allow(clippy::too_many_arguments)]
+fn hot_of<P: Spec>(inline: bool, threads: usize, table: FpTable, keys: u64, nb: u64, r: &mut Handed<P>, a: &Auto, extra: &mut Value) -> Result<(Cpu<P>, Store, u64)> {
+    let sizing = a.ram / 4;
+    let slots = level_slots(a);
+    let chunk = chunk_len::<P>(slots);
+    let t_hot = Instant::now();
+    let hot = CSet::new(nb)?;
+    // the table's keys are distinct, as the hot tier's inserts need; one it finds no entry for
+    // goes to a run, which the level loop looks up as any other
+    let mut lost: Vec<u64> = par_over(&[&table.0[..]], threads, Vec::new, |v, s| {
+        let k = s.load(Ordering::Relaxed);
+        if k != 0 && !hot.add(k) {
+            v.push(k);
+        }
+    })
+    .concat();
+    drop(table);
+    // at least a quarter of the budget, as the hot tier left it
+    let cfg = Config { dir: a.dir.clone(), ram: a.ram.saturating_sub(working(slots, nb, chunk as u64, P::W, sizing)) };
+    let mut store = Store::new(&cfg, threads)?;
+    let n_lost = lost.len() as u64;
+    par_sort(&mut lost, |&k| k, threads);
+    store.add_run(lost)?;
+    // the successors kept aside are misses of the table, which the level loop sifts through
+    // the runs only, so those the hot tier now holds are dropped here
+    r.pending.retain(|s| !hot.has(P::fingerprint(s)));
+    r.held = keys - n_lost;
+    extra["auto"]["table_to_hot_s"] = json!(t_hot.elapsed().as_secs_f64());
+    extra["auto"]["hot_keys"] = json!(keys - n_lost);
+    let eng = Cpu::<P> { level: FpTable::new(slots), hot, threads, inline, chunk, grow: true, _p: PhantomData };
+    Ok((eng, store, sizing))
 }
 
 /// The keys of `table`, an auto-sized search's, as the sorted runs of a store under `a.dir`, a
@@ -263,7 +339,7 @@ pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: H
 /// what the table and the `frontier` bytes beside it leave of `a.ram`, or a quarter of it if
 /// that is more, and the rest go to files. The store, the quarter the spill tier's level loop
 /// sizes its batches and flush pieces from, and the seconds it took
-pub(crate) fn runs_of(table: FpTable, a: &Auto, threads: usize, frontier: u64) -> Result<(Store, u64, f64)> {
+fn runs_of(table: FpTable, a: &Auto, threads: usize, frontier: u64) -> Result<(Store, u64, f64)> {
     let sizing = a.ram / 4;
     let moving = a.ram.saturating_sub(table.0.len() as u64 * 8 + frontier).max(sizing);
     let cfg = Config { dir: a.dir.clone(), ram: moving };
@@ -291,7 +367,7 @@ pub(crate) fn runs_of(table: FpTable, a: &Auto, threads: usize, frontier: u64) -
 /// Lets `store`'s runs and frontier chunks take what `a.ram` leaves beside `eng`'s tables and
 /// the level loop's working memory (`working`), and at least `sizing`, the quarter the loop
 /// sizes its batches from. What the store holds past it stays where it is
-pub(crate) fn tier_budget<P: Spec>(store: &mut Store, eng: &Cpu<P>, a: &Auto, sizing: u64) {
+fn tier_budget<P: Spec>(store: &mut Store, eng: &Cpu<P>, a: &Auto, sizing: u64) {
     let work = working(eng.level.0.len() as u64, eng.hot.g.nb, eng.chunk as u64, P::W, sizing);
     store.set_budget(a.ram.saturating_sub(work).max(sizing));
 }

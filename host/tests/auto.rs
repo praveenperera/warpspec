@@ -113,6 +113,44 @@ fn past_the_budget_the_search_spills_and_keeps_tlc_counts() {
 }
 
 #[test]
+fn a_table_full_at_its_most_slots_keeps_its_keys_in_memory_and_tlc_counts() {
+    // a table that may not grow past 2^12 slots fills with most of the budget free: its keys go
+    // into a hot tier that takes that room, and with plenty of it nothing goes to files, while a
+    // tight budget flushes the hot tier into runs as before
+    for (model, ram, want, flushes) in [("lm_c6", "1G", LM, false), ("kvs_small", "1G", KVS, false), ("kvs_small", "24M", KVS, true)] {
+        let dir = spill_dir(&format!("{model}-max-{ram}"));
+        let r = gen_cpu(model, &["--auto-start", "1024", "--auto-max-slots", "4096", "--auto-ram", ram, "--auto-spill-dir", dir.to_str().unwrap()]);
+        assert!(r.ok, "{model} {ram}: {}", r.stderr);
+        assert_eq!(counts(&r.json), want, "{model} {ram}");
+        let x = &r.json["extra"];
+        assert_eq!(x["slots"].as_u64(), Some(4096), "{model} {ram}: {x}");
+        assert_eq!(x["auto"]["spilled"].as_bool(), Some(true), "{model} {ram}: {x}");
+        let held = x["auto"]["spill_states"].as_u64().unwrap();
+        assert_eq!(x["auto"]["hot_keys"].as_u64(), Some(held), "{model} {ram}: every key the table held went into the hot tier: {x}");
+        let s = &x["spill"];
+        assert_eq!(s["flushes"].as_u64().unwrap() > 0, flushes, "{model} {ram}: {s}");
+        if !flushes {
+            assert_eq!(s["file_runs"].as_u64(), Some(0), "{model} {ram}: {s}");
+            assert_eq!(s["file_chunks"].as_u64(), Some(0), "{model} {ram}: {s}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{model} {ram}: files left in {}", dir.display());
+    }
+
+    // --continue hands its full table over the same way
+    let dir = spill_dir("continue-lm_c6-max");
+    let r = gen_cpu("lm_c6", &["--continue", "--auto-start", "1024", "--auto-max-slots", "4096", "--auto-ram", "1G", "--auto-spill-dir", dir.to_str().unwrap()]);
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(counts(&r.json), LM);
+    let x = &r.json["extra"];
+    assert_eq!(x["auto"]["hot_keys"], x["auto"]["spill_states"], "{x}");
+    assert_eq!((x["spill"]["file_runs"].as_u64(), x["spill"]["file_chunks"].as_u64()), (Some(0), Some(0)), "{x}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "files left in {}", dir.display());
+
+    let r = gen_cpu("lm_c6", &["--auto-max-slots", "1000"]);
+    assert!(!r.ok && r.stderr.contains("--auto-max-slots takes a power of two"), "{}", r.stderr);
+}
+
+#[test]
 fn violations_past_the_spill_point_match_the_fixed_table() {
     // budgets from none at all (the search spills before Init) up to a few tables, so the
     // spill comes before, at or after the failing level
