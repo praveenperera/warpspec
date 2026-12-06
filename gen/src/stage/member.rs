@@ -799,6 +799,15 @@ impl<'a> Gen<'a> {
                 }
             };
         }
+        // TLC stops nowhere where `x` compares with every member without stopping, which
+        // their shapes tell without staging which members the set holds, one bit each
+        let tx = top(x);
+        if list
+            .iter()
+            .all(|e| surely_comparable(x, tx, e, &self.order))
+        {
+            return Ok(());
+        }
         let mut items = Vec::with_capacity(list.len());
         for (i, e) in list.iter().enumerate() {
             items.push((held(self, cx, i), C(e.clone())));
