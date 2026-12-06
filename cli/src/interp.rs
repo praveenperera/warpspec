@@ -15,10 +15,11 @@
 //! compiled pipeline, whose reporting of it is TLC's, and which must then report an error
 //! TLC exits with the same code for; a check nothing else can run reports it from the
 //! interpreter. A standard-module exception computing a successor, such as `\div` by 0 (TLC's
-//! exit 255), is one no compiled runner tells from another error (exit 75): a cold check
-//! reports the interpreter's verdict for it, and a compiled check that ends in an error
-//! computing a successor asks the interpreter, within the cold check's default state limit,
-//! which error TLC raises
+//! exit 255), is one no compiled runner tells from another error (exit 75), and an invariant
+//! that fails to evaluate on a successor is one whose exit TLC's replay of the step decides
+//! (75 or 76), which no compiled runner runs: a cold check reports the interpreter's verdict
+//! for them, and a compiled check that ends in either asks the interpreter, within the cold
+//! check's default state limit, which error TLC raises
 
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,7 @@ use crate::outcome::{
 };
 use crate::report::Draft;
 use crate::runtime;
+use warpspec_interp::{InvariantErrorAt, Replay};
 
 /// The variable that turns tier 0 off (`off`, `0` or `false`), cold checks and the fallback
 /// after a refusal alike
@@ -339,8 +341,10 @@ pub(crate) fn before(
 /// how: the generator refused the spec, or the runner met a value its encoding cannot hold,
 /// which it reports as TLC's evaluation error since it cannot tell the two apart, and the
 /// interpreter checks it with no limit; or the runner met an error computing a successor,
-/// which it cannot tell from a standard-module exception (TLC's exit 255), and the
-/// interpreter tells which within the cold check's default state limit
+/// which it cannot tell from a standard-module exception (TLC's exit 255), or an invariant
+/// that failed to evaluate on a successor, where TLC's replay of the step may raise another
+/// error (exit 75 for 76), and the interpreter tells which within the cold check's default
+/// state limit
 fn handed_on(v: &Verdict) -> Option<(String, Recheck)> {
     match v {
         Verdict::Stopped(s) if s.kind == StopKind::Generation => Some((
@@ -363,6 +367,12 @@ fn handed_on(v: &Verdict) -> Option<(String, Recheck)> {
                 .to_string(),
             Recheck::NextError,
         )),
+        Verdict::Error(EvalError::Invariant(_)) => Some((
+            "the compiled pipeline cannot tell whether TLC's replay of the step an invariant \
+             failed to evaluate on raises another error (TLC's exit 75 for 76)"
+                .to_string(),
+            Recheck::InvariantError,
+        )),
         _ => None,
     }
 }
@@ -377,6 +387,30 @@ enum Recheck {
     /// cold check's default state limit, replaces it with the error TLC raises, its counts
     /// and trace, and stops the check where it finds no such error
     NextError,
+    /// The compiled pipeline met an invariant that failed to evaluate on a successor; the
+    /// interpreter, within the same limit, replaces it with the exit and counts TLC's replay
+    /// of the step gives, and stops the check where it finds no such error
+    InvariantError,
+}
+
+impl Recheck {
+    /// Whether it replaces a compiled error with the interpreter's, within a state limit
+    fn bounded(self) -> bool {
+        matches!(self, Self::NextError | Self::InvariantError)
+    }
+
+    /// Whether the interpreter's verdict `found` is the compiled error `v` as TLC raises it
+    fn same_error(self, v: &Verdict, found: &Verdict) -> bool {
+        match (self, v, found) {
+            (Self::NextError, _, Verdict::Error(EvalError::Next { .. })) => true,
+            (
+                Self::InvariantError,
+                Verdict::Error(EvalError::Invariant(n)),
+                Verdict::Error(EvalError::Invariant(m) | EvalError::InvariantReplayed(m)),
+            ) => n == m,
+            _ => false,
+        }
+    }
 }
 
 /// Tier 0 after the compiled pipeline: when it refused the spec or overflowed, the
@@ -393,7 +427,7 @@ pub(crate) fn fallback(
     };
     // a cold check the interpreter declined already met the error and handed it on as one
     // the compiled pipeline reports with the same exit code, or does not evaluate the spec
-    if recheck == Recheck::NextError
+    if recheck.bounded()
         && report
             .tier0
             .as_ref()
@@ -426,7 +460,7 @@ pub(crate) fn fallback(
         },
         // a fixed state limit and no time limit, so whether the interpreter answers depends
         // neither on how busy the machine is nor on the cold check's tuning
-        Recheck::NextError => warpspec_interp::Limits {
+        Recheck::NextError | Recheck::InvariantError => warpspec_interp::Limits {
             max_distinct: Some(RECHECK_MAX_STATES),
             max_elapsed: None,
             memory: memory_limit(),
@@ -441,9 +475,9 @@ pub(crate) fn fallback(
         Use::Fallback,
         limits,
     );
-    if recheck == Recheck::NextError {
+    if recheck.bounded() {
         return match found {
-            Ok(Some(found @ Verdict::Error(EvalError::Next { .. }))) => {
+            Ok(Some(found)) if recheck.same_error(&v, &found) => {
                 adopt(report, tried);
                 *after = tried_after;
                 crate::check::note_to(
@@ -462,9 +496,9 @@ pub(crate) fn fallback(
                 Stop::new(
                     StopKind::Runner,
                     format!(
-                        "the compiled pipeline met an error computing a successor, where the \
-                         tier-0 interpreter found `{}`; the two disagree, so the check gives \
-                         neither",
+                        "the compiled pipeline met `{}`, where the tier-0 interpreter found \
+                         `{}`; the two disagree, so the check gives neither",
+                        v.label(),
                         found.label()
                     ),
                 )
@@ -738,7 +772,8 @@ fn run(
     };
     // TLC's exit for an error is the compiled pipeline's to report on a cold check, which
     // has it, except for a standard-module exception computing a successor (TLC's exit 255),
-    // which no compiled runner tells from another error, so the interpreter reports it
+    // which no compiled runner tells from another error, and an invariant's error on a
+    // successor, so the interpreter reports them
     let handed = match &r.verdict {
         warpspec_interp::Verdict::Passed
         | warpspec_interp::Verdict::Violated { .. }
@@ -750,6 +785,12 @@ fn run(
         }
         warpspec_interp::Verdict::InitError {
             at: warpspec_interp::InitStep::Incomplete,
+            ..
+        } => false,
+        // TLC's exit for an invariant that fails to evaluate on a successor follows its
+        // replay of the step, which only the interpreter runs
+        warpspec_interp::Verdict::InvariantError {
+            at: InvariantErrorAt::Successor(_),
             ..
         } => false,
         warpspec_interp::Verdict::InvariantError { .. }
@@ -854,10 +895,19 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats, ints: Ints) 
         // TLC raises an error on an initial state while it computes them, exiting 75
         V::InvariantError {
             invariant,
-            initial: Some(_),
+            at: InvariantErrorAt::Initial(_),
             ..
         } => Verdict::Error(EvalError::InitInvariant(invariant)),
-        V::InvariantError { invariant, .. } => Verdict::Error(EvalError::Invariant(invariant)),
+        V::InvariantError {
+            invariant,
+            at: InvariantErrorAt::Successor(Replay::Quiet),
+            ..
+        } => Verdict::Error(EvalError::Invariant(invariant)),
+        V::InvariantError {
+            invariant,
+            at: InvariantErrorAt::Successor(Replay::Raised),
+            ..
+        } => Verdict::Error(EvalError::InvariantReplayed(invariant)),
         // TLC exits 14 for a false Assert computing a successor, 255 for a standard-module
         // EvalException (e.g. `\div` by 0 in Next or VIEW), and 75 for another error; an
         // overflow is TLC's 255 only under --tlc-ints, as the compiled pipeline reports it
@@ -910,7 +960,8 @@ fn stopped(v: &warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Option<S
             ..
         } => return None,
         V::InvariantError {
-            initial: Some(t), ..
+            at: InvariantErrorAt::Initial(t),
+            ..
         }
         | V::InitError {
             at: InitStep::State(t),

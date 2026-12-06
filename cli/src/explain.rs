@@ -41,7 +41,10 @@ fn site(verdict: &Verdict) -> Option<Site> {
             action: action.clone(),
         },
         Verdict::Error(
-            EvalError::Invariant(n) | EvalError::InitInvariant(n) | EvalError::SimInitInvariant(n),
+            EvalError::Invariant(n)
+            | EvalError::InvariantReplayed(n)
+            | EvalError::InitInvariant(n)
+            | EvalError::SimInitInvariant(n),
         ) => Site::Invariant(n.clone()),
         _ => return None,
     })

@@ -45,6 +45,10 @@ pub enum Tlc<'a> {
     Evaluation,
     /// Exit 76, an evaluation error TLC raises checking an invariant on a successor, with trace
     InvEvaluation(&'a [Value]),
+    /// An invariant's evaluation error on a successor, with TLC's exit once it replays the
+    /// step (75 where the replay raises another error, else 76), the trace, and the distinct
+    /// states and queue TLC closes with
+    InvReplay(i32, &'a [Value], (u64, u64)),
     /// Exit 75, an evaluation error TLC raises evaluating Init itself
     InitEvaluation,
     /// An error computing a successor: TLC's exit code, the report's error kind
@@ -245,6 +249,13 @@ pub fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value
             assert_eq!(code, Some(76), "{at}");
             assert_eq!(v["error"]["kind"], "evaluation", "{at}");
             assert_eq!(states(), *trace, "{at}");
+        }
+        Tlc::InvReplay(exit, trace, (distinct, queue)) => {
+            assert_eq!(code, Some(*exit), "{at}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+            assert_eq!(states(), *trace, "{at}");
+            assert_eq!(v["stopped_bfs"]["distinct"], *distinct, "{at}");
+            assert_eq!(v["stopped_bfs"]["queue"], *queue, "{at}");
         }
         Tlc::InitEvaluation => {
             assert_eq!(code, Some(75), "{at}");

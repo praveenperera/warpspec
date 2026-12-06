@@ -83,8 +83,7 @@ pub enum Verdict {
     InvariantError {
         invariant: String,
         message: String,
-        /// TLC's totals where the state is an initial one, none for a later state
-        initial: Option<InitTotals>,
+        at: InvariantErrorAt,
     },
     Deadlock,
     /// A PROPERTY's state predicate fails on an initial state, or its `[][A]_v` on a step
@@ -108,6 +107,31 @@ pub enum Verdict {
     Assumption {
         message: String,
     },
+}
+
+/// Where evaluating an invariant raised an error, which decides TLC's exit code and totals
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvariantErrorAt {
+    /// An initial state, which TLC reports as an error computing the initial states (exit
+    /// 75), with TLC's totals there
+    Initial(InitTotals),
+    /// A successor, after which TLC replays the step it came from
+    Successor(Replay),
+}
+
+/// What TLC's replay of a step met. Once an invariant fails to evaluate on a successor, TLC
+/// generates the successors of the state it came from again with its call-stack tool, to
+/// place the error (`ModelChecker.doNext`), with the visited set it has: it checks the
+/// invariants of each successor it has not seen, adding it to the distinct states and
+/// queueing it, and every step's `[][A]_v`, and stops at the first that fails
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replay {
+    /// The replay finished, or stopped on a false check, which TLC reports no further: the
+    /// invariant's error stands (exit 76)
+    Quiet,
+    /// Evaluating an invariant on a successor it had not seen raised TLC's own error, which
+    /// TLC exits with in place of the invariant's (exit 75)
+    Raised,
 }
 
 /// Where computing the initial states raised an error
@@ -1301,7 +1325,13 @@ impl<'m, 'p> Search<'m, 'p> {
                     }));
                 }
                 if let Some(f) = found {
-                    return self.failed(f);
+                    let replay = match &f {
+                        Failure::Invariant(_, _, Breach::Error { .. }) => {
+                            self.replay(i, &s, depth, &mut buf)?
+                        }
+                        _ => Replay::Quiet,
+                    };
+                    return self.failed_after(f, replay);
                 }
                 if count == 0 && self.prog.check_deadlock {
                     return self.failed(Failure::Deadlock(i));
@@ -1434,8 +1464,123 @@ impl<'m, 'p> Search<'m, 'p> {
             .map(|k| Failure::Property(PropertyKind::Action, k, at)))
     }
 
+    /// TLC's replay of the successors of kept state `i`, at depth `depth`, after an invariant
+    /// failed to evaluate on one of them: what it met, with the states it kept counted and
+    /// queued. One whose outcome the interpreter cannot place is refused: an error computing
+    /// a successor, whose order against the checks of earlier successors TLC sets by how it
+    /// splits Next into actions, an error whose exit TLC takes from the Java class of its
+    /// exception, and a print or register write, which TLC's replay makes again
+    fn replay(
+        &mut self,
+        i: u32,
+        s: &Rc<[Value]>,
+        depth: u64,
+        buf: &mut Vec<Option<Value>>,
+    ) -> R<Replay> {
+        let (m, prog) = (self.m, self.prog);
+        let effects = (m.prints.borrow().len(), m.regs.borrow().clone());
+        m.level.set(depth);
+        let mut succs: Vec<(Rc<[Value]>, Label)> = Vec::new();
+        let res = {
+            let mut emit = |t: &[Value], act: &crate::action::Act| -> R<bool> {
+                succs.push((Rc::from(t), act.label()));
+                Ok(true)
+            };
+            let mut sink = Sink::new(&mut emit);
+            let start: Rc<str> = Rc::from("Next");
+            enumerate_named(m, &prog.next, &None, s, buf, &start, &mut sink)
+        };
+        buf.iter_mut().for_each(|x| *x = None);
+        if let Err(f) = res {
+            return Err(match f.fault {
+                u @ (Fault::Unsupported(_) | Fault::MaybeEval(_)) => u,
+                _ => Fault::unsupported(
+                    "an error computing a successor in TLC's replay of the step an invariant \
+                     failed to evaluate on, which TLC orders by how it splits Next",
+                ),
+            });
+        }
+        // an error past the one TLC reports takes its exit from the Java class of TLC's
+        // exception, which the interpreter does not tell apart
+        let refused = |why: &dyn std::fmt::Display| {
+            Fault::unsupported(format!(
+                "an error in TLC's replay of the step an invariant failed to evaluate on, whose \
+                 exit TLC takes from its Java class: {why}"
+            ))
+        };
+        let placed = |f: Fault| match f {
+            u @ (Fault::Unsupported(_) | Fault::MaybeEval(_)) => u,
+            f => refused(&f),
+        };
+        let mut queued = 0u64;
+        let mut met = Replay::Quiet;
+        for (t, label) in succs {
+            let kept = match self.in_model(Some(s), &t, depth + 1).map_err(placed)? {
+                InModel::Kept => true,
+                InModel::Pruned => false,
+                InModel::NotBoolean(_) => {
+                    return Err(Fault::unsupported(
+                        "a CONSTRAINT that is not a Boolean in TLC's replay of the step an \
+                         invariant failed to evaluate on",
+                    ));
+                }
+            };
+            // TLC checks the invariants of a successor the constraints prune every time
+            let unseen = !kept || self.seen.insert(self.key(&t, depth + 1).map_err(placed)?);
+            if kept && unseen {
+                self.keep(Node {
+                    state: t.clone(),
+                    parent: Some(i),
+                    action: Some(label),
+                    level: depth + 1,
+                })?;
+            }
+            if unseen {
+                match self.invariants(&t, depth + 1).map_err(placed)? {
+                    None => {}
+                    Some((_, Breach::False)) => break,
+                    Some((
+                        _,
+                        Breach::Error {
+                            raised: Raised::Tlc | Raised::Sourced,
+                            ..
+                        },
+                    )) => {
+                        met = Replay::Raised;
+                        break;
+                    }
+                    Some((_, Breach::Error { message, .. })) => {
+                        return Err(refused(&message));
+                    }
+                }
+            }
+            if self
+                .properties(PropertyKind::Action, Some(s), &t, depth)?
+                .is_some()
+            {
+                break;
+            }
+            if kept && unseen {
+                queued += 1;
+            }
+        }
+        if (m.prints.borrow().len(), m.regs.borrow().clone()) != effects {
+            return Err(Fault::unsupported(
+                "a print or register write in TLC's replay of the step an invariant failed to \
+                 evaluate on, which TLC makes again",
+            ));
+        }
+        self.stats.queue += queued;
+        Ok(met)
+    }
+
     /// The verdict and trace for the failure that stopped the search
     fn failed(&self, f: Failure) -> R<(Verdict, Option<Trace>)> {
+        self.failed_after(f, Replay::Quiet)
+    }
+
+    /// [`Self::failed`], where TLC's replay of the failing step met `replay`
+    fn failed_after(&self, f: Failure, replay: Replay) -> R<(Verdict, Option<Trace>)> {
         Ok(match f {
             Failure::Deadlock(i) => {
                 let path = self.path(&At::Kept(i));
@@ -1451,8 +1596,13 @@ impl<'m, 'p> Search<'m, 'p> {
                             Verdict::InvariantError {
                                 invariant: name,
                                 message,
-                                initial: (path.len() == 1)
-                                    .then(|| raised.totals(self.stats.generated, self.all_initial)),
+                                at: if path.len() == 1 {
+                                    InvariantErrorAt::Initial(
+                                        raised.totals(self.stats.generated, self.all_initial),
+                                    )
+                                } else {
+                                    InvariantErrorAt::Successor(replay)
+                                },
                             },
                             Some(t),
                         )

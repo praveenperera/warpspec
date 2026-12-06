@@ -165,3 +165,9 @@ mod lazy_sets;
 
 #[path = "soundness_audit/fresh_constants.rs"]
 mod fresh_constants;
+
+#[path = "soundness_audit/spec_conjuncts.rs"]
+mod spec_conjuncts;
+
+#[path = "soundness_audit/invariant_replay.rs"]
+mod invariant_replay;

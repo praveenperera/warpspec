@@ -57,7 +57,7 @@ The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, beca
 | temporal, initial-state or action property violated | 13 | `counterexample` |
 | a false `Assert` in an action or a `[][A]_v` property | 14 | `fail` |
 | an action whose evaluation failed (`next_evaluation`), or an error evaluating Init | 75 | `fail` |
-| an invariant whose evaluation failed | 76, or 75 on an initial state | `fail` (spec_eval) |
+| an invariant whose evaluation failed | 76, or 75 on an initial state or where TLC's replay of the step fails another invariant evaluation | `fail` (spec_eval) |
 | another error evaluating a `[][A]_v` property | 255 | `fail` |
 | `view_evaluation`: the cfg's VIEW failed to evaluate on an initial state | 75 | `fail` |
 | `property_evaluation`: a PROPERTY's initial predicate, or a temporal state predicate as TLC computes Init again after another raised, failed to evaluate on an initial state | 75 | `fail` |

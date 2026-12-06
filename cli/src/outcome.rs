@@ -163,6 +163,10 @@ pub enum EvalError {
     Assumption(String),
     /// Evaluating the named invariant raised an error, such as a failed Assert
     Invariant(String),
+    /// Evaluating the named invariant raised an error on a successor, and TLC's replay of the
+    /// step it came from, which TLC runs to place that error, raised another error of TLC's
+    /// own evaluating an invariant on a successor TLC had not seen (TLC's exit 75)
+    InvariantReplayed(String),
     /// Evaluating the named invariant raised an error on an initial state, which TLC raises
     /// while it still computes the initial states (TLC's exit 75), as the one-state trace
     /// to it shows
@@ -787,6 +791,7 @@ impl Verdict {
                 }
                 | EvalError::Init(_)
                 | EvalError::InitInvariant(_)
+                | EvalError::InvariantReplayed(_)
                 | EvalError::InitAtom(_)
                 | EvalError::InitView,
             ) => 75,
@@ -1469,7 +1474,10 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
     let violation = raw.and_then(|v| v.get("violation"));
     let field = |k: &str| violation.and_then(|v| v.get(k)).and_then(Value::as_str);
     match e {
-        EvalError::Invariant(n) | EvalError::InitInvariant(n) | EvalError::SimInitInvariant(n) => {
+        EvalError::Invariant(n)
+        | EvalError::InvariantReplayed(n)
+        | EvalError::InitInvariant(n)
+        | EvalError::SimInitInvariant(n) => {
             field("kind") == Some("invariant evaluation error") && field("name") == Some(n.as_str())
         }
         EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => {

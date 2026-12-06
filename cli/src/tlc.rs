@@ -1922,7 +1922,9 @@ fn failure(
                     error(2104, format!("{m}."))
                 }
                 EvalError::Assumption(m) => error(2105, format!("{m}.")),
-                EvalError::Invariant(n) => error(2111, format!("Evaluating invariant {n} failed.")),
+                EvalError::Invariant(n) | EvalError::InvariantReplayed(n) => {
+                    error(2111, format!("Evaluating invariant {n} failed."))
+                }
                 // TLC's EC.TLC_INVARIANT_VIOLATED_LEVEL and EC.TLC_LIVE_FORMULA_TAUTOLOGY
                 EvalError::InvariantLevel(n) => error(
                     2146,

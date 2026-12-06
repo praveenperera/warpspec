@@ -5692,13 +5692,36 @@ fn refuse_spec_constants(
     let Ok(parts) = g.spec_parts(spec) else {
         return Ok(());
     };
+    let is_constant = |n: &str| {
+        g.vars.iter().all(|v| v != n)
+            && (constants.contains(n)
+                || startup_constant(g, levels, g.subst.get(n).map_or(n, String::as_str)).is_some())
+    };
+    // a constant TLC reaches through a LET or an application, by its value, or as one that
+    // may not be TRUE where the generator does not hold it
+    let held = |n: &str| {
+        is_constant(n).then(|| match startup_value(g, &Ast::Ident(n.to_string())) {
+            Startup::Value(v) => v,
+            Startup::Error(_) | Startup::Unknown => CV::Bool(false),
+        })
+    };
     for a in parts.inits {
         let constant = match a {
             Ast::Bool(b) => !b,
-            Ast::Ident(n) if g.vars.iter().all(|v| v != n) => {
-                constants.contains(n.as_str())
-                    || startup_constant(g, levels, g.subst.get(n).map_or(n, String::as_str))
-                        .is_some()
+            Ast::Ident(n) => is_constant(n),
+            // TLC follows a LET to its body and an operator to its body with the arguments in
+            // place, splitting the conjunctions it reaches, and reads each constant there by
+            // its value; one that may not be TRUE is refused, though TLC makes a part of
+            // state level an initial predicate whole
+            Ast::Let(..) | Ast::Apply(..) => {
+                if liveness::Live::refused_conjunct(g, a, &None, &held).is_some() {
+                    bail!(
+                        "a SPECIFICATION whose conjunct reaches, through a LET or an \
+                         operator's application, a constant which may not be TRUE is not \
+                         supported: TLC reads it by its value as it reads the cfg"
+                    );
+                }
+                false
             }
             _ => false,
         };

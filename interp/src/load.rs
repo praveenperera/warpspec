@@ -165,14 +165,58 @@ pub(crate) enum SpecConstant {
     Def(String, OpId),
 }
 
-/// How TLC reads a conjunct of the SPECIFICATION that is not temporal
-enum SpecConjunct {
-    /// A state predicate, part of the initial predicate
-    State,
-    /// A constant TRUE, which TLC drops
-    Dropped,
-    /// A constant TLC evaluates at startup
-    Check(SpecConstant),
+/// How TLC reads a conjunct of the SPECIFICATION that is not temporal, through the LETs and
+/// operator applications `SpecProcessor.processConfigSpec` sees through: the constants it
+/// evaluates at startup, in its order, and whether a part is a state predicate, which puts
+/// the conjunct in the initial predicate; a conjunct of constant TRUEs alone is dropped
+#[derive(Default)]
+struct SpecConjunct {
+    checks: Vec<SpecConstant>,
+    state: bool,
+}
+
+/// What a name in the scope of a SPECIFICATION conjunct TLC unfolds is bound to
+enum SpecBound<'b> {
+    /// A parameter of an applied operator, bound to the argument in the caller's scope
+    Param(&'b str, &'b Ast, SpecScope<'b>),
+    /// A LET definition, whose body is read in the scope of its LET
+    Let(&'b Rc<Def>, SpecScope<'b>),
+}
+
+/// The parameters and LET definitions around a part of a SPECIFICATION conjunct, innermost
+/// first; TLA+ forbids shadowing, so a name is bound once
+type SpecScope<'b> = Option<Rc<SpecFrame<'b>>>;
+
+struct SpecFrame<'b> {
+    bound: SpecBound<'b>,
+    up: SpecScope<'b>,
+}
+
+fn spec_lookup<'s, 'b>(scope: &'s SpecScope<'b>, n: &str) -> Option<&'s SpecBound<'b>> {
+    let mut at = scope.as_deref();
+    while let Some(f) = at {
+        let named = match &f.bound {
+            SpecBound::Param(p, ..) => *p,
+            SpecBound::Let(d, _) => d.name.as_str(),
+        };
+        if named == n {
+            return Some(&f.bound);
+        }
+        at = f.up.as_deref();
+    }
+    None
+}
+
+/// `scope` with the definitions of a LET, each read where it is defined: after the ones
+/// before it; a RECURSIVE one that names a later one sees it as a name TLC leaves whole
+fn spec_let<'b>(scope: &SpecScope<'b>, defs: &'b [Rc<Def>]) -> SpecScope<'b> {
+    defs.iter().fold(scope.clone(), |up, d| {
+        spec_bind(up.clone(), SpecBound::Let(d, up))
+    })
+}
+
+fn spec_bind<'b>(up: SpecScope<'b>, bound: SpecBound<'b>) -> SpecScope<'b> {
+    Some(Rc::new(SpecFrame { bound, up }))
 }
 
 /// An INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT that TLC checks at startup as it
@@ -1255,10 +1299,10 @@ impl<'a> Loader<'a> {
                 let (conjuncts, next) = self.spec_parts(&d.body)?;
                 let mut inits = Vec::new();
                 for a in conjuncts {
-                    match self.spec_conjunct(a, &ops)? {
-                        SpecConjunct::State => inits.push(a),
-                        SpecConjunct::Dropped => {}
-                        SpecConjunct::Check(c) => spec_checks.push(c),
+                    let c = self.spec_conjunct(a, &ops)?;
+                    spec_checks.extend(c.checks);
+                    if c.state {
+                        inits.push(a);
                     }
                 }
                 // TLC reports a missing initial predicate once it has checked the constant
@@ -1716,42 +1760,227 @@ impl<'a> Loader<'a> {
         }
     }
 
-    /// The conjunct `a` of a SPECIFICATION as TLC reads one that names a constant: `TRUE` and
-    /// a cfg value TRUE are dropped, `FALSE` and a constant definition are checked at startup;
-    /// another value TLC words its own way, so it is refused
+    /// The conjunct `a` of a SPECIFICATION as `SpecProcessor.processConfigSpec` reads it: it
+    /// sees through LET and the application of a defined operator to the parts of a
+    /// conjunction, drops `TRUE` and a cfg value TRUE, checks `FALSE` and a constant
+    /// definition at startup, and makes any other part of state level an initial predicate;
+    /// another constant TLC words its own way, and a part above state level is liveness or an
+    /// error, so both are refused
     fn spec_conjunct(&self, a: &Ast, ops: &[OpDef]) -> L<SpecConjunct> {
-        let n = match a {
-            Ast::Bool(true) => return Ok(SpecConjunct::Dropped),
-            Ast::Bool(false) => {
-                return Ok(SpecConjunct::Check(SpecConstant::False("FALSE".into())));
+        let mut out = SpecConjunct::default();
+        self.spec_unfold(a, &None, ops, &mut out, 0)?;
+        Ok(out)
+    }
+
+    fn spec_unfold<'b>(
+        &'b self,
+        a: &'b Ast,
+        scope: &SpecScope<'b>,
+        ops: &[OpDef],
+        out: &mut SpecConjunct,
+        depth: u32,
+    ) -> L<()> {
+        if depth > UNFOLD_DEPTH {
+            return Err(cyclic("SPECIFICATION"));
+        }
+        let leaf = |out: &mut SpecConjunct| -> L<()> {
+            if self.spec_level(a, scope, 0) > 1 {
+                return Err(unsupported(
+                    "a conjunct of the SPECIFICATION above state level that is not [][Next]_vars \
+                     or fairness",
+                ));
             }
-            Ast::Ident(n) if !self.vars.contains_key(n) => n,
-            _ => return Ok(SpecConjunct::State),
+            out.state = true;
+            Ok(())
         };
+        match a {
+            Ast::Bool(true) => Ok(()),
+            Ast::Bool(false) => {
+                out.checks.push(SpecConstant::False("FALSE".into()));
+                Ok(())
+            }
+            Ast::And(xs) => xs
+                .iter()
+                .try_for_each(|x| self.spec_unfold(x, scope, ops, out, depth + 1)),
+            Ast::Let(defs, body) => {
+                let inner = spec_let(scope, defs);
+                self.spec_unfold(body, &inner, ops, out, depth + 1)
+            }
+            Ast::Ident(n) => match spec_lookup(scope, n) {
+                Some(SpecBound::Param(_, arg, s)) => {
+                    self.spec_unfold(arg, &s.clone(), ops, out, depth + 1)
+                }
+                // TLC makes a definition of state level an initial predicate and sees
+                // through any other
+                Some(SpecBound::Let(d, s)) if d.params.is_empty() => {
+                    if self.spec_level(&d.body, s, 0) == 1 {
+                        out.state = true;
+                        Ok(())
+                    } else {
+                        self.spec_unfold(&d.body, &s.clone(), ops, out, depth + 1)
+                    }
+                }
+                Some(SpecBound::Let(..)) => Err(unsupported(format!(
+                    "the operator {n} named without arguments in the SPECIFICATION"
+                ))),
+                None => self.spec_name(n, ops, out),
+            },
+            Ast::Apply(n, args) => {
+                let (d, s) = match spec_lookup(scope, n) {
+                    Some(SpecBound::Let(d, s)) => (*d, s.clone()),
+                    Some(SpecBound::Param(..)) => return leaf(out),
+                    // TLC leaves a RECURSIVE operator and an operator of the standard modules
+                    // whole, so they are a state predicate or nothing TLC can check
+                    None => match self.def_named(n) {
+                        Some((_, d))
+                            if !is_standard_op(n)
+                                && !n.contains('!')
+                                && !self.reaches(n, &d.body, &mut HashSet::new(), 0) =>
+                        {
+                            (d, None)
+                        }
+                        _ => return leaf(out),
+                    },
+                };
+                if d.params.len() != args.len() || d.op_arity.iter().any(|&k| k > 0) {
+                    return leaf(out);
+                }
+                let inner = d.params.iter().zip(args).fold(s, |up, (p, arg)| {
+                    spec_bind(up, SpecBound::Param(p.as_str(), arg, scope.clone()))
+                });
+                self.spec_unfold(&d.body, &inner, ops, out, depth + 1)
+            }
+            _ => leaf(out),
+        }
+    }
+
+    /// A name `n` outside any LET or parameter in a conjunct of the SPECIFICATION: a constant
+    /// TLC checks at startup, or a state predicate
+    fn spec_name(&self, n: &str, ops: &[OpDef], out: &mut SpecConjunct) -> L<()> {
         let refuse = || {
             Err(unsupported(format!(
                 "the SPECIFICATION's conjunct {n}, a constant TLC does not read as TRUE or FALSE"
             )))
         };
+        if self.vars.contains_key(n) {
+            out.state = true;
+            return Ok(());
+        }
         if let Some(v) = self.consts.get(n) {
             return match v {
-                Value::Bool(true) => Ok(SpecConjunct::Dropped),
-                Value::Bool(false) => Ok(SpecConjunct::Check(SpecConstant::False(n.clone()))),
+                Value::Bool(true) => Ok(()),
+                Value::Bool(false) => {
+                    out.checks.push(SpecConstant::False(n.to_string()));
+                    Ok(())
+                }
                 _ => refuse(),
             };
         }
+        let ident = Ast::Ident(n.to_string());
         match self.def_named(n) {
+            Some(_) if !self.primeless(&ident) => Err(unsupported(format!(
+                "the SPECIFICATION's conjunct {n}, which is above state level"
+            ))),
             Some((id, d))
-                if d.params.is_empty() && !self.above_constant(a, &mut HashSet::new()) =>
+                if d.params.is_empty() && !self.above_constant(&ident, &mut HashSet::new()) =>
             {
                 if ops[id as usize].kept && !self.replace.contains_key(n) {
-                    Ok(SpecConjunct::Check(SpecConstant::Def(n.clone(), id)))
+                    out.checks.push(SpecConstant::Def(n.to_string(), id));
+                    Ok(())
                 } else {
                     refuse()
                 }
             }
-            _ => Ok(SpecConjunct::State),
+            _ => {
+                out.state = true;
+                Ok(())
+            }
         }
+    }
+
+    /// The level of `a` read in `scope`, a parameter at its argument's: 0 for a constant, 1
+    /// for a state function, 2 for anything higher, or for a definition nested too deep to
+    /// tell
+    fn spec_level<'b>(&'b self, a: &'b Ast, scope: &SpecScope<'b>, depth: u32) -> u8 {
+        if depth > UNFOLD_DEPTH {
+            return 2;
+        }
+        match a {
+            Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal(..) => {
+                return 2;
+            }
+            Ast::Bin(op, ..) if *op == "\\cdot" => return 2,
+            Ast::Let(defs, body) => {
+                return self.spec_level(body, &spec_let(scope, defs), depth + 1);
+            }
+            _ => {}
+        }
+        let (Ast::Ident(n) | Ast::Apply(n, _)) = a else {
+            return lower::children(a)
+                .into_iter()
+                .map(|c| self.spec_level(c, scope, depth + 1))
+                .max()
+                .unwrap_or(0);
+        };
+        let args = match a {
+            Ast::Apply(_, args) => args
+                .iter()
+                .map(|c| self.spec_level(c, scope, depth + 1))
+                .max()
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let own = match spec_lookup(scope, n) {
+            Some(SpecBound::Param(_, arg, s)) => self.spec_level(arg, &s.clone(), depth + 1),
+            Some(SpecBound::Let(d, s)) => {
+                // the parameters of a LET operator are as constant as SANY takes them
+                let inner = d.params.iter().fold(s.clone(), |up, p| {
+                    spec_bind(up, SpecBound::Param(p.as_str(), &Ast::Bool(true), None))
+                });
+                self.spec_level(&d.body, &inner, depth + 1)
+            }
+            None => {
+                let ident = Ast::Ident(n.clone());
+                if self.vars.contains_key(n.as_str()) {
+                    1
+                } else if !self.primeless(&ident) {
+                    2
+                } else if self.above_constant(&ident, &mut HashSet::new()) {
+                    1
+                } else {
+                    0
+                }
+            }
+        };
+        own.max(args)
+    }
+
+    /// Whether `a` names the definition `target`, directly or through the definitions it
+    /// names, so the definition is recursive
+    fn reaches<'b>(
+        &'b self,
+        target: &str,
+        a: &'b Ast,
+        seen: &mut HashSet<&'b str>,
+        depth: u32,
+    ) -> bool {
+        if depth > 256 {
+            return true;
+        }
+        if let Ast::Ident(n) | Ast::Apply(n, _) = a {
+            if n == target {
+                return true;
+            }
+            if let Some((_, d)) = self.def_named(n)
+                && seen.insert(n.as_str())
+                && self.reaches(target, &d.body, seen, depth + 1)
+            {
+                return true;
+            }
+        }
+        lower::children(a)
+            .into_iter()
+            .any(|c| self.reaches(target, c, seen, depth + 1))
     }
 
     fn spec_def(&self, n: &str) -> Option<&Rc<Def>> {

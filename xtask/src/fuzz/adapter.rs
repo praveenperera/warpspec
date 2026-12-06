@@ -48,7 +48,8 @@ pub enum Outcome {
     Counterexample { exit: TlcViolation, what: String },
     /// An error TLC reports as a failed evaluation, with TLC's exit code: a false `Assert` (14),
     /// an action whose evaluation failed or the cfg's VIEW on an initial state (75), an
-    /// invariant whose evaluation failed (76), or a `[][A]_v` property's other error (255)
+    /// invariant whose evaluation failed (76), or a standard-module exception computing a
+    /// successor, such as `\div` by 0, or a `[][A]_v` property's other error (255)
     EvalError { exit: u8, message: String },
     /// A spec SANY rejects (150) or a cfg TLC rejects (151), with TLC's exit code
     Rejected { exit: u8, message: String },

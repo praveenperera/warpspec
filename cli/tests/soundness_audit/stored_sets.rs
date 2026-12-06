@@ -514,9 +514,12 @@ Inv == IF v = 0 THEN TRUE ELSE Cardinality({TRUE} \cup f) = 3",
             assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
             let trace = v["trace"].as_array().expect("a trace");
             assert_eq!(trace.len(), 2, "{at}: {v}");
-            assert_eq!(trace[0]["tla"]["f"], "{1, 2}", "{at}: {v}");
+            // tier 0, which reports an invariant's error on a successor itself, keeps the
+            // interval as TLC prints it; the compiled tiers list it
+            let f = if tier0_on(at) { "1..2" } else { "{1, 2}" };
+            assert_eq!(trace[0]["tla"]["f"], f, "{at}: {v}");
             assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
-            assert_eq!(trace[1]["tla"]["f"], "{1, 2}", "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["f"], f, "{at}: {v}");
         });
     }
     let name = "StoredIntervalUnionNext";

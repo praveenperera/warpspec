@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value as Json, json};
 
 use warpspec_interp::{
-    AfterAssigned, InitCount, InitStep, InitTotals, Limits, MemoryLimit, NextCause, Options,
-    PropertyKind, Report, Stop, Verdict, check,
+    AfterAssigned, InitCount, InitStep, InitTotals, InvariantErrorAt, Limits, MemoryLimit,
+    NextCause, Options, PropertyKind, Replay, Report, Stop, Verdict, check,
 };
 
 fn spec(name: &str) -> PathBuf {
@@ -107,12 +107,13 @@ fn assert_evaluates_its_message_on_an_initial_state() {
                 Verdict::InvariantError {
                     invariant,
                     message,
-                    initial,
+                    at,
                     ..
                 },
             ..
         }) => {
-            assert_eq!((invariant.as_str(), initial.is_some()), ("Inv", true));
+            assert_eq!(invariant, "Inv");
+            assert!(matches!(at, InvariantErrorAt::Initial(_)), "{at:?}");
             assert!(message.contains("\\div"), "{message}");
         }
         other => panic!("expected an invariant error, got {other:?}"),
@@ -276,7 +277,7 @@ fn an_init_error_says_whether_init_or_a_state_check_raised_it() {
     assert!(matches!(
         run("InitInvErr").map(|r| r.verdict),
         Ok(Verdict::InvariantError {
-            initial: Some(InitTotals::SoFar),
+            at: InvariantErrorAt::Initial(InitTotals::SoFar),
             ..
         })
     ));
@@ -390,7 +391,7 @@ fn the_finiteness_of_a_difference_of_infinite_sets_is_tlcs_error() {
                 Verdict::InvariantError {
                     invariant,
                     message,
-                    initial: Some(_),
+                    at: InvariantErrorAt::Initial(_),
                     ..
                 },
             ..
@@ -832,7 +833,7 @@ fn a_cardinality_past_tlcs_integers_is_tlcs_overflow() {
                 Verdict::InvariantError {
                     invariant,
                     message,
-                    initial: Some(InitTotals::SoFar),
+                    at: InvariantErrorAt::Initial(InitTotals::SoFar),
                     ..
                 },
             ..
@@ -1049,7 +1050,7 @@ fn tlc_eval_lists_an_interval_and_keeps_what_tlc_keeps() {
     // TLC fails to list Nat \cup {-1} (exit 75 on the initial state)
     let r = run("TlcEvalUnlisted").expect("TlcEvalUnlisted checks");
     assert!(
-        matches!(&r.verdict, Verdict::InvariantError { invariant, initial: Some(_), .. } if invariant == "Inv"),
+        matches!(&r.verdict, Verdict::InvariantError { invariant, at: InvariantErrorAt::Initial(_), .. } if invariant == "Inv"),
         "{:?}",
         r.verdict
     );
@@ -1146,7 +1147,7 @@ fn membership_in_a_set_written_out_compares_its_members_in_order() {
     // initial state), where sorting the set first would refuse it
     let r = run("TypedSetTail").expect("TypedSetTail checks");
     assert!(
-        matches!(&r.verdict, Verdict::InvariantError { invariant, initial: Some(_), .. } if invariant == "Inv"),
+        matches!(&r.verdict, Verdict::InvariantError { invariant, at: InvariantErrorAt::Initial(_), .. } if invariant == "Inv"),
         "{:?}",
         r.verdict
     );
@@ -1182,7 +1183,7 @@ fn set_construction_enforces_max_set_size_and_mixed_kind_unions() {
     // default 1,000,000 bound rejects (1..500001) \cup (500002..1000001), matching TLC exit 75
     let r = run("UnionLimitOutput").expect("UnionLimitOutput checks");
     assert!(
-        matches!(&r.verdict, Verdict::InvariantError { invariant, initial: Some(_), .. } if invariant == "Inv"),
+        matches!(&r.verdict, Verdict::InvariantError { invariant, at: InvariantErrorAt::Initial(_), .. } if invariant == "Inv"),
         "{:?}",
         r.verdict
     );
@@ -1204,7 +1205,7 @@ fn set_construction_enforces_max_set_size_and_mixed_kind_unions() {
     let start = Instant::now();
     let r = run("UnionLeftLarge").expect("UnionLeftLarge checks");
     assert!(
-        matches!(&r.verdict, Verdict::InvariantError { invariant, initial: Some(_), .. } if invariant == "Inv"),
+        matches!(&r.verdict, Verdict::InvariantError { invariant, at: InvariantErrorAt::Initial(_), .. } if invariant == "Inv"),
         "{:?}",
         r.verdict
     );
@@ -1216,7 +1217,7 @@ fn set_construction_enforces_max_set_size_and_mixed_kind_unions() {
     // 1 \in ({1} \cup {TRUE}) raises TLC's mixed-kind comparison error (exit 75)
     let r = run("UnionMixedHit").expect("UnionMixedHit checks");
     assert!(
-        matches!(&r.verdict, Verdict::InvariantError { invariant, initial: Some(_), .. } if invariant == "Inv"),
+        matches!(&r.verdict, Verdict::InvariantError { invariant, at: InvariantErrorAt::Initial(_), .. } if invariant == "Inv"),
         "{:?}",
         r.verdict
     );
@@ -1261,7 +1262,7 @@ fn lazy_set_constructors_defer_operand_checks_like_tlc() {
         let r = check(&p, &c, &Options::default(), Limits::default())
             .unwrap_or_else(|e| panic!("{name}: unexpected stop {e:?}"));
         assert!(
-            matches!(&r.verdict, Verdict::InvariantError { invariant, initial: Some(_), .. } if invariant == "Inv"),
+            matches!(&r.verdict, Verdict::InvariantError { invariant, at: InvariantErrorAt::Initial(_), .. } if invariant == "Inv"),
             "{name}: {:?}",
             r.verdict
         );
@@ -1300,7 +1301,7 @@ fn inv_error_on_init(name: &str) -> String {
                 Verdict::InvariantError {
                     invariant,
                     message,
-                    initial: Some(_),
+                    at: InvariantErrorAt::Initial(_),
                     ..
                 },
             ..
@@ -1492,7 +1493,7 @@ fn the_configured_set_bound_reaches_every_listing_and_intervals_stay_walkable() 
     for name in ["EvalProductBound", "StringProductBound"] {
         let r = run_with(name, name, &bound11).expect("checks");
         assert!(
-            matches!(&r.verdict, Verdict::InvariantError { invariant, initial: Some(_), message, .. }
+            matches!(&r.verdict, Verdict::InvariantError { invariant, at: InvariantErrorAt::Initial(_), message, .. }
                 if invariant == "Inv" && message.contains("too many elements (>11)")),
             "{name}: {:?}",
             r.verdict
@@ -1624,7 +1625,7 @@ fn let_aliases_resolve_as_assignment_targets_in_init_next_unchanged_and_enabled(
             &r.verdict,
             Verdict::InvariantError {
                 invariant,
-                initial: Some(_),
+                at: InvariantErrorAt::Initial(_),
                 ..
             } if invariant == "Inv"
         ),
@@ -1666,7 +1667,7 @@ fn a_quantifier_lists_its_set_under_the_set_bound() {
     };
     let r = run_with("QuantSetCapSmall", "QuantSetCapSmall", &bound10).expect("checks");
     assert!(
-        matches!(&r.verdict, Verdict::InvariantError { invariant, initial: Some(_), message, .. }
+        matches!(&r.verdict, Verdict::InvariantError { invariant, at: InvariantErrorAt::Initial(_), message, .. }
             if invariant == "Inv" && message.contains("too many elements (>10)")),
         "{:?}",
         r.verdict
@@ -1710,6 +1711,60 @@ fn a_lazy_set_operation_is_bounded_only_when_listed() {
             start.elapsed() < Duration::from_secs(5),
             "{name} took {:?}",
             start.elapsed()
+        );
+    }
+}
+
+#[test]
+fn a_specification_conjunct_is_read_through_let_and_application() {
+    // TLC 2026.11.28 follows a LET to its body and an operator to its body with the
+    // arguments in place, and stops on the FALSE or the constant it reaches
+    for (module, name) in [
+        ("SpecLetFalse", "FALSE"),
+        ("SpecIdFalse", "FALSE"),
+        ("SpecLetSplitFalse", "FALSE"),
+        ("SpecLetConstFalse", "C"),
+    ] {
+        assert_eq!(
+            config_error(run(module)),
+            format!("The spec is trivially false because {name} is false."),
+            "{module}"
+        );
+    }
+    // a LET of state level is an initial predicate whole, so its FALSE leaves no state
+    let r = run("SpecLetStateFalse").expect("a pass with no states");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (0, 0));
+    // the TRUE part is dropped and the state part joins Init
+    let r = run("SpecLetSplitTrue").expect("a pass");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+}
+
+#[test]
+fn an_invariant_error_on_a_successor_follows_tlcs_replay_of_the_step() {
+    // TLC 2026.11.28 generates x = 0's successors again to place the error, keeping the
+    // ones it had not seen: Inv fails to evaluate on the next one (exit 75), or holds and
+    // the state is queued (exit 76)
+    for (module, replay, queue) in [
+        ("ReplaySubset", Replay::Raised, 0),
+        ("ReplayDomain", Replay::Raised, 0),
+        ("ReplayQuiet", Replay::Quiet, 1),
+    ] {
+        let r = run(module).expect("an invariant error");
+        assert!(
+            matches!(
+                &r.verdict,
+                Verdict::InvariantError { invariant, at: InvariantErrorAt::Successor(at), .. }
+                    if invariant == "Inv" && *at == replay
+            ),
+            "{module}: {:?}",
+            r.verdict
+        );
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.queue),
+            (2, 3, queue),
+            "{module}"
         );
     }
 }
