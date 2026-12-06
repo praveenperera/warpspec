@@ -197,6 +197,7 @@ pub enum SetX {
 
 /// One operand of a lazy union `a \in (s1 \cup s2)` evaluated in source order before testing
 /// membership in TLC's `SetCupValue` order
+#[derive(Clone)]
 enum UnionSide<'a> {
     Val(V),
     Written(Vec<CV>),
@@ -205,6 +206,76 @@ enum UnionSide<'a> {
     /// A union with an operand TLC lists in one arm of a conditional and holds unlisted in
     /// the other: the union each arm makes, under the conditional's runtime value
     Arms(V, Box<UnionSide<'a>>, Box<UnionSide<'a>>),
+    /// `a \ b` for `a` TLC holds unlisted, which tests `a` then, where `a` holds the value,
+    /// `b` (`SetDiffValue.member`)
+    Diff(Box<UnionSide<'a>>, Box<UnionSide<'a>>),
+}
+
+/// An operand of a union staged once, in the order TLC evaluates it, as TLC holds it in each
+/// arm of the runtime conditionals the generator splits it on
+#[derive(Clone)]
+enum Operand<'a> {
+    /// The operand where the arm taken no longer decides how TLC holds it
+    One(Held, UnionSide<'a>),
+    /// The operand in each arm of the runtime condition, taken and not
+    Arms(V, Box<Operand<'a>>, Box<Operand<'a>>),
+}
+
+impl<'a> Operand<'a> {
+    /// The union side TLC tests membership in, in each arm
+    fn into_side(self) -> UnionSide<'a> {
+        match self {
+            Operand::One(_, side) => side,
+            Operand::Arms(c, t, f) => {
+                UnionSide::Arms(c, Box::new(t.into_side()), Box::new(f.into_side()))
+            }
+        }
+    }
+}
+
+/// The set operator combining two staged union operands. `\cap` is not one: TLC lists a
+/// listed operand's members the other holds, comparing each, which the generator does not
+/// model here
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SetOp {
+    Cup,
+    Diff,
+}
+
+impl SetOp {
+    fn parse(op: &str) -> Option<SetOp> {
+        match op {
+            "\\cup" => Some(SetOp::Cup),
+            "\\" => Some(SetOp::Diff),
+            _ => None,
+        }
+    }
+}
+
+/// How TLC holds a set whose hold no conditional leaves open
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Held {
+    Listed,
+    Lazy,
+}
+
+impl Held {
+    /// The order TLC tests `a \cup b` in, with `a` held as `self` and `b` as `o`
+    fn cup_order(self, o: Held) -> CupOrder {
+        match (self, o) {
+            (Held::Listed, Held::Listed) => CupOrder::Merged,
+            (Held::Lazy, Held::Listed) => CupOrder::RightFirst,
+            (_, Held::Lazy) => CupOrder::LeftFirst,
+        }
+    }
+
+    /// The hold of `a \cup b`: TLC merges two listed sets and keeps any other two lazy
+    fn cup(self, o: Held) -> Held {
+        match (self, o) {
+            (Held::Listed, Held::Listed) => Held::Listed,
+            _ => Held::Lazy,
+        }
+    }
 }
 
 /// How TLC holds the value of a set expression, which decides whether `\cup` merges its
@@ -245,27 +316,43 @@ impl SetHold {
         }
     }
 
+    /// The hold where no conditional leaves it open
+    fn held(self) -> Option<Held> {
+        match self {
+            SetHold::Listed => Some(Held::Listed),
+            SetHold::Lazy => Some(Held::Lazy),
+            SetHold::Arms => None,
+        }
+    }
+
     /// How TLC tests membership in `a \cup b` with `a` held as `self` and `b` as `o`
     fn cup_test(self, o: SetHold) -> CupTest {
-        match (self, o) {
-            (SetHold::Listed, SetHold::Listed) => CupTest::Merged,
-            (SetHold::Lazy, SetHold::Listed) => CupTest::RightFirst,
-            (_, SetHold::Lazy) => CupTest::LeftFirst,
+        match (self.held(), o.held()) {
+            (Some(a), Some(b)) => CupTest::Fixed(a.cup_order(b)),
+            // a lazy right operand is tested last whatever arm the left one takes
+            (None, Some(Held::Lazy)) => CupTest::Fixed(CupOrder::LeftFirst),
             _ => CupTest::ByArm,
         }
     }
 }
 
-/// How TLC tests membership in a union, from how it holds each operand
+/// The order TLC tests membership in a union in, once it holds both operands one way
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum CupTest {
+enum CupOrder {
     /// Both operands are listed, and TLC merges them into one listed set
     Merged,
     /// The left operand first, then the right one where the left one misses
     LeftFirst,
     /// A listed right operand before a lazy left one
     RightFirst,
-    /// Which of these applies depends on the arm of a conditional taken at run time
+}
+
+/// How TLC tests membership in a union, from how it holds each operand
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CupTest {
+    /// The same order whatever arm of a conditional is taken
+    Fixed(CupOrder),
+    /// The order depends on the arm of a conditional taken at run time
     ByArm,
 }
 
@@ -15361,7 +15448,7 @@ impl<'a> Gen<'a> {
             return Ok(None);
         };
         let test = self.set_hold(&senv, s1).cup_test(self.set_hold(&senv, s2));
-        if test == CupTest::Merged {
+        if test == CupTest::Fixed(CupOrder::Merged) {
             return Ok(None);
         }
         // TLC evaluates `a`, then `s1`, then `s2` before testing membership
@@ -15384,20 +15471,6 @@ impl<'a> Gen<'a> {
         None
     }
 
-    /// The conditional `s` is, written in place or named by definitions, LETs and operator
-    /// calls, as its condition, arms and their scope; None when `s` is no IF
-    fn if_parts(&self, env: &Env<'a>, s: &'a Ast) -> Option<(&'a Ast, &'a Ast, &'a Ast, Env<'a>)> {
-        const MAX_DEPTH: u32 = 32;
-        let (mut s, mut env) = (s, env.clone());
-        for _ in 0..MAX_DEPTH {
-            if let Ast::If(c, t, f) = s {
-                return Some((c, t, f, env));
-            }
-            (s, env) = self.set_body(&env, s)?;
-        }
-        None
-    }
-
     /// The lazy union `l \cup r`, its operands evaluated in source order, as TLC tests
     /// membership in it: merged where both are listed, a listed operand before a lazy one,
     /// and split on the conditional whose arm decides which of these applies
@@ -15409,36 +15482,19 @@ impl<'a> Gen<'a> {
     ) -> R<UnionSide<'a>> {
         let (hl, hr) = (self.set_hold(l.1, l.0), self.set_hold(r.1, r.0));
         let swap = match hl.cup_test(hr) {
-            CupTest::Merged => {
+            CupTest::Fixed(CupOrder::Merged) => {
                 let a = self.ev(cx, l.1, l.0)?;
                 let b = self.ev(cx, r.1, r.0)?;
                 return Ok(UnionSide::Val(self.set_cup(cx, a, b, true)?));
             }
-            CupTest::LeftFirst => false,
-            CupTest::RightFirst => true,
+            CupTest::Fixed(CupOrder::LeftFirst) => false,
+            CupTest::Fixed(CupOrder::RightFirst) => true,
             CupTest::ByArm => {
-                let split_left = hl == SetHold::Arms;
-                let (s, senv) = if split_left { l } else { r };
-                let Some((c, t, f, ienv)) = self.if_parts(senv, s) else {
-                    return Err(CUP_BY_ARM.into());
-                };
-                let cv = self.ev(cx, &ienv, c)?;
-                let side = |cx: &mut Cx, arm: &'a Ast| {
-                    if split_left {
-                        self.eval_cup_side(cx, (arm, &ienv), r)
-                    } else {
-                        self.eval_cup_side(cx, l, (arm, &ienv))
-                    }
-                };
-                return match cv {
-                    V::C(CV::Bool(true)) => side(cx, t),
-                    V::C(CV::Bool(false)) => side(cx, f),
-                    _ => {
-                        let ts = self.arm_side(cx, &cv, true, |cx| side(cx, t))?;
-                        let fs = self.arm_side(cx, &cv, false, |cx| side(cx, f))?;
-                        Ok(UnionSide::Arms(cv, Box::new(ts), Box::new(fs)))
-                    }
-                };
+                // TLC evaluates the left operand, conditions and all, before the right one,
+                // and each operand once: the arm taken only picks the order it tests them in
+                let x = self.stage_operand(cx, l.1, l.0)?;
+                let y = self.stage_operand(cx, r.1, r.0)?;
+                return self.combine(cx, SetOp::Cup, &x, &y).map(Operand::into_side);
             }
         };
         let el = self.eval_union_side(cx, l.1, l.0)?;
@@ -15446,15 +15502,147 @@ impl<'a> Gen<'a> {
         Ok(UnionSide::Cup(Box::new(el), Box::new(er), swap))
     }
 
-    /// The union side `f` makes in the arm of runtime condition `c` that `taken` names: an
+    /// Stages union operand `s` once, as TLC evaluates it: split on each runtime conditional
+    /// whose arms TLC holds differently, through the `\cup`, `\cap` and `\` that hold one,
+    /// and the names, LETs and calls that name one
+    fn stage_operand(&self, cx: &mut Cx, env: &Env<'a>, s: &'a Ast) -> R<Operand<'a>> {
+        if let Some(h) = self.set_hold(env, s).held() {
+            return Ok(Operand::One(h, self.eval_union_side(cx, env, s)?));
+        }
+        const MAX_DEPTH: u32 = 32;
+        let (mut s, mut env) = (s, env.clone());
+        for _ in 0..MAX_DEPTH {
+            match s {
+                Ast::If(c, t, f) => {
+                    let cv = self.ev(cx, &env, c)?;
+                    return match cv {
+                        V::C(CV::Bool(true)) => self.stage_operand(cx, &env, t),
+                        V::C(CV::Bool(false)) => self.stage_operand(cx, &env, f),
+                        _ => {
+                            let ts = self
+                                .arm_operand(cx, &cv, true, |cx| self.stage_operand(cx, &env, t))?;
+                            let fs = self.arm_operand(cx, &cv, false, |cx| {
+                                self.stage_operand(cx, &env, f)
+                            })?;
+                            Ok(Operand::Arms(cv, Box::new(ts), Box::new(fs)))
+                        }
+                    };
+                }
+                Ast::Bin(op, a, b) if let Some(op) = SetOp::parse(op) => {
+                    let x = self.stage_operand(cx, &env, a)?;
+                    let y = self.stage_operand(cx, &env, b)?;
+                    return self.combine(cx, op, &x, &y);
+                }
+                _ => match self.set_body(&env, s) {
+                    Some(next) => (s, env) = next,
+                    None => return Err(CUP_BY_ARM.into()),
+                },
+            }
+        }
+        Err(CUP_BY_ARM.into())
+    }
+
+    /// Whether `stage_operand` splits `s`, whose arms TLC holds differently, into the arms of
+    /// the conditionals it holds them in
+    fn splits(&self, env: &Env<'a>, s: &'a Ast) -> bool {
+        const MAX_DEPTH: u32 = 32;
+        let (mut s, mut env) = (s, env.clone());
+        for _ in 0..MAX_DEPTH {
+            match s {
+                Ast::If(..) => return true,
+                Ast::Bin(op, a, b) if SetOp::parse(op).is_some() => {
+                    return [a, b]
+                        .into_iter()
+                        .all(|o| self.set_hold(&env, o) != SetHold::Arms || self.splits(&env, o));
+                }
+                _ => match self.set_body(&env, s) {
+                    Some(next) => (s, env) = next,
+                    None => return false,
+                },
+            }
+        }
+        false
+    }
+
+    /// `x op y` for staged operands, in each arm of the conditionals either is split on
+    fn combine(&self, cx: &mut Cx, op: SetOp, x: &Operand<'a>, y: &Operand<'a>) -> R<Operand<'a>> {
+        match (x, y) {
+            (Operand::Arms(c, t, f), _) => {
+                let ts = self.arm_operand(cx, c, true, |cx| self.combine(cx, op, t, y))?;
+                let fs = self.arm_operand(cx, c, false, |cx| self.combine(cx, op, f, y))?;
+                Ok(Operand::Arms(c.clone(), Box::new(ts), Box::new(fs)))
+            }
+            (_, Operand::Arms(c, t, f)) => {
+                let ts = self.arm_operand(cx, c, true, |cx| self.combine(cx, op, x, t))?;
+                let fs = self.arm_operand(cx, c, false, |cx| self.combine(cx, op, x, f))?;
+                Ok(Operand::Arms(c.clone(), Box::new(ts), Box::new(fs)))
+            }
+            (Operand::One(ha, a), Operand::One(hb, b)) => {
+                let (ha, hb) = (*ha, *hb);
+                Ok(match op {
+                    SetOp::Cup => match ha.cup_order(hb) {
+                        CupOrder::Merged => {
+                            let (av, bv) = (self.side_value(a)?, self.side_value(b)?);
+                            Operand::One(
+                                Held::Listed,
+                                UnionSide::Val(self.set_cup(cx, av, bv, true)?),
+                            )
+                        }
+                        order => Operand::One(
+                            ha.cup(hb),
+                            UnionSide::Cup(
+                                Box::new(a.clone()),
+                                Box::new(b.clone()),
+                                order == CupOrder::RightFirst,
+                            ),
+                        ),
+                    },
+                    SetOp::Diff if ha == Held::Lazy => Operand::One(
+                        Held::Lazy,
+                        UnionSide::Diff(Box::new(a.clone()), Box::new(b.clone())),
+                    ),
+                    SetOp::Diff => {
+                        let (av, bv) = (self.side_value(a)?, self.side_value(b)?);
+                        let (V::C(p), V::C(q)) = (&av, &bv) else {
+                            return Err(CUP_BY_ARM.into());
+                        };
+                        // TLC lists `a \ b` by asking `b` about each member of `a`, and stops
+                        // on one it cannot compare whatever the others give
+                        for e in p.elems()? {
+                            e.member(q, &self.order)?;
+                        }
+                        let v = self.set_op_keeping_forms(cx, "\\", av, bv, false)?;
+                        Operand::One(Held::Listed, UnionSide::Val(v))
+                    }
+                })
+            }
+        }
+    }
+
+    /// The value of staged operand `side`, which TLC merges or combines with another set
+    fn side_value(&self, side: &UnionSide<'a>) -> R<V> {
+        match side {
+            UnionSide::Val(v) => Ok(v.clone()),
+            // the value `ev` gives the enumeration
+            UnionSide::Written(ys) => Ok(norm(V::Elems(ys.iter().cloned().map(V::C).collect()))),
+            UnionSide::Syntax(s, _) => Err(format!(
+                "{s:?}, which the generator cannot build, combined with another set in a conditional's arm"
+            )),
+            UnionSide::Cup(..) | UnionSide::Arms(..) | UnionSide::Diff(..) => {
+                Err(CUP_BY_ARM.into())
+            }
+        }
+    }
+
+    /// The operand `f` stages in the arm of runtime condition `c` that `taken` names: an
     /// arm whose evaluation fails is TLC's error wherever it is taken, and holds nothing
-    fn arm_side(
+    fn arm_operand(
         &self,
         cx: &mut Cx,
         c: &V,
         taken: bool,
-        f: impl FnOnce(&mut Cx) -> R<UnionSide<'a>>,
-    ) -> R<UnionSide<'a>> {
+        f: impl FnOnce(&mut Cx) -> R<Operand<'a>>,
+    ) -> R<Operand<'a>> {
         let cs = bv(c)?;
         match Self::under(cx, &cs, taken, f) {
             Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
@@ -15464,7 +15652,10 @@ impl<'a> Gen<'a> {
                     c.clone()
                 };
                 self.check(cx, bv(&ok)?, Kind::Error);
-                Ok(UnionSide::Val(V::C(CV::Set(vec![]))))
+                Ok(Operand::One(
+                    Held::Listed,
+                    UnionSide::Val(V::C(CV::Set(vec![]))),
+                ))
             }
             r => r,
         }
@@ -15472,9 +15663,14 @@ impl<'a> Gen<'a> {
 
     fn eval_union_side(&self, cx: &mut Cx, env: &Env<'a>, s: &'a Ast) -> R<UnionSide<'a>> {
         if let Some((l, r, senv)) = self.union_parts(env, s)
-            && self.set_hold(&senv, l).cup_test(self.set_hold(&senv, r)) != CupTest::Merged
+            && self.set_hold(&senv, l).cup_test(self.set_hold(&senv, r))
+                != CupTest::Fixed(CupOrder::Merged)
         {
             return self.eval_cup_side(cx, (l, &senv), (r, &senv));
+        }
+        // a conditional TLC holds differently in its arms is tested as the arm taken holds it
+        if self.set_hold(env, s) == SetHold::Arms && self.splits(env, s) {
+            return self.stage_operand(cx, env, s).map(Operand::into_side);
         }
         if let Ast::SetEnum(items) = s {
             let mut vs = Vec::with_capacity(items.len());
@@ -15495,12 +15691,9 @@ impl<'a> Gen<'a> {
             }
             return Ok(UnionSide::Val(norm(V::Elems(vs))));
         }
-        if self.set_syntax(env, s) {
-            let mut probe = cx.clone();
-            if self.ev(&mut probe, env, s).is_err() {
-                self.ev_set_parts(cx, env, s)?;
-                return Ok(UnionSide::Syntax(s, env.clone()));
-            }
+        if self.set_syntax(env, s) && !self.builds(cx, env, s) {
+            self.ev_set_parts(cx, env, s)?;
+            return Ok(UnionSide::Syntax(s, env.clone()));
         }
         Ok(UnionSide::Val(self.ev(cx, env, s)?))
     }
@@ -15525,6 +15718,12 @@ impl<'a> Gen<'a> {
                 let miss = self.not(cx, m1.clone())?;
                 let m2 = self.test_reached(cx, &miss, |cx| self.mem_union_side(cx, x, second))?;
                 self.or(cx, m1, m2)
+            }
+            UnionSide::Diff(a, b) => {
+                let ma = self.mem_union_side(cx, x, a)?;
+                let mb = self.test_reached(cx, &ma, |cx| self.mem_union_side(cx, x, b))?;
+                let nb = self.not(cx, mb)?;
+                self.and(cx, ma, nb)
             }
             UnionSide::Arms(c, t, f) => {
                 let mt = self.test_reached(cx, c, |cx| self.mem_union_side(cx, x, t))?;
@@ -15730,12 +15929,25 @@ impl<'a> Gen<'a> {
         self.mem_through(cx, env, &x, s)
     }
 
+    /// Whether the generator can evaluate `s` to a value here, found by evaluating it as a
+    /// probe whose checks, memos and effects are all undone, so the caller then evaluates
+    /// `s`, or what it is built from, once for real
+    fn builds(&self, cx: &Cx, env: &Env<'a>, s: &'a Ast) -> bool {
+        let mut probe = cx.clone();
+        let defs: HashSet<String> = self.memo.borrow().keys().cloned().collect();
+        let built = self
+            .builtins
+            .speculate(|| self.ev(&mut probe, env, s).is_ok());
+        // a definition first evaluated by the probe is evaluated again, with its effects
+        self.memo.borrow_mut().retain(|k, _| defs.contains(k));
+        built
+    }
+
     /// The value of `a` when `s` has no value, so `a \in s` or `a \subseteq s` is read through
     /// the syntax of `s`, after evaluating what TLC evaluates to make `s` a value; None when
     /// `s` has a value
     fn probe_set(&self, cx: &mut Cx, env: &Env<'a>, a: &'a Ast, s: &'a Ast) -> R<Option<V>> {
-        let mut probe = cx.clone();
-        if self.ev(&mut probe, env, s).is_ok() {
+        if self.builds(cx, env, s) {
             return Ok(None);
         }
         // TLC evaluates `a` first
@@ -15817,11 +16029,11 @@ impl<'a> Gen<'a> {
             | Ast::RecordSet(_)
             | Ast::Product(_)
             | Ast::Bin("\\X", ..) => SetHold::Lazy,
-            Ast::Apply(n, _) if n.strip_prefix(STANDARD).unwrap_or(n) == "Seq" => SetHold::Lazy,
+            Ast::Apply(n, _) if self.standard_op(env, n) == Some("Seq") => SetHold::Lazy,
             Ast::Ident(n)
                 if matches!(
-                    n.strip_prefix(STANDARD).unwrap_or(n),
-                    "Nat" | "Int" | "Real" | "STRING"
+                    self.standard_set(env, n),
+                    Some("Nat" | "Int" | "Real" | "STRING")
                 ) =>
             {
                 SetHold::Lazy
@@ -15850,6 +16062,32 @@ impl<'a> Gen<'a> {
                 None => SetHold::Listed,
             },
         }
+    }
+
+    /// The evaluator's own set `n` names here, as `ident` resolves it, or None where a LET,
+    /// parameter, variable, constant, cfg substitution or definition of the spec's is `n`
+    fn standard_set<'n>(&self, env: &Env<'a>, n: &'n str) -> Option<&'n str> {
+        if let Some(n) = n.strip_prefix(STANDARD) {
+            return Some(n);
+        }
+        let spec = lookup(env, n).is_some()
+            || self.vars.iter().any(|v| v == n)
+            || self.consts.contains_key(n)
+            || self.subst.get(n).is_some_and(|r| r != n)
+            || self.defs.contains_key(n);
+        (!spec).then_some(n)
+    }
+
+    /// The evaluator's own operator `n` names here, as `user_call` resolves it, or None
+    /// where a LET, parameter, cfg substitution or definition of the spec's is `n`
+    fn standard_op<'n>(&self, env: &Env<'a>, n: &'n str) -> Option<&'n str> {
+        if let Some(n) = n.strip_prefix(STANDARD) {
+            return Some(n);
+        }
+        let spec = lookup(env, n).is_some()
+            || !matches!(self.replaced(n), Replaced::Not)
+            || (self.defs.contains_key(n) && !self.builtin(n));
+        (!spec).then_some(n)
     }
 
     /// The expression set expression `t` stands for and its scope, one step through a name
@@ -15904,6 +16142,48 @@ impl<'a> Gen<'a> {
             let ng = self.not(cx, g)?;
             let ok = self.or(cx, ng, ok)?;
             acc = self.and(cx, acc, ok)?;
+        }
+        Ok(Some(acc))
+    }
+
+    /// `a \subseteq s` for `s` a union TLC keeps lazy, written in place or named: each
+    /// element of `a`, in the order TLC sorts them in, tested against the union as
+    /// `mem_union` tests one, stopping at the first missing. None when `s` is no such union
+    fn subseteq_union(&self, cx: &mut Cx, env: &Env<'a>, a: &'a Ast, s: &'a Ast) -> R<Option<V>> {
+        let Some((s1, s2, senv)) = self.union_parts(env, s) else {
+            return Ok(None);
+        };
+        let test = self.set_hold(&senv, s1).cup_test(self.set_hold(&senv, s2));
+        if test == CupTest::Fixed(CupOrder::Merged) {
+            return Ok(None);
+        }
+        // TLC evaluates `a`, then the union, before it tests any element
+        let x = self.ev(cx, env, a)?;
+        // a runtime set whose members the generator cannot list, such as a sparse one, is
+        // tested against the union's value instead
+        if !matches!(x, V::C(_)) && self.domain_of(&mut cx.clone(), &x).is_err() {
+            let y = self.ev(cx, env, s)?;
+            return self.subseteq(cx, &x, &y).map(Some);
+        }
+        let side = self.eval_cup_side(cx, (s1, &senv), (s2, &senv))?;
+        let V::C(p) = &x else {
+            return self.all_inside(cx, &x, |cx, e| self.mem_union_side(cx, e, &side).map(Some));
+        };
+        // TLC sorts `a` first, which stops on two elements it cannot compare
+        let ps = p.elems()?;
+        if sort_stops(&ps, &self.order) {
+            self.check(cx, "false".to_string(), Kind::Error);
+            return Ok(Some(V::C(CV::Bool(false))));
+        }
+        let Some(sorted) = self.order.sort(&ps) else {
+            return Err(format!(
+                "{p} \\subseteq a union: the order TLC tests its elements in is not known"
+            ));
+        };
+        let mut acc = V::C(CV::Bool(true));
+        for e in sorted {
+            let m = self.test_reached(cx, &acc, |cx| self.mem_union_side(cx, &V::C(e), &side))?;
+            acc = self.and(cx, acc, m)?;
         }
         Ok(Some(acc))
     }
@@ -16236,6 +16516,11 @@ impl<'a> Gen<'a> {
             let y = self.range(cx, &lv, &hv)?;
             let r = self.mem(cx, &x, &y)?;
             return if op == "\\in" { Ok(r) } else { self.not(cx, r) };
+        }
+        if op == "\\subseteq"
+            && let Some(r) = self.subseteq_union(cx, env, a, b)?
+        {
+            return Ok(r);
         }
         if op == "\\subseteq"
             && let Some(r) = self.subseteq_syntax(cx, env, a, b)?

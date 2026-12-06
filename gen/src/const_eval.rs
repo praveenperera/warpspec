@@ -115,6 +115,7 @@ pub struct Finished {
 }
 
 /// One evaluation that TLC performs once when its value is constant
+#[derive(Clone)]
 struct Frame {
     kind: FrameKind,
     /// The generator state of the enclosing frame, restored when this one ends
@@ -440,6 +441,23 @@ pub struct Builtins {
     order: TlcOrder,
 }
 
+/// The effect state `Builtins::speculate` restores after a probe
+struct Saved {
+    rng: u64,
+    frames: Vec<Frame>,
+    registers: BTreeMap<CV, CV>,
+    io: Io,
+    notes: Vec<String>,
+    failed: bool,
+    drawn: BTreeMap<String, &'static str>,
+    fresh: u64,
+    via: BTreeMap<String, &'static str>,
+    runs: BTreeMap<String, usize>,
+    last_run: Option<LastRun>,
+    made_models: BTreeSet<String>,
+    java_records: Vec<(CV, Vec<String>)>,
+}
+
 /// A process a round started, after which a file holds what the disk held then plus the
 /// writes recorded since
 #[derive(Clone, Copy, Debug)]
@@ -758,6 +776,43 @@ impl Builtins {
         let k = self.fresh.get();
         self.fresh.set(k + 1);
         format!("{c} <- {def} #{k}")
+    }
+
+    /// Runs `f` as a probe whose effects TLC never sees: what it prints, sets, writes,
+    /// draws or notes is undone when it returns, so a caller that probes an expression and
+    /// then evaluates it for real performs each effect once
+    pub fn speculate<T>(&self, f: impl FnOnce() -> T) -> T {
+        let saved = Saved {
+            rng: self.rng.get(),
+            frames: self.frames.borrow().clone(),
+            registers: self.registers.borrow().clone(),
+            io: self.io.borrow().clone(),
+            notes: self.notes.borrow().clone(),
+            failed: self.failed.get(),
+            drawn: self.drawn.borrow().clone(),
+            fresh: self.fresh.get(),
+            via: self.via.borrow().clone(),
+            runs: self.runs.borrow().clone(),
+            last_run: self.last_run.get(),
+            made_models: self.made_models.borrow().clone(),
+            java_records: self.java_records.borrow().clone(),
+        };
+        let r = f();
+        self.rng.set(saved.rng);
+        *self.frames.borrow_mut() = saved.frames;
+        *self.registers.borrow_mut() = saved.registers;
+        *self.io.borrow_mut() = saved.io;
+        *self.notes.borrow_mut() = saved.notes;
+        self.failed.set(saved.failed);
+        *self.drawn.borrow_mut() = saved.drawn;
+        self.fresh.set(saved.fresh);
+        *self.via.borrow_mut() = saved.via;
+        *self.runs.borrow_mut() = saved.runs;
+        self.last_run.set(saved.last_run);
+        *self.made_models.borrow_mut() = saved.made_models;
+        *self.java_records.borrow_mut() = saved.java_records;
+        // `uncached` only grows, so a value cached across the probe is still never reused
+        r
     }
 
     fn note(&self, n: String) {

@@ -1,0 +1,347 @@
+//! A union whose operands TLC holds differently in the arms of a conditional stages each
+//! operand once, in the order TLC evaluates it, so a register write, print or assertion in
+//! one operand is seen by the other's condition as TLC sees it, and never runs twice or not
+//! at all. A probe of whether the generator can build an operand undoes its effects. A name
+//! the spec defines, such as its own `Nat` or `Seq`, is never taken for TLC's lazy set.
+//! Every verdict, count, trace and print here was confirmed with TLC 2026.11.28
+
+use crate::harness::{counts, json, run};
+use crate::support::{BACKENDS, Verdict, arg, assert_verdict, assert_verdicts, write_spec};
+
+/// A spec over `x` from 0, with `next` as its action and `body` after it
+fn spec(next: &str, body: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == {next}\n{body}\n====\n"
+    )
+}
+
+const INV_CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
+
+const NO_INV_CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+
+/// Asserts the exact search on each CPU backend gives `want` and prints `prints`, in order
+fn assert_prints(what: &str, tla: &str, cfg: &str, want: Verdict, prints: &[&str]) {
+    for b in BACKENDS {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (spec, conf) = write_spec(dir.path(), "M", tla, cfg);
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--json",
+        ]);
+        let (code, v) = (out.status.code(), json(&out));
+        let at = format!("{what} on {b}");
+        match want {
+            Verdict::Ok(distinct, generated) => {
+                assert_eq!(code, Some(0), "{at}: {v}");
+                let (d, g, _) = counts(&v);
+                assert_eq!((d, g), (distinct, generated), "{at}: {v}");
+            }
+            Verdict::ErrorTrace(exit, var, states) => {
+                assert_eq!(code, Some(exit), "{at}: {v}");
+                let trace: Vec<&str> = v["trace"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{at}: no trace: {v}"))
+                    .iter()
+                    .map(|s| s["tla"][var].as_str().unwrap_or_default())
+                    .collect();
+                assert_eq!(trace, states, "{at}: {v}");
+            }
+            other => panic!("{at}: assert_prints takes no {other:?}"),
+        }
+        let got: Vec<&str> = v["prints"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{at}: no prints: {v}"))
+            .iter()
+            .map(|p| p.as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(got, prints, "{at}: {v}");
+    }
+}
+
+/// A union's left operand runs before the right operand's condition, which reads the
+/// register it sets: TLC stops on `"a" \in Nat` (exit 75, trace `x = 0`) where reading the
+/// stale register would pass, and passes (2 distinct, 3 generated) where it would stop.
+/// `--compact` and `--spill` refuse a register written for each state
+#[test]
+fn a_union_runs_its_left_operand_before_the_right_condition() {
+    for (what, next, body, want) in [
+        (
+            "cup_reg_false_success",
+            "x' = x",
+            "ASSUME TLCSet(1, 1)\nLeft == IF TLCSet(1, x) THEN {} ELSE {}\nRight == IF TLCGet(1) = x THEN Nat ELSE {\"a\"}\nInv == \"a\" \\in (Left \\cup Right)",
+            Verdict::ErrorTrace(75, "x", &["0"]),
+        ),
+        (
+            "cup_reg_pass",
+            "x' = 1 - x",
+            "ASSUME TLCSet(1, 0)\nLeft == IF TLCSet(1, x) THEN {} ELSE {}\nRight == IF TLCGet(1) = x THEN {\"a\"} ELSE Nat\nInv == \"a\" \\in (Left \\cup Right)",
+            Verdict::Ok(2, 3),
+        ),
+        // a named left operand sets the register in both arms of the right one's runtime
+        // condition, which a value reused from the first arm would skip
+        (
+            "a_arm_reg",
+            "x' = 1 - x",
+            "ASSUME TLCSet(1, 0)\nLeft == IF TLCSet(1, x + 10) THEN {0} ELSE {1}\nRight == IF x = 0 THEN Nat ELSE {0}\nInv == /\\ 0 \\in (Left \\cup Right)\n       /\\ TLCGet(1) = x + 10",
+            Verdict::Ok(2, 3),
+        ),
+        // a split left operand runs before a named right one, which sets the register once
+        (
+            "split_left_named_right",
+            "x' = 1 - x",
+            "RightReg == IF TLCSet(1, x) THEN {5} ELSE {5}\nInv == /\\ 0 \\in ((IF x = 0 THEN Nat ELSE {0}) \\cup RightReg)\n       /\\ TLCGet(1) = x",
+            Verdict::Ok(2, 3),
+        ),
+    ] {
+        assert_verdicts(
+            what,
+            &spec(next, body),
+            INV_CFG,
+            &[],
+            want,
+            Verdict::Refused,
+        );
+    }
+    // in an ASSUME the left operand's write is seen by the right one's condition, so the
+    // `{TRUE}` arm finds TRUE without testing `SUBSET {1}`
+    assert_verdict(
+        "right_cond_eval_stale_lazy",
+        &spec(
+            "x' = 1",
+            "ASSUME TLCSet(1, 0)\nASSUME TRUE \\in ({IF TLCSet(1, 1) THEN FALSE ELSE FALSE} \\cup (IF TLCGet(1) = 1 THEN {TRUE} ELSE SUBSET {1}))\nASSUME TLCGet(1) = 1",
+        ),
+        NO_INV_CFG,
+        &[],
+        Verdict::Ok(2, 3),
+    );
+}
+
+/// What a union's operands print comes in TLC's order, left operand first, once per
+/// evaluation: an ASSUME prints `left` then `right`, and an invariant prints each operand
+/// for each state, also the named left operand in the arm of the right one's condition
+/// taken second
+#[test]
+fn a_union_prints_its_operands_once_in_order() {
+    assert_prints(
+        "right_cond_eval_print",
+        &spec(
+            "x' = 1",
+            "ASSUME TRUE \\in ({Print(\"left\", TRUE)} \\cup (IF Print(\"right\", TRUE) THEN {TRUE} ELSE Nat))",
+        ),
+        NO_INV_CFG,
+        Verdict::Ok(2, 3),
+        &["\"left\"  TRUE", "\"right\"  TRUE"],
+    );
+    assert_prints(
+        "cup_order",
+        &spec(
+            "x' = 1 - x",
+            "Left == IF PrintT(<<\"left-\", x>>) THEN {0} ELSE {1}\nRight == IF PrintT(<<\"right-\", x>>) /\\ x = 0 THEN Nat ELSE {0}\nInv == 0 \\in (Left \\cup Right)",
+        ),
+        INV_CFG,
+        Verdict::Ok(2, 3),
+        &[
+            "<<\"left-\", 0>>",
+            "<<\"right-\", 0>>",
+            "<<\"left-\", 1>>",
+            "<<\"right-\", 1>>",
+        ],
+    );
+    assert_prints(
+        "a_arm_print",
+        &spec(
+            "x' = 1 - x",
+            "Left == IF PrintT(<<\"left\", x>>) THEN {0} ELSE {1}\nRight == IF x = 0 THEN Nat ELSE {0}\nInv == 0 \\in (Left \\cup Right)",
+        ),
+        INV_CFG,
+        Verdict::Ok(2, 3),
+        &["<<\"left\", 0>>", "<<\"left\", 1>>"],
+    );
+    assert_prints(
+        "split_left_print_right",
+        &spec(
+            "x' = 1 - x",
+            "R == {PrintT(<<\"r\", x>>)}\nInv == TRUE \\in ((IF x = 0 THEN SUBSET {1} ELSE {TRUE}) \\cup R)",
+        ),
+        INV_CFG,
+        Verdict::Ok(2, 3),
+        &["<<\"r\", 0>>", "<<\"r\", 1>>"],
+    );
+}
+
+/// The generator probes whether it can build a lazy operand before it evaluates it, and
+/// the probe's register writes and prints are undone: the operand's `TLCSet` runs once, so
+/// the register reads 1 (2 distinct, 3 generated), and its print shows once, in an
+/// ASSUME, a constant invariant, and a membership in `SUBSET` read through its syntax
+#[test]
+fn a_probed_operand_runs_its_effects_once() {
+    let operand = "SUBSET (IF TLCSet(1, TLCGet(1) + 1) THEN {1} ELSE {})";
+    for (what, next, check, want) in [
+        (
+            "union_operand_eval_twice",
+            "x' = 1",
+            "ASSUME TLCGet(1) = 1",
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "b_assume_assert",
+            "x' = 1 - x",
+            "ASSUME Assert(TLCGet(1) = 1, \"operand ran twice\")",
+            Verdict::Ok(2, 3),
+        ),
+    ] {
+        let body =
+            format!("ASSUME TLCSet(1, 0)\nASSUME TRUE \\in (({operand}) \\cup {{TRUE}})\n{check}");
+        assert_verdict(what, &spec(next, &body), NO_INV_CFG, &[], want);
+    }
+    for (what, next, body, cfg, want, line) in [
+        (
+            "operand_once_print",
+            "x' = 1",
+            "ASSUME TRUE \\in ((SUBSET (IF Print(\"operand\", TRUE) THEN {1} ELSE {})) \\cup {TRUE})",
+            NO_INV_CFG,
+            Verdict::Ok(2, 3),
+            "\"operand\"  TRUE",
+        ),
+        (
+            "b_const_inv_print",
+            "x' = 1 - x",
+            "Inv == TRUE \\in ((SUBSET (IF Print(\"op\", TRUE) THEN {1} ELSE {})) \\cup {TRUE})",
+            INV_CFG,
+            Verdict::Ok(2, 3),
+            "\"op\"  TRUE",
+        ),
+        (
+            "probe_set_print",
+            "x' = 1 - x",
+            "ASSUME {} \\in SUBSET (IF Print(\"op\", TRUE) THEN {1} ELSE {})",
+            NO_INV_CFG,
+            Verdict::Ok(2, 3),
+            "\"op\"  TRUE",
+        ),
+    ] {
+        assert_prints(what, &spec(next, body), cfg, want, &[line]);
+    }
+}
+
+/// A `Nat` or `Seq` the spec defines, in a LET or at the top, is the listed set it names,
+/// which TLC merges with `{1}`, comparing `1` with `"a"`: exit 75. TLC's own `Nat` is lazy,
+/// so TLC tests the listed `{"a"}` first and stops comparing `1` with `"a"` too
+#[test]
+fn a_spec_defined_standard_name_is_not_lazy() {
+    let unchanged = |body: &str| {
+        format!(
+            "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n{body}\n====\n"
+        )
+    };
+    for (what, tla) in [
+        (
+            "cup_shadow_pass",
+            unchanged("Nat == {\"a\"}\nInv == 1 \\in (Nat \\cup {1})"),
+        ),
+        (
+            "cup_let_shadow_pass",
+            unchanged("Inv == LET Nat == {\"a\"} IN 1 \\in (Nat \\cup {1})"),
+        ),
+        (
+            "cup_seq_shadow_pass",
+            unchanged("Seq(s) == {\"a\"}\nInv == 1 \\in (Seq({}) \\cup {1})"),
+        ),
+        (
+            "let_seq_shadow",
+            spec(
+                "x' = 1 - x",
+                "Inv == LET Seq(s) == {\"a\"} IN 1 \\in (Seq({}) \\cup {1})",
+            ),
+        ),
+        (
+            "standard_nat",
+            spec("x' = 1 - x", "Inv == 1 \\in (Nat \\cup {\"a\"})"),
+        ),
+    ] {
+        assert_verdict(what, &tla, INV_CFG, &[], Verdict::Error(75));
+    }
+}
+
+/// A union operand whose arms TLC holds differently is tested in the arm taken, also
+/// under a `\` and beside a lazy operand, and `\subseteq` tests each element against a lazy
+/// union as membership does. TLC's verdicts: a pass with 2 distinct and 3 generated states,
+/// or an error with its trace
+#[test]
+fn a_conditional_operand_is_tested_in_the_arm_taken() {
+    let one = |body: &str| spec("x' = 1", body);
+    let flip = |body: &str| spec("x' = 1 - x", body);
+    for (what, tla, want) in [
+        // the `Nat` arm is tested before `SUBSET {1}` on x = 1, which stops TLC
+        (
+            "false_guard_nested_lazy",
+            one(r"Inv == (x = x) /\ (TRUE \in ((IF x = 0 THEN {TRUE} ELSE Nat) \cup SUBSET {1}))"),
+            Verdict::ErrorTrace(76, "x", &["0", "1"]),
+        ),
+        (
+            "left_arm_under_diff",
+            one(
+                r"Inv == (x = x) /\ (TRUE \in (((IF x = 0 THEN SUBSET {2} ELSE {FALSE}) \ {}) \cup {TRUE}))",
+            ),
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "subset_interval",
+            one(r"Inv == (x = x) /\ ({TRUE} \subseteq ((SUBSET {2}) \cup {TRUE}))"),
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "nested_arms",
+            flip(
+                r"Inv == 0 \in (((IF x = 0 THEN Nat ELSE {1}) \cup {2}) \cup (IF x = 1 THEN Nat ELSE {3}))",
+            ),
+            Verdict::Ok(2, 3),
+        ),
+        // TLC lists `{FALSE} \ {3}`, comparing FALSE with 3
+        (
+            "diff_eager_err",
+            flip(r"Inv == TRUE \in (((IF x = 0 THEN SUBSET {2} ELSE {FALSE}) \ {3}) \cup {TRUE})"),
+            Verdict::ErrorTrace(76, "x", &["0", "1"]),
+        ),
+        // a lazy `SUBSET {2} \ {"a"}` asks `{"a"}` about `{2}` only once `SUBSET {2}` holds it
+        (
+            "diff_lazy_err",
+            flip(r#"Inv == {2} \in (((IF x = 0 THEN SUBSET {2} ELSE {{5}}) \ {"a"}) \cup {})"#),
+            Verdict::ErrorTrace(75, "x", &["0"]),
+        ),
+        (
+            "subseteq_runtime",
+            flip(r"Inv == {x} \subseteq ((SUBSET {2}) \cup {0, 1})"),
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "subseteq_runtime_miss",
+            flip(r"Inv == {x, 7} \subseteq ((SUBSET {2}) \cup {0, 1})"),
+            Verdict::ErrorTrace(75, "x", &["0"]),
+        ),
+        (
+            "subseteq_err",
+            flip(r"Inv == {x} \subseteq ((SUBSET {2}) \cup {1})"),
+            Verdict::ErrorTrace(75, "x", &["0"]),
+        ),
+    ] {
+        assert_verdict(what, &tla, INV_CFG, &[], want);
+    }
+}
+
+/// `\cap` of a conditional TLC holds differently in its arms is refused, as TLC compares
+/// each member of the listed arm with the other operand's, which the generator does not
+/// model there: TLC stops on `FALSE \in SUBSET {3}` (exit 76)
+#[test]
+fn a_conditional_under_cap_is_refused() {
+    let tla = spec(
+        "x' = 1",
+        r"Inv == (x = x) /\ (TRUE \in (((IF x = 0 THEN SUBSET {2} ELSE {FALSE}) \cap SUBSET {3}) \cup {TRUE}))",
+    );
+    assert_verdict("left_arm_under_cap", &tla, INV_CFG, &[], Verdict::Refused);
+}
