@@ -1034,6 +1034,12 @@ impl<'a> Gen<'a> {
         br: Cx,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
+        // SANY nests an infix chain, so `A \/ B \/ C` is walked as its flat list of
+        // disjuncts, in the same order, rather than one frame per nesting level
+        let xs = junction_leaves(xs, |x| match x {
+            Ast::Or(ys) => Some(ys),
+            _ => None,
+        });
         // the last disjunct is a tail call; the others run their continuation before the next
         // disjunct is walked
         let mut out = Vec::new();
@@ -1196,6 +1202,12 @@ impl<'a> Gen<'a> {
         mut br: Cx,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
+        // SANY nests an infix chain, so `A /\ B /\ C` is walked as its flat list of
+        // conjuncts, in the same order, rather than one frame per nesting level
+        let xs = junction_leaves(xs, |x| match x {
+            Ast::And(ys) => Some(ys),
+            _ => None,
+        });
         let Some((first, rest)) = xs.split_first() else {
             return self.run_cont(br, cont);
         };
@@ -2360,4 +2372,21 @@ impl SpecTemporal<'_> {
             Self::Fair(a) | Self::Unsupported(a, _) => a,
         }
     }
+}
+
+/// The leaves of a nested `/\` or `\/` list `xs`, left to right, where `inner` gives the
+/// items of a node of the same junction
+fn junction_leaves<'a>(
+    xs: &'a [Ast],
+    inner: impl Fn(&'a Ast) -> Option<&'a Vec<Ast>>,
+) -> Vec<&'a Ast> {
+    let mut out = Vec::with_capacity(xs.len());
+    let mut stack: Vec<&'a Ast> = xs.iter().rev().collect();
+    while let Some(x) = stack.pop() {
+        match inner(x) {
+            Some(ys) => stack.extend(ys.iter().rev()),
+            None => out.push(x),
+        }
+    }
+    out
 }

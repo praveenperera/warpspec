@@ -1441,123 +1441,17 @@ impl<'a> Gen<'a> {
     /// stored `ValueVec` element order and duplicate multiplicity (`BuiltOrder`)
     fn held_built(&self, mut br: Cx, env: &Env<'a>, s: &'a Ast) -> R<Walked<'a>> {
         match s {
-            Ast::SetEnum(xs) => {
-                let mut vals = Vec::with_capacity(xs.len());
-                // each member's cached functions, as `ev_set_enum` keeps them, so the action
-                // that stores the set or one of its members records what TLC normalizes
-                let mut elems = Vec::with_capacity(xs.len());
-                for x in xs {
-                    let Some(v) = self.ev_branch(&mut br, env, x)? else {
-                        return Ok((br, None));
-                    };
-                    elems.push((self.const_cv(&v), std::mem::take(&mut br.fn_origins)));
-                    vals.push(v);
-                }
-                if elems.iter().any(|(_, o)| !o.is_empty()) {
-                    br.fn_origins = OriginTree {
-                        elems,
-                        ..Default::default()
-                    };
-                }
-                if vals.iter().all(|v| matches!(v, V::C(_))) {
-                    let cs: Vec<CV> = vals
-                        .into_iter()
-                        .map(|v| match v {
-                            V::C(c) => c,
-                            _ => unreachable!(),
-                        })
-                        .collect();
-                    let exact = cs
-                        .iter()
-                        .cloned()
-                        .map(|c| (c, V::C(CV::Bool(true))))
-                        .collect();
-                    return Ok((
-                        br,
-                        Some(Held::Built(
-                            V::C(CV::set(cs)),
-                            SharedBuilt::new(BuiltOrder::Exact(exact)),
-                        )),
-                    ));
-                }
-                Ok((
-                    br,
-                    Some(Held::Built(
-                        norm(V::Elems(vals)),
-                        SharedBuilt::new(BuiltOrder::Unknown),
-                    )),
-                ))
-            }
+            Ast::SetEnum(xs) => self.held_set_enum(br, env, xs),
             Ast::Bin("..", ..) | Ast::SetFilter(..) => {
-                let Some(v) = self.ev_branch(&mut br, env, s)? else {
-                    return Ok((br, None));
-                };
-                Ok((
-                    br,
-                    Some(Held::Built(v, SharedBuilt::new(BuiltOrder::Normalized))),
-                ))
+                self.held_ev(br, env, s, BuiltOrder::Normalized)
             }
             Ast::Prefix("DOMAIN", f) if matches!(f.as_ref(), Ast::Record(_) | Ast::Tuple(_)) => {
-                let Some(v) = self.ev_branch(&mut br, env, s)? else {
-                    return Ok((br, None));
-                };
-                Ok((
-                    br,
-                    Some(Held::Built(v, SharedBuilt::new(BuiltOrder::Normalized))),
-                ))
+                self.held_ev(br, env, s, BuiltOrder::Normalized)
             }
             Ast::Ident(n) if n == "BOOLEAN" && lookup(env, n).is_none() => {
-                let Some(v) = self.ev_branch(&mut br, env, s)? else {
-                    return Ok((br, None));
-                };
-                Ok((
-                    br,
-                    Some(Held::Built(v, SharedBuilt::new(BuiltOrder::Normalized))),
-                ))
+                self.held_ev(br, env, s, BuiltOrder::Normalized)
             }
-            Ast::Bin("\\cup", a, b) => {
-                let (br, x) = self.held_built(br, env, a)?;
-                let Some(x) = x else {
-                    return Ok((br, None));
-                };
-                let (mut br, y) = self.held_built(br, env, b)?;
-                let Some(y) = y else {
-                    return Ok((br, None));
-                };
-                let mark = (br.checks.len(), br.err_at.len());
-                let r = self.held_cup(&mut br, x, y);
-                self.settle(br, mark, r)
-            }
-            Ast::Bin("\\cap", a, b) => {
-                let sa = self.set_shape(&br, env, a);
-                let sb = self.set_shape(&br, env, b);
-                let (br, x) = self.held_whole(br, env, a, sa)?;
-                let Some(x) = x else {
-                    return Ok((br, None));
-                };
-                let (mut br, y) = self.held_whole(br, env, b, sb)?;
-                let Some(y) = y else {
-                    return Ok((br, None));
-                };
-                let mark = (br.checks.len(), br.err_at.len());
-                let r = self.held_cap(&mut br, x, y);
-                self.settle(br, mark, r)
-            }
-            Ast::Bin("\\", a, b) => {
-                let sa = self.set_shape(&br, env, a);
-                let sb = self.set_shape(&br, env, b);
-                let (br, x) = self.held_whole(br, env, a, sa)?;
-                let Some(x) = x else {
-                    return Ok((br, None));
-                };
-                let (mut br, y) = self.held_whole(br, env, b, sb)?;
-                let Some(y) = y else {
-                    return Ok((br, None));
-                };
-                let mark = (br.checks.len(), br.err_at.len());
-                let r = self.held_diff(&mut br, x, y);
-                self.settle(br, mark, r)
-            }
+            Ast::Bin(op @ ("\\cup" | "\\cap" | "\\"), a, b) => self.held_set_op(br, env, op, a, b),
             Ast::Let(defs, body) => self.held_built(br, &self.bind_let(env, defs), body),
             Ast::Prime(inner) => match inner.as_ref() {
                 Ast::Ident(v) if self.is_var(v) && lookup(env, v).is_none() => {
@@ -1580,16 +1474,109 @@ impl<'a> Gen<'a> {
                 let mut ws = self.held_assigned_var(br, v, &mut unused)?;
                 Ok(ws.pop().expect("held_assigned_var returns one branch"))
             }
-            _ => {
-                let Some(v) = self.ev_branch(&mut br, env, s)? else {
-                    return Ok((br, None));
-                };
-                Ok((
-                    br,
-                    Some(Held::Built(v, SharedBuilt::new(BuiltOrder::Unknown))),
-                ))
-            }
+            _ => self.held_ev(br, env, s, BuiltOrder::Unknown),
         }
+    }
+
+    /// `s` evaluated as one built set whose members TLC holds in order `order`
+    #[inline(never)]
+    fn held_ev(&self, mut br: Cx, env: &Env<'a>, s: &'a Ast, order: BuiltOrder) -> R<Walked<'a>> {
+        let Some(v) = self.ev_branch(&mut br, env, s)? else {
+            return Ok((br, None));
+        };
+        Ok((br, Some(Held::Built(v, SharedBuilt::new(order)))))
+    }
+
+    /// A set enumeration `{xs}`, its members in the order written, duplicates kept
+    #[inline(never)]
+    fn held_set_enum(&self, mut br: Cx, env: &Env<'a>, xs: &'a [Ast]) -> R<Walked<'a>> {
+        let mut vals = Vec::with_capacity(xs.len());
+        // each member's cached functions, as `ev_set_enum` keeps them, so the action
+        // that stores the set or one of its members records what TLC normalizes
+        let mut elems = Vec::with_capacity(xs.len());
+        for x in xs {
+            let Some(v) = self.ev_branch(&mut br, env, x)? else {
+                return Ok((br, None));
+            };
+            elems.push((self.const_cv(&v), std::mem::take(&mut br.fn_origins)));
+            vals.push(v);
+        }
+        if elems.iter().any(|(_, o)| !o.is_empty()) {
+            br.fn_origins = OriginTree {
+                elems,
+                ..Default::default()
+            };
+        }
+        if vals.iter().all(|v| matches!(v, V::C(_))) {
+            let cs: Vec<CV> = vals
+                .into_iter()
+                .map(|v| match v {
+                    V::C(c) => c,
+                    _ => unreachable!(),
+                })
+                .collect();
+            let exact = cs
+                .iter()
+                .cloned()
+                .map(|c| (c, V::C(CV::Bool(true))))
+                .collect();
+            return Ok((
+                br,
+                Some(Held::Built(
+                    V::C(CV::set(cs)),
+                    SharedBuilt::new(BuiltOrder::Exact(exact)),
+                )),
+            ));
+        }
+        Ok((
+            br,
+            Some(Held::Built(
+                norm(V::Elems(vals)),
+                SharedBuilt::new(BuiltOrder::Unknown),
+            )),
+        ))
+    }
+
+    /// `a \cup b`, `a \cap b` or `a \ b` as TLC builds it from its held operands
+    #[inline(never)]
+    fn held_set_op(
+        &self,
+        br: Cx,
+        env: &Env<'a>,
+        op: &str,
+        a: &'a Ast,
+        b: &'a Ast,
+    ) -> R<Walked<'a>> {
+        if op == "\\cup" {
+            let (br, x) = self.held_built(br, env, a)?;
+            let Some(x) = x else {
+                return Ok((br, None));
+            };
+            let (mut br, y) = self.held_built(br, env, b)?;
+            let Some(y) = y else {
+                return Ok((br, None));
+            };
+            let mark = (br.checks.len(), br.err_at.len());
+            let r = self.held_cup(&mut br, x, y);
+            return self.settle(br, mark, r);
+        }
+        let sa = self.set_shape(&br, env, a);
+        let sb = self.set_shape(&br, env, b);
+        let (br, x) = self.held_whole(br, env, a, sa)?;
+        let Some(x) = x else {
+            return Ok((br, None));
+        };
+        let (mut br, y) = self.held_whole(br, env, b, sb)?;
+        let Some(y) = y else {
+            return Ok((br, None));
+        };
+        let mark = (br.checks.len(), br.err_at.len());
+        let r = if op == "\\cap" {
+            self.held_cap(&mut br, x, y)
+        } else {
+            self.held_diff(&mut br, x, y)
+        };
+        self.settle(br, mark, r)
     }
 
     /// IF `c` THEN `a` ELSE `b` as a set: evaluates `c` once, then walks the arm(s) taken
