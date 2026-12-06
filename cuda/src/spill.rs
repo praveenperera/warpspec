@@ -263,18 +263,20 @@ impl Engine for Cuda<'_> {
     }
 }
 
-/// The compact search with the spill tier behind its compact set of `nb` buckets
+/// The compact search with the spill tier `cfg` behind its compact set of `nb` buckets
+/// (`tier`), and frontier buffers of `frontier` states
 pub(crate) fn run(
     model: &Model,
     gpu: Gpu,
     opts: &Options,
-    nb: u64,
-    cfg: &SpillConfig,
+    frontier: u64,
+    tier: (u64, &SpillConfig),
     t_setup: Instant,
     device: String,
 ) -> R<Searched> {
+    let (nb, cfg) = tier;
     let (w, m) = (model.meta.words, &model.meta);
-    let (slots, frontier) = (opts.slots, opts.frontier);
+    let slots = opts.slots;
     // the runner sizes the candidate and miss buffers as the frontier unless told otherwise
     let cands = frontier;
     // host threads the tier sorts, decodes and merges with

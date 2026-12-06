@@ -152,7 +152,7 @@ enum Cmd {
         /// Fingerprint-set slots (8 bytes each), a fixed table that stops the run with `table
         /// full` once full; with --compact, the per-level table's [default: 2^27]. Without
         /// either, the table starts at 2^20 slots, doubles at half load, and past --auto-ram
-        /// moves to the compact set and spills to files
+        /// moves to the compact set and spills to files, under --checkpoint and --continue too
         #[arg(long)]
         slots: Option<u64>,
         /// Keep the visited set in a compact table of this many 64-byte buckets
@@ -291,10 +291,6 @@ impl Cmd {
                     bail!("--dump-dot and --coverage keep their own visited set; they do not combine with --slots, --auto-ram or --auto-spill-dir");
                 }
                 checkpoint.validate()?;
-                // a checkpoint keeps a fixed table, so the auto-sized table's settings do not apply
-                if checkpoint.active() && (auto.auto_ram.is_some() || auto.auto_spill_dir.is_some()) {
-                    bail!("--checkpoint and --recover keep a fixed table; they cannot take --auto-ram or --auto-spill-dir");
-                }
                 auto.config()?;
             }
             Cmd::GenCpuDfid { model, .. } => check_model::<M>(model)?,
@@ -926,10 +922,11 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                 if let (Some(o), Some(f)) = (out.as_object_mut(), stop.fault) {
                     o.insert("violation".into(), f.violation());
                 }
-                // a breadth-first search reports no summary, so its counts as the failing
-                // level started stand in for TLC's totals at the stop, or what it counted
-                // inside Init when an error stopped it there
-                let at = stop.cutoff.map(init_order::Cutoff::stopped_bfs).or_else(progress::last_level);
+                // a breadth-first search reports no summary, so TLC's totals at the stop come
+                // from what it counted inside Init, or past it in one worker's order, when an
+                // error stopped it there; otherwise its counts as the failing level started
+                // stand in for them
+                let at = stop.cutoff.map(generated::Cutoff::stopped_bfs).or_else(progress::last_level);
                 if stop.summary.is_none()
                     && let (Some(o), Some(at)) = (out.as_object_mut(), at)
                 {
@@ -972,8 +969,13 @@ fn run<M: Registry>(cmd: Cmd) -> Result<Value> {
         Cmd::LmGpuBfs { model, slots, frontier, levels } => lamport::gpu::bfs(model.params()?, model.inline, slots, frontier, levels)?,
         #[cfg(feature = "gpu")]
         Cmd::GpuBfs { model, slots, frontier, levels } => gpu::bfs(model.params()?, slots, frontier, levels)?,
-        // --continue keeps a fixed table, of the size it had before the table grew on its own
-        Cmd::GenCpuBfs { model, threads, slots, continue_search: true, .. } => generated::with_spec::<M, _>(&model, generated::CpuContinue { args: &model, threads, slots: slots.unwrap_or(generated::LEVEL_SLOTS) })??,
+        Cmd::GenCpuBfs { model, threads, slots, continue_search: true, auto, .. } => {
+            let sizing = match slots {
+                Some(s) => generated::Sizing::Fixed(s),
+                None => generated::Sizing::Auto(auto.config()?),
+            };
+            generated::with_spec::<M, _>(&model, generated::CpuContinue { args: &model, threads, sizing: &sizing })??
+        }
         Cmd::GenCpuBfs { model, threads, slots, compact, spill, continue_search: false, checkpoint, auto, live_spill_dir, diag } => generated::with_spec::<M, _>(&model, generated::CpuBfs { args: &model, threads, slots, compact, spill: &spill, auto: &auto, live_dir: live_spill_dir.as_deref(), ck: &checkpoint, diag: &diag })??,
         Cmd::GenCpuDfid { model, max_depth } => generated::with_spec::<M, _>(&model, generated::CpuDfid { args: &model, max_depth })??,
         Cmd::GenCpuSimulate { model, threads, sim } => generated::with_spec::<M, _>(&model, generated::Simulate { args: &model, threads, sim: &sim })??,

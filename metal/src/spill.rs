@@ -34,6 +34,24 @@ const MIN_PIECE: u64 = 1 << 16;
 /// Fewest misses in a batch: each batch reads the blocks of the file runs its queries hit, so
 /// tiny batches would read a page per query
 const MIN_BATCH: usize = 1 << 16;
+/// Most bytes the floor of a batch, `MIN_BATCH` or a frontier chunk's states, may take: a
+/// wide state's misses fill pages on their own, and 2^16 misses of 512-word states would hold
+/// 256 MiB past the spill budget
+const BATCH_FLOOR_BYTES: u64 = 16 << 20;
+
+/// Misses in a batch of states of `w` words beside frontier chunks of `chunk` states, with
+/// `ram` bytes for the runs and chunks: a quarter of that, and at least the larger of
+/// `MIN_BATCH` and a chunk, but no more of the latter than `BATCH_FLOOR_BYTES` holds
+pub fn batch_len(w: usize, chunk: usize, ram: u64) -> usize {
+    let per_miss = (w as u64).saturating_mul(8).saturating_add(16);
+    let floor = (chunk.max(MIN_BATCH) as u64)
+        .min(BATCH_FLOOR_BYTES / per_miss)
+        .max(1);
+    floor
+        .max(ram / 4 / per_miss)
+        .try_into()
+        .unwrap_or(usize::MAX)
+}
 
 /// Where the spill tier keeps what it spills, and how much of it may stay in host memory
 #[derive(Clone, Debug)]
@@ -1060,15 +1078,14 @@ pub(crate) fn search<E: Engine>(
     let g = eng.geo();
     let chunk = eng.chunk().max(1);
     let w = eng.words();
-    let per_miss = (w * 8 + 16) as u64;
     let (limit, batch, piece) = match cfg {
         Some(cfg) => (
             ((g.nb * g.per as u64) as f64 * FLUSH_LOAD).max(1.0) as u64,
-            chunk.max(MIN_BATCH).max((cfg.ram / 4 / per_miss) as usize),
+            batch_len(w, chunk, cfg.ram),
             (cfg.ram / 4 / 8).max(MIN_PIECE),
         ),
         // nothing to look up, so a batch only bounds the misses gathered between inserts
-        None => (u64::MAX, chunk.max(MIN_BATCH) * 4, MIN_PIECE),
+        None => (u64::MAX, batch_len(w, chunk, 0) * 4, MIN_PIECE),
     };
     let mut s = Search {
         store: Store::new(cfg, threads)?,

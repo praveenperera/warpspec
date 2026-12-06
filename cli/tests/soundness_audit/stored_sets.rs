@@ -1,0 +1,684 @@
+//! How TLC holds a set a state variable stores: a `SubsetValue`, an interval or a lazy union
+//! stays as the action built it, where a filter is listed once TLC fingerprints the state.
+//! The generator once found this by walking the spec's text apart from the staging, which
+//! missed a write through a LET operator and read the initial value in place of the stored
+//! one (a false pass), took an equality in an invariant for a write and lost a set field in
+//! a sparse membership (a false violation), and kept a stored filter lazy (a false error)
+
+use serde_json::{Value, json};
+
+use crate::harness::counts;
+use crate::support::check_all_modes;
+
+/// The cfg every case here is checked with
+const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS\n m = m\n n = n\n t = A_t\n";
+
+/// A module over `VARIABLES v, f` with `CONSTANTS m, n, t` and `body` defining Init, Next
+/// and Inv
+fn module(name: &str, body: &str) -> String {
+    format!(
+        "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC, FiniteSets\nCONSTANTS m, n, t\nVARIABLES v, f\n{body}\n====\n"
+    )
+}
+
+/// Asserts `v` reports no error with TLC's `(distinct, generated, depth)`
+fn holds(at: &str, code: Option<i32>, v: &Value, want: (u64, u64, u64)) {
+    assert_eq!(code, Some(0), "{at}: {v}");
+    assert_eq!(v["result"], "ok", "{at}: {v}");
+    assert_eq!(counts(v), want, "{at}: {v}");
+}
+
+/// TLC 2.19: `Inv is violated` at the second state, `f = {{2}}`, with 2 states generated
+/// and 2 distinct. A local operator's `p' = e` sets `f`, which the generator once missed,
+/// reading `f` as the cached initial `{{}, {1}}` and passing
+#[test]
+fn a_write_through_a_local_operator_is_read_back() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let body = r"Init == v = 0 /\ f = ((SUBSET {1}) \cap (SUBSET {1}))
+Next == v < 1 /\ v' = 1 /\ (LET Put(p, e) == p' = e IN Put(f, {{2}}))
+Inv == IF v = 0 THEN TRUE ELSE {1} \in f";
+    let name = "LocalSetterStale";
+    check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+        assert_eq!(code, Some(12), "{at}: {v}");
+        assert_eq!(v["result"], "violation", "{at}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 2, "{at}: {v}");
+        assert_eq!(trace[0]["tla"]["f"], "{{}, {1}}", "{at}: {v}");
+        assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+        assert_eq!(trace[1]["tla"]["f"], "{{2}}", "{at}: {v}");
+    });
+}
+
+/// TLC 2.19: no error, 2 distinct states, 2 generated, depth 2. `t.payload = cur` in the
+/// invariant writes nothing, so `cur` stays a listed set and its record fits the sparse set
+/// of records; the generator once took it for a write, tagged `cur` and found no record
+#[test]
+fn a_comparison_is_no_write_and_a_set_field_fits_a_sparse_set() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let name = "SparseRecordMember";
+    let tla = format!(
+        "---- MODULE {name} ----\nEXTENDS Integers, FiniteSets\nVARIABLES v, cur, tags\n{}\n====\n",
+        r"TypeOK == /\ v \in 0..1
+          /\ cur \subseteq 1..13
+          /\ tags \subseteq [payload : SUBSET (1..13)]
+          /\ Cardinality(tags) <= 1
+Init == v = 0 /\ cur = {2} /\ tags = {}
+Next == v = 0 /\ v' = 1 /\ UNCHANGED cur /\ tags' = {[payload |-> cur]}
+Inv == ([payload |-> cur] \in tags) = (\E t \in tags : t.payload = cur)"
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK Inv\nCHECK_DEADLOCK FALSE\n";
+    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+        holds(at, code, v, (2, 2, 2));
+    });
+}
+
+/// TLC 2.19: no error, 2 distinct states, 2 generated, depth 2. TLC lists a stored filter
+/// when it fingerprints the state (`SetPredValue.convertAndCache`), so `m \notin f` tests
+/// the listed subsets rather than `m \in SUBSET {1}`, which the generator once raised
+#[test]
+fn a_stored_filter_is_listed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        (
+            "StoredFilterLazy",
+            r"Init == v = 0 /\ f = {i \in SUBSET {1} : TRUE}
+Next == v < 1 /\ v' = 1 /\ f' = f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f",
+        ),
+        (
+            "StoredFilterBeforeAfter",
+            r"Init == v = 0 /\ f = {i \in SUBSET {1} : TRUE}
+Next == v < 1 /\ v' = 1 /\ f' = f
+Inv == IF v = 0 THEN TRUE ELSE ({1} \in f) /\ m \notin f",
+        ),
+    ];
+    for (name, body) in cases {
+        check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+            holds(at, code, v, (2, 2, 2));
+        });
+    }
+}
+
+/// TLC 2.19: `Inv is violated` at the second state, `f = {{2}}`, with 2 states generated
+/// and 2 distinct. A cfg override (`Alias <- Update`) changes `f' = Alias` from reading `f`
+/// to writing `{{2}}`, which must not be marked as keeping `f` even through nested or `LET`
+/// aliases
+#[test]
+fn a_cfg_override_is_not_mistaken_for_a_keep() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg =
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT Alias <- Update\n";
+    let cases = [
+        (
+            "CfgOverrideSetKeep",
+            r"Alias == f
+Update == {{2}}
+Init == v = 0 /\ f = ((SUBSET {1}) \cap (SUBSET {1}))
+Next == v < 1 /\ v' = 1 /\ f' = Alias
+Inv == IF v = 0 THEN TRUE ELSE {1} \in f",
+        ),
+        (
+            "CfgOverrideTransitiveSetKeep",
+            r"Alias == f
+Outer == LET g == Alias IN g
+Update == {{2}}
+Init == v = 0 /\ f = ((SUBSET {1}) \cap (SUBSET {1}))
+Next == v < 1 /\ v' = 1 /\ f' = Outer
+Inv == IF v = 0 THEN TRUE ELSE {1} \in f",
+        ),
+    ];
+    for (name, body) in cases {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES v, f\n{body}\n====\n"
+        );
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("a trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(trace[0]["tla"]["f"], "{{}, {1}}", "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["f"], "{{2}}", "{at}: {v}");
+        });
+    }
+}
+
+/// A lazy difference of a product stored into a set of sets too wide for a bitset, and
+/// tested against it first: the sparse set that packs it lists the difference, as TLC lists
+/// it normalizing the set. A sparse set once read a set it held lazily as no member, so the
+/// guard `S \notin groups` passed where TLC finds `S` and stutters, generating states TLC
+/// does not. TLC 2.19: 22 distinct, 37 generated, depth 3, and with SYMMETRY 7, 17, 3
+#[test]
+fn a_lazy_difference_is_listed_into_a_sparse_set() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE LazyDiffSparse ----\nEXTENDS Naturals, FiniteSets, TLC\nCONSTANT P\nVARIABLE groups\nCells == P \\X (1..5)\nInit == groups = {}\nNext == /\\ Cardinality(groups) < 2\n        /\\ \\E p \\in P, k \\in 1..2 :\n              LET S == Cells \\ {<<p, k>>, <<p, (k % 5) + 1>>}\n              IN /\\ S \\notin groups\n                 /\\ groups' = groups \\cup {S}\nTypeOK == groups \\subseteq SUBSET Cells\nPerms == Permutations(P)\n====\n";
+    let cfg =
+        "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    for (name, cfg, want) in [
+        ("LazyDiffSparse", cfg.to_string(), (22, 37, 3)),
+        (
+            "LazyDiffSparseSym",
+            format!("{cfg}SYMMETRY Perms\n"),
+            (7, 17, 3),
+        ),
+    ] {
+        let tla = tla.replace("MODULE LazyDiffSparse", &format!("MODULE {name}"));
+        check_all_modes(dir.path(), name, &tla, &cfg, |at, code, v| {
+            holds(at, code, v, want);
+            assert!(
+                !v["notes"].to_string().contains("held as handles"),
+                "{at}: {v}"
+            );
+        });
+    }
+}
+
+/// TLC normalizes a stored filter (`SetPredValue`) when fingerprinting the state's `VIEW`
+/// unconditionally fingerprints that variable (`View == <<v, f>>` -> exit 0, 2/2/2), keeps
+/// it lazy when `VIEW` omits the variable (`View == v` -> exit 76 evaluation error on
+/// `m \notin f`), and refuses cleanly when `VIEW` conditionally fingerprints it
+#[test]
+fn view_normalizes_filters_it_contains_and_keeps_others_lazy() {
+    use crate::harness::{json, run};
+    use crate::support::{arg, write_spec};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = format!("{CFG}VIEW View\n");
+
+    let normalized_cases = [
+        (
+            "FilterViewSelf",
+            r"View == <<v, f>>
+Init == v = 0 /\ f = {i \in SUBSET {1} : TRUE}
+Next == v = 0 /\ v' = 1 /\ f' = f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f",
+        ),
+        (
+            "FilterViewHelperOp",
+            r"Pair(a, b) == <<a, b>>
+View == Pair(v, f)
+Init == v = 0 /\ f = {i \in SUBSET {1} : TRUE}
+Next == v = 0 /\ v' = 1 /\ f' = f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f",
+        ),
+    ];
+    for (name, body) in normalized_cases {
+        let (spec, conf) = write_spec(dir.path(), name, &module(name, body), &cfg);
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            "rustc",
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        holds(name, out.status.code(), &v, (2, 2, 2));
+    }
+
+    // control: VIEW does not contain `f`, so TLC leaves `f` lazy and fails evaluating `Inv`
+    let omit_body = r"View == v
+Init == v = 0 /\ f = {i \in SUBSET {1} : TRUE}
+Next == v = 0 /\ v' = 1 /\ f' = f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f";
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "FilterViewOmit",
+        &module("FilterViewOmit", omit_body),
+        &cfg,
+    );
+    let out = run(&[
+        "check",
+        arg(&spec),
+        arg(&conf),
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--threads",
+        "1",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(76), "FilterViewOmit: {v}");
+    assert_eq!(v["result"], "error", "FilterViewOmit: {v}");
+    assert_eq!(v["error"]["kind"], "evaluation", "FilterViewOmit: {v}");
+    assert_eq!(v["error"]["invariant"], "Inv", "FilterViewOmit: {v}");
+
+    // conditional VIEW normalization of `f` stops cleanly rather than answering wrong
+    let cond_body = r"View == IF v = 0 THEN v ELSE <<v, f>>
+Init == v = 0 /\ f = {i \in SUBSET {1} : TRUE}
+Next == v = 0 /\ v' = 1 /\ f' = f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f";
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "FilterViewCond",
+        &module("FilterViewCond", cond_body),
+        &cfg,
+    );
+    let out = run(&[
+        "check",
+        arg(&spec),
+        arg(&conf),
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--threads",
+        "1",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_ne!(out.status.code(), Some(0), "FilterViewCond: {v}");
+    assert_eq!(
+        v["error"]["kind"], "encoding_overflow",
+        "FilterViewCond: {v}"
+    );
+}
+
+/// TLC's `(0..v) \cup {}` is always a listed `SetEnumValue` regardless of whether `0..v` is
+/// empty (empty left returns right `{}`; nonempty left merges into a listed set), so EXCEPT
+/// with an untyped model value `m` leaves the function unchanged (exit 0, 2/3/2)
+#[test]
+fn interval_union_with_enum_infers_listed_domain() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    let cases = [
+        (
+            "ExceptIntervalRightEmptyRt",
+            r"Inv == IF v = 0 THEN TRUE ELSE DOMAIN [[i \in ((0..v) \cup {}) |-> i] EXCEPT ![m] = 3] = 0..v",
+        ),
+        (
+            "ExceptIntervalRightNamedEmpty",
+            r"Empty == {}
+Inv == IF v = 0 THEN TRUE ELSE DOMAIN [[i \in ((0..v) \cup Empty) |-> i] EXCEPT ![m] = 3] = 0..v",
+        ),
+        (
+            "ExceptIntervalNestedEmpty",
+            r"Inv == IF v = 0 THEN TRUE ELSE DOMAIN [[i \in ({} \cup ((0..v) \cup {})) |-> i] EXCEPT ![m] = 3] = 0..v",
+        ),
+    ];
+    for (name, defs) in cases {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nCONSTANT m\nVARIABLE v\nInit == v = 0\nNext == v' = 1\n{defs}\n====\n"
+        );
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            holds(at, code, v, (2, 3, 2));
+        });
+    }
+}
+
+/// A set `s \in S` or `s' \in S` stores is held as TLC holds that member of `S`: an interval
+/// for a member written `1..2`, listed for one written `{1, 2}`. Init's last conjunct over a
+/// constant set of sets once stored every member as listed, so `s \in {1..2, 1..3}` passed
+/// where TLC's EXCEPT of a function over the interval `s` tests the model value `m` against
+/// it and errs. A variable whose states hold both an interval and a listed set (the members
+/// of `{1..2, {1, 2, 3}}`, or `1..2` from Init and a listed set from Next) has no one
+/// representation the run could read, so it stops where it reads one as an overflow rather
+/// than guess. TLC 2.19's answers, from `tla2tools.jar`
+#[test]
+fn a_member_a_variable_stores_keeps_tlc_set_representation() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let module = |name: &str, init: &str, next: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nCONSTANT m\nVARIABLES v, s\nInit == v = 0 /\\ {init}\nNext == v = 0 /\\ v' = 1 /\\ {next}\nInv == IF v = 0 THEN TRUE ELSE LET F == [i \\in s |-> i] IN F = F /\\ [F EXCEPT ![m] = 0][1] = 1\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    // the invariant errs at v = 1 with s = 1..2, TLC's first failing state
+    let errs_at_first_interval = |at: &str, code: Option<i32>, v: &Value, kind: &str| {
+        assert_eq!(code, Some(76), "{at}: {v}");
+        assert_eq!(v["result"], "error", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        let trace = v["trace"].as_array().expect("trace");
+        assert_eq!(trace.len(), 2, "{at}: {v}");
+        assert_eq!(trace[0]["vars"], json!({"v": 0, "s": [1, 2]}), "{at}: {v}");
+        assert_eq!(trace[1]["vars"], json!({"v": 1, "s": [1, 2]}), "{at}: {v}");
+    };
+    // TLC exits 76: every member is an interval
+    for (name, init, next) in [
+        ("MemberIntervals", r"s \in {1..2, 1..3}", "UNCHANGED s"),
+        ("NextMemberOneInterval", "s = 1..2", r"s' \in {1..2}"),
+    ] {
+        check_all_modes(
+            dir.path(),
+            name,
+            &module(name, init, next),
+            cfg,
+            |at, code, v| errs_at_first_interval(at, code, v, "evaluation"),
+        );
+    }
+    // TLC exits 0 (4 distinct, 4 generated, depth 2): every member is listed
+    let name = "MemberEnums";
+    let tla = module(name, r"s \in {{1, 2}, {1, 2, 3}}", "UNCHANGED s");
+    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+        holds(at, code, v, (4, 4, 2))
+    });
+    // TLC exits 76 on MemberMixed and NextMemberMixed and 0 on NextMemberEnums: `s` is an
+    // interval in one state and listed in another, so the run stops where it reads it
+    for (name, init, next) in [
+        ("MemberMixed", r"s \in {1..2, {1, 2, 3}}", "UNCHANGED s"),
+        ("NextMemberMixed", "s = 1..2", r"s' \in {1..2, {1, 2, 3}}"),
+        ("NextMemberEnums", "s = 1..2", r"s' \in {{1, 2}, {1, 2, 3}}"),
+    ] {
+        check_all_modes(
+            dir.path(),
+            name,
+            &module(name, init, next),
+            cfg,
+            |at, code, v| errs_at_first_interval(at, code, v, "encoding_overflow"),
+        );
+    }
+    // both successors of the initial state fail the invariant, which TLC reports with exit 75
+    // as its second failure stops it while it fingerprints; the run stops at the first, as
+    // TLC's error and trace, with the exit of an invariant's error
+    let name = "NextMemberIntervals";
+    let tla = module(name, "s = 1..2", r"s' \in {1..2, 1..3}");
+    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+        errs_at_first_interval(at, code, v, "evaluation")
+    });
+}
+
+/// A variable whose stored set representations join to `TaggedSet::Unknown` (such as `{}`
+/// joined with an empty product `{} \X {}`, empty function set `[{1} -> {}]`, empty record
+/// set `[a : {}]`, or `{<<1, 1>>}` joined with `{1} \X {1}`) must never fall through to
+/// listed membership, including for set-valued queries (`{} \notin f`) and non-tuple queries
+/// (`[a |-> 1] \notin f`). TLC 2.19 exits 76 on each of these; warpspec stops with an
+/// encoding overflow rather than giving a false pass. A set returned by applying a function
+/// constructor (`[i \in {0} |-> 1..2][0]`) keeps its `Interval` representation (exit 76)
+/// while `[i \in {0} |-> {1, 2}][0]` stays listed (exit 0)
+#[test]
+fn unknown_stored_set_forms_refuse_and_function_stored_intervals_keep_rep() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let unknown_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let unknown_cases = [
+        (
+            "EmptyProductStored",
+            "f = {}",
+            r"f' = ({} \X {})",
+            r"{} \notin f",
+        ),
+        (
+            "EmptyProductMember",
+            r"f \in {{}}",
+            r"f' = ({} \X {})",
+            r"{} \notin f",
+        ),
+        (
+            "EmptyFuncSetStored",
+            "f = {}",
+            r"f' = [{1} -> {}]",
+            r"{} \notin f",
+        ),
+        (
+            "EmptyRecSetStored",
+            "f = {}",
+            r"f' = [a : {}]",
+            r"{} \notin f",
+        ),
+        (
+            "NonEmptyProdVsEnumRecQuery",
+            "f = {<<1, 1>>}",
+            r"f' = ({1} \X {1})",
+            r"[a |-> 1] \notin f",
+        ),
+    ];
+    for (name, init_f, next_f, inv) in unknown_cases {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC, FiniteSets\nVARIABLES v, f\nInit == v = 0 /\\ {init_f}\nNext == v = 0 /\\ v' = 1 /\\ {next_f}\nInv == IF v = 0 THEN TRUE ELSE {inv}\n====\n"
+        );
+        check_all_modes(dir.path(), name, &tla, unknown_cfg, |at, code, v| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        });
+    }
+
+    // function application returning an interval vs a listed set
+    let fn_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    let fn_tla = |name: &str, rhs: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nCONSTANT m\nVARIABLES v, f\nInit == v = 0 /\\ f = {rhs}\nNext == v = 0 /\\ v' = 1 /\\ UNCHANGED f\nInv == IF v = 0 THEN TRUE ELSE LET G == [i \\in f |-> i] IN G = G /\\ [G EXCEPT ![m] = 0][1] = 1\n====\n"
+        )
+    };
+    check_all_modes(
+        dir.path(),
+        "FunctionStoresInterval",
+        &fn_tla("FunctionStoresInterval", r"[i \in {0} |-> 1..2][0]"),
+        fn_cfg,
+        |at, code, v| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        },
+    );
+    check_all_modes(
+        dir.path(),
+        "FunctionStoresEnum",
+        &fn_tla("FunctionStoresEnum", r"[i \in {0} |-> {1, 2}][0]"),
+        fn_cfg,
+        |at, code, v| holds(at, code, v, (2, 2, 2)),
+    );
+}
+
+/// TLC 2026.11.28: `{TRUE} \cup s` with `s = 1..2` stored compares each integer of the
+/// interval with `TRUE` and stops: exit 76 at `v = 1` in the invariant, after the states
+/// `v = 0` and `v = 1` with `s = 1..2`, and exit 75 on the initial state where Next takes
+/// the union. The union once checked the members of a listed right operand alone and
+/// passed a stored interval, which a read tags, unchecked (exit 0)
+#[test]
+fn a_stored_interval_on_the_right_of_a_union_is_compared() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        (
+            "StoredIntervalUnion",
+            r"Init == v = 0 /\ f = 1..2
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE Cardinality({TRUE} \cup f) = 3",
+        ),
+        (
+            "StoredIntervalUnionLeft",
+            r"Init == v = 0 /\ f = 1..2
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE Cardinality(f \cup {TRUE}) = 3",
+        ),
+        (
+            "StoredIntervalUnionDynamic",
+            r"Init == v = 0 /\ f = 1..2
+Next == v = 0 /\ v' = 1 /\ f' = 1..(v + 2)
+Inv == IF v = 0 THEN TRUE ELSE Cardinality({TRUE} \cup f) = 3",
+        ),
+    ];
+    for (name, body) in cases {
+        check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("a trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(trace[0]["tla"]["f"], "{1, 2}", "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["f"], "{1, 2}", "{at}: {v}");
+        });
+    }
+    let name = "StoredIntervalUnionNext";
+    let body = r"Init == v = 0 /\ f = 1..2
+Next == v = 0 /\ v' = Cardinality({TRUE} \cup f) /\ UNCHANGED f
+Inv == TRUE";
+    check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+        assert_eq!(code, Some(75), "{at}: {v}");
+        assert_eq!(v["result"], "error", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 1, "{at}: {v}");
+        assert_eq!(trace[0]["tla"]["v"], "0", "{at}: {v}");
+        assert_eq!(trace[0]["tla"]["f"], "{1, 2}", "{at}: {v}");
+    });
+}
+
+/// TLC 2026.11.28 keeps `SUBSET {1}` a `SubsetValue` wherever a state stores it, so testing
+/// the untyped model value `m` against it in a record field, a tuple slot or a function's
+/// image stops: exit 76 at `v = 1`. The same test against a listed image, or a set-valued
+/// test against the `SubsetValue`, passes (2 distinct, 2 generated, depth 2). A state read
+/// once tagged only the variable's own set and passed the nested cases (exit 0). Where the
+/// image is chosen at a runtime key warpspec cannot tell TLC's error from its encoding's
+/// and stops as an overflow
+#[test]
+fn sets_inside_stored_values_keep_their_form() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let errs = [
+        (
+            "NestedSubsetRecord",
+            r"Init == v = 0 /\ f = [a |-> SUBSET {1}]
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f.a",
+        ),
+        (
+            "NestedSubsetTuple",
+            r"Init == v = 0 /\ f = <<SUBSET {1}>>
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f[1]",
+        ),
+        (
+            "NestedSubsetImage",
+            r"Init == v = 0 /\ f = [i \in 1..2 |-> SUBSET {i}]
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f[1]",
+        ),
+        (
+            "NestedSubsetMixedImage",
+            r"Init == v = 0 /\ f = [i \in {1, 2} |-> IF i = 1 THEN SUBSET {1} ELSE {{}}]
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f[1]",
+        ),
+        (
+            "NestedSubsetExcept",
+            r"Init == v = 0 /\ f = [a |-> SUBSET {1}, b |-> {1}]
+Next == v = 0 /\ v' = 1 /\ f' = [f EXCEPT !.b = {2}]
+Inv == IF v = 0 THEN TRUE ELSE m \notin f.a",
+        ),
+    ];
+    for (name, body) in errs {
+        check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("a trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+        });
+    }
+    let passes = [
+        (
+            "NestedListedImage",
+            r"Init == v = 0 /\ f = [i \in {1, 2} |-> IF i = 1 THEN SUBSET {1} ELSE {{}}]
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f[2]",
+        ),
+        (
+            "NestedSubsetSetQuery",
+            r"Init == v = 0 /\ f = [a |-> SUBSET {1}]
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE {1} \in f.a /\ {} \in f.a",
+        ),
+    ];
+    for (name, body) in passes {
+        check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+            holds(at, code, v, (2, 2, 2));
+        });
+    }
+    let name = "NestedSubsetRuntimeKey";
+    let body = r"Init == v = 0 /\ f = [i \in 1..2 |-> SUBSET {i}]
+Next == v < 2 /\ v' = v + 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f[v]";
+    check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+        assert_eq!(code, Some(76), "{at}: {v}");
+        assert_eq!(v["result"], "error", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 2, "{at}: {v}");
+        assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+    });
+}
+
+/// TLC 2026.11.28 tests `f.a` as the successor stores it, `{{2}}`, once Next writes the
+/// listed set over the initial lazy `(SUBSET {1}) \ {{1}}` or `SUBSET {1}`. Testing `{2}`
+/// against it is a violation of `\notin` at `v = 1` (exit 12) and holds for `\in` (2
+/// distinct, 2 generated, depth 2). A join that took the listed write for no write kept the
+/// initial constant at `f.a`: the read replaced `{{2}}` with it and passed the `\notin` case,
+/// failed the `\in` case, and tested `m` against `SUBSET {1}` in the successor (exit 76).
+/// TLC passes that last case, as `v = 1` holds the listed set, but a read cannot tell which
+/// form a state holds there, and testing `m` against the two differs, so warpspec stops as an
+/// overflow. Init's `f \in S` stores each member: TLC finds `<<3>>` in the listed member's
+/// `f.a` at `v = 1` (exit 12), where a join that left the listed member out read the lazy
+/// function set instead and passed; warpspec cannot test a function against that set as
+/// TLC does, so it stops there as an overflow
+#[test]
+fn a_listed_write_joins_the_lazy_set_it_replaces() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let diff = "Init == v = 0 /\\ f = [a |-> (SUBSET {1}) \\ {{1}}]\nNext == v = 0 /\\ v' = 1 /\\ f' = [a |-> {{2}}]\n";
+    let name = "NestedListedOverDiff";
+    let body = format!("{diff}Inv == IF v = 1 THEN {{2}} \\notin f.a ELSE TRUE");
+    check_all_modes(
+        dir.path(),
+        name,
+        &module(name, &body),
+        CFG,
+        |at, code, v| {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("a trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(trace[0]["tla"]["f"], "[a |-> {{}}]", "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["f"], "[a |-> {{2}}]", "{at}: {v}");
+        },
+    );
+    let name = "NestedListedOverDiffHolds";
+    let body = format!("{diff}Inv == IF v = 1 THEN {{2}} \\in f.a ELSE TRUE");
+    check_all_modes(
+        dir.path(),
+        name,
+        &module(name, &body),
+        CFG,
+        |at, code, v| {
+            holds(at, code, v, (2, 2, 2));
+        },
+    );
+    let name = "NestedListedOverSubset";
+    let body = r"Init == v = 0 /\ f = [a |-> SUBSET {1}]
+Next == v = 0 /\ v' = 1 /\ f' = [a |-> {{2}}]
+Inv == IF v = 1 THEN m \notin f.a ELSE TRUE";
+    check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+        assert_eq!(code, Some(76), "{at}: {v}");
+        assert_eq!(v["result"], "error", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 2, "{at}: {v}");
+        assert_eq!(trace[1]["tla"]["f"], "[a |-> {{2}}]", "{at}: {v}");
+    });
+    let name = "NestedListedMember";
+    let body = r"Init == v = 0 /\ f \in {[a |-> [{1} -> {1, 2}]], [a |-> {[x \in {1} |-> 3]}]}
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == /\ f \in [a : SUBSET [{1} -> {1, 2, 3}]]
+       /\ IF v = 1 THEN [x \in {1} |-> 3] \notin f.a ELSE TRUE";
+    check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+        assert_eq!(code, Some(76), "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 2, "{at}: {v}");
+        assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+        assert_eq!(trace[1]["tla"]["f"], "[a |-> {<<3>>}]", "{at}: {v}");
+    });
+}

@@ -75,14 +75,33 @@ pub struct Found {
     /// The behavior a simulation found failing, which the CPU runner walks again alone
     /// (`--replay`) rather than searching
     pub replay: Option<u64>,
+    /// Whether the model fingerprints its states by the cfg's VIEW, so the CPU rerun, in
+    /// Next's order, may keep another state for a view than the GPU's racing inserts did
+    pub view: bool,
+    /// Whether a successor overflowed the encoding in the level the search stopped in
+    /// (`outcome::level_overflowed`), which widens the layout where the CPU rerun traces
+    /// nothing of this search's
+    pub level_overflow: bool,
+}
+
+/// The check's verdict once the CPU runner reran for the trace, and what to show of the rerun
+#[derive(Debug)]
+pub struct Settled {
+    pub verdict: Verdict,
+    /// Where the verdict and its trace came from
+    pub notes: Vec<String>,
+    /// Whether the CPU runner's trace, if it made one, leads to `verdict`
+    pub traced: bool,
 }
 
 impl Found {
     /// The check's verdict once the CPU runner, rerun for the trace, reported `cpu`, with the
     /// notes that say where the verdict and its trace came from. Both searches are exact, so
     /// the CPU stops on the GPU's failure or, when the GPU's last level failed more than one
-    /// way, on whichever of them TLC's order meets first; anything else is a disagreement
-    pub fn settle(self, cpu: &RunnerOutcome) -> Result<(Verdict, Vec<String>), Stop> {
+    /// way, on whichever of them TLC's order meets first; anything else is a disagreement.
+    /// Under a VIEW the two may keep different states for one view, as two runs of TLC with
+    /// several workers may, so there the GPU's failure stands without the CPU's trace
+    pub fn settle(self, cpu: &RunnerOutcome) -> Result<Settled, Stop> {
         let gpu = self.gpu.name();
         let run = if self.replay.is_some() {
             "simulation"
@@ -92,13 +111,14 @@ impl Found {
         // the trace is extra: a rerun that stopped before a verdict of the model, out of memory
         // or on a limit of its own, leaves the GPU's verdict standing
         if let Verdict::Stopped(stop) = &cpu.verdict {
-            return Ok((
-                self.verdict,
-                vec![format!(
+            return Ok(Settled {
+                verdict: self.verdict,
+                notes: vec![format!(
                     "the {gpu} {run} found the violation; no counterexample trace: the CPU runner, rerun for it, stopped first: {}",
                     stop.message
                 )],
-            ));
+                traced: false,
+            });
         }
         let same = |v: &Verdict| same_failure(v, &cpu.verdict);
         let (verdict, found) = if same(&self.verdict) {
@@ -115,6 +135,16 @@ impl Found {
                     "the {gpu} search's last level failed more than one way; the CPU runner, in TLC's order, met this failure first"
                 ),
             )
+        } else if self.view {
+            // the GPU checked the state it kept for the view, a state of the model, so its
+            // failure is TLC's under some order of TLC's workers
+            return Ok(Settled {
+                verdict: self.verdict,
+                notes: vec![format!(
+                    "the {gpu} {run} found the violation; no counterexample trace: the CPU runner, rerun for it in Next's order, kept another state for one of the cfg's views than the {gpu} {run} did, as two runs of TLC with several workers can, and did not reach it"
+                )],
+                traced: false,
+            });
         } else {
             return Err(Stop::new(
                 StopKind::Runner,
@@ -140,7 +170,11 @@ impl Found {
                     .cloned(),
             );
         }
-        Ok((verdict, notes))
+        Ok(Settled {
+            verdict,
+            notes,
+            traced: true,
+        })
     }
 }
 
@@ -288,6 +322,9 @@ pub fn stage(
     };
     let (model, layout) = load(cu)?;
     let traces = Traces { layout, rs };
+    if let Some(stop) = crate::eligibility::view_mode(opts, &model.meta) {
+        return Err(stop);
+    }
     // only the direct PTX build runs the liveness pass the cfg's PROPERTIES need
     let nvrtc = matches!(tc.build, CudaBuild::Nvrtc(_));
     if let Some(b) = cuda_live::refusal(opts, &model.meta, nvrtc)? {
@@ -733,6 +770,8 @@ fn search(
                 level: level_failures(&ran.stderr),
                 verdict,
                 replay: None,
+                view: model.meta.view,
+                level_overflow,
             }),
         )
     };
@@ -752,7 +791,13 @@ fn search(
     let traced = gpu_trace::ready(&traces.layout).and_then(|layout| {
         let mut tracer = Tracer::open(kernels, opts.device()).map_err(gpu_trace::kernels)?;
         let limit = opts.trace_limit.unwrap_or(DEFAULT_LIMIT);
-        gpu_trace::search(&mut tracer, layout, &failure, limit, traces.rs)
+        gpu_trace::search(
+            &mut tracer,
+            layout,
+            &failure,
+            (limit, model.meta.view),
+            traces.rs,
+        )
     });
     report.timings.run_s += start.elapsed().as_secs_f64();
     let stage = match traced {
@@ -883,6 +928,9 @@ fn simulate(
                     level: vec![parsed.verdict.clone()],
                     verdict: parsed.verdict,
                     replay: Some(b),
+                    view: model.meta.view,
+                    // a simulation stops at its behavior's first failure
+                    level_overflow: false,
                 }),
             ),
             None => Stage::Done(parsed.verdict),
@@ -931,6 +979,7 @@ fn options(opts: &CheckOptions, meta: &ModelMeta) -> Result<Options, Stop> {
         max_frontier,
         batch: warpspec_cuda::search::BATCH,
         deadlock: gpu_sim::deadlock(opts, meta),
+        fit_frontier: opts.frontier.is_none(),
         compact: opts.compact,
         spill,
         threads: opts.threads.count(),
@@ -1028,6 +1077,8 @@ mod tests {
             level: vec![verdict.clone()],
             verdict,
             replay: None,
+            view: false,
+            level_overflow: false,
         }
     }
 
@@ -1271,7 +1322,9 @@ mod tests {
     fn a_traced_violation_keeps_the_gpu_verdict() {
         let cpu = parse_runner(false, r#"{"trace":[{"x":0},{"x":1}]}"#, VIOLATED);
         assert!(cpu.trace.is_some());
-        let (v, notes) = found().settle(&cpu).expect("the searches agree");
+        let Settled {
+            verdict: v, notes, ..
+        } = found().settle(&cpu).expect("the searches agree");
         assert!(matches!(v, Verdict::Violated { ref property } if property == "Inv"));
         assert_eq!(
             notes,
@@ -1284,7 +1337,9 @@ mod tests {
         let limit = "no counterexample trace: the trace search passed --trace-limit (2 states)";
         let cpu = parse_runner(false, "", &format!("{limit}\n{VIOLATED}"));
         assert!(cpu.trace.is_none());
-        let (v, notes) = found().settle(&cpu).expect("the searches agree");
+        let Settled {
+            verdict: v, notes, ..
+        } = found().settle(&cpu).expect("the searches agree");
         assert!(matches!(v, Verdict::Violated { ref property } if property == "Inv"));
         assert_eq!(
             notes,
@@ -1300,7 +1355,9 @@ mod tests {
         let mut f = found();
         f.level.push(Verdict::Deadlock);
         let cpu = parse_runner(false, "", "Error: \n   0: checker error: deadlock\n");
-        let (v, notes) = f.settle(&cpu).expect("the deadlock is in the level");
+        let Settled {
+            verdict: v, notes, ..
+        } = f.settle(&cpu).expect("the deadlock is in the level");
         assert!(matches!(v, Verdict::Deadlock));
         assert!(
             notes[0].contains("met this failure first; the CPU runner, rerun"),
@@ -1309,6 +1366,56 @@ mod tests {
 
         let err = found().settle(&cpu).expect_err("the level had no deadlock");
         assert!(err.message.contains("disagree"), "{}", err.message);
+    }
+
+    /// Under a VIEW the CPU rerun may keep another state for a view than the GPU did and so
+    /// pass, or fail otherwise: the GPU's violation stands, with no trace of the other run
+    #[test]
+    fn a_view_s_other_state_on_the_cpu_keeps_the_gpu_violation() {
+        let passed = parse_runner(
+            true,
+            r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"seconds":0.01,"status":"ok"}"#,
+            "",
+        );
+        assert!(
+            matches!(passed.verdict, Verdict::Passed(_)),
+            "{:?}",
+            passed.verdict
+        );
+        let deadlock = parse_runner(
+            false,
+            r#"{"trace":[{"x":0}]}"#,
+            "Error: \n   0: checker error: deadlock\n",
+        );
+        for cpu in [passed, deadlock] {
+            assert!(found().settle(&cpu).is_err(), "{:?}", cpu.verdict);
+            let gpu = Found {
+                view: true,
+                level_overflow: false,
+                ..found()
+            };
+            let s = gpu.settle(&cpu).expect("the GPU's violation stands");
+            assert!(
+                matches!(s.verdict, Verdict::Violated { ref property } if property == "Inv"),
+                "{:?}",
+                s.verdict
+            );
+            assert_eq!(s.verdict.exit_code(), 12);
+            assert!(!s.traced);
+            assert!(
+                s.notes[0].contains("kept another state for one of the cfg's views"),
+                "{:?}",
+                s.notes
+            );
+        }
+        // where the CPU meets the same failure, its trace stands
+        let cpu = parse_runner(false, r#"{"trace":[{"x":0},{"x":1}]}"#, VIOLATED);
+        let gpu = Found {
+            view: true,
+            level_overflow: false,
+            ..found()
+        };
+        assert!(gpu.settle(&cpu).expect("the searches agree").traced);
     }
 
     #[test]
@@ -1322,6 +1429,8 @@ mod tests {
             level: vec![overflow.clone()],
             verdict: overflow,
             replay: None,
+            view: false,
+            level_overflow: false,
         };
         // the CPU runner, out of memory, dies before it reaches the failure
         let cpu = parse_runner(false, "", "memory allocation of 68719476736 bytes failed\n");
@@ -1330,7 +1439,9 @@ mod tests {
             "{:?}",
             cpu.verdict
         );
-        let (v, notes) = gpu.settle(&cpu).expect("the GPU's verdict stands");
+        let Settled {
+            verdict: v, notes, ..
+        } = gpu.settle(&cpu).expect("the GPU's verdict stands");
         assert!(
             matches!(
                 v,
@@ -1364,9 +1475,13 @@ mod tests {
             level: vec![overflow.clone()],
             verdict: overflow,
             replay: None,
+            view: false,
+            level_overflow: false,
         };
         let cpu = parse_runner(false, "", "memory allocation of 68719476736 bytes failed\n");
-        let (v, notes) = gpu.settle(&cpu).expect("Metal's verdict stands");
+        let Settled {
+            verdict: v, notes, ..
+        } = gpu.settle(&cpu).expect("Metal's verdict stands");
         assert_eq!(v.exit_code(), 75, "{v:?}");
         assert!(
             notes[0].starts_with("the Metal search found the violation"),
@@ -1403,6 +1518,8 @@ mod tests {
             level: level_failures("Error: \n   0: checker error: encoding overflow\n"),
             verdict: overflow(None),
             replay: None,
+            view: false,
+            level_overflow: false,
         };
         assert_eq!(
             format!("{:?}", gpu.level),
@@ -1413,7 +1530,9 @@ mod tests {
             r#"{"violation":{"kind":"encoding overflow","name":"Div"},"trace":[{"state":1,"action":"Initial predicate","vars":{"x":0}}]}"#,
             "Error: \n   0: checker error: encoding overflow\n",
         );
-        let (v, notes) = gpu.settle(&cpu).expect("the searches agree");
+        let Settled {
+            verdict: v, notes, ..
+        } = gpu.settle(&cpu).expect("the searches agree");
         assert_eq!(format!("{v:?}"), format!("{:?}", overflow(Some("Div"))));
         assert_eq!(
             notes,
@@ -1480,8 +1599,10 @@ mod tests {
             level: vec![gpu.verdict.clone()],
             verdict: gpu.verdict.clone(),
             replay: None,
+            view: false,
+            level_overflow: false,
         };
-        let (v, _) = found.settle(&cpu).expect("the searches agree");
+        let v = found.settle(&cpu).expect("the searches agree").verdict;
         let Verdict::LivenessViolated {
             property,
             lasso,

@@ -11,7 +11,7 @@ npm i -g warpspec                      # or install the command
 
 The packages cover Linux x64 and arm64 (glibc 2.28 or newer), macOS on Apple silicon and Intel, and Windows x64.
 
-- **CPU:** checks compile in-process with the Cranelift JIT, liveness `PROPERTIES` included, with no Rust toolchain or C compiler. Some models, such as one with a `VIEW`, and `--cpu-backend rustc` need a stable Rust toolchain from [rustup.rs](https://rustup.rs); without one the check says why.
+- **CPU:** checks compile in-process with the Cranelift JIT, liveness `PROPERTIES` included, with no Rust toolchain or C compiler. Some models, such as one with a state wider than 512 words, and `--cpu-backend rustc` need a stable Rust toolchain from [rustup.rs](https://rustup.rs); without one the check says why.
 - **Apple silicon:** on macOS 15 or later, checks run on the GPU through Metal, safety and liveness, with no Rust toolchain or Xcode.
 - **NVIDIA (Linux and Windows):** warpspec writes the kernels as PTX itself, so a check needs only the NVIDIA driver. `--simulate`, GPUs older than `sm_70` and models the PTX emitter refuses use NVRTC, which `warpspec install-nvrtc` downloads from NVIDIA.
 

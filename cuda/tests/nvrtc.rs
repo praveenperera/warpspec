@@ -102,6 +102,8 @@ fn toy() -> Model {
             pruned: Default::default(),
             init_at: Vec::new(),
             symmetry: false,
+            view: false,
+            view_init_error: false,
             int_bits: 64,
         },
         cu: TOY.into(),
@@ -168,6 +170,40 @@ fn compiles_the_bfs_program_around_a_model() {
                 .any(|w| w[..k.len()] == *k.as_bytes() && w[k.len()] == 0)
         );
     }
+}
+
+/// The generator's CUDA C++ for specs/regress/ViewRecord.tla, a model with a VIEW, whose
+/// successors check `view_ok` and whose fingerprint hashes the view, compiles with every
+/// kernel inlined
+#[test]
+fn compiles_a_generated_model_with_a_view() {
+    let json = include_str!("fixtures/view_record.json");
+    let meta = ModelMeta::parse(serde_json::from_str(json).unwrap()).unwrap();
+    assert!(meta.view && !meta.view_init_error);
+    let model = Model {
+        meta,
+        cu: include_str!("fixtures/view_record.cu").into(),
+    };
+    assert!(model.cu.contains("m_view_ok(t)"));
+    let src = model.source();
+
+    let Some(nvrtc) = nvrtc() else { return };
+    let (real, virt) = targets(&nvrtc);
+    let ptx = nvrtc
+        .compile(&src, "view_record.cu", &options(&virt))
+        .unwrap_or_else(|e| panic!("NVRTC {:?} at {}: {e}", nvrtc.version, nvrtc.path))
+        .ptx
+        .expect("a virtual architecture yields PTX");
+    for k in KERNELS {
+        assert!(ptx.contains(&format!(".entry {k}(")), "no kernel {k}");
+    }
+    assert_no_calls(&ptx);
+    let cubin = nvrtc
+        .compile(&src, "view_record.cu", &options(&real))
+        .unwrap()
+        .cubin
+        .expect("a real architecture yields a CUBIN");
+    Image::cubin(&cubin).unwrap();
 }
 
 #[test]

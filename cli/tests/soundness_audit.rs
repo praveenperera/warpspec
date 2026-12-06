@@ -35,14 +35,23 @@ mod instance_refs;
 #[path = "soundness_audit/fingerprint.rs"]
 mod fingerprint;
 
-#[path = "soundness_audit/membership.rs"]
-mod membership;
+#[path = "soundness_audit/membership_eval.rs"]
+mod membership_eval;
 
 #[path = "soundness_audit/config_props.rs"]
 mod config_props;
 
 #[path = "soundness_audit/empty_forms.rs"]
 mod empty_forms;
+
+#[path = "soundness_audit/membership.rs"]
+mod membership;
+
+#[path = "soundness_audit/lazy_apply.rs"]
+mod lazy_apply;
+
+#[path = "soundness_audit/stored_sets.rs"]
+mod stored_sets;
 
 #[path = "soundness_audit/print_order.rs"]
 mod print_order;
@@ -70,3 +79,15 @@ mod successor_order;
 
 #[path = "soundness_audit/primed_split.rs"]
 mod primed_split;
+
+#[path = "soundness_audit/table_growth_order.rs"]
+mod table_growth_order;
+
+#[path = "soundness_audit/effect_order.rs"]
+mod effect_order;
+
+#[path = "soundness_audit/init_tlc_order.rs"]
+mod init_tlc_order;
+
+#[path = "soundness_audit/stop_totals.rs"]
+mod stop_totals;

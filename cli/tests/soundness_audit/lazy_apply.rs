@@ -1,0 +1,1138 @@
+//! A function constructor applied at one key: TLC evaluates its body at that key alone, also
+//! where an IF or CASE arm chooses the constructor or it has several bounds, so an error at
+//! a key it never reaches (here a division by zero at `i = 1`) is no error. The generator
+//! once built the whole function in those two forms and stopped (exit 75) where TLC passes
+
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use crate::harness::{counts, json, run};
+use crate::support::{BACKENDS, Step, Tlc, arg, check_all_modes, steps_follow_tlc, write_spec};
+
+/// The exit code and report of checking `Inv` over `VARIABLE v` with `init` and `next`, on
+/// `backend`
+fn check(
+    dir: &Path,
+    name: &str,
+    init: &str,
+    next: &str,
+    defs: &str,
+    backend: &str,
+) -> (Option<i32>, Value) {
+    let tla = format!(
+        "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLE v\nInit == {init}\nNext == {next}\n{defs}\n====\n"
+    );
+    let (spec, conf) = write_spec(dir, name, &tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    let out = run(&[
+        "check",
+        arg(&spec),
+        arg(&conf),
+        "--cpu",
+        "--cpu-backend",
+        backend,
+        "--json",
+    ]);
+    (out.status.code(), json(&out))
+}
+
+/// TLC 2.19: no error, with the counts given (distinct, generated, depth)
+#[test]
+fn a_constructor_chosen_or_with_several_bounds_is_applied_at_the_key() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        // the two cases of issue #57
+        (
+            "ByIf",
+            r"v \in BOOLEAN",
+            r"Inv == (IF v THEN [i \in {0, 1} |-> 1 \div (1 - i)] ELSE [i \in {0, 1} |-> 1])[0] = 1",
+            (2, 4, 1),
+        ),
+        (
+            "TwoBounds",
+            r"v \in 0..1",
+            r"Inv == [i \in {0, 1}, j \in {0} |-> v \div (1 - i)][0, 0] = v",
+            (2, 4, 1),
+        ),
+        // a CASE named by a definition, a tuple bound, and a key known only at run time
+        (
+            "ByCase",
+            r"v \in 0..2",
+            "F == CASE v = 0 -> [i \\in {0, 1} |-> 1 \\div (1 - i)]\n          [] v = 1 -> [i \\in {0, 1} |-> 2]\n          [] OTHER -> [i \\in {0, 1} |-> 3]\nInv == F[0] >= 1",
+            (3, 6, 1),
+        ),
+        (
+            "TupleBound",
+            r"v \in 0..1",
+            r"Inv == [<<i, j>> \in {0, 1} \X {0} |-> v \div (1 - i)][<<0, 0>>] = v",
+            (2, 4, 1),
+        ),
+        (
+            "RuntimeKey",
+            r"v \in 0..1",
+            r"Inv == [i \in {0, 1}, j \in {0, 1} |-> 1 \div (1 - i + j)][v, v] = 1",
+            (2, 4, 1),
+        ),
+    ];
+    for b in BACKENDS {
+        for (name, init, defs, want) in cases {
+            let (code, v) = check(dir.path(), name, init, "UNCHANGED v", defs, b);
+            assert_eq!(code, Some(0), "{name} {b}: {v}");
+            assert_eq!(v["result"], "ok", "{name} {b}: {v}");
+            assert_eq!(counts(&v), want, "{name} {b}: {v}");
+        }
+    }
+}
+
+/// TLC stops (exit 75) where the key it applies reaches the error, or lies outside the
+/// domain: at the arm the IF takes where v is TRUE, and at the second bound's key 1
+#[test]
+fn an_error_at_the_applied_key_is_still_raised() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        (
+            "TakenArm",
+            r"v \in BOOLEAN",
+            r"Inv == (IF v THEN [i \in {0, 1} |-> 1 \div i] ELSE [i \in {0, 1} |-> 1])[0] = 1",
+            "TRUE",
+        ),
+        (
+            "OutsideBound",
+            r"v \in 0..1",
+            r"Inv == [i \in {0, 1}, j \in {0} |-> v][v, 1] = v",
+            "0",
+        ),
+    ];
+    for b in BACKENDS {
+        for (name, init, defs, state) in cases {
+            let (code, v) = check(dir.path(), name, init, "UNCHANGED v", defs, b);
+            assert_eq!(code, Some(75), "{name} {b}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{name} {b}: {v}");
+            assert_eq!(v["trace"][0]["tla"]["v"], json!(state), "{name} {b}: {v}");
+        }
+    }
+}
+
+/// TLC evaluates the key once, and the body at the key alone, so the registers a key or a
+/// body sets are set once, for that key: TLC 2.19 passes both (exit 0)
+#[test]
+fn a_key_and_a_body_run_their_effects_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        (
+            "KeyOnce",
+            "v = 0",
+            r"(v = 0 /\ v' = [i \in 0..100, j \in {0} |-> i][IF TLCSet(1, TLCGet(1) + 1) THEN TLCGet(1) ELSE 0, 0]) \/ UNCHANGED v",
+            "ASSUME TLCSet(1, 0)\nInv == v < 2",
+            (2, 4, 2),
+        ),
+        (
+            "BodyOnce",
+            r"v \in 0..100",
+            "UNCHANGED v",
+            r"Inv == [i \in 0..100 |-> IF TLCSet(1, i) THEN i ELSE 0][v] = v /\ TLCGet(1) = v",
+            (101, 202, 1),
+        ),
+    ];
+    for b in BACKENDS {
+        for (name, init, next, defs, want) in cases {
+            let (code, v) = check(dir.path(), name, init, next, defs, b);
+            assert_eq!(code, Some(0), "{name} {b}: {v}");
+            assert_eq!(v["result"], "ok", "{name} {b}: {v}");
+            assert_eq!(counts(&v), want, "{name} {b}: {v}");
+        }
+    }
+}
+
+/// A key `v` of 5001 values, too many to evaluate e at each: TLC still applies the function
+/// at that key alone, so the division by zero at `i = 1` is no error where `v` is 0 (exit 0),
+/// while the key 1, where e divides by zero, or a key outside the domain is its error (exit
+/// 75). The generator once built the whole function and reported the error at `i = 1` as the
+/// invariant's
+#[test]
+fn a_key_too_wide_to_enumerate_is_applied_at_the_domain() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let module = |name: &str, defs: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 0\nNext == UNCHANGED v\n{defs}\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let chosen =
+        "F == IF v = 0 THEN [i \\in {0, 1} |-> 1 \\div (1 - i)] ELSE [i \\in {0, 1} |-> 1]";
+    let passing = [
+        (
+            "WideIf",
+            format!("{chosen}\nInv == v \\in 0..5000 /\\ F[v] = 1"),
+        ),
+        (
+            "WideTwoBounds",
+            r"Inv == v \in 0..5000 /\ [i \in {0, 1}, j \in {0} |-> 1 \div (1 - i)][v, 0] = 1"
+                .to_string(),
+        ),
+    ];
+    for (name, defs) in &passing {
+        check_all_modes(dir.path(), name, &module(name, defs), cfg, |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+        });
+    }
+    let outside = [
+        (
+            "WideIfOutside",
+            format!("{chosen}\nInv == v \\in 0..5000 /\\ F[v + 1] = 1"),
+        ),
+        (
+            "WideOutside",
+            r"Inv == v \in 0..5000 /\ [i \in {0, 1} |-> 1][v + 2] = 1".to_string(),
+        ),
+    ];
+    for (name, defs) in &outside {
+        check_all_modes(dir.path(), name, &module(name, defs), cfg, |at, code, v| {
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            assert_eq!(v["trace"][0]["tla"]["v"], json!("0"), "{at}: {v}");
+        });
+    }
+}
+
+/// A lazy application over a mixed-kind literal domain follows TLC's written order:
+/// `{1, TRUE}` matches `1` first and passes (exit 0), while `{TRUE, 1}` compares `1` with
+/// `TRUE` first and stops with TLC's evaluation error (exit 75)
+#[test]
+fn lazy_apply_mixed_domain_follows_written_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let pass_tla = "---- MODULE LazyMixedDom ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 1\nNext == UNCHANGED v\nInv == [i \\in {1, TRUE} |-> i][1] = v\n====\n";
+    check_all_modes(dir.path(), "LazyMixedDom", pass_tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(0), "{at}: {v}");
+        assert_eq!(v["result"], "ok", "{at}: {v}");
+        assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+    });
+    let err_tla = "---- MODULE LazyMixedDomRev ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 1\nNext == UNCHANGED v\nInv == [i \\in {TRUE, 1} |-> i][1] = v\n====\n";
+    check_all_modes(
+        dir.path(),
+        "LazyMixedDomRev",
+        err_tla,
+        cfg,
+        |at, code, v| {
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+        },
+    );
+}
+
+/// TLC applies a constructor lazily also through an EXCEPT of it and where an application
+/// returns it: an EXCEPT key outside the domain leaves it as it is, and the body is
+/// evaluated at the applied key alone. With several bounds it tests the key's parts against
+/// their sets in order, stopping on a part it cannot compare with a member, and takes the
+/// first parts of a longer tuple. The generator once built the whole function there, raising
+/// errors at keys TLC never reaches or missing TLC's
+#[test]
+fn applications_through_except_and_nesting_stay_lazy() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let holds = Tlc::Holds((2, 3, 2));
+    steps_follow_tlc(
+        dir.path(),
+        &[
+            Step::new(
+                "ApplyExceptOnSet",
+                r"[[i \in {1, 2} |-> 1 \div (2 - i)] EXCEPT ![m] = 0][v] = 1",
+                holds,
+            ),
+            Step::new(
+                "ApplyExceptOnInterval",
+                r"[[i \in 1..2 |-> 1 \div (2 - i)] EXCEPT ![2] = 0][v] = 1",
+                Tlc::Errs,
+            ),
+            Step::new(
+                "ApplyNestedReturned",
+                r"[i \in {1} |-> [j \in {1, 2} |-> 1 \div (2 - j)]][v][v] = 1",
+                holds,
+            ),
+            Step::new(
+                "FailedNestedExcept",
+                r"[[f \in {1, 2} |-> [i \in {1, 2} |-> IF i = 1 THEN f ELSE 1 \div 0]] EXCEPT ![2] = @][v][v] = 1",
+                holds,
+            ),
+            // `{"a", v}` checks `"a"` first in written order, so comparing `1` with `"a"` is
+            // TLC's evaluation error
+            Step::new(
+                "ApplyLazyMultiComparability",
+                r#"[i \in {0, 1}, j \in {"a", v} |-> i][v,v] = 1"#,
+                Tlc::Errs,
+            ),
+            Step::new(
+                "ApplyLazyListDomainWrongLength",
+                r"[i \in {1}, j \in {2} |-> 1][<<1,2,v>>] = 1",
+                holds,
+            ),
+            Step::new(
+                "ApplyLazyRecordFcnKey",
+                r"[i \in {1}, j \in {2} |-> 1][[a |-> v, b |-> v+1]] = 1",
+                Tlc::Errs,
+            ),
+            Step::new(
+                "ApplyLazyConstOverride",
+                r"[i \in IF v = 1 THEN {1, 2} ELSE {} |-> 1 \div (2 - i)][v] = 1",
+                holds,
+            ),
+            Step::new(
+                "ApplyModelDomain",
+                r"([i \in 1..2 |-> i])[m] = 1",
+                Tlc::Errs,
+            ),
+        ],
+    );
+}
+
+/// TLC 2.19 evaluates a function constructor's lazy bound expression once and reuses that
+/// evaluated domain across `EXCEPT` updates: `Init` sees `v = 1` (register incremented once),
+/// `Next` sees `v = 1`, and `Print` fires once even with multiple updates in one `EXCEPT`
+#[test]
+fn except_reuses_evaluated_lazy_bounds_once() {
+    struct Case {
+        name: &'static str,
+        body: &'static str,
+        want: (u64, u64, u64),
+        prints: Option<&'static [&'static str]>,
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let cases = [
+        Case {
+            name: "ExceptLazyInitRegister",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE v
+ASSUME TLCSet(0, 0)
+Init == /\ DOMAIN [[k \in SUBSET {IF TLCSet(0, TLCGet(0) + 1) THEN 1 ELSE 0} |-> 0] EXCEPT ![{}] = 1] = SUBSET {1}
+        /\ v = TLCGet(0)
+Next == UNCHANGED v
+Inv == v = 1",
+            want: (1, 2, 1),
+            prints: None,
+        },
+        Case {
+            name: "ExceptLazyBoundPrint",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE v
+ASSUME TLCSet(0, 0)
+Init == v = 0
+Next == v < 1 /\ v' = 1
+Inv == IF v = 0 THEN TRUE ELSE DOMAIN [[k \in SUBSET {Print(123, 1)} |-> 0] EXCEPT ![{}] = 1] = SUBSET {1}",
+            want: (2, 2, 2),
+            prints: Some(&["123  1"]),
+        },
+        Case {
+            name: "ExceptLazyBoundTwice",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE v
+ASSUME TLCSet(0, 0)
+Init == v = 0
+Next == v < 1 /\ v' = 1
+Inv == IF v = 0 THEN TRUE ELSE DOMAIN [[k \in SUBSET {Print(123, 1)} |-> 0] EXCEPT ![{}] = 1, ![{1}] = 2] = SUBSET {1}",
+            want: (2, 2, 2),
+            prints: Some(&["123  1"]),
+        },
+        Case {
+            name: "NextExceptBoundPrint",
+            body: r"EXTENDS Integers, Sequences, TLC, FiniteSets
+VARIABLE v
+ASSUME TLCSet(0, 0)
+Init == v = 0
+Next == /\ v = 0
+        /\ v' = Cardinality(DOMAIN [[k \in SUBSET {Print(123, 1)} |-> 0] EXCEPT ![{}] = 1])
+Inv == v \in {0, 2}",
+            want: (2, 2, 2),
+            prints: Some(&["123  1"]),
+        },
+        Case {
+            name: "NextExceptBoundRegister",
+            body: r"EXTENDS Integers, Sequences, TLC, FiniteSets
+VARIABLE v
+ASSUME TLCSet(0, 0)
+Init == v = 0
+Next == /\ v = 0
+        /\ DOMAIN [[k \in SUBSET {IF TLCSet(0, TLCGet(0) + 1) THEN 1 ELSE 0} |-> 0] EXCEPT ![{}] = 1] = SUBSET {1}
+        /\ v' = TLCGet(0)
+Inv == v \in {0, 1}",
+            want: (2, 2, 2),
+            prints: None,
+        },
+    ];
+    for case in cases {
+        let tla = format!("---- MODULE {} ----\n{}\n====\n", case.name, case.body);
+        let (spec, conf) = crate::support::write_spec(dir.path(), case.name, &tla, cfg);
+        for backend in crate::support::BACKENDS {
+            let out = crate::harness::run(&[
+                "check",
+                crate::support::arg(&spec),
+                crate::support::arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = crate::harness::json(&out);
+            let at = format!("{} {backend}", case.name);
+            assert_eq!(out.status.code(), Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(crate::harness::counts(&v), case.want, "{at}: {v}");
+            if let Some(expected) = case.prints {
+                let prints: Vec<&str> = v["prints"]
+                    .as_array()
+                    .expect("prints array")
+                    .iter()
+                    .map(|s| s.as_str().expect("string print"))
+                    .collect();
+                assert_eq!(prints, expected, "{at}: {v}");
+            }
+        }
+    }
+}
+
+/// A constructor an operator returns, applied at a key wider than the generator lists (`v`
+/// may take 101 values), is built whole, in the operator's own scope: `F(x)` reaches
+/// `G(y, 1)`, whose `x` is 1, while the `x` the call `F(x)` passes is the `LET`'s 2. The
+/// generator once rebuilt the function by evaluating the call `F(x)` in `G`'s scope, so
+/// `F(2)[1]` read 1, passing where TLC finds the violation and failing where TLC passes. The
+/// same held through an EXCEPT of the call and an `@` standing for it
+#[test]
+fn a_wide_key_builds_the_function_in_its_own_scope() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let cases = [
+        ("WideCall", r"F(x)[v]"),
+        ("WideExcept", r"[F(x) EXCEPT ![2] = 7][v]"),
+        ("WideAt", r"[[k \in {1, 2} |-> F(x)] EXCEPT ![1] = @][1][v]"),
+    ];
+    for (name, app) in cases {
+        // TLC: `F(2)[1]` is 2, so `= 1` is violated at `v = 1` (exit 12) and `= 2` holds
+        for (rhs, violated) in [(1, true), (2, false)] {
+            let name = format!("{name}{rhs}");
+            let tla = format!(
+                "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE v\nG(y, x) == [i \\in 1..100 |-> y]\nF(y) == G(y, 1)\nTypeOK == v \\in 0..100\nInit == v = 0\nNext == v = 0 /\\ v' = 1\nInv == IF v = 0 THEN TRUE ELSE (LET x == 2 IN {app} = {rhs})\n====\n"
+            );
+            check_all_modes(dir.path(), &name, &tla, cfg, |at, code, v| {
+                if violated {
+                    assert_eq!(code, Some(12), "{at}: {v}");
+                    assert_eq!(v["result"], "violation", "{at}: {v}");
+                    assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+                    let trace = v["trace"].as_array().expect("a trace");
+                    assert_eq!(trace.len(), 2, "{at}: {v}");
+                    assert_eq!(trace[0]["tla"]["v"], "0", "{at}: {v}");
+                    assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+                } else {
+                    assert_eq!(code, Some(0), "{at}: {v}");
+                    assert_eq!(v["result"], "ok", "{at}: {v}");
+                    assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
+                }
+            });
+        }
+    }
+}
+
+/// TLC caches constant module definitions, LET definitions, and operator arguments, so once
+/// an operation normalizes a cached `FcnLambdaValue` (via `=`, `{F} = {F}`, function-set
+/// membership, `CHOOSE`, etc., or startup materialization for reducible constant domains),
+/// subsequent applications and `EXCEPT`s on that same cached value use the materialized
+/// `FcnRcdValue` form:
+/// - `F == [i \in {1}, j \in {1} |-> 0]`, `F = F /\ F[<<1,1,2>>] = 0`: TLC exits 76
+///   (2 distinct, 2 generated, depth 2, trace `v = 0 -> v = 1`) because `<<1,1,2>>` is
+///   outside the domain `(<<1,1>> :> 0)`
+/// - `F == [i \in SUBSET {1} |-> 0]`, `F = F /\ [F EXCEPT ![m] = 1][{}] = 0`: TLC exits 0
+///   (2 distinct, 2 generated, depth 2) because normalizing `F` lists its domain
+/// - Without normalization (`[F EXCEPT ![m] = 1][{}] = 0` alone), TLC exits 76
+/// - A state-dependent module definition `F == [i \in {v}, j \in {1} |-> 0]` is evaluated
+///   afresh on each use, so `F = F /\ F[<<v,1,2>>] = 0` exits 0 in TLC
+#[test]
+fn normalized_cached_functions_use_materialized_form() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    let module = |name: &str, defs: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nCONSTANT m\nVARIABLE v\nInit == v = 0\nNext == v = 0 /\\ v' = 1\n{defs}\n====\n"
+        )
+    };
+
+    // cases where TLC exits 76 at v = 1 (2 distinct, 2 generated, depth 2, trace v = 0 -> v = 1)
+    let eval_err_cases = [
+        (
+            "NormalizedFnRepro",
+            r"F == [i \in {1}, j \in {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE F = F /\ F[<<1,1,2>>] = 0",
+        ),
+        (
+            "NormalizedFnLet",
+            r"Inv == IF v = 0 THEN TRUE ELSE LET F == [i \in {1}, j \in {1} |-> 0] IN F = F /\ F[<<1,1,2>>] = 0",
+        ),
+        (
+            "NormalizedFnSetEq",
+            r"F == [i \in SUBSET {1}, j \in {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE {F} = {F} /\ F[<<{},1,2>>] = 0",
+        ),
+        (
+            "NormalizedFnFuncSetMem",
+            r"F == [i \in SUBSET {1}, j \in {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE F \in [((SUBSET {1}) \X {1}) -> {0}] /\ F[<<{},1,2>>] = 0",
+        ),
+        (
+            "NormalizedFnChoose",
+            r"F == [i \in SUBSET {1}, j \in {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE (CHOOSE x \in {F} : TRUE) = F /\ F[<<{},1,2>>] = 0",
+        ),
+        (
+            "NormalizedFnAlias",
+            r"G == [i \in SUBSET {1}, j \in {1} |-> 0]
+F == G
+Inv == IF v = 0 THEN TRUE ELSE G = G /\ F[<<{},1,2>>] = 0",
+        ),
+        (
+            "NormalizedFnSubsetExceptUnnorm",
+            r"F == [i \in SUBSET {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE [F EXCEPT ![m] = 1][{}] = 0",
+        ),
+    ];
+    for (name, defs) in eval_err_cases {
+        check_all_modes(dir.path(), name, &module(name, defs), cfg, |at, code, v| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(trace[0]["tla"]["v"], json!("0"), "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
+        });
+    }
+
+    // cases where TLC exits 0 (2 distinct, 2 generated, depth 2)
+    let pass_cases = [
+        (
+            "NormalizedFnSubsetExcept",
+            r"F == [i \in SUBSET {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE F = F /\ [F EXCEPT ![m] = 1][{}] = 0",
+        ),
+        (
+            "NormalizedFnSubsetExceptDomain",
+            r"F == [i \in SUBSET {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE F = F /\ DOMAIN [F EXCEPT ![m] = 1] = SUBSET {1}",
+        ),
+        (
+            "NormalizedFnLetSubsetExcept",
+            r"Inv == IF v = 0 THEN TRUE ELSE LET F == [i \in SUBSET {1} |-> 0] IN F = F /\ [F EXCEPT ![m] = 1][{}] = 0",
+        ),
+        (
+            "NormalizedFnStateDepControl",
+            r"F == [i \in {v}, j \in {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE F = F /\ F[<<v,1,2>>] = 0",
+        ),
+        (
+            "NormalizedFnUnnormSubsetMulti",
+            r"F == [i \in SUBSET {1}, j \in {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE F[<<{},1,2>>] = 0",
+        ),
+    ];
+    for (name, defs) in pass_cases {
+        check_all_modes(dir.path(), name, &module(name, defs), cfg, |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
+        });
+    }
+
+    // conditional cross-state normalization of a cached lazy constant function refuses cleanly
+    let refusal_tla = module(
+        "NormalizedFnCondRefusal",
+        r"F == [i \in SUBSET {1} |-> 0]
+Inv == IF v = 0 THEN F = F ELSE [F EXCEPT ![m] = 1][{}] = 0",
+    );
+    let (spec, conf) = write_spec(dir.path(), "NormalizedFnCondRefusal", &refusal_tla, cfg);
+    for b in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "cond refusal {b}: {v}");
+        assert_eq!(v["result"], "stopped", "cond refusal {b}: {v}");
+    }
+}
+
+/// TLC normalizes a cached `FcnLambdaValue` a state variable holds when it fingerprints the
+/// state, however the action stored it: by `f = F` or by `f \in S`, directly or nested in a
+/// tuple, and a set of two or more members it ranges over is sorted first, converting each
+/// member that is itself such a function. The generator once tracked only `f = F`, so
+/// `f \in {F}` left `F` lazy for the invariant (TLC 2.19's answers, from `tla2tools.jar`):
+/// - `F == [i \in SUBSET {1}, j \in {1} |-> 0]` stored by `f \in {F}`, `f \in {F, <<>>}` or
+///   `f \in {<<F>>}`, then `F[<<{}, 1, 2>>]` at `v = 1`: exit 76, as the normalized `F`
+///   lacks the key
+/// - `F == [i \in SUBSET {1} |-> 0]` stored by `f \in {F}`, then `[F EXCEPT ![m] = 1][{}]`
+///   at `v = 1`: exit 0 (2 distinct, 2 generated, depth 2), as the normalized `F` lists its
+///   domain
+#[test]
+fn a_member_a_state_stores_is_normalized_when_the_state_is_fingerprinted() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    let module = |name: &str, init: &str, inv: &str, f_def: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nCONSTANT m\nVARIABLES v, f\n{f_def}\nInit == v = 0 /\\ {init}\nNext == v = 0 /\\ v' = 1 /\\ UNCHANGED f\nInv == IF v = 0 THEN TRUE ELSE {inv}\n====\n"
+        )
+    };
+    let two = r"F == [i \in SUBSET {1}, j \in {1} |-> 0]";
+    let fv = "(<<{}, 1>> :> 0 @@ <<{1}, 1>> :> 0)";
+    let errs = [
+        ("GlobalKeepMember", r"f \in {F}", fv.to_string()),
+        (
+            "GlobalMemberEnriched",
+            r"f \in {F, <<>>}",
+            "<<>>".to_string(),
+        ),
+        ("GlobalMemberTuple", r"f \in {<<F>>}", format!("<<{fv}>>")),
+    ];
+    for (name, init, f0) in errs {
+        let tla = module(name, init, r"F[<<{}, 1, 2>>] = 0", two);
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(trace[0]["tla"]["v"], json!("0"), "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["f"], json!(f0), "{at}: {v}");
+        });
+    }
+    let name = "ExceptAfterMemberFingerprint";
+    let tla = module(
+        name,
+        r"f \in {F}",
+        r"[F EXCEPT ![m] = 1][{}] = 0",
+        r"F == [i \in SUBSET {1} |-> 0]",
+    );
+    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(0), "{at}: {v}");
+        assert_eq!(v["result"], "ok", "{at}: {v}");
+        assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
+    });
+}
+
+/// A state's fingerprint normalizes what it stores only once the action that built it and
+/// the CONSTRAINT on it finished, so a conjunct after the store, or the CONSTRAINT, still
+/// applies the lazy `F`, while a later state or branch of the same run sees it normalized.
+/// Which of those a use sees depends on TLC's order across states, so the generator stops
+/// (exit 1) rather than answer; TLC 2.19 gives exit 0, 75 or 255 on these
+#[test]
+fn a_use_before_the_fingerprint_of_a_store_is_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let module = |name: &str, defs: &str, init: &str, next: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nCONSTANT m\nVARIABLES v, f\n{defs}\nInit == {init}\nNext == {next}\nInv == TRUE\n====\n"
+        )
+    };
+    let two = r"F == [i \in SUBSET {1}, j \in {1} |-> 0]";
+    let one = r"F == [i \in SUBSET {1} |-> 0]";
+    let keep = r"v = 0 /\ v' = 1 /\ UNCHANGED f";
+    let cases = [
+        // TLC exits 0: the lazy F applies at a key it lacks once normalized
+        (
+            "PreFingerprintInit",
+            two.to_string(),
+            r"v = 0 /\ f = F /\ F[<<{}, 1, 2>>] = 0",
+            keep,
+            "",
+        ),
+        (
+            "PreFingerprintNext",
+            two.to_string(),
+            r"v = 0 /\ f = <<>>",
+            r"v = 0 /\ v' = 1 /\ f' = <<F>> /\ F[<<{}, 1, 2>>] = 0",
+            "",
+        ),
+        // TLC exits 75: the EXCEPT of the lazy F tests the model value against its domain
+        (
+            "ExceptBeforeFingerprint",
+            one.to_string(),
+            r"v = 0 /\ f = F /\ [F EXCEPT ![m] = 1][{}] = 0",
+            keep,
+            "",
+        ),
+        (
+            "ExceptBeforeNextFingerprint",
+            one.to_string(),
+            r"v = 0 /\ f = <<>>",
+            r"v = 0 /\ v' = 1 /\ f' = <<F>> /\ [F EXCEPT ![m] = 1][{}] = 0",
+            "",
+        ),
+        // TLC exits 255: the first initial state's CONSTRAINT runs before its fingerprint
+        (
+            "ExceptBeforeConstraintFingerprint",
+            format!("{one}\nKeep == [F EXCEPT ![m] = 1][{{}}] = 0"),
+            r"v = 0 /\ f = F",
+            keep,
+            "CONSTRAINT Keep\n",
+        ),
+    ];
+    for (name, defs, init, next, extra) in cases {
+        let cfg = format!(
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n{extra}"
+        );
+        let (spec, conf) = write_spec(dir.path(), name, &module(name, &defs, init, next), &cfg);
+        for b in BACKENDS {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{name} {b}: {v}");
+            assert_eq!(v["result"], "stopped", "{name} {b}: {v}");
+            let msg = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(msg.contains("constant function F"), "{name} {b}: {v}");
+        }
+    }
+}
+
+/// Short-circuiting comparisons, membership, subset tests, and `Print`/`PrintT` leave a
+/// nested or returned cached `FcnLambdaValue` unnormalized when TLC never compares it:
+/// - `<<f>> # <<f, 0>>` (differing tuple length) and `<<0, f>> # <<1, f>>` (earlier mismatch)
+/// - `[a |-> f] # [b |-> f]` (differing fields) and `[a |-> 0, b |-> f] # [a |-> 1, b |-> f]`
+/// - `0 \in {0, f}` (first literal member matches)
+/// - `{} \subseteq {f}` (empty left set) and `{0} \subseteq {0, f}` (first member matches)
+/// - `[i \in {0} |-> f] # [i \in {1} |-> f]` (differing outer domains)
+/// - `Print(TRUE, f)[{}] = 0` and `PrintT(f)` (`toString` does not normalize `f`)
+///
+/// TLC 2.19 exits 76 on all of these when `[f EXCEPT ![m] = 1][{}] = 0` follows, whereas a
+/// 2+-element set `{f, f}` normalized by `PrintT({f, f})` or `\E x \in {f, f} : TRUE`
+/// normalizes `f` and exits 0 (2 distinct, 2 generated, depth 2)
+#[test]
+fn short_circuit_ops_and_print_keep_unreached_functions_lazy() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    let module = |name: &str, first: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC, FiniteSets\nCONSTANT m\nVARIABLE v\nInit == v = 0\nNext == v = 0 /\\ v' = 1\nInv == IF v = 0 THEN TRUE ELSE\n  LET f == [i \\in SUBSET {{1}} |-> 0]\n  IN ({first}) /\\ [f EXCEPT ![m] = 1][{{}}] = 0\n====\n"
+        )
+    };
+    let stay_lazy = [
+        ("TupleLengthNorm", r"<<f>> # <<f, 0>>"),
+        ("TupleFirstDiffNorm", r"<<0, f>> # <<1, f>>"),
+        ("RecordFieldsNorm", r"[a |-> f] # [b |-> f]"),
+        (
+            "RecordFirstDiffNorm",
+            r"[a |-> 0, b |-> f] # [a |-> 1, b |-> f]",
+        ),
+        ("ShortMemberNorm", r"0 \in {0, f}"),
+        ("SubsetEmptyNorm", r"{} \subseteq {f}"),
+        ("SubsetFirstHitNorm", r"{0} \subseteq {0, f}"),
+        ("FuncDomainNorm", r"[i \in {0} |-> f] # [i \in {1} |-> f]"),
+        ("PrintReturn", r"Print(TRUE, f)[{}] = 0"),
+        ("PrintTArgLazy", r"PrintT(f)"),
+    ];
+    for (name, first) in stay_lazy {
+        check_all_modes(
+            dir.path(),
+            name,
+            &module(name, first),
+            cfg,
+            |at, code, v| {
+                assert_eq!(code, Some(76), "{at}: {v}");
+                assert_eq!(v["result"], "error", "{at}: {v}");
+                assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+                assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+                let trace = v["trace"].as_array().expect("trace");
+                assert_eq!(trace.len(), 2, "{at}: {v}");
+                assert_eq!(trace[0]["tla"]["v"], json!("0"), "{at}: {v}");
+                assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
+            },
+        );
+    }
+    // duplicate 2-element set literals `{f, f}` still trigger `SetEnumValue.normalize` in TLC
+    for (name, first) in [
+        ("DupSetEqNorm", r"{f, f} # {}"),
+        ("DupSetQuantNorm", r"\E x \in {f, f} : TRUE"),
+        ("DupSetPrintTNorm", r"PrintT({f, f})"),
+    ] {
+        check_all_modes(
+            dir.path(),
+            name,
+            &module(name, first),
+            cfg,
+            |at, code, v| {
+                assert_eq!(code, Some(0), "{at}: {v}");
+                assert_eq!(v["result"], "ok", "{at}: {v}");
+                assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
+            },
+        );
+    }
+}
+
+/// Projecting or overwriting a container drops cached functions held only in discarded
+/// fields/slots/elements so storing the result does not mark them normalized, while a
+/// `VIEW` that directly contains a cached function normalizes it when fingerprinting the
+/// initial state. TLC 2.19 answers:
+/// - dropped functions (`RecordDropsFunction`, `TupleDropsFunction`, `TupleBoundDropsFunction`,
+///   `ExceptDropsFunction`, `SetFilterRejectsFunction`, `SetMapDropsFunction`,
+///   `FunctionDropsFunction`, `ViewDropsFunction`): exit 0 (2 distinct, 2 generated, depth 2)
+/// - `ViewDirectFunction` (`View == <<v, F>>`) and `ViewFilterWithFunction` (`View == <<v, {F}>>`):
+///   exit 76 evaluation error at `v = 1`
+#[test]
+fn container_projections_drop_unused_origins_and_view_normalizes_direct_functions() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    let module = |name: &str, defs: &str, init: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nCONSTANT m\nVARIABLES v, f\nF == [i \\in SUBSET {{1}}, j \\in {{1}} |-> 0]\n{defs}\nInit == {init}\nNext == v = 0 /\\ v' = 1 /\\ UNCHANGED f\nInv == IF v = 0 THEN TRUE ELSE F[<<{{}}, 1, 2>>] = 0\n====\n"
+        )
+    };
+    let dropped = [
+        (
+            "RecordDropsFunction",
+            r"v = 0 /\ f = [kept |-> 0, dropped |-> F].kept",
+        ),
+        ("TupleDropsFunction", r"v = 0 /\ f = <<F, 0>>[2]"),
+        (
+            "TupleBoundDropsFunction",
+            r"v = 0 /\ (\E <<a, b>> \in {<<F, 0>>} : f = b)",
+        ),
+        (
+            "FunctionDropsFunction",
+            r"v = 0 /\ f = [i \in {1, 2} |-> IF i = 1 THEN F ELSE 0][2]",
+        ),
+        (
+            "ExceptDropsFunction",
+            r"v = 0 /\ f = [[a |-> F] EXCEPT !.a = 0]",
+        ),
+        (
+            "SetFilterRejectsFunction",
+            r"v = 0 /\ f = {x \in {F} : FALSE}",
+        ),
+        ("SetMapDropsFunction", r"v = 0 /\ f = {0 : x \in {F}}"),
+    ];
+    for (name, init) in dropped {
+        check_all_modes(
+            dir.path(),
+            name,
+            &module(name, "", init),
+            cfg,
+            |at, code, v| {
+                assert_eq!(code, Some(0), "{at}: {v}");
+                assert_eq!(v["result"], "ok", "{at}: {v}");
+                assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
+            },
+        );
+    }
+
+    let view_cfg = format!("{cfg}VIEW View\n");
+    for (name, view_def) in [
+        ("ViewDirectFunction", "View == <<v, F>>"),
+        ("ViewFilterWithFunction", "View == <<v, {F}>>"),
+    ] {
+        let (spec, conf) = write_spec(
+            dir.path(),
+            name,
+            &module(name, view_def, "v = 0 /\\ f = 0"),
+            &view_cfg,
+        );
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            "rustc",
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(76), "{name}: {v}");
+        assert_eq!(v["result"], "error", "{name}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{name}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{name}: {v}");
+    }
+
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "ViewDropsFunction",
+        &module("ViewDropsFunction", "View == <<v, 0>>", "v = 0 /\\ f = F"),
+        &view_cfg,
+    );
+    let out = run(&[
+        "check",
+        arg(&spec),
+        arg(&conf),
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--threads",
+        "1",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "ViewDropsFunction: {v}");
+    assert_eq!(v["result"], "ok", "ViewDropsFunction: {v}");
+    assert_eq!(counts(&v), (2, 2, 2), "ViewDropsFunction: {v}");
+}
+
+/// TLC 2026.11.28 evaluates both arguments of `Print(out, val)` before it formats `out`,
+/// which normalizes a function `out` holds. So `val` sees the function lazy: over one bound
+/// the lazy EXCEPT tests `m` against the domain and stops (exit 76 at `v = 1`), and over two
+/// bounds the lazy application at a key outside the domain passes (2 distinct, 2 generated,
+/// depth 2). `PrintT({f, f})` in an earlier conjunct normalizes `f` first and passes. The
+/// generator once recorded the formatting before evaluating `val`, with both verdicts
+/// reversed
+#[test]
+fn print_formats_its_first_argument_after_evaluating_its_second() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    let module = |name: &str, f: &str, inv: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC, FiniteSets\nCONSTANT m\nVARIABLE v\nInit == v = 0\nNext == v = 0 /\\ v' = 1\nInv == IF v = 0 THEN TRUE ELSE\n  LET f == {f}\n  IN {inv}\n====\n"
+        )
+    };
+    let one = r"[i \in SUBSET {{1}} |-> 0]";
+    let two = r"[i \in SUBSET {{1}}, j \in {1} |-> 0]";
+    let name = "PrintArgumentOrder";
+    let tla = module(name, one, r"Print({f, f}, [f EXCEPT ![m] = 1][{}] = 0)");
+    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(76), "{at}: {v}");
+        assert_eq!(v["result"], "error", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        let trace = v["trace"].as_array().expect("trace");
+        assert_eq!(trace.len(), 2, "{at}: {v}");
+        assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
+    });
+    for (name, f, inv) in [
+        (
+            "PrintArgumentOrderMulti",
+            two,
+            r"Print({f, f}, f[<<{}, 1, 2>>] = 0)",
+        ),
+        (
+            "PrintArgumentOrderControl",
+            one,
+            r"PrintT({f, f}) /\ [f EXCEPT ![m] = 1][{}] = 0",
+        ),
+    ] {
+        check_all_modes(
+            dir.path(),
+            name,
+            &module(name, f, inv),
+            cfg,
+            |at, code, v| {
+                assert_eq!(code, Some(0), "{at}: {v}");
+                assert_eq!(v["result"], "ok", "{at}: {v}");
+                assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
+            },
+        );
+    }
+}
+
+/// TLC 2026.11.28 sorts a set literal before ranging over it (`ValueVec.sort`), inserting
+/// each element after the first by comparing it, as the receiver, with the members already
+/// placed. A function receiver normalizes itself, and the argument too, while an untyped
+/// model value receiver touches neither. With `f` over two bounds, applied at a key outside
+/// its domain, `{f, m}` and `{f, m, m}` leave `f` lazy and pass (2 distinct, 2 generated,
+/// depth 2), as `{f}` does with no comparison, while `{m, f}` and `{f, <<1>>}` normalize it
+/// and stop (exit 76 at `v = 1`). In `{f, m, <<1>>}` whether the tuple reaches `f` depends
+/// on the order of the comparisons, which warpspec refuses rather than guess (TLC exits 76).
+/// The generator once took every function a literal holds as normalized (exit 76 on `{f, m}`)
+#[test]
+fn sorting_a_literal_normalizes_the_functions_it_compares() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    let module = |name: &str, set: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC, FiniteSets\nCONSTANT m\nVARIABLE v\nInit == v = 0\nNext == v = 0 /\\ v' = 1\nInv == IF v = 0 THEN TRUE ELSE\n  LET f == [i \\in SUBSET {{{{1}}}}, j \\in {{1}} |-> 0]\n  IN (\\E n \\in {set} : TRUE) /\\ f[<<{{}}, 1, 2>>] = 0\n====\n"
+        )
+    };
+    for (name, set) in [
+        ("SortFnFirst", "{f, m}"),
+        ("SortFnThree", "{f, m, m}"),
+        ("SortFnSingle", "{f}"),
+    ] {
+        check_all_modes(dir.path(), name, &module(name, set), cfg, |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
+        });
+    }
+    for (name, set) in [("SortFnLast", "{m, f}"), ("SortFnTupleAfter", "{f, <<1>>}")] {
+        check_all_modes(dir.path(), name, &module(name, set), cfg, |at, code, v| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
+        });
+    }
+    let name = "SortFnModelThenTuple";
+    check_all_modes(
+        dir.path(),
+        name,
+        &module(name, "{f, m, <<1>>}"),
+        cfg,
+        |at, code, v| {
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            let msg = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(msg.contains("conditionally normalized"), "{at}: {v}");
+        },
+    );
+}
+
+/// TLC keeps an EXCEPT update's value lazy, so an update whose key a later one overwrites is
+/// never evaluated where the later one does not read `@`, and where it reads `@[k]` only at
+/// key k. TLC 2026.11.28 passes each (2 distinct, 3 generated, depth 2). The generator once
+/// built the overwritten value whole to bind `@` when a runtime key might match an earlier
+/// update, raising its division by zero (exit 76)
+#[test]
+fn an_overwritten_except_value_is_evaluated_only_where_at_reads_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let holds = Tlc::Holds((2, 3, 2));
+    let base = r"[[i \in {1, 2} |-> [j \in {1, 2} |-> i]] EXCEPT ![v] = ";
+    let cases = [
+        (
+            "NestedExceptDiscarded",
+            r"[j \in {1, 2} |-> IF j = v THEN 4 ELSE 1 \div 0], ![v] = [j \in {1, 2} |-> 5]][v][v] = 5",
+        ),
+        (
+            "NestedExceptAtOneKey",
+            r"[j \in {1, 2} |-> IF j = 1 THEN 4 ELSE 1 \div 0], ![v] = [j \in {1, 2} |-> @[1] + 1]][v][v] = 5",
+        ),
+        (
+            "NestedExceptAtEachKey",
+            r"[j \in {1, 2} |-> j + 1], ![v] = [j \in {1, 2} |-> @[j] * 10]][v][2] = 30",
+        ),
+        (
+            "NestedExceptAtWhole",
+            r"[j \in {1, 2} |-> j * 3], ![v] = IF v > 0 THEN @ ELSE 0][v][2] = 6",
+        ),
+        (
+            "NestedExceptAtInnerExcept",
+            r"[j \in {1, 2} |-> j + 1], ![v] = [@ EXCEPT ![1] = @ + 100]][v][1] = 102",
+        ),
+    ];
+    let invs: Vec<(&str, String)> = cases
+        .iter()
+        .map(|(name, rest)| (*name, format!("{base}{rest}")))
+        .collect();
+    let steps: Vec<Step<'_>> = invs
+        .iter()
+        .map(|(name, inv)| Step::new(name, inv, holds))
+        .collect();
+    steps_follow_tlc(dir.path(), &steps);
+}
+
+/// An overwritten EXCEPT value that writes a register runs only where a later update reads
+/// it through `@`. TLC 2026.11.28: `NestedExceptRegisterTrace` violates `v # 2` at `v = 1, 2`
+/// (the overwritten `TLCSet` never runs, so `TLCGet(0)` stays 0), `NestedExceptRegister
+/// Discarded` passes `v \in 1..2` (2 distinct, 2 generated, depth 2), and
+/// `NestedExceptRegisterAtKey`, whose later update reads `@[2]`, violates `v # 4` at
+/// `v = 1, 4`. The generator once ran the overwritten `TLCSet` at every key, stepping to
+/// `v = 4` in the first two. Compact and spill refuse `TLCSet`
+#[test]
+fn an_overwritten_except_value_writes_no_register() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let spec = |name: &str, later: &str, inv: &str| {
+        format!(
+            r"---- MODULE {name} ----
+EXTENDS Integers, TLC
+VARIABLE v
+ASSUME TLCSet(0, 0)
+Init == v = 1
+Next ==
+  /\ v = 1
+  /\ [[i \in {{1, 2}} |-> [j \in {{1, 2}} |-> i]]
+      EXCEPT ![v] = [j \in {{1, 2}} |-> IF TLCSet(0, j) THEN 4 ELSE 4],
+             ![v] = {later}][v][v] \in {{4, 5}}
+  /\ v' = TLCGet(0) + 2
+Inv == {inv}
+====
+"
+        )
+    };
+    /// What TLC answers: a violation with the values of `v` along its trace, or no error with
+    /// the distinct, generated and depth counts
+    enum Want {
+        Violates([i64; 2]),
+        Holds((u64, u64, u64)),
+    }
+    // the spec's name, its later update and invariant, and TLC's answer
+    let cases = [
+        (
+            "NestedExceptRegisterTrace",
+            r"[j \in {1, 2} |-> 5]",
+            "v # 2",
+            Want::Violates([1, 2]),
+        ),
+        (
+            "NestedExceptRegisterDiscarded",
+            r"[j \in {1, 2} |-> 5]",
+            r"v \in 1..2",
+            Want::Holds((2, 2, 2)),
+        ),
+        (
+            "NestedExceptRegisterAtKey",
+            r"[j \in {1, 2} |-> @[2]]",
+            "v # 4",
+            Want::Violates([1, 4]),
+        ),
+    ];
+    for (name, later, inv, want) in cases {
+        let (spec, conf) = write_spec(dir.path(), name, &spec(name, later, inv), cfg);
+        for backend in BACKENDS {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            let at = format!("{name} {backend}");
+            match want {
+                Want::Violates(trace) => {
+                    assert_eq!(out.status.code(), Some(12), "{at}: {v}");
+                    assert_eq!(v["result"], "violation", "{at}: {v}");
+                    assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+                    let vs: Vec<i64> = v["trace"]
+                        .as_array()
+                        .expect("a trace")
+                        .iter()
+                        .map(|s| s["vars"]["v"].as_i64().expect("v"))
+                        .collect();
+                    assert_eq!(vs, trace, "{at}: {v}");
+                }
+                Want::Holds(want) => {
+                    assert_eq!(out.status.code(), Some(0), "{at}: {v}");
+                    assert_eq!(v["result"], "ok", "{at}: {v}");
+                    assert_eq!(counts(&v), want, "{at}: {v}");
+                }
+            }
+        }
+    }
+}

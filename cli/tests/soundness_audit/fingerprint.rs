@@ -85,8 +85,7 @@ fn constant_view_deep_normalize_and_fingerprint_match_tlc() {
         let out = run(&args);
         (out.status.code(), json(&out))
     };
-    // VIEW models run on the rustc CPU runner (exact and --no-trace); the JIT refuses VIEW
-    // models with exit 1 rather than producing a wrong verdict
+    // VIEW models run on the rustc CPU runner (exact and --no-trace) and on the JIT
     for expr in [
         r"{FALSE, 1} \X {}",
         r"{} \X {FALSE, 1}",
@@ -106,7 +105,9 @@ fn constant_view_deep_normalize_and_fingerprint_match_tlc() {
             assert_eq!((d, g), (1, 2), "{expr} on rustc {mode}: {v}");
         }
         let (code, v) = run_view(&tla, "jit", &[]);
-        assert_eq!(code, Some(1), "{expr} on jit: {v}");
+        assert_eq!(code, Some(0), "{expr} on jit: {v}");
+        let (d, g, _) = counts(&v);
+        assert_eq!((d, g), (1, 2), "{expr} on jit: {v}");
     }
     for expr in [
         r"{FALSE, 1}",
@@ -120,7 +121,7 @@ fn constant_view_deep_normalize_and_fingerprint_match_tlc() {
             assert_eq!(code, Some(75), "{expr} on rustc {mode}: {v}");
         }
         let (code, v) = run_view(&tla, "jit", &[]);
-        assert_eq!(code, Some(1), "{expr} on jit: {v}");
+        assert_eq!(code, Some(75), "{expr} on jit: {v}");
     }
     for expr in [
         r"{}",

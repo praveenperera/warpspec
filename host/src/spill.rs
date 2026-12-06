@@ -126,8 +126,9 @@ pub(crate) struct Handed<P: Spec> {
 }
 
 /// Carries on the search `r` hands over on `eng`, whose `store` holds every state visited so
-/// far in its runs while the hot tier is empty; the totals and the tier's report
-pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, threads: usize, r: Handed<P>) -> Result<(Totals, Value)> {
+/// far in its runs while the hot tier is empty, checkpointing through `ck`; the totals, the
+/// tier's report and whether the run paused at a checkpoint
+pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, threads: usize, r: Handed<P>, ck: Option<&mut Session>) -> Result<(Totals, Value, bool)> {
     // the waiting successors are misses of the empty hot tier, whose invariants the tier checks
     // once the runs show which are new
     let mut pending = Misses::default();
@@ -166,13 +167,22 @@ pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, th
         checked,
         acc: r.acc,
     };
-    let deadlock = r.deadlock;
-    let check = |err: u64, inv: u32| check::<P>(mask_deadlock(err, deadlock), inv);
+    let (deadlock, seed) = (r.deadlock, r.seed);
+    // a later branch of Init that raises, or a VIEW that fails on the next initial state, stops
+    // TLC once Init's level is checked, as `search` stops; `init_error` fails always or never,
+    // so checking it at each check of Init's level stops the run where its end would
+    let check = |err: u64, inv: u32| {
+        check::<P>(mask_deadlock(err, deadlock), inv)?;
+        if seed {
+            init_error::<P>()?;
+        }
+        Ok(())
+    };
     // Init's pruned failures, when this is Init's level, are among the handed-over counts, and
     // the plain search's walk over Init checked its states with their effects before it
     let shape = Shape { w: P::W, init: &[], init_generated: 0, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults: Faults::default(), orbits: orbits::<P>(), seed_checks: SeedChecks::Checked };
-    let (t, report) = tier::resume(eng, &shape, store, ram, threads, h)?;
-    Ok((totals(&t), report))
+    let (t, report, paused) = tier::resume(eng, &shape, store, ram, threads, h, ck.map(|c| c as &mut dyn Checkpoints))?;
+    Ok((totals(&t), report, paused))
 }
 
 /// Puts `states` packed 2^16 at a time
@@ -182,9 +192,10 @@ fn orbits<P: Spec>() -> bool {
 }
 
 fn put_states<P: Spec>(out: &mut dyn Put, states: &[P::St]) -> Result<()> {
-    const PIECE: usize = 1 << 16;
-    let mut words = Vec::with_capacity(PIECE.min(states.len()) * P::W);
-    for part in states.chunks(PIECE) {
+    // cap the packing buffer at ~16 MiB so wide states (up to 512 words) stay bounded
+    let piece = ((16 << 20) / (P::W * 8).max(1)).clamp(1, 1 << 16);
+    let mut words = Vec::with_capacity(piece.min(states.len()) * P::W);
+    for part in states.chunks(piece) {
         words.clear();
         for st in part {
             words.extend_from_slice(st.as_ref());

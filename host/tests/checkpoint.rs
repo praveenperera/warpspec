@@ -124,6 +124,120 @@ fn recovered_runs_keep_tlc_counts_in_every_mode() {
     }
 }
 
+/// TLC v1.8.0: results/tlc/lm-c6-w24.log
+const LM: (u64, u64, u64) = (724_274, 2_729_079, 61);
+
+/// The auto-sized table's flags: a tiny start, and a budget too if given, spilling into `sp`
+fn auto(budget: Option<&str>, sp: &Path) -> Vec<String> {
+    let mut a = vec!["--auto-start".to_string(), "16".into()];
+    if let Some(b) = budget {
+        a.extend(["--auto-ram".into(), b.into(), "--auto-spill-dir".into(), s(sp).into()]);
+    }
+    a
+}
+
+/// `flags` and then `extra`
+fn with_flags<'a>(flags: &'a [String], extra: &[&'a str]) -> Vec<&'a str> {
+    let mut a: Vec<&str> = flags.iter().map(String::as_str).collect();
+    a.extend_from_slice(extra);
+    a
+}
+
+#[test]
+fn an_auto_sized_table_grows_and_resumes_at_the_size_it_holds() {
+    let dir = fresh("auto-grow");
+    let sp = fresh("auto-grow-spill");
+    let flags = auto(None, &sp);
+    let mut args: Vec<&str> = flags.iter().map(String::as_str).collect();
+    args.extend(["--checkpoint", s(&dir), "--checkpoint-interval", "0"]);
+    let o = run("lm_c6", Mode::Plain, &args, Some(30));
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    let v = json(&o);
+    assert_eq!(v["checkpoint"]["mode"], "plain", "{v}");
+    let grown = v["extra"]["auto"]["grows"].as_u64().unwrap();
+    assert!(grown >= 8, "the table grows from 16 slots: {v}");
+    let held = v["distinct"].as_u64().unwrap();
+
+    // the recovered table starts big enough for the checkpoint below half load, so it grows
+    // only as the rest of the search needs, never back through the doublings
+    let mut args: Vec<&str> = flags.iter().map(String::as_str).collect();
+    args.extend(["--recover", s(&dir)]);
+    let o = run("lm_c6", Mode::Plain, &args, None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let v = json(&o);
+    assert_eq!(counts(&v), LM);
+    let x = &v["extra"];
+    let regrown = x["auto"]["grows"].as_u64().unwrap();
+    let slots = x["slots"].as_u64().unwrap();
+    assert!(regrown < 3 && slots >> regrown > 2 * held, "{x}");
+    assert_eq!(x["auto"]["spilled"], false, "{x}");
+}
+
+#[test]
+fn an_auto_sized_table_checkpoints_on_past_its_spill_point() {
+    let sp = fresh("auto-spill-dir");
+    std::fs::create_dir_all(&sp).unwrap();
+    let budget = auto(Some("2M"), &sp);
+    // the search spills partway through and goes on saving every level in the spill tier
+    let pause_spilled = |name: &str| {
+        let dir = fresh(name);
+        let o = run("lm_c6", Mode::Plain, &with_flags(&budget, &["--checkpoint", s(&dir), "--checkpoint-interval", "0"]), Some(40));
+        assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+        let v = json(&o);
+        assert_eq!((v["status"].as_str(), v["depth"].as_u64()), (Some("paused"), Some(40)), "{v}");
+        assert_eq!(v["checkpoint"]["saves"].as_u64(), Some(41), "{v}");
+        assert_eq!(v["checkpoint"]["mode"], "spill", "{v}");
+        assert_eq!(v["extra"]["auto"]["spilled"], true, "{v}");
+        assert!(v["extra"]["auto"]["spill_depth"].as_u64().unwrap() < 40, "{v}");
+        assert_eq!(listing(&dir), ["ckpt-40", "lock", "manifest.json"]);
+        dir
+    };
+
+    // under the same budget the checkpoint goes straight back to the spill tier
+    let dir = pause_spilled("auto-spill-same");
+    let o = run("lm_c6", Mode::Plain, &with_flags(&budget, &["--recover", s(&dir)]), None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).contains("resuming on the compact set and spilling to"), "{}", stderr(&o));
+    let v = json(&o);
+    assert_eq!(counts(&v), LM);
+    assert_eq!(v["checkpoint"]["mode"], "spill", "{v}");
+    assert_eq!(v["extra"]["auto"]["spilled"], true, "{v}");
+    assert_eq!(v["extra"]["auto"]["spill_depth"].as_u64(), Some(40), "{v}");
+
+    // under one that holds it, into the plain table, and under a fixed table too
+    for (name, extra) in [("auto-spill-plain", &["--auto-start", "16"][..]), ("auto-spill-fixed", &["--slots", "2097152"][..])] {
+        let dir = pause_spilled(name);
+        let mut args = extra.to_vec();
+        args.extend(["--recover", s(&dir)]);
+        let o = run("lm_c6", Mode::Plain, &args, None);
+        assert!(o.status.success(), "{name}: {}", stderr(&o));
+        let v = json(&o);
+        assert_eq!(counts(&v), LM, "{name}");
+        assert_eq!(v["checkpoint"]["mode"], "plain", "{name}: {v}");
+    }
+
+    // each run's spill directory goes when it ends
+    assert_eq!(std::fs::read_dir(&sp).unwrap().count(), 0, "files left in {}", sp.display());
+}
+
+#[test]
+fn a_violation_past_the_spill_point_after_recovery_prints_the_whole_trace() {
+    // trace_hanoi fails its invariant deep in the search, which a 256-byte budget spills at depth 6
+    let sp = fresh("auto-violation-spill");
+    std::fs::create_dir_all(&sp).unwrap();
+    let budget = auto(Some("256"), &sp);
+    let whole = run("trace_hanoi", Mode::Plain, &["--slots", "1048576"], None);
+    assert!(!whole.status.success());
+    let dir = fresh("auto-violation");
+    let o = run("trace_hanoi", Mode::Plain, &with_flags(&budget, &["--checkpoint", s(&dir), "--checkpoint-interval", "0"]), Some(8));
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    assert_eq!(json(&o)["checkpoint"]["mode"], "spill");
+    let o = run("trace_hanoi", Mode::Plain, &with_flags(&budget, &["--recover", s(&dir)]), None);
+    assert_eq!(o.status.code(), whole.status.code(), "{}", stderr(&o));
+    assert_eq!(json(&o)["trace"], json(&whole)["trace"]);
+    assert!(json(&o)["trace"].as_array().is_some_and(|t| t.len() > 4), "{}", stderr(&o));
+}
+
 #[test]
 fn a_run_pauses_and_resumes_more_than_once() {
     let dir = pause("lm_c6", Mode::Spill, 10, "twice");
