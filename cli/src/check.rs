@@ -322,6 +322,9 @@ pub fn run(mut opts: CheckOptions) -> Report {
     {
         opts.no_trace = false;
     }
+    // the flags a cold check's tier 0 ran beside, under which `interp::warm` looks for the
+    // generation, before widening changes them
+    let warm_flags = opts.generator.clone();
     let mut log = widen::Log::default();
     let mut narrow: Option<Narrow> = None;
     let mut cold = Cold::Pending;
@@ -416,7 +419,13 @@ pub fn run(mut opts: CheckOptions) -> Report {
         if compiled {
             verdict =
                 crate::interp::fallback(&opts, &mut generator, &mut draft, &mut after, verdict);
-            verdict = crate::interp::agree(&mut draft, &mut after, verdict);
+            verdict = match crate::interp::agree(&mut draft, &mut after, verdict) {
+                crate::interp::Agreement::Agrees(v) => v,
+                crate::interp::Agreement::Disputed(v) => {
+                    crate::interp::dispute_warm(&opts, &warm_flags);
+                    v
+                }
+            };
         }
         if let Some(failed) = unsettled
             && matches!(verdict, Verdict::Error(EvalError::EncodingOverflow(_)))

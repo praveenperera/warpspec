@@ -442,8 +442,14 @@ impl<'p> Machine<'p> {
                 !self.bool(a, env, cx)? || self.bool(b, env, cx)?,
             )),
             Expr::Equiv(a, b) => {
-                let x = self.bool(a, env, cx)?;
-                Ok(Value::Bool(x == self.bool(b, env, cx)?))
+                // TLC evaluates both sides before it checks either is a Boolean
+                let (x, y) = (self.eval(a, env, cx)?, self.eval(b, env, cx)?);
+                match (x, y) {
+                    (Value::Bool(x), Value::Bool(y)) => Ok(Value::Bool(x == y)),
+                    _ => Err(Fault::eval(
+                        "Attempted to evaluate an expression of form P <=> Q when P or Q was not a boolean.",
+                    )),
+                }
             }
             Expr::Eq(a, b) => {
                 let x = self.eval(a, env, cx)?;
@@ -635,6 +641,13 @@ impl<'p> Machine<'p> {
                     return Ok(v);
                 }
                 let fv = self.eval(f, env, cx)?;
+                // TLC checks it applies a function before it evaluates the argument
+                if !matches!(fv, Value::Fun(..) | Value::Seq(..) | Value::Rec(_)) {
+                    return Err(Fault::eval(format!(
+                        "A non-function ({} {fv}) was applied as a function.",
+                        fv.describe()
+                    )));
+                }
                 let k = if args.len() == 1 {
                     self.eval(&args[0], env, cx)?
                 } else {
@@ -767,7 +780,8 @@ impl<'p> Machine<'p> {
                 Err(f) => return Err(f),
             }
         }
-        Self::scan(x, members.iter(), budget)
+        // the set was built here, which TLC's replay of Init builds with its source
+        Self::scan(x, members.iter(), budget).map_err(Fault::sourced)
     }
 
     /// Whether `x` equals a member of `members`, compared in their order as TLC's unsorted
@@ -1268,9 +1282,11 @@ impl<'p> Machine<'p> {
 /// there may be one TLC never meets, so the interpreter cannot report it as TLC would
 fn lazily<T>(r: R<T>, what: &str) -> R<T> {
     r.map_err(|f| match f {
-        Fault::Eval(why) | Fault::Module(why) | Fault::Assert(why) => Fault::unsupported(format!(
-            "an error in {what}, which TLC evaluates only where it is used: {why}"
-        )),
+        Fault::Eval(why) | Fault::Sourced(why) | Fault::Module(why) | Fault::Assert(why) => {
+            Fault::unsupported(format!(
+                "an error in {what}, which TLC evaluates only where it is used: {why}"
+            ))
+        }
         u => u,
     })
 }

@@ -29,7 +29,7 @@ use crate::backend::BackendChoice;
 use crate::cache::Cache;
 use crate::check::{CheckOptions, Inputs};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
-use crate::generator::{self, AfterCheck, Ints, Lowering};
+use crate::generator::{self, AfterCheck, GenFlags, Ints, Lowering};
 use crate::outcome::{
     BfsTotals, EvalError, InitTotals, Raised, SearchStats, Stats, Stop, StopKind, StoppedBfs,
     Verdict,
@@ -209,30 +209,44 @@ fn limit_var(name: &str, default: u64) -> u64 {
 }
 
 /// Whether the cache holds the CPU generation of these inputs, so the compiled pipeline
-/// starts without the generator
+/// starts without the generator, and no cold check disputed its verdict (`dispute_warm`)
 fn warm(opts: &CheckOptions, inputs: &Inputs) -> bool {
+    warm_record(opts, &opts.generator, inputs)
+        .is_some_and(|(cache, key)| cache.recorded(&key).is_some() && !cache.disputed(&key))
+}
+
+/// The cache and the key under which it records the CPU generation of these inputs with the
+/// generator flags `flags`, which `warm` reads
+fn warm_record(opts: &CheckOptions, flags: &GenFlags, inputs: &Inputs) -> Option<(Cache, String)> {
     if opts.no_cache {
-        return false;
+        return None;
     }
-    let Ok(gen_bin) = generator::locate() else {
-        return false;
-    };
-    let Ok(cache) = Cache::locate(opts.cache_dir.as_deref()) else {
-        return false;
-    };
-    let Ok(bundled) = runtime::bundled(&cache) else {
-        return false;
-    };
+    let gen_bin = generator::locate().ok()?;
+    let cache = Cache::locate(opts.cache_dir.as_deref()).ok()?;
+    let bundled = runtime::bundled(&cache).ok()?;
     let key = generator::input_key(
         &gen_bin,
         &inputs.spec,
         &inputs.cfg,
-        &opts.generator,
+        flags,
         &bundled.modules_dir(),
         Some(Lowering::Lir),
-    );
-    key.zip(cache.known_exe_digest(&gen_bin))
-        .is_some_and(|(k, d)| cache.recorded(&k.key(&d)).is_some())
+    )?;
+    let digest = cache.known_exe_digest(&gen_bin)?;
+    Some((cache, key.key(&digest)))
+}
+
+/// Marks the inputs of a cold check with the generator flags `flags` disputed in the cache,
+/// after its compiled verdict disagreed with tier 0: a later default check of the same
+/// inputs, however the cache came to hold their generation (this check, or an explicit
+/// `--cpu-backend jit`), runs tier 0 again rather than give the compiled verdict alone
+pub(crate) fn dispute_warm(opts: &CheckOptions, flags: &GenFlags) {
+    let Ok(inputs) = Inputs::resolve(&opts.spec, opts.cfg.as_deref()) else {
+        return;
+    };
+    if let Some((cache, key)) = warm_record(opts, flags, &inputs) {
+        cache.dispute(&key);
+    }
 }
 
 /// The generator and inputs that evaluate the check's ALIAS over the counterexample `trace`
@@ -528,9 +542,9 @@ fn stop_compiled(report: &mut Draft, after: &mut Option<AfterCheck>, stop: Stop)
 /// error TLC raises too and handed it on, and `v` is no error or one TLC exits with another
 /// code for: the two disagree, and the check stops rather than give an answer TLC does not,
 /// clearing the rejected compiled trace and derived outputs together
-pub(crate) fn agree(report: &mut Draft, after: &mut Option<AfterCheck>, v: Verdict) -> Verdict {
+pub(crate) fn agree(report: &mut Draft, after: &mut Option<AfterCheck>, v: Verdict) -> Agreement {
     let Some(met) = report.tier0.as_ref().and_then(|t| t.handed.as_ref()) else {
-        return v;
+        return Agreement::Agrees(v);
     };
     let agrees = match (&v, &met.met) {
         (Verdict::Stopped(_), _) => true,
@@ -544,12 +558,12 @@ pub(crate) fn agree(report: &mut Draft, after: &mut Option<AfterCheck>, v: Verdi
             if let Some(t) = *totals {
                 report.stopped_bfs = Some(StoppedBfs::AtFailure(t));
             }
-            return v;
+            return Agreement::Agrees(v);
         }
         _ => false,
     };
     if agrees {
-        return v;
+        return Agreement::Agrees(v);
     }
     let tlc = match &met.met {
         Met::Raised { exit, .. } => format!(" (TLC's exit {exit})"),
@@ -564,11 +578,21 @@ pub(crate) fn agree(report: &mut Draft, after: &mut Option<AfterCheck>, v: Verdi
          compiled pipeline found {found}; the two disagree, so the check gives neither",
         met.message
     );
-    stop_compiled(
+    Agreement::Disputed(stop_compiled(
         report,
         after,
         Stop::new(StopKind::Runner, message).with_hint("check this spec with TLC"),
-    )
+    ))
+}
+
+/// Whether the compiled verdict of a cold check agrees with what tier 0 met
+#[derive(Debug)]
+pub(crate) enum Agreement {
+    /// It does, and this is the check's verdict
+    Agrees(Verdict),
+    /// It does not, and the check stops with this verdict; the cache's record of the
+    /// generation must not let a warm check skip tier 0 and give the refused verdict
+    Disputed(Verdict),
 }
 
 fn first_line(s: &str) -> &str {
@@ -814,7 +838,7 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Verdict {
         // TLC raises an error on an initial state while it computes them, exiting 75
         V::InvariantError {
             invariant,
-            initial: true,
+            initial: Some(_),
             ..
         } => Verdict::Error(EvalError::InitInvariant(invariant)),
         V::InvariantError { invariant, .. } => Verdict::Error(EvalError::Invariant(invariant)),
@@ -845,33 +869,42 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Verdict {
 
 /// The totals TLC closes with after the failure `v` stopped the search, counted where it
 /// stopped. TLC prints none for an initial state that violates an invariant, which it
-/// reports as Init finds it, and none after a pass, whose stats are the verdict's. TLC's own
-/// error checking an initial state has none the interpreter knows (`Raised::Tlc`): TLC
-/// computes the initial states again for one it raises as a `FingerprintException` and
-/// closes with that count, and the interpreter cannot tell which errors those are, so it
-/// publishes none, as the compiled pipeline does
+/// reports as Init finds it, and none after a pass, whose stats are the verdict's. After an
+/// error checking an initial state, TLC computes the initial states again and closes with
+/// the count of that second pass ([`InitTotals`]), and the interpreter publishes none where
+/// it cannot tell that count, as the compiled pipeline does
 fn stopped(v: &warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Option<StoppedBfs> {
-    use warpspec_interp::{InitStep, Raised, Verdict as V};
-    match v {
-        V::Passed | V::Assumption { .. } => None,
-        // TLC prints no totals for a violation on an initial state
-        V::Violated { .. } | V::PropertyViolated { .. } if s.init.is_none() => None,
-        V::InvariantError {
-            initial: true,
-            raised: Raised::Tlc,
-            ..
-        }
-        | V::InitError {
-            at: InitStep::State(Raised::Tlc) | InitStep::Incomplete,
-            ..
-        } => None,
-        _ => Some(StoppedBfs::AtFailure(BfsTotals {
+    use warpspec_interp::{InitStep, InitTotals, Verdict as V};
+    let totals = |generated| {
+        Some(StoppedBfs::AtFailure(BfsTotals {
             depth: s.depth,
-            generated: s.generated,
+            generated,
             distinct: s.distinct,
             queue: s.queue,
             init: s.init.map(init_totals),
-        })),
+        }))
+    };
+    let at_init = match v {
+        V::Passed | V::Assumption { .. } => return None,
+        // TLC prints no totals for a violation on an initial state
+        V::Violated { .. } | V::PropertyViolated { .. } if s.init.is_none() => return None,
+        V::InitError {
+            at: InitStep::Incomplete,
+            ..
+        } => return None,
+        V::InvariantError {
+            initial: Some(t), ..
+        }
+        | V::InitError {
+            at: InitStep::State(t),
+            ..
+        } => *t,
+        _ => InitTotals::SoFar,
+    };
+    match at_init {
+        InitTotals::SoFar => totals(s.generated),
+        InitTotals::Replayed(n) => totals(n),
+        InitTotals::Unknown => None,
     }
 }
 
@@ -975,7 +1008,7 @@ mod tests {
         );
         assert!(matches!(
             verdict,
-            Verdict::Stopped(ref s) if s.kind == StopKind::Runner
+            Agreement::Disputed(Verdict::Stopped(ref s)) if s.kind == StopKind::Runner
         ));
         assert!(draft.trace.is_none());
         assert!(draft.lasso_trace.is_none());

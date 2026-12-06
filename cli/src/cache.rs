@@ -1,7 +1,8 @@
 //! The on-disk cache: `runtime/<hash>/` holds the embedded host sources, written when a runner
 //! is first built with rustc, `bundled/<hash>/` the generator's bundled modules, `models/<key>/`
 //! one generated model and its compiled runner, `inputs/<key>.json` what the generator wrote
-//! for one set of inputs, `digests/` the SHA-256 of the generator executable the input keys
+//! for one set of inputs, `inputs/<key>.disputed` that a cold check's compiled verdict on
+//! them disagreed with tier 0's, `digests/` the SHA-256 of the generator executable the input keys
 //! cover, and `targets/<hash>/` the cargo build directory every runner built from runtime
 //! `<hash>` shares, where the host library compiles once and a new model recompiles only the
 //! runner binary. `code/` holds the native code Cranelift compiled for each model, kept
@@ -117,6 +118,27 @@ impl Cache {
             .wrap_err_with(|| format!("write {}", tmp.display()))?;
         std::fs::rename(&tmp, &path)
             .wrap_err_with(|| format!("rename {} to {}", tmp.display(), path.display()))
+    }
+
+    /// Marks the generator inputs `key` as disputed: a cold check's compiled verdict on them
+    /// disagreed with tier 0, so a later default check must run tier 0 again rather than
+    /// trust what the generator wrote for them. Failing to write the mark fails nothing the
+    /// check reports, as the cold check that disputed them stopped already
+    pub fn dispute(&self, key: &str) {
+        let path = self.disputed_file(key);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, b"");
+    }
+
+    /// Whether [`Cache::dispute`] marked the generator inputs `key`
+    pub fn disputed(&self, key: &str) -> bool {
+        self.disputed_file(key).is_file()
+    }
+
+    fn disputed_file(&self, key: &str) -> PathBuf {
+        self.root.join(INPUTS).join(format!("{key}{DISPUTED}"))
     }
 
     fn inputs_file(&self, key: &str) -> PathBuf {
@@ -243,6 +265,8 @@ impl Cache {
 pub const MODELS: &str = "models";
 pub const CODE: &str = "code";
 pub const INPUTS: &str = "inputs";
+/// The suffix of `inputs/<key>.disputed`, [`Cache::dispute`]'s mark
+const DISPUTED: &str = ".disputed";
 pub const TARGETS: &str = "targets";
 pub const OXIDE_TARGETS: &str = "target-oxide";
 /// The cargo target directory every runner shared before `targets/<hash>/`
@@ -380,7 +404,11 @@ pub fn child_area(top: &str, dir: &Path, name: &str, is_dir: bool) -> Area {
         MODELS => is_dir && is_hex(name, 20),
         INPUTS => {
             let n = settled(name);
-            !is_dir && (is_hex(&n, 64) || n.strip_suffix(".json").is_some_and(|k| is_hex(k, 64)))
+            !is_dir
+                && (is_hex(&n, 64)
+                    || n.strip_suffix(".json")
+                        .or_else(|| n.strip_suffix(DISPUTED))
+                        .is_some_and(|k| is_hex(k, 64)))
         }
         DIGESTS => !is_dir && is_hex(&settled(name), 32),
         CODE if name == crate::zero_rustc::code_cache::LOCK => return Area::Locks,

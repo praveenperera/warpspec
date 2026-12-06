@@ -25,6 +25,25 @@ fn mod_int(v: &Value) -> R<i64> {
     })
 }
 
+/// The integer value of `v` as an argument of the TLC override `method` of `Integers`, whose
+/// Java parameters are `IntValue`s: any other value fails the cast as TLC calls the method,
+/// a runtime exception (exit 75 computing a successor) rather than a module `EvalException`
+fn cast_int(v: &Value, method: &str) -> R<i64> {
+    match v {
+        Value::Int(i) => Ok(*i),
+        v => Err(Fault::eval(format!(
+            "Attempted to apply the operator overridden by the Java method\n{method},\nbut it produced the following error:\nCannot cast the {} {v} to an integer",
+            v.describe()
+        ))),
+    }
+}
+
+/// The Java signature of the `Integers` override `name` taking `arity` integers to `ret`
+fn int_method(ret: &str, name: &str, arity: usize) -> String {
+    let params = vec!["tlc2.value.impl.IntValue"; arity].join(",");
+    format!("public static tlc2.value.impl.{ret} tlc2.module.Integers.{name}({params})")
+}
+
 /// The size `n` of a set as TLC's 32-bit integer, which TLC fails to compute past `i32::MAX`
 /// however large `n` is, `u64::MAX` too
 fn count(n: u64, what: &str) -> R<Value> {
@@ -106,29 +125,42 @@ impl<'p> Machine<'p> {
             }
         }
         let ev = |i: usize| self.eval(&args[i], env, cx);
-        let ints = || -> R<(i64, i64)> { Ok((mod_int(&ev(0)?)?, mod_int(&ev(1)?)?)) };
+        // TLC evaluates every argument of an operator its Java overrides, left to right, before
+        // the method checks any: a later argument's error comes before an earlier one's type
+        let both = || -> R<(Value, Value)> { Ok((ev(0)?, ev(1)?)) };
+        // `<` and its kin take any values and raise a module `EvalException` on others
+        let ints = || -> R<(i64, i64)> {
+            let (a, b) = both()?;
+            Ok((mod_int(&a)?, mod_int(&b)?))
+        };
+        // the arithmetic and `..` take `IntValue`s, which Java casts
+        let cast = |ret: &str, name: &str| -> R<(i64, i64)> {
+            let (a, b) = both()?;
+            let m = || int_method(ret, name, 2);
+            Ok((cast_int(&a, &m())?, cast_int(&b, &m())?))
+        };
         match bi {
             Bi::Plus => {
-                let (a, b) = ints()?;
+                let (a, b) = cast("IntValue", "Plus")?;
                 int(a + b, "+")
             }
             Bi::Minus => {
-                let (a, b) = ints()?;
+                let (a, b) = cast("IntValue", "Minus")?;
                 int(a - b, "-")
             }
             Bi::Times => {
-                let (a, b) = ints()?;
+                let (a, b) = cast("IntValue", "Times")?;
                 int(a * b, "*")
             }
             Bi::Div => {
-                let (a, b) = ints()?;
+                let (a, b) = cast("IntValue", "Divide")?;
                 if b == 0 {
                     return Err(Fault::module("The second argument of \\div is 0."));
                 }
                 int(floor_div(a, b), "\\div")
             }
             Bi::Mod => {
-                let (a, b) = ints()?;
+                let (a, b) = cast("IntValue", "Mod")?;
                 if b <= 0 {
                     return Err(Fault::module(format!(
                         "The second argument of % should be a positive number, but instead it is: {b}"
@@ -137,7 +169,7 @@ impl<'p> Machine<'p> {
                 int(a.rem_euclid(b), "%")
             }
             Bi::Pow => {
-                let (a, b) = ints()?;
+                let (a, b) = cast("IntValue", "Expt")?;
                 if b < 0 {
                     return Err(Fault::module(format!(
                         "Trying to raise a number to the negative power {b}"
@@ -161,10 +193,10 @@ impl<'p> Machine<'p> {
             Bi::Le => ints().map(|(a, b)| Value::Bool(a <= b)),
             Bi::Ge => ints().map(|(a, b)| Value::Bool(a >= b)),
             Bi::Range => {
-                let (a, b) = ints()?;
+                let (a, b) = cast("IntervalValue", "DotDot")?;
                 Ok(Value::Lazy(Rc::new(Lazy::Interval(a, b))))
             }
-            Bi::Neg => int(-mod_int(&ev(0)?)?, "-"),
+            Bi::Neg => int(-cast_int(&ev(0)?, &int_method("IntValue", "Neg", 1))?, "-"),
             Bi::Nat => Ok(Value::Lazy(Rc::new(Lazy::Nat))),
             Bi::IntSet => Ok(Value::Lazy(Rc::new(Lazy::Int))),
             // TLC holds Real as a placeholder, which fails as a set in its own words
@@ -322,8 +354,9 @@ impl<'p> Machine<'p> {
                 }
             },
             Bi::Append => {
-                let mut xs = seq_of(&ev(0)?, "Append")?.to_vec();
-                xs.push(ev(1)?.normalized(self.budget())?);
+                let (s, x) = both()?;
+                let mut xs = seq_of(&s, "Append")?.to_vec();
+                xs.push(x.normalized(self.budget())?);
                 Ok(Value::tuple(xs))
             }
             Bi::Head => {
@@ -352,8 +385,8 @@ impl<'p> Machine<'p> {
                 Ok(Value::tuple(&xs[1..]))
             }
             Bi::SubSeq => {
-                let v = ev(0)?;
-                let (m, n) = (mod_int(&ev(1)?)?, mod_int(&ev(2)?)?);
+                let (v, m, n) = (ev(0)?, ev(1)?, ev(2)?);
+                let (m, n) = (mod_int(&m)?, mod_int(&n)?);
                 let whole = match &v {
                     Value::Str(a) => Chars::Str(a.as_str().encode_utf16().collect()),
                     v => Chars::Seq(seq_of(v, "SubSeq")?),

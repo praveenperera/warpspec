@@ -130,10 +130,12 @@ pub(crate) struct ConstantCheck {
     pub(crate) target: ConstantTarget,
 }
 
-/// Either a constant-level definition or a cfg-assigned value (`Name = val`)
+/// Either a constant-level definition, a cfg-assigned value (`Name = val`) as TLC shows it,
+/// or a name the spec does not define
 pub(crate) enum ConstantTarget {
     Op(OpId),
     Valued(String),
+    Undefined,
 }
 
 /// Which cfg entry a [`ConstantCheck`] is, as TLC's message names it
@@ -153,6 +155,16 @@ impl CheckKind {
             CheckKind::Property => "property",
             CheckKind::Constraint => "constraint",
             CheckKind::ActionConstraint => "action constraint",
+        }
+    }
+
+    /// How the cfg names the entry
+    pub(crate) fn cfg_word(self) -> &'static str {
+        match self {
+            CheckKind::Invariant => "INVARIANT",
+            CheckKind::Property => "PROPERTY",
+            CheckKind::Constraint => "CONSTRAINT",
+            CheckKind::ActionConstraint => "ACTION_CONSTRAINT",
         }
     }
 }
@@ -1158,21 +1170,47 @@ impl<'a> Loader<'a> {
             }
             invariants.push((n.name.clone(), e));
         }
+        // a declared constant or a definition the cfg gives a value may name a PROPERTY,
+        // CONSTRAINT or ACTION_CONSTRAINT too; its refusal is deferred to `processConfig`
+        // order: a PROPERTY's after the SPECIFICATION's constant conjuncts, a CONSTRAINT's
+        // after the initial-predicate check, all before the ASSUMEs
+        let valued_check = |kind: CheckKind, n: &cfg::Name| -> Option<Option<ConstantCheck>> {
+            let is_named = self.modules.iter().any(|m| m.constants.contains(&n.name))
+                || (self.index.contains_key(&n.name) && !self.hidden.contains(&n.name));
+            match self.consts.get(&n.name) {
+                Some(Value::Bool(true)) if is_named => Some(None),
+                Some(v) if is_named => {
+                    let mut shown = String::new();
+                    v.write_tla(&mut shown);
+                    Some(Some(ConstantCheck {
+                        kind,
+                        name: n.name.clone(),
+                        target: ConstantTarget::Valued(shown),
+                    }))
+                }
+                _ => None,
+            }
+        };
         let mut notes = Vec::new();
         let mut unchecked = Vec::new();
         let (mut init_props, mut action_props) = (Vec::new(), Vec::new());
         for n in &cfg.properties {
-            if valued("property", n)? {
+            if let Some(check) = valued_check(CheckKind::Property, n) {
+                constant_checks.extend(check);
                 continue;
             }
-            let (id, d) = self
+            // TLC finds a PROPERTY undefined only once it has read the SPECIFICATION
+            let Some((id, d)) = self
                 .cfg_def(n.as_str())
                 .filter(|(_, d)| d.params.is_empty())
-                .ok_or_else(|| {
-                    config(format!(
-                        "the PROPERTY {n} named in the cfg is not defined in the spec"
-                    ))
-                })?;
+            else {
+                constant_checks.push(ConstantCheck {
+                    kind: CheckKind::Property,
+                    name: n.name.clone(),
+                    target: ConstantTarget::Undefined,
+                });
+                continue;
+            };
             constant_checks.extend(startup_check(CheckKind::Property, n, id));
             let liveness = || {
                 unsupported(format!(
@@ -1235,26 +1273,6 @@ impl<'a> Loader<'a> {
                 unchecked.join(", ")
             ));
         }
-        // a declared constant or a definition the cfg gives a value may name a CONSTRAINT
-        // or ACTION_CONSTRAINT too; defer its refusal to `processConfig` order (after the
-        // initial-predicate check and before ASSUMEs)
-        let valued_check = |kind: CheckKind, n: &cfg::Name| -> Option<Option<ConstantCheck>> {
-            let is_named = self.modules.iter().any(|m| m.constants.contains(&n.name))
-                || (self.index.contains_key(&n.name) && !self.hidden.contains(&n.name));
-            match self.consts.get(&n.name) {
-                Some(Value::Bool(true)) if is_named => Some(None),
-                Some(v) if is_named => {
-                    let mut shown = String::new();
-                    v.write_tla(&mut shown);
-                    Some(Some(ConstantCheck {
-                        kind,
-                        name: n.name.clone(),
-                        target: ConstantTarget::Valued(shown),
-                    }))
-                }
-                _ => None,
-            }
-        };
         let mut constraints = Vec::new();
         for n in &cfg.constraints {
             if let Some(check) = valued_check(CheckKind::Constraint, n) {
@@ -1322,10 +1340,11 @@ impl<'a> Loader<'a> {
                 assumes.push((format!("{} of module {}", a.range, m.name), top(&a.expr)));
             }
         }
+        let effects = op_effects(&ops);
         let startup = ops
             .iter()
             .enumerate()
-            .filter(|(_, op)| op.kept && op.params.is_empty() && has_effects(&op.body))
+            .filter(|&(i, op)| op.kept && op.params.is_empty() && effects[i])
             .map(|(i, _)| i as OpId)
             .collect();
 
@@ -1615,7 +1634,8 @@ fn is_standard_op(n: &str) -> bool {
     crate::compile::builtin(n).is_some()
 }
 
-/// Whether evaluating `e` may print or set TLC's registers
+/// Whether evaluating `e` itself may print or set TLC's registers, not counting what the
+/// operators it calls do ([`op_effects`])
 fn has_effects(e: &Expr) -> bool {
     if matches!(e, Expr::Builtin(Bi::Print | Bi::PrintT | Bi::TlcSet, _)) {
         return true;
@@ -1623,6 +1643,36 @@ fn has_effects(e: &Expr) -> bool {
     let mut any = false;
     e.each_child(&mut |c| any |= has_effects(c));
     any
+}
+
+/// Which operators may print or set TLC's registers when evaluated, directly or through an
+/// operator they call or pass on, so a constant definition that prints through a helper is
+/// evaluated at startup as one that prints directly
+fn op_effects(ops: &[OpDef]) -> Vec<bool> {
+    fn reaches(e: &Expr, eff: &[bool]) -> bool {
+        match e {
+            Expr::Builtin(Bi::Print | Bi::PrintT | Bi::TlcSet, _) => true,
+            Expr::Call(id, _) | Expr::OpRef(id) if eff[*id as usize] => true,
+            _ => {
+                let mut any = false;
+                e.each_child(&mut |c| any = any || reaches(c, eff));
+                any
+            }
+        }
+    }
+    let mut eff = vec![false; ops.len()];
+    loop {
+        let mut changed = false;
+        for (i, op) in ops.iter().enumerate() {
+            if !eff[i] && reaches(&op.body, &eff) {
+                eff[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return eff;
+        }
+    }
 }
 
 /// Which operators reach `TLCGet` or `TLCSet`, whose value TLC computes at each use even at

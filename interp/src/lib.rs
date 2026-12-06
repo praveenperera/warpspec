@@ -35,8 +35,8 @@ mod value;
 use std::path::{Path, PathBuf};
 
 pub use check::{
-    InitCount, InitStep, Limits, MemoryLimit, NextCause, PropertyKind, Raised, Report, Stats, Stop,
-    Trace, Verdict,
+    InitCount, InitStep, InitTotals, Limits, MemoryLimit, NextCause, PropertyKind, Report, Stats,
+    Stop, Trace, Verdict,
 };
 pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, Options};
 

@@ -83,9 +83,8 @@ pub enum Verdict {
     InvariantError {
         invariant: String,
         message: String,
-        initial: bool,
-        /// What kind of error it is, which decides TLC's totals on an initial state
-        raised: Raised,
+        /// TLC's totals where the state is an initial one, none for a later state
+        initial: Option<InitTotals>,
     },
     Deadlock,
     /// A PROPERTY's state predicate fails on an initial state, or its `[][A]_v` on a step
@@ -119,24 +118,41 @@ pub enum InitStep {
     /// An initial state Init left with a variable unassigned, where TLC exits 255 with code
     /// 2102, the partial state (`null` where unassigned), and no closing totals
     Incomplete,
-    /// Checking an initial state the predicate gave, its CONSTRAINT or VIEW, where TLC's
-    /// totals depend on what kind of error it raised
-    State(Raised),
+    /// Checking an initial state the predicate gave, its CONSTRAINT or VIEW, with TLC's
+    /// totals there
+    State(InitTotals),
 }
 
-/// What kind of error TLC raises, which decides its totals where it raises one checking an
-/// initial state
+/// The totals TLC closes with after an error checking an initial state. TLC prints the
+/// error, computes the initial states again with the tool that places errors, counting them
+/// from 0, and stops that second pass where the error is raised again. An error a composite
+/// value's operation raises there, on a value the expression built (membership in a set
+/// enumeration written in place), it raises as a `FingerprintException`, which it goes past,
+/// counting every initial state
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Raised {
-    /// TLC's own error, such as comparing values of different kinds. Where a composite
-    /// value's operation raises it (membership in a listed set, `\subseteq`, applying a
-    /// tuple), TLC raises it as a `FingerprintException`, computes the initial states again
-    /// and counts them all, which the interpreter does not tell apart, so its totals are not
-    /// TLC's
+pub enum InitTotals {
+    /// The states counted up to the error, the distinct ones kept and queued
+    SoFar,
+    /// Every initial state, this many, as generated, with the distinct ones kept and queued
+    /// up to the error
+    Replayed(u64),
+    /// Not ones the interpreter knows: it cannot tell whether TLC raises the error as a
+    /// `FingerprintException`, and the initial states past it change the count
+    Unknown,
+}
+
+/// What kind of error TLC raises checking an initial state, which decides its totals
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Raised {
+    /// TLC's own error, such as comparing values of different kinds, which TLC may raise as a
+    /// `FingerprintException` where a composite value's operation raises it, which the
+    /// interpreter does not tell apart
     Tlc,
+    /// TLC's own error raised inside an operation of a composite value the expression built
+    /// ([`Fault::Sourced`]), which TLC's second pass raises as a `FingerprintException`
+    Sourced,
     /// A standard module's error, such as `x \div 0`, or a failed `Assert`, which those
-    /// operations never raise, as their operands are values already: TLC closes with its
-    /// totals so far
+    /// operations never raise, as their operands are values already
     Module,
 }
 
@@ -145,9 +161,27 @@ impl Raised {
     fn of(f: &Fault) -> Option<Raised> {
         match f {
             Fault::Eval(_) => Some(Raised::Tlc),
+            Fault::Sourced(_) => Some(Raised::Sourced),
             Fault::Module(_) | Fault::Assert(_) => Some(Raised::Module),
             Fault::MaybeEval(_) | Fault::Unsupported(_) => None,
         }
+    }
+
+    /// TLC's totals for this error raised on the `k`th initial state, where Init gives
+    /// `all` initial states, none when the interpreter could not compute them all
+    fn totals(self, k: u64, all: Option<u64>) -> InitTotals {
+        match (self, all) {
+            (Raised::Module, _) => InitTotals::SoFar,
+            (Raised::Sourced, Some(n)) => InitTotals::Replayed(n),
+            // either reading gives the same count when the error is on the last state
+            (Raised::Tlc, Some(n)) if n == k => InitTotals::SoFar,
+            (Raised::Sourced | Raised::Tlc, _) => InitTotals::Unknown,
+        }
+    }
+
+    /// Whether TLC's totals for this error may count the initial states past it
+    fn counts_past(self) -> bool {
+        !matches!(self, Raised::Module)
     }
 }
 
@@ -331,6 +365,9 @@ struct Search<'m, 'p> {
     since_measured: u32,
     /// Why the search stopped short of the memory it may hold
     out_of_memory: Option<String>,
+    /// Every initial state Init gives, counted past an error checking one where TLC's totals
+    /// may count them, none until counted or where Init could not be computed to the end
+    all_initial: Option<u64>,
 }
 
 /// The id of the node at `index` of the search's nodes, refused past what a `u32` numbers
@@ -371,7 +408,7 @@ fn stop(f: Fault) -> Stop {
     match f {
         Fault::MaybeEval(w) => Stop::MaybeEval(w),
         Fault::Unsupported(w) => Stop::Unsupported(w),
-        Fault::Eval(w) | Fault::Module(w) | Fault::Assert(w) => {
+        Fault::Eval(w) | Fault::Sourced(w) | Fault::Module(w) | Fault::Assert(w) => {
             Stop::MaybeEval(format!("an evaluation error outside a state: {w}"))
         }
     }
@@ -390,6 +427,13 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
                     c.name
                 )));
             }
+            ConstantTarget::Undefined => {
+                return Err(Stop::Config(format!(
+                    "the {} {} named in the cfg is not defined in the spec",
+                    kind.cfg_word(),
+                    c.name
+                )));
+            }
             ConstantTarget::Op(op) => match m.call_global(*op, &[], &None, &Ctx::CONSTANT) {
                 Ok(Value::Bool(false)) => {
                     return Err(Stop::Config(format!(
@@ -399,7 +443,10 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
                     )));
                 }
                 // a value that is no Boolean is TLC's evaluation error on the first state
-                Ok(_) | Err(Fault::Eval(_) | Fault::Module(_) | Fault::Assert(_)) => continue,
+                Ok(_)
+                | Err(Fault::Eval(_) | Fault::Sourced(_) | Fault::Module(_) | Fault::Assert(_)) => {
+                    continue;
+                }
                 Err(u) => return Err(stop(u)),
             },
         }
@@ -429,7 +476,8 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
             SpecConstant::Def(n, op) => match m.call_global(*op, &[], &None, &Ctx::CONSTANT) {
                 Ok(Value::Bool(true)) => continue,
                 Ok(Value::Bool(false)) => n,
-                Ok(_) | Err(Fault::Eval(_) | Fault::Module(_) | Fault::Assert(_)) => {
+                Ok(_)
+                | Err(Fault::Eval(_) | Fault::Sourced(_) | Fault::Module(_) | Fault::Assert(_)) => {
                     return Err(Stop::Unsupported(format!(
                         "the SPECIFICATION's conjunct {n}, a constant TLC does not read as \
                          TRUE or FALSE"
@@ -459,7 +507,9 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
                 v.write_tla(&mut s);
                 format!("ASSUME at {at}: its value {s} is not a Boolean")
             }
-            Err(Fault::Eval(why) | Fault::Module(why) | Fault::Assert(why)) => {
+            Err(
+                Fault::Eval(why) | Fault::Sourced(why) | Fault::Module(why) | Fault::Assert(why),
+            ) => {
                 format!("ASSUME at {at}: {why}")
             }
             Err(u) => return Err(stop(u)),
@@ -485,6 +535,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         resident_base: crate::memory::held().map_or(0, |h| h.resident),
         since_measured: 0,
         out_of_memory: None,
+        all_initial: None,
     };
     let r = s.search();
     s.stats.seconds = start.elapsed().as_secs_f64();
@@ -778,7 +829,8 @@ impl<'m, 'p> Search<'m, 'p> {
             match self.m.eval(e, &None, &cx) {
                 Ok(Value::Bool(true)) => {}
                 Ok(Value::Bool(false)) => return Ok(Some(k)),
-                Ok(_) | Err(Fault::Eval(_) | Fault::Module(_) | Fault::Assert(_)) => {
+                Ok(_)
+                | Err(Fault::Eval(_) | Fault::Sourced(_) | Fault::Module(_) | Fault::Assert(_)) => {
                     return Err(Fault::unsupported(format!(
                         "an error evaluating the PROPERTY {name}, which TLC words its own way"
                     )));
@@ -965,10 +1017,25 @@ impl<'m, 'p> Search<'m, 'p> {
         m.level.set(0);
         // an error checking an initial state, kept apart from one evaluating Init itself
         let mut checking: Option<(String, Raised)> = None;
+        // past an error checking an initial state whose totals may count every initial
+        // state, Init's states counted so far, which are only counted from there
+        let mut past: Option<u64> = None;
         let res = {
             let this = &mut *self;
-            let (found, level, checking) = (&mut found, &mut level, &mut checking);
+            let (found, level, checking, past) = (&mut found, &mut level, &mut checking, &mut past);
             let mut emit = |t: &[Value], _: &crate::action::Act| -> R<bool> {
+                if let Some(n) = past {
+                    *n += 1;
+                    // a count that would hold tier 0 past its time is not one it knows
+                    let late = this
+                        .limits
+                        .max_elapsed
+                        .is_some_and(|d| this.start.elapsed() > d);
+                    if late {
+                        *past = None;
+                    }
+                    return Ok(!late);
+                }
                 let t: Rc<[Value]> = Rc::from(t);
                 this.stats.generated += 1;
                 *found = match this.initial(t, level) {
@@ -976,11 +1043,22 @@ impl<'m, 'p> Search<'m, 'p> {
                     Err(f) => match Raised::of(&f) {
                         Some(raised) => {
                             *checking = Some((f.to_string(), raised));
-                            return Ok(false);
+                            if raised.counts_past() {
+                                *past = Some(this.stats.generated);
+                                this.m.level.set(0);
+                            }
+                            return Ok(raised.counts_past());
                         }
                         None => return Err(f),
                     },
                 };
+                if let Some(Failure::Invariant(_, _, Breach::Error { raised, .. })) = found
+                    && raised.counts_past()
+                {
+                    *past = Some(this.stats.generated);
+                    this.m.level.set(0);
+                    return Ok(true);
+                }
                 this.m.level.set(0);
                 // the limits hold within Init, which may give more states than they allow
                 if found.is_none() {
@@ -993,10 +1071,20 @@ impl<'m, 'p> Search<'m, 'p> {
         };
         // TLC queues each initial state it keeps as it keeps it, before checking it
         self.stats.queue = level.len() as u64;
+        let res = match past {
+            // past the error TLC reports, one evaluating Init changes only how many initial
+            // states there are, which the interpreter then does not know
+            Some(_) => {
+                self.all_initial = past.filter(|_| res.is_ok());
+                Ok(())
+            }
+            None => res,
+        };
         match res {
             Ok(()) => {}
             Err(f) => match f.fault {
-                Fault::Eval(message) if f.partial.is_some() => {
+                // Init's own error stops TLC's first pass, before a second one could place it
+                Fault::Eval(message) | Fault::Sourced(message) if f.partial.is_some() => {
                     let partial = f.partial.unwrap();
                     let last = (Rc::from(partial.vars), None);
                     let t = self.render_with(&[], Some(&last), Head::InitIncomplete);
@@ -1008,7 +1096,10 @@ impl<'m, 'p> Search<'m, 'p> {
                         Some(t),
                     ));
                 }
-                Fault::Eval(message) | Fault::Module(message) | Fault::Assert(message) => {
+                Fault::Eval(message)
+                | Fault::Sourced(message)
+                | Fault::Module(message)
+                | Fault::Assert(message) => {
                     let at = InitStep::Predicate;
                     return Ok((Verdict::InitError { message, at }, None));
                 }
@@ -1016,7 +1107,7 @@ impl<'m, 'p> Search<'m, 'p> {
             },
         }
         if let Some((message, raised)) = checking {
-            let at = InitStep::State(raised);
+            let at = InitStep::State(raised.totals(self.stats.generated, self.all_initial));
             return Ok((Verdict::InitError { message, at }, None));
         }
         if let Some(f) = found {
@@ -1078,8 +1169,10 @@ impl<'m, 'p> Search<'m, 'p> {
                     let (message, cause) = match (f.fault, &f.partial) {
                         (Fault::Unsupported(w), _) => return Err(Fault::Unsupported(w)),
                         (Fault::MaybeEval(w), _) => return Err(Fault::MaybeEval(w)),
-                        (Fault::Eval(why), Some(_)) => (why, NextCause::Incomplete),
-                        (Fault::Eval(why), None) => (why, NextCause::Eval),
+                        (Fault::Eval(why) | Fault::Sourced(why), Some(_)) => {
+                            (why, NextCause::Incomplete)
+                        }
+                        (Fault::Eval(why) | Fault::Sourced(why), None) => (why, NextCause::Eval),
                         (Fault::Module(why), _) => (why, NextCause::Module),
                         (Fault::Assert(why), _) => (why, NextCause::Assert),
                     };
@@ -1177,7 +1270,7 @@ impl<'m, 'p> Search<'m, 'p> {
             Ok(InModel::Pruned) => false,
             Ok(InModel::NotBoolean(why)) => return broken(why, NextCause::ConstraintNotBoolean),
             Err(Fault::Assert(why)) => return broken(why, NextCause::ConstraintAssert),
-            Err(Fault::Eval(why) | Fault::Module(why)) => {
+            Err(Fault::Eval(why) | Fault::Sourced(why) | Fault::Module(why)) => {
                 return Err(Fault::unsupported(format!(
                     "an error evaluating a CONSTRAINT or ACTION_CONSTRAINT on a successor, \
                      whose exit code TLC takes from the kind of error: {why}"
@@ -1239,8 +1332,8 @@ impl<'m, 'p> Search<'m, 'p> {
                             Verdict::InvariantError {
                                 invariant: name,
                                 message,
-                                initial: path.len() == 1,
-                                raised,
+                                initial: (path.len() == 1)
+                                    .then(|| raised.totals(self.stats.generated, self.all_initial)),
                             },
                             Some(t),
                         )

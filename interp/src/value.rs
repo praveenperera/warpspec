@@ -1775,9 +1775,11 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
         return Ok(());
     }
     *v = materialize(l, budget).map_err(|f| match f {
-        Fault::Eval(why) | Fault::Module(why) | Fault::Assert(why) => Fault::maybe_eval(format!(
+        Fault::Eval(why) | Fault::Sourced(why) | Fault::Module(why) | Fault::Assert(why) => {
+            Fault::maybe_eval(format!(
             "listing a set kept inside a value or state, which TLC lists only when it must: {why}"
-        )),
+            ))
+        }
         u => u,
     })?;
     Ok(())
@@ -1847,9 +1849,11 @@ pub(crate) fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
 /// order written until then: a comparison that fails sorting may be one TLC never makes
 fn unsorted(r: R<()>, what: &str) -> R<()> {
     r.map_err(|f| match f {
-        Fault::Eval(why) | Fault::Module(why) | Fault::Assert(why) => Fault::maybe_eval(format!(
-            "sorting {what}, which TLC sorts only when it must: {why}"
-        )),
+        Fault::Eval(why) | Fault::Sourced(why) | Fault::Module(why) | Fault::Assert(why) => {
+            Fault::maybe_eval(format!(
+                "sorting {what}, which TLC sorts only when it must: {why}"
+            ))
+        }
         u => u,
     })
 }

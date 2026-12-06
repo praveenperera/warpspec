@@ -69,11 +69,11 @@ fn a_cold_check_never_passes_a_spec_whose_evaluation_error_tier0_found() {
     assert_eq!(v["tier0"]["outcome"], "declined", "{v}");
     assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
     // when the compiled tier produces a counterexample trace that disagrees with what tier 0
-    // met, the agreement stop drops the rejected trace and lasso trace too. TLC stops sorting
-    // {x, s} (exit 75), which tier 0 declines and the compiled tier wrongly reports as a
-    // violation; once the compiled tier raises TLC's error, this needs another such spec
-    assert_tlc("SortDisagrees", "interp", &Tlc::Refused);
-    let v = assert_tlc("SortDisagrees", "auto", &Tlc::Stopped("runner"));
+    // met, the agreement stop drops the rejected trace and lasso trace too. Tier 0 sorts
+    // {x, s} for IsFiniteSet and declines on comparing 0 with "a", while the compiled tier
+    // reports the violation TLC reports (exit 12), so a cold check stops on the dispute
+    assert_tlc("FiniteDisagrees", "interp", &Tlc::Refused);
+    let v = assert_tlc("FiniteDisagrees", "auto", &Tlc::Stopped("runner"));
     assert_eq!(v["tier0"]["outcome"], "declined", "{v}");
     assert!(v["violation"].is_null(), "{v}");
     assert!(v["trace"].is_null(), "rejected trace leaked: {v}");

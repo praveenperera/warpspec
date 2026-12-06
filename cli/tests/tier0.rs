@@ -315,6 +315,10 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
         (out.status.code(), json(&out))
     };
     let promote = [("WARPSPEC_TIER0_MAX_STATES", "1")];
+    // a debug build on a slow runner can pass tier 0's default time limit on these small
+    // models, so the checks meant to stay on tier 0 raise it, while the toolchain stays as
+    // strict
+    let stay = [("WARPSPEC_TIER0_MAX_MS", "600000")];
     let countdown = "cli/tests/specs/Countdown.tla";
 
     // the JIT, past tier 0's limit
@@ -333,7 +337,7 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
 
     // a VIEW, cold and past the limit, where the JIT refuses it: TLC's counts either way
     let view = "cli/tests/specs/CountdownView.cfg";
-    for (env, how) in [(&[][..], "checked"), (&promote[..], "fallback")] {
+    for (env, how) in [(&stay[..], "checked"), (&promote[..], "fallback")] {
         let (code, v) = check(
             &["check", countdown, view, "--cpu", "--no-cache", "--json"],
             env,
@@ -369,7 +373,7 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
     // a variable held as handles into the interned arena, which the JIT runs, cold on tier 0
     // and promoted to the JIT: TLC's counts either way
     for (env, how, backend) in [
-        (&[][..], "checked", "interp"),
+        (&stay[..], "checked", "interp"),
         (&promote[..], "promoted", "jit"),
     ] {
         let (code, v) = check(
@@ -1557,11 +1561,11 @@ fn let_assignment_targets_agree_with_tlc_across_cold_promoted_and_warm_paths() {
 
 #[test]
 fn engine_disagreement_clears_the_rejected_compiled_trace_in_json_and_text() {
-    // TLC stops sorting SortDisagrees's {x, s} on the initial state (exit 75), which tier 0
-    // declines, while the compiled pipeline reports a violation of Inv there; cold auto
-    // rejects that compiled verdict and must publish no rejected counterexample in JSON or
-    // text output. Once the compiled tier raises TLC's error, this needs another such spec
-    let spec = "interp/tests/specs/SortDisagrees.tla";
+    // tier 0 sorts FiniteDisagrees's {x, s} for IsFiniteSet and declines on comparing 0 with
+    // "a", which it says TLC raises, while the compiled pipeline reports a violation of Inv
+    // on the initial state; cold auto rejects that compiled verdict rather than pick one and
+    // must publish no rejected counterexample in JSON or text output
+    let spec = "interp/tests/specs/FiniteDisagrees.tla";
     let interp = tier0(&[
         "check",
         spec,
@@ -1623,7 +1627,51 @@ fn engine_disagreement_clears_the_rejected_compiled_trace_in_json_and_text() {
 }
 
 #[test]
-fn an_error_checking_an_initial_state_publishes_no_totals() {
+fn a_warm_check_never_skips_tier0_where_the_tiers_disagreed() {
+    let dir = tempfile::tempdir().expect("a cache directory");
+    let check = |spec: &str, backend: &str| {
+        let spec = format!("interp/tests/specs/{spec}.tla");
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["check", &spec, "--cpu", "--json", "--cpu-backend", backend])
+            .arg("--cache-dir")
+            .arg(dir.path())
+            .env("WARPSPEC_GEN", harness::generator())
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_CACHE_DIR")
+            .current_dir(harness::repo())
+            .output()
+            .expect("run warpspec");
+        (out.status.code(), json(&out))
+    };
+    // TLC sorts {x, s} and stops (exit 75 on the initial state, 76 on the next), which every
+    // check on one cache keeps, cold and warm
+    for (spec, exit) in [("SortFalsePass", 75), ("SortFalsePassLate", 76)] {
+        for round in 0..3 {
+            let (code, v) = check(spec, "auto");
+            assert_eq!(code, Some(exit), "{spec} round {round}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "evaluation",
+                "{spec} round {round}: {v}"
+            );
+        }
+    }
+    // tier 0 and the compiled pipeline disagree on FiniteDisagrees, so the default backend
+    // stops; neither a second check nor the compiled record an explicit backend leaves lets
+    // a warm check pass over tier 0 to the compiled answer
+    let disputed = |at: &str, (code, v): (Option<i32>, Value)| {
+        assert_eq!(code, Some(1), "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "runner", "{at}: {v}");
+        assert_eq!(outcome(&v), "declined", "{at}: {v}");
+    };
+    disputed("cold", check("FiniteDisagrees", "auto"));
+    disputed("again", check("FiniteDisagrees", "auto"));
+    let (code, v) = check("FiniteDisagrees", "jit");
+    assert_eq!(code, Some(12), "jit: {v}");
+    disputed("after jit", check("FiniteDisagrees", "auto"));
+}
+
+#[test]
+fn an_error_checking_an_initial_state_closes_with_tlcs_totals() {
     let s = |name: &str| format!("interp/tests/specs/{name}.tla");
     let check = |name: &str, backend: &str| {
         let spec = s(name);
@@ -1640,23 +1688,54 @@ fn an_error_checking_an_initial_state_publishes_no_totals() {
         .expect("run warpspec");
         (out.status.code(), json(&out))
     };
-    // TLC 2026.11.28 raises these as fingerprint errors and closes with totals from computing
-    // the initial states again (3, 2 and 3 generated, 1 distinct), which no tier reproduces,
-    // so none publishes them; the trace is the initial state TLC names
-    let cases: &[(&str, Option<serde_json::Value>)] = &[
-        ("ListedKindInt", Some(serde_json::json!([{ "x": 1 }]))),
-        ("ListedKindBool", Some(serde_json::json!([{ "x": false }]))),
-        ("InitConstraintListed", None),
+    let totals = |v: &Value| {
+        let b = &v["stopped_bfs"];
+        let n = |k: &str| b[k].as_u64();
+        (n("generated"), n("distinct"), n("queue"), n("depth"))
+    };
+    // (module, exit, generated, distinct, queued, depth, the trace where TLC names a state),
+    // TLC 2026.11.28. TLC computes the initial states again after the error: membership in a
+    // set written in place fails there as a fingerprint error, which TLC counts past, every
+    // initial state (ListedKind*, InitConstraintListed); another error stops that second pass
+    // where it is raised (StateConstraintInt, CardWrap)
+    type Case = (&'static str, i32, (u64, u64, u64, u64), Option<Value>);
+    let cases: &[Case] = &[
+        (
+            "ListedKindInt",
+            75,
+            (3, 1, 1, 1),
+            Some(serde_json::json!([{ "x": 1 }])),
+        ),
+        (
+            "ListedKindBool",
+            75,
+            (2, 1, 1, 1),
+            Some(serde_json::json!([{ "x": false }])),
+        ),
+        ("InitConstraintListed", 75, (3, 1, 1, 1), None),
+        ("StateConstraintInt", 75, (1, 0, 0, 1), None),
+        ("CardWrap", 75, (1, 1, 1, 1), None),
+        // an error evaluating Init itself stops TLC with its totals so far
+        ("InitPredicateListed", 75, (1, 1, 1, 1), None),
     ];
-    for (name, trace) in cases {
+    for (name, exit, (generated, distinct, queue, depth), trace) in cases {
         for backend in ["interp", "auto"] {
             let (code, v) = check(name, backend);
             let at = format!("{name} under {backend}: {v}");
-            assert_eq!(code, Some(75), "{at}");
-            assert!(v["stopped_bfs"].is_null(), "{at}");
+            assert_eq!(code, Some(*exit), "{at}");
+            assert_eq!(
+                totals(&v),
+                (
+                    Some(*generated),
+                    Some(*distinct),
+                    Some(*queue),
+                    Some(*depth)
+                ),
+                "{at}"
+            );
             assert!(v["compiled_bfs"].is_null(), "{at}");
             if let (Some(want), "interp") = (trace, backend) {
-                let got: Vec<&serde_json::Value> = v["trace"]
+                let got: Vec<&Value> = v["trace"]
                     .as_array()
                     .expect("a trace")
                     .iter()
@@ -1666,17 +1745,10 @@ fn an_error_checking_an_initial_state_publishes_no_totals() {
             }
         }
     }
-    // an error evaluating Init itself stops TLC with its totals so far: 1 generated and 1
-    // distinct, left on the queue at depth 1
-    let (code, v) = check("InitPredicateListed", "interp");
-    assert_eq!(code, Some(75), "{v}");
-    let b = &v["stopped_bfs"];
-    let n = |k: &str| b[k].as_u64();
-    assert_eq!(
-        (n("generated"), n("distinct"), n("queue"), n("depth")),
-        (Some(1), Some(1), Some(1), Some(1)),
-        "{v}"
-    );
+    // an initial state Init leaves a variable unassigned in stops TLC with no totals (exit 255)
+    let (code, v) = check("InitUnassigned", "interp");
+    assert_eq!(code, Some(255), "{v}");
+    assert!(v["stopped_bfs"].is_null(), "{v}");
 }
 
 #[test]

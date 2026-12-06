@@ -65,6 +65,12 @@ mod cfg_reading;
 #[path = "soundness_audit/tier0_values.rs"]
 mod tier0_values;
 
+#[path = "soundness_audit/sorted_domains.rs"]
+mod sorted_domains;
+
+#[path = "soundness_audit/argument_order.rs"]
+mod argument_order;
+
 #[path = "soundness_audit/strict_text.rs"]
 mod strict_text;
 

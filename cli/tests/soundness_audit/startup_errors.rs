@@ -64,3 +64,35 @@ fn constant_constraints_match_tlc_on_every_run() {
     );
     assert_promoted("ActionConstraintInt", &act_int);
 }
+
+#[test]
+fn the_spec_is_read_before_a_cfg_valued_or_undefined_property() {
+    // TLC reads the SPECIFICATION's constant conjuncts before the PROPERTY's value, and
+    // before it looks a PROPERTY up
+    let want = Tlc::Config("The spec is trivially false because FALSE is false.");
+    for module in ["StartupCfgOrder", "StartupCfgUndefined"] {
+        assert_every_run(
+            module,
+            &[],
+            &Expect {
+                tier0: want,
+                compiled: Tlc::Refused,
+                compact: Tlc::Refused,
+            },
+        );
+        assert_promoted(module, &want);
+    }
+}
+
+#[test]
+fn a_constant_definition_prints_through_the_operators_it_calls() {
+    // `First == Echo("first")` prints through `Echo(s) == PrintT(s)`: TLC evaluates the
+    // constant definitions in order before the search, whether Init uses them or not
+    let prints = json!(["\"first\"", "\"second\""]);
+    for module in ["IndirectPrint", "IndirectPrintReached"] {
+        for backend in ["interp", "auto", "jit", "rustc"] {
+            let v = assert_tlc(module, backend, &Tlc::Passed((1, 2, 1)));
+            assert_eq!(v["prints"], prints, "{module} under {backend}: {v}");
+        }
+    }
+}

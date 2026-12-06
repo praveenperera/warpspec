@@ -1398,14 +1398,13 @@ fn check_identity(modules: &[Module], identity: &[(String, String)]) -> Result<(
 }
 
 /// Checks that the spec defines every operator the cfg names, as TLC does while it reads the
-/// cfg, before it evaluates any ASSUME
+/// cfg, before it evaluates any ASSUME; a PROPERTY is checked in its turn (`Properties`)
 fn check_cfg_names(g: &Gen, cfg: &cfg::Base, hidden: &HashSet<String>) -> Result<()> {
     let mut named: Vec<(&str, &String)> = Vec::new();
     for (what, ns) in [
         ("SPECIFICATION", cfg.spec.as_slice()),
         ("INIT", cfg.init.as_slice()),
         ("NEXT", cfg.next.as_slice()),
-        ("PROPERTY", &cfg.properties[..]),
         ("INVARIANT", &cfg.invariants[..]),
         ("CONSTRAINT", &cfg.constraints[..]),
         ("ACTION_CONSTRAINT", &cfg.action_constraints[..]),
@@ -1546,7 +1545,12 @@ fn check_constant_checks(
 /// the generator cannot evaluate, such as one calling an operator TLC implements in Java that
 /// the generator does not reproduce, refuses the model as unsupported, since a search that ran
 /// without it could pass where TLC fails
-fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module], cfg: &cfg::Base) -> Result<()> {
+fn check_assumes<'a>(
+    g: &Gen<'a>,
+    modules: &'a [Module],
+    cfg: &cfg::Base,
+    spec_and_properties: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     // TLC computes its constant definitions before the ASSUMEs, so what they print, draw
     // and write comes first; one it cannot compute is computed at its use instead
     g.builtins.set_startup(true);
@@ -1554,7 +1558,7 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module], cfg: &cfg::Base) -> Res
         let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
     }
     g.builtins.set_startup(false);
-    check_constant_cfg(g, cfg)?;
+    check_constant_cfg(g, cfg, spec_and_properties)?;
     for m in modules {
         for a in &m.assumes {
             let at = format!("{} of module {}", a.range, m.name);
@@ -2561,6 +2565,8 @@ struct Front {
     order: stage::TlcOrder,
     /// The constant function each cfg table `F(a, b) = v` became, by its constant's name
     tables: Vec<(String, CV)>,
+    /// The PROPERTY entries, whose refusals wait for the SPECIFICATION's
+    properties: Properties,
 }
 
 /// Loads and checks `args.spec` and reads `args.cfg`, refusing what the generator does not
@@ -2652,6 +2658,12 @@ fn front(args: &Args) -> Result<Front> {
     // then checked per state/step like a definition; a value for a name the spec neither
     // declares nor defines leaves the name undefined
     let has_init = cfg.spec.is_some() || cfg.init.is_some();
+    // TLC reads a PROPERTY's value only after the SPECIFICATION's constant conjuncts, so its
+    // refusal waits for them (`Properties::check`)
+    let mut properties = Properties {
+        order: cfg.properties.clone(),
+        valued: HashMap::new(),
+    };
     for (what, names, active) in [
         ("invariant", &mut cfg.invariants, true),
         ("property", &mut cfg.properties, true),
@@ -2661,6 +2673,7 @@ fn front(args: &Args) -> Result<Front> {
         if !active {
             continue;
         }
+        let deferred = what == "property";
         let mut refused = None;
         names.retain(|n| {
             let declared = modules
@@ -2672,6 +2685,12 @@ fn front(args: &Args) -> Result<Front> {
             }
             match cfg.constants.iter().find(|(c, _)| c == n) {
                 Some((_, cfg::Value::Bool(true))) => false,
+                Some((_, v)) if deferred => {
+                    properties
+                        .valued
+                        .insert(n.clone(), format!("The {what} of {n} is equal to {v}"));
+                    false
+                }
                 Some((_, v)) => {
                     refused.get_or_insert_with(|| format!("The {what} of {n} is equal to {v}"));
                     true
@@ -2729,7 +2748,36 @@ fn front(args: &Args) -> Result<Front> {
         view_written,
         order,
         tables,
+        properties,
     })
+}
+
+/// The cfg's PROPERTY entries as TLC reads them, after the INVARIANTs and the
+/// SPECIFICATION's constant conjuncts: in the cfg's order, a value the cfg gives one that is
+/// not TRUE, or a name the spec does not define, stops the check
+struct Properties {
+    /// Every PROPERTY the cfg names, in its order
+    order: Vec<String>,
+    /// TLC's refusal of each PROPERTY the cfg gives a value other than TRUE, by name; these
+    /// are gone from the cfg's properties
+    valued: HashMap<String, String>,
+}
+
+impl Properties {
+    /// TLC's refusal of the first PROPERTY it cannot check, if any
+    fn check(&self, g: &Gen, hidden: &HashSet<String>) -> Result<()> {
+        for n in &self.order {
+            if let Some(m) = self.valued.get(n) {
+                return Err(config_error(m.clone()));
+            }
+            if hidden.contains(n.as_str()) || g.cfg_def(n).is_none() {
+                return Err(config_error(format!(
+                    "the PROPERTY {n} named in the cfg is not defined in the spec"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What the Java operators read from the command line: the seed, the I/O directory, the
@@ -2940,6 +2988,7 @@ fn compile_staged(
         view_written,
         order,
         tables,
+        properties,
     } = front(args)?;
     let named = checked_names(&cfg);
     let cfg_hidden = std::mem::take(&mut uses.cfg_hidden);
@@ -2994,11 +3043,15 @@ fn compile_staged(
         .collect();
     // what the constants print and write from here on stands should the round fail
     let io = const_eval::KeepIo::new(&g.builtins);
-    check_assumes(&g, &modules, &cfg)?;
+    // TLC reads the SPECIFICATION's constant conjuncts, then the PROPERTYs, between the
+    // INVARIANTs' values and the initial predicate
+    check_assumes(&g, &modules, &cfg, || {
+        if let Some(s) = &cfg.spec {
+            refuse_spec_constants(&g, &levels, &root_constants, s)?;
+        }
+        properties.check(&g, &cfg_hidden)
+    })?;
     check_substitutes(&g, &cfg.substitutions, &root_constants)?;
-    if let Some(s) = &cfg.spec {
-        refuse_spec_constants(&g, &levels, &root_constants, s)?;
-    }
     check_constant_checks(&g, &cfg, &levels, &root_constants)?;
     // TLC's registers keep what the ASSUMEs set, so Init and the search start from them
     for (i, v) in g.builtins.int_registers() {
@@ -6282,8 +6335,14 @@ fn check_substitutes(g: &Gen, subs: &[(String, String)], constants: &HashSet<&st
 
 /// TLC's refusals of a constant INIT, NEXT or FALSE INVARIANT (and, when no SPECIFICATION can
 /// fail before them, FALSE CONSTRAINT or ACTION_CONSTRAINT), which it makes as it reads the
-/// cfg, after the constant definitions and before the ASSUMEs
-fn check_constant_cfg(g: &Gen, cfg: &cfg::Base) -> Result<()> {
+/// cfg, after the constant definitions and before the ASSUMEs, with `spec_and_properties`
+/// checking the SPECIFICATION's constant conjuncts and the PROPERTYs in their turn, after the
+/// INVARIANTs
+fn check_constant_cfg(
+    g: &Gen,
+    cfg: &cfg::Base,
+    spec_and_properties: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let constant = |n: &str| !above_constant(g, &Ast::Ident(n.to_string()), &mut HashSet::new());
     let check_false = |what: &str, names: &[String]| -> Result<()> {
         for n in names {
@@ -6306,6 +6365,7 @@ fn check_constant_cfg(g: &Gen, cfg: &cfg::Base) -> Result<()> {
         Ok(())
     };
     check_false("invariant", &cfg.invariants)?;
+    spec_and_properties()?;
     // without variables both always are, which TLC refuses all the same
     if cfg.spec.is_none() {
         for (what, n) in [

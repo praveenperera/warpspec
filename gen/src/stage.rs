@@ -3015,6 +3015,27 @@ impl<'a> Gen<'a> {
         })
     }
 
+    /// `a <=> b`, which TLC evaluates on both sides before it stops where either is no
+    /// Boolean
+    fn equiv(&self, cx: &mut Cx, a: V, b: V) -> R<V> {
+        let (a, b) = (self.unh_bool(cx, a), self.unh_bool(cx, b));
+        let boolean = |v: &V| matches!(v, V::C(CV::Bool(_)) | V::B(_));
+        if boolean(&a) && boolean(&b) {
+            return self.eq(cx, &a, &b);
+        }
+        // a side of another class is TLC's error wherever this is evaluated
+        let other = |v: &V| map::v_class(v).is_some_and(|c| c != map::Class::Bool);
+        if other(&a) || other(&b) {
+            return Err(crate::cv::eval_error(
+                "Attempted to evaluate an expression of form P <=> Q when P or Q was not a boolean."
+                    .to_string(),
+            ));
+        }
+        Err(format!(
+            "<=> of values that may or may not be Booleans: {a:?} and {b:?}"
+        ))
+    }
+
     pub fn not(&self, cx: &mut Cx, a: V) -> R<V> {
         let a = self.unh_bool(cx, a);
         Ok(match a {
@@ -11262,6 +11283,8 @@ impl<'a> Gen<'a> {
                 let u = self.elems_univ(&[s]).ok_or_else(|| {
                     format!("cannot range over {s:?}: its elements have no known range")
                 })?;
+                // TLC sorts a set literal before it ranges over it
+                self.elems_norm(cx, xs)?;
                 let mut out = Vec::new();
                 for e in &u.list {
                     let mut g = V::C(CV::Bool(false));
@@ -14800,7 +14823,7 @@ impl<'a> Gen<'a> {
                 let e = self.tlc_eq(cx, &x, &y)?;
                 self.not(cx, e)
             }
-            "<=>" | "\\equiv" => self.eq(cx, &x, &y),
+            "<=>" | "\\equiv" => self.equiv(cx, x, y),
             "\\in" => self.mem(cx, &x, &y),
             "\\notin" => {
                 let m = self.mem(cx, &x, &y)?;
