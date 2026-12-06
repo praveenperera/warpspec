@@ -338,26 +338,29 @@ impl<P: Spec> Search<P> {
         self.tot.gen_all += P::meta().init_generated;
         crate::rt::set_thread_level(Some(0));
         let mut roots = Vec::new();
-        for s in P::init() {
-            self.tot.gen_in += 1;
-            let fp = P::fingerprint(s);
-            if self.discover(fp, 0).1 {
-                let code = P::invariants_hold(s);
-                if code != 0 {
-                    return Err(Failure::Invariant { code, states: vec![*s], beside: false });
+        for (_, item) in crate::init_order::items::<P>() {
+            match item {
+                crate::init_order::Item::Kept(i) => {
+                    let s = &P::init()[i];
+                    self.tot.gen_in += 1;
+                    let fp = P::fingerprint(s);
+                    if self.discover(fp, 0).1 {
+                        let code = P::invariants_hold(s);
+                        if code != 0 {
+                            return Err(Failure::Invariant { code, states: vec![*s], beside: false });
+                        }
+                        roots.push((*s, fp));
+                    }
                 }
-
-                roots.push((*s, fp));
+                crate::init_order::Item::Pruned(j) => {
+                    if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(P::meta().init_pruned[j]) {
+                        return Err(Failure::PrunedInit(c, j));
+                    }
+                }
             }
         }
 
-        // Init's states the CONSTRAINT prunes are checked too, as TLC checks them
-        for (j, &code) in P::meta().init_pruned.iter().enumerate() {
-            if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(code) {
-                return Err(Failure::PrunedInit(c, j));
-            }
-        }
-
+        self.tot.init = roots.len() as u64;
         if roots.is_empty() {
             return Ok((true, 0));
         }
@@ -457,7 +460,7 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
     // an overflow beside the failed invariant is named, as the breadth-first search names one
     // in its level, so `warpspec check` settles it with a wider layout
     let other = if beside { crate::ERR_ENCODING } else { 0 };
-    let mut stop = Stopped { cause, other, trace: None, fault, summary: Some(counted), initial };
+    let mut stop = Stopped { cause, other, trace: None, fault, summary: Some(counted), initial, init_item: None, cutoff: None };
     if trace {
         let path = match end {
             End::Kept => trace::path_through::<P>(target, states, None),

@@ -26,7 +26,9 @@ use crate::{Model, ModelMeta, Stop};
 #[allow(dead_code)]
 mod tier;
 
-use tier::{Config, Counts, Engine, Expanded, Faults, Misses, Shape, decode};
+use tier::{
+    Config, Counts, Engine, Expanded, Faults, Misses, Overflowed, SeedChecks, Shape, decode,
+};
 
 /// The device side of the tier: the hot tier (the compact set), the level table, and the
 /// chunk, candidate and miss buffers
@@ -52,6 +54,8 @@ struct Cuda<'a> {
     cands: u64,
     /// Level-table keys added since it was last cleared
     fill: u64,
+    /// Current level depth (0 for Init)
+    depth: u64,
     threads: usize,
     progress: Option<crate::search::Progress>,
 }
@@ -98,7 +102,7 @@ impl Cuda<'_> {
     /// buffer
     fn check(&self, err: u64) -> Result<()> {
         if err != 0 {
-            bail!("{}", self.meta.stop_message(&Stop { err, inv: 0 }));
+            bail!("{}", self.meta.stop_message(&Stop::new(err, 0)));
         }
         Ok(())
     }
@@ -157,9 +161,14 @@ impl Engine for Cuda<'_> {
                 // kept go to the tier as misses, whose failed invariants outrank the overflow
                 self.misses(n_cand.min(self.cands), out)?;
             }
-            return Ok(Expanded::Overflow(Faults {
-                err: st[3] & (ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT),
-                inv: inv_code(st[4]),
+            // the kernels keep no order among a state's successors, so every error is one
+            // found before the overflow
+            return Ok(Expanded::Overflow(Overflowed {
+                before: Faults {
+                    err: st[3] & (ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT),
+                    inv: inv_code(st[4]),
+                },
+                after: Faults::default(),
             }));
         }
 
@@ -173,6 +182,7 @@ impl Engine for Cuda<'_> {
                 inv: inv_code(st[4]),
             },
             reached: Faults::default(),
+            late: Faults::default(),
         };
         self.misses(n_cand, out)?;
 
@@ -201,6 +211,10 @@ impl Engine for Cuda<'_> {
 
     fn checks_new(&self) -> bool {
         true
+    }
+
+    fn begin_level(&mut self, depth: u64) {
+        self.depth = depth;
     }
 
     fn end_level(&mut self) -> Result<()> {
@@ -283,6 +297,7 @@ pub(crate) fn run(
         frontier,
         cands,
         fill: 0,
+        depth: 0,
         threads,
         progress: opts.progress,
     };
@@ -306,7 +321,7 @@ pub(crate) fn run(
         if err == 0 {
             return Ok(());
         }
-        let s = Stop { err, inv };
+        let s = Stop::new(err, inv);
         let msg = m.stop_message(&s);
         stop.set(Some(s));
         bail!("{msg}")
@@ -318,6 +333,8 @@ pub(crate) fn run(
         check: &check,
         table_full: ERR_TABLE_FULL,
         orbits: m.symmetry,
+        // the kernels check Init's states as they seed them
+        seed_checks: SeedChecks::Check,
         // what Init's pruned states fail, which no kernel sees, folded into the seed level so
         // they count even when the CONSTRAINT keeps no initial state
         init_faults: {
@@ -340,6 +357,7 @@ pub(crate) fn run(
     match searched {
         Ok((t, spill, _)) => {
             let tot = Totals {
+                init: t.init,
                 gen_all: t.gen_all,
                 gen_in: t.gen_in,
                 distinct: t.distinct,
@@ -351,6 +369,11 @@ pub(crate) fn run(
         }
         Err(e) => match stop.take() {
             Some(s) => {
+                let s = if eng.depth == 0 {
+                    crate::search::resolve_init_stop(&gpu, m, s)?
+                } else {
+                    s
+                };
                 let extra = json!({"level_slots": slots, "candidates": cands, "compact": compact});
                 Ok(finish(
                     Totals::default(),

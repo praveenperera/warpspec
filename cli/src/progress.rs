@@ -40,6 +40,8 @@ pub enum Snapshot {
         queue: u64,
         #[serde(default)]
         init: Option<u64>,
+        #[serde(default)]
+        init_generated: Option<u64>,
     },
     /// A depth-first search iterating to behaviors of `depth` states, from `init` distinct
     /// initial states
@@ -110,6 +112,8 @@ struct Meter {
     latest: Option<Snapshot>,
     /// Distinct initial states, once a breadth-first search started level 1
     init: Option<u64>,
+    /// Generated initial states, once a breadth-first search started level 1
+    init_generated: Option<u64>,
     /// Since when the search has stood still while its counterexample is built, so no report
     /// shows `latest` as if it still ran
     paused: Option<Instant>,
@@ -121,6 +125,7 @@ static METER: Mutex<Meter> = Mutex::new(Meter {
     started: None,
     latest: None,
     init: None,
+    init_generated: None,
     paused: None,
 });
 
@@ -149,6 +154,7 @@ pub fn search_starts(draft: &Draft) {
         m.started = Some(Instant::now());
         m.latest = None;
         m.init = None;
+        m.init_generated = None;
         m.paused = None;
     }
 }
@@ -185,16 +191,20 @@ fn record(mut s: Snapshot) {
     m.started.get_or_insert_with(Instant::now);
     if let Snapshot::Bfs {
         depth,
+        generated,
         distinct,
         init,
+        init_generated,
         ..
     } = &mut s
     {
-        // as level 1 starts, every distinct state is an initial one
+        // as level 1 starts, every distinct and generated state is from Init
         if *depth == 1 {
             m.init = Some(*distinct);
+            m.init_generated = Some(*generated);
         }
         *init = init.or(m.init);
+        *init_generated = init_generated.or(m.init_generated);
     }
     m.latest = Some(s);
 }
@@ -206,6 +216,7 @@ fn record_bfs(depth: u64, generated: u64, distinct: u64, queue: u64) {
         distinct,
         queue,
         init: None,
+        init_generated: None,
     });
 }
 
@@ -219,12 +230,14 @@ pub fn last_level() -> Option<StoppedBfs> {
             distinct,
             queue,
             init,
+            init_generated,
         }) => Some(StoppedBfs {
             depth,
             generated,
             distinct,
             queue,
             init,
+            init_generated,
         }),
         _ => None,
     }
@@ -250,12 +263,14 @@ pub fn from_drivers(e: tla_gpu_host::progress::Event) {
             distinct,
             queue,
             init,
+            init_generated,
         } => Snapshot::Bfs {
             depth,
             generated,
             distinct,
             queue,
             init,
+            init_generated,
         },
         Host::Dfid {
             depth,
@@ -599,7 +614,8 @@ mod tests {
                 generated: 10,
                 distinct: 7,
                 queue: 2,
-                init: None
+                init: None,
+                init_generated: None,
             }
         );
         let s: Snapshot =
@@ -655,6 +671,7 @@ mod tests {
                 distinct: 1234,
                 queue: 56,
                 init: Some(1),
+                init_generated: None,
             },
             &tick,
         );

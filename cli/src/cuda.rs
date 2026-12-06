@@ -687,6 +687,7 @@ fn search(
             seconds: 0.0,
             stopped: None,
             stop: None,
+            stopped_bfs: None,
         },
     };
     report.timings.run_s = ran.seconds;
@@ -696,6 +697,7 @@ fn search(
     }
     report.runner_log = parsed.log;
     report.runner = parsed.raw.or(ran.stopped);
+    report.stopped_bfs = parsed.stopped_bfs.or(ran.stopped_bfs);
     let violation = matches!(
         parsed.verdict,
         Verdict::Violated { .. }
@@ -705,7 +707,9 @@ fn search(
             | Verdict::Error(
                 EvalError::Invariant(_)
                     | EvalError::InitInvariant(_)
-                    | EvalError::EncodingOverflow(_)
+                    | EvalError::SimInitInvariant(_)
+                    | EvalError::InitAtom(_)
+                    | EvalError::EncodingOverflow(_),
             )
     );
     // a verdict the CPU runner does not settle takes the overflow beside the invariant its
@@ -957,6 +961,8 @@ pub struct Ran {
     pub stopped: Option<Value>,
     /// Why the kernels stopped the search, when they did
     pub stop: Option<warpspec_cuda::Stop>,
+    /// TLC's counts when an error stopped the search inside Init
+    pub stopped_bfs: Option<crate::outcome::StoppedBfs>,
 }
 
 impl Ran {
@@ -979,6 +985,7 @@ impl Ran {
                 stderr: format!("Error: {}", meta.stop_message(&stop)),
                 seconds,
                 stopped: Some(json!({ "extra": extra })),
+                stopped_bfs: crate::outcome::StoppedBfs::of_stop(meta, &stop),
                 stop: Some(stop),
             };
         }
@@ -986,7 +993,8 @@ impl Ran {
         let secs = s.seconds.max(1e-9);
         let summary = json!({
             "spec": meta.name, "mode": "gpu", "generated_model": true,
-            "state_bytes": meta.words * 8, "init": meta.init_states(), "distinct": t.distinct,
+            "state_bytes": meta.words * 8, "init": t.init,
+            "init_generated": meta.init_generated, "distinct": t.distinct,
             "generated_all": t.gen_all, "generated_in_model": t.gen_in,
             "depth": t.depth, "widest_level": t.widest, "seconds": s.seconds,
             "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
@@ -999,6 +1007,7 @@ impl Ran {
             seconds,
             stopped: None,
             stop: None,
+            stopped_bfs: None,
         }
     }
 }
@@ -1056,10 +1065,7 @@ mod tests {
             extra: json!({ "slots": 1u64 << 24, "frontier": 1u64 << 20, "table_grows": grows }),
         };
         let o = options(&check(&[]), &meta(true)).expect("options");
-        let full = warpspec_cuda::Stop {
-            err: warpspec_cuda::search::ERR_TABLE_FULL,
-            inv: 0,
-        };
+        let full = warpspec_cuda::Stop::new(warpspec_cuda::search::ERR_TABLE_FULL, 0);
         let ran = Ran::of(&meta(true), "sm_90", &o, searched(Some(full)));
         assert!(!ran.success);
         assert!(ran.stderr.contains("table"), "{}", ran.stderr);
@@ -1072,6 +1078,125 @@ mod tests {
         assert!(ran.success && ran.stopped.is_none());
         let summary: Value = serde_json::from_str(&ran.stdout).expect("a JSON summary");
         assert_eq!(summary["extra"]["table_grows"], grows);
+    }
+
+    /// An error in an initial predicate the CUDA liveness pass reports keeps Init's phase, so
+    /// the CPU runner, rerun for its trace, finds the same failure (exit 75) rather than the
+    /// check stopping on a disagreement between the two
+    #[test]
+    fn an_initial_predicate_error_agrees_with_the_cpu_rerun() {
+        use warpspec_lir::meta::{AtomError, AtomPhase, InitCutoff};
+        let cpu = parse_runner(
+            false,
+            "",
+            "Error: checker error: error evaluating liveness atom P: initial predicate on an initial state\n",
+        )
+        .verdict;
+        let gpu = |phase| {
+            let e = AtomError {
+                atom: "P: initial predicate".into(),
+                phase,
+            };
+            parse_runner(
+                false,
+                "",
+                &format!("Error: {}", crate::outcome::liveness_atom_error(&e)),
+            )
+            .verdict
+        };
+        assert_eq!(cpu.exit_code(), 75);
+        assert!(same_failure(
+            &gpu(AtomPhase::Init(InitCutoff {
+                generated: 2,
+                distinct: 2,
+            })),
+            &cpu
+        ));
+        assert!(!same_failure(&gpu(AtomPhase::Search), &cpu));
+    }
+
+    /// An invariant evaluation error on an initial state keeps Init's phase and cutoff through
+    /// `Ran::of`, so the CLI parses it as `InitInvariant` (exit 75) with TLC's Init totals
+    #[test]
+    fn an_initial_invariant_eval_error_keeps_phase_and_cutoff() {
+        use warpspec_lir::meta::InitCutoff;
+        let m = ModelMeta::parse(json!({
+            "name": "M", "words": 1, "init": [0, 1, 2], "init_generated": 3,
+            "check_deadlock": false, "invariant_names": ["A"],
+            "inv_eval_error": 1u32 << 30, "inv_overflow": 1u32 << 29, "liveness": null,
+            "symmetry": false,
+        }))
+        .expect("metadata");
+        let o = options(&check(&[]), &m).expect("options");
+        let stop = warpspec_cuda::Stop::in_init(
+            warpspec_cuda::search::ERR_INVARIANT,
+            1 | (1 << 30),
+            InitCutoff {
+                generated: 2,
+                distinct: 2,
+            },
+        );
+        let searched = Searched {
+            totals: Default::default(),
+            stop: Some(stop),
+            device: "GPU".into(),
+            setup_s: 0.1,
+            seconds: 0.2,
+            extra: json!({}),
+        };
+        let ran = Ran::of(&m, "sm_90", &o, searched);
+        let parsed = parse_runner(ran.success, &ran.stdout, &ran.stderr);
+        assert_eq!(parsed.verdict.exit_code(), 75, "{}", ran.stderr);
+        assert!(
+            matches!(&parsed.verdict, Verdict::Error(EvalError::InitInvariant(n)) if n == "A"),
+            "{:?}",
+            parsed.verdict
+        );
+        assert_eq!(
+            ran.stopped_bfs,
+            Some(crate::outcome::StoppedBfs {
+                depth: 1,
+                generated: 2,
+                distinct: 2,
+                queue: 2,
+                init: None,
+                init_generated: None,
+            })
+        );
+    }
+
+    /// A false invariant on an initial state keeps Init's phase, which picks its one-state
+    /// trace, but no Init totals: TLC prints none after it (`BadInit`, exit 12), as the CPU
+    /// search reports none
+    #[test]
+    fn a_false_initial_invariant_reports_no_init_totals() {
+        use warpspec_lir::meta::InitCutoff;
+        let m = ModelMeta::parse(json!({
+            "name": "M", "words": 1, "init": [0, 1, 2], "init_generated": 3,
+            "check_deadlock": false, "invariant_names": ["A"],
+            "inv_eval_error": 1u32 << 30, "inv_overflow": 1u32 << 29, "liveness": null,
+            "symmetry": false,
+        }))
+        .expect("metadata");
+        let o = options(&check(&[]), &m).expect("options");
+        let cutoff = InitCutoff {
+            generated: 2,
+            distinct: 2,
+        };
+        let stop = warpspec_cuda::Stop::in_init(warpspec_cuda::search::ERR_INVARIANT, 1, cutoff);
+        let searched = Searched {
+            totals: Default::default(),
+            stop: Some(stop),
+            device: "GPU".into(),
+            setup_s: 0.1,
+            seconds: 0.2,
+            extra: json!({}),
+        };
+        let ran = Ran::of(&m, "sm_90", &o, searched);
+        let parsed = parse_runner(ran.success, &ran.stdout, &ran.stderr);
+        assert_eq!(parsed.verdict.exit_code(), 12, "{}", ran.stderr);
+        assert_eq!(ran.stopped_bfs, None);
+        assert_eq!(ran.stop.and_then(|s| s.init), Some(cutoff));
     }
 
     /// `--no-deadlock` reaches the GPU kernels as their runtime flag, the cfg's

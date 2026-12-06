@@ -257,9 +257,15 @@ impl Inputs {
 }
 
 /// An invariant whose evaluation fails on an initial state is TLC's error computing the
-/// initial states (exit 75). The CPU and CUDA runners say so themselves; for a runner that
-/// does not, such as Metal's, a one-state trace to the failure shows it
+/// initial states (exit 75 in search, exit 255 in simulation). The CPU and CUDA runners say
+/// so themselves; for a runner that does not, such as Metal's, a one-state trace to the
+/// failure shows it
 fn initial_invariant_error(draft: &mut Draft, verdict: &mut Verdict) {
+    let sim = draft.mode == Mode::Simulate;
+    if sim && let Verdict::Error(EvalError::InitInvariant(n)) = &*verdict {
+        *verdict = Verdict::Error(EvalError::SimInitInvariant(n.clone()));
+        return;
+    }
     let Verdict::Error(EvalError::Invariant(n)) = &*verdict else {
         return;
     };
@@ -269,7 +275,11 @@ fn initial_invariant_error(draft: &mut Draft, verdict: &mut Verdict) {
         .and_then(serde_json::Value::as_array)
         .is_some_and(|steps| steps.len() == 1)
     {
-        *verdict = Verdict::Error(EvalError::InitInvariant(n.clone()));
+        *verdict = Verdict::Error(if sim {
+            EvalError::SimInitInvariant(n.clone())
+        } else {
+            EvalError::InitInvariant(n.clone())
+        });
         if let Some(t) = &mut draft.trace_text {
             let rest = t.split_once('\n').map(|(_, r)| r).unwrap_or_default();
             *t = format!("{}\n{rest}", crate::report::describe(verdict));
@@ -292,6 +302,11 @@ pub fn run(mut opts: CheckOptions) -> Report {
     let postconditions = cfg
         .as_deref()
         .is_some_and(|c| !crate::postcondition::configured(c).is_empty());
+    // TLC's simulator checks each state Init emits and picks a behavior's first state among
+    // them, repeats included, where its search keeps one state of each fingerprint
+    if opts.simulate.is_some() {
+        opts.generator.init = crate::generator::InitStates::Emitted;
+    }
     let hide_trace = opts.no_trace;
     if opts.no_trace
         && (opts.generator.ints == Ints::Tlc || (postconditions && !opts.continue_search))

@@ -36,9 +36,9 @@ pub fn apply(run: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) -> Resu
         ) => Site::Next {
             action: action.clone(),
         },
-        Verdict::Error(EvalError::Invariant(n) | EvalError::InitInvariant(n)) => {
-            Site::Invariant(n.clone())
-        }
+        Verdict::Error(
+            EvalError::Invariant(n) | EvalError::InitInvariant(n) | EvalError::SimInitInvariant(n),
+        ) => Site::Invariant(n.clone()),
         _ => return Ok(()),
     };
     let Some(steps) = draft.trace.as_ref().and_then(Value::as_array) else {

@@ -405,21 +405,60 @@ fn an_error_in_a_temporal_property_stops_the_run_before_an_unknown_initial_prope
     assert_eq!(v["violation"]["kind"], "property evaluation error");
     assert_eq!(v["violation"]["line"], 1);
     assert_eq!(v["unchecked_properties"], serde_json::json!(["Eventually"]));
-    // MustBeOne fails on x = 0, so the run must not conform, whatever stopped it
+    // MustBeOne is false on x = 0, which TLC finds before it evaluates Eventually's atom, so
+    // the false initial predicate stops the run, not the later error
     let zero = log(dir.path(), "zero.jsonl", &[r#"{"x": 0}"#]);
     let (code, v) = conform_json(INIT_ERROR, &zero, &[]);
     assert_eq!(code, Some(22), "{v}");
-    assert_eq!(v["violation"]["kind"], "property evaluation error");
-    assert!(
-        v["violation"]["name"]
-            .as_str()
-            .is_some_and(|n| n.contains("temporal property")),
-        "{v}"
-    );
+    assert_eq!(v["violation"]["kind"], "initial-state property", "{v}");
+    assert_eq!(v["violation"]["name"], "MustBeOne", "{v}");
+    assert_eq!(v["violation"]["line"], 1, "{v}");
     // --no-invariants checks no property, so neither error nor MustBeOne stops it
     let (code, v) = conform_json(INIT_ERROR, &zero, &["--no-invariants"]);
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(v["checked"]["properties"], serde_json::json!([]));
+}
+
+/// `P`'s initial predicate `x = 1` is false on `x = 0`, and its temporal atom divides by
+/// zero there. TLC (2026.12.01, `-workers 1`) reports P violated by the initial state `x = 0`
+/// (exit 13), so conform names the false initial predicate, not the later error
+#[test]
+fn a_false_initial_property_stops_the_run_before_a_temporal_error() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = dir.path().join("Conflict.tla");
+    let cfg = dir.path().join("Conflict.cfg");
+    std::fs::write(
+        &tla,
+        "---- MODULE Conflict ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+P == (x = 1) /\\ []<>(1 \\div x = 1)
+====
+",
+    )
+    .expect("write the spec");
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write the config");
+    let spec = [
+        tla.to_str().expect("a UTF-8 path"),
+        cfg.to_str().expect("a UTF-8 path"),
+    ];
+    let zero = log(dir.path(), "zero.jsonl", &[r#"{"x": 0}"#]);
+    for backend in ["jit", "rustc"] {
+        let (code, v) = conform_json(spec, &zero, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert_eq!(
+            v["violation"]["kind"], "initial-state property",
+            "{backend}: {v}"
+        );
+        assert_eq!(v["violation"]["name"], "P", "{backend}: {v}");
+        assert_eq!(v["violation"]["line"], 1, "{backend}: {v}");
+    }
 }
 
 #[test]

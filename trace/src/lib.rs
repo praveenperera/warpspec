@@ -20,7 +20,7 @@ pub mod search;
 pub mod twopass;
 pub mod value;
 
-pub use lasso::{Lasso, render_action, render_lasso};
+pub use lasso::{Lasso, render_action, render_initial, render_lasso};
 pub use layout::Layout;
 pub use render::{FAULT_ASSERT, FAULT_EVAL, Failure, InvKind, Rendered, render};
 pub use search::{
@@ -34,4 +34,9 @@ pub use value::Val;
 /// the generator prints it first (`contract: N`), and warpspec refuses a generator that
 /// prints another or none, which would write what warpspec misreads, such as a first state word
 /// that is no overflow site. Bump it with any change that either side reads differently
-pub const GENERATOR_CONTRACT: u32 = 2;
+///
+/// - 2: liveness tables list `TABLEAU_ATOMS` and models emit `live::tableau` for VIEW liveness
+/// - 3: each initial state's place in Init's order (`init_at`), which a model without it
+///   lists kept states first, so a search reports a later state's failure before an earlier
+///   pruned one's; and `--emitted-init`, which keeps every state Init emits for simulation
+pub const GENERATOR_CONTRACT: u32 = 3;

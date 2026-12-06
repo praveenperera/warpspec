@@ -33,6 +33,7 @@ mod dfid;
 mod dump;
 mod explore;
 mod fair;
+mod init_order;
 pub mod generated;
 mod lamport;
 mod liveness;
@@ -468,6 +469,7 @@ impl Sink for CpuSink<'_> {
 
 #[derive(Default)]
 pub(crate) struct Totals {
+    init: u64,
     gen_all: u64,
     gen_in: u64,
     distinct: u64,
@@ -925,15 +927,23 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                     o.insert("violation".into(), f.violation());
                 }
                 // a breadth-first search reports no summary, so its counts as the failing
-                // level started stand in for TLC's totals at the stop
+                // level started stand in for TLC's totals at the stop, or what it counted
+                // inside Init when an error stopped it there
+                let at = stop.cutoff.map(init_order::Cutoff::stopped_bfs).or_else(progress::last_level);
                 if stop.summary.is_none()
-                    && let (Some(o), Some(at)) = (out.as_object_mut(), progress::last_level())
+                    && let (Some(o), Some(at)) = (out.as_object_mut(), at)
                 {
                     o.insert("stopped_bfs".into(), at);
                 }
                 if out.as_object().is_some_and(|o| !o.is_empty()) {
                     println!("{out}");
                 }
+            } else if let Some(p) = e.downcast_ref::<init_order::PropertyError>() {
+                // TLC's totals after an error in a PROPERTY's initial predicate inside Init
+                println!("{}", json!({"stopped_bfs": p.cutoff.stopped_bfs()}));
+            } else if let Some(err) = e.downcast_ref::<generated::InitError>() {
+                // TLC's totals after a later Init branch or VIEW error inside Init
+                println!("{}", json!({"stopped_bfs": err.cutoff.stopped_bfs()}));
             } else if let Some(d) = e.downcast_ref::<explore::Diagnosed>() {
                 // what --dump-dot and --coverage measured before another error stopped the run
                 println!("{}", d.diagnostics);

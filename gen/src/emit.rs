@@ -653,7 +653,7 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
 
 "#;
 
-/// `rt_start` and `RT_ONE_WORKER`, for a model that runs TLC's runtime operators
+/// `rt_start`, `RT_ONE_WORKER`, and `RT_PRINTS`, for a model that runs TLC's runtime operators
 fn rt_items(o: &mut String, r: &crate::rt::RtModel) {
     writeln!(
         o,
@@ -663,7 +663,13 @@ fn rt_items(o: &mut String, r: &crate::rt::RtModel) {
     .unwrap();
     writeln!(
         o,
-        "/// Prints and sets what Init and the CONSTRAINT on its states printed and set, which\n/// the generator evaluated, as a run starts\npub fn rt_start() -> u64 {{"
+        "/// Whether the model prints with Print or PrintT as it searches, so one worker checks in\n/// TLC's order; Init's prints alone are `rt_start`'s\npub const RT_PRINTS: bool = {};\n",
+        r.prints
+    )
+    .unwrap();
+    writeln!(
+        o,
+        "/// Prints and sets what Init and the CONSTRAINT on its states printed and set, which\n/// the generator evaluated, each numbered by its place in Init's order (`INIT_AT`): the\n/// checker records them as a run starts and does each once the states before it are checked\npub fn rt_start() -> u64 {{"
     )
     .unwrap();
     let mut n = 0usize;
@@ -672,13 +678,15 @@ fn rt_items(o: &mut String, r: &crate::rt::RtModel) {
         n += 1;
         format!("r{}", n - 1)
     };
-    for x in &r.start {
+    // each effect's number is its place in Init's order, which the checker records it under
+    // and replays it at, once the states before it are checked
+    for (at, x) in &r.start {
         match &x.what {
             crate::rt::StartKind::Set(i, v) => {
-                tmp(o, format!("rt::reg_set(true, 0u64, {i}i64, {v}i64)"));
+                tmp(o, format!("rt::reg_set(true, {at}u64, {i}i64, {v}i64)"));
             }
             crate::rt::StartKind::Print(parts) => {
-                let mut t = tmp(o, "rt::pr_begin(true, 0u64)".into());
+                let mut t = tmp(o, format!("rt::pr_begin(true, {at}u64)"));
                 for (k, part) in parts.iter().enumerate() {
                     if k > 0 {
                         t = tmp(o, format!("rt::pr_next({t}, true)"));
@@ -921,7 +929,7 @@ pub const FAULT_ASSERT: u32 = 3;
     let init_pruned: Vec<String> = m
         .init_pruned
         .iter()
-        .map(|(f, _)| match f {
+        .map(|p| match &p.fail {
             InitFail::Invariant { at, error: false } => (at + 1).to_string(),
             InitFail::Invariant { at, error: true } => format!("INV_EVAL_ERROR | {}", at + 1),
             InitFail::Property { at, error: false } => format!("PRUNED_PROPERTY | {}", at + 1),
@@ -931,6 +939,24 @@ pub const FAULT_ASSERT: u32 = 3;
         })
         .collect();
     writeln!(o, "/// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one\n/// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`\npub const INIT_PRUNED: &[u32] = &[{}];\n", init_pruned.join(", ")).unwrap();
+    debug_assert_eq!(m.init_at.len(), m.init.len());
+    // places that are the kept states' own indices, with none pruned, are the order a model
+    // that gives no places has, so they go unwritten
+    let plain = m.init_pruned.is_empty()
+        && m.init_at
+            .iter()
+            .enumerate()
+            .all(|(i, &at)| at as usize == i);
+    let init_at: Vec<String> = if plain {
+        Vec::new()
+    } else {
+        m.init_at
+            .iter()
+            .chain(m.init_pruned.iter().map(|p| &p.at))
+            .map(u32::to_string)
+            .collect()
+    };
+    writeln!(o, "/// The place in Init's order of each of `INIT`'s states, then of each `INIT_PRUNED` entry:\n/// how many initial states Init generated before its state, so the run checks them, and runs\n/// the effects `rt_start` numbers by the same places, in the order TLC does. Empty when the\n/// places are the states' own indices\npub const INIT_AT: &[u32] = &[{}];\n", init_at.join(", ")).unwrap();
     // the test gpu::oxide_pruned_checks makes: a `pruned_<k>` function or a pruned initial state
     let pruned_checks = m.slots.iter().any(|s| s.pruned.is_some()) || !m.init_pruned.is_empty();
     writeln!(o, "/// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks: a slot with a\n/// `pruned` check or an `INIT_PRUNED` state\npub const HAS_PRUNED_CHECKS: bool = {pruned_checks};\n").unwrap();
@@ -2459,8 +2485,8 @@ fn trace_module(m: &Model, families: bool) -> String {
         .unwrap();
     }
     let mut init_arms = String::new();
-    for (j, (_, vals)) in m.init_pruned.iter().enumerate() {
-        for (i, c) in vals.iter().enumerate() {
+    for (j, p) in m.init_pruned.iter().enumerate() {
+        for (i, c) in p.vals.iter().enumerate() {
             let mut calls = String::new();
             cv_calls(c, &mut calls);
             depth = depth.max(cv_depth(c));

@@ -374,7 +374,7 @@
       }
     },
     "eval_error": {
-      "description": "An error evaluating an ASSUME, the initial states, an invariant, a successor, a `[][A]_v` property or the VIEW",
+      "description": "An error evaluating an ASSUME, the initial states, an invariant, a successor, a `[][A]_v` property, a PROPERTY's predicate on an initial state or the VIEW",
       "type": "object",
       "required": ["kind", "invariant", "message", "hint"],
       "properties": {
@@ -383,12 +383,13 @@
             "assumption", "evaluation", "encoding_overflow", "view_evaluation",
             "int_overflow", "int_error", "number_too_big",
             "assert", "next_evaluation", "init_evaluation",
-            "action_property_assert", "action_property_evaluation"
+            "action_property_assert", "action_property_evaluation",
+            "property_evaluation", "temporal_evaluation"
           ]
         },
         "invariant": { "type": ["string", "null"] },
         "action": { "type": ["string", "null"], "description": "encoding_overflow, int_overflow and int_error at next, assert and next_evaluation: the action whose successor failed, when known" },
-        "property": { "type": "string", "description": "action_property_assert and action_property_evaluation: the PROPERTY whose `[][A]_v` conjunct failed" },
+        "property": { "type": "string", "description": "action_property_assert and action_property_evaluation: the PROPERTY whose `[][A]_v` conjunct failed; property_evaluation: the predicate that raised, such as `P: initial predicate` or `Q: state predicate 1`" },
         "computing": { "type": "string", "description": "int_overflow only: the operation TLC names, such as `2147483647+1`" },
         "numeral": { "type": "string", "description": "number_too_big only: the numeral outside TLC's integers" },
         "site": {

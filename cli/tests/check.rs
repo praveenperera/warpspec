@@ -188,6 +188,19 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
     assert!(spilled > 0, "no budget spilled");
 }
 
+/// 80,000 initial states share one VIEW and no temporal PROPERTY reads them again, so the
+/// model lists one initial state, as before Init's order was kept: the run fits a 128 KiB
+/// budget and counts each generated state, as TLC does (80,001 generated, 1 distinct)
+#[test]
+fn initial_states_sharing_a_view_cost_one_state_without_temporal_properties() {
+    let (ok, v) = runner_bfs(
+        "cli/tests/specs/ViewPressure.tla",
+        &["--threads", "1", "--auto-ram", "128K"],
+    );
+    assert!(ok, "{v}");
+    assert_eq!(runner_counts(&v), (1, 80_001, 1), "{v}");
+}
+
 #[test]
 fn a_register_writing_model_grows_its_table_mid_level_only_within_the_budget() {
     // one state's 1,024 successors overflow a 16-slot table many times over in one expansion,
@@ -1010,8 +1023,11 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
         }
     }
 
-    // past an overflow the spill search checks, in a fresh table, successors the others' full
-    // table never took, so it can name another invariant the level fails (TLC: EarlierSeen)
+    // a full table still checks the successors it has no slot for, but on one worker every
+    // state it took comes before them in Next's order, so a failure among those wins, as TLC
+    // stops at the first failing state: every mode names EarlierSeen at 0 -> 2, where a table
+    // with room names Preferred at 1 -> 7, the invariant earliest in the cfg (TLC 2026.12.01:
+    // EarlierSeen at 0 -> 2)
     let (spec, cfg) = (
         "cli/tests/specs/LaterKept.tla",
         "cli/tests/specs/LaterKept.cfg",
@@ -1022,8 +1038,8 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
         (&["--compact", "4096"][..], "EarlierSeen", ["0", "2"]),
         (
             &["--compact", "4096", "--spill", spill][..],
-            "Preferred",
-            ["1", "7"],
+            "EarlierSeen",
+            ["0", "2"],
         ),
     ] {
         let args = [&["check", spec, cfg, "--cpu", "--json"][..], &small, mode].concat();
@@ -5371,10 +5387,11 @@ Prop == IF Assert(FALSE, \"boom\") THEN <>(x = 0) ELSE <>(x = 1)
         "--json",
     ]);
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(if_out.status.code(), Some(76), "{}", stdout(&if_out));
+    // the atom raises on the initial state, where TLC exits 255 (TLC 2026.11.28)
+    assert_eq!(if_out.status.code(), Some(255), "{}", stdout(&if_out));
     let if_v = json(&if_out);
     assert_eq!(if_v["result"], "error");
-    assert_eq!(if_v["error"]["kind"], "evaluation");
+    assert_eq!(if_v["error"]["kind"], "temporal_evaluation");
 }
 
 /// `--continue` against TLC's `-continue`, whose single-worker logs are in
@@ -5730,9 +5747,11 @@ mod continue_search {
             );
         }
 
-        // Inv1 divides by zero there, so Inv2, which fails too, is never checked
+        // Inv1 divides by zero there, so Inv2, which fails too, is never checked; TLC exits
+        // 75 inside Init with 1 distinct, 1 generated, depth 1
         let (code, v, found) = check("cli/tests/specs/ContinueAllEvalError.tla", backend);
-        assert_eq!(code, Some(76), "{backend}: {v}");
+        assert_eq!(code, Some(75), "{backend}: {v}");
+        assert_eq!(counts(&v), (1, 1, 1), "{backend}: {v}");
         assert_eq!(found, [pair("evaluation", "Inv1")], "{backend}: {v}");
         assert_eq!(v["error"]["invariant"], "Inv1", "{backend}: {v}");
     }
@@ -7603,7 +7622,7 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
     );
 
     // an error evaluating an invariant prints the behavior that leads to it; on an initial
-    // state it is TLC's error computing initial states, 75 (TLC's simulator exits 255)
+    // state TLC's simulator exits 255
     let eval = run(&[
         "check",
         "specs/regress/SearchOrder.tla",
@@ -7614,7 +7633,7 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
         "--cpu",
     ]);
     let text = stdout(&eval);
-    assert_eq!(eval.status.code(), Some(75), "{text}");
+    assert_eq!(eval.status.code(), Some(255), "{text}");
     assert_eq!(
         text.matches("Evaluating invariant InvEmptyBound failed")
             .count(),
@@ -9518,11 +9537,13 @@ fn cpu_backends_agree_on_liveness() {
         (r, "FairScope", "FairScope", &[], "ok", 0),
         (r, "FairScope", "FairScopeArgs", &[], "ok", 0),
         (r, "FairScope", "FairScopeOwn", &[], "violation", 13),
-        (r, "SearchOrder", "SearchOrderLiveFails", &[], "error", 76),
+        // its atom raises on the initial state, where TLC exits 255 (TLC 2026.11.28)
+        (r, "SearchOrder", "SearchOrderLiveFails", &[], "error", 255),
         (t, "MiniLock", "MiniLock", &[], "ok", 0),
         (t, "MiniLock", "MiniLockWeak", &[], "violation", 13),
         (t, "MiniLock", "MiniLockWeak", &["--skip-liveness"], "ok", 0),
-        (t, "LiveAtomErrors", "LiveAtomStateErr", &[], "error", 76),
+        // its atom raises on the initial state, where TLC exits 255 (TLC 2026.11.28)
+        (t, "LiveAtomErrors", "LiveAtomStateErr", &[], "error", 255),
         (
             t,
             "LiveAtomErrors",
@@ -10280,6 +10301,19 @@ fn a_generator_of_another_contract_is_refused() {
             "echo '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2".to_string(),
             "names no generator contract".to_string(),
         ),
+        // a generator of the contract before Init's order (`init_at`) would let a search
+        // report a later initial state's failure before an earlier pruned one's
+        (
+            "earlier",
+            format!(
+                "echo 'contract: {}' >&2\necho '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2",
+                warpspec_trace::GENERATOR_CONTRACT - 1
+            ),
+            format!(
+                "writes generator contract {}",
+                warpspec_trace::GENERATOR_CONTRACT - 1
+            ),
+        ),
         (
             "later",
             format!(
@@ -10348,6 +10382,63 @@ fn copy_checkpoint(from: &Path, to: &Path) {
             copy_checkpoint(&e.path(), &dst);
         } else {
             std::fs::copy(e.path(), dst).expect("copy checkpoint file");
+        }
+    }
+}
+
+/// Checkpoints saved by master (6c8d40c5) before Init's order was recorded (`INIT_AT`) and
+/// before the manifest counted the initial states resume here to TLC's counts, under each CPU
+/// backend. `RecoverLine`'s model gained only an empty `INIT_AT`, and `GapLine`'s only places
+/// that skip the initial state its CONSTRAINT prunes, which fails nothing: its identity leaves
+/// out both
+#[test]
+fn a_checkpoint_master_saved_resumes() {
+    let dir = fresh_dir("checkpoint-master");
+    std::fs::create_dir_all(&dir).expect("dir");
+    // the spec, the saved source hash, and TLC's (distinct, generated, depth)
+    let cases = [
+        ("RecoverLine", "c48517939f1742c6", (21, 22, 21)),
+        ("GapLine", "b7f478664f091d22", (20, 22, 20)),
+    ];
+    for (name, hash, want) in cases {
+        let saved = repo().join("cli/tests/specs/master-checkpoint").join(name);
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(saved.join("manifest.json")).expect("manifest"))
+                .expect("manifest json");
+        assert_eq!(manifest["identity"]["source_hash"], hash, "{name}");
+        assert!(
+            manifest["totals"].get("init").is_none(),
+            "{name}: {manifest}"
+        );
+        let (spec, cfg) = (
+            format!("cli/tests/specs/{name}.tla"),
+            format!("cli/tests/specs/{name}.cfg"),
+        );
+        for backend in ["jit", "rustc"] {
+            let copy = dir.join(format!("{name}-{backend}"));
+            copy_checkpoint(&saved, &copy);
+            let out = run(&[
+                "check",
+                &spec,
+                &cfg,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--slots",
+                "128",
+                "--recover",
+                copy.to_str().expect("utf-8 path"),
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{name} {backend}: {v}");
+            assert_eq!(counts(&v), want, "{name} {backend}: {v}");
+            assert_eq!(
+                v["checkpoint"]["recovered_depth"], 5,
+                "{name} {backend}: {v}"
+            );
         }
     }
 }

@@ -23,8 +23,8 @@ use crate::cpu_backend::{self, CpuBackendChoice};
 use crate::generator::{GenFlags, Ints};
 use crate::java::ModulePath;
 use crate::outcome::{
-    self, EvalError, Found, IntError, OverflowAt, OverflowSite, Raised, Stop, StopKind, StoppedBfs,
-    Verdict,
+    self, EvalError, Found, InitReported, IntError, OverflowAt, OverflowSite, Raised, Stop,
+    StopKind, StoppedBfs, Verdict,
 };
 use crate::progress;
 use crate::report::{self, Draft, Mode, Report};
@@ -827,17 +827,30 @@ pub struct Live {
     pub init: bool,
 }
 
-/// TLC's message that the initial states are computed
-fn init_done(init: u64, at: SystemTime) -> Msg {
-    Msg::new(
-        2190,
-        Class::Info,
-        format!(
-            "Finished computing initial states: {init} distinct state{} generated at {}.",
-            if init == 1 { "" } else { "s" },
-            timestamp(at, ' ')
-        ),
-    )
+/// TLC's message that the initial states are computed (`EC.TLC_INIT_GENERATED1` = 2190 when
+/// all generated initial states are distinct, `EC.TLC_INIT_GENERATED2` = 2191 otherwise)
+fn init_done(distinct: u64, generated: u64, at: SystemTime) -> Msg {
+    if generated != distinct {
+        Msg::new(
+            2191,
+            Class::Info,
+            format!(
+                "Finished computing initial states: {generated} state{} generated, with {distinct} of them distinct at {}.",
+                if generated == 1 { "" } else { "s" },
+                timestamp(at, ' ')
+            ),
+        )
+    } else {
+        Msg::new(
+            2190,
+            Class::Info,
+            format!(
+                "Finished computing initial states: {distinct} distinct state{} generated at {}.",
+                if distinct == 1 { "" } else { "s" },
+                timestamp(at, ' ')
+            ),
+        )
+    }
 }
 
 /// TLC's message that a depth-first search computed its initial states, which TLC prints
@@ -876,8 +889,19 @@ impl progress::Render for Progress {
             live.prints = header.prints.len();
         }
         match (live.init, snap) {
-            (false, progress::Snapshot::Bfs { init: Some(n), .. }) => {
-                out.push(init_done(*n, SystemTime::now()));
+            (
+                false,
+                progress::Snapshot::Bfs {
+                    init: Some(n),
+                    init_generated,
+                    ..
+                },
+            ) => {
+                out.push(init_done(
+                    *n,
+                    init_generated.unwrap_or(*n),
+                    SystemTime::now(),
+                ));
                 live.init = true;
             }
             (false, progress::Snapshot::Dfid { init: Some(n), .. }) => {
@@ -1307,11 +1331,14 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 found_failure(out, f, dfid, report.overflow_cause(), &draft.notes);
             }
         }
-        if let (false, Some(init)) = (
-            live.init,
-            closing(verdict, draft, searched).and_then(|s| s.init),
-        ) {
-            out.push(init_done(init, clock.finished));
+        if let (false, Some(s)) = (live.init, closing(verdict, draft, searched))
+            && let Some(init) = s.init
+        {
+            out.push(init_done(
+                init,
+                s.init_generated.unwrap_or(init),
+                clock.finished,
+            ));
         }
     }
     // the states of a trace the ALIAS could not rewrite print as they are; a condition on
@@ -1408,14 +1435,16 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             Class::Info,
             report::describe(verdict),
         )),
-        v => failure(
-            out,
-            v,
-            draft.trace_text.as_deref(),
-            dfid,
-            report.overflow_cause(),
-            &draft.notes,
-        ),
+        v => {
+            failure(
+                out,
+                v,
+                draft.trace_text.as_deref(),
+                dfid,
+                report.overflow_cause(),
+                &draft.notes,
+            );
+        }
     }
     // TLC prints its own PrintT line for each counterexample file it wrote
     for w in &draft.trace_dumps {
@@ -1555,13 +1584,24 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBf
         return None;
     }
     match verdict.stats() {
-        Some(s) => Some(StoppedBfs {
-            depth: s.depth,
-            generated: s.generated,
-            distinct: s.distinct,
-            queue: 0,
-            init: Some(s.search.init),
-        }),
+        Some(s) => {
+            // TLC's -continue stops inside Init when Init or an initial state's invariant
+            // raises an error: it prints no Init-completion line, and the distinct initial
+            // states stay on the queue
+            let in_init = matches!(
+                verdict,
+                Verdict::Violations { found, .. }
+                    if found.tlc_stop().is_some_and(outcome::Found::stops_in_init)
+            );
+            Some(StoppedBfs {
+                depth: s.depth,
+                generated: s.generated,
+                distinct: s.distinct,
+                queue: if in_init { s.distinct } else { 0 },
+                init: (!in_init).then_some(s.search.init),
+                init_generated: (!in_init).then_some(s.search.init_generated),
+            })
+        }
         None if searched && draft.mode == Mode::Exhaustive => draft.stopped_bfs,
         None => None,
     }
@@ -1749,6 +1789,38 @@ fn failure(
                 "The following behavior constitutes a counter-example:\n".into(),
             ));
         }
+        // TLC prints the atom's error as it fails to add the initial state to its liveness
+        // graph, then the false check its second pass over Init met, with the state
+        Verdict::Error(EvalError::InitTemporal { reported, .. }) => {
+            let text = report::describe(v);
+            let text = text.split_once(';').map_or(text.as_str(), |(atom, _)| atom);
+            out.push(error(
+                CODE_GENERAL,
+                format!(
+                    "{}.",
+                    text.strip_prefix("Error: ")
+                        .unwrap_or(text)
+                        .trim_end_matches('.')
+                ),
+            ));
+            let vars = initial.or(match steps.as_slice() {
+                [Step::State { vars, .. }] => Some(vars.as_str()),
+                _ => None,
+            });
+            let state = vars.map_or(".".to_string(), |vars| format!(":\n{vars}\n"));
+            match reported {
+                Some(InitReported::Invariant(n)) => out.push(error(
+                    2107,
+                    format!("Invariant {n} is violated by the initial state{state}"),
+                )),
+                Some(InitReported::Property(n)) => out.push(error(
+                    2108,
+                    format!("Property {n} is violated by the initial state{state}"),
+                )),
+                None => {}
+            }
+            return;
+        }
         Verdict::Error(e) => {
             // TLC's EC.TLC_MODULE_OVERFLOW: on its own while it computes a successor, else
             // framed inside the error it raises there, the invariant's on a state the search
@@ -1846,7 +1918,10 @@ fn failure(
                 | EvalError::Next { .. }
                 | EvalError::Init(_)
                 | EvalError::InitInvariant(_)
-                | EvalError::InitView => {
+                | EvalError::SimInitInvariant(_)
+                | EvalError::InitAtom(_)
+                | EvalError::InitView
+                | EvalError::InitTemporal { .. } => {
                     let text = report::describe(v);
                     let text = text.strip_prefix("Error: ").unwrap_or(&text).to_string();
                     error(CODE_GENERAL, text)
@@ -2355,5 +2430,39 @@ mod tests {
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_310_083);
         assert_eq!(utc(t), (2026, 12, 3, 15, 1, 23));
         assert_eq!(utc(SystemTime::UNIX_EPOCH), (1970, 1, 1, 0, 0, 0));
+    }
+
+    #[test]
+    fn init_done_includes_generated_count_when_init_prunes_or_dedups() {
+        let t = SystemTime::UNIX_EPOCH;
+        let ts = timestamp(t, ' ');
+        let same_one = init_done(1, 1, t);
+        assert_eq!(same_one.code, 2190);
+        assert_eq!(
+            same_one.text,
+            format!("Finished computing initial states: 1 distinct state generated at {ts}.")
+        );
+        let same_two = init_done(2, 2, t);
+        assert_eq!(same_two.code, 2190);
+        assert_eq!(
+            same_two.text,
+            format!("Finished computing initial states: 2 distinct states generated at {ts}.")
+        );
+        let diff_many = init_done(2, 3, t);
+        assert_eq!(diff_many.code, 2191);
+        assert_eq!(
+            diff_many.text,
+            format!(
+                "Finished computing initial states: 3 states generated, with 2 of them distinct at {ts}."
+            )
+        );
+        let diff_one = init_done(0, 1, t);
+        assert_eq!(diff_one.code, 2191);
+        assert_eq!(
+            diff_one.text,
+            format!(
+                "Finished computing initial states: 1 state generated, with 0 of them distinct at {ts}."
+            )
+        );
     }
 }

@@ -8,14 +8,18 @@
 //! literals, forwards a single-assignment local holding a literal or a copy of another such
 //! local to where it is read, drops algebraic identities (`x + 0`, `x & !0`, `true && x`, a
 //! cast to the same type) and `if`s and `while`s on a constant, and removes what nothing
-//! reads and cannot panic or act, and code after a jump. [`truth_tables`] turns a boolean of a
-//! few small bit-fields into a lookup ([`table`]). [`optimize`] runs both
+//! reads and cannot panic or act, and code after a jump. Each round also turns comparisons
+//! of bit-fields of fixed words into masked tests and joins the tests of one word under `&`
+//! or `|` into one ([`masks`]), which keeps a step's `UNCHANGED` atoms from holding each
+//! field in a register of its own. [`truth_tables`] turns a boolean of a few small
+//! bit-fields into a lookup ([`table`]). [`optimize`] runs both
 //!
 //! A local is single-assignment when one `let` (or its parameter binding) is all that writes
 //! it: no assignment to any place in it, no mutable reference to it and no place argument of
 //! a call naming it. Locals are unique within a function and scoped as in the Rust they came
 //! from, so every read of such a local follows its `let` and sees the value it bound
 
+mod masks;
 mod table;
 
 use std::collections::HashMap;
@@ -134,6 +138,7 @@ pub fn simplify(m: &Module) -> Module {
                 subst: HashMap::new(),
             };
             fw.block(&mut f.body);
+            masks::masked_tests(f);
             let reads = reads(f);
             sweep(&mut f.body, &info, &reads);
             if f.body == before {

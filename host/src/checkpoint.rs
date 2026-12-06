@@ -139,10 +139,37 @@ fn canonical(v: &Value) -> String {
 /// changed every model's code, so no older model's checkpoint resumes past it either way
 const NO_VIEW_LINES: [&[u8]; 2] = [b"pub const INIT_ERROR: bool = false;", b"pub const VIEW: bool = false;"];
 
-/// The hash of a generated model's code: its lines without comments, since the header names
-/// the spec and cfg by path, and the same files elsewhere give the same model
-fn source_hash(src: &[u8]) -> u64 {
-    let code: Vec<&[u8]> = src.split(|&b| b == b'\n').filter(|l| !l.trim_ascii_start().starts_with(b"//") && !NO_VIEW_LINES.contains(l)).collect();
+/// The declaration of a model whose initial states and effects come in the order `INIT`
+/// lists them, which every model had before the generator recorded Init's order (`INIT_AT`).
+/// `source_hash` leaves it out, with the blank line the generator writes after it, so that
+/// such a model's checkpoints still resume; a model whose order differs hashes its places
+const EMPTY_INIT_AT: &[u8] = b"pub const INIT_AT: &[u32] = &[];";
+
+/// The `INIT_AT` declaration `source_hash` leaves out of a model whose places `at` rise:
+/// its kept states, then its pruned failures, come in the order a model without places lists
+/// them, and the places count only the initial states Init generated between them that the
+/// CONSTRAINT pruned and that fail nothing. Those places matter only to a run inside Init,
+/// which a checkpoint, saved after Init, never resumes, so such a model's checkpoints from
+/// before `INIT_AT` still resume. None for places out of that order, which are hashed
+fn skipped_only_init_at(at: &[u32]) -> Option<String> {
+    at.is_sorted_by(|a, b| a < b).then(|| format!("pub const INIT_AT: &[u32] = &[{}];", at.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")))
+}
+
+/// The hash of a generated model's code, whose places in Init's order are `init_at`: its
+/// lines without comments, since the header names the spec and cfg by path, and the same
+/// files elsewhere give the same model
+fn source_hash(src: &[u8], init_at: &[u32]) -> u64 {
+    let skipped = skipped_only_init_at(init_at);
+    let legacy = |l: &[u8]| l == EMPTY_INIT_AT || skipped.as_deref().is_some_and(|d| l == d.as_bytes());
+    let mut code: Vec<&[u8]> = Vec::new();
+    let mut lines = src.split(|&b| b == b'\n').filter(|l| !l.trim_ascii_start().starts_with(b"//") && !NO_VIEW_LINES.contains(l)).peekable();
+    while let Some(l) = lines.next() {
+        if legacy(l) {
+            lines.next_if(|l| l.is_empty());
+            continue;
+        }
+        code.push(l);
+    }
     fnv(&code.join(&b'\n'))
 }
 
@@ -153,7 +180,10 @@ fn source_hash(src: &[u8]) -> u64 {
 fn identity<P: Spec>(deadlock: bool) -> Value {
     json!({
         "source_hash": format!("{:016x}", match P::meta().code {
-            ModelCode::Generated(src) => source_hash(src),
+            ModelCode::Generated(src) => source_hash(src, match P::meta().init_replay {
+                crate::generated::InitReplay::Indexed(at) => at,
+                crate::generated::InitReplay::AllBeforeFirstCheck => &[],
+            }),
             // a library's bytes, whatever built them, are the model it runs
             ModelCode::Library(hash) => hash,
         }),
@@ -625,8 +655,10 @@ fn try_lock(f: &File) -> std::io::Result<bool> {
     }
 }
 
-/// The checkpoint `dir/manifest.json` names, checked against the model `id` and its files
-fn load(dir: &Path, id: &Value) -> Result<Loaded> {
+/// The checkpoint `dir/manifest.json` names, checked against the model `id` and its files.
+/// Returns whether `totals.init` was absent (a checkpoint written before `init` was recorded),
+/// so `Session::open` can recover it from the loaded model once its arena is restored
+fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
     let bad = |why: &str| eyre!("--recover {}: {why}", dir.display());
     let text = match fs::read(dir.join(MANIFEST)) {
         Ok(t) => t,
@@ -668,10 +700,14 @@ fn load(dir: &Path, id: &Value) -> Result<Loaded> {
         }
     }
 
-    let parse = || -> Option<Loaded> {
+    let parse = || -> Option<(Loaded, bool)> {
         let t = m.get("totals")?;
         let u = |k: &str| t.get(k).and_then(Value::as_u64);
-        let tot = Totals { gen_all: u("generated_all")?, gen_in: u("generated_in_model")?, distinct: u("distinct")?, depth: u("depth")?, widest: u("widest_level")? };
+        let (init, init_missing) = match t.get("init") {
+            Some(v) => (v.as_u64()?, false),
+            None => (0, true),
+        };
+        let tot = Totals { init, gen_all: u("generated_all")?, gen_in: u("generated_in_model")?, distinct: u("distinct")?, depth: u("depth")?, widest: u("widest_level")? };
         let data = m.get("data")?.as_str()?;
         if !ours(data) || data.ends_with(".tmp") {
             return None;
@@ -679,24 +715,27 @@ fn load(dir: &Path, id: &Value) -> Result<Loaded> {
 
         let visited = m.get("visited")?.as_array()?.iter().map(Segment::parse).collect::<Option<Vec<_>>>()?;
         let f = m.get("frontier")?;
-        Some(Loaded {
-            from: dir.to_path_buf(),
-            name: data.to_string(),
-            data: dir.join(data),
-            seq: m.get("seq")?.as_u64()?,
-            tot,
-            visited,
-            frontier: Entry::parse(f)?,
-            states: f.get("states")?.as_u64()?,
-            words: usize::try_from(id.get("state_words")?.as_u64()?).ok().filter(|&w| w > 0)?,
-            seconds: m.get("milliseconds").and_then(Value::as_u64).unwrap_or(0) as f64 / 1000.0,
-            arena: match m.get("intern") {
-                None => None,
-                Some(a) => Some((a.get("bytes")?.as_u64()?, u64::from_str_radix(a.get("fnv")?.as_str()?, 16).ok()?)),
+        Some((
+            Loaded {
+                from: dir.to_path_buf(),
+                name: data.to_string(),
+                data: dir.join(data),
+                seq: m.get("seq")?.as_u64()?,
+                tot,
+                visited,
+                frontier: Entry::parse(f)?,
+                states: f.get("states")?.as_u64()?,
+                words: usize::try_from(id.get("state_words")?.as_u64()?).ok().filter(|&w| w > 0)?,
+                seconds: m.get("milliseconds").and_then(Value::as_u64).unwrap_or(0) as f64 / 1000.0,
+                arena: match m.get("intern") {
+                    None => None,
+                    Some(a) => Some((a.get("bytes")?.as_u64()?, u64::from_str_radix(a.get("fnv")?.as_str()?, 16).ok()?)),
+                },
             },
-        })
+            init_missing,
+        ))
     };
-    let l = parse().ok_or_else(|| bad(&format!("{MANIFEST} is corrupt: a field is missing or malformed")))?;
+    let (l, init_missing) = parse().ok_or_else(|| bad(&format!("{MANIFEST} is corrupt: a field is missing or malformed")))?;
     if l.frontier.words != l.states * id["state_words"].as_u64().unwrap_or(0) {
         return Err(bad(&format!("{MANIFEST} is corrupt: its frontier's length does not match its states")));
     }
@@ -711,7 +750,7 @@ fn load(dir: &Path, id: &Value) -> Result<Loaded> {
         }
     }
 
-    Ok(l)
+    Ok((l, init_missing))
 }
 
 impl Session {
@@ -736,11 +775,15 @@ impl Session {
             locks.push(lock(r, "--recover")?);
         }
 
-        let resume = args.recover.as_deref().map(|d| load(d, &id)).transpose()?;
+        let mut resume = args.recover.as_deref().map(|d| load(d, &id)).transpose()?;
         let intern = P::meta().intern;
-        if let Some(l) = &resume {
+        if let Some((l, init_missing)) = &mut resume {
             restore_arena(l, intern)?;
+            if *init_missing {
+                l.tot.init = crate::init_order::distinct_init::<P>();
+            }
         }
+        let resume = resume.map(|(l, _)| l);
         if !same {
             if dir.join(MANIFEST).exists() {
                 bail!("--checkpoint {}: the directory holds a checkpoint already; resume it with --recover {}, or remove it", dir.display(), dir.display());
@@ -859,7 +902,7 @@ impl Session {
             "data": name,
             "mode": self.mode.name(),
             "identity": self.identity,
-            "totals": {"generated_all": tot.gen_all, "generated_in_model": tot.gen_in, "distinct": tot.distinct, "depth": tot.depth, "widest_level": tot.widest},
+            "totals": {"init": tot.init, "generated_all": tot.gen_all, "generated_in_model": tot.gen_in, "distinct": tot.distinct, "depth": tot.depth, "widest_level": tot.widest},
             "visited": st.visited.iter().map(Segment::to_json).collect::<Vec<_>>(),
             "frontier": fr,
             // a whole number, since a float may not parse back to the bits the checksum saw
@@ -1076,12 +1119,96 @@ mod tests {
         let flag = |l: &&str| NO_VIEW_LINES.contains(&l.as_bytes());
         assert_eq!(src.split('\n').filter(flag).count(), 2, "INIT_ERROR and VIEW, each unset");
         let before = src.split('\n').filter(|l| !flag(l)).collect::<Vec<_>>().join("\n");
-        assert_eq!(source_hash(src.as_bytes()), source_hash(before.as_bytes()));
+        assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
         for flag in ["INIT_ERROR", "VIEW"] {
             let set = src.replace(&format!("pub const {flag}: bool = false;"), &format!("pub const {flag}: bool = true;"));
-            assert_ne!(source_hash(set.as_bytes()), source_hash(src.as_bytes()), "{flag}");
+            assert_ne!(source_hash(set.as_bytes(), &[]), source_hash(src.as_bytes(), &[]), "{flag}");
         }
         let raised = src.replace("pub const INIT_EVAL_ERROR: &str = \"\";", "pub const INIT_EVAL_ERROR: &str = \"boom\";");
-        assert_ne!(source_hash(raised.as_bytes()), source_hash(src.as_bytes()), "INIT_EVAL_ERROR");
+        assert_ne!(source_hash(raised.as_bytes(), &[]), source_hash(src.as_bytes(), &[]), "INIT_EVAL_ERROR");
+    }
+
+    /// A model whose initial states come in `INIT`'s order keeps the identity it had before
+    /// the generator recorded Init's order, so a checkpoint an older warpspec saved resumes,
+    /// even when its places skip pruned states that fail nothing, while a model whose order
+    /// differs hashes its places
+    #[test]
+    fn a_model_in_inits_order_hashes_as_before_init_at() {
+        let src = include_str!("../../model/gen/trace_diehard.rs");
+        let at = src.find("/// The place in Init's order").expect("INIT_AT's doc comment");
+        let end = src[at..].find("pub const INIT_AT: &[u32] = &[];\n\n").expect("an empty INIT_AT") + at;
+        let before = format!("{}{}", &src[..at], &src[end + "pub const INIT_AT: &[u32] = &[];\n\n".len()..]);
+        assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+        let placed = src.replace("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 0];");
+        assert_ne!(source_hash(placed.as_bytes(), &[1, 0]), source_hash(src.as_bytes(), &[]));
+        // places that rise count only pruned states that fail nothing, whose order a model
+        // without places has too, so its older checkpoints resume
+        let skipped = src.replace("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 3];");
+        assert_eq!(source_hash(skipped.as_bytes(), &[1, 3]), source_hash(src.as_bytes(), &[]));
+        // only the declaration of the model's own places is left out
+        assert_ne!(source_hash(skipped.as_bytes(), &[1, 2]), source_hash(src.as_bytes(), &[]));
+        let tied = src.replace("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 1];");
+        assert_ne!(source_hash(tied.as_bytes(), &[1, 1]), source_hash(src.as_bytes(), &[]));
+        // a blank line is code to the hash anywhere but after the empty declaration
+        let spaced = src.replace("pub const INIT_PRUNED: &[u32] = &[];\n", "pub const INIT_PRUNED: &[u32] = &[];\n\n");
+        assert_ne!(source_hash(spaced.as_bytes(), &[]), source_hash(src.as_bytes(), &[]));
+    }
+
+    /// A v1 checkpoint saved before `totals.init` existed must recover the seed count from the
+    /// loaded model rather than defaulting to 0, while a malformed `totals.init` is rejected
+    #[cfg(not(feature = "sweep"))]
+    #[test]
+    fn legacy_v1_checkpoint_without_init_recovers_seed_count() {
+        type P = crate::generated::trace_diehard::Params;
+        let dir = std::env::temp_dir().join(format!("warpspec-v1-ckpt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let data_name = "ckpt-0";
+        let data = dir.join(data_name);
+        fs::create_dir_all(&data).expect("data dir");
+        // one visited key and one frontier state (matching DieHard's 1-word state)
+        let key: u64 = 0x1234_5678_9abc_def0;
+        let state: u64 = 0;
+        let write_words = |path: &Path, words: &[u64]| -> String {
+            let mut sum = Sum::new();
+            sum.add(words);
+            fs::write(path, as_bytes(words)).expect("write words");
+            format!("{:016x}", sum.0)
+        };
+        let v_sum = write_words(&data.join("visited-0.bin"), &[key]);
+        let f_sum = write_words(&data.join("frontier.bin"), &[state]);
+        let id = identity::<P>(true);
+        let write_manifest = |totals: Value| {
+            let mut m = json!({
+                "format": FORMAT,
+                "version": VERSION,
+                "seq": 0,
+                "mode": "plain",
+                "data": data_name,
+                "identity": id,
+                "totals": totals,
+                "visited": [{"kind": "keys", "file": "visited-0.bin", "words": 1, "sum": v_sum}],
+                "frontier": {"file": "frontier.bin", "words": 1, "sum": f_sum, "states": 1},
+                "milliseconds": 10,
+            });
+            let sum = format!("{:016x}", fnv(canonical(&m).as_bytes()));
+            m["checksum"] = Value::String(sum);
+            fs::write(dir.join(MANIFEST), serde_json::to_vec_pretty(&m).expect("json")).expect("write manifest");
+        };
+
+        // missing `init` (v1 checkpoint from base)
+        write_manifest(json!({"generated_all": 1, "generated_in_model": 1, "distinct": 1, "depth": 0, "widest_level": 1}));
+        let args = CheckpointArgs { checkpoint: None, checkpoint_interval: None, recover: Some(dir.clone()) };
+        let mut sess = Session::open::<P>(&args, Mode::Plain, true).expect("open legacy checkpoint").expect("active");
+        let loaded = sess.take_resume().expect("resume");
+        assert_eq!(loaded.tot.init, 1);
+        drop(sess);
+
+        // malformed `init` must be rejected as corrupt
+        write_manifest(json!({"init": "bad", "generated_all": 1, "generated_in_model": 1, "distinct": 1, "depth": 0, "widest_level": 1}));
+        let err = Session::open::<P>(&args, Mode::Plain, true).err().expect("malformed init fails");
+        assert!(format!("{err:#}").contains("corrupt"), "{err:#}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
