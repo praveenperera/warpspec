@@ -105,7 +105,7 @@ impl<'a> Gen<'a> {
         };
         let V::RtFun(dom, es) = m else { unreachable!() };
         match other {
-            V::Seq(t, c) => return self.rtfun_eq_seq(cx, m, t, c),
+            V::Seq(t, c, _) => return self.rtfun_eq_seq(cx, m, t, c),
             // a function among several: equal to the one it is
             V::E(u, _) => {
                 let mut acc = V::C(CV::Bool(false));
@@ -230,7 +230,7 @@ impl<'a> Gen<'a> {
                 _ => None,
             },
             V::X(sx) => match &**sx {
-                SetX::FuncSet(d, c) => Some((d.clone(), c.clone())),
+                SetX::FuncSet(d, c, _) => Some((d.clone(), c.clone())),
                 _ => None,
             },
             _ => None,

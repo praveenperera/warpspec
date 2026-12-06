@@ -42,6 +42,7 @@
 - The generator handles more specs: variables that start as a model value and later hold records, per-key `TypeOK` bounds, Init values of differing shapes, and more.
 - A false `Assert` in an action exits 14, as in TLC, and `--coverage` lists each action where the spec defines it.
 - A malformed cfg gets TLC's own `-tool` message code, and `warpspec tlc -continue` exits 0 after invariant violations, as TLC does.
+- The startup checks follow TLC's order and exit codes: cfg overrides of operator symbols, standard operators and module-scoped `<-[M]` names, INVARIANT and PROPERTY levels (76), tautologies (77), and membership errors TLC raises.
 - Liveness `PROPERTIES` are checked under a cfg's `VIEW`, as TLC checks them, `[A]_v` and `<<A>>_v` inside an action (MCRealTimeHourClock's `RTnow`) work, and specs with huge Init or constant sets (`CoffeeCan3000Beans`, `MCQuicksort`) or recursion over a state's data (`MCNano`) generate instead of running out of memory.
 
 ### Fixes
@@ -54,6 +55,12 @@
 - Comparing sets of functions or records, and the keys of `@@`, raises TLC's error where TLC does.
 - Prints and file writes in constant definitions and `ASSUME`s happen exactly once under the default backend, and an `ASSUME` that calls a Java operator warpspec cannot compute stops as unsupported (exit 1) instead of failing as false.
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
+- A state holding a set TLC cannot fingerprint, such as `{1, TRUE}`, stops the check as TLC does instead of passing, and membership in nested sets, `Seq(S)` and `Nat`, `Int` or `STRING` raises TLC's errors.
+- Membership in `Seq(S)`, `S \X T`, `[D -> S]`, `[f : S]` and `SUBSET S` takes a value as TLC does: a sequence's elements are tested only up to its length and its first element outside, and a function that is no sequence, a record tested against a product, or a domain TLC cannot compare with `D` raises TLC's error.
+- A standard operator that a loaded module computes in Java, even one loaded only by a named `INSTANCE`, is the Java method wherever the cfg names it (`INVARIANT`, `CONSTRAINT`, `x <- Nat`), as in TLC (exit 151), though the spec defines or declares the same name.
+- An unscoped cfg override reaches a named instance's references to the declaration it overrides, as in TLC, and a PROPERTY conjunct that is FALSE, or a `CONSTANT <-` that fails to compute, is refused at startup (exit 151). `ENABLED`, `TLCGet` and infix `\/` chains no longer make a PROPERTY a false tautology.
+- A PROPERTY's `LET` takes its level from its body, as in TLC, so an unused definition that reads the state no longer hides a tautology (exit 77). What a PROPERTY's constant parts print is printed once, before TLC's verdict, and `warpspec tlc -tool` reports a PROPERTY TLC cannot build a tableau for with TLC's message code (2215, 2214, or 2179 inside its general error).
+- `{{TRUE, 1}} \subseteq {}` is FALSE, as in TLC, which compares no element of a one-element set. The generator contract is now 3, so warpspec refuses a `tla-gpu-gen` from before these startup outcomes.
 - Multi-bound action `\E` varies its first bound fastest, and an action's `\A` over a set known only while checking walks its members in TLC's order (first, then the rest last first) when its body forks, raises, or runs effects (`TLCSet`, `Print`/`PrintT`), so the first trace, register values, and the state a `VIEW` keeps match TLC's. That holds for a set of interned values too, which used to stop generation.
 - An action's `\E` over `SUBSET S` tries the subsets in TLC's order, smallest first, and a set of strings is taken in TLC's order, by when TLC interned each string, not alphabetically. Under a `VIEW` the wrong order could keep a different state for a view and pass a property TLC finds violated.
 - Under a `VIEW`, a liveness check stops with an error when any fair accepting component, not only the one it reports, has a step whose concrete replay TLC can fail on, or when multiple incomparable fair accepting components make TLC's counterexample depend on its fingerprint order.

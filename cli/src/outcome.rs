@@ -150,6 +150,62 @@ pub enum EvalError {
     /// computes a state, `TLC can't handle a number this big`; TLC reads the cfg's numbers
     /// first, so `in_cfg` is TLC's general error rather than its message for a spec's
     NumberTooBig { numeral: String, in_cfg: bool },
+    /// The cfg's INVARIANT names a definition with primes or temporal operators, which TLC
+    /// refuses before it computes a state (`EC.TLC_INVARIANT_VIOLATED_LEVEL`, exit 76)
+    InvariantLevel(String),
+    /// The PROPERTYs' temporal conjuncts simplify to TRUE, so TLC finds their negation
+    /// unsatisfiable and refuses them as a tautology (`EC.TLC_LIVE_FORMULA_TAUTOLOGY`, exit 77)
+    Tautology,
+    /// A constant part of PROPERTY `property` fails to evaluate, or is no Boolean, as TLC
+    /// builds its liveness tableau before it checks the ASSUMEs: TLC's general error, exit 255
+    Temporal {
+        property: String,
+        failure: TemporalFailure,
+    },
+}
+
+/// Why TLC failed to build a temporal formula's tableau, as the generator words it in TLC's
+/// words (`TableauError` in gen/src/liveness.rs), which tells TLC's message codes apart
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TemporalFailure {
+    /// A constant part is no Boolean, `EC.TLC_EXPECTED_VALUE`, naming the expression
+    NotBoolean(String),
+    /// `<><<A>>_v` under no `[]`, `EC.TLC_LIVE_WRONG_FORMULA_FORMAT`
+    ActionForm,
+    /// `x \div 0` in a constant part, `EC.TLC_MODULE_DIVISION_BY_ZERO`, which TLC frames inside
+    /// the EvalException it reports as its general error
+    DivisionByZero,
+    /// Any other error, which TLC reports as an EvalException, as the generator words it
+    Eval(String),
+}
+
+impl TemporalFailure {
+    const NOT_BOOLEAN: &str = "TLC expected a boolean value, but did not find one. ";
+    const ACTION_FORM: &str =
+        "Temporal formulas containing actions must be of forms <>[]A or []<>A.";
+    const DIVISION_BY_ZERO: &str = "The second argument of \\div is 0.";
+
+    /// The failure the generator's message `m` reports
+    pub fn parse(m: &str) -> Self {
+        if let Some(e) = m.strip_prefix(Self::NOT_BOOLEAN) {
+            return Self::NotBoolean(e.to_string());
+        }
+        match m {
+            Self::ACTION_FORM => Self::ActionForm,
+            Self::DIVISION_BY_ZERO => Self::DivisionByZero,
+            _ => Self::Eval(m.to_string()),
+        }
+    }
+
+    /// TLC's message, or the generator's for `Eval`
+    pub fn message(&self) -> String {
+        match self {
+            Self::NotBoolean(e) => format!("{}{e}", Self::NOT_BOOLEAN),
+            Self::ActionForm => Self::ACTION_FORM.to_string(),
+            Self::DivisionByZero => Self::DIVISION_BY_ZERO.to_string(),
+            Self::Eval(m) => m.clone(),
+        }
+    }
 }
 
 /// One of TLC's errors in its 32-bit integer arithmetic, each with TLC's message
@@ -524,8 +580,11 @@ impl Verdict {
             Self::PropertyViolated { .. } | Self::LivenessViolated { .. } => 13,
             // TLC's "Evaluating invariant X failed"
             Self::Error(
-                EvalError::Invariant(_) | EvalError::EncodingOverflow(OverflowSite::Invariant(_)),
+                EvalError::Invariant(_)
+                | EvalError::InvariantLevel(_)
+                | EvalError::EncodingOverflow(OverflowSite::Invariant(_)),
             ) => 76,
+            Self::Error(EvalError::Tautology) => 77,
             // TLC's exit for a failed Assert, in Next or a [][A]_v conjunct
             Self::Error(
                 EvalError::Next {
@@ -555,7 +614,7 @@ impl Verdict {
                 // TLC raises it as a general error while it computes a successor
                 OverflowAt::Next { .. } => 255,
             },
-            Self::Error(EvalError::NumberTooBig { .. }) => 255,
+            Self::Error(EvalError::NumberTooBig { .. } | EvalError::Temporal { .. }) => 255,
             // TLC's generic error exit, for any other error evaluating a [][A]_v conjunct
             Self::Error(EvalError::ActionProperty {
                 raised: Raised::Error,
@@ -729,6 +788,19 @@ pub const GEN_SPEC_REJECTED: i32 = 150;
 pub const GEN_CONFIG_REJECTED: i32 = 151;
 /// The generator's exit code for a numeral outside TLC's integers under `--tlc-ints`, TLC's
 pub const GEN_TOO_BIG: i32 = 255;
+/// The generator's exit code for an INVARIANT above state level, TLC's
+pub const GEN_INVARIANT_LEVEL: i32 = 76;
+/// The generator's exit code for PROPERTYs TLC refuses as a tautology, TLC's
+pub const GEN_TAUTOLOGY: i32 = 77;
+/// TLC's words around the invariant's name for an INVARIANT above state level
+/// (`Rejected::InvariantLevel` in gen/src/main.rs)
+const INVARIANT_LEVEL: (&str, &str) = (
+    "The invariant ",
+    " is not a state predicate (one with no primes or temporal operators).",
+);
+/// How the generator words a PROPERTY TLC fails to build the tableau of, before its name and
+/// TLC's error (`Rejected::Temporal` in gen/src/main.rs)
+const TEMPORAL: &str = "Evaluating a constant part of the temporal formula failed in PROPERTY ";
 /// How the generator words that rejection (`Rejected::TooBig` in gen/src/main.rs)
 const TOO_BIG: &str = "TLC can't handle a number this big";
 /// The generator's exit code for an Init whose evaluation raises an error, TLC's
@@ -741,7 +813,24 @@ pub fn parse_generator_failure(stderr: &str, status: Option<i32>) -> Verdict {
     match status {
         Some(GEN_SPEC_REJECTED) => return Stop::new(StopKind::Spec, msg).into(),
         Some(GEN_CONFIG_REJECTED) => return Stop::new(StopKind::Config, msg).into(),
+        Some(GEN_INVARIANT_LEVEL) => {
+            if let Some(n) = msg
+                .strip_prefix(INVARIANT_LEVEL.0)
+                .and_then(|m| m.strip_suffix(INVARIANT_LEVEL.1))
+            {
+                return Verdict::Error(EvalError::InvariantLevel(n.to_string()));
+            }
+        }
+        Some(GEN_TAUTOLOGY) => return Verdict::Error(EvalError::Tautology),
         Some(GEN_TOO_BIG) => {
+            if let Some((property, message)) =
+                msg.strip_prefix(TEMPORAL).and_then(|m| m.split_once(": "))
+            {
+                return Verdict::Error(EvalError::Temporal {
+                    property: property.to_string(),
+                    failure: TemporalFailure::parse(message),
+                });
+            }
             if let Some(rest) = msg.strip_prefix(TOO_BIG) {
                 let (in_cfg, numeral) = match rest.strip_prefix(" in the cfg: ") {
                     Some(n) => (true, n),
@@ -1101,7 +1190,10 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         | EvalError::Init(_)
         | EvalError::InitView
         | EvalError::Int { .. }
-        | EvalError::NumberTooBig { .. } => false,
+        | EvalError::NumberTooBig { .. }
+        | EvalError::InvariantLevel(_)
+        | EvalError::Tautology
+        | EvalError::Temporal { .. } => false,
     }
 }
 

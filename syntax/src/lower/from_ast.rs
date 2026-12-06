@@ -46,6 +46,12 @@ pub fn spelling(symbol: &str) -> Option<&'static str> {
     })
 }
 
+/// SANY's canonical name of the operator symbol `symbol`, such as `\leq` for `=<`, or None
+/// for a name that is no operator symbol
+pub fn canonical_name(symbol: &str) -> Option<&'static str> {
+    Some(ops::get(symbol)?.name)
+}
+
 /// A declared or defined name in the lowered spelling: an operator symbol in [`spelling`]'s,
 /// any other name as it is
 fn name(name: &str) -> String {
@@ -443,20 +449,11 @@ impl Lowerer<'_> {
         let spelled = spelling(&op.name)
             .ok_or_else(|| self.error(op.range, format!("unknown infix operator {}", op.name)))?;
         Ok(match spelled {
-            "/\\" => match l {
-                Ast::And(mut v) => {
-                    v.push(r);
-                    Ast::And(v)
-                }
-                l => Ast::And(vec![l, r]),
-            },
-            "\\/" => match l {
-                Ast::Or(mut v) => {
-                    v.push(r);
-                    Ast::Or(v)
-                }
-                l => Ast::Or(vec![l, r]),
-            },
+            // SANY nests an infix chain to the left and keeps each node binary; TLC's
+            // tableau makes any node below temporal level one atom, so flattening
+            // `(A \/ B) \/ <>C` into one list would change which parts are atoms
+            "/\\" => Ast::And(vec![l, r]),
+            "\\/" => Ast::Or(vec![l, r]),
             "~>" => Ast::Temporal("~>", vec![l, r]),
             "\\X" => Ast::Product(vec![l, r]),
             other => Ast::Bin(other, Box::new(l), Box::new(r)),

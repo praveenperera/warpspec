@@ -57,6 +57,29 @@ fn names_of(x: &lower::Expanded) -> Vec<&str> {
     x.defs.iter().map(|d| d.name.as_str()).collect()
 }
 
+/// An infix `/\` chain as SANY nests it, to the left with two items per node
+fn and_chain(xs: Vec<Ast>) -> Ast {
+    xs.into_iter()
+        .reduce(|l, r| Ast::And(vec![l, r]))
+        .expect("one conjunct or more")
+}
+
+/// The items of an infix `/\` chain, read off its left spine
+fn and_items(a: &Ast) -> Vec<&Ast> {
+    let mut items = vec![];
+    let mut at = a;
+    while let Ast::And(xs) = at {
+        let [l, r] = xs.as_slice() else {
+            panic!("{xs:?}")
+        };
+        items.push(r);
+        at = l;
+    }
+    items.push(at);
+    items.reverse();
+    items
+}
+
 fn bound(n: &str, set: Ast) -> Bound {
     Bound {
         names: vec![n.to_owned()],
@@ -89,10 +112,10 @@ Cdot == A \cdot B
 ===="#,
     );
     let ne = bin("#", num(1), num(2));
-    assert_eq!(*body(&m, "Ne"), Ast::And(vec![ne.clone(), ne.clone(), ne]));
+    assert_eq!(*body(&m, "Ne"), and_chain(vec![ne.clone(), ne.clone(), ne]));
     assert_eq!(
         *body(&m, "Le"),
-        Ast::And(vec![
+        and_chain(vec![
             bin("<=", num(1), num(2)),
             bin("<=", num(1), num(2)),
             bin("<=", num(1), num(2)),
@@ -101,7 +124,7 @@ Cdot == A \cdot B
         ])
     );
     let iff = bin("<=>", Ast::Bool(true), Ast::Bool(false));
-    assert_eq!(*body(&m, "Eq"), Ast::And(vec![iff.clone(), iff]));
+    assert_eq!(*body(&m, "Eq"), and_chain(vec![iff.clone(), iff]));
     let set = |n| Ast::SetEnum(vec![num(n)]);
     assert_eq!(
         *body(&m, "Sets"),
@@ -118,16 +141,14 @@ Cdot == A \cdot B
     let t = || Ast::Bool(true);
     assert_eq!(
         *body(&m, "Neg"),
-        Ast::And(vec![
+        and_chain(vec![
             Ast::Not(Box::new(t())),
             Ast::Not(Box::new(t())),
             Ast::Not(Box::new(Ast::Bool(false))),
             bin("=", Ast::Neg(Box::new(num(1))), num(0)),
         ])
     );
-    let Ast::And(misc) = body(&m, "Misc") else {
-        panic!("{:?}", body(&m, "Misc"))
-    };
+    let misc = and_items(body(&m, "Misc"));
     let ops: Vec<&str> = misc
         .iter()
         .map(|x| match x {
@@ -178,10 +199,10 @@ TQ == \EE t : t = x
         ])
     );
     let xy = bin("=", id("x"), id("y"));
-    let flat = Ast::And(vec![x1.clone(), y2.clone(), xy.clone()]);
-    assert_eq!(*body(&m, "Infix"), flat);
-    // an infix conjunction extends a list on its left, parenthesized or not, as in tla-mc
-    assert_eq!(*body(&m, "Grouped"), flat);
+    let nested = and_chain(vec![x1.clone(), y2.clone(), xy.clone()]);
+    assert_eq!(*body(&m, "Infix"), nested);
+    // an infix conjunction nests to the left as SANY's tree does, parenthesized or not
+    assert_eq!(*body(&m, "Grouped"), nested);
     let pair = Ast::SetEnum(vec![num(1), num(2)]);
     assert_eq!(
         *body(&m, "Q"),
@@ -289,7 +310,7 @@ Lab == lab :: x = 1
     );
     assert_eq!(
         *body(&m, "A"),
-        Ast::And(vec![
+        and_chain(vec![
             bin(
                 "=",
                 Ast::Prime(Box::new(id("x"))),
@@ -308,7 +329,7 @@ Lab == lab :: x = 1
     );
     assert_eq!(
         *body(&m, "Fair"),
-        Ast::And(vec![
+        and_chain(vec![
             Ast::Temporal("WF", vec![id("vars"), id("A")]),
             Ast::Temporal("SF", vec![Ast::Tuple(vec![id("x")]), id("A")]),
         ])
@@ -316,7 +337,7 @@ Lab == lab :: x = 1
     let x_is = |n| bin("=", id("x"), num(n));
     assert_eq!(
         *body(&m, "Live"),
-        Ast::And(vec![
+        and_chain(vec![
             Ast::Temporal("[]", vec![Ast::Temporal("<>", vec![x_is(1)])]),
             Ast::Temporal("~>", vec![x_is(0), x_is(1)]),
             Ast::Temporal("ENABLED", vec![id("A")]),
@@ -338,19 +359,17 @@ Lab == lab :: x = 1
             ]
         )
     );
-    let Ast::And(lit) = body(&m, "Lit") else {
-        panic!()
-    };
+    let lit = and_items(body(&m, "Lit"));
     // a string keeps its Unicode characters
     assert_eq!(
-        lit[0],
+        *lit[0],
         Ast::Record(vec![
             ("f".into(), num(1)),
             ("g".into(), Ast::Str("é".into()))
         ])
     );
     assert_eq!(
-        lit[1],
+        *lit[1],
         bin(
             "\\in",
             id("r"),
@@ -359,12 +378,10 @@ Lab == lab :: x = 1
     );
     assert!(matches!(&lit[2], Ast::Bin("\\in", _, f) if matches!(**f, Ast::FuncSet(..))));
     assert_eq!(
-        lit[3],
+        *lit[3],
         bin("=", Ast::Field(Box::new(id("r")), "f".into()), num(1))
     );
-    let Ast::And(set) = body(&m, "Set") else {
-        panic!()
-    };
+    let set = and_items(body(&m, "Set"));
     let kinds: Vec<&str> = set
         .iter()
         .map(|x| match x {
@@ -416,7 +433,7 @@ Qualified == I!Op /\ I!J!Op(1) /\ P(1)!Op(2) /\ D!2 /\ T!:
     };
     assert_eq!(
         *body(&m, "Apply"),
-        Ast::And(vec![
+        and_chain(vec![
             apply("F", vec![lam("+"), num(1)]),
             apply(
                 "F",
@@ -433,7 +450,7 @@ Qualified == I!Op /\ I!J!Op(1) /\ P(1)!Op(2) /\ D!2 /\ T!:
     );
     assert_eq!(
         *body(&m, "Qualified"),
-        Ast::And(vec![
+        and_chain(vec![
             id("I!Op"),
             apply("I!J!Op", vec![num(1)]),
             apply("P!Op", vec![num(1), num(2)]),
@@ -987,7 +1004,7 @@ C == INSTANCE Inner WITH ctr <- c, Max <- 2
     assert_eq!(x.defs[2].body, bin("=", id("C!__sub_ctr"), num(0)));
     assert_eq!(
         x.defs[3].body,
-        Ast::And(vec![
+        and_chain(vec![
             bin("<", id("C!__sub_ctr"), id("C!__sub_Max")),
             bin(
                 "=",

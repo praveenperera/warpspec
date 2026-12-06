@@ -249,6 +249,9 @@ impl Report {
                     } => ("action_property_evaluation", None),
                     EvalError::Init(_) => ("init_evaluation", None),
                     EvalError::InitView => ("view_evaluation", None),
+                    EvalError::InvariantLevel(n) => ("invariant_level", Some(n.clone())),
+                    EvalError::Tautology => ("tautology", None),
+                    EvalError::Temporal { .. } => ("temporal_evaluation", None),
                     EvalError::NumberTooBig { .. } => ("number_too_big", None),
                     EvalError::Int { at, error } => (
                         match error {
@@ -273,9 +276,8 @@ impl Report {
                         ..
                     }
                     | EvalError::Next { action, .. } => error["action"] = json!(action),
-                    EvalError::ActionProperty { property, .. } => {
-                        error["property"] = json!(property)
-                    }
+                    EvalError::ActionProperty { property, .. }
+                    | EvalError::Temporal { property, .. } => error["property"] = json!(property),
                     _ => {}
                 }
                 if let EvalError::NumberTooBig { numeral, in_cfg } = e {
@@ -954,6 +956,9 @@ pub fn describe(v: &Verdict) -> String {
             Raised::Assert => format!("Error: Evaluating action property {property} failed: the first argument of Assert evaluated to FALSE."),
             Raised::Error => format!("Error: Evaluating action property {property} failed."),
         },
+        Verdict::Error(EvalError::InvariantLevel(n)) => format!("Error: The invariant {n} is not a state predicate (one with no primes or temporal operators)."),
+        Verdict::Error(EvalError::Tautology) => "Error: Temporal formula is a tautology (its negation is unsatisfiable).".to_string(),
+        Verdict::Error(EvalError::Temporal { property, failure }) => format!("Error: Evaluating a constant part of the temporal property {property} failed as TLC builds its tableau: {}", failure.message()),
         Verdict::Error(EvalError::Init(m)) => format!("Error: {m}."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a), .. })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed."),
         Verdict::Error(EvalError::Int { at: OverflowAt::Invariant { name, initial: false }, error }) => format!("Error: Evaluating invariant {name} failed.\n{}", error.message()),
@@ -1027,7 +1032,10 @@ pub fn eval_hint(
             }
             | EvalError::Assumption(_)
             | EvalError::Int { .. }
-            | EvalError::NumberTooBig { .. },
+            | EvalError::NumberTooBig { .. }
+            | EvalError::InvariantLevel(_)
+            | EvalError::Tautology
+            | EvalError::Temporal { .. },
             _,
         ) => None,
     }

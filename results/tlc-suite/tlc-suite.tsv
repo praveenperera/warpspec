@@ -1,580 +1,580 @@
 model	spec	tlc_exit	tlc_distinct	tlc_generated	warpspec_exit	warpspec_result	warpspec_distinct	warpspec_generated	class	detail	tlc_s	warpspec_s
-AS/AS	AS.tla	75			1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.30	0.32
-ActionLevelPropA	ActionLevelProp.tla	151			1	stopped:generation			expected_unsupported	PROPERTY ActionLivePropA has an action-level conjunct; TLC takes [][A]_v or <><<A>>_v (--skip-liveness checks safety only)	0.26	0.02
-ActionLevelPropB	ActionLevelProp.tla	151			1	stopped:generation			expected_unsupported	PROPERTY ActionLivePropB has an action-level conjunct; TLC takes [][A]_v or <><<A>>_v (--skip-liveness checks safety only)	0.27	0.02
-ActionLevelPropC	ActionLevelProp.tla	151			1	stopped:generation			expected_unsupported	PROPERTY ActionLivePropC has an action-level conjunct; TLC takes [][A]_v or <><<A>>_v (--skip-liveness checks safety only)	0.28	0.02
-ActionLevelPropD	ActionLevelProp.tla	151			1	stopped:generation			expected_unsupported	PROPERTY ActionLivePropD: temporal formula outside the supported fragment: BoxAction(Ident("Next"), Ident("vars")) (--skip-liveness checks safety only)	0.26	0.02
-ActionLevelPropE	ActionLevelProp.tla	151			1	stopped:generation			expected_unsupported	PROPERTY ActionLivePropE: temporal formula outside the supported fragment: Temporal("<<>>_", [Ident("Next"), Ident("vars")]) (--skip-liveness checks safety only	0.39	0.04
-AliasLasso	Alias.tla	13	4	5	1	stopped:generation			expected_unsupported	POSTCONDITION PostConditionLasso is not supported	1.74	0.07
-AliasSafetyProp	Alias.tla	12	4	5	13	violation	4	5	mismatch	TLC exits 12 (Temporal property SafetyProp was violated.), warpspec 13 (violation: )	1.94	0.25
-AliasStuttering	Alias.tla	13	4	5	1	stopped:generation			expected_unsupported	POSTCONDITION PostConditionStuttering is not supported	1.31	0.05
-AliasStutteringSimu	Alias.tla	13	4	5	13	violation	4	5	match		0.96	0.12
-AssertExpressionStack	AssertExpressionStack.tla	14	2	2	75	error:encoding_overflow			mismatch	TLC exits 14 (The first argument of Assert evaluated to FALSE; the second argument was:), warpspec 75 (error:encoding_overflow: Error: Encoding overflow computing a successor with action Next: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed.)	0.67	0.08
-AssignmentInit	AssignmentInit.tla	11	5	6	11	deadlock			match		0.66	0.08
-AssignmentInitExpensive	AssignmentInitExpensive.tla	0	1	10002	0	ok	1	2	match		0.54	1.08
-AssignmentInitNeg	AssignmentInitNeg.tla	0	1	2	0	ok	1	2	match		0.89	0.07
-AssignmentNext	AssignmentNext.tla	0	2	3	0	ok	2	3	match		0.96	0.06
-AssignmentNext2	AssignmentNext2.tla	0	2	3	0	ok	2	3	match		0.93	0.08
-AssignmentNext3	AssignmentNext3.tla	0	5	26	0	ok	5	26	match		0.78	0.07
-BagsTest	BagsTest.tla	0	0	0	10	error:assumption			mismatch	warpspec reports an error TLC does not; TLC exits 0 (), warpspec 10 (error:assumption: Error: ASSUME at line 47, col 7 to line 47, col 18 of module BagsTest: evaluation error: "a" compared with the members of Nat.)	0.74	0.04
-BidirectionalTransitions1	BidirectionalTransitions.tla	0	3	13	0	ok	3	13	match		0.57	0.07
-BidirectionalTransitions1Bx	BidirectionalTransitions.tla	13	3	13	13	violation	3	13	match		0.51	0.07
-BidirectionalTransitions1By	BidirectionalTransitions.tla	13	3	13	13	violation	3	13	match		0.49	0.07
-BidirectionalTransitions2	BidirectionalTransitions.tla	0	4	9	0	ok	4	9	match		0.44	0.06
-BidirectionalTransitions2Cx	BidirectionalTransitions.tla	13	4	9	13	violation	4	9	match		0.44	0.06
-BidirectionalTransitions2Cy	BidirectionalTransitions.tla	13	4	9	13	violation	4	9	match		0.42	0.06
-Bug156/TE	TE.tla	150			150	stopped:spec			match		1.98	0.43
-Bug279/InitStateBug	InitStateBug.tla	11	3	3	1	stopped:generation			expected_unsupported	a constant set of 1048576 members meets a sparse set, past the 260 the generator unrolls	1.11	28.28
-Calculator	Calculator.tla	150			1	stopped:generation			expected_unsupported	POSTCONDITION Stats is not supported	1.27	0.04
-CodePlexBug08/AgentRing790MC	AgentRing.tla	0	120	361	0	ok	120	361	match		0.65	0.08
-CodePlexBug08/AgentRingMC	AgentRingMC.tla	13	120	361	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	1.27	0.02
-CodePlexBug08/EWD840MC1	EWD840MC1.tla	11	1420	14200	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	4.13	0.06
-CodePlexBug08/EWD840MC2	EWD840MC2.tla	11	1420	14200	11	deadlock			match		5.77	2.51
-CodePlexBug08/EWD840MC3	EWD840MC3.tla	11	1420	14200	11	deadlock			match		0.98	0.17
-CodePlexBug08/EWD840MC4	EWD840MC4.tla	11	1420	14200	11	deadlock			match		1.85	0.24
-CodePlexBug08/InlineMC	InlineMC.tla	11	32624	652402	11	deadlock			match		2.09	3.06
-CodePlexBug08/MC	MC.tla	11	11	18	11	deadlock			match		0.73	0.05
-CodePlexBug08/MCa	MCa.tla	11	11	18	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	1.45	0.03
-CodePlexBug21	CodePlexBug21.tla	0	0	0	0	ok	0	0	match		2.05	0.08
-ConstantContextTLCCache	ConstantContextTLCCache.tla	0	1	2	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 26, col 8 to line 26, col 17 of module ConstantContextTLCCache (TLCExt!TLCCache is implemented by 	2.36	0.13
-ConstantOperatorConfiguration	ConstantOperatorConfiguration.tla	12	3	3	12	violation			match		0.96	0.13
-Continue	Continue.tla	12	2	3	12	violation			match		0.77	0.12
-CyclicRedefineInit	CyclicRedefine.tla	75	0	0	1	stopped:generation			expected_unsupported	the cfg substitutes ReDefInv for Inv, and ReDefInv refers back to Inv through the cfg's substitutions, on which TLC overflows its stack	0.91	0.03
-CyclicRedefineInstance	CyclicRedefineInstance.tla	12	2	3	12	violation			match		0.63	0.04
-CyclicRedefineNext	CyclicRedefine.tla	255	1	1	1	stopped:generation			expected_unsupported	the cfg substitutes ReDefNext for Next, and ReDefNext refers back to Next through the cfg's substitutions, on which TLC overflows its stack	0.47	0.03
-CyclicRedefineOp	CyclicRedefine.tla	255	1	1	0	ok	2	13	mismatch	TLC exits 255 (This was a Java StackOverflowError. It was probably the result), warpspec 0 (ok: )	0.51	0.09
-CyclicRedefineSubAction	CyclicRedefine.tla	255	1	1	1	stopped:generation			expected_unsupported	A: calls nest past 4096; RECURSIVE over a runtime value with too many cases does not unroll at generation time	0.68	4.43
-CyclicRedefineVars	CyclicRedefineVars.tla	255			1	stopped:generation			expected_unsupported	the cfg substitutes ReDefB for B, and ReDefB refers back to B through the cfg's substitutions, on which TLC overflows its stack	0.52	0.05
-DepthFirstErrorTrace	DepthFirstErrorTrace.tla	12	8	8	12	violation			match		0.64	0.09
-DepthFirstTerminate	DepthFirstTerminate.tla	0	349	399	0	ok	349	399	match		0.97	0.07
-DieHard	DieHard.tla	12	54	252	12	violation			match		1.34	0.09
-DieHardAliasSub	DieHardAlias.tla	12	54	252	12	violation			match		1.17	0.12
-DieHardAliasSub2	DieHardAlias.tla	12	54	252	12	violation			match		1.47	0.11
-DieHardAliasSup	DieHardAlias.tla	12	54	252	1	stopped:generation			expected_unsupported	ALIAS AliasSup cannot be evaluated: TLCGet("level") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the ca	0.81	0.05
-DieHardTLA	DieHardTLA.tla	0	16	97	1	stopped:generation			expected_unsupported	POSTCONDITION PossibleCounts is not supported	0.69	0.03
-DieHardTLAPA	DieHardTLA.tla	10	16	97	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.75	0.05
-DiffTrace	DiffTrace.tla	12	5	5	12	violation			match		0.71	0.07
-DiffTraceAlias	DiffTraceAlias.tla	12	5	5	12	violation			match		0.55	0.07
-DiffTraceAliasLasso	DiffTraceAlias.tla	11	5	5	11	deadlock			match		0.46	0.10
-DiffTraceAliasSafetyProp	DiffTraceAlias.tla	11	5	5	11	deadlock			match		0.80	0.11
-DiffTraceFailingAlias	DiffTrace.tla	12	5	5	1	stopped:generation			expected_unsupported	ALIAS FailingAlias: no operator FailingAlias is defined	0.72	0.04
-DiffTraceLasso	DiffTrace.tla	151			151	stopped:config			match		0.42	0.03
-DiffTraceMixedAlias	DiffTrace.tla	12	5	5	1	stopped:generation			expected_unsupported	ALIAS MixedAlias: no operator MixedAlias is defined	0.48	0.03
-DiffTraceMixedAliasLasso	DiffTrace.tla	151			151	stopped:config			match		0.57	0.03
-DiffTraceSafetyProp	DiffTrace.tla	151			151	stopped:config			match		0.67	0.03
-DiffTraceThreeStates	DiffTrace.tla	12	3	3	12	violation			match		0.75	0.06
-DiffTraceTwoStates	DiffTrace.tla	12	2	2	12	violation			match		0.51	0.06
-DiffTraceTypeChange	DiffTraceTypeChange.tla	12	4	4	12	violation			match		0.64	0.09
-DiffTraceTypeChangeLasso	DiffTraceTypeChange.tla	11	4	4	11	deadlock			match		1.61	0.10
-DistributedTrace	DistributedTrace.tla	12	20	29	12	violation			match		1.38	0.07
-DoInitFunctor/DoInitFunctorEvalException	DoInitFunctorEvalException.tla	75	0	1	1	stopped:generation			expected_unsupported	constraint const_4711 on an initial state is not constant: C(Set([]))	0.76	0.02
-DoInitFunctor/DoInitFunctorInvariant	DoInitFunctorInvariant.tla	12			12	violation			match		0.65	0.05
-DoInitFunctor/DoInitFunctorInvariantContinue	DoInitFunctorInvariantContinue.tla	12			12	violation			match		0.88	0.06
-DoInitFunctor/DoInitFunctorMinimalErrorStack	DoInitFunctorMinimalErrorStack.tla	75	1	1	1	stopped:generation			expected_unsupported	invariant Inv: expected an integer, got Fun([(Int(1), I("v7")), (Int(2), I("v9"))])	1.20	0.02
-DoInitFunctor/DoInitFunctorProperty	DoInitFunctorProperty.tla	13			13	violation	10	10	match		0.55	0.03
-EWD840/MC	MC.tla	timeout			timeout				timeout	both timed out	90.71	90.22
-EWD840/MC02	MC02.tla	11	28	96	1	stopped:generation			expected_unsupported	unsupported temporal operator ENABLED in SPECIFICATION	1.38	0.02
-EWD840/MC03Sim	MC03Sim.tla	11	3816	49126	11	deadlock			match		0.99	0.47
-EWD840/MC06	MC06.tla	11	78376	1860752	11	deadlock			match		18.47	2.68
-EWD998/EWD998	EWD998.tla	11	3496	9472	timeout				timeout	warpspec timed out	1.58	90.24
-EWD998/EWD998Chan	EWD998Chan.tla	0	502	1686	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	1.62	0.03
-Echo/MCEcho	MCEcho.tla	0	75	116	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.96	0.03
-Empty	Empty.tla	0	0	0	0	ok	0	0	match		1.06	0.08
-EmptyOrderOfSolutions	EmptyOrderOfSolutions.tla	77			0	ok	2	3	mismatch	TLC exits 77 (Temporal formula is a tautology (its negation is unsatisfiable).), warpspec 0 (ok: )	1.67	0.07
-EmptySetEqAssume	EmptySetEqAssume.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 44, col 8 to line 44, col 26 of module EmptySetEqAssume (cannot enumerate the infinite set Nat), a	0.95	0.06
-EmptySetEqStates	EmptySetEqStates.tla	0	4	38	1	stopped:generation			expected_unsupported	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing	1.06	0.06
-EmptySetEqStatesRcd	EmptySetEqStates.tla	0	1	3	1	stopped:generation			expected_unsupported	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing	2.58	0.05
-EmptySubsetEq	EmptySubsetEq.tla	75	1	1	12	violation			mismatch	TLC exits 75 (TLC threw an unexpected exception.), warpspec 12 (violation: )	0.95	0.04
-EvalOrder/InitEvalOrder1	InitEvalOrder.tla	0	1	2	0	ok	1	2	match		0.93	0.03
-EvalOrder/InitEvalOrder2	InitEvalOrder.tla	0	1	2	0	ok	1	2	match		0.95	0.03
-EvalOrder/InitEvalOrder3	InitEvalOrder.tla	0	1	2	0	ok	1	2	match		1.66	0.03
-EvalOrder/InitEvalOrder4	InitEvalOrder.tla	0	1	2	0	ok	1	2	match		0.57	0.05
-EvalOrder/InitEvalOrderBasic	InitEvalOrderBasic.tla	0	1	2	0	ok	1	2	match		0.53	0.06
-EvaluatingValueTest	EvaluatingValueTest.tla	76	2	2	75	error:encoding_overflow			mismatch	TLC exits 76 (Evaluating invariant Inv failed.), warpspec 75 (error:encoding_overflow: Error: Encoding overflow computing a successor with action A: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed.)	1.94	0.12
-FingerprintExceptionHang	FingerprintExceptionHang.tla	75	3	2	1	stopped:generation			expected_unsupported	expected a set, got 1	2.78	0.07
-FingerprintExceptionInit	FingerprintExceptionInit.tla	75	0	1	1	stopped:generation			expected_unsupported	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing	0.74	0.02
-FingerprintExceptionNext	FingerprintExceptionNext.tla	75	1	2	0	ok	2	3	mismatch	TLC exits 75 (TLC threw an unexpected exception.), warpspec 0 (ok: )	1.38	0.07
-Github1037	Github1037.tla	0	5	6	0	ok	5	6	match		1.03	0.10
-Github1145	Github1145.tla	0	0	0	0	ok	0	0	match		0.82	0.06
-Github1145b	Github1145b.tla	12			12	violation			match		0.65	0.05
-Github1147	Github1147.tla	12	50	51	1	stopped:generation			expected_unsupported	POSTCONDITION Post is not supported	0.77	0.02
-Github1161	Github1161.tla	0	9	10	1	stopped:generation			expected_unsupported	PROPERTY PropertyG: unknown operator Op (--skip-liveness checks safety only)	1.97	0.11
-Github1161Violated	Github1161.tla	12	7	7	12	violation			match		0.82	0.18
-Github1198a	Github1198.tla	0	2	3	0	ok	2	3	match		0.63	0.06
-Github1198b	Github1198.tla	0	2	3	0	ok	2	3	match		1.88	0.12
-Github1198c	Github1198.tla	0	2	3	0	ok	2	3	match		0.71	0.08
-Github1198d	Github1198.tla	0	2	3	0	ok	2	3	match		0.65	0.06
-Github1198e	Github1198.tla	0	2	3	0	ok	2	3	match		1.38	0.11
-Github1198f	Github1198.tla	0	2	3	0	ok	2	3	match		1.68	0.06
-Github1198g	Github1198.tla	0	2	3	0	ok	2	3	match		0.86	0.05
-Github1198h	Github1198.tla	0	2	3	0	ok	2	3	match		0.50	0.12
-Github1244b	Github1244.tla	0	2	3	1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	1.38	0.06
-Github1244c	Github1244.tla	0	2	3	0	ok	2	3	match		0.61	0.08
-Github1389	Github1389.tla	0	2	3	0	ok	2	3	match		0.61	0.10
-Github1389Counting	Github1389Counting.tla	12	2	5	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	1.96	0.03
-Github1389Loops	Github1389Loops.tla	255			timeout				timeout	warpspec timed out	1.80	90.15
-Github1389StateGuard	Github1389StateGuard.tla	255			timeout				timeout	warpspec timed out	10.23	90.14
-Github1389Violated	Github1389Violated.tla	13	2	3	13	violation	2	3	match		0.63	0.09
-Github1389ViolatedB	Github1389ViolatedB.tla	13	2	3	13	violation	2	3	match		1.52	0.07
-Github1389ViolatedC	Github1389ViolatedC.tla	13	100	10001	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.80	0.03
-Github1445	Github1445.tla	0	49163	98339	1	stopped:generation			expected_unsupported	generated code is 314 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)	8.59	25.34
-Github1445b	Github1445.tla	0	16392	32776	0	ok	16392	32776	match		1.74	5.34
-Github1445c	Github1445.tla	0	16392	32776	0	ok	16392	32776	match		1.77	18.66
-Github1445d	Github1445.tla	0	16392	32776	0	ok	16392	32776	match		2.26	3.14
-Github1445e	Github1445.tla	0	16392	32776	0	ok	16392	32776	match		8.27	8.09
-Github1445f	Github1445.tla	0	16392	32776	1	stopped:generation			expected_unsupported	PROPERTY LazyPred: cannot enumerate the infinite set Nat (--skip-liveness checks safety only)	2.52	0.03
-Github1445g	Github1445.tla	0	16392	32776	0	ok	16392	32776	match		7.04	7.31
-Github1445h	Github1445.tla	0	16392	32776	0	ok	16392	32776	match		2.64	3.93
-Github1445i	Github1445.tla	0	16392	32776	1	stopped:generation			expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Set([Int(1), Int(2), Int(3), Int(4), Int(5), Int(6), Int(7), Int(8), Int(9), Int(10)	1.43	0.03
-Github1445j	Github1445.tla	0	16392	32776	1	stopped:generation			expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Set([]))): only integer registers are supported	1.45	0.04
-Github1445k	Github1445.tla	0	16392	32776	1	stopped:generation			expected_unsupported	PROPERTY CtxPred: cannot enumerate the infinite set Nat (--skip-liveness checks safety only)	1.69	0.04
-Github1445l	Github1445.tla	0	16392	32776	0	ok	16392	32776	match		1.31	1.31
-Github1455	Github1455.tla	151			151	stopped:config			match		0.30	0.02
-Github1487	Github1487.tla	0	256	256	1	stopped:generation			expected_unsupported	no `fcns \in S` or `fcns \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: fcns: Init gives it a set with no finite l	0.50	0.03
-Github1487Infinite	Github1487Infinite.tla	0	256	256	1	stopped:generation			expected_unsupported	nat: no TypeOK type, and Init does not enumerate before a layout: cannot enumerate the infinite set Nat	0.53	0.03
-Github1497	Github1497.tla	13	2	3	13	violation	2	3	match		0.49	0.06
-Github1515Enabled	Github1515Enabled.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Nat	0.45	0.03
-Github1515Initial	Github1515Initial.tla	0	1	2	12	violation			mismatch	warpspec reports an error TLC does not; TLC exits 0 (), warpspec 12 (violation: )	0.45	0.05
-Github1515Liveness	Github1515Liveness.tla	0	1	2	1	stopped:generation			expected_unsupported	Prop: state predicate 0: cannot enumerate the infinite set Nat (--skip-liveness checks safety only)	0.47	0.03
-Github1515Nested	Github1515Nested.tla	0	1	1	12	violation			mismatch	warpspec reports an error TLC does not; TLC exits 0 (), warpspec 12 (violation: )	0.42	0.07
-Github1515Successor	Github1515Successor.tla	0	2	3	12	violation			mismatch	warpspec reports an error TLC does not; TLC exits 0 (), warpspec 12 (violation: )	0.57	2.05
-Github1521	Github1521.tla	0	3	4	0	ok	3	4	match		0.45	0.05
-Github1521A	Github1521.tla	151			151	stopped:config			match		0.36	0.02
-Github1521B	Github1521.tla	151			151	stopped:config			match		0.36	0.02
-Github1521C	Github1521.tla	151			151	stopped:config			match		0.36	0.02
-Github1521D	Github1521.tla	151			151	stopped:config			match		0.36	0.02
-Github1521E	Github1521.tla	151			151	stopped:config			match		0.34	0.02
-Github1521F	Github1521.tla	151			151	stopped:config			match		0.36	0.02
-Github1521G	Github1521.tla	151			151	stopped:config			match		0.36	0.02
-Github1521H	Github1521.tla	151			151	stopped:config			match		0.36	0.02
-Github1521I	Github1521.tla	151			151	stopped:config			match		0.34	0.02
-Github1521J	Github1521.tla	151			151	stopped:config			match		0.27	0.02
-Github1521K	Github1521.tla	151			151	stopped:config			match		0.33	0.03
-Github1521L	Github1521.tla	151			151	stopped:config			match		0.41	0.02
-Github1524GotoDone	Github1524GotoDone.tla	12	3	3	12	violation			match		0.56	0.06
-Github179a	Github179a.tla	10			10	error:assumption			match		0.50	0.02
-Github179b	Github179b.tla	75	0	0	1	stopped:generation			expected_unsupported	v: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot compare C(Int(1)) and C(Set([Int(1)])), which TLC stops on	0.55	0.03
-Github179c	Github179c.tla	75	1	1	1	stopped:generation			expected_unsupported	evaluation error: cannot compare C(Int(1)) and C(Set([Int(1)])), which TLC stops on	0.53	0.02
-Github361	Github361.tla	0	1	2	0	ok	1	2	match		0.66	0.07
-Github391	Github391.tla	0	0	0	0	ok	0	0	match		0.50	0.04
-Github407	Github407.tla	0	4	9	0	ok	4	9	match		0.53	0.06
-Github432	Github432.tla	151			151	stopped:config			match		0.37	0.02
-Github461	Github461.tla	14	5	5	75	error:encoding_overflow			mismatch	TLC exits 14 (The first argument of Assert evaluated to FALSE; the second argument was:), warpspec 75 (error:encoding_overflow: Error: Encoding overflow computing a successor with action Next: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed.)	0.07	0.05
-Github525	Github525.tla	255			1	stopped:generation			expected_unsupported	[] of something other than [Next]_vars	0.36	0.02
-Github607	Github607.tla	255	1	2	1	stopped:generation			expected_unsupported	Prop: state predicate 1: evaluation error: cannot compare I("v3") and C(Str("abc")), which TLC stops on (--skip-liveness checks safety only)	0.47	0.02
-Github648	Github648.tla	0	36	1332	1	stopped:generation			expected_unsupported	RandomElement needs a new value each time TLC evaluates Graph, which the cfg substitutes by TestGraph; the generated model does not track it yet (move the call 	0.57	0.15
-Github687specA	Github687spec.tla	0	7	21	1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.49	0.03
-Github687specB	Github687spec.tla	0	7	14	0	ok	7	14	match		0.50	0.06
-Github687specC	Github687spec.tla	0	7	21	0	ok	7	21	match		0.51	0.06
-Github687specD	Github687spec.tla	151			1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.41	0.03
-Github687specInitNext	Github687spec.tla	0	7	21	0	ok	7	21	match		0.49	0.05
-Github687specPrime	Github687spec.tla	13	7	14	13	violation	7	14	match		0.50	0.06
-Github696	Github696.tla	75	1	1	10	error:assumption			mismatch	TLC exits 75 (Attempted to compare the differently-typed model values A_31 and B_a), warpspec 10 (error:assumption: Error: ASSUME at line 9, col 8 to line 10, col 1118 of module Github696: evaluation error: applying a function outside its domain C(Set([Int(-32), Int(-31), Int)	0.51	0.02
-Github696b	Github696b.tla	255			1	stopped:generation			expected_unsupported	v: no TypeOK type, and Init does not enumerate before a layout: TLCExt!TLCModelValue is implemented by TLC in Java (I/O, randomness, the trace or its own value 	0.57	0.02
-Github702	Github702.tla	0	30	36	0	ok	30	36	match		0.52	0.05
-Github710b	Github710b.tla	12	3	3	timeout				timeout	warpspec timed out	0.55	90.18
-Github710d	Github710d.tla	11	4	4	11	deadlock			match		0.54	0.06
-Github710dFair	Github710d.tla	11	4	4	11	deadlock			match		0.50	0.07
-Github710e	Github710e.tla	11	3	3	11	deadlock			match		0.51	0.06
-Github710eFair	Github710e.tla	11	3	3	11	deadlock			match		0.44	0.06
-Github715	Github715.tla	0	2	3	0	ok	2	3	match		0.36	0.05
-Github715b	Github715.tla	151			1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.39	0.02
-Github715c	Github715.tla	0	2	3	0	ok	2	3	match		6.37	0.24
-Github715d	Github715.tla	0	2	3	0	ok	2	3	match		3.78	0.12
-Github725	Github725.tla	0	1	2	1	stopped:generation			expected_unsupported	POSTCONDITION PossibleCounts is not supported	1.59	0.04
-Github725b	Github725b.tla	0	4	5	0	ok	4	5	match		1.11	0.10
-Github725c	Github725c.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: a' read before it is assigned	0.88	0.04
-Github725d	Github725d.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: a' read before it is assigned	0.98	0.04
-Github725e	Github725e.tla	0	1	2	0	ok	1	2	match		0.76	0.08
-Github725f	Github725f.tla	0	2	3	1	stopped:generation			expected_unsupported	expected an aggregate, got Seq(Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Encoding, hi_e: Encoding }, cap: Some(3), cap_c: false }, "v36")	0.88	0.04
-Github725g	Github725g.tla	13	1	2	13	violation	1	2	match		0.85	0.11
-Github725h	Github725.tla	151			151	stopped:config			match		0.66	0.04
-Github726	Github726.tla	0	0	0	0	ok	0	0	match		0.81	0.06
-Github742	Github742.tla	255			0	ok	2	5	mismatch	TLC exits 255 (TLC cannot handle the temporal formula because it exceeds the maximum supported size in disjunctive normal form.), warpspec 0 (ok: )	0.56	0.12
-Github743	Github743.tla	12	9	11	12	violation			match		0.68	0.07
-Github746	Github746.tla	12			12	violation			match		0.61	0.08
-Github790	Github790.tla	0	1	2	0	ok	1	2	match		0.60	0.05
-Github817b	Github817.tla	13	2	2	13	violation	2	2	match		0.69	0.08
-Github817c	Github817.tla	0	3	3	0	ok	3	3	match		0.56	0.07
-Github817d	Github817.tla	0	3	3	0	ok	3	3	match		0.55	0.07
-Github817e	Github817.tla	0	3	3	0	ok	3	3	match		0.54	0.06
-Github971a	Github971.tla	12	2	5	13	violation	2	5	mismatch	TLC exits 12 (Temporal property AtMostOnce was violated.), warpspec 13 (violation: )	0.59	0.05
-Github971b	Github971.tla	12	3	7	13	violation	3	7	mismatch	TLC exits 12 (Temporal property AtMostOnce was violated.), warpspec 13 (violation: )	0.55	0.06
-Github971c	Github971.tla	12	4	10	13	violation	4	13	mismatch	TLC exits 12 (Temporal property AtMostOnceC was violated.), warpspec 13 (violation: )	0.52	0.07
-Github971d	Github971.tla	13	2	5	13	violation	2	5	match		0.51	0.06
-IncompleteNext	IncompleteNext.tla	75	1	2	75	error:encoding_overflow			match		0.48	0.06
-IncompleteNextMultipleActions	IncompleteNextMultipleActions.tla	75	1	2	75	error:encoding_overflow			match		0.50	0.06
-InitialLivenessEvaluationError	InitialLivenessEvaluationError.tla	151	1	1	1	stopped:generation			expected_unsupported	Prop: state predicate 0: x' read before it is assigned (--skip-liveness checks safety only)	0.46	0.03
-InitialLivenessEvaluationErrorInvariantOnly	InitialLivenessEvaluationError.tla	12	2	2	12	violation			match		0.49	0.05
-KSubsetAssume	KSubsetAssume.tla	150			1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 29, col 8 to line 29, col 25 of module KSubsetAssume (cannot enumerate the infinite set Nat), and 	0.34	0.04
-LazySetPredDiskStateQueue	LazySetPredDiskStateQueue.tla	0	256	256	0	ok	256	256	match		0.55	3.42
-LazySetPredDiskStateQueueb	LazySetPredDiskStateQueue.tla	12	193	193	12	violation			match		0.66	2.18
-LazyValueDiskStateQueue	LazyValueDiskStateQueue.tla	0	256	256	0	ok	256	256	match		0.50	2.19
-LetDef1Boxedb	LetDef1Boxed.tla	13	2	2	13	violation	2	2	match		0.53	0.07
-LetDef1Boxedc	LetDef1Boxed.tla	0	2	3	1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.58	0.04
-LetDef1Boxedd	LetDef1Boxed.tla	0	2	3	1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.52	0.03
-LetDef2Boxedb	LetDef2Boxed.tla	13	2	2	13	violation	2	2	match		0.61	0.07
-LetDef2Boxedc	LetDef2Boxed.tla	0	2	3	1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.58	0.03
-LetDef2Boxedd	LetDef2Boxed.tla	0	2	3	1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.50	0.03
-LivenessConstraintWarning	LivenessConstraintWarning.tla	0	5	6	0	ok	5	6	match		0.58	0.07
-Loop/SystemLoop	SystemLoop.tla	13	4	5	13	violation	4	5	match		0.43	0.04
-Loop/SystemLoopWeakFair	SystemLoop.tla	0	4	5	0	ok	4	5	match		0.47	0.03
-MinimalSetOfInitStates	MinimalSetOfInitStates.tla	0	6	14	0	ok	6	12	match		0.50	0.06
-MinimalSetOfNextStates	MinimalSetOfNextStates.tla	0	7	57	1	stopped:generation			expected_unsupported	POSTCONDITION PossibleCounts is not supported	0.65	0.04
-MinimumDiameter	MinimumDiameter.tla	0	1	2	0	ok	1	2	match		0.48	0.07
-ModuleOverwrites/ModuleOverwrites	ModuleOverwrites.tla	12			12	violation			match		0.51	0.07
-ModuleSemanticsAssume	ModuleSemanticsAssume.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 11, col 8 to line 11, col 22 of module ModuleSemanticsAssume (Randomization!RandomSubset is implem	0.64	0.03
-MongoReplBenchmark/MongoReplBenchmark	MongoReplBenchmark.tla	150			150	stopped:spec			match		0.26	0.01
-NoFairnessButLivePropA	NoFairnessButLiveProp.tla	13	2	3	13	violation	2	3	match		0.59	0.06
-NoFairnessButLivePropB	NoFairnessButLiveProp.tla	13	2	3	13	violation	2	3	match		0.57	0.07
-NoFairnessButLivePropD	NoFairnessButLiveProp.tla	13	2	3	13	violation	2	3	match		0.55	0.05
-NoFairnessButLivePropG	NoFairnessButLiveProp.tla	0	2	3	0	ok	2	3	match		0.52	0.05
-NoFairnessButLivePropH	NoFairnessButLiveProp.tla	13	2	3	13	violation	2	3	match		0.48	0.04
-NoFairnessButLivePropNoWarningCustomFair	NoFairnessButLiveProp.tla	0	2	3	1	stopped:generation			expected_unsupported	unsupported temporal operator <> in SPECIFICATION	0.48	0.02
-NoFairnessButLivePropNoWarningNoFair	NoFairnessButLiveProp.tla	0	2	3	0	ok	2	3	match		0.51	0.08
-NoFairnessButLivePropNoWarningWithFair	NoFairnessButLiveProp.tla	0	2	3	0	ok	2	3	match		0.53	0.06
-NoFairnessButLivePropO	NoFairnessButLiveProp.tla	13	2	3	13	violation	2	3	match		0.60	0.09
-NoFairnessButLivePropP	NoFairnessButLiveProp.tla	0	2	3	0	ok	2	3	match		0.56	0.06
-NormalizationAssume	NormalizationAssume.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 20, col 8 to line 20, col 18 of module NormalizationAssume (TLCExt!TLCModelValue is implemented by	0.55	0.04
-NormalizationLiveness	NormalizationLiveness.tla	0	2	3	0	ok	2	3	match		0.45	0.05
-NormalizationTLCSet	NormalizationTLCSet.tla	0	2	3	1	stopped:generation			expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Tup([Set([Int(1), Str("a")])]))): only integer registers are supported	0.46	0.03
-PlusCalOptions	PlusCalOptions.tla	150			150	stopped:spec			match		0.33	0.02
-PossibleCountsTest	PossibleCountsTest.tla	0	3	4	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: config error in module PossibleCountsTest.cfg at line 2, col 1 to line 2, col 9: expected a section keyword after SPECIFICATION's name, found _POSSIBLE)	0.48	0.02
-PossibleFailActionTest	PossibleFail.tla	10	3	4	151	stopped:config			mismatch	TLC exits 10 (The _POSSIBLE predicate BigJump at line 16, col 15 to line 16, col 24 of module PossibleFail was never witnessed.), warpspec 151 (stopped:config: config error in module PossibleFailActionTest.cfg at line 2, col 1 to line 2, col 9: expected a section keyword after SPECIFICATION's name, found _POSSIBLE)	0.47	0.02
-PossibleFailMixedTest	PossibleFail.tla	10	3	4	151	stopped:config			mismatch	TLC exits 10 (The _POSSIBLE predicate Unreachable at line 12, col 16 to line 12, col 20 of module PossibleFail was never witnessed.), warpspec 151 (stopped:config: config error in module PossibleFailMixedTest.cfg at line 2, col 1 to line 2, col 9: expected a section keyword after SPECIFICATION's name, found _POSSIBLE)	0.51	0.02
-PossibleFailNoTransTest	PossibleFail.tla	11	1	1	151	stopped:config			mismatch	TLC exits 11 (Deadlock reached.), warpspec 151 (stopped:config: config error in module PossibleFailNoTransTest.cfg at line 2, col 1 to line 2, col 9: expected a section keyword after SPECIFICATION's name, found _POSSIBLE)	0.49	0.02
-PossibleFailStateTest	PossibleFail.tla	10	3	4	151	stopped:config			mismatch	TLC exits 10 (The _POSSIBLE predicate Unreachable at line 12, col 16 to line 12, col 20 of module PossibleFail was never witnessed.), warpspec 151 (stopped:config: config error in module PossibleFailStateTest.cfg at line 2, col 1 to line 2, col 9: expected a section keyword after SPECIFICATION's name, found _POSSIBLE)	0.47	0.02
-PossibleTest	PossibleTest.tla	0	3	4	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: config error in module PossibleTest.cfg at line 2, col 1 to line 2, col 9: expected a section keyword after SPECIFICATION's name, found _POSSIBLE)	0.48	0.02
-PostConditionsTest	PostConditionsTest.tla	11	4	4	1	stopped:generation			expected_unsupported	POSTCONDITION Post1 is not supported	0.49	0.02
-PrintTraceException	PrintTraceException.tla	12	7	8	12	violation			match		0.44	0.05
-PrintTraceRace/MC	MC.tla	76	2	2	1	stopped:generation			expected_unsupported	expected a set, got I("v1")	0.40	0.01
-RandomElement	RandomElement.tla	12	842	928	1	stopped:generation			expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: RandomElement needs a new value each time TLC evaluates it, for each state; the generated model 	0.49	0.03
-RandomElementXandY	RandomElementXandY.tla	12	2	2	1	stopped:generation			expected_unsupported	RandomElement needs a new value each time TLC evaluates it, for each state; the generated model does not track it yet (move the call into an ASSUME or a constan	0.48	0.03
-RandomSubset	RandomSubset.tla	12	8009	8009	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 33, col 8 to line 33, col 54 of module RandomSubset (Randomization!RandomSubset is implemented by 	0.99	0.03
-RandomSubsetEmpty	RandomSubsetEmpty.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 13, col 35 of module RandomSubsetEmpty (cannot enumerate the infinite set Nat), 	0.51	0.03
-RandomSubsetNext	RandomSubsetNext.tla	12	7745	67451	1	stopped:generation			expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: Randomization!RandomSubset is implemented by TLC in Java (I/O, randomness, the trace or its own 	0.77	0.02
-RandomSubsetNextTuples	RandomSubsetNextTuples.tla	12	5461	5461	1	stopped:generation			expected_unsupported	Randomization!RandomSubset is implemented by TLC in Java (I/O, randomness, the trace or its own value order), which the generator does not reproduce	0.71	0.03
-RandomSubsetSetOfFcns	RandomSubsetSetOfFcns.tla	0	1000	2000	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 22, col 8 to line 22, col 54 of module RandomSubsetSetOfFcns (Randomization!RandomSubset is implem	0.58	0.03
-SccResizeLiveness	SccResizeLiveness.tla	13	96	97	13	violation	96	97	match		0.49	0.06
-SetPredValue	SetPredValue.tla	0	0	0	0	ok	0	0	match		0.48	0.04
-StandardModules	StandardModules.tla	0	0	0	1	stopped:generation			expected_unsupported	no `now \in S` or `now \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: now: Init gives it no value	0.48	0.03
-StringDeserialize	StringDeserialize.tla	150			1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 27, col 8 to line 27, col 33 of module StringDeserialize (IOUtils!IODeserialize is implemented by 	0.33	0.04
-SubsetEq	SubsetEq.tla	0	1	2	1	stopped:generation			expected_unsupported	SUBSET of 23 elements is too large to enumerate	0.45	0.03
-SubseteqNextState	SubseteqNextState.tla	0	8	68	1	stopped:generation			expected_unsupported	POSTCONDITION PossibleCounts is not supported	0.49	0.02
-TESpecTest/TESpecDeadlockTest	TESpecDeadlockTest.tla	11	5	5	11	deadlock			match		0.38	0.03
-TESpecTest/TESpecDependencyTest	TESpecDependencyTest.tla	150			150	stopped:spec			match		0.27	0.01
-TESpecTest/TESpecNoErrorTest	TESpecNoErrorTest.tla	0	4	5	0	ok	4	5	match		0.38	0.03
-TESpecTest/TESpecPlusCalTest	TESpecPlusCalTest.tla	14	4	4	75	error:encoding_overflow			mismatch	TLC exits 14 (The first argument of Assert evaluated to FALSE; the second argument was:), warpspec 75 (error:encoding_overflow: Error: Encoding overflow computing a successor with action Next: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed.)	0.43	0.04
-TESpecTest/TESpecRuntimeErrorTest	TESpecRuntimeErrorTest.tla	75	5	5	75	error:encoding_overflow			match		0.38	0.03
-TLCExtTraceAlias	TLCExtTrace.tla	12	7	7	1	stopped:generation			expected_unsupported	ALIAS Alias cannot be evaluated: TLCExt!Trace is implemented by TLC in Java (I/O, randomness, the trace or its own value order), which the generator does not re	0.48	0.03
-TLCGetLevel	TLCGetLevel.tla	11	4	4	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.48	0.02
-TLCGetNamedUndefined	TLCGetNamedUndefined.tla	151			0	ok	0	0	mismatch	TLC exits 151 (The configuration file substitutes constant A with non-constant diameter - specifically: Attempted to apply the operator overridden by the Java method), warpspec 0 (ok: )	0.37	0.04
-TLCGetNonDeterminism	TLCGetNonDeterminism.tla	11	4	4	1	stopped:generation			expected_unsupported	TLCSet, TLCGet(i) with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)	0.46	0.02
-TLCServerExitStatus/AssertNext	ExitStatus.tla	14	1	1	75	error:encoding_overflow			mismatch	TLC exits 14 (The first argument of Assert evaluated to FALSE; the second argument was:), warpspec 75 (error:encoding_overflow: Error: Encoding overflow computing a successor with action AssertNext: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW faile)	0.00	0.03
-TLCServerExitStatus/BadInit	ExitStatus.tla	12			12	violation			match		0.39	0.03
-TLCServerExitStatus/BadNext	ExitStatus.tla	12	2	2	12	violation			match		0.40	0.03
-TLCServerExitStatus/Safe	ExitStatus.tla	11	2	2	11	deadlock			match		0.40	0.03
-TLCSet	TLCSet.tla	10			1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 204 of module TLCSet (TLCGet("spec") is not supported), and TLC checks eve	0.47	0.02
-TLCSetInit	TLCSetInit.tla	11	10	10	151	stopped:config			mismatch	TLC exits 11 (Deadlock reached.), warpspec 151 (stopped:config: config error in module TLCSetInit.cfg at line 5, col 1 to line 5, col 9: expected a section keyword after NEXT's name, found _POSSIBLE)	0.48	0.02
-TLCSetPost	TLCSet.tla	10			1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.46	0.03
-TSnapShot/MC	MC.tla	76	10	14	75	error:encoding_overflow			mismatch	TLC exits 76 (Evaluating invariant inv_1446808092494114000 failed.), warpspec 75 (error:encoding_overflow: Error: Encoding overflow computing a successor with action BeginWrite: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW faile)	0.44	0.08
-TemporalDoubleNegationAlwaysDoubleNegation	TemporalDoubleNegation.tla	0	4	8	0	ok	4	8	match		0.44	0.05
-TemporalDoubleNegationAlwaysDual	TemporalDoubleNegation.tla	0	4	8	0	ok	4	8	match		0.43	0.05
-TemporalDoubleNegationEventuallyDoubleNegation	TemporalDoubleNegation.tla	0	4	8	0	ok	4	8	match		0.45	0.04
-TemporalDoubleNegationFairEventuallyDoubleNegation	TemporalDoubleNegation.tla	0	4	8	0	ok	4	8	match		0.44	0.05
-TemporalDoubleNegationFairLeadsToDual	TemporalDoubleNegation.tla	0	4	8	0	ok	4	8	match		0.42	0.05
-TemporalDoubleNegationImplicationDoubleNegation	TemporalDoubleNegation.tla	0	4	8	0	ok	4	8	match		0.42	0.05
-TemporalDoubleNegationImplicationTautology	TemporalDoubleNegation.tla	0	4	8	0	ok	4	8	match		0.42	0.05
-TemporalDoubleNegationLeadsToDual	TemporalDoubleNegation.tla	0	4	8	0	ok	4	8	match		0.43	0.05
-Test2	Test2.tla	10	5	6	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.44	0.03
-Test2PostCondition	Test2.tla	10	5	6	1	stopped:generation			expected_unsupported	POSTCONDITION PostConditionViolated is not supported	0.45	0.03
-Test2a	Test2a.tla	13	5	6	13	violation	5	6	match		0.33	0.31
-Test3	Test3.tla	13	3	5	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.36	0.02
-Test4	Test4.tla	10			10	error:assumption			match		0.32	0.02
-TraceWithLargeSetOfInitialStatesTest	TraceWithLargeSetOfInitialStatesTest.tla	12	12	12	12	violation			match		0.34	0.04
-UnicodeFunctionFingerprint	UnicodeFunctionFingerprint.tla	0	1	3	0	ok	2	4	mismatch	both pass, TLC finds 1 distinct states, warpspec 2	0.53	0.04
-UnicodeRecordFingerprint	UnicodeRecordFingerprint.tla	0	1	3	0	ok	2	4	mismatch	both pass, TLC finds 1 distinct states, warpspec 2	1.63	0.09
-UnicodeStringDiskStateQueue	UnicodeStringDiskStateQueue.tla	11	22	22	1	stopped:generation			expected_unsupported	invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the 	1.82	0.09
-UnicodeStringFingerprint	UnicodeStringFingerprint.tla	0	1	3	0	ok	2	4	mismatch	both pass, TLC finds 1 distinct states, warpspec 2	1.19	0.08
-UserModuleOverride	UserModuleOverride.tla	0	1	2	1	stopped:generation			expected_unsupported	Prop: state predicate 0: TLCGet("diameter") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into 	0.81	0.08
-UserModuleOverrideAnnotation	UserModuleOverrideAnnotation.tla	13	1	2	1	stopped:generation			expected_unsupported	Prop: state predicate 0: TLCGet("diameter") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into 	0.84	0.03
-UserModuleOverrideBase	UserModuleOverrideBase.tla	150			150	stopped:spec			match		0.46	0.03
-ValueSemanticsAssume	ValueSemanticsAssume.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 26, col 8 to line 26, col 24 of module ValueSemanticsAssume (TLCExt!TLCFP is implemented by TLC in	0.89	0.13
-ViewMap	ViewMap.tla	12	14	43	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.78	0.05
-VoteProof/MC	MC.tla	13	6598	176908	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 205, col 29 to line 207, col 57 of module VoteProof (unknown name $unbounded), and TLC checks ever	4.34	0.05
-cdot/ActionCompositionA	ActionComposition.tla	11	3	8	1	stopped:generation			expected_unsupported	ACTION_CONSTRAINT ActionConstraint: temporal formula outside SPECIFICATION: Temporal("<<>>_", [Ident("Next"), Ident("x")])	0.56	0.02
-cdot/ActionCompositionB	ActionComposition.tla	11	3	8	1	stopped:generation			expected_unsupported	ACTION_CONSTRAINT ActionConstraint: temporal formula outside SPECIFICATION: Temporal("<<>>_", [Ident("Next"), Ident("x")])	0.50	0.02
-cdot/ActionCompositionDistributiveA	ActionCompositionDistributive.tla	11	1	1	1	stopped:generation			expected_unsupported	\cdot followed by more conjuncts	0.44	0.02
-cdot/ActionCompositionDistributiveB	ActionCompositionDistributive.tla	11	1	1	1	stopped:generation			expected_unsupported	\cdot followed by more conjuncts	0.43	0.02
-cdot/CdotWithContextA	CdotWithContextA.tla	11	3	5	11	deadlock			match		0.41	0.03
-cdot/CdotWithContextB	CdotWithContextB.tla	11	3	5	1	stopped:generation			expected_unsupported	Prop: [A]_v: \cdot in a liveness action (--skip-liveness checks safety only)	0.38	0.01
-cdot/CdotWithContextC	CdotWithContextC.tla	11	3	5	1	stopped:generation			expected_unsupported	\cdot followed by more conjuncts	0.37	0.01
-cdot/CdotWithContextD	CdotWithContextD.tla	11	1	1	1	stopped:generation			expected_unsupported	Prop: [A]_v: \cdot in a liveness action (--skip-liveness checks safety only)	0.36	0.01
-cdot/ChainedCdots	ChainedCdots.tla	11	4	9	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.38	0.01
-checkpoint/InfiniteStateSpace	InfiniteStateSpace.tla	timeout			timeout				timeout	both timed out	90.22	90.57
-coverage/A	A.tla	0	3	7	0	ok	3	7	match		0.65	1.13
-coverage/B	B.tla	0	2	5	0	ok	2	5	match		0.63	0.04
-coverage/C	C.tla	0	20	253	1	stopped:generation			expected_unsupported	x' read before it is assigned	1.57	0.02
-coverage/CoverageStatistics	CoverageStatistics.tla	0	19	98	1	stopped:generation			expected_unsupported	x' read before it is assigned	1.06	0.02
-coverage/D	D.tla	0	3	7	0	ok	3	7	match		0.34	0.03
-coverage/E	E.tla	0	9	73	0	ok	9	73	match		3.87	0.04
-coverage/F	F.tla	0	2	4	0	ok	2	4	match		1.42	0.04
-coverage/G	G.tla	0	1	2	0	ok	1	2	match		0.35	0.02
-coverage/Github314	Github314.tla	11	3	3	1	stopped:generation			expected_unsupported	CONSTANT Nat <-[Naturals] MyNat: no module Naturals is loaded	1.01	0.01
-coverage/Github377	Github377.tla	0	1	2	0	ok	1	2	match		0.51	0.04
-coverage/Github649	Github649.tla	0	2	3	0	ok	2	3	match		1.18	0.05
-coverage/H	H.tla	0	6	26	0	ok	6	26	match		3.41	0.03
-coverage/I	I.tla	0	5	20	1	stopped:generation			expected_unsupported	x' read before it is assigned	0.37	0.01
-coverage/Implied	Implied.tla	0	3	3	0	ok	3	3	match		0.57	0.05
-coverage/J	J.tla	0	6	11	0	ok	6	11	match		4.10	0.05
-coverage/K	K.tla	0	1	2	0	ok	1	2	match		1.70	0.03
-coverage/L	L.tla	0	1	2	0	ok	1	2	match		0.88	0.03
-coverage/M	M.tla	0	192	37056	0	ok	192	37056	match		0.60	0.11
-coverage/O	O.tla	0	4	4	0	ok	4	4	match		1.07	0.03
-examples/BlockingQueue/BlockingQueuePoisonApple	BlockingQueuePoisonApple.tla	11	1025	3214	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	1.98	0.02
-examples/CoffeeCan/CoffeeCan100Beans	CoffeeCan100Beans.tla	0	5150	20002	0	ok	5150	20002	match		1.57	0.15
-examples/FiniteMonotonic/MCDistributedReplicatedLog	MCDistributedReplicatedLog.tla	150			1	stopped:generation			expected_unsupported	liveness PROPERTIES under VIEW DropCommonPrefix are not supported: TLC checks them on the graph of views, whose cycles need not be behaviors' (--skip-liveness c	0.70	17.24
-examples/Huang/Huang	Huang.tla	150			1	stopped:generation			expected_unsupported	generated code is 91 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)	1.44	46.51
-examples/Prisoners/Prisoners	Prisoners.tla	13	214	860	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	1.82	0.02
-examples/SDP_Verification/SDP_Attack_New_Solution_Spec/MC	MC.tla	150			1	stopped:generation			expected_unsupported	Range of a sequence whose elements have no known range: Rec([("CliIP", I("v1466")), ("CliPort", I("v1468")), ("ClientID", I("v1470")), ("HMAC", I("v1472")), ("M	0.62	0.08
-examples/SDP_Verification/SDP_Attack_Spec/MC	MC.tla	150			1	stopped:generation			expected_unsupported	Range of a sequence whose elements have no known range: Rec([("ClientID", I("v856")), ("HMAC", I("v858")), ("MsgID", C(Str("SPA_AUTH"))), ("SvrIP", I("v860")), 	0.94	0.12
-examples/SingleLaneBridge/MC	MC.tla	0	3605	20181	0	ok	3605	20181	match		15.90	0.95
-examples/SpanningTree/SpanTree	SpanTree.tla	13	1236	10278	timeout				timeout	warpspec timed out	1.95	90.19
-examples/SpanningTree/SpanTreeRandom	SpanTreeRandom.tla	13	79550	845585	1	stopped:generation			expected_unsupported	generated code is 26 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)	65.17	11.71
-examples/SpanningTree/SpanTreeTest4Nodes	SpanTreeTest.tla	13	3984	21784	timeout				timeout	warpspec timed out	2.19	90.18
-examples/SpanningTree/SpanTreeTest5Nodes	SpanTreeTest.tla	timeout			1	stopped:generation			timeout	TLC timed out	90.20	5.91
-examples/SpecifyingSystems/CachingMemory/MCWriteThroughCache	MCWriteThroughCache.tla	13	5196	28170	1	stopped:generation			expected_unsupported	generated code is 21 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)	1.34	0.81
-examples/SpecifyingSystems/Liveness/LiveHourClock	LiveHourClock.tla	13	12	24	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.89	0.04
-examples/SpecifyingSystems/Liveness/MCLiveInternalMemory	MCLiveInternalMemory.tla	13	4408	21400	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	2.07	0.03
-examples/SpecifyingSystems/Liveness/MCLiveWriteThroughCache	MCLiveWriteThroughCache.tla	13	5196	28170	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	2.39	0.09
-examples/SpecifyingSystems/TLC/ABCorrectness	ABCorrectness.tla	13	20	36	13	violation	20	36	match		1.05	0.11
-examples/SpecifyingSystems/TLC/MCAlternatingBit	MCAlternatingBit.tla	13	240	1392	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.89	0.02
-examples/YoYo/MCYoYoNoPruning	MCYoYoNoPruning.tla	150			1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.45	0.05
-examples/aba-asyn-byz/aba_asyn_byz	aba_asyn_byz.tla	13	13633	205172	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	3.81	0.02
-examples/acp/ACP_NB_TLC	ACP_NB_TLC.tla	13	4284	23988	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	3.13	0.04
-examples/acp/ACP_NB_WRONG_TLC	ACP_NB_WRONG_TLC.tla	12	11852	59286	12	violation			match		3.49	0.46
-examples/acp/ACP_SB_TLC	ACP_SB_TLC.tla	13	22453	73883	13	violation	54944	218352	match		3.70	0.55
-examples/allocator/SchedulingAllocator	SchedulingAllocator.tla	13	1690	5854	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	2.36	0.04
-examples/allocator/SimpleAllocator	SimpleAllocator.tla	13	400	1633	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	1.60	0.03
-examples/bcastByz/bcastByz	bcastByz.tla	150			0	ok	45	90	mismatch	TLC exits 150 (Parsing or semantic analysis failed.), warpspec 0 (ok: )	0.29	0.13
-examples/bcastFolklore/bcastFolklore	bcastFolklore.tla	13	2632	62144	1	stopped:generation			expected_unsupported	TLCGet("level") with a CONSTRAINT or ACTION_CONSTRAINT is not supported where an invariant or property may fail on a successor it prunes: TLC checks it there, a	2.14	0.14
-examples/braf/BufferedRandomAccessFile	BufferedRandomAccessFile.tla	13	696	12308	1	stopped:generation			expected_unsupported	POSTCONDITION Postcondition is not supported	3.66	0.03
-examples/cf1s-folklore/cf1s_folklore	cf1s_folklore.tla	0	10016	130136	1	stopped:generation			expected_unsupported	TLCGet("level") with a CONSTRAINT or ACTION_CONSTRAINT is not supported where an invariant or property may fail on a successor it prunes: TLC checks it there, a	2.80	0.05
-examples/detector_chan96/EnvironmentController	EnvironmentController.tla	0	1042	4317	1	stopped:generation			expected_unsupported	inTransit: cannot enumerate the infinite set Int	1.05	0.05
-examples/ewd687a/MCEWD687a	MCEWD687a.tla	150			1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.93	0.07
-examples/ewd840/EWD840	EWD840.tla	13	302	2001	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.81	0.03
-examples/ewd840/SyncTerminationDetection	SyncTerminationDetection.tla	13	129	3722	13	violation	129	3722	match		0.54	0.14
-examples/ewd998/AsyncTerminationDetection	AsyncTerminationDetection.tla	13	4097	53271	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	1.37	0.02
-examples/ewd998/EWD998	EWD998.tla	150			1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.46	0.04
-examples/ewd998/EWD998Chan	EWD998Chan.tla	150			75	error:encoding_overflow			expected_unsupported	Error: Encoding overflow computing a successor with action SendMsg: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed.	0.34	33.14
-examples/ewd998/EWD998ChanID	EWD998ChanID.tla	150			1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.68	0.19
-examples/locks_auxiliary_vars/Lock	Lock.tla	13	12	21	13	violation	12	21	match		0.68	0.06
-examples/locks_auxiliary_vars/LockHS	LockHS.tla	0	28	41	0	ok	28	41	match		0.77	0.27
-examples/locks_auxiliary_vars/Peterson	Peterson.tla	13	42	77	13	violation	42	77	match		0.57	0.16
-examples/nbacg_guer01/nbacg_guer01	nbacg_guer01.tla	13	14449	73990	13	violation	24922	159538	match		4.20	0.29
-gh1134/MCa	MC.tla	13			13	violation	1	1	match		0.48	0.05
-gh1134/MCb	MC.tla	0	4	9	0	ok	4	9	match		0.62	0.06
-gh1134/MCc	MC.tla	0	4	9	0	ok	4	9	match		0.53	0.05
-gh1134/MCd	MC.tla	75	1	1	1	stopped:generation			expected_unsupported	prop_SingleUserP3: initial predicate: evaluation error: 3 outside the domain (--skip-liveness checks safety only)	0.47	0.02
-gh1134/MCe	MC.tla	0	4	9	0	ok	4	9	match		0.58	0.04
-gh1134/MCf	MC.tla	75	1	1	1	stopped:generation			expected_unsupported	prop_SingleUserAll3: initial predicate: evaluation error: 3 outside the domain (--skip-liveness checks safety only)	0.49	0.02
-pcal/Bakery	Bakery.tla	0	668	1183	1	stopped:generation			expected_unsupported	POSTCONDITION PossibleCounts is not supported	0.64	0.03
-pcal/CBakery	CBakery.tla	0	486	867	0	ok	486	867	match		0.57	0.14
-pcal/CDiningPhilosophers	CDiningPhilosophers.tla	0	118	301	0	ok	118	301	match		0.54	0.06
-pcal/DetlefSpec	DetlefSpec.tla	0	15	31	0	ok	15	31	match		0.48	0.05
-pcal/DetlefTest	DetlefTest.tla	150			150	stopped:spec			match		0.31	0.02
-pcal/Detlefs	Detlefs.tla	0	952912	2127012	1	stopped:generation			expected_unsupported	stack[p1]: SYMMETRY over a sequence wider than a word whose elements it permutes is not supported	36.59	1.33
-pcal/Dijkstra1	Dijkstra1.tla	0	5510	16775	1	stopped:generation			expected_unsupported	POSTCONDITION PossibleCounts is not supported	1.27	0.04
-pcal/DiningPhilosophers	DiningPhilosophers.tla	0	118	301	0	ok	118	301	match		0.69	0.16
-pcal/Euclid	Euclid.tla	0	6352	6752	1	stopped:generation			expected_unsupported	POSTCONDITION PossibleCounts is not supported	1.19	0.02
-pcal/Euclid3	Euclid3.tla	0	94	97	1	stopped:generation			expected_unsupported	PrintT with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)	0.64	0.02
-pcal/EvenOdd	EvenOdd.tla	0	13	14	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: config error in module EvenOdd.cfg at line 5, col 11 to line 5, col 15: expected `=`, found InOdd)	0.70	0.04
-pcal/FairSeq	FairSeq.tla	0	12	13	1	stopped:generation			expected_unsupported	POSTCONDITION PossibleCounts is not supported	0.67	0.06
-pcal/FastMutex	FastMutex.tla	0	1415	2679	1	stopped:generation			expected_unsupported	POSTCONDITION PossibleCounts is not supported	1.04	0.02
-pcal/FastMutex2	FastMutex2.tla	0	1415	2679	0	ok	1415	2679	match		1.07	0.34
-pcal/FastMutex3	FastMutex3.tla	0	1415	2679	0	ok	1415	2679	match		1.01	0.28
-pcal/FastMutexWithGoto	FastMutexWithGoto.tla	0	1415	2679	0	ok	1415	2679	match		0.88	0.32
-pcal/FastMutexWithGoto2	FastMutexWithGoto2.tla	0	15900	42277	0	ok	15900	42277	match		1.71	0.38
-pcal/Fischer	Fischer.tla	0	1002	2487	1	stopped:generation			expected_unsupported	POSTCONDITION PossibleCounts is not supported	0.89	0.03
-pcal/Github136	Github136.tla	0	2	3	0	ok	2	3	match		0.50	0.03
-pcal/Github1524	Github1524.tla	12	4	6	12	violation			match		0.58	0.07
-pcal/Github776	Github776.tla	0	7	8	75	error:encoding_overflow			expected_unsupported	Error: Encoding overflow computing a successor with action step2: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed.	0.56	0.08
-pcal/MacroQuicksort	MacroQuicksort.tla	0	31092	38084	1	stopped:generation			expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)	9.79	4.90
-pcal/MacroRealQuicksort	MacroRealQuicksort.tla	0	27336	64072	1	stopped:generation			expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)	26.26	0.57
-pcal/MergeSort	MergeSort.tla	0	80	86	1	stopped:generation			expected_unsupported	POSTCONDITION PossibleCounts is not supported	1.31	0.03
-pcal/PcalPaxos	PcalPaxos.tla	11	299	547	11	deadlock			match		1.26	3.05
-pcal/Peterson	Peterson.tla	0	42	85	1	stopped:generation			expected_unsupported	POSTCONDITION PossibleCounts is not supported	1.02	0.02
-pcal/Quicksort	Quicksort.tla	0	933	1017	1	stopped:generation			expected_unsupported	a..b with runtime bounds whose ranges are unknown	1.38	0.08
-pcal/Quicksort2Procs	Quicksort2Procs.tla	0	361	445	1	stopped:generation			expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)	1.00	37.80
-pcal/QuicksortMacro	QuicksortMacro.tla	0	306	390	1	stopped:generation			expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)	0.72	0.59
-pcal/RAB	RAB.tla	12	350	551	12	violation			match		0.57	0.06
-pcal/RealQuicksort	RealQuicksort.tla	0	495	706	1	stopped:generation			expected_unsupported	function set over a runtime domain with many values	0.60	0.07
-pcal/RealQuicksort2	RealQuicksort2.tla	0	612	853	1	stopped:generation			expected_unsupported	function set over a runtime domain with many values	0.63	0.07
-pcal/SBB	SBB.tla	12	1617	3126	1	stopped:generation			expected_unsupported	expected a set, got "Modify"	0.58	0.03
-pcal/SemaphoreMutex	SemaphoreMutex.tla	0	32	73	1	stopped:generation			expected_unsupported	POSTCONDITION PossibleCounts is not supported	0.54	0.03
-pcal/StarkMutex	StarkMutex.tla	0	23168	54809	0	ok	23168	54809	match		6.87	1.15
-pcal/SyncCons	SyncCons.tla	0	8754	22580	1	stopped:generation			expected_unsupported	no `value \in S` or `value \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: value[_]: Init gives it values of differ	1.06	0.04
-pcal/TreeBarrier	TreeBarrier.tla	0	2095	5414	0	ok	2095	5414	match		1.37	0.51
-pcal/ULEuclid	ULEuclid.tla	0	6352	6752	0	ok	6352	6752	match		0.95	67.97
-pcal/ULEvenOdd	ULEvenOdd.tla	0	13	14	1	stopped:generation			expected_unsupported	PrintT with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)	0.73	0.06
-pcal/ULQuicksortMacro	ULQuicksortMacro.tla	0	258	342	1	stopped:generation			expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)	0.78	0.57
-qlearning/Counter	Counter.tla	150			10	error:assumption			mismatch	TLC exits 150 (Parsing or semantic analysis failed.), warpspec 10 (error:assumption: Error: ASSUME at line 37, col 8 to line 37, col 50 of module Counter: evaluation error: no field sched in [deadlock |-> TRUE, fingerprint |-> "0", install |-> ")	0.35	0.02
-simulation/BasicMultiTrace/MC	BasicMultiTrace.tla	11	61	61	11	deadlock			match		0.54	0.04
-simulation/BasicMultiTrace/MCActionProp	BasicMultiTrace.tla	13	12	12	13	violation	21	21	match		0.45	0.05
-simulation/BasicMultiTrace/MCActionPropBadEval	BasicMultiTrace.tla	75	12	12	76	error:evaluation			mismatch	TLC exits 75 (Evaluating action property ActionPropBadEval failed.), warpspec 76 (error:evaluation: Error: Evaluating invariant ActionPropBadEval: [A]_v failed.)	0.46	0.04
-simulation/BasicMultiTrace/MCBadInvInitState	BasicMultiTrace.tla	75	1	1	76	error:evaluation			mismatch	TLC exits 75 (Attempted to check equality of integer 0 with non-integer:), warpspec 76 (error:evaluation: Error: Evaluating invariant InvBadEvalInitState failed.)	0.49	0.04
-simulation/BasicMultiTrace/MCBadInvNonInitState	BasicMultiTrace.tla	75	3	2	76	error:evaluation			mismatch	TLC exits 75 (Evaluating invariant InvBadEvalNonInitState failed.), warpspec 76 (error:evaluation: Error: Evaluating invariant InvBadEvalNonInitState failed.)	0.50	0.05
-simulation/BasicMultiTrace/MCInv	BasicMultiTrace.tla	12	22	22	12	violation			match		0.52	0.04
-simulation/BasicMultiTrace/MCInvInitState	BasicMultiTrace.tla	12			12	violation			match		0.46	0.04
-simulation/BasicMultiTrace/MCLivenessProp	BasicMultiTrace.tla	11	61	61	11	deadlock			match		0.49	0.04
-simulation/BasicMultiTrace/MCUnderspecInit	BasicMultiTrace.tla	255			1	stopped:generation			expected_unsupported	no `depth \in S` or `depth \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: depth: Init gives it no value	0.41	0.01
-simulation/BasicMultiTrace/MCUnderspecNext	BasicMultiTrace.tla	75	1	2	75	error:encoding_overflow			match		0.43	0.09
-simulation/BasicMultiTrace/MCWithActionConstraint	BasicMultiTrace.tla	0	41	51	0	ok	41	51	match		0.62	0.07
-simulation/BasicMultiTrace/MCWithConstraint	BasicMultiTrace.tla	0	41	51	0	ok	41	51	match		0.59	0.08
-simulation/BenchmarkSpec/MCInv	BenchmarkSpec.tla	12	7174453	7174454	12	violation			match		65.03	0.90
-simulation/Example1	Example1.tla	13	10	11	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.72	0.04
-simulation/Example2	Example2.tla	13	10	11	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.48	0.02
-simulation/NQSpec/MC	MC.tla	0	16	21	1	stopped:generation			expected_unsupported	after: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Set([]))): only integer registers are supported	0.47	0.03
-suite/etest1	etest1.tla	150			150	stopped:spec			match		0.34	0.02
-suite/etest10	etest10.tla	75	0	0	1	stopped:generation			expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: evaluation error: "a" compared with the members of Int	0.41	0.02
-suite/etest11	etest11.tla	75	0	0	1	stopped:generation			expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: evaluation error: 1 compared with the members of Str	0.41	0.02
-suite/etest12	etest12.tla	10			timeout				timeout	warpspec timed out	0.40	90.97
-suite/etest13	etest13.tla	10			timeout				timeout	warpspec timed out	2.74	90.25
-suite/etest14	etest14.tla	10			10	error:assumption			match		1.15	0.03
-suite/etest15	etest15.tla	10			10	error:assumption			match		0.39	0.02
-suite/etest16	etest16.tla	150			150	stopped:spec			match		0.26	0.02
-suite/etest2	etest2.tla	150			150	stopped:spec			match		0.26	0.01
-suite/etest3	etest3.tla	11	2	2	11	deadlock			match		0.37	0.03
-suite/etest4	etest4.tla	75	0	0	1	stopped:generation			expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot apply ModelValue to 1	0.44	0.02
-suite/etest5	etest5.tla	150			150	stopped:spec			match		0.44	0.02
-suite/etest6	etest6.tla	75	1	1	1	stopped:generation			expected_unsupported	x' read before it is assigned	0.83	0.02
-suite/etest7	etest7.tla	151			1	stopped:generation			expected_unsupported	the cfg substitutes Foo, which is not a constant, for the constant C, which TLC refuses ("substitutes constant C with non-constant Foo")	0.67	0.02
-suite/etest8	etest8.tla	11	2	2	11	deadlock			match		0.72	0.09
-suite/etest9	etest9.tla	75	0	0	1	stopped:generation			expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: evaluation error: "a" compared with the members of Nat	0.78	0.02
-suite/test	test.tla	150			150	stopped:spec			match		0.41	0.03
-suite/test1	test1.tla	0	1	2	0	ok	1	2	match		0.83	0.04
-suite/test10	test10.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Int	0.77	0.02
-suite/test11	test11.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Int	0.87	0.04
-suite/test12	test12.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Int	0.87	0.04
-suite/test13	test13.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Int	0.88	0.02
-suite/test14	test14.tla	0	1	2	0	ok	1	2	match		0.74	0.06
-suite/test15	test15.tla	0	1	2	0	ok	1	2	match		0.75	0.06
-suite/test16	test16.tla	0	1	2	0	ok	1	2	match		0.66	0.07
-suite/test17	test17.tla	0	2	7	1	stopped:generation			expected_unsupported	cannot enumerate the infinite set Nat	0.69	0.03
-suite/test18	test18.tla	0	1	14	0	ok	1	14	match		0.68	0.07
-suite/test19	test19.tla	0	400000	800000	0	ok	400000	800000	match		1.16	3.84
-suite/test2	test2.tla	0	1	2	0	ok	1	2	match		0.72	0.05
-suite/test20	test20.tla	0	1	5	1	stopped:generation			expected_unsupported	invariant Inv: temporal operator inside an action	0.69	0.04
-suite/test201	test201.tla	0	0	0	0	ok	0	0	match		0.62	0.05
-suite/test201a	test201a.tla	151			151	stopped:config			match		0.46	0.02
-suite/test202	test202.tla	0	0	0	0	ok	0	0	match		0.72	0.05
-suite/test203	test203.tla	0	0	0	0	ok	0	0	match		0.66	0.05
-suite/test203a	test203a.tla	151			151	stopped:config			match		0.44	0.03
-suite/test204	test204.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 174, col 8 to line 174, col 18 of module test204 (unsupported operator \in on [C(Int(1)), C(Set([I	0.83	0.04
-suite/test205	test205.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 10, col 8 to line 10, col 30 of module test205 (unsupported operator F!- on [C(Int(4)), C(Int(6))]	0.85	0.04
-suite/test206	test206.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 29, col 8 to line 29, col 24 of module test206 (unsupported operator Foo!: on [C(Int(5))]), and TL	0.92	0.05
-suite/test206a	test206a.tla	151			151	stopped:config			match		0.50	0.03
-suite/test207	test207.tla	0	0	0	0	ok	0	0	match		0.70	0.09
-suite/test208	test208.tla	0	0	0	0	ok	0	0	match		0.64	0.05
-suite/test209	test209.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 11, col 8 to line 11, col 32 of module test209 (unsupported operator F!3 on [C(Int(2))]), and TLC 	0.66	0.04
-suite/test21	test21.tla	0	2	8	0	ok	2	8	match		0.68	0.15
-suite/test210	test210.tla	150			150	stopped:spec			match		0.48	0.03
-suite/test212	test212.tla	150			150	stopped:spec			match		0.47	0.02
-suite/test213	test213.tla	150			150	stopped:spec			match		0.46	0.03
-suite/test214	test214.tla	150			150	stopped:spec			match		0.41	0.03
-suite/test215	test215.tla	150			150	stopped:spec			match		0.42	0.03
-suite/test216	test216.tla	0	7	28	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 53, col 8 to line 53, col 18 of module test216 (unknown name Thm2!1), and TLC checks every ASSUME 	0.70	0.05
-suite/test217	test217.tla	150			150	stopped:spec			match		0.41	0.01
-suite/test219	test219.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 15, col 8 to line 15, col 18 of module test219 (unknown name J!Thm2!lab3), and TLC checks every AS	0.98	0.07
-suite/test219a	test219a.tla	151			151	stopped:config			match		0.43	0.03
-suite/test22	test22.tla	0	64	1344	0	ok	64	1344	match		0.67	0.09
-suite/test220	test220.tla	0	2	2	0	ok	2	2	match		0.65	0.07
-suite/test23	test23.tla	0	1	2	0	ok	1	2	match		0.72	0.10
-suite/test23bis	test23bis.tla	150			150	stopped:spec			match		0.45	0.03
-suite/test24	test24.tla	0	2	21	1	stopped:generation			expected_unsupported	equality on a set literal whose runtime elements have no known range	0.71	0.04
-suite/test25	test25.tla	0	1	3	0	ok	1	3	match		0.64	0.09
-suite/test26	test26.tla	0	1	2	0	ok	1	2	match		0.74	0.06
-suite/test27	test27.tla	0	63504	1109824	12	violation			mismatch	warpspec reports an error TLC does not; TLC exits 0 (), warpspec 12 (violation: )	3.08	0.10
-suite/test28	test28.tla	0	1	2	0	ok	1	2	match		0.69	0.05
-suite/test29	test29.tla	0	1	2	0	ok	1	2	match		0.73	0.06
-suite/test3	test3.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Nat	0.76	0.02
-suite/test30	test30.tla	0	1	2	1	stopped:generation			expected_unsupported	CONSTANT ++: an entry for ++, which is not a plain name, is not supported	0.82	0.03
-suite/test30-true	test30-true.tla	150			150	stopped:spec			match		0.32	0.03
-suite/test31	test31.tla	0	3	13	0	ok	3	13	match		0.55	0.03
-suite/test32	test32.tla	0	1	3	1	stopped:generation			expected_unsupported	temporal formula outside SPECIFICATION: BoxAction(Bin("#", Ident("x"), Ident("x")), Tuple([Ident("x"), Ident("y")]))	0.57	0.02
-suite/test33	test33.tla	0	117649	235298	0	ok	117649	235298	match		0.98	1.75
-suite/test34	test34.tla	0	1	2	0	ok	1	2	match		0.75	0.06
-suite/test35	test35.tla	0	1	2	0	ok	1	2	match		0.66	0.05
-suite/test36	test36.tla	0	1	2	0	ok	1	2	match		0.83	0.04
-suite/test37	test37.tla	0	1	2	0	ok	1	2	match		0.68	0.07
-suite/test38	test38.tla	0	1	2	0	ok	1	2	match		0.72	0.06
-suite/test39	test39.tla	0	3	6	0	ok	3	6	match		0.71	0.07
-suite/test4	test4.tla	0	1	11	1	stopped:generation			expected_unsupported	no `z \in S` or `z \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: z: Init gives it a set with no finite listing	0.75	0.04
-suite/test40	test40.tla	0	1	2	0	ok	1	2	match		0.67	0.05
-suite/test41	test41.tla	0	1	2	0	ok	1	2	match		0.75	0.06
-suite/test42	test42.tla	0	1	2	0	ok	1	2	match		0.87	0.06
-suite/test43	test43.tla	0	1	2	0	ok	1	2	match		1.30	0.31
-suite/test44	test44.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: expected a set, got 1	2.20	0.05
-suite/test45	test45.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: f!app: calls nest past 4096; RECURSIVE over a runtime value with too many cases does not unroll at generation time	0.90	0.28
-suite/test46	test46.tla	0	6	121	1	stopped:generation			expected_unsupported	SUBSET of X(Product([Set(Univ { list: [Rec([("idx", Int(1)), ("proc", Model("p1"))]), Rec([("idx", Int(1)), ("proc", Model("p2"))]), Rec([("idx", Int(2)), ("pro	1.33	0.10
-suite/test47	test47.tla	0	3	4	0	ok	3	4	match		0.82	0.14
-suite/test48	test48.tla	0	1	64	1	stopped:generation			expected_unsupported	integer operator ^ on runtime values	0.85	0.04
-suite/test49	test49.tla	0	1	10	1	stopped:generation			expected_unsupported	expected an integer for Int { lo: Some(0), hi: Some(31), lo_e: Inferred { leaf: "x", reopen: false }, hi_e: Inferred { leaf: "x", reopen: false } }, got B("v4")	0.93	0.04
-suite/test49a	test49a.tla	0	1	10	1	stopped:generation			expected_unsupported	expected an integer for Int { lo: Some(0), hi: Some(31), lo_e: Inferred { leaf: "x", reopen: false }, hi_e: Inferred { leaf: "x", reopen: false } }, got B("v4")	0.79	0.05
-suite/test49b	test49b.tla	150			150	stopped:spec			match		0.44	0.03
-suite/test49c	test49c.tla	150			150	stopped:spec			match		0.43	0.03
-suite/test5	test5.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Nat	0.77	0.04
-suite/test50	test50.tla	0	1	2	0	ok	1	2	match		0.69	0.07
-suite/test51	test51.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 98, col 3 to line 384, col 43 of module test51 (expected an integer, got C(Str("a"))), and TLC che	0.81	0.07
-suite/test52	test52.tla	0	2	3	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 22, col 3 to line 30, col 34 of module test52 (expected an integer, got C(Set([Set([Str("b")]), Se	0.79	0.05
-suite/test53	test53.tla	0	1	10	1	stopped:generation			expected_unsupported	expected an integer for Int { lo: Some(0), hi: Some(31), lo_e: Inferred { leaf: "x", reopen: false }, hi_e: Inferred { leaf: "x", reopen: false } }, got B("v4")	0.74	0.04
-suite/test54	test54.tla	0	1	10	1	stopped:generation			expected_unsupported	expected an integer for Int { lo: Some(0), hi: Some(31), lo_e: Inferred { leaf: "x", reopen: false }, hi_e: Inferred { leaf: "x", reopen: false } }, got B("v4")	0.72	0.09
-suite/test55	test55.tla	0	2	3	0	ok	2	3	match		0.90	0.19
-suite/test56	test56.tla	0	6	9	0	ok	6	9	match		2.01	0.04
-suite/test57	test57.tla	12			0	ok	6	9	mismatch	warpspec misses TLC's error; TLC exits 12 (Invariant Invariant1 is violated by the initial state:), warpspec 0 (ok: )	0.02	0.04
-suite/test58	test58.tla	0	0	0	0	ok	0	0	match		0.34	0.04
-suite/test59	test59.tla	0	5	6	1	stopped:generation			expected_unsupported	unknown name M!xplus1	0.67	0.05
-suite/test6	test6.tla	0	1	2	0	ok	1	2	match		0.73	0.07
-suite/test60	test60.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 9, col 8 to line 9, col 24 of module test60 (Len of a non-sequence), and TLC checks every ASSUME b	0.69	0.02
-suite/test61	test61.tla	0	5	6	1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.61	0.05
-suite/test62	test62.tla	0	0	0	0	ok	0	0	match		0.66	0.07
-suite/test63	test63.tla	0	216	696	1	stopped:generation			expected_unsupported	temporal operator inside an action	0.76	0.02
-suite/test63a	test63a.tla	0	12	24	0	ok	12	24	match		0.62	0.06
-suite/test64	test64.tla	0	2	3	0	ok	2	3	match		1.08	0.07
-suite/test64a	test64a.tla	0	2	3	0	ok	2	3	match		0.47	0.08
-suite/test65	test65.tla	0	0	0	0	ok	0	0	match		0.57	0.06
-suite/test65a	test65a.tla	0	0	0	0	ok	0	0	match		0.55	0.04
-suite/test7	test7.tla	0	1	2	0	ok	1	2	match		1.86	0.10
-suite/test8	test8.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Int	0.56	0.04
-suite/test9	test9.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Int	0.65	0.04
-suite/test99	test99.tla	0	1	2	0	ok	1	2	match		0.99	0.03
-suite/test999	test999.tla	0	1	2	1	stopped:generation			expected_unsupported	CONSTANT ++: an entry for ++, which is not a plain name, is not supported	0.99	0.02
-suite/testa	testa.tla	150			150	stopped:spec			match		0.87	0.03
-suite/testfoo	testfoo.tla	150			150	stopped:spec			match		0.37	0.03
-symmetry/April20aMC	April20aMC.tla	13	3	5	13	violation	3	5	match		1.14	0.11
-symmetry/April20bMC	April20bMC.tla	13	3	5	13	violation	3	5	match		1.18	0.10
-symmetry/April21MC	April21MC.tla	13	1	4	13	violation	1	4	match		0.78	0.07
-symmetry/April22MC	April22MC.tla	13	1	4	0	ok	1	4	mismatch	warpspec misses TLC's error; TLC exits 13 (Temporal property prop_146115895645522000 was violated.), warpspec 0 (ok: )	0.78	0.07
-symmetry/April25MC	April25MC.tla	13	1	4	13	violation	1	4	match		0.82	0.07
-symmetry/April29MC	April29MC.tla	13	2	4	13	violation	2	4	match		0.77	0.07
-symmetry/April29dMC	April29dMC.tla	13	2	5	0	ok	2	5	mismatch	warpspec misses TLC's error; TLC exits 13 (Temporal property prop_146183938498729000 was violated.), warpspec 0 (ok: )	5.91	0.38
-symmetry/ChooseTableauSymmetryMC	ChooseTableauSymmetryMC.tla	13	6	13	13	violation	6	13	match		0.62	0.05
-symmetry/ChooseTableauSymmetryMCa	ChooseTableauSymmetryMCa.tla	13	6	13	13	violation	6	13	match		0.66	0.05
-symmetry/ErrorTraceConstructionMC	ErrorTraceConstructionMC.tla	13	8	9	13	violation	8	9	match		0.65	0.11
-symmetry/LongMC	LongMC.tla	13	5	8	13	violation	5	8	match		0.61	0.07
-symmetry/LongMCa	LongMCa.tla	13	5	7	13	violation	5	7	match		0.69	0.06
-symmetry/MC	MC.tla	13	2	5	13	violation	2	5	match		1.04	0.04
-symmetry/MCa	MCa.tla	13	2	4	13	violation	2	4	match		0.87	0.08
-symmetry/May09MC	May09MC.tla	13	6	8	13	violation	6	8	match		2.39	0.07
-symmetry/May09dMC	May09dMC.tla	13	6	8	0	ok	6	8	mismatch	warpspec misses TLC's error; TLC exits 13 (Temporal property prop_146183936178122000 was violated.), warpspec 0 (ok: )	1.32	0.12
-symmetry/NQ/MC	MC.tla	13	363	1049	1	stopped:generation			expected_unsupported	expected an integer, got C(Rec([("data", Model("v1")), ("id", Model("i2"))]))	1.05	0.02
-symmetry/NQ/MCa	MCa.tla	13	363	1049	1	stopped:generation			expected_unsupported	expected an integer, got C(Rec([("data", Model("v1")), ("id", Model("i2"))]))	4.61	0.06
-symmetry/NoSymmetryLivenessTableauMC	NoSymmetryLivenessTableauMC.tla	0	1272	5492	0	ok	1272	5492	match		6.92	0.71
-symmetry/OneBitMutex/OneBitMutexMC	OneBitMutexMC.tla	13	68	133	13	violation	68	133	match		6.23	0.37
-symmetry/OneBitMutex/OneBitMutexNoSymmetryMC	OneBitMutexNoSymmetryMC.tla	13	127	244	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition is not supported	0.54	0.02
-symmetry/SymmetryLivenessTableauMC	SymmetryLivenessTableauMC.tla	13	168	779	13	violation	168	779	match		0.54	0.09
-symmetry/TableauSymmetryMC	TableauSymmetryMC.tla	13	6	13	13	violation	6	13	match		0.65	0.08
-symmetry/TwoPhaseCommit/MC	MC.tla	0	601	5141	0	ok	601	5141	match		1.99	0.34
-symmetry/UnsymmetricMCA	UnsymmetricMCA.tla	13	2	5	13	violation	2	5	match		0.79	0.11
-symmetry/UnsymmetricMCB	UnsymmetricMCB.tla	0	2	5	13	violation	2	5	mismatch	warpspec reports an error TLC does not; TLC exits 0 (), warpspec 13 (violation: )	0.91	0.08
-testinvalidinvariant	testinvalidinvariant.tla	76			151	stopped:config			mismatch	TLC exits 76 (The invariant Invariant is not a state predicate (one with no primes or temporal operators).), warpspec 151 (stopped:config: the PROPERTY Property named in the cfg is not defined in the spec)	0.66	0.04
+AS/AS	AS.tla	75			1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.00	0.01
+ActionLevelPropA	ActionLevelProp.tla	151			1	stopped:generation			expected_unsupported	PROPERTY ActionLivePropA has an action-level conjunct; TLC takes [][A]_v or <><<A>>_v (--skip-liveness checks safety only)	0.04	0.01
+ActionLevelPropB	ActionLevelProp.tla	151			1	stopped:generation			expected_unsupported	PROPERTY ActionLivePropB has an action-level conjunct; TLC takes [][A]_v or <><<A>>_v (--skip-liveness checks safety only)	0.01	0.01
+ActionLevelPropC	ActionLevelProp.tla	151			1	stopped:generation			expected_unsupported	PROPERTY ActionLivePropC has an action-level conjunct; TLC takes [][A]_v or <><<A>>_v (--skip-liveness checks safety only)	0.01	0.01
+ActionLevelPropD	ActionLevelProp.tla	151			1	stopped:generation			expected_unsupported	PROPERTY ActionLivePropD: temporal formula outside the supported fragment: BoxAction(Ident("Next"), Ident("vars")) (--skip-liveness checks safety only)	0.01	0.01
+ActionLevelPropE	ActionLevelProp.tla	151			1	stopped:generation			expected_unsupported	PROPERTY ActionLivePropE: temporal formula outside the supported fragment: Temporal("<<>>_", [Ident("Next"), Ident("vars")]) (--skip-liveness checks safety only	0.01	0.01
+AliasLasso	Alias.tla	13	4	5	1	stopped:generation			expected_unsupported	ALIAS Alias cannot be evaluated: TLCGet("spec") is not supported; rewrite the ALIAS, or remove it from the cfg to print the state's variables	0.01	0.02
+AliasSafetyProp	Alias.tla	12	4	5	13	violation	4	5	mismatch	TLC exits 12 (Temporal property SafetyProp was violated.), warpspec 13 (violation: )	0.01	0.05
+AliasStuttering	Alias.tla	13	4	5	1	stopped:generation			expected_unsupported	ALIAS Alias cannot be evaluated: TLCGet("spec") is not supported; rewrite the ALIAS, or remove it from the cfg to print the state's variables	0.01	0.02
+AliasStutteringSimu	Alias.tla	13	4	5	13	violation	4	5	match		0.01	0.05
+AssertExpressionStack	AssertExpressionStack.tla	14	2	2	14	error:assert			match		0.01	0.03
+AssignmentInit	AssignmentInit.tla	11	5	6	11	deadlock			match		0.01	0.04
+AssignmentInitExpensive	AssignmentInitExpensive.tla	0	1	10002	0	ok	1	2	match		0.01	0.07
+AssignmentInitNeg	AssignmentInitNeg.tla	0	1	2	0	ok	1	2	match		0.01	0.04
+AssignmentNext	AssignmentNext.tla	0	2	3	0	ok	2	3	match		0.01	0.04
+AssignmentNext2	AssignmentNext2.tla	0	2	3	0	ok	2	3	match		0.01	0.04
+AssignmentNext3	AssignmentNext3.tla	0	5	26	0	ok	5	26	match		0.01	0.04
+BagsTest	BagsTest.tla	0	0	0	0	ok	0	0	match		0.01	0.05
+BidirectionalTransitions1	BidirectionalTransitions.tla	0	3	13	0	ok	3	13	match		0.01	0.05
+BidirectionalTransitions1Bx	BidirectionalTransitions.tla	13	3	13	13	violation	3	13	match		0.01	0.05
+BidirectionalTransitions1By	BidirectionalTransitions.tla	13	3	13	13	violation	3	13	match		0.01	0.05
+BidirectionalTransitions2	BidirectionalTransitions.tla	0	4	9	0	ok	4	9	match		0.01	0.05
+BidirectionalTransitions2Cx	BidirectionalTransitions.tla	13	4	9	13	violation	4	9	match		0.01	0.05
+BidirectionalTransitions2Cy	BidirectionalTransitions.tla	13	4	9	13	violation	4	9	match		0.01	0.05
+Bug156/TE	TE.tla	150			150	stopped:spec			match		0.03	0.57
+Bug279/InitStateBug	InitStateBug.tla	11	3	3	1	stopped:generation			expected_unsupported	the model does not generate with set held as interned handles either: interning a constant set of 1048576 members, over the 65536 the generator lists: a constan	0.00	29.73
+Calculator	Calculator.tla	255	31276329	92226788	151	stopped:config			mismatch	TLC exits 255 (Overflow when computing 1073741824*2), warpspec 151 (stopped:config: the POSTCONDITION _RL_REWARD named in the cfg is not defined in the spec)	0.01	0.03
+CodePlexBug08/AgentRing790MC	AgentRing.tla	0	120	361	0	ok	120	361	match		0.02	0.07
+CodePlexBug08/AgentRingMC	AgentRingMC.tla	13	120	361	13	violation	120	361	match		0.02	0.08
+CodePlexBug08/EWD840MC1	EWD840MC1.tla	11	1420	14200	11	deadlock			match		0.02	0.55
+CodePlexBug08/EWD840MC2	EWD840MC2.tla	11	1420	14200	11	deadlock			match		0.02	0.63
+CodePlexBug08/EWD840MC3	EWD840MC3.tla	11	1420	14200	11	deadlock			match		0.02	0.10
+CodePlexBug08/EWD840MC4	EWD840MC4.tla	11	1420	14200	11	deadlock			match		0.02	0.11
+CodePlexBug08/InlineMC	InlineMC.tla	11	32624	652402	11	deadlock			match		0.02	0.65
+CodePlexBug08/MC	MC.tla	11	11	18	11	deadlock			match		0.02	0.04
+CodePlexBug08/MCa	MCa.tla	11	11	18	11	deadlock			match		0.02	0.05
+CodePlexBug21	CodePlexBug21.tla	0	0	0	0	ok	0	0	match		0.01	0.04
+ConstantContextTLCCache	ConstantContextTLCCache.tla	0	1	2	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 26, col 8 to line 26, col 17 of module ConstantContextTLCCache (TLCExt!TLCCache is implemented by 	0.01	0.01
+ConstantOperatorConfiguration	ConstantOperatorConfiguration.tla	12	3	3	12	violation			match		0.01	0.04
+Continue	Continue.tla	12	2	3	12	violation			match		0.01	0.04
+CyclicRedefineInit	CyclicRedefine.tla	75	0	0	1	stopped:generation			expected_unsupported	the cfg substitutes ReDefInv for Inv, and ReDefInv refers back to Inv through the cfg's substitutions, on which TLC overflows its stack	0.01	0.01
+CyclicRedefineInstance	CyclicRedefineInstance.tla	12	2	3	12	violation			match		0.01	0.04
+CyclicRedefineNext	CyclicRedefine.tla	255	1	1	1	stopped:generation			expected_unsupported	the cfg substitutes ReDefNext for Next, and ReDefNext refers back to Next through the cfg's substitutions, on which TLC overflows its stack	0.01	0.01
+CyclicRedefineOp	CyclicRedefine.tla	255	1	1	1	stopped:generation			expected_unsupported	YetAnotherOp: calls nest past 4096	0.01	0.03
+CyclicRedefineSubAction	CyclicRedefine.tla	255	1	1	1	stopped:generation			expected_unsupported	A: calls nest past 4096; RECURSIVE over a runtime value that is not a tail call or an accumulation does not lower to a loop, and has too many cases to unroll at	0.01	4.70
+CyclicRedefineVars	CyclicRedefineVars.tla	255			1	stopped:generation			expected_unsupported	the cfg substitutes ReDefB for B, and ReDefB refers back to B through the cfg's substitutions, on which TLC overflows its stack	0.01	0.01
+DepthFirstErrorTrace	DepthFirstErrorTrace.tla	12	8	8	12	violation			match		0.01	0.04
+DepthFirstTerminate	DepthFirstTerminate.tla	0	349	399	0	ok	349	399	match		0.01	0.04
+DieHard	DieHard.tla	12	54	252	12	violation			match		0.01	0.04
+DieHardAliasSub	DieHardAlias.tla	12	54	252	12	violation			match		0.01	0.05
+DieHardAliasSub2	DieHardAlias.tla	12	54	252	12	violation			match		0.01	0.05
+DieHardAliasSup	DieHardAlias.tla	12	54	252	1	stopped:generation			expected_unsupported	ALIAS AliasSup cannot be evaluated: TLCGet("level") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the ca	0.01	0.02
+DieHardTLA	DieHardTLA.tla	0	16	97	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: the INVARIANT _POSSIBLE named in the cfg is not defined in the spec)	0.01	0.01
+DieHardTLAPA	DieHardTLA.tla	10	16	97	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition: TLCGet(42) in a POSTCONDITION reads TLC's registers as the run left them, which warpspec does not keep	0.01	0.05
+DiffTrace	DiffTrace.tla	12	5	5	12	violation			match		0.02	0.04
+DiffTraceAlias	DiffTraceAlias.tla	12	5	5	12	violation			match		0.01	0.04
+DiffTraceAliasLasso	DiffTraceAlias.tla	11	5	5	11	deadlock			match		0.01	0.05
+DiffTraceAliasSafetyProp	DiffTraceAlias.tla	11	5	5	11	deadlock			match		0.01	0.04
+DiffTraceFailingAlias	DiffTrace.tla	12	5	5	1	stopped:generation			expected_unsupported	ALIAS FailingAlias: no operator FailingAlias is defined	0.01	0.01
+DiffTraceLasso	DiffTrace.tla	151			151	stopped:config			match		0.01	0.01
+DiffTraceMixedAlias	DiffTrace.tla	12	5	5	1	stopped:generation			expected_unsupported	ALIAS MixedAlias: no operator MixedAlias is defined	0.01	0.01
+DiffTraceMixedAliasLasso	DiffTrace.tla	151			151	stopped:config			match		0.01	0.01
+DiffTraceSafetyProp	DiffTrace.tla	151			151	stopped:config			match		0.01	0.01
+DiffTraceThreeStates	DiffTrace.tla	12	3	3	12	violation			match		0.01	0.03
+DiffTraceTwoStates	DiffTrace.tla	12	2	2	12	violation			match		0.01	0.04
+DiffTraceTypeChange	DiffTraceTypeChange.tla	12	4	4	12	violation			match		0.01	0.04
+DiffTraceTypeChangeLasso	DiffTraceTypeChange.tla	11	4	4	11	deadlock			match		0.01	0.04
+DistributedTrace	DistributedTrace.tla	12	20	29	12	violation			match		0.01	0.04
+DoInitFunctor/DoInitFunctorEvalException	DoInitFunctorEvalException.tla	75	0	1	1	stopped:generation			expected_unsupported	constraint const_4711 on an initial state is not constant: C(Set([]))	0.00	0.01
+DoInitFunctor/DoInitFunctorInvariant	DoInitFunctorInvariant.tla	12			12	violation			match		0.00	0.03
+DoInitFunctor/DoInitFunctorInvariantContinue	DoInitFunctorInvariantContinue.tla	12			12	violation			match		0.00	0.03
+DoInitFunctor/DoInitFunctorMinimalErrorStack	DoInitFunctorMinimalErrorStack.tla	75	1	1	1	stopped:generation			expected_unsupported	invariant Inv: expected an integer, got Fun([(Int(1), I("v7")), (Int(2), I("v9"))])	0.00	0.01
+DoInitFunctor/DoInitFunctorProperty	DoInitFunctorProperty.tla	13			13	violation	10	10	match		0.00	0.03
+EWD840/MC	MC.tla	timeout			1	stopped:generation			timeout	TLC timed out	120.45	57.37
+EWD840/MC02	MC02.tla	11	28	96	1	stopped:generation			expected_unsupported	unsupported temporal operator ENABLED in SPECIFICATION	0.00	0.01
+EWD840/MC03Sim	MC03Sim.tla	11	3816	49126	11	deadlock			match		0.00	0.13
+EWD840/MC06	MC06.tla	11	78376	1860752	11	deadlock			match		0.00	0.68
+EWD998/EWD998	EWD998.tla	11	3496	9472	timeout				timeout	warpspec timed out	0.00	120.01
+EWD998/EWD998Chan	EWD998Chan.tla	0	502	1686	timeout				timeout	warpspec timed out	0.00	120.03
+Echo/MCEcho	MCEcho.tla	0	75	116	1	stopped:generation			expected_unsupported	POSTCONDITION PostCondition: TLCSet needs a register TLC writes for each worker as it explores; the generated model does not track it yet (move the call into an	0.01	3.09
+Empty	Empty.tla	0	0	0	0	ok	0	0	match		0.05	0.05
+EmptyOrderOfSolutions	EmptyOrderOfSolutions.tla	77			77	error:tautology			match		0.03	0.02
+EmptySetEqAssume	EmptySetEqAssume.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 44, col 8 to line 44, col 26 of module EmptySetEqAssume (cannot enumerate the infinite set Nat), a	0.02	0.04
+EmptySetEqStates	EmptySetEqStates.tla	0	4	38	1	stopped:generation			expected_unsupported	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing	0.01	0.01
+EmptySetEqStatesRcd	EmptySetEqStates.tla	0	1	3	1	stopped:generation			expected_unsupported	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing	0.01	0.01
+EmptySubsetEq	EmptySubsetEq.tla	75	1	1	75	error:next_evaluation			match		0.29	0.04
+EvalOrder/InitEvalOrder1	InitEvalOrder.tla	0	1	2	0	ok	1	2	match		0.00	0.03
+EvalOrder/InitEvalOrder2	InitEvalOrder.tla	0	1	2	0	ok	1	2	match		0.00	0.04
+EvalOrder/InitEvalOrder3	InitEvalOrder.tla	0	1	2	0	ok	1	2	match		0.00	0.04
+EvalOrder/InitEvalOrder4	InitEvalOrder.tla	0	1	2	0	ok	1	2	match		0.00	0.03
+EvalOrder/InitEvalOrderBasic	InitEvalOrderBasic.tla	0	1	2	0	ok	1	2	match		0.00	0.03
+EvaluatingValueTest	EvaluatingValueTest.tla	76	2	2	75	error:encoding_overflow			mismatch	TLC exits 76 (Evaluating invariant Inv failed.), warpspec 75 (error:encoding_overflow: Error: Encoding overflow computing a successor with action A: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed.)	0.01	0.04
+FingerprintExceptionHang	FingerprintExceptionHang.tla	75	3	2	1	stopped:generation			expected_unsupported	expected a set, got 1	0.01	0.01
+FingerprintExceptionInit	FingerprintExceptionInit.tla	75	0	1	1	stopped:generation			expected_unsupported	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing	0.01	0.01
+FingerprintExceptionNext	FingerprintExceptionNext.tla	75	1	2	75	error:encoding_overflow			match		0.01	0.04
+Github1037	Github1037.tla	0	5	6	0	ok	5	6	match		0.01	0.04
+Github1145	Github1145.tla	0	0	0	0	ok	0	0	match		0.01	0.04
+Github1145b	Github1145b.tla	12			12	violation			match		0.01	0.04
+Github1147	Github1147.tla	12	50	51	12	violation			match		0.01	0.06
+Github1161	Github1161.tla	0	9	10	0	ok	9	10	match		0.01	0.05
+Github1161Violated	Github1161.tla	12	7	7	12	violation			match		0.01	0.23
+Github1198a	Github1198.tla	0	2	3	0	ok	2	3	match		0.01	0.05
+Github1198b	Github1198.tla	0	2	3	0	ok	2	3	match		0.01	0.05
+Github1198c	Github1198.tla	0	2	3	0	ok	2	3	match		0.01	0.05
+Github1198d	Github1198.tla	0	2	3	0	ok	2	3	match		0.01	0.04
+Github1198e	Github1198.tla	0	2	3	0	ok	2	3	match		0.01	0.05
+Github1198f	Github1198.tla	0	2	3	0	ok	2	3	match		0.01	0.05
+Github1198g	Github1198.tla	0	2	3	0	ok	2	3	match		0.01	0.05
+Github1198h	Github1198.tla	0	2	3	0	ok	2	3	match		0.02	0.04
+Github1244b	Github1244.tla	0	2	3	1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.01	0.01
+Github1244c	Github1244.tla	0	2	3	0	ok	2	3	match		0.01	0.04
+Github1389	Github1389.tla	0	2	3	0	ok	2	3	match		0.01	0.07
+Github1389Counting	Github1389Counting.tla	12	2	5	13	violation	2	5	mismatch	TLC exits 12 (Temporal property CountAtMostFour was violated.), warpspec 13 (violation: )	0.05	0.06
+Github1389Loops	Github1389Loops.tla	255			timeout				timeout	warpspec timed out	0.01	120.02
+Github1389StateGuard	Github1389StateGuard.tla	255			timeout				timeout	warpspec timed out	0.01	120.01
+Github1389Violated	Github1389Violated.tla	13	2	3	13	violation	2	3	match		0.01	0.04
+Github1389ViolatedB	Github1389ViolatedB.tla	13	2	3	13	violation	2	3	match		0.02	0.05
+Github1389ViolatedC	Github1389ViolatedC.tla	13	100	10001	13	violation	100	10001	match		0.01	0.09
+Github1445	Github1445.tla	0	49163	98339	1	stopped:generation			expected_unsupported	generated code is 317 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)	0.01	10.93
+Github1445b	Github1445.tla	0	16392	32776	0	ok	16392	32776	match		0.02	2.51
+Github1445c	Github1445.tla	0	16392	32776	0	ok	16392	32776	match		0.02	6.42
+Github1445d	Github1445.tla	0	16392	32776	0	ok	16392	32776	match		0.02	1.82
+Github1445e	Github1445.tla	0	16392	32776	0	ok	16392	32776	match		0.02	3.43
+Github1445f	Github1445.tla	0	16392	32776	1	stopped:generation			expected_unsupported	PROPERTY LazyPred: cannot enumerate the infinite set Nat (--skip-liveness checks safety only)	0.02	0.02
+Github1445g	Github1445.tla	0	16392	32776	0	ok	16392	32776	match		0.01	3.53
+Github1445h	Github1445.tla	0	16392	32776	0	ok	16392	32776	match		0.01	2.39
+Github1445i	Github1445.tla	0	16392	32776	1	stopped:generation			expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Set([Int(1), Int(2), Int(3), Int(4), Int(5), Int(6), Int(7), Int(8), Int(9), Int(10)	0.01	0.02
+Github1445j	Github1445.tla	0	16392	32776	1	stopped:generation			expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Set([]))): only integer registers are supported	0.01	0.02
+Github1445k	Github1445.tla	0	16392	32776	1	stopped:generation			expected_unsupported	PROPERTY CtxPred: cannot enumerate the infinite set Nat (--skip-liveness checks safety only)	0.01	0.02
+Github1445l	Github1445.tla	0	16392	32776	0	ok	16392	32776	match		0.08	2.18
+Github1455	Github1455.tla	151			151	stopped:config			match		0.01	0.02
+Github1487	Github1487.tla	0	256	256	1	stopped:generation			expected_unsupported	no `fcns \in S` or `fcns \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: fcns: Init gives it a set with no finite l	0.01	0.01
+Github1487Infinite	Github1487Infinite.tla	0	256	256	1	stopped:generation			expected_unsupported	nat: no TypeOK type, and Init does not enumerate before a layout: cannot enumerate the infinite set Nat	0.01	0.01
+Github1497	Github1497.tla	13	2	3	13	violation	2	3	match		0.02	0.05
+Github1515Enabled	Github1515Enabled.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Nat	0.01	0.01
+Github1515Initial	Github1515Initial.tla	0	1	2	12	violation			mismatch	warpspec reports an error TLC does not; TLC exits 0 (), warpspec 12 (violation: )	0.01	0.04
+Github1515Liveness	Github1515Liveness.tla	0	1	2	1	stopped:generation			expected_unsupported	Prop: state predicate 0: cannot enumerate the infinite set Nat (--skip-liveness checks safety only)	0.01	0.01
+Github1515Nested	Github1515Nested.tla	0	1	1	12	violation			mismatch	warpspec reports an error TLC does not; TLC exits 0 (), warpspec 12 (violation: )	0.02	0.13
+Github1515Successor	Github1515Successor.tla	0	2	3	12	violation			mismatch	warpspec reports an error TLC does not; TLC exits 0 (), warpspec 12 (violation: )	0.01	1.79
+Github1521	Github1521.tla	0	3	4	0	ok	3	4	match		0.01	0.04
+Github1521A	Github1521.tla	151			151	stopped:config			match		0.01	0.01
+Github1521B	Github1521.tla	151			151	stopped:config			match		0.01	0.01
+Github1521C	Github1521.tla	151			151	stopped:config			match		0.01	0.01
+Github1521D	Github1521.tla	151			151	stopped:config			match		0.02	0.01
+Github1521E	Github1521.tla	151			151	stopped:config			match		0.01	0.01
+Github1521F	Github1521.tla	151			151	stopped:config			match		0.02	0.01
+Github1521G	Github1521.tla	151			151	stopped:config			match		0.02	0.01
+Github1521H	Github1521.tla	151			151	stopped:config			match		0.01	0.01
+Github1521I	Github1521.tla	151			151	stopped:config			match		0.02	0.01
+Github1521J	Github1521.tla	151			151	stopped:config			match		0.01	0.01
+Github1521K	Github1521.tla	151			151	stopped:config			match		0.02	0.01
+Github1521L	Github1521.tla	151			151	stopped:config			match		0.01	0.01
+Github1524GotoDone	Github1524GotoDone.tla	12	3	3	12	violation			match		0.01	0.04
+Github179a	Github179a.tla	10			10	error:assumption			match		0.01	0.01
+Github179b	Github179b.tla	75	0	0	75	error:init_evaluation			match		0.01	0.01
+Github179c	Github179c.tla	75	1	1	1	stopped:generation			expected_unsupported	evaluation error: cannot compare C(Int(1)) and C(Set([Int(1)])), which TLC stops on	0.01	0.01
+Github361	Github361.tla	0	1	2	0	ok	1	2	match		0.01	0.04
+Github391	Github391.tla	0	0	0	0	ok	0	0	match		0.02	0.04
+Github407	Github407.tla	0	4	9	0	ok	4	9	match		0.01	0.04
+Github432	Github432.tla	151			151	stopped:config			match		0.01	0.01
+Github461	Github461.tla	14	5	5	14	error:assert			match		0.01	0.04
+Github525	Github525.tla	255			1	stopped:generation			expected_unsupported	[] of something other than [Next]_vars	0.01	0.01
+Github607	Github607.tla	255	1	2	1	stopped:generation			expected_unsupported	Prop: state predicate 1: evaluation error: cannot compare I("v3") and C(Str("abc")), which TLC stops on (--skip-liveness checks safety only)	0.01	0.01
+Github648	Github648.tla	0	36	1332	1	stopped:generation			expected_unsupported	RandomElement needs a new value each time TLC evaluates Graph, which the cfg substitutes by TestGraph; the generated model does not track it yet (move the call 	0.01	0.17
+Github687specA	Github687spec.tla	0	7	21	1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.01	0.01
+Github687specB	Github687spec.tla	0	7	14	0	ok	7	14	match		0.01	0.04
+Github687specC	Github687spec.tla	0	7	21	0	ok	7	21	match		0.01	0.04
+Github687specD	Github687spec.tla	151			1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.01	0.01
+Github687specInitNext	Github687spec.tla	0	7	21	0	ok	7	21	match		0.01	0.04
+Github687specPrime	Github687spec.tla	13	7	14	13	violation	7	14	match		0.01	0.04
+Github696	Github696.tla	75	1	1	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 9, col 8 to line 10, col 1118 of module Github696 (TLCExt!AssertError is implemented by TLC in Jav	0.01	0.01
+Github696b	Github696b.tla	255			0	ok	1	2	mismatch	TLC exits 255 (TLC threw an unexpected exception.), warpspec 0 (ok: )	0.01	0.04
+Github702	Github702.tla	0	30	36	0	ok	30	36	match		0.01	0.04
+Github710b	Github710b.tla	12	3	3	timeout				timeout	warpspec timed out	0.01	120.03
+Github710d	Github710d.tla	11	4	4	11	deadlock			match		0.04	0.04
+Github710dFair	Github710d.tla	11	4	4	11	deadlock			match		0.01	0.04
+Github710e	Github710e.tla	11	3	3	11	deadlock			match		0.01	0.04
+Github710eFair	Github710e.tla	11	3	3	11	deadlock			match		0.01	0.04
+Github715	Github715.tla	0	2	3	0	ok	2	3	match		0.01	0.04
+Github715b	Github715.tla	151			1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.01	0.01
+Github715c	Github715.tla	0	2	3	0	ok	2	3	match		0.01	0.04
+Github715d	Github715.tla	0	2	3	0	ok	2	3	match		0.01	0.04
+Github725	Github725.tla	0	1	2	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: the INVARIANT _POSSIBLE named in the cfg is not defined in the spec)	0.01	0.01
+Github725b	Github725b.tla	0	4	5	0	ok	4	5	match		0.01	0.04
+Github725c	Github725c.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: a' read before it is assigned	0.01	0.01
+Github725d	Github725d.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: a' read before it is assigned	0.01	0.01
+Github725e	Github725e.tla	0	1	2	0	ok	1	2	match		0.01	0.04
+Github725f	Github725f.tla	0	2	3	0	ok	2	3	match		0.01	0.06
+Github725g	Github725g.tla	13	1	2	13	violation	1	2	match		0.01	0.05
+Github725h	Github725.tla	151			151	stopped:config			match		0.01	0.01
+Github726	Github726.tla	0	0	0	0	ok	0	0	match		0.01	0.03
+Github742	Github742.tla	255			0	ok	2	5	mismatch	TLC exits 255 (TLC cannot handle the temporal formula because it exceeds the maximum supported size in disjunctive normal form.), warpspec 0 (ok: )	0.01	0.05
+Github743	Github743.tla	12	9	11	12	violation			match		0.01	0.04
+Github746	Github746.tla	12			12	violation			match		0.01	0.04
+Github790	Github790.tla	0	1	2	0	ok	1	2	match		0.01	0.04
+Github817b	Github817.tla	13	2	2	13	violation	2	2	match		0.11	0.05
+Github817c	Github817.tla	0	3	3	0	ok	3	3	match		0.01	0.04
+Github817d	Github817.tla	0	3	3	0	ok	3	3	match		0.12	0.05
+Github817e	Github817.tla	0	3	3	0	ok	3	3	match		0.01	0.05
+Github971a	Github971.tla	12	2	5	13	violation	2	5	mismatch	TLC exits 12 (Temporal property AtMostOnce was violated.), warpspec 13 (violation: )	0.01	0.04
+Github971b	Github971.tla	12	3	7	13	violation	3	7	mismatch	TLC exits 12 (Temporal property AtMostOnce was violated.), warpspec 13 (violation: )	0.01	0.04
+Github971c	Github971.tla	12	4	10	13	violation	4	13	mismatch	TLC exits 12 (Temporal property AtMostOnceC was violated.), warpspec 13 (violation: )	0.01	0.04
+Github971d	Github971.tla	13	2	5	13	violation	2	5	match		0.01	0.04
+IncompleteNext	IncompleteNext.tla	75	1	2	75	error:encoding_overflow			match		0.01	0.04
+IncompleteNextMultipleActions	IncompleteNextMultipleActions.tla	75	1	2	75	error:encoding_overflow			match		0.01	0.04
+InitialLivenessEvaluationError	InitialLivenessEvaluationError.tla	151	1	1	1	stopped:generation			expected_unsupported	Prop: state predicate 0: x' read before it is assigned (--skip-liveness checks safety only)	0.01	0.01
+InitialLivenessEvaluationErrorInvariantOnly	InitialLivenessEvaluationError.tla	12	2	2	12	violation			match		0.01	0.03
+KSubsetAssume	KSubsetAssume.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 29, col 8 to line 29, col 25 of module KSubsetAssume (cannot enumerate the infinite set Nat), and 	0.01	0.04
+LazySetPredDiskStateQueue	LazySetPredDiskStateQueue.tla	0	256	256	0	ok	256	256	match		0.01	1.43
+LazySetPredDiskStateQueueb	LazySetPredDiskStateQueue.tla	12	193	193	12	violation			match		0.01	0.95
+LazyValueDiskStateQueue	LazyValueDiskStateQueue.tla	0	256	256	0	ok	256	256	match		0.01	0.93
+LetDef1Boxedb	LetDef1Boxed.tla	13	2	2	13	violation	2	2	match		0.01	0.04
+LetDef1Boxedc	LetDef1Boxed.tla	0	2	3	1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.01	0.01
+LetDef1Boxedd	LetDef1Boxed.tla	0	2	3	1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.01	0.01
+LetDef2Boxedb	LetDef2Boxed.tla	13	2	2	13	violation	2	2	match		0.01	0.04
+LetDef2Boxedc	LetDef2Boxed.tla	0	2	3	1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.01	0.01
+LetDef2Boxedd	LetDef2Boxed.tla	0	2	3	1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.01	0.01
+LivenessConstraintWarning	LivenessConstraintWarning.tla	0	5	6	0	ok	5	6	match		0.01	0.04
+Loop/SystemLoop	SystemLoop.tla	13	4	5	13	violation	4	5	match		0.00	0.03
+Loop/SystemLoopWeakFair	SystemLoop.tla	0	4	5	0	ok	4	5	match		0.00	0.04
+MinimalSetOfInitStates	MinimalSetOfInitStates.tla	0	6	14	0	ok	6	12	match		0.01	0.03
+MinimalSetOfNextStates	MinimalSetOfNextStates.tla	0	7	57	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: the INVARIANT _POSSIBLE named in the cfg is not defined in the spec)	0.01	0.01
+MinimumDiameter	MinimumDiameter.tla	0	1	2	0	ok	1	2	match		0.01	0.03
+ModuleOverwrites/ModuleOverwrites	ModuleOverwrites.tla	12			12	violation			match		0.01	0.04
+ModuleSemanticsAssume	ModuleSemanticsAssume.tla	0	0	0	1	stopped:generation			expected_unsupported	no error message	0.01	39.34
+MongoReplBenchmark/MongoReplBenchmark	MongoReplBenchmark.tla	150			150	stopped:spec			match		0.01	0.02
+NoFairnessButLivePropA	NoFairnessButLiveProp.tla	13	2	3	13	violation	2	3	match		0.06	0.08
+NoFairnessButLivePropB	NoFairnessButLiveProp.tla	13	2	3	13	violation	2	3	match		0.01	0.04
+NoFairnessButLivePropD	NoFairnessButLiveProp.tla	13	2	3	13	violation	2	3	match		0.01	0.04
+NoFairnessButLivePropG	NoFairnessButLiveProp.tla	0	2	3	0	ok	2	3	match		0.01	0.04
+NoFairnessButLivePropH	NoFairnessButLiveProp.tla	13	2	3	13	violation	2	3	match		0.01	0.04
+NoFairnessButLivePropNoWarningCustomFair	NoFairnessButLiveProp.tla	0	2	3	1	stopped:generation			expected_unsupported	unsupported temporal operator <> in SPECIFICATION	0.01	0.01
+NoFairnessButLivePropNoWarningNoFair	NoFairnessButLiveProp.tla	0	2	3	0	ok	2	3	match		0.01	0.04
+NoFairnessButLivePropNoWarningWithFair	NoFairnessButLiveProp.tla	0	2	3	0	ok	2	3	match		0.01	0.04
+NoFairnessButLivePropO	NoFairnessButLiveProp.tla	13	2	3	13	violation	2	3	match		0.01	0.04
+NoFairnessButLivePropP	NoFairnessButLiveProp.tla	0	2	3	0	ok	2	3	match		0.01	0.04
+NormalizationAssume	NormalizationAssume.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 14, col 8 to line 14, col 20 of module NormalizationAssume (1 \in {1, "a"}: whether TLC compares 1	0.38	0.02
+NormalizationLiveness	NormalizationLiveness.tla	0	2	3	0	ok	2	3	match		0.29	0.04
+NormalizationTLCSet	NormalizationTLCSet.tla	0	2	3	1	stopped:generation			expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Tup([Set([Int(1), Str("a")])]))): only integer registers are supported	0.32	0.01
+PlusCalOptions	PlusCalOptions.tla	150			150	stopped:spec			match		0.01	0.01
+PossibleCountsTest	PossibleCountsTest.tla	0	3	4	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: config error in module PossibleCountsTest.cfg at line 2, col 1 to line 2, col 9: expected a section keyword after SPECIFICATION's name, found _POSSIBLE)	0.01	0.01
+PossibleFailActionTest	PossibleFail.tla	10	3	4	151	stopped:config			mismatch	TLC exits 10 (The _POSSIBLE predicate BigJump at line 16, col 15 to line 16, col 24 of module PossibleFail was never witnessed.), warpspec 151 (stopped:config: config error in module PossibleFailActionTest.cfg at line 2, col 1 to line 2, col 9: expected a section keyword after SPECIFICATION's name, found _POSSIBLE)	0.01	0.01
+PossibleFailMixedTest	PossibleFail.tla	10	3	4	151	stopped:config			mismatch	TLC exits 10 (The _POSSIBLE predicate Unreachable at line 12, col 16 to line 12, col 20 of module PossibleFail was never witnessed.), warpspec 151 (stopped:config: config error in module PossibleFailMixedTest.cfg at line 2, col 1 to line 2, col 9: expected a section keyword after SPECIFICATION's name, found _POSSIBLE)	0.01	0.01
+PossibleFailNoTransTest	PossibleFail.tla	11	1	1	151	stopped:config			mismatch	TLC exits 11 (Deadlock reached.), warpspec 151 (stopped:config: config error in module PossibleFailNoTransTest.cfg at line 2, col 1 to line 2, col 9: expected a section keyword after SPECIFICATION's name, found _POSSIBLE)	0.01	0.01
+PossibleFailStateTest	PossibleFail.tla	10	3	4	151	stopped:config			mismatch	TLC exits 10 (The _POSSIBLE predicate Unreachable at line 12, col 16 to line 12, col 20 of module PossibleFail was never witnessed.), warpspec 151 (stopped:config: config error in module PossibleFailStateTest.cfg at line 2, col 1 to line 2, col 9: expected a section keyword after SPECIFICATION's name, found _POSSIBLE)	0.01	0.00
+PossibleTest	PossibleTest.tla	0	3	4	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: config error in module PossibleTest.cfg at line 2, col 1 to line 2, col 9: expected a section keyword after SPECIFICATION's name, found _POSSIBLE)	0.01	0.00
+PostConditionsTest	PostConditionsTest.tla	11	4	4	151	stopped:config			mismatch	TLC exits 11 (Deadlock reached.), warpspec 151 (stopped:config: the POSTCONDITION _POSSIBLE named in the cfg is not defined in the spec)	0.01	0.01
+PrintTraceException	PrintTraceException.tla	12	7	8	12	violation			match		0.01	0.04
+PrintTraceRace/MC	MC.tla	76	2	2	1	stopped:generation			expected_unsupported	expected a set, got I("v1")	0.00	0.01
+RandomElement	RandomElement.tla	12	842	928	1	stopped:generation			expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: RandomElement needs a new value each time TLC evaluates it, for each state; the generated model 	0.01	0.01
+RandomElementXandY	RandomElementXandY.tla	12	2	2	1	stopped:generation			expected_unsupported	RandomElement needs a new value each time TLC evaluates it, for each state; the generated model does not track it yet (move the call into an ASSUME or a constan	0.01	0.01
+RandomSubset	RandomSubset.tla	12	8009	8009	1	stopped:generation			expected_unsupported	no error message	0.01	77.95
+RandomSubsetEmpty	RandomSubsetEmpty.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 13, col 35 of module RandomSubsetEmpty (cannot enumerate the infinite set Nat), 	0.18	0.06
+RandomSubsetNext	RandomSubsetNext.tla	12	7745	67451	1	stopped:generation			expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: RandomSubset needs a new value each time TLC evaluates it, for each state; the generated model d	0.04	0.01
+RandomSubsetNextTuples	RandomSubsetNextTuples.tla	12	5461	5461	1	stopped:generation			expected_unsupported	RandomSubset needs a new value each time TLC evaluates it, for each state; the generated model does not track it yet (move the call into an ASSUME or a constant	0.06	7.02
+RandomSubsetSetOfFcns	RandomSubsetSetOfFcns.tla	0	1000	2000	1	stopped:generation			expected_unsupported	no error message	0.05	17.24
+SccResizeLiveness	SccResizeLiveness.tla	13	96	97	13	violation	96	97	match		0.28	0.10
+SetPredValue	SetPredValue.tla	0	0	0	0	ok	0	0	match		0.01	0.04
+StandardModules	StandardModules.tla	0	0	0	1	stopped:generation			expected_unsupported	no `now \in S` or `now \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: now: Init gives it no value	0.01	0.01
+StringDeserialize	StringDeserialize.tla	10			1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 27, col 8 to line 27, col 33 of module StringDeserialize (IOUtils!IODeserialize is implemented by 	0.01	0.03
+SubsetEq	SubsetEq.tla	0	1	2	1	stopped:generation			expected_unsupported	SUBSET of 23 elements is too large to enumerate	0.01	0.01
+SubseteqNextState	SubseteqNextState.tla	0	8	68	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: the INVARIANT _POSSIBLE named in the cfg is not defined in the spec)	0.01	0.01
+TESpecTest/TESpecDeadlockTest	TESpecDeadlockTest.tla	11	5	5	11	deadlock			match		0.00	0.03
+TESpecTest/TESpecDependencyTest	TESpecDependencyTest.tla	150			150	stopped:spec			match		0.00	0.00
+TESpecTest/TESpecNoErrorTest	TESpecNoErrorTest.tla	0	4	5	0	ok	4	5	match		0.00	0.04
+TESpecTest/TESpecPlusCalTest	TESpecPlusCalTest.tla	14	4	4	14	error:assert			match		0.00	0.03
+TESpecTest/TESpecRuntimeErrorTest	TESpecRuntimeErrorTest.tla	75	5	5	1	stopped:generation			expected_unsupported	inferred types still widening after 64 rounds	0.00	0.14
+TLCExtTraceAlias	TLCExtTrace.tla	12	7	7	12	violation			match		0.01	0.05
+TLCGetLevel	TLCGetLevel.tla	11	4	4	1	stopped:generation			expected_unsupported	an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_	0.01	0.01
+TLCGetNamedUndefined	TLCGetNamedUndefined.tla	151			151	stopped:config			match		0.01	0.01
+TLCGetNonDeterminism	TLCGetNonDeterminism.tla	11	4	4	1	stopped:generation			expected_unsupported	TLCSet, TLCGet(i) with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)	0.01	0.01
+TLCServerExitStatus/AssertNext	ExitStatus.tla	14	1	1	14	error:assert			match		0.00	0.03
+TLCServerExitStatus/BadInit	ExitStatus.tla	12			12	violation			match		0.00	0.03
+TLCServerExitStatus/BadNext	ExitStatus.tla	12	2	2	12	violation			match		0.00	0.03
+TLCServerExitStatus/Safe	ExitStatus.tla	11	2	2	11	deadlock			match		0.00	0.03
+TLCSet	TLCSet.tla	10			1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 204 of module TLCSet (TLCGet("spec") is not supported), and TLC checks eve	0.01	0.01
+TLCSetInit	TLCSetInit.tla	11	10	10	151	stopped:config			mismatch	TLC exits 11 (Deadlock reached.), warpspec 151 (stopped:config: config error in module TLCSetInit.cfg at line 5, col 1 to line 5, col 9: expected a section keyword after NEXT's name, found _POSSIBLE)	0.01	0.00
+TLCSetPost	TLCSet.tla	10			1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 204 of module TLCSet (TLCGet("spec") is not supported), and TLC checks eve	0.01	0.01
+TSnapShot/MC	MC.tla	76	10	14	75	error:encoding_overflow			mismatch	TLC exits 76 (Evaluating invariant inv_1446808092494114000 failed.), warpspec 75 (error:encoding_overflow: Error: Encoding overflow computing a successor with action BeginWrite: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW faile)	0.00	0.20
+TemporalDoubleNegationAlwaysDoubleNegation	TemporalDoubleNegation.tla	0	4	8	0	ok	4	8	match		0.01	0.04
+TemporalDoubleNegationAlwaysDual	TemporalDoubleNegation.tla	0	4	8	0	ok	4	8	match		0.01	0.04
+TemporalDoubleNegationEventuallyDoubleNegation	TemporalDoubleNegation.tla	0	4	8	0	ok	4	8	match		0.01	0.13
+TemporalDoubleNegationFairEventuallyDoubleNegation	TemporalDoubleNegation.tla	0	4	8	0	ok	4	8	match		0.01	0.04
+TemporalDoubleNegationFairLeadsToDual	TemporalDoubleNegation.tla	0	4	8	0	ok	4	8	match		0.01	0.04
+TemporalDoubleNegationImplicationDoubleNegation	TemporalDoubleNegation.tla	0	4	8	0	ok	4	8	match		0.01	0.04
+TemporalDoubleNegationImplicationTautology	TemporalDoubleNegation.tla	0	4	8	0	ok	4	8	match		0.01	0.04
+TemporalDoubleNegationLeadsToDual	TemporalDoubleNegation.tla	0	4	8	0	ok	4	8	match		0.01	0.04
+Test2	Test2.tla	10	5	6	1	stopped:generation			expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: TLCGet needs a register TLC keeps for each worker as it explores; the generated model does not track it yet (move the call int	0.01	0.01
+Test2PostCondition	Test2.tla	10	5	6	1	stopped:generation			expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: TLCGet needs a register TLC keeps for each worker as it explores; the generated model does not track it yet (move the call int	0.01	0.01
+Test2a	Test2a.tla	13	5	6	13	violation	5	6	match		0.04	0.04
+Test3	Test3.tla	13	3	5	13	violation	3	5	match		0.01	0.04
+Test4	Test4.tla	10			10	error:assumption			match		0.01	0.01
+TraceWithLargeSetOfInitialStatesTest	TraceWithLargeSetOfInitialStatesTest.tla	12	12	12	12	violation			match		0.01	0.03
+UnicodeFunctionFingerprint	UnicodeFunctionFingerprint.tla	0	1	3	0	ok	2	4	mismatch	both pass, TLC finds 1 distinct states, warpspec 2	0.01	0.03
+UnicodeRecordFingerprint	UnicodeRecordFingerprint.tla	0	1	3	0	ok	2	4	mismatch	both pass, TLC finds 1 distinct states, warpspec 2	0.01	0.04
+UnicodeStringDiskStateQueue	UnicodeStringDiskStateQueue.tla	11	22	22	11	deadlock			match		0.01	0.04
+UnicodeStringFingerprint	UnicodeStringFingerprint.tla	0	1	3	0	ok	2	4	mismatch	both pass, TLC finds 1 distinct states, warpspec 2	0.02	0.04
+UserModuleOverride	UserModuleOverride.tla	0	1	2	1	stopped:generation			expected_unsupported	Prop: state predicate 0: TLCGet("diameter") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into 	0.01	0.01
+UserModuleOverrideAnnotation	UserModuleOverrideAnnotation.tla	13	1	2	1	stopped:generation			expected_unsupported	Prop: state predicate 0: TLCGet("diameter") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into 	0.01	0.01
+UserModuleOverrideBase	UserModuleOverrideBase.tla	150			150	stopped:spec			match		0.01	0.01
+ValueSemanticsAssume	ValueSemanticsAssume.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 26, col 8 to line 26, col 24 of module ValueSemanticsAssume (TLCExt!TLCFP is implemented by TLC in	0.01	0.08
+ViewMap	ViewMap.tla	12	14	43	12	violation			match		0.01	9.90
+VoteProof/MC	MC.tla	13	3924	78005	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 205, col 29 to line 207, col 57 of module VoteProof (unknown name $unbounded), and TLC checks ever	0.00	0.03
+cdot/ActionCompositionA	ActionComposition.tla	11	3	8	1	stopped:generation			expected_unsupported	ACTION_CONSTRAINT ActionConstraint: temporal formula outside SPECIFICATION: Temporal("<<>>_", [Ident("Next"), Ident("x")])	0.00	0.01
+cdot/ActionCompositionB	ActionComposition.tla	11	3	8	1	stopped:generation			expected_unsupported	ACTION_CONSTRAINT ActionConstraint: temporal formula outside SPECIFICATION: Temporal("<<>>_", [Ident("Next"), Ident("x")])	0.00	0.01
+cdot/ActionCompositionDistributiveA	ActionCompositionDistributive.tla	11	1	1	1	stopped:generation			expected_unsupported	\cdot followed by more conjuncts	0.00	0.01
+cdot/ActionCompositionDistributiveB	ActionCompositionDistributive.tla	11	1	1	1	stopped:generation			expected_unsupported	\cdot followed by more conjuncts	0.00	0.01
+cdot/CdotWithContextA	CdotWithContextA.tla	11	3	5	11	deadlock			match		0.00	0.03
+cdot/CdotWithContextB	CdotWithContextB.tla	11	3	5	1	stopped:generation			expected_unsupported	Prop: [A]_v: \cdot in a liveness action (--skip-liveness checks safety only)	0.00	0.01
+cdot/CdotWithContextC	CdotWithContextC.tla	11	3	5	1	stopped:generation			expected_unsupported	\cdot followed by more conjuncts	0.00	0.01
+cdot/CdotWithContextD	CdotWithContextD.tla	11	1	1	1	stopped:generation			expected_unsupported	Prop: [A]_v: \cdot in a liveness action (--skip-liveness checks safety only)	0.00	0.01
+cdot/ChainedCdots	ChainedCdots.tla	11	4	9	1	stopped:generation			expected_unsupported	\cdot inside the first action of \cdot	0.00	0.01
+checkpoint/InfiniteStateSpace	InfiniteStateSpace.tla	timeout			timeout				timeout	both timed out	120.19	120.24
+coverage/A	A.tla	0	3	7	0	ok	3	7	match		0.00	0.54
+coverage/B	B.tla	0	2	5	0	ok	2	5	match		0.00	0.04
+coverage/C	C.tla	0	20	253	1	stopped:generation			expected_unsupported	x' read before it is assigned	0.00	0.02
+coverage/CoverageStatistics	CoverageStatistics.tla	0	19	98	1	stopped:generation			expected_unsupported	x' read before it is assigned	0.00	0.01
+coverage/D	D.tla	0	3	7	0	ok	3	7	match		0.00	0.03
+coverage/E	E.tla	0	9	73	0	ok	9	73	match		0.00	0.04
+coverage/F	F.tla	0	2	4	0	ok	2	4	match		0.00	0.03
+coverage/G	G.tla	0	1	2	0	ok	1	2	match		0.00	0.03
+coverage/Github314	Github314.tla	11	3	3	11	deadlock			match		0.00	0.03
+coverage/Github377	Github377.tla	0	1	2	0	ok	1	2	match		0.00	0.03
+coverage/Github649	Github649.tla	0	2	3	1	stopped:generation			expected_unsupported	clock: no TypeOK type, and Init does not enumerate before a layout: clock read before Init assigns it	0.00	0.01
+coverage/H	H.tla	0	6	26	0	ok	6	26	match		0.00	0.03
+coverage/I	I.tla	0	5	20	1	stopped:generation			expected_unsupported	x' read before it is assigned	0.00	0.01
+coverage/Implied	Implied.tla	0	3	3	0	ok	3	3	match		0.00	0.03
+coverage/J	J.tla	0	6	11	0	ok	6	11	match		0.00	0.03
+coverage/K	K.tla	0	1	2	0	ok	1	2	match		0.00	0.03
+coverage/L	L.tla	0	1	2	0	ok	1	2	match		0.00	0.03
+coverage/M	M.tla	0	192	37056	0	ok	192	37056	match		0.00	0.11
+coverage/O	O.tla	0	4	4	0	ok	4	4	match		0.00	0.03
+examples/BlockingQueue/BlockingQueuePoisonApple	BlockingQueuePoisonApple.tla	11	1025	3214	11	deadlock			match		0.00	0.17
+examples/CoffeeCan/CoffeeCan100Beans	CoffeeCan100Beans.tla	0	5150	20002	0	ok	5150	20002	match		0.00	0.13
+examples/FiniteMonotonic/MCDistributedReplicatedLog	MCDistributedReplicatedLog.tla	13	37	271	1	stopped:generation			expected_unsupported	liveness PROPERTIES under VIEW DropCommonPrefix are not supported: TLC checks them on the graph of views, whose cycles need not be behaviors' (--skip-liveness c	0.00	5.13
+examples/Huang/Huang	Huang.tla	0	308	2433	1	stopped:generation			expected_unsupported	generated code is 91 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)	0.00	20.06
+examples/Prisoners/Prisoners	Prisoners.tla	13	214	860	13	violation	214	860	match		0.00	0.07
+examples/SDP_Verification/SDP_Attack_New_Solution_Spec/MC	MC.tla	13	2881	6826	76	error:evaluation			mismatch	TLC exits 13 (Temporal property AttackerEstablishes was violated.), warpspec 76 (error:evaluation: Error: Evaluating invariant fairness 3 (WF): ENABLED <<A>>_v failed.)	0.00	3.85
+examples/SDP_Verification/SDP_Attack_Spec/MC	MC.tla	12	526	1103	12	violation			match		0.00	4.18
+examples/SingleLaneBridge/MC	MC.tla	0	3605	20181	0	ok	3605	20181	match		0.00	0.30
+examples/SpanningTree/SpanTree	SpanTree.tla	13	1236	10278	timeout				timeout	warpspec timed out	0.00	120.08
+examples/SpanningTree/SpanTreeRandom	SpanTreeRandom.tla	13	79550	1357252	1	stopped:generation			expected_unsupported	generated code is 26 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)	0.00	8.44
+examples/SpanningTree/SpanTreeTest4Nodes	SpanTreeTest.tla	13	3984	21784	timeout				timeout	warpspec timed out	0.00	120.05
+examples/SpanningTree/SpanTreeTest5Nodes	SpanTreeTest.tla	timeout			1	stopped:generation			timeout	TLC timed out	120.09	3.95
+examples/SpecifyingSystems/CachingMemory/MCWriteThroughCache	MCWriteThroughCache.tla	13	5196	28170	1	stopped:generation			expected_unsupported	generated code is 40 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)	0.00	0.96
+examples/SpecifyingSystems/Liveness/LiveHourClock	LiveHourClock.tla	13	12	24	timeout				timeout	warpspec timed out	0.00	120.01
+examples/SpecifyingSystems/Liveness/MCLiveInternalMemory	MCLiveInternalMemory.tla	13	4408	21400	13	violation	4408	21400	match		0.00	0.17
+examples/SpecifyingSystems/Liveness/MCLiveWriteThroughCache	MCLiveWriteThroughCache.tla	13	5196	28170	1	stopped:generation			expected_unsupported	generated code is 45 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)	0.00	6.26
+examples/SpecifyingSystems/TLC/ABCorrectness	ABCorrectness.tla	13	20	36	13	violation	20	36	match		0.00	0.04
+examples/SpecifyingSystems/TLC/MCAlternatingBit	MCAlternatingBit.tla	13	240	1392	13	violation	240	1392	match		0.00	0.10
+examples/YoYo/MCYoYoNoPruning	MCYoYoNoPruning.tla	13	60	110	13	violation	60	110	match		0.00	0.62
+examples/aba-asyn-byz/aba_asyn_byz	aba_asyn_byz.tla	13	13633	205172	1	stopped:generation			expected_unsupported	TLCGet("level") with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)	0.00	0.04
+examples/acp/ACP_NB_TLC	ACP_NB_TLC.tla	13	3260	15600	13	violation	4284	23988	match		0.00	0.37
+examples/acp/ACP_NB_WRONG_TLC	ACP_NB_WRONG_TLC.tla	12	11852	59286	12	violation			match		0.00	0.31
+examples/acp/ACP_SB_TLC	ACP_SB_TLC.tla	13	33393	117609	13	violation	54944	218352	match		0.00	0.29
+examples/allocator/SchedulingAllocator	SchedulingAllocator.tla	13	1690	5854	1	stopped:generation			expected_unsupported	generated code is 19 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)	0.00	0.42
+examples/allocator/SimpleAllocator	SimpleAllocator.tla	13	400	1633	13	violation	400	1633	match		0.00	0.08
+examples/bcastByz/bcastByz	bcastByz.tla	0	45	90	0	ok	45	90	match		0.00	0.22
+examples/bcastFolklore/bcastFolklore	bcastFolklore.tla	13	2632	62144	1	stopped:generation			expected_unsupported	TLCGet("level") with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)	0.00	0.11
+examples/braf/BufferedRandomAccessFile	BufferedRandomAccessFile.tla	13	696	15102	timeout				timeout	warpspec timed out	0.00	120.03
+examples/cf1s-folklore/cf1s_folklore	cf1s_folklore.tla	0	10016	130136	1	stopped:generation			expected_unsupported	TLCGet("level") with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)	0.01	0.07
+examples/detector_chan96/EnvironmentController	EnvironmentController.tla	0	1042	4317	1	stopped:generation			expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: ENABLED of an action whose \E over a set of interned values assigns before more conjuncts (--skip-liveness checks safety only)	0.00	0.15
+examples/ewd687a/MCEWD687a	MCEWD687a.tla	13	178	1282	1	stopped:generation			expected_unsupported	Next p=L SendMsg(L) e=<<L, P1>>: invariant TreeWithRoot on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: Graphs!AreConnectedIn is comput	0.00	0.09
+examples/ewd840/EWD840	EWD840.tla	13	302	2001	13	violation	302	2001	match		0.00	0.16
+examples/ewd840/SyncTerminationDetection	SyncTerminationDetection.tla	13	129	3722	13	violation	129	3722	match		0.00	0.13
+examples/ewd998/AsyncTerminationDetection	AsyncTerminationDetection.tla	13	4097	53271	13	violation	4097	53271	match		0.01	0.20
+examples/ewd998/EWD998	EWD998.tla	13	2278	10450	13	violation	2278	10450	match		0.00	0.21
+examples/ewd998/EWD998Chan	EWD998Chan.tla	timeout			1	stopped:generation			timeout	TLC timed out	120.09	0.56
+examples/ewd998/EWD998ChanID	EWD998ChanID.tla	13	14	15	1	stopped:generation			expected_unsupported	expected a value of [Rec([("src", Model("n1")), ("type", Str("pl")), ("vc", Fun([(Model("n1"), Int(1)), (Model("n2"), Int(0)), (Model("n3"), Int(0)), (Model("n4	0.00	18.82
+examples/locks_auxiliary_vars/Lock	Lock.tla	13	12	21	13	violation	12	21	match		0.00	0.04
+examples/locks_auxiliary_vars/LockHS	LockHS.tla	0	28	41	0	ok	28	41	match		0.00	0.26
+examples/locks_auxiliary_vars/Peterson	Peterson.tla	13	42	77	13	violation	42	77	match		0.00	0.10
+examples/nbacg_guer01/nbacg_guer01	nbacg_guer01.tla	13	23106	138105	13	violation	24922	159538	match		0.00	0.22
+gh1134/MCa	MC.tla	13			13	violation	1	1	match		0.00	0.04
+gh1134/MCb	MC.tla	0	4	9	0	ok	4	9	match		0.00	0.05
+gh1134/MCc	MC.tla	0	4	9	0	ok	4	9	match		0.00	0.04
+gh1134/MCd	MC.tla	75	1	1	1	stopped:generation			expected_unsupported	prop_SingleUserP3: initial predicate: evaluation error: 3 outside the domain (--skip-liveness checks safety only)	0.00	0.01
+gh1134/MCe	MC.tla	0	4	9	0	ok	4	9	match		0.00	0.04
+gh1134/MCf	MC.tla	75	1	1	1	stopped:generation			expected_unsupported	prop_SingleUserAll3: initial predicate: evaluation error: 3 outside the domain (--skip-liveness checks safety only)	0.00	0.01
+pcal/Bakery	Bakery.tla	0	668	1183	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: the CONSTRAINT _POSSIBLE named in the cfg is not defined in the spec)	0.01	0.01
+pcal/CBakery	CBakery.tla	0	486	867	0	ok	486	867	match		0.00	0.09
+pcal/CDiningPhilosophers	CDiningPhilosophers.tla	0	118	301	0	ok	118	301	match		0.00	0.05
+pcal/DetlefSpec	DetlefSpec.tla	0	15	31	0	ok	15	31	match		0.00	0.05
+pcal/DetlefTest	DetlefTest.tla	150			150	stopped:spec			match		0.00	0.01
+pcal/Detlefs	Detlefs.tla	0	952912	2127012	1	stopped:generation			expected_unsupported	stack[p1]: SYMMETRY over a sequence wider than a word whose elements it permutes is not supported	0.00	0.66
+pcal/Dijkstra1	Dijkstra1.tla	0	5510	16775	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: the PROPERTY _POSSIBLE named in the cfg is not defined in the spec)	0.00	0.01
+pcal/DiningPhilosophers	DiningPhilosophers.tla	0	118	301	0	ok	118	301	match		0.00	0.09
+pcal/Euclid	Euclid.tla	0	6352	6752	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: the INVARIANT _POSSIBLE named in the cfg is not defined in the spec)	0.00	0.01
+pcal/Euclid3	Euclid3.tla	0	94	97	1	stopped:generation			expected_unsupported	PrintT with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)	0.00	0.02
+pcal/EvenOdd	EvenOdd.tla	0	13	14	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: config error in module EvenOdd.cfg at line 5, col 11 to line 5, col 15: expected `=`, found InOdd)	0.00	0.00
+pcal/FairSeq	FairSeq.tla	0	12	13	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: the PROPERTY _POSSIBLE named in the cfg is not defined in the spec)	0.00	0.01
+pcal/FastMutex	FastMutex.tla	0	1415	2679	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: the PROPERTY _POSSIBLE named in the cfg is not defined in the spec)	0.00	0.01
+pcal/FastMutex2	FastMutex2.tla	0	1415	2679	0	ok	1415	2679	match		0.00	0.19
+pcal/FastMutex3	FastMutex3.tla	0	1415	2679	0	ok	1415	2679	match		0.00	0.18
+pcal/FastMutexWithGoto	FastMutexWithGoto.tla	0	1415	2679	0	ok	1415	2679	match		0.00	0.18
+pcal/FastMutexWithGoto2	FastMutexWithGoto2.tla	0	15900	42277	0	ok	15900	42277	match		0.00	0.25
+pcal/Fischer	Fischer.tla	0	1002	2487	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: the PROPERTY _POSSIBLE named in the cfg is not defined in the spec)	0.00	0.01
+pcal/Github136	Github136.tla	0	2	3	0	ok	2	3	match		0.00	0.04
+pcal/Github1524	Github1524.tla	12	4	6	12	violation			match		0.01	0.06
+pcal/Github776	Github776.tla	0	7	8	1	stopped:generation			expected_unsupported	expected an aggregate for Rec([("pc", Enum(Univ { list: [Str("step2")], idx: {Str("step2"): 0}, tag: Some("stack[_][_].pc") })), ("procedure", Enum(Univ { list:	0.00	0.04
+pcal/MacroQuicksort	MacroQuicksort.tla	0	31092	38084	1	stopped:generation			expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)	0.00	3.67
+pcal/MacroRealQuicksort	MacroRealQuicksort.tla	0	27336	64072	1	stopped:generation			expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)	0.00	0.24
+pcal/MergeSort	MergeSort.tla	0	80	86	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: the INVARIANT _POSSIBLE named in the cfg is not defined in the spec)	0.00	0.02
+pcal/PcalPaxos	PcalPaxos.tla	11	299	547	11	deadlock			match		0.01	1.29
+pcal/Peterson	Peterson.tla	0	42	85	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: the INVARIANT _POSSIBLE named in the cfg is not defined in the spec)	0.01	0.02
+pcal/Quicksort	Quicksort.tla	0	933	1017	1	stopped:generation			expected_unsupported	expected an aggregate for Rec([("pc", Enum(Univ { list: [Str("test")], idx: {Str("test"): 0}, tag: Some("stack[_].pc") })), ("pivot", Enum(Univ { list: [Model("	0.01	0.04
+pcal/Quicksort2Procs	Quicksort2Procs.tla	0	361	445	1	stopped:generation			expected_unsupported	expected an aggregate for Rec([("pc", Enum(Univ { list: [Str("Done")], idx: {Str("Done"): 0}, tag: Some("stack[_].pc") })), ("pivot", Int { lo: Some(0), hi: Som	0.01	30.38
+pcal/QuicksortMacro	QuicksortMacro.tla	0	306	390	1	stopped:generation			expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)	0.00	0.38
+pcal/RAB	RAB.tla	12	350	551	12	violation			match		0.00	0.06
+pcal/RealQuicksort	RealQuicksort.tla	0	495	706	1	stopped:generation			expected_unsupported	ranging over a runtime set of over 65536 candidates	0.00	0.08
+pcal/RealQuicksort2	RealQuicksort2.tla	0	612	853	1	stopped:generation			expected_unsupported	ranging over a runtime set of over 65536 candidates	0.00	0.07
+pcal/SBB	SBB.tla	12	1617	3126	1	stopped:generation			expected_unsupported	expected a set, got "Modify"	0.00	0.02
+pcal/SemaphoreMutex	SemaphoreMutex.tla	0	32	73	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: the PROPERTY _POSSIBLE named in the cfg is not defined in the spec)	0.00	0.01
+pcal/StarkMutex	StarkMutex.tla	0	23168	54809	0	ok	23168	54809	match		0.00	0.53
+pcal/SyncCons	SyncCons.tla	0	8754	22580	1	stopped:generation			expected_unsupported	no `value \in S` or `value \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: value[_]: Init gives it values of differ	0.00	0.01
+pcal/TreeBarrier	TreeBarrier.tla	0	2095	5414	0	ok	2095	5414	match		0.00	0.25
+pcal/ULEuclid	ULEuclid.tla	0	6352	6752	0	ok	6352	6752	match		0.00	57.18
+pcal/ULEvenOdd	ULEvenOdd.tla	0	13	14	1	stopped:generation			expected_unsupported	expected an aggregate for Rec([("pc", Enum(Univ { list: [Str("Lbl_5")], idx: {Str("Lbl_5"): 0}, tag: Some("stack[_].pc") })), ("procedure", Enum(Univ { list: [S	0.13	0.03
+pcal/ULQuicksortMacro	ULQuicksortMacro.tla	0	258	342	1	stopped:generation			expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)	0.00	0.31
+qlearning/Counter	Counter.tla	10			10	error:assumption			match		0.06	0.01
+simulation/BasicMultiTrace/MC	BasicMultiTrace.tla	11	61	61	11	deadlock			match		0.00	0.04
+simulation/BasicMultiTrace/MCActionProp	BasicMultiTrace.tla	13	12	12	13	violation	21	21	match		0.09	0.04
+simulation/BasicMultiTrace/MCActionPropBadEval	BasicMultiTrace.tla	75	12	12	255	error:action_property_evaluation			mismatch	TLC exits 75 (Evaluating action property ActionPropBadEval failed.), warpspec 255 (error:action_property_evaluation: Error: Evaluating action property ActionPropBadEval failed.)	0.08	0.04
+simulation/BasicMultiTrace/MCBadInvInitState	BasicMultiTrace.tla	75	1	1	75	error:init_evaluation			match		0.00	0.01
+simulation/BasicMultiTrace/MCBadInvNonInitState	BasicMultiTrace.tla	75	3	2	76	error:evaluation			mismatch	TLC exits 75 (Evaluating invariant InvBadEvalNonInitState failed.), warpspec 76 (error:evaluation: Error: Evaluating invariant InvBadEvalNonInitState failed.)	0.00	0.04
+simulation/BasicMultiTrace/MCInv	BasicMultiTrace.tla	12	22	22	12	violation			match		0.00	0.04
+simulation/BasicMultiTrace/MCInvInitState	BasicMultiTrace.tla	12			12	violation			match		0.08	0.04
+simulation/BasicMultiTrace/MCLivenessProp	BasicMultiTrace.tla	11	61	61	11	deadlock			match		0.00	0.04
+simulation/BasicMultiTrace/MCUnderspecInit	BasicMultiTrace.tla	255			1	stopped:generation			expected_unsupported	no `depth \in S` or `depth \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: depth: Init gives it no value	0.05	0.02
+simulation/BasicMultiTrace/MCUnderspecNext	BasicMultiTrace.tla	75	1	2	75	error:encoding_overflow			match		0.00	0.04
+simulation/BasicMultiTrace/MCWithActionConstraint	BasicMultiTrace.tla	0	41	51	0	ok	41	51	match		0.00	0.05
+simulation/BasicMultiTrace/MCWithConstraint	BasicMultiTrace.tla	0	41	51	0	ok	41	51	match		0.00	0.04
+simulation/BenchmarkSpec/MCInv	BenchmarkSpec.tla	12	7174453	7174454	12	violation			match		0.07	0.85
+simulation/Example1	Example1.tla	13	10	11	1	stopped:generation			expected_unsupported	[] of something other than [Next]_vars	0.00	0.01
+simulation/Example2	Example2.tla	13	10	11	1	stopped:generation			expected_unsupported	[] of something other than [Next]_vars	0.00	0.01
+simulation/NQSpec/MC	MC.tla	0	16	21	1	stopped:generation			expected_unsupported	after: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Set([]))): only integer registers are supported	0.00	0.02
+suite/etest1	etest1.tla	150			150	stopped:spec			match		0.13	0.01
+suite/etest10	etest10.tla	75	0	0	75	error:init_evaluation			match		0.00	0.01
+suite/etest11	etest11.tla	75	0	0	75	error:init_evaluation			match		0.00	0.01
+suite/etest12	etest12.tla	10			1	stopped:generation			expected_unsupported	no error message	0.00	82.89
+suite/etest13	etest13.tla	10			1	stopped:generation			expected_unsupported	no error message	0.09	56.32
+suite/etest14	etest14.tla	10			10	error:assumption			match		0.05	0.03
+suite/etest15	etest15.tla	10			10	error:assumption			match		0.00	0.01
+suite/etest16	etest16.tla	150			150	stopped:spec			match		0.01	0.00
+suite/etest2	etest2.tla	150			150	stopped:spec			match		0.01	0.01
+suite/etest3	etest3.tla	11	2	2	11	deadlock			match		0.00	0.06
+suite/etest4	etest4.tla	75	0	0	75	error:init_evaluation			match		0.00	0.01
+suite/etest5	etest5.tla	150			150	stopped:spec			match		0.00	0.01
+suite/etest6	etest6.tla	75	1	1	1	stopped:generation			expected_unsupported	x' read before it is assigned	0.07	0.01
+suite/etest7	etest7.tla	151			151	stopped:config			match		0.00	0.01
+suite/etest8	etest8.tla	11	2	2	11	deadlock			match		0.00	0.04
+suite/etest9	etest9.tla	75	0	0	75	error:init_evaluation			match		0.00	0.01
+suite/test	test.tla	150			150	stopped:spec			match		0.12	0.01
+suite/test1	test1.tla	0	1	2	0	ok	1	2	match		0.00	0.03
+suite/test10	test10.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Int	0.00	0.01
+suite/test11	test11.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Int	0.00	0.01
+suite/test12	test12.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Int	0.13	0.01
+suite/test13	test13.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Int	0.00	0.01
+suite/test14	test14.tla	0	1	2	0	ok	1	2	match		0.01	0.03
+suite/test15	test15.tla	0	1	2	0	ok	1	2	match		0.01	0.03
+suite/test16	test16.tla	0	1	2	0	ok	1	2	match		0.00	0.03
+suite/test17	test17.tla	0	2	7	1	stopped:generation			expected_unsupported	cannot enumerate the infinite set Nat	0.05	0.01
+suite/test18	test18.tla	0	1	14	0	ok	1	14	match		0.01	0.04
+suite/test19	test19.tla	0	400000	800000	0	ok	400000	800000	match		0.01	4.88
+suite/test2	test2.tla	0	1	2	0	ok	1	2	match		0.02	0.05
+suite/test20	test20.tla	0	1	5	1	stopped:generation			expected_unsupported	invariant Inv: temporal operator inside an action	0.01	0.03
+suite/test201	test201.tla	0	0	0	0	ok	0	0	match		0.01	0.05
+suite/test201a	test201a.tla	151			151	stopped:config			match		0.00	0.01
+suite/test202	test202.tla	0	0	0	0	ok	0	0	match		0.00	0.06
+suite/test203	test203.tla	0	0	0	0	ok	0	0	match		0.01	0.05
+suite/test203a	test203a.tla	151			151	stopped:config			match		0.08	0.01
+suite/test204	test204.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 174, col 8 to line 174, col 18 of module test204 (unsupported operator \in on [C(Int(1)), C(Set([I	0.00	0.01
+suite/test205	test205.tla	0	0	0	0	ok	0	0	match		0.00	0.04
+suite/test206	test206.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 115, col 8 to line 115, col 58 of module test206 (unsupported operator Inst2!/A5 on [C(Int(1)), C(	0.00	0.02
+suite/test206a	test206a.tla	151			151	stopped:config			match		0.00	0.01
+suite/test207	test207.tla	0	0	0	0	ok	0	0	match		0.10	0.04
+suite/test208	test208.tla	0	0	0	0	ok	0	0	match		0.00	0.03
+suite/test209	test209.tla	0	0	0	0	ok	0	0	match		0.00	0.04
+suite/test21	test21.tla	0	2	8	0	ok	2	8	match		0.07	0.13
+suite/test210	test210.tla	150			150	stopped:spec			match		0.00	0.01
+suite/test212	test212.tla	150			150	stopped:spec			match		0.00	0.01
+suite/test213	test213.tla	150			150	stopped:spec			match		0.00	0.00
+suite/test214	test214.tla	150			150	stopped:spec			match		0.00	0.00
+suite/test215	test215.tla	150			150	stopped:spec			match		0.00	0.00
+suite/test216	test216.tla	0	7	28	1	stopped:generation			expected_unsupported	ENABLED in Init	0.00	0.01
+suite/test217	test217.tla	150			150	stopped:spec			match		0.00	0.00
+suite/test219	test219.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 57, col 8 to line 57, col 58 of module test219 (unsupported operator Inst2!/A5 on [C(Int(1)), C(In	0.00	0.04
+suite/test219a	test219a.tla	151			151	stopped:config			match		0.05	0.02
+suite/test22	test22.tla	0	64	1344	0	ok	64	1344	match		0.00	0.04
+suite/test220	test220.tla	0	2	2	0	ok	2	2	match		0.06	0.04
+suite/test23	test23.tla	0	1	2	0	ok	1	2	match		0.00	0.06
+suite/test23bis	test23bis.tla	150			150	stopped:spec			match		0.00	0.01
+suite/test24	test24.tla	0	2	21	0	ok	2	21	match		0.00	0.12
+suite/test25	test25.tla	0	1	3	0	ok	1	3	match		0.00	0.24
+suite/test26	test26.tla	0	1	2	0	ok	1	2	match		0.01	0.03
+suite/test27	test27.tla	0	63504	1109824	0	ok	63504	1109824	match		0.08	0.10
+suite/test28	test28.tla	0	1	2	0	ok	1	2	match		0.00	0.04
+suite/test29	test29.tla	0	1	2	0	ok	1	2	match		0.00	0.04
+suite/test3	test3.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Nat	0.08	0.02
+suite/test30	test30.tla	0	1	2	0	ok	1	2	match		0.00	0.03
+suite/test30-true	test30-true.tla	150			150	stopped:spec			match		0.00	0.00
+suite/test31	test31.tla	0	3	13	0	ok	3	13	match		0.09	0.04
+suite/test32	test32.tla	0	1	3	1	stopped:generation			expected_unsupported	temporal formula outside SPECIFICATION: BoxAction(Bin("#", Ident("x"), Ident("x")), Tuple([Ident("x"), Ident("y")]))	0.01	0.01
+suite/test33	test33.tla	0	117649	235298	0	ok	117649	235298	match		0.00	1.65
+suite/test34	test34.tla	0	1	2	0	ok	1	2	match		0.01	0.04
+suite/test35	test35.tla	0	1	2	0	ok	1	2	match		0.00	0.11
+suite/test36	test36.tla	0	1	2	0	ok	1	2	match		0.02	0.04
+suite/test37	test37.tla	0	1	2	0	ok	1	2	match		0.00	0.04
+suite/test38	test38.tla	0	1	2	0	ok	1	2	match		0.01	0.04
+suite/test39	test39.tla	0	3	6	0	ok	3	6	match		0.00	0.04
+suite/test4	test4.tla	0	1	11	1	stopped:generation			expected_unsupported	no `z \in S` or `z \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: z: Init gives it a set with no finite listing	0.00	0.01
+suite/test40	test40.tla	0	1	2	0	ok	1	2	match		0.00	0.03
+suite/test41	test41.tla	0	1	2	0	ok	1	2	match		0.00	0.03
+suite/test42	test42.tla	0	1	2	0	ok	1	2	match		0.00	0.15
+suite/test43	test43.tla	0	1	2	0	ok	1	2	match		0.01	0.04
+suite/test44	test44.tla	0	1	2	0	ok	1	2	match		0.00	0.04
+suite/test45	test45.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: f!app: calls nest past 4096; RECURSIVE over a runtime value that is not a tail call or an accumulation does not lower to a loop, and has too many	0.00	0.18
+suite/test46	test46.tla	0	6	121	1	stopped:generation			expected_unsupported	SUBSET of X(Product([Set(Univ { list: [Rec([("idx", Int(1)), ("proc", Model("p1"))]), Rec([("idx", Int(1)), ("proc", Model("p2"))]), Rec([("idx", Int(2)), ("pro	0.00	0.01
+suite/test47	test47.tla	0	3	4	0	ok	3	4	match		0.00	0.04
+suite/test48	test48.tla	0	1	64	0	ok	1	64	match		0.00	0.05
+suite/test49	test49.tla	0	1	10	0	ok	1	10	match		0.00	0.04
+suite/test49a	test49a.tla	0	1	10	0	ok	1	10	match		0.00	0.04
+suite/test49b	test49b.tla	150			150	stopped:spec			match		0.00	0.00
+suite/test49c	test49c.tla	150			150	stopped:spec			match		0.00	0.00
+suite/test5	test5.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Nat	0.00	0.01
+suite/test50	test50.tla	0	1	2	0	ok	1	2	match		0.00	0.03
+suite/test51	test51.tla	0	0	0	0	ok	0	0	match		0.00	0.04
+suite/test52	test52.tla	0	2	3	0	ok	2	3	match		0.00	0.04
+suite/test53	test53.tla	0	1	10	0	ok	1	10	match		0.00	0.04
+suite/test54	test54.tla	0	1	10	0	ok	1	10	match		0.01	0.12
+suite/test55	test55.tla	0	2	3	0	ok	2	3	match		0.01	0.04
+suite/test56	test56.tla	0	6	9	1	stopped:generation			expected_unsupported	Property: [A]_v: x' read before it is assigned (--skip-liveness checks safety only)	0.09	0.02
+suite/test57	test57.tla	12			12	violation			match		0.01	0.04
+suite/test58	test58.tla	0	0	0	0	ok	0	0	match		0.00	0.03
+suite/test59	test59.tla	0	5	6	1	stopped:generation			expected_unsupported	unknown name M!xplus1	0.00	0.01
+suite/test6	test6.tla	0	1	2	0	ok	1	2	match		0.00	0.04
+suite/test60	test60.tla	0	0	0	0	ok	0	0	match		0.00	0.04
+suite/test61	test61.tla	0	5	6	1	stopped:generation			expected_unsupported	SPECIFICATION has no [][Next]_vars	0.00	0.01
+suite/test62	test62.tla	0	0	0	0	ok	0	0	match		0.00	0.03
+suite/test63	test63.tla	0	216	696	1	stopped:generation			expected_unsupported	temporal operator inside an action	0.00	0.01
+suite/test63a	test63a.tla	0	12	24	0	ok	12	24	match		0.00	0.03
+suite/test64	test64.tla	0	2	3	0	ok	2	3	match		0.00	0.03
+suite/test64a	test64a.tla	0	2	3	0	ok	2	3	match		0.00	0.03
+suite/test65	test65.tla	0	0	0	0	ok	0	0	match		0.00	0.03
+suite/test65a	test65a.tla	0	0	0	0	ok	0	0	match		0.00	0.03
+suite/test7	test7.tla	0	1	2	0	ok	1	2	match		0.00	0.03
+suite/test8	test8.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Int	0.00	0.01
+suite/test9	test9.tla	0	1	2	1	stopped:generation			expected_unsupported	invariant Inv: cannot enumerate the infinite set Int	0.00	0.01
+suite/test99	test99.tla	0	1	2	0	ok	1	2	match		0.00	0.03
+suite/test999	test999.tla	0	1	2	0	ok	1	2	match		0.00	0.04
+suite/testa	testa.tla	150			150	stopped:spec			match		0.00	0.00
+suite/testfoo	testfoo.tla	150			150	stopped:spec			match		0.00	0.00
+symmetry/April20aMC	April20aMC.tla	13	3	5	13	violation	3	5	match		0.02	0.05
+symmetry/April20bMC	April20bMC.tla	13	3	5	13	violation	3	5	match		0.01	0.05
+symmetry/April21MC	April21MC.tla	13	1	4	13	violation	1	4	match		0.01	0.04
+symmetry/April22MC	April22MC.tla	13	1	4	0	ok	1	4	mismatch	warpspec misses TLC's error; TLC exits 13 (Temporal property prop_146115895645522000 was violated.), warpspec 0 (ok: )	0.01	0.04
+symmetry/April25MC	April25MC.tla	13	1	4	13	violation	1	4	match		0.01	0.04
+symmetry/April29MC	April29MC.tla	13	2	4	13	violation	2	4	match		0.10	0.05
+symmetry/April29dMC	April29dMC.tla	13	2	5	0	ok	2	5	mismatch	warpspec misses TLC's error; TLC exits 13 (Temporal property prop_146183938498729000 was violated.), warpspec 0 (ok: )	0.01	0.04
+symmetry/ChooseTableauSymmetryMC	ChooseTableauSymmetryMC.tla	13	6	13	13	violation	6	13	match		0.01	0.05
+symmetry/ChooseTableauSymmetryMCa	ChooseTableauSymmetryMCa.tla	13	6	13	13	violation	6	13	match		0.08	0.14
+symmetry/ErrorTraceConstructionMC	ErrorTraceConstructionMC.tla	13	8	9	13	violation	8	9	match		0.01	0.08
+symmetry/LongMC	LongMC.tla	13	5	8	13	violation	5	8	match		0.01	0.05
+symmetry/LongMCa	LongMCa.tla	13	5	7	13	violation	5	7	match		0.01	0.05
+symmetry/MC	MC.tla	13	2	5	13	violation	2	5	match		0.05	0.05
+symmetry/MCa	MCa.tla	13	2	4	13	violation	2	4	match		0.01	0.04
+symmetry/May09MC	May09MC.tla	13	6	8	13	violation	6	8	match		0.01	0.04
+symmetry/May09dMC	May09dMC.tla	13	6	8	0	ok	6	8	mismatch	warpspec misses TLC's error; TLC exits 13 (Temporal property prop_146183936178122000 was violated.), warpspec 0 (ok: )	0.01	0.32
+symmetry/NQ/MC	MC.tla	13	363	1049	1	stopped:generation			expected_unsupported	invariant inv_14467714433521120000: membership of a packed sequence in a function set	0.00	0.02
+symmetry/NQ/MCa	MCa.tla	13	363	1049	1	stopped:generation			expected_unsupported	invariant inv_14467710210601038000: membership of a packed sequence in a function set	0.07	0.04
+symmetry/NoSymmetryLivenessTableauMC	NoSymmetryLivenessTableauMC.tla	0	1272	5492	0	ok	1272	5492	match		0.08	0.09
+symmetry/OneBitMutex/OneBitMutexMC	OneBitMutexMC.tla	13	68	133	13	violation	68	133	match		0.00	0.19
+symmetry/OneBitMutex/OneBitMutexNoSymmetryMC	OneBitMutexNoSymmetryMC.tla	13	127	244	13	violation	127	244	match		0.00	0.16
+symmetry/SymmetryLivenessTableauMC	SymmetryLivenessTableauMC.tla	13	168	779	13	violation	168	779	match		0.01	0.29
+symmetry/TableauSymmetryMC	TableauSymmetryMC.tla	13	6	13	13	violation	6	13	match		0.10	0.07
+symmetry/TwoPhaseCommit/MC	MC.tla	0	601	5141	0	ok	601	5141	match		0.00	0.14
+symmetry/UnsymmetricMCA	UnsymmetricMCA.tla	13	2	5	13	violation	2	5	match		0.07	0.15
+symmetry/UnsymmetricMCB	UnsymmetricMCB.tla	0	2	5	13	violation	2	5	mismatch	warpspec reports an error TLC does not; TLC exits 0 (), warpspec 13 (violation: )	0.01	0.04
+testinvalidinvariant	testinvalidinvariant.tla	76			76	error:invariant_level			match		0.01	0.01

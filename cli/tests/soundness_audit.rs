@@ -26,6 +26,24 @@ mod maps;
 #[path = "soundness_audit/same_level.rs"]
 mod same_level;
 
+#[path = "soundness_audit/startup.rs"]
+mod startup;
+
+#[path = "soundness_audit/instance_refs.rs"]
+mod instance_refs;
+
+#[path = "soundness_audit/fingerprint.rs"]
+mod fingerprint;
+
+#[path = "soundness_audit/membership.rs"]
+mod membership;
+
+#[path = "soundness_audit/config_props.rs"]
+mod config_props;
+
+#[path = "soundness_audit/empty_forms.rs"]
+mod empty_forms;
+
 #[path = "soundness_audit/view_liveness.rs"]
 mod view_liveness;
 

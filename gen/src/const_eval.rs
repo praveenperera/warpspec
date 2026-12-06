@@ -81,6 +81,10 @@ pub enum FrameKind {
     /// A POSTCONDITION, evaluated once after the run with constant control, where
     /// `TLCGet`'s counters and `CounterExample` read the finished run
     Postcondition,
+    /// The constant parts of the temporal formulas TLC evaluates once as it builds the
+    /// liveness tableau, before the ASSUMEs, whose prints stand whether or not it then
+    /// refuses a formula (`Liveness.astToLive`)
+    Tableau,
 }
 
 /// TLCExt's `Trace` at one state: `states[span]`, the behavior from its initial state up to
@@ -398,6 +402,9 @@ pub struct Builtins {
     /// Whether the definitions TLC computes before the ASSUMEs are being evaluated, where a
     /// file write happens as in an ASSUME
     startup: Cell<bool>,
+    /// Whether a definition the cfg substitutes for a constant is being evaluated as TLC
+    /// computes it while it reads the spec, before its checker exists
+    substituting: Cell<bool>,
     /// Whether a builtin failed the way TLC's Java fails, since the last `take_failed`
     failed: Cell<bool>,
     /// Memoized definitions whose value came from a draw, with the operator that drew
@@ -646,6 +653,12 @@ impl Builtins {
     /// Marks the evaluation of the definitions TLC computes before the ASSUMEs
     pub fn set_startup(&self, on: bool) {
         self.startup.set(on);
+    }
+
+    /// Marks the evaluation of a definition the cfg substitutes for a constant, which TLC
+    /// computes while it reads the spec, before its checker exists
+    pub fn set_substituting(&self, on: bool) {
+        self.substituting.set(on);
     }
 
     /// Whether a file write or `TLCSet("exit")` happens here, as TLC performs it once: in an
@@ -980,6 +993,9 @@ impl Builtins {
         if self.in_post() {
             return self.post_get(k);
         }
+        if self.substituting.get() && !self.in_assume() {
+            return self.parse_time_get(k);
+        }
         match k {
             CV::Int(i) if *i >= 0 => {
                 if !self.in_assume() {
@@ -1019,7 +1035,29 @@ impl Builtins {
                 }
                 // a Java system property; the generator has none, so TLC's default, the key
                 _ if s.starts_with("-D") => Ok(CV::Str(s.clone())),
+                "action" if self.in_assume() => Ok(unnamed_action()),
                 _ => Err(format!("TLCGet(\"{s}\") is not supported")),
+            },
+            _ => Err(eval_error(format!("TLCGet of {k}"))),
+        }
+    }
+
+    /// `TLCGet(k)` where TLC evaluates it while it reads the spec: with no checker yet, a
+    /// counter of the search, the run's config, its statistics and every register are
+    /// undefined (`TLCGetSet.TLCGetEval`), while the level and the duration are not
+    fn parse_time_get(&self, k: &CV) -> R<CV> {
+        let undefined = |k: &str| Err(eval_error(format!("TLCGet({k}) was undefined.")));
+        match k {
+            CV::Int(i) if *i >= 0 => undefined(&i.to_string()),
+            CV::Str(s) => match s.as_str() {
+                "level" | "duration" => Ok(CV::Int(0)),
+                _ if s.starts_with("-D") => Ok(CV::Str(s.clone())),
+                "action" => Ok(unnamed_action()),
+                // TLC answers it before its checker exists, with its build, which warpspec
+                // does not know
+                "revision" => Err(format!("TLCGet(\"{s}\") is not supported")),
+                // a counter, the run's records, a register or a key TLC does not know
+                _ => undefined(s),
             },
             _ => Err(eval_error(format!("TLCGet of {k}"))),
         }
@@ -2912,6 +2950,20 @@ pub fn permutations(s: &CV) -> R<CV> {
     ))
 }
 
+/// `TLCGet("action")` outside any action, as at startup and in the ASSUMEs: TLC's record for
+/// an action it does not know (`Action.UNKNOWN`)
+fn unnamed_action() -> CV {
+    let location = ["beginLine", "beginColumn", "endLine", "endColumn"]
+        .into_iter()
+        .map(|f| (f.to_string(), CV::Int(0)))
+        .chain([("module".to_string(), CV::Str("--TLA+ BUILTINS--".into()))])
+        .collect();
+    CV::rec(vec![
+        ("name".into(), CV::Str("UnnamedAction".into())),
+        ("location".into(), CV::rec(location)),
+    ])
+}
+
 /// The most elements a set may have for `Permutations` of it to be listed (8! = 40,320)
 pub const LISTED_PERMUTATIONS: usize = 8;
 
@@ -3499,7 +3551,7 @@ mod tests {
                 .tlc("RandomElement", std::slice::from_ref(&set))
                 .unwrap()
                 .unwrap();
-            assert!(v.member(&set).unwrap());
+            assert!(v.member(&set, &crate::stage::TlcOrder::default()).unwrap());
             b.leave(true, "ASSUME").unwrap();
             v
         };
@@ -3599,11 +3651,19 @@ mod tests {
         let id = CV::Tup((1..=9).map(CV::Int).collect());
         let mut swapped: Vec<CV> = (1..=9).map(CV::Int).collect();
         swapped.swap(0, 8);
-        assert!(id.member(&p).unwrap());
-        assert!(CV::Tup(swapped).member(&p).unwrap());
+        assert!(id.member(&p, &crate::stage::TlcOrder::default()).unwrap());
+        assert!(
+            CV::Tup(swapped)
+                .member(&p, &crate::stage::TlcOrder::default())
+                .unwrap()
+        );
         let mut dup: Vec<CV> = (1..=9).map(CV::Int).collect();
         dup[0] = CV::Int(2);
-        assert!(!CV::Tup(dup).member(&p).unwrap());
+        assert!(
+            !CV::Tup(dup)
+                .member(&p, &crate::stage::TlcOrder::default())
+                .unwrap()
+        );
         assert_eq!(
             permutations(&CV::set(vec![CV::Int(1), CV::Int(2)]))
                 .unwrap()

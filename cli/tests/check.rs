@@ -5370,10 +5370,12 @@ Prop == IF Assert(FALSE, \"boom\") THEN <>(x = 0) ELSE <>(x = 1)
         "--json",
     ]);
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(if_out.status.code(), Some(76), "{}", stdout(&if_out));
+    // TLC evaluates the constant guard as it builds the tableau and stops with its general
+    // error, 255
+    assert_eq!(if_out.status.code(), Some(255), "{}", stdout(&if_out));
     let if_v = json(&if_out);
     assert_eq!(if_v["result"], "error");
-    assert_eq!(if_v["error"]["kind"], "evaluation");
+    assert_eq!(if_v["error"]["kind"], "temporal_evaluation");
 }
 
 /// `--continue` against TLC's `-continue`, whose single-worker logs are in
@@ -10279,6 +10281,19 @@ fn a_generator_of_another_contract_is_refused() {
             "echo '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2".to_string(),
             "names no generator contract".to_string(),
         ),
+        // the contract before the generator reported the invariant level, the tautology and
+        // the temporal evaluation error, whose startup failures this warpspec would misread
+        (
+            "earlier",
+            format!(
+                "echo 'contract: {}' >&2\nexit 1",
+                warpspec_trace::GENERATOR_CONTRACT - 1
+            ),
+            format!(
+                "writes generator contract {}",
+                warpspec_trace::GENERATOR_CONTRACT - 1
+            ),
+        ),
         (
             "later",
             format!(
@@ -12052,6 +12067,35 @@ fn review_fixtures_exit_as_tlc_does() {
     }
 }
 
+/// TLC searches a set the spec writes in the order it was written, and comparing `Any` with
+/// a value other than a model value stops it: `"a" \in {Any, "a"}` fails the ASSUME (exit
+/// 10) where `"a" \in {"a", Any}` holds (exit 0). The generator does not keep that order, so
+/// it refuses both rather than give either verdict
+#[test]
+fn any_before_a_match_is_refused() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    std::fs::write(dir.path().join("Rj.cfg"), "INIT Init\nNEXT Next\n").expect("write Rj.cfg");
+    for set in [r#"{Any, "a"}"#, r#"{"a", Any}"#] {
+        std::fs::write(
+            dir.path().join("Rj.tla"),
+            format!(
+                "---- MODULE Rj ----\nEXTENDS TLC\nVARIABLE x\nASSUME \"a\" \\in {set}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+            ),
+        )
+        .expect("write Rj.tla");
+        let out = warpspec(&["check", "Rj.tla", "--cpu"])
+            .current_dir(dir.path())
+            .output()
+            .expect("run warpspec");
+        assert_eq!(out.status.code(), Some(1), "{set}: {}", stdout(&out));
+        assert!(
+            stdout(&out).contains("depends on the order"),
+            "{set}: {}",
+            stdout(&out)
+        );
+    }
+}
+
 /// An ASSUME on which TLC 1.8.0 with CommunityModules stops with an evaluation error (exit
 /// 10), each checked against TLC: `Any` compared, a function where the Java takes a tuple
 /// or record, a set whose members TLC cannot compare, and arguments of a type the Java
@@ -12069,7 +12113,6 @@ fn review_rejections_exit_as_tlc_does() {
         r##"Any \in {Any}"##,
         r##"Any \in {1}"##,
         r##"1 \in {Any}"##,
-        r##""a" \in {Any, "a"}"##,
         r##"[Any -> {1}] = {}"##,
         r##"Any = {}"##,
         r##"{} = Any"##,

@@ -1,0 +1,114 @@
+//! The forms of the empty function: TLC holds it as `<<>>`, as a function over a listed domain
+//! or as one over an `IntervalValue`, and only the last stops `toRcd()`. The state encoding and
+//! the constant universes keep only the value, so where the form read back is not the one
+//! stored, the check stops with an error rather than taking it to be `<<>>`, and staging runs
+//! again until the forms it read are the forms it stored
+
+use crate::support::{Verdict, assert_verdict};
+
+const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+fn spec(body: &str) -> String {
+    format!("---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\n{body}\n====\n")
+}
+
+/// Each TLC 2.19 stops: exit 75 on the initial state, or 76 on the successor for the
+/// record field. The empty interval reaches the function's domain through a state variable,
+/// a quantifier, a function value, `CHOOSE` or a record field, or the interval-domain
+/// function itself sits in a set, where the encoding drops whether it is one
+#[test]
+fn a_dropped_interval_form_never_passes() {
+    for (what, body) in [
+        (
+            "state variable set",
+            "VARIABLE x\nInit == x = 2..1\nNext == x' = x\nInv == [i \\in x |-> 0] \\notin [a: {0}]",
+        ),
+        (
+            "quantified set",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == \\A s \\in {2..1} : [i \\in s |-> 0] \\notin [a: {0}]",
+        ),
+        (
+            "function value set",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == [i \\in ([j \\in {0} |-> 2..1])[0] |-> 0] \\notin [a: {0}]",
+        ),
+        (
+            "chosen set",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == [i \\in (CHOOSE s \\in {2..1} : TRUE) |-> 0] \\notin [a: {0}]",
+        ),
+        (
+            "record field switching to an interval",
+            "VARIABLES x, r\nInit == x = 0 /\\ r = [f |-> {}]\nNext == x' = 1 /\\ r' = [f |-> 2..1]\nInv == [i \\in r.f |-> 0] \\notin [a: {0}]",
+        ),
+        (
+            "interval-domain function in a stored set",
+            "VARIABLES f\nInit == f = {[i \\in 2..1 |-> 0]}\nNext == f' = f\nInv == \\A x \\in f : x \\notin [a: {0}]",
+        ),
+    ] {
+        assert_verdict(what, &spec(body), CFG, &[], Verdict::Refused);
+    }
+}
+
+/// Copying an interval-domain function one variable further per step reaches the invariant
+/// only after four passes have each found a new form. TLC 2.19 stops with exit 76 after 5
+/// generated states (9 for eight links); the copies hold `<<>>` or the interval form by step,
+/// so the check is refused, and never passes on a model staged before the forms settle
+#[test]
+fn a_copy_chain_settles_before_a_model_is_returned() {
+    for links in [4usize, 8] {
+        let vars: Vec<String> = (0..=links).map(|i| format!("v{i}")).collect();
+        let init: Vec<String> = std::iter::once("v0 = [i \\in 2..1 |-> 0]".to_string())
+            .chain(vars[1..].iter().map(|v| format!("{v} = <<>>")))
+            .collect();
+        let next: Vec<String> = std::iter::once("v0' = v0".to_string())
+            .chain((1..=links).map(|i| format!("v{i}' = v{}", i - 1)))
+            .collect();
+        let body = format!(
+            "VARIABLES {}, step\nInit == {} /\\ step = 0\nNext == {} /\\ step' = IF step < {links} THEN step + 1 ELSE step\nInv == step < {links} \\/ (v{links} \\notin [a: {{0}}])",
+            vars.join(", "),
+            init.join(" /\\ "),
+            next.join(" /\\ "),
+        );
+        assert_verdict(
+            &format!("{links}-link copy chain"),
+            &spec(&body),
+            CFG,
+            &[],
+            Verdict::Refused,
+        );
+    }
+}
+
+/// Where every value stored at a place has one form, its reads keep it: TLC 2.19 passes the
+/// listed `DOMAIN` of a named or stored `[i \in {} |-> 0]` (2 distinct, 3 generated with `x`,
+/// 1 and 2 with `v`), and stops with exit 75 on an interval-domain function stored as a
+/// record's field
+#[test]
+fn a_form_stored_alone_is_read_back() {
+    assert_verdict(
+        "named empty function's domain",
+        &spec(
+            "VARIABLE x\nInit == x = 0\nNext == x' = 1\nEmpty == [i \\in {} |-> 0]\nInv == [i \\in DOMAIN Empty |-> 0] \\notin [a: {0}]",
+        ),
+        CFG,
+        &[],
+        Verdict::Ok(2, 3),
+    );
+    assert_verdict(
+        "stored empty function's domain",
+        &spec(
+            "VARIABLE v\nInit == v = [i \\in {} |-> 0]\nNext == v' = v\nInv == [i \\in DOMAIN v |-> 0] \\notin [a: {0}]",
+        ),
+        CFG,
+        &[],
+        Verdict::Ok(1, 2),
+    );
+    assert_verdict(
+        "interval-domain function under a string key",
+        &spec(
+            "VARIABLE f\nInit == f = [k \\in {\"a\", \"b\"} |-> [i \\in 2..1 |-> 0]]\nNext == f' = f\nInv == f[\"a\"] \\notin [a: {0}]",
+        ),
+        CFG,
+        &[],
+        Verdict::Error(75),
+    );
+}

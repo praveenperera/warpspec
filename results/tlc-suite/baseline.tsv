@@ -43,7 +43,7 @@ Continue	match
 CyclicRedefineInit	expected_unsupported	the cfg substitutes ReDefInv for Inv, and ReDefInv refers back to Inv through the cfg's substitutions, on which TLC overflows its stack
 CyclicRedefineInstance	match	
 CyclicRedefineNext	expected_unsupported	the cfg substitutes ReDefNext for Next, and ReDefNext refers back to Next through the cfg's substitutions, on which TLC overflows its stack
-CyclicRedefineOp	mismatch	TLC errors: Op <- ReDefOp is cyclic and TLC overflows its stack; warpspec resolves Op inside ReDefOp to the original
+CyclicRedefineOp	expected_unsupported	TLC overflows its stack on the cyclic Op <- ReDefOp (255); warpspec follows the substitution into the operator argument and refuses the endless recursion
 CyclicRedefineSubAction	expected_unsupported	A: calls nest past 4096; RECURSIVE over a runtime value with too many cases does not unroll at generation time
 CyclicRedefineVars	expected_unsupported	the cfg substitutes ReDefB for B, and ReDefB refers back to B through the cfg's substitutions, on which TLC overflows its stack
 DepthFirstErrorTrace	match	
@@ -81,11 +81,11 @@ EWD998/EWD998	timeout	warpspec timed out
 EWD998/EWD998Chan	expected_unsupported	POSTCONDITION PostCondition is not supported
 Echo/MCEcho	expected_unsupported	POSTCONDITION PostCondition is not supported
 Empty	match	
-EmptyOrderOfSolutions	mismatch	TLC rejects a tautological PROPERTY (exit 77); warpspec checks it and passes
+EmptyOrderOfSolutions	match	both reject the tautological PROPERTY (77)
 EmptySetEqAssume	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 44, col 8 to line 44, col 26 of module EmptySetEqAssume (cannot enumerate the infinite set Nat), a
 EmptySetEqStates	expected_unsupported	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing
 EmptySetEqStatesRcd	expected_unsupported	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing
-EmptySubsetEq	mismatch	TLC throws evaluating it; warpspec reports a violation
+EmptySubsetEq	match
 EvalOrder/InitEvalOrder1	match	
 EvalOrder/InitEvalOrder2	match	
 EvalOrder/InitEvalOrder3	match	
@@ -94,7 +94,7 @@ EvalOrder/InitEvalOrderBasic	match
 EvaluatingValueTest	mismatch	unconfirmed: TLC fails evaluating the invariant (76) where warpspec stops on its encoding's flag computing the successor (75)
 FingerprintExceptionHang	expected_unsupported	expected a set, got 1
 FingerprintExceptionInit	expected_unsupported	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing
-FingerprintExceptionNext	mismatch	TLC errors fingerprinting a value warpspec handles
+FingerprintExceptionNext	match	both stop fingerprinting a successor holding an infinite set (75)
 Github1037	match	
 Github1145	match	
 Github1145b	match	
@@ -170,7 +170,7 @@ Github687specC	match
 Github687specD	expected_unsupported	SPECIFICATION has no [][Next]_vars
 Github687specInitNext	match	
 Github687specPrime	match	
-Github696	mismatch	TLC 75 comparing differently typed model values; warpspec reports the ASSUME false (10)
+Github696	expected_unsupported	TLC errors comparing differently typed model values (75); warpspec refuses TLCExt!AssertError, whose Java catches its argument's error
 Github696b	expected_unsupported	v: no TypeOK type, and Init does not enumerate before a layout: TLCExt!TLCModelValue is implemented by TLC in Java (I/O, randomness, the trace or its own value 
 Github702	match	
 Github710b	timeout	warpspec timed out
@@ -269,7 +269,7 @@ TESpecTest/TESpecPlusCalTest	mismatch	exit code: a failed Assert in Next is TLC'
 TESpecTest/TESpecRuntimeErrorTest	match	
 TLCExtTraceAlias	expected_unsupported	ALIAS Alias cannot be evaluated: TLCExt!Trace is implemented by TLC in Java (I/O, randomness, the trace or its own value order), which the generator does not re
 TLCGetLevel	expected_unsupported	POSTCONDITION PostCondition is not supported
-TLCGetNamedUndefined	mismatch	TLC rejects the cfg's substitution by a Java-overridden operator (151); warpspec accepts it
+TLCGetNamedUndefined	match	both reject the cfg substitution reading TLCGet before a search exists (151)
 TLCGetNonDeterminism	expected_unsupported	TLCSet, TLCGet(i) with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)
 TLCServerExitStatus/AssertNext	mismatch	exit code: a failed Assert in Next is TLC's 14; warpspec raises one flag for it and the encoding's overflow, 75 (documented departure)
 TLCServerExitStatus/BadInit	match	
@@ -357,7 +357,7 @@ examples/acp/ACP_NB_WRONG_TLC	match
 examples/acp/ACP_SB_TLC	match	
 examples/allocator/SchedulingAllocator	expected_unsupported	POSTCONDITION PostCondition is not supported
 examples/allocator/SimpleAllocator	expected_unsupported	POSTCONDITION PostCondition is not supported
-examples/bcastByz/bcastByz	mismatch	SANY rejects the spec (150); warpspec's front end accepts it
+examples/bcastByz/bcastByz	match	needs CommunityModules on TLC's classpath
 examples/bcastFolklore/bcastFolklore	expected_unsupported	TLCGet("level") with a CONSTRAINT or ACTION_CONSTRAINT is not supported where an invariant or property may fail on a successor it prunes: TLC checks it there, a
 examples/braf/BufferedRandomAccessFile	expected_unsupported	POSTCONDITION Postcondition is not supported
 examples/cf1s-folklore/cf1s_folklore	expected_unsupported	TLCGet("level") with a CONSTRAINT or ACTION_CONSTRAINT is not supported where an invariant or property may fail on a successor it prunes: TLC checks it there, a
@@ -419,7 +419,7 @@ pcal/TreeBarrier	match
 pcal/ULEuclid	match	
 pcal/ULEvenOdd	expected_unsupported	PrintT with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)
 pcal/ULQuicksortMacro	expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)
-qlearning/Counter	mismatch	SANY rejects the spec (150); warpspec's front end accepts it and fails its ASSUME
+qlearning/Counter	match	needs CommunityModules on TLC's classpath; both fail its ASSUME
 simulation/BasicMultiTrace/MC	match	
 simulation/BasicMultiTrace/MCActionProp	match	
 simulation/BasicMultiTrace/MCActionPropBadEval	mismatch	exit code: an error evaluating an action property is 75 in TLC, 76 in warpspec; both stop on it
@@ -578,4 +578,4 @@ symmetry/TableauSymmetryMC	match
 symmetry/TwoPhaseCommit/MC	match	
 symmetry/UnsymmetricMCA	match	
 symmetry/UnsymmetricMCB	mismatch	unconfirmed: warpspec finds a liveness violation under a SYMMETRY that is not a symmetry, where TLC passes
-testinvalidinvariant	mismatch	both reject the model, TLC at the non-state-predicate invariant (76), warpspec at the undefined PROPERTY (151)
+testinvalidinvariant	match	both reject the invariant that is not a state predicate (76)

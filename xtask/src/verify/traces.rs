@@ -673,16 +673,23 @@ fn verify_alternate_with_tlc(
         fs::write(&tla_path, &tla_src).map_err(|e| format!("writing _TC.tla: {e}"))?;
         fs::write(&cfg_path, &cfg_src).map_err(|e| format!("writing _TC.cfg: {e}"))?;
 
-        let mut cp = vec![jar.display().to_string()];
+        let mut cp = vec![jar.to_path_buf()];
         for extra in ["tools/CommunityModules-deps.jar", "tools/tlapm-lib"] {
             let p = root.join(extra);
             if p.exists() {
-                cp.push(p.display().to_string());
+                cp.push(p);
             }
         }
+        // the platform's separator, `;` on Windows
+        let cp = std::env::join_paths(cp).map_err(|e| format!("joining the classpath: {e}"))?;
         let mut cmd = Command::new("java");
         cmd.arg(format!("-DTLA-Library={}", spec_dir.display()))
-            .args(["-XX:+UseParallelGC", "-Xmx2g", "-cp", &cp.join(":")])
+            .args([
+                "-XX:+UseParallelGC".as_ref(),
+                "-Xmx2g".as_ref(),
+                "-cp".as_ref(),
+                cp.as_os_str(),
+            ])
             .args(["tlc2.TLC", "-workers", "1", "-nowarning", "-cleanup"])
             .arg("-metadir")
             .arg(&meta)

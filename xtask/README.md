@@ -77,7 +77,10 @@ to evaluate; it needs `java` and the jar.
 `cargo xtask verify tlc-suite` runs every model of tlaplus/tlaplus's
 `tlatools/org.lamport.tlatools/test-model` (the specs TLC's own JUnit tests check), at the
 revision the jar is pinned to, through TLC and through `warpspec check --cpu --tlc-ints`, in
-the model's directory with TLC's Java overrides there on its classpath and `-Dtlc2.tool.impl.Tool.cdot=true`, as TLC's own tests run `\cdot`. `--fetch` checks out
+the model's directory with TLC's Java overrides there and `CommunityModules-deps.jar`, which
+must sit beside the jar, on its classpath and `-Dtlc2.tool.impl.Tool.cdot=true`, as TLC's
+own tests run `\cdot` (without the CommunityModules, SANY rejects a model that extends one,
+such as `Functions` or `CSV`). `--fetch` checks out
 only that directory into the gitignored `third_party/tlaplus` (about 18 MB); `--test-model`
 (or `TLC_TEST_MODEL`) points at another checkout. Each model is a cfg and the spec it names
 by its stem. A model is a `match` (the same exit code, and the same distinct states when
@@ -91,7 +94,7 @@ the JVM cannot load it, so there is no verdict). `--jobs` (2) models run at once
 warpspec run with `--threads` (4) workers and TLC with one, so the machine stays usable. TLC
 runs with `-seed 0 -fp 0`, and its runs that reached a verdict are cached under
 `target/tlc-suite-cache`, keyed by its full command line (bar the per-run `-metadir`), the
-`java -version`, the sha256 of the jar and of the Java classes under `test-model`, and every
+`java -version`, the sha256 of both jars and of the Java classes under `test-model`, and every
 file in the model's directory (`--no-cache` reruns them). `--only` takes substrings of model
 names.
 

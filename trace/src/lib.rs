@@ -34,4 +34,4 @@ pub use value::Val;
 /// the generator prints it first (`contract: N`), and warpspec refuses a generator that
 /// prints another or none, which would write what warpspec misreads, such as a first state word
 /// that is no overflow site. Bump it with any change that either side reads differently
-pub const GENERATOR_CONTRACT: u32 = 2;
+pub const GENERATOR_CONTRACT: u32 = 3;
