@@ -23,7 +23,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::Path;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
@@ -37,10 +36,11 @@ use warpspec_ptx::live::{
 };
 use warpspec_trace::Lasso;
 
-use crate::compile::{CompileError, read_cached, write_cached};
+use crate::compile::{CompileError, read_cached_with_prefix, write_cached};
 use crate::driver::{self, Buffer, Driver, DriverError, Function, Image};
 use crate::search::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, Totals, inv_code};
 use crate::{Model, Stop};
+use warpspec_cachefile::CacheDir;
 
 const FULL: u64 = ERR_TABLE_FULL | ERR_STATES_FULL | ERR_EDGES_FULL;
 /// No cell, as `P_FOUND` and `P_START` hold it
@@ -151,6 +151,8 @@ pub struct LiveKernels {
     pub key: String,
     /// Whether the PTX came from the cache
     pub cached: bool,
+    /// Whether this compile actually wrote a new cache file on disk
+    pub cache_written: bool,
     pub compile_s: f64,
 }
 
@@ -166,7 +168,7 @@ pub fn compile_direct_live(
     model: &Model,
     rs: &str,
     arch: &str,
-    cache: Option<&Path>,
+    cache: Option<&CacheDir>,
 ) -> Result<LiveKernels, CompileError> {
     let start = Instant::now();
     let target = crate::compile::target(arch)?;
@@ -198,20 +200,21 @@ pub fn compile_direct_live(
             .collect::<String>()
     };
     let header = live_header(&key);
-    let kernels = |ptx: String, cached: bool| LiveKernels {
+    let kernels = |ptx: String, cached: bool, cache_written: bool| LiveKernels {
         model: model.clone(),
         ptx,
         arch: arch.to_string(),
         key: key.clone(),
         cached,
+        cache_written,
         compile_s: start.elapsed().as_secs_f64(),
     };
-    // an entry without the header, such as one a truncated write left, is written again
+    // warpspec's own PTX under the key without the tables' line is written again; a file
+    // without warpspec's cache header is kept, and the kernels are compiled in memory
     if let Some(dir) = cache
-        && let Some((_, Some(ptx))) = read_cached(dir, &key)
-        && ptx.starts_with(&header)
+        && let Some((_, Some(ptx))) = read_cached_with_prefix(dir, &key, Some(&header))
     {
-        return Ok(kernels(ptx, true));
+        return Ok(kernels(ptx, true, false));
     }
     let lir = warpspec_lir::lower(rs).map_err(CompileError::Direct)?;
     if lir.meta.words != model.meta.words as u64 {
@@ -232,11 +235,9 @@ pub fn compile_direct_live(
         "{header}{}",
         warpspec_ptx::emit_live(&lir, target).map_err(CompileError::Direct)?
     );
-    if let Some(dir) = cache {
-        // a cache that cannot be written costs nothing: the PTX is in hand
-        let _ = write_cached(dir, &key, None, Some(&ptx));
-    }
-    Ok(kernels(ptx, false))
+    // a cache that cannot be written costs nothing: the PTX is in hand
+    let cache_written = cache.is_some_and(|dir| write_cached(dir, &key, None, Some(&ptx)).is_ok());
+    Ok(kernels(ptx, false, cache_written))
 }
 
 /// Every kernel of the liveness module for the tables `live`, with the number of parameters

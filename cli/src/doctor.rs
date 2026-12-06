@@ -1,14 +1,14 @@
 //! `warpspec doctor`: whether this machine can check specs, and what to fix when it cannot.
-//! A check needs `tla-gpu-gen`, the runtime sources embedded in this build and a writable
-//! cache, so only those fail the doctor; the GPU, Cranelift and a Rust toolchain each only
-//! widen what a check can do
+//! A check needs `tla-gpu-gen`, the runtime sources embedded in this build, a writable cache,
+//! and valid cache cap settings, so only those fail the doctor; the GPU, Cranelift and a Rust
+//! toolchain each only widen what a check can do
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
 
-use crate::cache::Cache;
+use crate::cache::{Cache, CachePolicy};
 use crate::cache_cmd::{Root, human_bytes};
 
 #[derive(Debug, Serialize)]
@@ -108,10 +108,14 @@ pub struct Rust {
 
 #[derive(Debug, Serialize)]
 pub struct CacheCheck {
+    pub ok: bool,
     pub path: Option<String>,
     pub exists: bool,
     pub writable: bool,
     pub bytes: u64,
+    /// Bytes releases before the cache's layout wrote directly in the cache directory, which
+    /// no trim or prune removes
+    pub legacy_bytes: u64,
     pub error: Option<String>,
 }
 
@@ -141,7 +145,7 @@ fn run_with(cache_dir: Option<&Path>, embedded: Result<(), &'static str>) -> Rep
         note: RUST_NOTE,
     };
     Report {
-        ok: generator.ok && runtime.embedded && cache.writable,
+        ok: generator.ok && runtime.embedded && cache.ok,
         warpspec,
         generator,
         runtime,
@@ -285,51 +289,133 @@ fn cpu(hints: &mut Vec<String>) -> Cpu {
 
 /// The cache's report, and its root when one resolves
 fn cache(flag: Option<&Path>, hints: &mut Vec<String>) -> (CacheCheck, Option<PathBuf>) {
+    let mut config_errors = Vec::new();
+    if let Err(e) = CachePolicy::resolve_total(None) {
+        hints.push(format!(
+            "invalid cache cap ({e}): set {} to a byte count (such as 128M, 2G, 0) or `unlimited`, or unset it",
+            crate::cache::ENV_MAX
+        ));
+        config_errors.push(e);
+    }
+    if let Err(e) = CachePolicy::resolve_code() {
+        hints.push(format!(
+            "invalid code cache cap ({e}): set {} to a byte count (such as 128M, 2G, 0) or `unlimited`, or unset it",
+            crate::zero_rustc::code_cache::ENV_MAX
+        ));
+        config_errors.push(e);
+    }
     let path = match Cache::resolve(flag) {
         Ok(r) => r,
         Err(e) => {
             hints.push("set WARPSPEC_CACHE_DIR or pass --cache-dir".to_string());
+            let mut errors = vec![format!("{e:#}")];
+            errors.extend(config_errors);
             let check = CacheCheck {
+                ok: false,
                 path: None,
                 exists: false,
                 writable: false,
                 bytes: 0,
-                error: Some(format!("{e:#}")),
+                legacy_bytes: 0,
+                error: Some(errors.join("; ")),
             };
             return (check, None);
         }
     };
     let root = Root::open(path.clone());
-    let (writable, error) = match root.as_ref().map_err(String::clone).and_then(writable) {
-        Ok(()) => (true, None),
+    let mut errors = Vec::new();
+    let writable = match root.as_ref().map_err(String::clone).and_then(writable) {
+        Ok(()) => true,
         Err(e) => {
             hints.push(format!(
-                "the cache directory {} is not writable: fix it, or point WARPSPEC_CACHE_DIR or --cache-dir at a writable directory",
+                "the cache at {} cannot be used ({e}): fix it, or point WARPSPEC_CACHE_DIR or --cache-dir at a writable directory",
                 path.display()
             ));
-            (false, Some(e))
+            errors.push(e);
+            false
         }
     };
+    errors.extend(config_errors);
     let root = root.ok();
-    let bytes = root
-        .as_ref()
-        .and_then(|r| crate::cache_cmd::status(r).ok())
-        .map_or(0, |s| s.total_bytes);
+    if writable && let Some(Root::Dir(dir)) = &root {
+        for e in embedded_tree_errors(&dir.join(crate::cache::LAYOUT_DIR)) {
+            hints.push(format!(
+                "{e}: move what it holds elsewhere and remove the directory, and the next check \
+                 installs it again"
+            ));
+            errors.push(e);
+        }
+    }
+    let status = root.as_ref().and_then(|r| crate::cache_cmd::status(r).ok());
+    let bytes = status.as_ref().map_or(0, |s| s.total_bytes);
+    let legacy_bytes = status.as_ref().map_or(0, |s| s.legacy_bytes);
+    if legacy_bytes > 0 {
+        hints.push(format!(
+            "{} in {} was written by a warpspec release before the cache layout and is never \
+             trimmed: once no older warpspec is running, `warpspec cache clean --legacy` removes it",
+            human_bytes(legacy_bytes),
+            path.display()
+        ));
+    }
+    let ok = writable && errors.is_empty();
     let check = CacheCheck {
+        ok,
         exists: matches!(root, Some(Root::Dir(_))),
         path: Some(shown(&path)),
         writable,
         bytes,
-        error,
+        legacy_bytes,
+        error: (!errors.is_empty()).then(|| errors.join("; ")),
     };
     (check, Some(path))
 }
 
-/// Whether a file can be made in the cache, or, before it exists, in the nearest directory
-/// above it, where a check would create it
+/// Whether a file can be made in the cache's layout (`<cache>/v1/`), or, before it exists, in
+/// the cache directory or the nearest directory above it, where a check would create it. If
+/// `<cache>/v1` already exists as a regular file, symlink or reparse point, or `<cache>/v1/cache.lock`
+/// is not a regular file, this fails just as `warpspec check` fails
 fn writable(root: &Root) -> Result<(), String> {
-    let dir = match root {
-        Root::Dir(d) => d.as_path(),
+    let probe_dir: PathBuf = match root {
+        Root::Dir(d) => {
+            let layout = d.join(crate::cache::LAYOUT_DIR);
+            match std::fs::symlink_metadata(&layout) {
+                Ok(_) => {
+                    warpspec_cachefile::verify_real_dir_under(
+                        d,
+                        Path::new(crate::cache::LAYOUT_DIR),
+                    )
+                    .map_err(|_| {
+                        format!("cache layout {} is not a real directory", layout.display())
+                    })?;
+                    match warpspec_cachefile::open_existing_lock_under(
+                        &layout,
+                        Path::new(crate::cache::IN_USE_LOCK),
+                    ) {
+                        Ok(warpspec_cachefile::ExistingLock::Foreign) => {
+                            return Err(format!(
+                                "{} is not a regular file",
+                                layout.join(crate::cache::IN_USE_LOCK).display()
+                            ));
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "open {}: {e}",
+                                layout.join(crate::cache::IN_USE_LOCK).display()
+                            ));
+                        }
+                        Ok(
+                            warpspec_cachefile::ExistingLock::Absent
+                            | warpspec_cachefile::ExistingLock::Opened(_),
+                        ) => {}
+                    }
+                    layout_entries_usable(&layout)?;
+                    layout_areas_writable(&layout)?;
+                    layout
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => d.clone(),
+                Err(e) => return Err(format!("read {}: {e}", layout.display())),
+            }
+        }
         Root::Missing(p) => {
             // the nearest entry above that exists, a broken symlink included
             let above = p
@@ -344,9 +430,15 @@ fn writable(root: &Root) -> Result<(), String> {
                     above.display()
                 ));
             }
-            above
+            above.to_path_buf()
         }
     };
+    probe_write(&probe_dir)
+}
+
+/// Whether a file can be made in `dir`, by making one and removing it: permission bits alone
+/// miss ACLs, read-only mounts and a superuser's override
+fn probe_write(dir: &Path) -> Result<(), String> {
     let probe = dir.join(format!(".warpspec-doctor-{}", std::process::id()));
     std::fs::OpenOptions::new()
         .write(true)
@@ -354,6 +446,98 @@ fn writable(root: &Root) -> Result<(), String> {
         .open(&probe)
         .map_err(|e| format!("create a file in {}: {e}", dir.display()))?;
     let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Fails as a check would on the layout `layout` when an area directory it writes in exists
+/// but cannot be written: a check creates its scratch, models, records and kernels inside
+/// them, so a read-only `tmp/` or `models/` stops it although the layout itself is writable.
+/// [`layout_entries_usable`] has already refused any that is not a real directory
+fn layout_areas_writable(layout: &Path) -> Result<(), String> {
+    use crate::cache::{self, Area};
+    let areas = Area::ALL
+        .iter()
+        .flat_map(|a| a.dirs())
+        .filter(|top| *top != cache::NVRTC && *top != cache::LEGACY_TARGET);
+    for top in areas {
+        let dir = layout.join(top);
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            probe_write(&dir).map_err(|e| format!("{e}, so a check cannot write there"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Why checks refuse this binary's embedded trees in the layout `layout`, read without changing
+/// anything ([`crate::runtime::tree_health`]): every check installs `bundled/<hash>/`, and a
+/// check that compiles a runner with rustc `runtime/<hash>/`. A missing or repairable tree is
+/// no error, since the check installs it
+fn embedded_tree_errors(layout: &Path) -> Vec<String> {
+    use crate::runtime::{TreeHealth, tree_health};
+    let mut errors = Vec::new();
+    if std::fs::symlink_metadata(layout).is_err() {
+        return errors;
+    }
+    for (top, who) in [
+        (crate::cache::BUNDLED, "every check"),
+        (
+            crate::cache::RUNTIME,
+            "a check that compiles a runner with rustc",
+        ),
+    ] {
+        if let TreeHealth::Refused(why) = tree_health(layout, top) {
+            errors.push(format!("{who} stops here: {why}"));
+        }
+    }
+    errors
+}
+
+/// Fails as a check would on the layout `layout`: a check creates its area directories, and
+/// opens its locks for reading and writing without following a symlink, so an area that is not
+/// a real directory or a lock that is not a writable regular file stops it
+fn layout_entries_usable(layout: &Path) -> Result<(), String> {
+    use crate::cache::{self, FileKind};
+    let areas = cache::Area::ALL
+        .iter()
+        .flat_map(|a| a.dirs())
+        .filter(|top| *top != cache::NVRTC && *top != cache::LEGACY_TARGET);
+    for name in areas {
+        let path = layout.join(name);
+        let kind = match std::fs::symlink_metadata(&path) {
+            Ok(m) => FileKind::of(m.file_type()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("read {}: {e}", path.display())),
+        };
+        if kind != FileKind::Dir {
+            return Err(format!(
+                "{} is not a real directory, so a check cannot use it; remove it",
+                path.display()
+            ));
+        }
+    }
+    let runtime_lock = cache::runtime_lock_name(crate::runtime::hash());
+    let code_lock = Path::new(cache::CODE).join(crate::zero_rustc::code_cache::LOCK);
+    let locks = [
+        Path::new(cache::BUILD_LOCK),
+        Path::new(runtime_lock.as_str()),
+        code_lock.as_path(),
+    ];
+    for rel in locks {
+        let path = layout.join(rel);
+        match warpspec_cachefile::open_existing_lock_under(layout, rel) {
+            Ok(
+                warpspec_cachefile::ExistingLock::Absent
+                | warpspec_cachefile::ExistingLock::Opened(_),
+            ) => {}
+            Ok(warpspec_cachefile::ExistingLock::Foreign) => {
+                return Err(format!(
+                    "{} is not a regular file, so a check cannot use it; remove it",
+                    path.display()
+                ));
+            }
+            Err(e) => return Err(format!("open {}: {e}", path.display())),
+        }
+    }
     Ok(())
 }
 
@@ -567,21 +751,26 @@ pub fn print(r: &Report) {
 
     let cache = &r.cache;
     match &cache.path {
-        Some(p) => println!(
-            "[{}] cache: {} ({}, {})",
-            mark(cache.writable),
-            p,
-            if cache.writable {
-                "writable"
-            } else {
-                "not writable"
-            },
-            if cache.exists {
-                human_bytes(cache.bytes)
-            } else {
-                "not created yet".to_string()
+        Some(p) => {
+            println!(
+                "[{}] cache: {} ({}, {})",
+                mark(cache.ok),
+                p,
+                if cache.writable {
+                    "writable"
+                } else {
+                    "not writable"
+                },
+                if cache.exists {
+                    human_bytes(cache.bytes)
+                } else {
+                    "not created yet".to_string()
+                }
+            );
+            if let Some(e) = &cache.error {
+                println!("       {e}");
             }
-        ),
+        }
         None => println!(
             "[FAIL] cache: {}",
             cache.error.as_deref().unwrap_or("no cache directory")

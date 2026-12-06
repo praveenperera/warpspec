@@ -45,8 +45,9 @@ fn scratch(name: &str) -> PathBuf {
 /// Compiles `source` with the cache `dir` and builds every BFS kernel, giving how the archive
 /// served them once the library has written it back
 fn build(gpu: &Gpu, source: &str, dir: &Path) -> ArchiveUse {
+    let cache = warpspec_metal::CacheDir::root(dir);
     let lib = gpu
-        .compile_cached(source, Some(dir))
+        .compile_cached(source, Some(&cache))
         .expect("the program compiles");
     for k in KERNELS {
         let kernel = gpu.kernel(&lib, k).expect("the pipeline builds");
@@ -169,7 +170,8 @@ fn a_library_that_built_fewer_pipelines_keeps_the_fuller_archive() {
     let path = archive_path(&gpu.device, &dir, &src);
 
     // opened before the other library writes anything, so it starts empty
-    let few = gpu.compile_cached(&src, Some(&dir)).expect("compiles");
+    let cache = warpspec_metal::CacheDir::root(&dir);
+    let few = gpu.compile_cached(&src, Some(&cache)).expect("compiles");
     assert_eq!(build(&gpu, &src, &dir).as_str(), "cold");
     let full = std::fs::read(&path).expect("the full archive");
 
@@ -218,7 +220,7 @@ fn an_unwritable_cache_still_builds_every_pipeline() {
 fn a_search_keeps_its_pipelines_in_the_models_cache() {
     let dir = scratch("search");
     let mut model = lowered("ewd998_n3");
-    model.pipeline_cache = Some(dir.clone());
+    model.pipeline_cache = Some(warpspec_metal::CacheDir::root(&dir));
     let opts = Options::fixed(22, 1 << 20);
     let cold = bfs::run(&model, &opts).expect("search");
     let written = archives(&dir);
