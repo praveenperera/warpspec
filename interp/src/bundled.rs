@@ -91,6 +91,9 @@ const REFUSED: &[(&str, &[&str])] = &[
     ("VectorClocks", &["CausalOrder"]),
     ("ShiViz", &["Host", "Clock"]),
     ("SequencesExt", &["SetToSeq", "SetToSeqs"]),
+    // TLC's FoldBag folds over a bag's keys in the order the function was built in, which
+    // the interpreter does not keep
+    ("BagsExt", &["FoldBag"]),
 ];
 
 /// Whether TLC computes operator `op` of module `module` in a way the interpreter does not

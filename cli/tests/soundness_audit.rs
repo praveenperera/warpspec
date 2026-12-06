@@ -198,3 +198,6 @@ mod spec_conjuncts;
 
 #[path = "soundness_audit/invariant_replay.rs"]
 mod invariant_replay;
+
+#[path = "soundness_audit/java_folds.rs"]
+mod java_folds;

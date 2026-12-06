@@ -163,6 +163,9 @@ pub(crate) enum SpecConstant {
     False(String),
     /// A constant definition TLC computes at startup, by the name the spec gives it
     Def(String, OpId),
+    /// A LET definition TLC reads as the value of its body, a numeral or a string, which
+    /// startup gave the literal: no Boolean, so not a spec, by the name the spec gives it
+    Equals(String, Value),
 }
 
 /// How TLC reads a conjunct of the SPECIFICATION that is not temporal, through the LETs and
@@ -1201,16 +1204,6 @@ impl<'a> Loader<'a> {
             .iter()
             .map(|d| d.op_arity.iter().map(|&a| a as u32).collect())
             .collect();
-        // a cfg replacement `MapThenFoldSet <- R` calls R, as TLC does, so only the
-        // definition Folds gives runs natively
-        let natives: HashSet<String> = self
-            .index
-            .get("MapThenFoldSet")
-            .filter(|&&id| self.origins[id as usize] == ("Folds".into(), "MapThenFoldSet".into()))
-            .filter(|_| !self.replace.contains_key("MapThenFoldSet"))
-            .map(|_| "MapThenFoldSet".to_string())
-            .into_iter()
-            .collect();
         let g = Globals {
             vars: &self.vars,
             consts: &self.consts,
@@ -1218,7 +1211,6 @@ impl<'a> Loader<'a> {
             ops: &self.index,
             op_params: &op_params,
             ambiguous: &self.ambiguous,
-            natives: &natives,
             skipped: &self.skipped,
             interner: &self.interner,
         };
@@ -1230,10 +1222,19 @@ impl<'a> Loader<'a> {
             .map(|((d, (om, on)), params)| {
                 let java = bundled::refused(om, on)
                     || JAVA_DIFFERS.iter().any(|(m, o)| m == om && o == on);
-                let body = if java {
-                    Expr::Unsupported(Rc::from(format!("{om}!{on}, which TLC computes in Java")))
-                } else {
-                    Compiler::new(&g).def(d)
+                let body = match crate::compile::java_override(om, on) {
+                    _ if java => Expr::Unsupported(Rc::from(format!(
+                        "{om}!{on}, which TLC computes in Java"
+                    ))),
+                    Some((bi, arities)) if arities == params.as_slice() => {
+                        crate::compile::java_body(bi, arities.len())
+                    }
+                    // TLC calls the method with the arguments a definition of another
+                    // signature passes, which the interpreter does not model
+                    Some(_) => Expr::Unsupported(Rc::from(format!(
+                        "{om}!{on}, which TLC computes in Java, defined with other parameters"
+                    ))),
+                    None => Compiler::new(&g).def(d),
                 };
                 OpDef {
                     name: d.name.clone(),
@@ -1811,9 +1812,14 @@ impl<'a> Loader<'a> {
                     self.spec_unfold(arg, &s.clone(), ops, out, depth + 1)
                 }
                 // TLC makes a definition of state level an initial predicate and sees
-                // through any other
+                // through any other, except one whose body is a literal TLC gave a value
+                // at startup, which its lookup of the name returns in place of the
+                // definition
                 Some(SpecBound::Let(d, s)) if d.params.is_empty() => {
-                    if self.spec_level(&d.body, s, 0) == 1 {
+                    if let Some(v) = self.startup_literal(&d.body) {
+                        out.checks.push(SpecConstant::Equals(n.clone(), v));
+                        Ok(())
+                    } else if self.spec_level(&d.body, s, 0) == 1 {
                         out.state = true;
                         Ok(())
                     } else {
@@ -1895,6 +1901,17 @@ impl<'a> Loader<'a> {
                 out.state = true;
                 Ok(())
             }
+        }
+    }
+
+    /// The value TLC's startup (`SpecProcessor.processConstants`) gives `a` itself, which
+    /// its lookup of a definition whose body is `a` returns: a numeral's or a string's. A
+    /// numeral past TLC's integers stops TLC at startup, as the loader does anywhere
+    fn startup_literal(&self, a: &Ast) -> Option<Value> {
+        match a {
+            Ast::Num(n) if i32::try_from(*n).is_ok() => Some(Value::Int(*n)),
+            Ast::Str(s) => Some(Value::Str(self.interner.atom(s))),
+            _ => None,
         }
     }
 

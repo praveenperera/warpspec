@@ -4,9 +4,12 @@
 //! FALSE or a FALSE constant there, while a part of state level joins the initial predicate.
 //! Tier 0 once put `LET F == FALSE IN F` and `Id(FALSE)` in Init whole, searched no initial
 //! state and passed where TLC stops, and the compiled tiers passed them beside an invariant;
-//! the generator now splits the SPECIFICATION as TLC does too
+//! the generator now splits the SPECIFICATION as TLC does too. TLC's lookup of a LET
+//! definition whose body is a numeral or a string is the value its startup gave the literal,
+//! which cannot be a spec (exit 151); tier 0 once read the literal as an initial predicate
+//! and exited 75, and the compiled tiers refused it
 
-use crate::support::{Expect, Tlc, assert_every_run, assert_promoted};
+use crate::support::{Expect, Tlc, assert_every_run, assert_promoted, assert_tlc_adapter};
 
 #[test]
 fn a_false_conjunct_behind_let_or_an_application_stops_as_tlc_stops() {
@@ -58,6 +61,35 @@ fn a_false_conjunct_behind_let_or_an_application_stops_as_tlc_stops() {
             tier0: Tlc::Refused,
             compiled: Tlc::Config("The operator N, which equals 3, cannot be used as a spec"),
             compact: Tlc::Config("The operator N, which equals 3, cannot be used as a spec"),
+        },
+    );
+}
+
+#[test]
+fn a_let_literal_in_the_specification_is_tlcs_cfg_error() {
+    for (module, message) in [
+        (
+            "SpecLetCfg",
+            "The operator C, which equals 4, cannot be used as a spec",
+        ),
+        (
+            "SpecLetStr",
+            "The operator S, which equals \"s\", cannot be used as a spec",
+        ),
+    ] {
+        assert_every_run(module, &[], &Expect::everywhere(Tlc::Config(message)));
+        assert_promoted(module, &Tlc::Config(message));
+        assert_tlc_adapter(module, 151, &[message]);
+    }
+    // a LET definition of `1 + 3` is no literal, so TLC reads it through to an initial
+    // predicate that is not a Boolean (exit 75), where the compiled tiers find no type for x
+    assert_every_run(
+        "SpecLetSum",
+        &[],
+        &Expect {
+            tier0: Tlc::InitEvaluation,
+            compiled: Tlc::Refused,
+            compact: Tlc::Refused,
         },
     );
 }

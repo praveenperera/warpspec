@@ -674,34 +674,356 @@ impl<'p> Machine<'p> {
             Bi::JavaTime | Bi::RandomElement | Bi::Any => Err(Fault::unsupported(format!(
                 "{bi:?}, which TLC computes from the clock or randomness"
             ))),
-            Bi::MapThenFoldSet => {
-                let op = self.closure_of(&args[0], env)?;
-                let base = ev(1)?;
-                let f = self.closure_of(&args[2], env)?;
-                let choose = self.closure_of(&args[3], env)?;
-                let mut rest = ev(4)?.members(self.budget())?.to_vec();
-                let mut order = Vec::with_capacity(rest.len());
-                while !rest.is_empty() {
-                    let s = Value::set_sorted(rest.clone());
-                    let x = self.apply_closure(&choose, vec![s], cx)?;
-                    let at = rest
-                        .iter()
-                        .position(|y| value::eq(y, &x, self.budget()).unwrap_or(false))
-                        .ok_or_else(|| {
-                            Fault::eval(format!(
-                                "MapThenFoldSet's choose picked {x}, which is not in the set"
-                            ))
-                        })?;
-                    order.push(rest.remove(at));
+            Bi::FoldSet
+            | Bi::FoldFunction
+            | Bi::FoldSeq
+            | Bi::FoldFunctionOnSet
+            | Bi::FoldLeft
+            | Bi::FoldRight
+            | Bi::FoldLeftDomain
+            | Bi::FoldRightDomain
+            | Bi::Quantify
+            | Bi::SelectInSeq
+            | Bi::SelectInSubSeq
+            | Bi::SelectLastInSeq
+            | Bi::SelectLastInSubSeq
+            | Bi::RemoveFirstMatch => self.java_method(bi, args, env, cx),
+        }
+    }
+
+    /// A CommunityModules operator TLC overrides with a Java method taking an operator: TLC
+    /// evaluates each argument, left to right, then runs the method, which calls the operator
+    /// on each element in its own order and stops where it stops. `MethodValue` passes an
+    /// `EvalException` the method raises through, and wraps any other error, an operator's
+    /// too, in its own message naming the method
+    fn java_method(&self, bi: Bi, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let mut vals = Vec::with_capacity(args.len());
+        let mut op = None;
+        for (i, a) in args.iter().enumerate() {
+            if i == java_op_slot(bi) {
+                op = Some(self.closure_of(a, env)?);
+            } else {
+                vals.push(self.eval(a, env, cx)?);
+            }
+        }
+        let op = op.expect("every Java override with an operator takes one");
+        self.java_run(bi, &op, vals, cx).map_err(|f| match f {
+            Fault::Eval(m) | Fault::Sourced(m) => Fault::eval(format!(
+                "Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\n{m}",
+                java_signature(bi)
+            )),
+            other => other,
+        })
+    }
+
+    /// The body of the Java method `bi`, on its operator and its other arguments' values
+    fn java_run(&self, bi: Bi, op: &Closure<'p>, vals: Vec<Value>, cx: &Ctx) -> R<Value> {
+        let budget = self.budget();
+        let name = java_name(bi);
+        match (bi, vals.as_slice()) {
+            (Bi::FoldSet, [base, set]) => {
+                let xs = java_enumerable(set, name, budget)?;
+                self.fold_right_to_left(op, base.clone(), (0..xs.len()).map(|i| xs.get(i)), cx)
+            }
+            (Bi::FoldFunction | Bi::FoldSeq, [base, fun]) => {
+                // FoldSeq's method is FoldFunction's, whose message it raises
+                java_function(fun, "third", "FoldFunction")?;
+                // TLC folds over the domain `getDomain` gives, normalized for a function it
+                // built and the set as written for one it holds unbuilt, which the interpreter
+                // does not keep
+                if fun.unbuilt() {
+                    return Err(Fault::unsupported(format!(
+                        "{name} of a function TLC holds unbuilt, which it folds in the order of the set it was built on"
+                    )));
                 }
-                let mut acc = base;
-                for x in order.into_iter().rev() {
-                    let fx = self.apply_closure(&f, vec![x], cx)?;
-                    acc = self.apply_closure(&op, vec![fx, acc], cx)?;
+                let dom = Members::of(&fun.domain()?, budget)?;
+                self.fold_function(op, base.clone(), fun, &dom, cx)
+            }
+            (Bi::FoldFunctionOnSet, [base, fun, set]) => {
+                java_function(fun, "third", name)?;
+                if !set.is_set() {
+                    return Err(arg_error("fourth", name, "set", set));
+                }
+                let xs = java_enumerable(set, name, budget)?;
+                self.fold_function(op, base.clone(), fun, &xs, cx)
+            }
+            (Bi::FoldLeft | Bi::FoldLeftDomain, [base, seq]) => {
+                let xs = java_tuple(seq, "third", name)?;
+                let mut acc = base.clone();
+                for (i, x) in xs.iter().enumerate() {
+                    budget.tick()?;
+                    let x = if bi == Bi::FoldLeft {
+                        x.clone()
+                    } else {
+                        index(i)?
+                    };
+                    acc = self.apply_closure(op, vec![acc, x], cx)?;
                 }
                 Ok(acc)
             }
+            (Bi::FoldRight | Bi::FoldRightDomain, [seq, base]) => {
+                let xs = java_tuple(seq, "second", name)?;
+                let mut acc = base.clone();
+                for (i, x) in xs.iter().enumerate().rev() {
+                    budget.tick()?;
+                    let x = if bi == Bi::FoldRight {
+                        x.clone()
+                    } else {
+                        index(i)?
+                    };
+                    acc = self.apply_closure(op, vec![x, acc], cx)?;
+                }
+                Ok(acc)
+            }
+            (Bi::Quantify, [set]) => {
+                if !set.is_set() {
+                    return Err(arg_error("first", name, "set", set));
+                }
+                if let Value::Lazy(l) = set
+                    && is_unlisted(l)
+                {
+                    return Err(Fault::unsupported(format!(
+                        "Quantify of the non-enumerable set {set}"
+                    )));
+                }
+                // TLC lists the set (`toSetEnum`, which -maxSetSize bounds) and walks it sorted
+                let xs = set.members(budget)?;
+                let mut n: u64 = 0;
+                for x in xs.iter() {
+                    budget.tick()?;
+                    if self.java_test(op, x.clone(), name, cx)? {
+                        n += 1;
+                    }
+                }
+                count(n, "Quantify")
+            }
+            (Bi::SelectInSeq | Bi::SelectLastInSeq, [seq]) => {
+                let xs = java_tuple(seq, "first", name)?;
+                let mut at: Vec<usize> = (0..xs.len()).collect();
+                if bi == Bi::SelectLastInSeq {
+                    at.reverse();
+                }
+                self.select_first(op, &xs, at, name, cx)
+            }
+            (Bi::SelectInSubSeq | Bi::SelectLastInSubSeq, [seq, from, to]) => {
+                let xs = java_tuple(seq, "first", name)?;
+                let Value::Int(f) = *from else {
+                    return Err(arg_error("second", name, "natural", from));
+                };
+                let Value::Int(t) = *to else {
+                    return Err(arg_error("third", name, "natural", to));
+                };
+                if f > t {
+                    return Ok(Value::Int(0));
+                }
+                let len = xs.len() as i64;
+                for (which, k) in [("second", f), ("third", t)] {
+                    if k < 1 || k > len {
+                        return Err(Fault::module(format!(
+                            "The {which} argument of {name} must be in the domain of its first argument:\n{seq}\n, but instead it is\n{k}"
+                        )));
+                    }
+                }
+                let mut at: Vec<usize> = (f as usize - 1..t as usize).collect();
+                if bi == Bi::SelectLastInSubSeq {
+                    at.reverse();
+                }
+                self.select_first(op, &xs, at, name, cx)
+            }
+            (Bi::RemoveFirstMatch, [seq]) => {
+                let xs = java_tuple(seq, "first", name)?;
+                let mut out = Vec::with_capacity(xs.len());
+                let mut found = false;
+                for x in xs.iter() {
+                    budget.tick()?;
+                    if !found && self.java_test(op, x.clone(), name, cx)? {
+                        found = true;
+                        continue;
+                    }
+                    out.push(x.clone());
+                }
+                Ok(Value::tuple(out))
+            }
+            _ => Err(Fault::unsupported(format!(
+                "{name} applied to {} values",
+                vals.len()
+            ))),
         }
+    }
+
+    /// `op(x, acc)` for each `x` of `xs` in turn, from `base`, as TLC's Java folds over a set
+    /// or a function's domain: the first element innermost
+    fn fold_right_to_left(
+        &self,
+        op: &Closure<'p>,
+        base: Value,
+        xs: impl Iterator<Item = Value>,
+        cx: &Ctx,
+    ) -> R<Value> {
+        let mut acc = base;
+        for x in xs {
+            self.budget().tick()?;
+            acc = self.apply_closure(op, vec![x, acc], cx)?;
+        }
+        Ok(acc)
+    }
+
+    /// TLC's `foldFunctionOnSet`: `op(fun[k], acc)` for each key `k` of `keys` in turn, each
+    /// applied as `f[k]` is, out of the domain TLC's error
+    fn fold_function(
+        &self,
+        op: &Closure<'p>,
+        base: Value,
+        fun: &Value,
+        keys: &Members,
+        cx: &Ctx,
+    ) -> R<Value> {
+        let mut acc = base;
+        for i in 0..keys.len() {
+            self.budget().tick()?;
+            let item = crate::eval::apply(fun, &keys.get(i), self.budget())?;
+            acc = self.apply_closure(op, vec![item, acc], cx)?;
+        }
+        Ok(acc)
+    }
+
+    /// `test(x)` as a Java override asks it, which must be a Boolean: TLC's error for another
+    /// value prints the operator, which the interpreter does not reproduce
+    fn java_test(&self, test: &Closure<'p>, x: Value, name: &str, cx: &Ctx) -> R<bool> {
+        match self.apply_closure(test, vec![x], cx)? {
+            Value::Bool(b) => Ok(b),
+            v => Err(Fault::unsupported(format!(
+                "{name}'s test giving the non-Boolean {v}, whose error TLC prints with the operator"
+            ))),
+        }
+    }
+
+    /// The 1-based index of the first element of `xs`, walked at `at` in turn, that `test`
+    /// holds of, or 0, as TLC's `SelectInSeq` and its kin stop at the first
+    fn select_first(
+        &self,
+        test: &Closure<'p>,
+        xs: &[Value],
+        at: Vec<usize>,
+        name: &str,
+        cx: &Ctx,
+    ) -> R<Value> {
+        for i in at {
+            self.budget().tick()?;
+            if self.java_test(test, xs[i].clone(), name, cx)? {
+                return index(i);
+            }
+        }
+        Ok(Value::Int(0))
+    }
+}
+
+/// TLC's `EvalException` for an override's argument of the wrong kind
+/// (`EC.TLC_MODULE_ARGUMENT_ERROR`)
+fn arg_error(which: &str, name: &str, kind: &str, v: &Value) -> Fault {
+    Fault::module(format!(
+        "The {which} argument of {name} should be a {kind}, but instead it is:\n{v}"
+    ))
+}
+
+/// The 1-based index of slot `i`
+fn index(i: usize) -> R<Value> {
+    i64::try_from(i + 1)
+        .map(Value::Int)
+        .map_err(|_| Fault::unsupported("a sequence longer than TLC's integers"))
+}
+
+/// The elements of `v`, an argument a Java override takes as a sequence (`toTuple`)
+fn java_tuple(v: &Value, which: &str, name: &str) -> R<Rc<[Value]>> {
+    match v {
+        Value::Seq(xs, _) => Ok(xs.clone()),
+        v => Err(arg_error(which, name, "sequence", v)),
+    }
+}
+
+/// Checks `v`, an argument a Java override takes as a function (`FunctionValue`)
+fn java_function(v: &Value, which: &str, name: &str) -> R<()> {
+    if v.is_fcn() {
+        Ok(())
+    } else {
+        Err(arg_error(which, name, "function", v))
+    }
+}
+
+/// The slot of the operator argument of the Java override `bi`
+fn java_op_slot(bi: Bi) -> usize {
+    match bi {
+        Bi::Quantify | Bi::SelectInSeq | Bi::SelectLastInSeq | Bi::RemoveFirstMatch => 1,
+        Bi::SelectInSubSeq | Bi::SelectLastInSubSeq => 3,
+        _ => 0,
+    }
+}
+
+/// The TLA+ name of the Java override `bi`
+fn java_name(bi: Bi) -> &'static str {
+    match bi {
+        Bi::FoldSet => "FoldSet",
+        Bi::FoldFunction => "FoldFunction",
+        Bi::FoldSeq => "FoldSeq",
+        Bi::FoldFunctionOnSet => "FoldFunctionOnSet",
+        Bi::FoldLeft => "FoldLeft",
+        Bi::FoldRight => "FoldRight",
+        Bi::FoldLeftDomain => "FoldLeftDomain",
+        Bi::FoldRightDomain => "FoldRightDomain",
+        Bi::Quantify => "Quantify",
+        Bi::SelectInSeq => "SelectInSeq",
+        Bi::SelectInSubSeq => "SelectInSubSeq",
+        Bi::SelectLastInSeq => "SelectLastInSeq",
+        Bi::SelectLastInSubSeq => "SelectLastInSubSeq",
+        Bi::RemoveFirstMatch => "RemoveFirstMatch",
+        _ => "an operator",
+    }
+}
+
+/// The Java signature of the override `bi`, as TLC's `MethodValue` prints it (`Method.toString`)
+fn java_signature(bi: Bi) -> String {
+    const V: &str = "tlc2.value.impl.Value";
+    const OP: &str = "tlc2.value.impl.OpValue";
+    let (class, method, params): (&str, &str, &[&str]) = match bi {
+        Bi::FoldSet => (
+            "FiniteSetsExt",
+            "foldSet",
+            &[OP, V, "tlc2.value.impl.Enumerable"],
+        ),
+        Bi::Quantify => ("FiniteSetsExt", "quantify", &[V, OP]),
+        Bi::FoldFunction => ("Functions", "foldFunction", &[OP, V, V]),
+        Bi::FoldFunctionOnSet => ("Functions", "foldFunctionOnSet", &[OP, V, V, V]),
+        Bi::FoldSeq => ("SequencesExt", "foldSeq", &[OP, V, V]),
+        Bi::FoldLeft => ("SequencesExt", "foldLeft", &[OP, V, V]),
+        Bi::FoldRight => ("SequencesExt", "foldRight", &[OP, V, V]),
+        Bi::FoldLeftDomain => ("SequencesExt", "foldLeftDomain", &[OP, V, V]),
+        Bi::FoldRightDomain => ("SequencesExt", "foldRightDomain", &[OP, V, V]),
+        Bi::SelectInSeq => ("SequencesExt", "selectInSeq", &[V, OP]),
+        Bi::SelectInSubSeq => ("SequencesExt", "SelectInSubSeq", &[V, V, V, OP]),
+        Bi::SelectLastInSeq => ("SequencesExt", "selectLastInSeq", &[V, OP]),
+        Bi::SelectLastInSubSeq => ("SequencesExt", "SelectLastInSubSeq", &[V, V, V, OP]),
+        Bi::RemoveFirstMatch => ("SequencesExt", "removeFirstMatch", &[V, OP]),
+        _ => return format!("{bi:?}"),
+    };
+    format!(
+        "public static {V} tlc2.overrides.{class}.{method}({})",
+        params.join(",")
+    )
+}
+
+/// The members of `set`, an argument a Java override takes as an `Enumerable`, in the order
+/// its `elements()` walks them. TLC fails the call on a value that is no `Enumerable`, with a
+/// message from Java's reflection, which the interpreter does not reproduce
+fn java_enumerable(set: &Value, name: &str, budget: value::Budget<'_>) -> R<Members> {
+    match set {
+        Value::Lazy(l) if is_unlisted(l) => Err(Fault::unsupported(format!(
+            "{name} of the non-enumerable set {set}"
+        ))),
+        Value::Set(_) | Value::Lazy(_) => Members::of(set, budget),
+        v => Err(Fault::unsupported(format!(
+            "{name} of {} {v}, which is no set",
+            v.describe()
+        ))),
     }
 }
 

@@ -189,6 +189,47 @@ pub fn check_fixture(module: &str, backend: &str) -> (Option<i32>, Value) {
     check_fixture_with(module, &args)
 }
 
+/// `warpspec tlc -workers 1` on the fixture `module` and its cfg with `backend` as the CPU
+/// backend, cold: a cache of its own, so the default backend runs tier 0 first. Its exit
+/// code and what it printed
+pub fn tlc_fixture(module: &str, backend: &str) -> (Option<i32>, String) {
+    let cache = tempfile::tempdir().expect("a cache directory");
+    let (s, c) = (
+        format!("{TIER0_SPECS}/{module}.tla"),
+        format!("{TIER0_SPECS}/{module}.cfg"),
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args(["tlc", "-workers", "1", "-config", &c, &s])
+        .env("WARPSPEC_CACHE_DIR", cache.path())
+        .env("WARPSPEC_GEN", crate::harness::generator())
+        .env("WARPSPEC_NO_GPU", "1")
+        .env("WARPSPEC_CPU_BACKEND", backend)
+        .env_remove("WARPSPEC_TIER0")
+        .current_dir(crate::harness::repo())
+        .output()
+        .expect("run warpspec tlc");
+    (out.status.code(), crate::harness::stdout(&out))
+}
+
+/// Asserts `warpspec tlc` on the fixture `module` exits `exit` and prints each of `has` on
+/// the interpreter and on the default backend cold, which runs tier 0 first
+pub fn assert_tlc_adapter(module: &str, exit: i32, has: &[&str]) {
+    for backend in ["interp", "auto"] {
+        let (code, text) = tlc_fixture(module, backend);
+        assert_eq!(
+            code,
+            Some(exit),
+            "{module} under warpspec tlc on {backend}:\n{text}"
+        );
+        for line in has {
+            assert!(
+                text.contains(line),
+                "{module} under warpspec tlc on {backend} lacks {line:?}:\n{text}"
+            );
+        }
+    }
+}
+
 /// Asserts the check of the fixture `module` on `backend` reports `want`, returning the report
 pub fn assert_tlc(module: &str, backend: &str, want: &Tlc) -> Value {
     let (code, v) = check_fixture(module, backend);

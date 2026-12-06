@@ -25,9 +25,6 @@ pub(crate) struct Globals<'a> {
     pub op_params: &'a [Vec<u32>],
     /// Names that resolve to no definition because two modules define them differently
     pub ambiguous: &'a HashMap<String, String>,
-    /// The definitions evaluated natively: those of [`native`] whose definition in scope is
-    /// the CommunityModules' own
-    pub natives: &'a std::collections::HashSet<String>,
     /// The instances not expanded, by name (a bare one's by its module's), whose qualified
     /// names are refused rather than read as the standard operator of the same name
     pub skipped: &'a std::collections::HashSet<String>,
@@ -116,13 +113,41 @@ fn infix(op: &str) -> Option<Bi> {
     })
 }
 
-/// The operators of the CommunityModules evaluated natively, as TLC's Java overrides them,
-/// with the arity of each parameter
-pub(crate) fn native(name: &str) -> Option<(Bi, &'static [u32])> {
-    Some(match name {
-        "MapThenFoldSet" => (Bi::MapThenFoldSet, &[2, 0, 1, 1, 0]),
+/// The CommunityModules operators taking an operator argument that TLC overrides in Java
+/// (`@TLAPlusOperator`), by module of origin and name, with the arity of each parameter. TLC
+/// runs the method wherever the module's definition is reached, through an INSTANCE or a cfg
+/// `x <- y` too, and whatever the module's text, so such a definition is evaluated as the
+/// method rather than as written. `MapThenFoldSet` has no method and is evaluated as written,
+/// lazily, as are the folds TLC defines through it without one
+pub(crate) fn java_override(module: &str, name: &str) -> Option<(Bi, &'static [u32])> {
+    Some(match (module, name) {
+        ("FiniteSetsExt", "FoldSet") => (Bi::FoldSet, &[2, 0, 0]),
+        ("FiniteSetsExt", "Quantify") => (Bi::Quantify, &[0, 1]),
+        ("Functions", "FoldFunction") => (Bi::FoldFunction, &[2, 0, 0]),
+        ("SequencesExt", "FoldSeq") => (Bi::FoldSeq, &[2, 0, 0]),
+        ("Functions", "FoldFunctionOnSet") => (Bi::FoldFunctionOnSet, &[2, 0, 0, 0]),
+        ("SequencesExt", "FoldLeft") => (Bi::FoldLeft, &[2, 0, 0]),
+        ("SequencesExt", "FoldRight") => (Bi::FoldRight, &[2, 0, 0]),
+        ("SequencesExt", "FoldLeftDomain") => (Bi::FoldLeftDomain, &[2, 0, 0]),
+        ("SequencesExt", "FoldRightDomain") => (Bi::FoldRightDomain, &[2, 0, 0]),
+        ("SequencesExt", "SelectInSeq") => (Bi::SelectInSeq, &[0, 1]),
+        ("SequencesExt", "SelectInSubSeq") => (Bi::SelectInSubSeq, &[0, 0, 0, 1]),
+        ("SequencesExt", "SelectLastInSeq") => (Bi::SelectLastInSeq, &[0, 1]),
+        ("SequencesExt", "SelectLastInSubSeq") => (Bi::SelectLastInSubSeq, &[0, 0, 0, 1]),
+        ("SequencesExt", "RemoveFirstMatch") => (Bi::RemoveFirstMatch, &[0, 1]),
         _ => return None,
     })
+}
+
+/// The body of a definition TLC overrides with the Java method `bi`: the method applied to
+/// the definition's `n` parameters, which a call binds as it binds any definition's
+pub(crate) fn java_body(bi: Bi, n: usize) -> Expr {
+    Expr::Builtin(
+        bi,
+        (0..n as u32)
+            .map(|idx| Expr::Local(Slot { depth: 0, idx }))
+            .collect(),
+    )
 }
 
 impl<'a> Compiler<'a> {
@@ -313,17 +338,6 @@ impl<'a> Compiler<'a> {
             return unsupported(format!(
                 "the operator constant {name}, which the cfg gives a value"
             ));
-        }
-        if self.g.natives.contains(name)
-            && let Some((bi, arities)) = native(name)
-            && arities.len() == args.len()
-        {
-            let args = args
-                .iter()
-                .zip(arities)
-                .map(|(a, &k)| self.arg(a, k))
-                .collect();
-            return Expr::Builtin(bi, args);
         }
         if let Some(id) = global {
             let arities = self.g.op_params[id as usize].clone();

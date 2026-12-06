@@ -72,8 +72,23 @@ pub enum Bi {
     Any,
     ToString,
     TlcEval,
-    // the CommunityModules operator evaluated natively, whose TLA+ definition TLC overrides
-    MapThenFoldSet,
+    // the CommunityModules operators taking an operator argument that TLC overrides in Java,
+    // evaluated as the Java method loops: every argument first, then the operator on each
+    // element in the method's order, stopping where the method stops
+    FoldSet,
+    FoldFunction,
+    FoldSeq,
+    FoldFunctionOnSet,
+    FoldLeft,
+    FoldRight,
+    FoldLeftDomain,
+    FoldRightDomain,
+    Quantify,
+    SelectInSeq,
+    SelectInSubSeq,
+    SelectLastInSeq,
+    SelectLastInSubSeq,
+    RemoveFirstMatch,
 }
 
 /// A bound of `\E`, `\A`, `CHOOSE`, a set or function constructor: one name, or a tuple of

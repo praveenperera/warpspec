@@ -31,6 +31,17 @@ fn int_code(v: &V) -> String {
     }
 }
 
+/// The value TLC's startup (`SpecProcessor.processConstants`) gives `a` itself, which its
+/// lookup of a definition whose body is `a` returns: a numeral's or a string's. A numeral past
+/// TLC's integers stops TLC at startup wherever it is
+fn startup_literal(a: &Ast) -> Option<CV> {
+    match a {
+        Ast::Num(n) if i32::try_from(*n).is_ok() => Some(CV::Int(*n)),
+        Ast::Str(s) => Some(CV::Str(s.clone())),
+        _ => None,
+    }
+}
+
 /// Action composition
 pub const CDOT: &str = "\\cdot";
 
@@ -2833,6 +2844,16 @@ impl<'a> Gen<'a> {
                         && crate::liveness::Live::reads_state(self, b, e2, &mut Vec::new()) =>
                 {
                     init(a, env, parts)
+                }
+                // TLC's lookup of a LET definition whose body is a numeral or a string
+                // returns the value startup gave the literal, which cannot be a spec
+                Some(Bind::Lazy(b, _, _))
+                    if parts.let_defs.contains(&(*b as *const Ast))
+                        && let Some(v) = startup_literal(b) =>
+                {
+                    Err(Config(format!(
+                        "The operator {n}, which equals {v}, cannot be used as a spec"
+                    )))
                 }
                 // a parameter or another LET definition stands for its argument in the
                 // caller's scope

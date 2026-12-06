@@ -70,6 +70,20 @@ pub struct InitCount {
     pub distinct: u64,
 }
 
+/// Where TLC's replay of a failing step is: checking each successor as it is generated,
+/// with the count it queued so far, or past the successor it stopped at, generating the rest
+/// only for an error computing one
+enum ReplayPhase {
+    Checking { queued: u64 },
+    Draining(ReplayStop),
+}
+
+/// Where TLC's replay of a failing step stopped: what it met and the successors it queued
+struct ReplayStop {
+    met: Replay,
+    queued: u64,
+}
+
 /// How a search ended
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
@@ -556,6 +570,11 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
                 }
                 Err(u) => return Err(stop(u)),
             },
+            SpecConstant::Equals(n, v) => {
+                return Err(Stop::Config(format!(
+                    "The operator {n}, which equals {v}, cannot be used as a spec"
+                )));
+            }
         };
         return Err(Stop::Config(format!(
             "The spec is trivially false because {name} is false."
@@ -1019,12 +1038,12 @@ impl<'m, 'p> Search<'m, 'p> {
         }
     }
 
-    /// Makes room to keep one more state in the search's tables and in `queue`, or stops the
-    /// search where that would pass the memory it may hold: it reads what the process holds
-    /// every [`MEASURE_EVERY`] states and before a table grows, leaving an eighth of each
-    /// limit for what evaluating the states between two readings allocates, and stops on an
-    /// allocation for a table that fails rather than abort
-    fn room(&mut self, queue: &mut Vec<u32>) -> R<()> {
+    /// Makes room to keep one more state in the search's tables and in `queue`, where the
+    /// state is queued, or stops the search where that would pass the memory it may hold: it
+    /// reads what the process holds every [`MEASURE_EVERY`] states and before a table grows,
+    /// leaving an eighth of each limit for what evaluating the states between two readings
+    /// allocates, and stops on an allocation for a table that fails rather than abort
+    fn room(&mut self, mut queue: Option<&mut Vec<u32>>) -> R<()> {
         let mut growth = 0u64;
         if self.nodes.len() == self.nodes.capacity() {
             growth += (self.nodes.capacity().max(4) * 2 * size_of::<Node>()) as u64;
@@ -1035,8 +1054,10 @@ impl<'m, 'p> Search<'m, 'p> {
             let buckets = (self.seen.capacity() + 1) * 8 / 7;
             growth += (buckets.next_power_of_two() * 2 * (size_of::<Value>() + 1)) as u64;
         }
-        if queue.len() == queue.capacity() {
-            growth += (queue.capacity().max(8) * 2 * size_of::<u32>()) as u64;
+        if let Some(q) = &queue
+            && q.len() == q.capacity()
+        {
+            growth += (q.capacity().max(8) * 2 * size_of::<u32>()) as u64;
         }
         self.since_measured += 1;
         if growth > 0 || self.since_measured >= MEASURE_EVERY {
@@ -1045,7 +1066,7 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         if self.nodes.try_reserve(1).is_err()
             || self.seen.try_reserve(1).is_err()
-            || queue.try_reserve(1).is_err()
+            || queue.as_mut().is_some_and(|q| q.try_reserve(1).is_err())
         {
             return self.stop_memory(format!(
                 "allocating its tables for {} distinct states failed",
@@ -1357,7 +1378,7 @@ impl<'m, 'p> Search<'m, 'p> {
         };
         let at = match kept {
             Some(key) => {
-                self.room(level)?;
+                self.room(Some(level))?;
                 if !self.seen.insert(key) {
                     return Ok(Initial::Checked(None));
                 }
@@ -1428,7 +1449,7 @@ impl<'m, 'p> Search<'m, 'p> {
             Err(u) => return Err(u),
         };
         if kept {
-            self.room(next_level)?;
+            self.room(Some(next_level))?;
         }
         let at = if !kept {
             At::Pruned {
@@ -1466,10 +1487,14 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// TLC's replay of the successors of kept state `i`, at depth `depth`, after an invariant
     /// failed to evaluate on one of them: what it met, with the states it kept counted and
-    /// queued. One whose outcome the interpreter cannot place is refused: an error computing
-    /// a successor, whose order against the checks of earlier successors TLC sets by how it
-    /// splits Next into actions, an error whose exit TLC takes from the Java class of its
-    /// exception, and a print or register write, which TLC's replay makes again
+    /// queued. Each successor is checked as it is generated and kept under the search's own
+    /// memory and state limits, so a replay too large for them stops the search as one would
+    /// rather than report totals it did not reach. Past the successor TLC stops at, the rest
+    /// are generated and dropped, as an error computing one of them is TLC's before it
+    /// checks any. One whose outcome the interpreter cannot place is refused: an error
+    /// computing a successor, whose order against the checks of earlier successors TLC sets
+    /// by how it splits Next into actions, an error whose exit TLC takes from the Java class
+    /// of its exception, and a print or register write, which TLC's replay makes again
     fn replay(
         &mut self,
         i: u32,
@@ -1480,10 +1505,19 @@ impl<'m, 'p> Search<'m, 'p> {
         let (m, prog) = (self.m, self.prog);
         let effects = (m.prints.borrow().len(), m.regs.borrow().clone());
         m.level.set(depth);
-        let mut succs: Vec<(Rc<[Value]>, Label)> = Vec::new();
+        let mut phase = ReplayPhase::Checking { queued: 0 };
         let res = {
+            let this = &mut *self;
+            let phase = &mut phase;
             let mut emit = |t: &[Value], act: &crate::action::Act| -> R<bool> {
-                succs.push((Rc::from(t), act.label()));
+                if let ReplayPhase::Checking { queued } = phase {
+                    let stop = this.replayed(i, s, Rc::from(t), act.label(), depth, queued)?;
+                    m.level.set(depth);
+                    match stop {
+                        Some(met) => *phase = ReplayPhase::Draining(met),
+                        None => this.within_limits()?,
+                    }
+                }
                 Ok(true)
             };
             let mut sink = Sink::new(&mut emit);
@@ -1500,6 +1534,32 @@ impl<'m, 'p> Search<'m, 'p> {
                 ),
             });
         }
+        if (m.prints.borrow().len(), m.regs.borrow().clone()) != effects {
+            return Err(Fault::unsupported(
+                "a print or register write in TLC's replay of the step an invariant failed to \
+                 evaluate on, which TLC makes again",
+            ));
+        }
+        let (met, queued) = match phase {
+            ReplayPhase::Checking { queued } => (Replay::Quiet, queued),
+            ReplayPhase::Draining(ReplayStop { met, queued }) => (met, queued),
+        };
+        self.stats.queue += queued;
+        Ok(met)
+    }
+
+    /// Checks successor `t` in TLC's replay of the step from kept state `i` at depth
+    /// `depth`, keeping it if TLC does and counting it in `queued` if TLC queues it: where
+    /// the replay stops at it, what it met and the count TLC queued
+    fn replayed(
+        &mut self,
+        i: u32,
+        s: &Rc<[Value]>,
+        t: Rc<[Value]>,
+        label: Label,
+        depth: u64,
+        queued: &mut u64,
+    ) -> R<Option<ReplayStop>> {
         // an error past the one TLC reports takes its exit from the Java class of TLC's
         // exception, which the interpreter does not tell apart
         let refused = |why: &dyn std::fmt::Display| {
@@ -1512,66 +1572,59 @@ impl<'m, 'p> Search<'m, 'p> {
             u @ (Fault::Unsupported(_) | Fault::MaybeEval(_)) => u,
             f => refused(&f),
         };
-        let mut queued = 0u64;
-        let mut met = Replay::Quiet;
-        for (t, label) in succs {
-            let kept = match self.in_model(Some(s), &t, depth + 1).map_err(placed)? {
-                InModel::Kept => true,
-                InModel::Pruned => false,
-                InModel::NotBoolean(_) => {
-                    return Err(Fault::unsupported(
-                        "a CONSTRAINT that is not a Boolean in TLC's replay of the step an \
-                         invariant failed to evaluate on",
-                    ));
-                }
-            };
-            // TLC checks the invariants of a successor the constraints prune every time
-            let unseen = !kept || self.seen.insert(self.key(&t, depth + 1).map_err(placed)?);
-            if kept && unseen {
-                self.keep(Node {
-                    state: t.clone(),
-                    parent: Some(i),
-                    action: Some(label),
-                    level: depth + 1,
-                })?;
+        let stop = |met| {
+            Ok(Some(ReplayStop {
+                met,
+                queued: *queued,
+            }))
+        };
+        let kept = match self.in_model(Some(s), &t, depth + 1).map_err(placed)? {
+            InModel::Kept => true,
+            InModel::Pruned => false,
+            InModel::NotBoolean(_) => {
+                return Err(Fault::unsupported(
+                    "a CONSTRAINT that is not a Boolean in TLC's replay of the step an \
+                     invariant failed to evaluate on",
+                ));
             }
-            if unseen {
-                match self.invariants(&t, depth + 1).map_err(placed)? {
-                    None => {}
-                    Some((_, Breach::False)) => break,
-                    Some((
-                        _,
-                        Breach::Error {
-                            raised: Raised::Tlc | Raised::Sourced,
-                            ..
-                        },
-                    )) => {
-                        met = Replay::Raised;
-                        break;
-                    }
-                    Some((_, Breach::Error { message, .. })) => {
-                        return Err(refused(&message));
-                    }
-                }
-            }
-            if self
-                .properties(PropertyKind::Action, Some(s), &t, depth)?
-                .is_some()
-            {
-                break;
-            }
-            if kept && unseen {
-                queued += 1;
+        };
+        if kept {
+            self.room(None)?;
+        }
+        // TLC checks the invariants of a successor the constraints prune every time
+        let unseen = !kept || self.seen.insert(self.key(&t, depth + 1).map_err(placed)?);
+        if kept && unseen {
+            self.keep(Node {
+                state: t.clone(),
+                parent: Some(i),
+                action: Some(label),
+                level: depth + 1,
+            })?;
+        }
+        if unseen {
+            match self.invariants(&t, depth + 1).map_err(placed)? {
+                None => {}
+                Some((_, Breach::False)) => return stop(Replay::Quiet),
+                Some((
+                    _,
+                    Breach::Error {
+                        raised: Raised::Tlc | Raised::Sourced,
+                        ..
+                    },
+                )) => return stop(Replay::Raised),
+                Some((_, Breach::Error { message, .. })) => return Err(refused(&message)),
             }
         }
-        if (m.prints.borrow().len(), m.regs.borrow().clone()) != effects {
-            return Err(Fault::unsupported(
-                "a print or register write in TLC's replay of the step an invariant failed to \
-                 evaluate on, which TLC makes again",
-            ));
+        if self
+            .properties(PropertyKind::Action, Some(s), &t, depth)?
+            .is_some()
+        {
+            return stop(Replay::Quiet);
         }
-        self.stats.queue += queued;
-        Ok(met)
+        if kept && unseen {
+            *queued += 1;
+        }
+        Ok(None)
     }
 
     /// The verdict and trace for the failure that stopped the search
