@@ -3666,6 +3666,7 @@ fn new_gen<'a>(
         view_flat_deps: Default::default(),
         view_flat_flow: Default::default(),
         expr_loc: None,
+        shared_sets: act::shared::SharedSetUses::scan(modules, cfg),
     }
 }
 
@@ -3812,6 +3813,8 @@ fn compile_staged(
         order.clone(),
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
+    g.shared_sets
+        .scan_defs(cfg_written.values().chain(&view_written).map(|d| &**d));
     g.tlc_ints = args.tlc_ints;
     g.seen = staged.clone();
     g.untracked = untracked.repr();

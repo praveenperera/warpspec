@@ -2417,6 +2417,8 @@ pub struct Gen<'a> {
     /// Resolves a lowered expression node to SANY's `"line a, col b to line c, col d of
     /// module M"` location on demand (only called when reporting a tableau error)
     pub expr_loc: Option<ExprLoc<'a>>,
+    /// The definitions a use may build in place before a walk enumerates them
+    pub shared_sets: crate::act::shared::SharedSetUses,
 }
 
 /// On-demand source span resolver for lowered expressions

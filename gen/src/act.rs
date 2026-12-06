@@ -19,6 +19,7 @@ use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound, Def};
 
 pub(crate) mod listing;
+pub(crate) mod shared;
 
 /// Continuation of an action walk (matching TLC's `ActionItemList`), so a lazy filter
 /// enumerates one member, runs the remaining conjuncts (and their register effects), and

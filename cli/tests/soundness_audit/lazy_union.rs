@@ -62,29 +62,51 @@ fn an_unbuilt_union_counts_its_repeats_as_tlc_does() {
     }
 }
 
-/// Shared unbuilt unions, unions with a state variable (whose `Reducible` class is known only
-/// at run time, even beside a built literal such as `s \cup {<<1,1>>}`), and opaque set
-/// expressions (fresh function application or non-built recursive calls) are refused with
-/// exit 1 rather than silently dropping repeats or changing operand order
+/// Shared unbuilt unions a use may build in place (one counted, or an operand of another
+/// set), unions with a state variable (whose `Reducible` class is known only at run time,
+/// even beside a built literal such as `s \cup {<<1,1>>}`), and opaque set expressions
+/// (fresh function application or non-built recursive calls) are refused with exit 1
+/// rather than silently dropping repeats or changing operand order
 #[test]
 fn a_shared_or_ambiguous_unbuilt_union_is_refused() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let cases = [
+        // TLC: 4 generated, as Cardinality builds S before Next enumerates it
         (
-            "CupShared",
+            "CupCounted",
+            "---- MODULE CupCounted ----\nEXTENDS Naturals, FiniteSets\nVARIABLES x\n\
+             S == {<<1,1>>,<<3,3>>} \\cup ((1..2) \\X (1..1))\nInit == x = <<0,0>>\n\
+             Next == x = <<0,0>> /\\ x' \\in S\nInv == Cardinality(S) > 0\n====\n"
+                .to_string(),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        // TLC: 4 generated, as for CupCounted
+        (
+            "RcdOverlapCounted",
+            "---- MODULE RcdOverlapCounted ----\nEXTENDS Integers, FiniteSets\nVARIABLES x\n\
+             R == [a: {0}, b: 0..1] \\cup [a: {0}, b: 1..2]\nInit == x = [a |-> 9, b |-> 9]\n\
+             Next == x.a = 9 /\\ x' \\in R\nInv == Cardinality(R) >= 0\n====\n"
+                .to_string(),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        // TLC: 6 generated; the union operand may build S, so it stays refused
+        (
+            "CupSharedNested",
             spec(
-                "CupShared",
+                "CupSharedNested",
                 "x",
-                "S == {<<1,1>>,<<3,3>>} \\cup ((1..2) \\X (1..1))\nInit == x = <<0,0>>\nNext == x = <<0,0>> /\\ x' \\in S",
+                "S == {<<1,1>>,<<3,3>>} \\cup ((1..2) \\X (1..1))\nInit == x = <<0,0>>\nNext == x = <<0,0>> /\\ x' \\in S \\cup {<<5,5>>}",
             ),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         ),
+        // TLC: 7 initial states, 6 distinct, as F(0) and F(1) share <<0>> and one IF arm is
+        // written out while the other is a function set
         (
-            "CupSharedInit",
+            "MixedIfOverlap",
             spec(
-                "CupSharedInit",
+                "MixedIfOverlap",
                 "x",
-                "S == {<<1,1>>,<<3,3>>} \\cup ((1..2) \\X (1..1))\nInit == x \\in S\nNext == UNCHANGED x",
+                "F(n) == IF n = 0 THEN {<<0>>} ELSE [1..n -> 0..1]\nS == UNION {F(n) : n \\in 0..2}\nInit == x \\in S\nNext == UNCHANGED x",
             ),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         ),
@@ -190,6 +212,117 @@ fn a_shared_or_ambiguous_unbuilt_union_is_refused() {
                     v["error"]["kind"], "generation",
                     "{name} mode {i} {backend}: {v}"
                 );
+            }
+        }
+    }
+}
+
+/// A definition without parameters whose every use is a membership test or the set a
+/// quantifier, CHOOSE, filter or map enumerates is never built in place, so TLC enumerates
+/// it as written at each use: repeats of an unbuilt union kept, the operands of a union of
+/// function sets with distinct domain sizes in order, and a cfg substitution for `Nat` or
+/// `Seq` read before the built-in name. TLC 2026.11.28's generated, distinct and depth
+#[test]
+fn a_shared_union_only_enumerated_keeps_tlcs_repeats() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let module = |name: &str, extends: &str, vars: &str, defs: &str| {
+        format!("---- MODULE {name} ----\nEXTENDS {extends}\nVARIABLES {vars}\n{defs}\n====\n")
+    };
+    let cases = [
+        (
+            "CupShared",
+            spec(
+                "CupShared",
+                "x",
+                "S == {<<1,1>>,<<3,3>>} \\cup ((1..2) \\X (1..1))\nInit == x = <<0,0>>\nNext == x = <<0,0>> /\\ x' \\in S",
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (4, 5, 2),
+        ),
+        (
+            "CupSharedInit",
+            spec(
+                "CupSharedInit",
+                "x",
+                "S == {<<1,1>>,<<3,3>>} \\cup ((1..2) \\X (1..1))\nInit == x \\in S\nNext == UNCHANGED x",
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (3, 7, 1),
+        ),
+        (
+            "RcdOverlap",
+            module(
+                "RcdOverlap",
+                "Integers",
+                "x",
+                "R == [a: {0}, b: 0..1] \\cup [a: {0}, b: 1..2]\nInit == x = [a |-> 9, b |-> 9]\nNext == x.a = 9 /\\ x' \\in R",
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (4, 5, 2),
+        ),
+        (
+            "ProdUnion",
+            module(
+                "ProdUnion",
+                "Integers",
+                "x",
+                "Pairs == ((0..1) \\X (0..1)) \\cup ((2..3) \\X (2..3))\nInit == x = <<0, 0>>\nNext == x' \\in Pairs",
+            ),
+            "INIT Init\nNEXT Next\n",
+            (8, 65, 2),
+        ),
+        (
+            "StoreUnion",
+            module(
+                "StoreUnion",
+                "Integers",
+                "x, y",
+                "S == {<<0, 0>>, <<0, 1>>}\nT == (0..1) \\X (0..1)\nU == T \\cup S\nInit == x = 0 /\\ y = {}\nNext == x = 0 /\\ x' = 1 /\\ y' = U",
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (2, 2, 2),
+        ),
+        (
+            "NamedSeqSet",
+            module(
+                "NamedSeqSet",
+                "Integers, Sequences",
+                "f",
+                "LimitedSeq(S) == UNION {[1..n -> S] : n \\in 1..2}\nCorpus == LimitedSeq(0..1)\nInit == f \\in Corpus\nNext == UNCHANGED f\nTypeOK == f \\in Corpus",
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+            (6, 12, 1),
+        ),
+        (
+            "SeqNat",
+            module(
+                "SeqNat",
+                "Integers, Sequences",
+                "f",
+                "MCNat == 0..2\nMCSeq(S) == UNION {[1..n -> S] : n \\in Nat}\nInit == f \\in Seq(Nat)\nNext == UNCHANGED f\nMCConstraint == Len(f) <= 2",
+            ),
+            "CONSTANT Nat <- MCNat\nCONSTANT Seq <- MCSeq\nINIT Init\nNEXT Next\nCONSTRAINT MCConstraint\n",
+            (13, 26, 1),
+        ),
+        // one IF arm written out, the other a function set, of distinct domain sizes
+        (
+            "MixedIfApart",
+            spec(
+                "MixedIfApart",
+                "x",
+                "F(n) == IF n = 0 THEN {<<>>} ELSE [1..n -> 0..1]\nS == UNION {F(n) : n \\in 0..2}\nInit == x \\in S\nNext == UNCHANGED x",
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (7, 14, 1),
+        ),
+    ];
+    for (name, tla, cfg_src, want) in cases {
+        let (tla, cfg) = write_spec(dir.path(), name, &tla, cfg_src);
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                assert_eq!(code, Some(0), "{name} mode {i} {backend}: {v}");
+                assert_eq!(counts(&v), want, "{name} mode {i} {backend}: {v}");
             }
         }
     }
