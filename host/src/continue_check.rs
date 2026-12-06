@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::{ERR_TABLE_FULL, Totals, check_err};
 use crate::cset;
-use crate::generated::{Auto, FpTable, GenSink, InitStop, InvFailure, Level, NoRoom, Owed, PrunedFail, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, expand_from_at, grown, human_bytes, in_order, par_over, summary};
+use crate::generated::{Auto, FpTable, GenSink, InitStop, InvFailure, Level, NoRoom, Owed, PrunedFail, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, expand_from_at, grown, in_order, par_over, summary};
 use crate::init_order::Item;
 use crate::packed::{Block, Packer};
 use crate::spill::cpu::Cpu;
@@ -768,13 +768,13 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                 // the level being expanded stays in memory until it ends
                 let frontier = (width + part.added + part.pending.len() as u64) * st_bytes;
                 let held = tot.distinct + part.added;
-                match Room::of(a, &table, held, frontier, part.waiting(), st_bytes) {
+                match Room::of(a, &table, held, frontier, part.waiting()) {
                     Room::Spill(why) => {
                         if let Some(order) = in_order::<P>(threads) {
-                            bail!("checker error: {why} the {} memory budget at depth {} with {held} states; {order}, which the compact set and spilling do not, so the search stops here", human_bytes(a.ram), tot.depth);
+                            bail!("checker error: {why} at depth {} with {held} states; {order}, which the compact set and spilling do not, so the search stops here", tot.depth);
                         }
 
-                        eprintln!("{why} the {} memory budget at depth {} with {held} states; moving to the compact set and spilling to {}", human_bytes(a.ram), tot.depth, a.dir.display());
+                        eprintln!("{why} at depth {} with {held} states; moving to the compact set and spilling to {}", tot.depth, a.dir.display());
                         let mut x = extra(&table, grows, grow_s);
                         x["auto"]["spilled"] = json!(true);
                         x["auto"]["spill_depth"] = json!(tot.depth);
@@ -807,7 +807,8 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         part.take(sink)?;
                         continue;
                     }
-                    Room::Fill(t) => trip = t,
+                    // its states are whole
+                    Room::Fill { states, bytes } => trip = states.min(bytes / st_bytes),
                 }
             }
 
