@@ -6,15 +6,17 @@
 
 Run on an M4 Pro (48 GiB), 2 models at once, `--threads 4`, a 90 s timeout per checker, in 1182 s.
 
+The classes of `CyclicRedefineOp`, `FingerprintExceptionNext`, `EmptySubsetEq`, `EmptyOrderOfSolutions`, `TLCGetNamedUndefined`, `Github696`, `examples/bcastByz/bcastByz`, `qlearning/Counter` and `testinvalidinvariant` were updated from a later full run on Linux, with TLC given the CommunityModules jar.
+
 | Class | Models |
 |---|---:|
-| match | 314 |
-| expected_unsupported | 210 |
-| mismatch | 44 |
+| match | 321 |
+| expected_unsupported | 212 |
+| mismatch | 35 |
 | timeout | 11 |
 | **total** | **579** |
 
-593 cfgs are in the directory; 14 have no spec to pair with and are left out. Of the expected_unsupported models, warpspec refuses 208 at generation (exit 1) and stops 2 on its own encoding's overflow (exit 75) where TLC raised no evaluation error; no run lacked a verdict (harness_error).
+593 cfgs are in the directory; 14 have no spec to pair with and are left out. Of the expected_unsupported models, warpspec refuses 210 at generation (exit 1) and stops 2 on its own encoding's overflow (exit 75) where TLC raised no evaluation error; no run lacked a verdict (harness_error).
 
 ## Mismatches
 
@@ -26,7 +28,7 @@ Run on an M4 Pro (48 GiB), 2 models at once, `--threads 4`, a 90 s timeout per c
 | Unconfirmed, liveness under SYMMETRY | `symmetry/April22MC`, `April29dMC`, `May09dMC` (TLC finds a violation), `UnsymmetricMCB` (warpspec finds one) |
 | Exit code only | `AliasSafetyProp`, `Github971a`-`c` (12 vs 13), three `simulation/BasicMultiTrace` models (75 vs 76), and four failed Asserts in Next (`AssertExpressionStack`, `Github461`, `TESpecTest/TESpecPlusCalTest`, `TLCServerExitStatus/AssertNext`: TLC's 14, warpspec's 75) |
 | Unconfirmed, invariant error vs encoding flag | `EvaluatingValueTest`, `TSnapShot/MC` (TLC 76, warpspec 75) |
-| TLC errors or rejects, warpspec checks | `CyclicRedefineOp`, `FingerprintExceptionNext`, `EmptySubsetEq`, `Github742`, `EmptyOrderOfSolutions`, `TLCGetNamedUndefined`, `Github696`, `examples/bcastByz/bcastByz` and `qlearning/Counter` (SANY rejects), `testinvalidinvariant` |
+| TLC errors or rejects, warpspec checks | `Github742` (TLC's integer overflow sizing the temporal formula's disjunctive normal form, a limit of TLC's rather than an error in the spec) |
 | warpspec rejects a cfg TLC reads | seven `_POSSIBLE` models (151 where a refusal would be 1), `pcal/EvenOdd` |
 
 ## Timeouts

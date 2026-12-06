@@ -1055,12 +1055,61 @@ fn non_enumerable_subseteq_and_seq_empty_never_report_false_success() {
             "SeqEmptyCard {backend} {env:?}: {v}"
         );
     }
+    // `Seq({}) = {<<>>}` compares TLC's Java set with a listed one, which stops TLC on the
+    // initial state ("Attempted to compare overridden value Seq({}) with non-overridden
+    // value"; exit 75, 1 generated, 1 distinct, TLC 2026.11.28). Tier 0 refuses it; the
+    // compiled tier, which a cold or promoted auto check falls back to, raises it as TLC does
+    let s = "interp/tests/specs/SeqEmptyEq.tla";
+    let forced = tier0(&[
+        "check",
+        s,
+        "--cpu",
+        "--cpu-backend",
+        "interp",
+        "--no-cache",
+        "--json",
+    ])
+    .output()
+    .expect("run warpspec interp");
+    let v = json(&forced);
+    assert_eq!(forced.status.code(), Some(1), "SeqEmptyEq interp: {v}");
+    assert_eq!(v["error"]["kind"], "generation", "SeqEmptyEq interp: {v}");
+    for env in [None, Some(("WARPSPEC_TIER0_MAX_STATES", "0"))] {
+        let mut cmd = tier0(&[
+            "check",
+            s,
+            "--cpu",
+            "--cpu-backend",
+            "auto",
+            "--no-cache",
+            "--json",
+        ]);
+        cmd.envs(env);
+        let out = cmd.output().expect("run warpspec auto");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "SeqEmptyEq auto {env:?}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "evaluation",
+            "SeqEmptyEq auto {env:?}: {v}"
+        );
+        assert_eq!(
+            v["error"]["invariant"], "Inv",
+            "SeqEmptyEq auto {env:?}: {v}"
+        );
+        assert_eq!(
+            v["compiled_bfs"]["generated"], 1,
+            "SeqEmptyEq auto {env:?}: {v}"
+        );
+        assert_eq!(
+            v["compiled_bfs"]["distinct"], 1,
+            "SeqEmptyEq auto {env:?}: {v}"
+        );
+    }
     for name in [
         "NatSubsetInt",
         "NatSubsetNat",
         "IntSubsetInt",
         "SeqEmptyInit",
-        "SeqEmptyEq",
     ] {
         let s = format!("interp/tests/specs/{name}.tla");
 

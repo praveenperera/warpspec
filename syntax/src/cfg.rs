@@ -133,6 +133,16 @@ impl Name {
     pub fn as_str(&self) -> &str {
         &self.name
     }
+
+    /// Whether the name is an operator symbol, such as `++` or `\oplus`, which names the
+    /// definition of that infix, prefix or postfix operator. TLC looks it up as written, so
+    /// a synonym such as `(+)` names no definition, as SANY names it `\oplus`
+    pub fn is_operator_symbol(&self) -> bool {
+        !self
+            .name
+            .starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            && crate::ops::get(&self.name).is_some()
+    }
 }
 
 impl fmt::Display for Name {

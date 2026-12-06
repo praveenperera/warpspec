@@ -344,6 +344,7 @@ impl Gen<'_> {
 
     /// `v` as a handle expression: a constant's seeded id, or code that interns it
     pub fn lift(&self, cx: &mut Cx, v: &V) -> R<String> {
+        self.lose_forms(v);
         Ok(match v {
             V::H(h) => h.clone(),
             V::C(c) => self.h_const(c)?,
@@ -378,7 +379,7 @@ impl Gen<'_> {
                 }
                 self.h_call(cx, "u32", "fun_of", &format!("&[{}]", parts.join(", ")))
             }
-            V::Seq(t, code) => {
+            V::Seq(t, code, _) => {
                 let Ty::Seq { cap, .. } = &**t else {
                     unreachable!()
                 };
@@ -470,7 +471,9 @@ impl Gen<'_> {
                 }
                 self.lift(cx, &m)?
             }
-            V::Map { keys, dom, vals } => {
+            V::Map {
+                keys, dom, vals, ..
+            } => {
                 let mut pushes = String::new();
                 for (i, (k, x)) in keys.list.iter().zip(vals).enumerate() {
                     let (code, may) = &dom[i / 64];
@@ -645,6 +648,7 @@ impl Gen<'_> {
         Ok(V::Seq(
             Rc::new(t.clone()),
             self.t(cx, &w.ty(), parts.join(" | ")),
+            self.untracked_repr(),
         ))
     }
 
@@ -708,6 +712,31 @@ impl Gen<'_> {
 
     /// `x \in s` where either is a handle, or `s` is a constant with no listing
     pub fn h_mem(&self, cx: &mut Cx, x: &V, s: &V) -> R<V> {
+        let is_rec_set = matches!(s, V::C(CV::Sym(sym)) if matches!(&**sym, Sym::RecSet(_)))
+            || matches!(s, V::X(sx) if matches!(&**sx, SetX::RecSet(_)));
+        if is_rec_set {
+            match x {
+                V::Map {
+                    keys, dom, repr, ..
+                } if repr.interval() != Intv::No => {
+                    self.record_check(cx, keys, dom, &repr.interval())?;
+                }
+                V::Seq(_, _, repr) if repr.interval() != Intv::No => {
+                    self.raise_intv_to_rcd(cx, &repr.interval(), "a record set")?;
+                }
+                V::H(h) => match self.fcn_repr(x).interval() {
+                    Intv::No => {}
+                    Intv::Yes => {
+                        let empty_h = self.lift(cx, &V::C(CV::Tup(vec![])))?;
+                        self.check(cx, format!("{h} != {empty_h}"), Kind::Error);
+                    }
+                    Intv::Unknown | Intv::Cond(_) => {
+                        return Err(unknown_form("when testing membership in a record set"));
+                    }
+                },
+                _ => {}
+            }
+        }
         let xh = self.lift(cx, x)?;
         if let Some(c) = self.const_cv(s)
             && self.tests_lazily(&c)?

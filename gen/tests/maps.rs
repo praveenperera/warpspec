@@ -294,12 +294,17 @@ fn quantifier_errors_over_runtime_members_are_staged_apart() {
 
 #[test]
 fn errors_whose_order_the_run_cannot_follow_stop_it() {
-    // TLC tests a union of two described sets in the order the spec writes them, so
-    // [{0} -> Nat], which holds (0 :> 4), decides it before Nat, which stops TLC; `<<>>`
-    // may be the tuple TLC stops on for a string EXCEPT key, or a function built empty
+    // TLC tests a lazy union's parts as written: a part that holds (0 :> 4) decides it
+    // before `Nat`, which TLC stops on, and `Nat` written first stops it, as TLC 2026.11.28
+    // does (exit 0 and exit 75); `<<>>` may be the tuple TLC stops on for a string EXCEPT
+    // key, or a function built empty
     assert_eq!(
         init_invariants("MapStop.tla", "MapStopUnion.cfg"),
         "f = <<>>: holds\nf = (0 :> 4): holds\nf = <<5>>: holds\n"
+    );
+    assert_eq!(
+        init_invariants("MapStop.tla", "MapStopUnionStop.cfg"),
+        "f = <<>>: holds\nf = (0 :> 4): error evaluating UnionStop\nf = <<5>>: holds\n"
     );
     assert_eq!(
         init_invariants("MapStop.tla", "MapStopExceptEmpty.cfg"),

@@ -89,6 +89,24 @@ mod tlc_module_errors;
 #[path = "soundness_audit/domain_forms.rs"]
 mod domain_forms;
 
+#[path = "soundness_audit/startup.rs"]
+mod startup;
+
+#[path = "soundness_audit/instance_refs.rs"]
+mod instance_refs;
+
+#[path = "soundness_audit/fingerprint.rs"]
+mod fingerprint;
+
+#[path = "soundness_audit/membership_eval.rs"]
+mod membership_eval;
+
+#[path = "soundness_audit/config_props.rs"]
+mod config_props;
+
+#[path = "soundness_audit/empty_forms.rs"]
+mod empty_forms;
+
 #[path = "soundness_audit/membership.rs"]
 mod membership;
 
@@ -112,6 +130,9 @@ mod init_order;
 
 #[path = "soundness_audit/full_table.rs"]
 mod full_table;
+
+#[path = "soundness_audit/union_staging.rs"]
+mod union_staging;
 
 #[path = "soundness_audit/view_liveness.rs"]
 mod view_liveness;

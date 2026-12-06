@@ -26,13 +26,17 @@ use crate::generator::{GenFlags, Ints};
 use crate::java::ModulePath;
 use crate::outcome::{
     self, BfsTotals, EvalError, Found, InitReported, InitTotals, IntError, OverflowAt,
-    OverflowSite, Raised, Stop, StopKind, Verdict,
+    OverflowSite, Raised, Stop, StopKind, TemporalFailure, Verdict,
 };
 use crate::progress;
 use crate::report::{self, Draft, Mode, Report};
 use crate::runner::{self, DumpFormat, StateDump};
 use crate::symmetry_liveness::SymmetryRequest;
 use crate::trace_dump::{ModuleName, TraceDump, TraceFormat, TraceOutput};
+
+/// How TLC's general error reports an EvalException it did not expect, before the
+/// exception's message
+const EVAL_EXCEPTION: &str = "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n";
 
 /// TLC's message code for a command line it cannot run
 const CODE_BAD_COMMAND_LINE: u16 = 1102;
@@ -1104,6 +1108,9 @@ pub struct Msg {
     /// Messages TLC frames inside this one, after its text, such as the overflow inside
     /// `Evaluating invariant Inv failed.`
     nested: Vec<Msg>,
+    /// Whether the nested messages follow the text on its last line, as TLC's general error
+    /// for an EvalException ends `: ` before the message the exception carries
+    joined: bool,
 }
 
 impl Msg {
@@ -1114,6 +1121,7 @@ impl Msg {
             text: text.into(),
             plain: None,
             nested: Vec::new(),
+            joined: false,
         }
     }
 
@@ -1124,7 +1132,9 @@ impl Msg {
         // TLC's general error holding only a nested message has no text of its own
         if !(self.text.is_empty() && !self.nested.is_empty()) {
             out.push_str(&self.text);
-            out.push('\n');
+            if !(self.joined && !self.nested.is_empty()) {
+                out.push('\n');
+            }
         }
         for m in &self.nested {
             m.framed(out);
@@ -1147,7 +1157,7 @@ impl Msg {
             out.push_str(&self.text);
         }
         for (i, m) in self.nested.iter().enumerate() {
-            if i > 0 || !self.text.is_empty() {
+            if i > 0 || !(self.text.is_empty() || self.joined) {
                 out.push('\n');
             }
             out.push_str(&m.text);
@@ -1354,10 +1364,18 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         }
     }
     let now = timestamp(clock.finished, ' ');
-    // TLC checks the ASSUMEs before it computes any state
+    // TLC checks the ASSUMEs, and refuses an INVARIANT above state level and the PROPERTYs it
+    // cannot build a tableau for, before it computes any state
     let searched = !matches!(
         verdict,
-        Verdict::Stopped(_) | Verdict::Built | Verdict::Error(EvalError::Assumption(_))
+        Verdict::Stopped(_)
+            | Verdict::Built
+            | Verdict::Error(
+                EvalError::Assumption(_)
+                    | EvalError::InvariantLevel(_)
+                    | EvalError::Tautology
+                    | EvalError::Temporal { .. }
+            )
     );
     let dfid = draft.mode == Mode::Dfid;
     // TLC stops inside Init on a PROPERTY an initial state breaks, as on such an INVARIANT,
@@ -1905,6 +1923,43 @@ fn failure(
                 }
                 EvalError::Assumption(m) => error(2105, format!("{m}.")),
                 EvalError::Invariant(n) => error(2111, format!("Evaluating invariant {n} failed.")),
+                // TLC's EC.TLC_INVARIANT_VIOLATED_LEVEL and EC.TLC_LIVE_FORMULA_TAUTOLOGY
+                EvalError::InvariantLevel(n) => error(
+                    2146,
+                    format!(
+                        "The invariant {n} is not a state predicate (one with no primes or temporal operators)."
+                    ),
+                ),
+                EvalError::Tautology => error(
+                    2253,
+                    "Temporal formula is a tautology (its negation is unsatisfiable).".to_string(),
+                ),
+                // TLC's own errors building the tableau, by their codes
+                EvalError::Temporal {
+                    failure: f @ TemporalFailure::NotBoolean(_),
+                    ..
+                } => error(2215, f.message()),
+                EvalError::Temporal {
+                    failure: f @ TemporalFailure::ActionForm,
+                    ..
+                } => error(2214, f.message()),
+                // an EvalException escapes the tableau as an unexpected exception, whose
+                // message is TLC's for the division, framed on its last line
+                EvalError::Temporal {
+                    failure: f @ TemporalFailure::DivisionByZero,
+                    ..
+                } => Msg {
+                    joined: true,
+                    ..within(
+                        CODE_GENERAL,
+                        format!("{EVAL_EXCEPTION}: "),
+                        Msg::new(2179, Class::Info, f.message()),
+                    )
+                },
+                EvalError::Temporal {
+                    failure: TemporalFailure::Eval(m),
+                    ..
+                } => error(CODE_GENERAL, format!("{EVAL_EXCEPTION}: {m}")),
                 EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => error(
                     2111,
                     format!(

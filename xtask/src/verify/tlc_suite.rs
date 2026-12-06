@@ -34,8 +34,10 @@
 //! `--update-baseline` rewrites the baseline from the run, keeping each model's note, and a
 //! model's earlier finished class where it now times out. TLC runs with `-seed 0 -fp 0` and
 //! its finished runs are cached under `target/tlc-suite-cache`, keyed by the full command
-//! line, the java version, the sha256 of the jar and of the classes on the classpath, the cfg,
-//! the spec and every file in the model's directory
+//! line, the java version, the sha256 of the jar, of the CommunityModules jar beside it and of
+//! the classes on the classpath, the cfg, the spec and every file in the model's directory.
+//! TLC runs with that CommunityModules jar on its classpath, as some models extend its modules
+//! (`examples/bcastByz` extends Functions, `qlearning/Counter` CSV), which warpspec bundles
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -481,6 +483,15 @@ pub fn tlc_suite(opts: &SuiteOpts) -> Result<bool> {
     if !opts.jar.is_file() {
         bail!("{} is missing; TLC is the oracle", opts.jar.display());
     }
+    let deps = community_modules(&opts.jar);
+    // without it TLC fails to parse the models that extend a CommunityModules module, which
+    // warpspec checks with its bundled copy
+    if !deps.is_file() {
+        bail!(
+            "{} is missing; TLC needs the CommunityModules beside its jar for the models that extend them",
+            deps.display()
+        );
+    }
     if !opts.test_model.is_dir() {
         bail!(
             "{} is missing; pass --test-model, or --fetch to check out tlaplus/tlaplus {} into {CHECKOUT}",
@@ -536,8 +547,9 @@ pub fn tlc_suite(opts: &SuiteOpts) -> Result<bool> {
     let meta = tempfile_dir("tlc-suite-meta")?;
     let oracle = Oracle {
         jar: &opts.jar,
+        deps: &deps,
         test_model: &opts.test_model,
-        toolchain: toolchain_digest(&opts.jar, &opts.test_model)?,
+        toolchain: toolchain_digest(&opts.jar, &deps, &opts.test_model)?,
         cache,
         meta: &meta,
         no_cache: opts.no_cache,
@@ -727,6 +739,8 @@ fn run_warpspec(opts: &SuiteOpts, m: &Model) -> Result<Run> {
 /// TLC on the suite's models, with its results cached
 struct Oracle<'a> {
     jar: &'a Path,
+    /// The CommunityModules jar beside it ([`community_modules`])
+    deps: &'a Path,
     test_model: &'a Path,
     /// [`toolchain_digest`]'s hash of what runs TLC besides its command line and the model
     toolchain: String,
@@ -770,11 +784,16 @@ impl Oracle<'_> {
         {
             return Ok(run);
         }
-        let classpath = format!("{}:{}", self.jar.display(), self.test_model.display());
+        // the platform's separator, `;` on Windows
+        let classpath = std::env::join_paths([self.jar, self.deps, self.test_model])
+            .wrap_err("a classpath entry holds the path separator")?;
         let metadir = self.meta.join(m.name.replace('/', "_"));
         let mut cmd = Command::new("java");
-        cmd.current_dir(&m.dir)
-            .args(command_line(m, &classpath, &metadir.to_string_lossy()));
+        cmd.current_dir(&m.dir).args(command_line(
+            m,
+            &classpath.to_string_lossy(),
+            &metadir.to_string_lossy(),
+        ));
         let run = match capture(&mut cmd, Some(self.timeout))? {
             Waited::TimedOut => Run::Timeout,
             Waited::Done(c) => tlc_run(c.status.code().unwrap_or(-1), &c.both()),
@@ -797,7 +816,7 @@ impl Oracle<'_> {
             hash.update([0]);
         };
         field(self.toolchain.as_bytes());
-        for a in command_line(m, "<jar>:<test-model>", "<metadir>") {
+        for a in command_line(m, "<jar>:<deps>:<test-model>", "<metadir>") {
             field(a.as_bytes());
         }
         field(m.name.as_bytes());
@@ -834,9 +853,16 @@ fn command_line(m: &Model, classpath: &str, metadir: &str) -> Vec<String> {
     args
 }
 
-/// A hash of what runs TLC besides its command line: `java -version`, the jar's bytes, and
-/// the Java classes under `test_model`, which override operators on TLC's classpath
-fn toolchain_digest(jar: &Path, test_model: &Path) -> Result<String> {
+/// The CommunityModules jar TLC loads its modules from: `CommunityModules-deps.jar` beside
+/// `jar`, where the jar's manifest `Class-Path` names it
+fn community_modules(jar: &Path) -> PathBuf {
+    jar.with_file_name("CommunityModules-deps.jar")
+}
+
+/// A hash of what runs TLC besides its command line: `java -version`, the bytes of the jar and
+/// of the CommunityModules jar `deps`, and the Java classes under `test_model`, which override
+/// operators on TLC's classpath
+fn toolchain_digest(jar: &Path, deps: &Path, test_model: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     let version = capture_now(Command::new("java").arg("-version")).wrap_err("run java")?;
     if !version.status.success() {
@@ -844,9 +870,11 @@ fn toolchain_digest(jar: &Path, test_model: &Path) -> Result<String> {
     }
     hash.update(version.both().as_bytes());
     hash.update([0]);
-    hash.update(Sha256::digest(
-        fs::read(jar).wrap_err_with(|| format!("read {}", jar.display()))?,
-    ));
+    for j in [jar, deps] {
+        hash.update(Sha256::digest(
+            fs::read(j).wrap_err_with(|| format!("read {}", j.display()))?,
+        ));
+    }
     let mut classes = Vec::new();
     let mut dirs = vec![test_model.to_path_buf()];
     while let Some(dir) = dirs.pop() {

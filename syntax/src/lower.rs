@@ -7,7 +7,8 @@
 //! `tla-mc` without rewriting its evaluator:
 //!
 //! - parentheses and labels disappear; bulleted and infix `/\` and `\/` become [`Ast::And`]
-//!   and [`Ast::Or`], an infix one extending a list on its left
+//!   and [`Ast::Or`], a bulleted list one node with every item and an infix chain nested
+//!   to the left with two items per node, as SANY builds it
 //! - a bound `x, y \in S` becomes one [`Bound`] per name, each with its own copy of `S`
 //! - operator symbols take one spelling ([`spelling`]): `#` for `/=` and `≠`, `<=` for
 //!   `=<` and `\leq`, `>=` for `\geq`, `<=>` for `\equiv`, `\cup`, `\cap` and `\X` for their
@@ -42,13 +43,15 @@ mod from_ast;
 mod instance;
 mod symbols;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast;
 use crate::diag::{Diagnostic, Range};
 
-pub use from_ast::{Selections, Step, selection_name, spelling};
+pub use from_ast::{
+    AstStep, Selections, Step, ast_path, canonical_name, expr_range, selection_name, spelling,
+};
 pub use instance::{Expanded, constant_arity, expand, operator_substitute};
 pub use symbols::{resolve_def_symbols, resolve_symbols};
 
@@ -259,8 +262,44 @@ pub struct Module {
     /// For a definition brought in by [`expand`]: the module that defines it and its name
     /// there, which a cfg override scoped `<-[M]` names; empty after [`lower`]
     pub origins: HashMap<String, (String, String)>,
+    /// For a definition a bare INSTANCE copied, directly or through a named instance of a
+    /// module holding the copy: the module whose bare INSTANCE made the copy, which a cfg
+    /// override scoped `<-[M]` to that module reaches; empty after [`lower`]
+    pub copied_by: HashMap<String, String>,
+    /// For a definition INSTANCE copies brought in: the modules whose bare INSTANCE with
+    /// substitutions wrapped its body in a body of its own, innermost first, which a cfg
+    /// override scoped `<-[M]` to such a module sets apart from the body it wraps; a bare
+    /// INSTANCE without substitutions shares the body it copies; empty after [`lower`]
+    pub wrapped_by: HashMap<String, Vec<String>>,
+    /// The definitions a named INSTANCE (`I == INSTANCE M`) copied in, `I!Op`, each a
+    /// declaration of its own: a cfg override scoped `<-[M]` replaces the body it shares with
+    /// M's `Op`, and so reaches it, while an unscoped one, set on the root's declaration,
+    /// does not; empty after [`lower`]
+    pub named_copies: HashSet<String>,
+    /// Each name an INSTANCE copy's body reads that stands for the declaration of the module
+    /// that wrote the body, not for the copy of it the INSTANCE made: SANY points a copied
+    /// body at the declarations its own module sees, so a cfg override set on the root's
+    /// declaration reaches `I!F`'s reference to `G` exactly when that declaration is the one
+    /// `F` was written against; empty after [`lower`]
+    pub internal_refs: Vec<InternalRef>,
     /// The modules nested in this one, in order, each lowered on its own
     pub inner: Vec<Module>,
+}
+
+/// A name an INSTANCE copy's body reads, and the declaration it stands for ([`Module::internal_refs`])
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InternalRef {
+    /// The copy whose body reads the name
+    pub def: String,
+    /// The name the body reads, the copy of the declaration in this module
+    pub names: String,
+    /// The module that wrote the declaration the name stands for
+    pub module: String,
+    /// The declaration's name there
+    pub name: String,
+    /// The module whose bare INSTANCE holds the declaration as a copy of its own, where the
+    /// body's module saw it as one
+    pub copied_by: Option<String>,
 }
 
 /// Lowers a parsed module and the modules nested in it

@@ -24,7 +24,7 @@ use warpspec_lir::gpu::{Blocker, Kind as BlockerKind, Location, SubjectKind};
 use warpspec_syntax::lower::Ast;
 
 use crate::cv::{CV, R, Univ, eval_error};
-use crate::stage::{Cx, Env, Gen, Kind, V};
+use crate::stage::{Cx, Env, Gen, Kind, TlcOrder, V};
 use crate::ty::Ty;
 
 /// When TLC evaluates an expression, which decides what the runtime operators do there
@@ -808,7 +808,7 @@ impl<'a> Gen<'a> {
                 self.print_fun(cx, o, on, &kv)?;
             }
             V::Fun(kv) => self.print_fun(cx, o, on, kv)?,
-            V::Seq(t, c) => {
+            V::Seq(t, c, _) => {
                 let Ty::Seq { cap: Some(cap), .. } = &**t else {
                     return Err(format!("printing a sequence of type {t:?}"));
                 };
@@ -852,7 +852,11 @@ impl<'a> Gen<'a> {
                     }
                     let kv: Vec<(CV, V)> = fields
                         .iter()
-                        .filter(|(n, _)| CV::Str(n.clone()).member(shape).unwrap_or(false))
+                        .filter(|(n, _)| {
+                            CV::Str(n.clone())
+                                .member(shape, &TlcOrder::default())
+                                .unwrap_or(false)
+                        })
                         .map(|(n, x)| (CV::Str(n.clone()), x.clone()))
                         .collect();
                     self.print_fun(cx, o, &g, &kv)?;

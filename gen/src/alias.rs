@@ -661,6 +661,7 @@ fn fold(v: V) -> Option<CV> {
         ),
         V::Tup(xs) => CV::Tup(xs.into_iter().map(fold).collect::<Option<_>>()?),
         V::Elems(xs) => CV::set(xs.into_iter().map(fold).collect::<Option<_>>()?),
+        V::Map { keys, .. } if keys.is_empty() => CV::Tup(vec![]),
         _ => return None,
     })
 }

@@ -335,14 +335,24 @@ impl<'a> Gen<'a> {
                         })
                         .collect::<R<_>>()?,
                 )),
-                V::Map { keys, dom, vals } => {
+                V::Map {
+                    keys,
+                    dom,
+                    vals,
+                    repr,
+                } => {
                     let vals = keys
                         .list
                         .iter()
                         .zip(vals)
                         .map(|(k, x)| self.tag_nested(var, x, reps.at(k)))
                         .collect::<R<_>>()?;
-                    Ok(V::Map { keys, dom, vals })
+                    Ok(V::Map {
+                        keys,
+                        dom,
+                        vals,
+                        repr,
+                    })
                 }
                 // a value with no state in it: its parts, each a constant
                 V::C(c @ (CV::Rec(_) | CV::Tup(_) | CV::Fun(_))) => {
