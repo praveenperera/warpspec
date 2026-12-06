@@ -1138,8 +1138,21 @@ fn storage_flags_skip_tier_0() {
 /// before any GPU is chosen, as docs/cli.md says, even where a GPU could run the model
 #[test]
 fn a_cold_default_check_runs_tier_0_first() {
-    let s = "interp/tests/specs/SpillCapacity.tla";
-    let out = tier0(&["check", s, "--no-cache", "--json", "--int-bits", "12"])
+    // ten states that any backend could hold, so only the default order picks tier 0
+    let dir = tempfile::tempdir().expect("a model directory");
+    let tla = dir.path().join("Ring.tla");
+    std::fs::write(
+        &tla,
+        "---- MODULE Ring ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 10\n====\n",
+    )
+    .expect("write the module");
+    std::fs::write(dir.path().join("Ring.cfg"), "INIT Init\nNEXT Next\n").expect("write the cfg");
+    // a debug build on a loaded runner can pass tier 0's default time limit even here, which
+    // would promote by timing rather than by the default backend order under test
+    let out = tier0(&["check"])
+        .arg(&tla)
+        .args(["--no-cache", "--json", "--int-bits", "12"])
+        .env("WARPSPEC_TIER0_MAX_MS", "600000")
         .output()
         .expect("run warpspec");
     let v = json(&out);
@@ -1147,7 +1160,7 @@ fn a_cold_default_check_runs_tier_0_first() {
     assert_eq!(outcome(&v), "checked", "{v}");
     assert_eq!(v["backend"], "cpu", "{v}");
     assert_eq!(v["cpu_backend"], "interp", "{v}");
-    assert_eq!(v["stats"]["distinct"], 1000, "{v}");
+    assert_eq!(v["stats"]["distinct"], 10, "{v}");
 }
 
 /// Infinite `\subseteq` left operands (`Nat`, `Int`) and non-enumerable `Seq({})` operations

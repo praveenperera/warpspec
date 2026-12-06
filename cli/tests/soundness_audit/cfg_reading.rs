@@ -10,24 +10,22 @@ use crate::support::{Expect, Tlc, assert_every_run};
 #[test]
 fn a_false_constant_conjunct_of_the_specification_is_tlcs_cfg_error() {
     // `CF /\ x = 0 /\ [][..]_x` with `CF == 1 = 2` and a typed invariant, which the compiled
-    // model read as an Init with no state and passed
-    let want = Expect {
-        compiled: Tlc::Refused,
-        compact: Tlc::Refused,
-        ..Expect::everywhere(Tlc::Config(
+    // model once read as an Init with no state and passed
+    assert_every_run(
+        "SpecFalseTyped",
+        &[],
+        &Expect::everywhere(Tlc::Config(
             "The spec is trivially false because CF is false.",
-        ))
-    };
-    assert_every_run("SpecFalseTyped", &[], &want);
+        )),
+    );
     // TLC reads the SPECIFICATION before the FALSE PROPERTY's value
-    let want = Expect {
-        compiled: Tlc::Refused,
-        compact: Tlc::Refused,
-        ..Expect::everywhere(Tlc::Config(
+    assert_every_run(
+        "SpecOrderProp",
+        &[],
+        &Expect::everywhere(Tlc::Config(
             "The spec is trivially false because FALSE is false.",
-        ))
-    };
-    assert_every_run("SpecOrderProp", &[], &want);
+        )),
+    );
 }
 
 #[test]
