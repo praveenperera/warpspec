@@ -918,6 +918,171 @@ impl<St: Copy> Levels<St> {
     }
 }
 
+/// One level expanded by [`expand_to_first`]: its new-looking successors in level order,
+/// cut short past the first failing one, the first pruned successor failing an invariant, and
+/// how many successors it held, which the path's limit counts
+struct ToFirst<St> {
+    chunks: Vec<ToFirstChunk<St>>,
+    held: u64,
+}
+
+/// One chunk of a [`ToFirst`] level: new-looking successors with their fingerprint, invariant
+/// code, parent index and per-parent emission ordinal, and the chunk's first pruned successor
+/// failing an invariant as (code, parent index, ordinal)
+struct ToFirstChunk<St> {
+    kids: Vec<(St, u64, u32, usize, usize)>,
+    pruned: Option<(u32, usize, usize)>,
+}
+
+/// The sink of [`expand_to_first`]: each new successor, its invariants checked as Next emits
+/// it, kept up to the first failing successor, kept or pruned, and past it only while a path
+/// may still want the level's successors, so a wide failing level is neither buffered nor
+/// checked past its first failure
+struct ToFirstSink<'a, P: Spec> {
+    seen: &'a FpSet,
+    /// The level's successors so far, for a model that writes registers, which `expand_in_order`
+    /// dedupes as it goes
+    here: Option<FpSet>,
+    want: PrunedWant<'a>,
+    out: ToFirstChunk<P::St>,
+    parent: usize,
+    seq: usize,
+    /// Whether the chunk met a failing successor
+    failed: bool,
+    /// The successors earlier chunks held, and the most the path keeps; None when no path is
+    /// wanted
+    held_before: usize,
+    cap: Option<usize>,
+    /// Whether no later successor matters: the chunk met its first failure, and no path wants
+    /// more, or the level passed the path's limit
+    done: bool,
+}
+
+impl<P: Spec> ToFirstSink<'_, P> {
+    fn met_failure(&mut self) {
+        self.failed = true;
+        self.settle();
+    }
+
+    fn settle(&mut self) {
+        self.done = self.failed && self.cap.is_none_or(|cap| self.held_before + self.out.kids.len() > cap);
+    }
+}
+
+impl<P: Spec> GenSink<P::St> for ToFirstSink<'_, P> {
+    fn generated(&mut self) {}
+
+    fn emit(&mut self, t: &P::St) {
+        let seq = self.seq;
+        self.seq += 1;
+        if self.done {
+            return;
+        }
+        let fp = P::fingerprint(t);
+        if self.seen.contains(&fp) || self.here.as_mut().is_some_and(|h| !h.insert(fp)) {
+            return;
+        }
+        let code = P::invariants_hold(t);
+        self.out.kids.push((*t, fp, code, self.parent, seq));
+        if code != 0 && !self.failed {
+            self.met_failure();
+        } else if self.failed {
+            self.settle();
+        }
+    }
+
+    fn overflow(&mut self) {}
+
+    fn pruned(&mut self, code: u32) {
+        let seq = self.seq;
+        self.seq += 1;
+        if self.done || self.out.pruned.is_some() || !self.want.wants::<P>(code) {
+            return;
+        }
+        self.out.pruned = Some((code, self.parent, seq));
+        if !self.failed {
+            self.met_failure();
+        }
+    }
+}
+
+/// Expands `level` for [`first_inv_event`] up to its first failing successor in TLC's order,
+/// kept or pruned, on `threads` workers, or on one in the search's order with `regs` given the
+/// registers each state was expanded with where the model writes registers. Past that failure
+/// successors are kept only while `cap`, the most a path keeps, still holds them: a level
+/// with no failure is kept whole, as the next level's frontier
+fn expand_to_first<P: Spec>(level: &[(P::St, usize)], seen: &FpSet, threads: usize, in_order: bool, cap: Option<usize>, want: PrunedWant<'_>, regs: &mut Vec<BTreeMap<i64, i64>>) -> ToFirst<P::St> {
+    let sink = |held_before: usize, here: Option<FpSet>| ToFirstSink::<P> {
+        seen,
+        here,
+        want,
+        out: ToFirstChunk { kids: Vec::new(), pruned: None },
+        parent: 0,
+        seq: 0,
+        failed: false,
+        held_before,
+        cap,
+        done: false,
+    };
+    let start = |k: &mut ToFirstSink<P>, i: usize| {
+        k.parent = i;
+        k.seq = 0;
+    };
+    if in_order {
+        let mut k = sink(0, Some(FpSet::default()));
+        for (i, (s, _)) in level.iter().enumerate() {
+            if k.done {
+                break;
+            }
+            regs.push(crate::rt::snapshot());
+            start(&mut k, i);
+            P::successors(s, false, &mut k);
+        }
+        let held = k.out.kids.len() as u64;
+        return ToFirst { chunks: vec![k.out], held };
+    }
+
+    let n = level.len().div_ceil(CHUNK);
+    let idx = AtomicUsize::new(0);
+    let held = AtomicUsize::new(0);
+    // the least chunk that met a failure past which no successor matters; later chunks wait
+    let stop = AtomicUsize::new(usize::MAX);
+    let mut outs: Vec<(usize, ToFirstChunk<P::St>)> = std::thread::scope(|sc| {
+        let handles: Vec<_> = (0..threads.clamp(1, n.max(1)))
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let c = idx.fetch_add(1, Ordering::Relaxed);
+                        if c >= n || c > stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let mut k = sink(held.load(Ordering::Relaxed), None);
+                        for (i, (s, _)) in level.iter().enumerate().skip(c * CHUNK).take(CHUNK) {
+                            if k.done {
+                                break;
+                            }
+                            start(&mut k, i);
+                            P::successors(s, false, &mut k);
+                        }
+                        held.fetch_add(k.out.kids.len(), Ordering::Relaxed);
+                        if k.done {
+                            stop.fetch_min(c, Ordering::Relaxed);
+                        }
+                        mine.push((c, k.out));
+                    }
+
+                    mine
+                })
+            })
+            .collect();
+
+        handles.into_iter().flat_map(|h| h.join().expect("trace worker panicked")).collect()
+    });
+    outs.sort_by_key(|(c, _)| *c);
+    ToFirst { chunks: outs.into_iter().map(|(_, o)| o).collect(), held: held.into_inner() as u64 }
+}
+
 /// The first state, kept or pruned, that fails any invariant in TLC's breadth-first emission
 /// order, whatever its code. A search's level reports the lowest code it saw, while TLC stops
 /// at the first failing state it meets: a pruned successor that raises an error in a later
@@ -954,16 +1119,17 @@ pub(crate) fn first_inv_event<P: Spec>(checks: PrunedChecks, threads: usize, tra
     while !level.is_empty() {
         crate::rt::set_level(d as u64 + 1);
         let mut regs = Vec::new();
-        let expanded = if in_order {
-            expand_in_order::<P>(&level, &seen, usize::MAX, false, want, &mut regs)
-        } else {
-            expand::<P>(&level, &seen, threads, usize::MAX, false, want)
+        // past the first failure, successors matter only to a path that may still fit
+        let cap = match kept {
+            Levels::Kept { limit, .. } => Some(usize::try_from(limit).unwrap_or(usize::MAX)),
+            Levels::Frontier | Levels::Over(_) => None,
         };
+        let expanded = expand_to_first::<P>(&level, &seen, threads, in_order, cap, want, &mut regs);
         // `reconstruct` buffers at most its limit of a level's successors
-        kept.bound(expanded.chunks.iter().map(|o| o.kids.len() as u64).sum());
-        // each chunk records the first pruned failure of each code, so the earliest of those
-        // is the level's first pruned failure
-        let pruned_first = expanded.chunks.iter().flat_map(|o| o.pruned.iter().copied()).min_by_key(|&(_, pi, pseq)| (pi, pseq));
+        kept.bound(expanded.held);
+        // each chunk records its first pruned failure, so the earliest of those is the
+        // level's first pruned failure
+        let pruned_first = expanded.chunks.iter().filter_map(|o| o.pruned).min_by_key(|&(_, pi, pseq)| (pi, pseq));
         // the first failing successor, with its place in the next level
         let mut kept_first: Option<(u32, usize, usize, usize)> = None;
         let mut next = Vec::new();
