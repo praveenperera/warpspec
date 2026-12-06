@@ -188,7 +188,8 @@ fn scalar_set_kind(s: &V) -> Option<ScalarKind> {
 }
 
 /// Homogeneous scalar element kind of the base sets of a `SubsetValue`-derived lazy set
-/// (`SUBSET B`, or `\cap`/`\cup`/`\` of such sets), or `None` for any other lazy set
+/// (`SUBSET B`, or `\cap`/`\cup`/`\` of such sets or of listed sets of sets over that
+/// kind), or `None` for any other lazy set
 fn subset_base_kind(v: &V) -> Option<ScalarKind> {
     match v {
         V::C(CV::Sym(s)) => match &**s {
@@ -200,6 +201,8 @@ fn subset_base_kind(v: &V) -> Option<ScalarKind> {
             SetX::Cap(a, b) | SetX::Diff(a, b) | SetX::Cup(a, b) => {
                 match (subset_base_kind(a), subset_base_kind(b)) {
                     (Some(ka), Some(kb)) if ka == kb => Some(ka),
+                    (Some(k), None) if lists_sets_of(b, k) => Some(k),
+                    (None, Some(k)) if lists_sets_of(a, k) => Some(k),
                     _ => None,
                 }
             }
@@ -207,6 +210,14 @@ fn subset_base_kind(v: &V) -> Option<ScalarKind> {
         },
         _ => None,
     }
+}
+
+/// Whether `v` is a listed set whose members are all sets of scalars of kind `k`, which
+/// TLC compares with a set over `k` as a `SubsetValue` over `k` does
+fn lists_sets_of(v: &V, k: ScalarKind) -> bool {
+    let over_k =
+        |c: &CV| matches!(c, CV::Set(ys) if ys.iter().all(|y| scalar_kind_cv(y) == Some(k)));
+    matches!(v, V::C(CV::Set(xs)) if xs.iter().all(over_k))
 }
 
 impl VarSetRep {

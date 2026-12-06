@@ -609,3 +609,76 @@ Inv == IF v = 0 THEN TRUE ELSE m \notin f[v]";
         assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
     });
 }
+
+/// TLC 2026.11.28 tests `f.a` as the successor stores it, `{{2}}`, once Next writes the
+/// listed set over the initial lazy `(SUBSET {1}) \ {{1}}` or `SUBSET {1}`. Testing `{2}`
+/// against it is a violation of `\notin` at `v = 1` (exit 12) and holds for `\in` (2
+/// distinct, 2 generated, depth 2). A join that took the listed write for no write kept the
+/// initial constant at `f.a`: the read replaced `{{2}}` with it and passed the `\notin` case,
+/// failed the `\in` case, and tested `m` against `SUBSET {1}` in the successor (exit 76).
+/// TLC passes that last case, as `v = 1` holds the listed set, but a read cannot tell which
+/// form a state holds there, and testing `m` against the two differs, so warpspec stops as an
+/// overflow. Init's `f \in S` stores each member: TLC finds `<<3>>` in the listed member's
+/// `f.a` at `v = 1` (exit 12), where a join that left the listed member out read the lazy
+/// function set instead and passed; warpspec cannot test a function against that set as
+/// TLC does, so it stops there as an overflow
+#[test]
+fn a_listed_write_joins_the_lazy_set_it_replaces() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let diff = "Init == v = 0 /\\ f = [a |-> (SUBSET {1}) \\ {{1}}]\nNext == v = 0 /\\ v' = 1 /\\ f' = [a |-> {{2}}]\n";
+    let name = "NestedListedOverDiff";
+    let body = format!("{diff}Inv == IF v = 1 THEN {{2}} \\notin f.a ELSE TRUE");
+    check_all_modes(
+        dir.path(),
+        name,
+        &module(name, &body),
+        CFG,
+        |at, code, v| {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("a trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(trace[0]["tla"]["f"], "[a |-> {{}}]", "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["f"], "[a |-> {{2}}]", "{at}: {v}");
+        },
+    );
+    let name = "NestedListedOverDiffHolds";
+    let body = format!("{diff}Inv == IF v = 1 THEN {{2}} \\in f.a ELSE TRUE");
+    check_all_modes(
+        dir.path(),
+        name,
+        &module(name, &body),
+        CFG,
+        |at, code, v| {
+            holds(at, code, v, (2, 2, 2));
+        },
+    );
+    let name = "NestedListedOverSubset";
+    let body = r"Init == v = 0 /\ f = [a |-> SUBSET {1}]
+Next == v = 0 /\ v' = 1 /\ f' = [a |-> {{2}}]
+Inv == IF v = 1 THEN m \notin f.a ELSE TRUE";
+    check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+        assert_eq!(code, Some(76), "{at}: {v}");
+        assert_eq!(v["result"], "error", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 2, "{at}: {v}");
+        assert_eq!(trace[1]["tla"]["f"], "[a |-> {{2}}]", "{at}: {v}");
+    });
+    let name = "NestedListedMember";
+    let body = r"Init == v = 0 /\ f \in {[a |-> [{1} -> {1, 2}]], [a |-> {[x \in {1} |-> 3]}]}
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == /\ f \in [a : SUBSET [{1} -> {1, 2, 3}]]
+       /\ IF v = 1 THEN [x \in {1} |-> 3] \notin f.a ELSE TRUE";
+    check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+        assert_eq!(code, Some(76), "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 2, "{at}: {v}");
+        assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+        assert_eq!(trace[1]["tla"]["f"], "[a |-> {<<3>>}]", "{at}: {v}");
+    });
+}

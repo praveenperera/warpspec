@@ -14,8 +14,10 @@ use std::collections::HashMap;
 /// (`Gen::branch_set_reps`, `Gen::tag_nested_sets`)
 #[derive(Clone, Debug, Default)]
 pub(crate) enum NestedReps {
-    /// No set TLC holds otherwise than listed is stored at this place or inside it
+    /// No value stored at this place has been seen yet, so joining leaves the other side
     #[default]
+    Unwritten,
+    /// Every set stored at this place or inside it is listed
     Listed,
     /// Sets are stored at this place, held as the rep says; their own members are not
     /// followed, as a read binds them from the set's listed universe
@@ -32,21 +34,33 @@ impl NestedReps {
     pub(crate) fn join(self, other: NestedReps) -> NestedReps {
         use NestedReps::*;
         match (self, other) {
+            (Unwritten, x) | (x, Unwritten) => x,
             (Unknown, _) | (_, Unknown) => Unknown,
-            (Listed, x) | (x, Listed) => x,
+            (Listed, Listed) => Listed,
+            // a listed write is evidence against every lazy form stored here, so a read never
+            // replaces or tags the decoded value as another write held it
+            (Listed, Set(r)) | (Set(r), Listed) => Set(r.join(VarSetRep::Enum)),
+            (Listed, Keys(ks)) | (Keys(ks), Listed) => {
+                Keys(ks.into_iter().map(|(k, r)| (k, r.join(Listed))).collect())
+            }
             (Set(a), Set(b)) => Set(a.join(b)),
             (Keys(a), Keys(b)) => {
-                let mut out: Vec<(CV, NestedReps)> = a;
-                for (k, r) in b {
-                    match out.binary_search_by(|(x, _)| x.cmp(&k)) {
-                        Ok(i) => {
-                            let was = std::mem::take(&mut out[i].1);
-                            out[i].1 = was.join(r);
-                        }
-                        Err(i) => out.insert(i, (k, r)),
-                    }
-                }
-                Keys(out)
+                // a key one side leaves out is a place that side holds listed
+                let at = |ks: &[(CV, NestedReps)], k: &CV| {
+                    ks.binary_search_by(|(x, _)| x.cmp(k))
+                        .map_or(Listed, |i| ks[i].1.clone())
+                };
+                let mut keys: Vec<CV> = a.iter().chain(&b).map(|(k, _)| k.clone()).collect();
+                keys.sort();
+                keys.dedup();
+                Keys(
+                    keys.into_iter()
+                        .map(|k| {
+                            let r = at(&a, &k).join(at(&b, &k));
+                            (k, r)
+                        })
+                        .collect(),
+                )
             }
             // a place stores a set in one value and a record or function in another
             (Set(_), Keys(_)) | (Keys(_), Set(_)) => Unknown,
@@ -57,7 +71,7 @@ impl NestedReps {
     /// as the packed layout decodes it
     pub(crate) fn is_listed(&self) -> bool {
         match self {
-            NestedReps::Listed => true,
+            NestedReps::Unwritten | NestedReps::Listed => true,
             NestedReps::Set(r) => matches!(r, VarSetRep::Empty | VarSetRep::Enum),
             NestedReps::Keys(ks) => ks.iter().all(|(_, r)| r.is_listed()),
             NestedReps::Unknown => false,
@@ -170,7 +184,7 @@ impl<'a> Gen<'a> {
             // images at keys known only at run time: one place for all of them, which a
             // read cannot follow where it holds a set TLC holds otherwise than listed
             V::RtFun(_, images) => {
-                let all = images.iter().fold(NestedReps::Listed, |acc, (_, _, x)| {
+                let all = images.iter().fold(NestedReps::Unwritten, |acc, (_, _, x)| {
                     acc.join(self.place_set_reps(var, x))
                 });
                 if all.is_listed() {
@@ -180,7 +194,7 @@ impl<'a> Gen<'a> {
                 }
             }
             // an enum leaf is one of its universe's values
-            V::E(u, _) => u.list.iter().fold(NestedReps::Listed, |acc, c| {
+            V::E(u, _) => u.list.iter().fold(NestedReps::Unwritten, |acc, c| {
                 acc.join(self.nested_set_reps_cv(var, c))
             }),
             _ => NestedReps::Listed,
@@ -190,7 +204,7 @@ impl<'a> Gen<'a> {
     /// The reps of the place holding `x`: a set's own, or those of the places inside it
     fn place_set_reps(&self, var: &str, x: &V) -> NestedReps {
         if let V::E(u, _) = x {
-            return u.list.iter().fold(NestedReps::Listed, |acc, c| {
+            return u.list.iter().fold(NestedReps::Unwritten, |acc, c| {
                 acc.join(self.place_set_reps_cv(var, c))
             });
         }
@@ -237,16 +251,23 @@ impl<'a> Gen<'a> {
     /// The reps inside the members of a set `var \in S` stores one per initial state,
     /// joined over every member
     pub(crate) fn members_nested_reps(&self, var: &str, members: &[CV]) -> NestedReps {
-        members
+        let reps = members
             .iter()
             .filter(|c| cv_nests_lazy(c))
-            .fold(NestedReps::Listed, |acc, c| {
+            .fold(NestedReps::Unwritten, |acc, c| {
                 acc.join(self.nested_set_reps_cv(var, c))
-            })
+            });
+        // a listed member is a write too, which the lazy forms other members store must join;
+        // joining it once stands for every listed member
+        if members.iter().all(cv_nests_lazy) {
+            reps
+        } else {
+            reps.join(NestedReps::Listed)
+        }
     }
 
     /// How TLC holds the sets inside state variable `x`, as `Gen::settle_var_set_reps`
-    /// last set it; listed before then
+    /// last set it; unwritten, which reads as listed, before then
     pub(crate) fn var_nested_reps(&self, x: &str) -> NestedReps {
         self.var_nested_reps
             .borrow()
@@ -279,7 +300,7 @@ impl<'a> Gen<'a> {
             ))
         };
         match reps {
-            NestedReps::Listed => Ok(x),
+            NestedReps::Unwritten | NestedReps::Listed => Ok(x),
             NestedReps::Unknown => opaque(&x),
             NestedReps::Set(rep) => {
                 if !matches!(x, V::Set(..) | V::C(CV::Set(_)) | V::Sparse(..) | V::E(..)) {
