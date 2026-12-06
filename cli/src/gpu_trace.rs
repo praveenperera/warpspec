@@ -100,6 +100,31 @@ pub fn failure(meta: &ModelMeta, verdict: &Verdict, stop: &KernelStop) -> Option
     }
 }
 
+/// The stop TLC makes where a GPU search that checked Init's states as a batch stopped on
+/// `stop`: the first of Init's kept states, in Init's order, to fail an invariant, found with
+/// `x`, ranked by code with a pruned initial state's failure as the CPU runner ranks it, when
+/// one fails and the stop differs; None when `stop` stands. The batch reports the lowest code
+/// among Init's failures, where TLC checks each initial state as Init finds it and stops there
+pub fn init_order<X: Expand>(x: &mut X, stop: &KernelStop) -> Result<Option<KernelStop>, String>
+where
+    X::Error: std::fmt::Display,
+{
+    if stop.err & warpspec_lir::meta::ERR_INVARIANT == 0 {
+        return Ok(None);
+    }
+    let Some(kept) = warpspec_trace::first_initial_failure(x).map_err(|e| format!("{e:#}"))? else {
+        return Ok(None);
+    };
+    let inv = x
+        .init_pruned()
+        .iter()
+        .copied()
+        .filter(|&c| c != 0)
+        .fold(kept, u32::min);
+    let ordered = KernelStop::invariant(inv);
+    Ok((ordered != *stop).then_some(ordered))
+}
+
 /// `verdict` with an overflow in Next told apart as the trace `r` tells it: the action that
 /// overflowed and the site of its failed check named, or the false Assert or error TLC raises
 /// there, as the CPU runner's trace tells it (outcome.rs)

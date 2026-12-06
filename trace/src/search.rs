@@ -331,6 +331,19 @@ enum Found {
 /// depth: the run may have stopped on it before it saw the rest of its level. A pruned state
 /// failing with it ends the path only where no kept state of the same depth does, as a kept
 /// one makes as short a trace
+/// The invariant code of the first of Init's kept states, in Init's order, that fails an
+/// invariant, or None when every one holds them. TLC checks each initial state as Init finds
+/// it and stops on the first that fails, which a search that checks Init's states as a batch,
+/// on a GPU, does not keep: where one fails, the search's failure is this one
+pub fn first_initial_failure<X: Expand>(x: &mut X) -> Result<Option<u32>, X::Error> {
+    let init = x.init()?;
+    let mut seen = FpSet::default();
+    Ok((0..init.len())
+        .filter(|&i| seen.insert(init.fingerprints[i]))
+        .map(|i| init.codes[i])
+        .find(|&c| c != 0))
+}
+
 pub fn reconstruct<X: Expand>(
     x: &mut X,
     target: Target,

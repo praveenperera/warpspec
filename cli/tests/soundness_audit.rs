@@ -37,3 +37,6 @@ mod primed_split;
 
 #[path = "soundness_audit/table_growth_order.rs"]
 mod table_growth_order;
+
+#[path = "soundness_audit/effect_order.rs"]
+mod effect_order;

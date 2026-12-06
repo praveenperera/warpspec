@@ -1151,6 +1151,25 @@ pub fn stage(
     for n in std::mem::take(&mut ran.notes) {
         note_to(report, opts, n);
     }
+    // the seed kernel checks Init's states as a batch, so where one fails, TLC's first in
+    // Init's order replaces the batch's lowest code; with no trace kernels to find it, the CPU
+    // runner, which checks them in that order, settles the failure
+    let mut init_unordered = false;
+    if let Some(stop) = ran.stop
+        && model.meta.init_generated > 1
+    {
+        let ordered = Tracer::new(&model)
+            .map_err(|e| format!("{e:#}"))
+            .and_then(|mut t| gpu_trace::init_order(&mut t, &stop));
+        match ordered {
+            Ok(Some(s)) => {
+                ran.stderr = format!("Error: {}", model.meta.stop_message(&s));
+                ran.stop = Some(s);
+            }
+            Ok(None) => {}
+            Err(_) => init_unordered = stop.err & ERR_INVARIANT != 0,
+        }
+    }
     let parsed = parse_runner(ran.success, &ran.stdout, &ran.stderr);
     // the stop names an overflow beside the invariant its level failed, as the CPU runner's
     // does, so the check settles it with a wider layout
@@ -1169,6 +1188,17 @@ pub fn stage(
         Verdict::Error(crate::outcome::EvalError::ActionProperty { .. })
     ) && !opts.no_trace
     {
+        describe(report, opts, &Backend::Cpu);
+        return Ok(Stage::Trace(crate::cuda::Found {
+            gpu: crate::eligibility::Gpu::Metal,
+            level: vec![verdict.clone()],
+            verdict,
+            replay: None,
+            view: model.meta.view,
+            level_overflow: report.level_overflow,
+        }));
+    }
+    if init_unordered {
         describe(report, opts, &Backend::Cpu);
         return Ok(Stage::Trace(crate::cuda::Found {
             gpu: crate::eligibility::Gpu::Metal,

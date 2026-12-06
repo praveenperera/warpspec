@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::fairstep::{At, Desc, Flags, LiveModel, Need, PrunedCodes, Rec, Sweep, Tally, ctl};
 use crate::generated::{
-    Fault, GenSink, LiveCheck, PrunedFail, Spec, check, first_failure, init_pruned_inv, mask_deadlock, summary,
+    Fault, GenSink, LiveCheck, PrunedFail, Spec, check, first_failure, init_kept_failure, init_pruned_inv, mask_deadlock, summary,
 };
 use crate::trace::PrunedChecks;
 use crate::{ERR_ENCODING, Totals};
@@ -533,7 +533,15 @@ pub fn run<P: Spec, D: Dev>(
     // initial states CONSTRAINT prunes too
     let pruned = if init_pruned.is_empty() { 0 } else { init_pruned_inv::<P>() };
     let err = if pruned != 0 { c[ctl::ERR] | crate::fairstep::ERR_INVARIANT } else { c[ctl::ERR] };
-    check::<P>(mask_deadlock(err, deadlock), first_failure(inv_code(c[ctl::INV]), pruned))?;
+    // the device checked Init's states as a batch, so the first to fail in Init's order stands
+    let kept = match inv_code(c[ctl::INV]) {
+        0 => 0,
+        c => match init_kept_failure::<P>() {
+            0 => c,
+            first => first,
+        },
+    };
+    check::<P>(mask_deadlock(err, deadlock), first_failure(kept, pruned))?;
     let (pred_err, atom_err) = match c[ctl::STATE_ERR] {
         ctl::NONE => (0, 0),
         _ => crate::liveness::init_atom_errors::<P>(firsts::<P>(0, checks).state),

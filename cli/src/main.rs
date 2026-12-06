@@ -949,6 +949,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         }),
         replay: args.replay,
         threads: args.threads,
+        view_order: check::ViewOrder::of(args.threads),
         slots: args.slots,
         compact: args.compact,
         frontier: args.frontier,

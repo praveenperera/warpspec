@@ -45,6 +45,19 @@ pub const MIN_PIECE: u64 = 1 << 16;
 /// Fewest misses in a batch: each batch reads the blocks of the file runs its queries hit, so
 /// tiny batches would read a page per query
 const MIN_BATCH: usize = 1 << 16;
+/// Most bytes the floor of a batch, `MIN_BATCH` or a frontier chunk's states, may take: a
+/// wide state's misses fill pages on their own, and 2^16 misses of 512-word states would hold
+/// 256 MiB past the spill budget
+const BATCH_FLOOR_BYTES: u64 = 16 << 20;
+
+/// Misses in a batch of states of `w` words beside frontier chunks of `chunk` states, with
+/// `ram` bytes for the runs and chunks: a quarter of that, and at least the larger of
+/// `MIN_BATCH` and a chunk, but no more of the latter than `BATCH_FLOOR_BYTES` holds
+pub fn batch_len(w: usize, chunk: usize, ram: u64) -> usize {
+    let per_miss = (w as u64).saturating_mul(8).saturating_add(16);
+    let floor = (chunk.max(MIN_BATCH) as u64).min(BATCH_FLOOR_BYTES / per_miss).max(1);
+    floor.max(ram / 4 / per_miss).try_into().unwrap_or(usize::MAX)
+}
 
 /// Positioned reads and writes, which take the offset with each call and so let the tier's
 /// threads share one file without a shared cursor. Unix has them in std; Windows has
@@ -1173,7 +1186,6 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         let w = shape.w;
         let g = eng.geo();
         let chunk = eng.chunk().max(1);
-        let per_miss = (w * 8 + 16) as u64;
         Search {
             w,
             check: shape.check,
@@ -1183,7 +1195,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             store,
             held: 0,
             limit: ((g.nb * g.per as u64) as f64 * FLUSH_LOAD).max(1.0) as u64,
-            batch: chunk.max(MIN_BATCH).max((ram / 4 / per_miss) as usize),
+            batch: batch_len(w, chunk, ram),
             piece: (ram / 4 / 8).max(MIN_PIECE),
             chunk,
             span: chunk,
@@ -1422,16 +1434,20 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             }
         }
 
+        // the kept misses move to the front of `m` in order and leave with its buffers, so a
+        // batch of wide states is held once rather than beside a copy of what it keeps
         let w = self.w;
-        let fresh = keep.iter().filter(|&&k| k).count();
-        let mut out = Misses { words: Vec::with_capacity(fresh * w), fps: Vec::with_capacity(fresh) };
-        for (i, _) in keep.iter().enumerate().filter(|(_, k)| **k) {
-            out.words.extend_from_slice(&m.words[i * w..(i + 1) * w]);
-            out.fps.push(m.fps[i]);
+        let mut kept = 0;
+        for i in (0..n).filter(|&i| keep[i]) {
+            if i != kept {
+                m.words.copy_within(i * w..(i + 1) * w, kept * w);
+                m.fps[kept] = m.fps[i];
+            }
+            kept += 1;
         }
-
-        m.words.clear();
-        m.fps.clear();
+        m.words.truncate(kept * w);
+        m.fps.truncate(kept);
+        let out = std::mem::take(m);
         acc.reached.add(self.eng.check_new(&out.words)?);
         Ok(out)
     }

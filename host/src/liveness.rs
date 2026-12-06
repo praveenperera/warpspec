@@ -33,7 +33,7 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::generated::{
-    Fault, GenSink, PrunedFail, Spec, check, first_failure, init_error, init_pruned_inv,
+    Fault, GenSink, PrunedFail, Spec, check, first_failure, init_error, init_kept_failure, init_pruned_inv,
     summary,
 };
 use crate::trace::{self, Lasso, PropertyKind, render_action, render_initial_property, render_lasso, render_step_failure};
@@ -765,6 +765,14 @@ fn explore<P: Spec>(
             err | ERR_INVARIANT
         } else {
             err
+        };
+        // the states were checked as a batch, so the first to fail in Init's order stands
+        let inv = match inv {
+            0 => 0,
+            c => match init_kept_failure::<P>() {
+                0 => c,
+                first => first,
+            },
         };
         check::<P>(err, first_failure(inv, pruned))?;
     }

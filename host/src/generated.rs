@@ -482,6 +482,30 @@ impl PrunedFail {
 }
 
 /// The lowest invariant code among Init's pruned states, or 0
+/// The invariant code of the first of Init's kept states, in Init's order, that fails an
+/// invariant, or 0. TLC checks each initial state as Init finds it and stops on the first that
+/// fails, so a later one's failure never outranks it, whatever its code: a search that checks
+/// Init's level as a batch, in parallel or on a GPU, stops on this instead of the batch's
+/// lowest code. The states are explored again, so nothing prints a second time
+pub(crate) fn init_kept_failure<P: Spec>() -> u32 {
+    exploring_again::<P, _>(1, |_| {
+        crate::rt::set_thread_level(None);
+        crate::rt::set_level(0);
+        P::init().iter().map(|s| P::invariants_hold(s)).find(|&c| c != 0).unwrap_or(0)
+    })
+}
+
+/// Stops a search that checks Init's level as a batch where TLC stops: on the first of Init's
+/// kept states that fails an invariant (`init_kept_failure`), ranked by code with `pruned`, the
+/// failure of an initial state the CONSTRAINT prunes, whose place among them is not kept
+pub(crate) fn init_in_order<P: Spec>(pruned: u32) -> Result<()> {
+    let kept = init_kept_failure::<P>();
+    if kept == 0 {
+        return Ok(());
+    }
+    check::<P>(ERR_INVARIANT, first_failure(pruned, kept))
+}
+
 pub(crate) fn init_pruned_inv<P: Spec>() -> u32 {
     P::meta().init_pruned
         .iter()
@@ -1718,6 +1742,8 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
         }
         None => {
             let mut tot = Totals::default();
+            // the filter checks Init's states as a batch, so TLC's first failure stops it first
+            init_in_order::<P>(init_pruned_inv::<P>())?;
             let mut seed = LevelSink::<P>::new(&level);
             for s in P::init() {
                 seed.emit(s);
@@ -1790,6 +1816,17 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
     let g = v.g;
     let out = summary::<P>("cpu", &tot, secs, json!({"threads": threads, "level_slots": slots, "alloc_s": alloc_s, "inline": inline, "compact": {"buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes(), "bytes_per_state": g.bytes() as f64 / tot.distinct.max(1) as f64, "load": tot.distinct as f64 / (g.nb * g.per as u64) as f64}}));
     Ok(checkpoint::reported(ck, out, paused))
+}
+
+/// The safety search a `gen-cpu-bfs` run makes, settled before the runtime starts so that a
+/// refused one prints nothing
+enum SafetyPlan {
+    /// `--compact` with `--spill`: the compact set of `.0` buckets beside the spill tier
+    Spill(u64, crate::spill::Config),
+    /// `--compact` alone: the compact set of `.0` buckets
+    Compact(u64),
+    /// The plain search, its table sized so
+    Plain(Sizing),
 }
 
 /// How the plain CPU search (no `--compact`) sizes its fingerprint table
@@ -1899,17 +1936,23 @@ pub(crate) enum NoRoom {
     /// An auto-sized table keeps the state waiting, not yet known to be new, for after the
     /// table grows, giving up after `AUTO_PROBES` probes so a nearly full table stays cheap
     Wait,
-    /// An auto-sized table of a model that writes registers probes the whole table, so a state
-    /// that finds no room is new: its invariants are checked at once, in Next's order, before a
-    /// later successor's TLCSet can change what they read, and it is owed its insert for after
-    /// the table grows
+    /// An auto-sized table of a model with runtime operators on one worker probes the whole
+    /// table, so a state that finds no room is new: its invariants are checked at once, in
+    /// Next's order, so what they print or read follows TLC's order, before a later
+    /// successor's TLCSet can change what they read or a failure stops the search, and it is
+    /// owed its insert for after the table grows. The owed states are each worker's own, so
+    /// only one worker may owe them
     Owe,
 }
 
 impl NoRoom {
-    /// The rule for the model `P` in a table that is auto-sized when `auto`
-    pub(crate) fn of<P: Spec>(auto: bool) -> Self {
-        match (auto, writes_registers::<P>()) {
+    /// The rule for the model `P` in a table that is auto-sized when `auto`, searched on
+    /// `threads` workers: a model that writes registers always runs on one (`rt_begin`), and
+    /// one that only prints keeps TLC's order of its prints on one worker, where several
+    /// workers keep no order of TLC's
+    pub(crate) fn of<P: Spec>(auto: bool, threads: usize) -> Self {
+        let ordered = writes_registers::<P>() || (P::meta().runtime.is_some() && threads == 1);
+        match (auto, ordered) {
             (false, _) => NoRoom::Stop,
             (true, false) => NoRoom::Wait,
             (true, true) => NoRoom::Owe,
@@ -2532,9 +2575,21 @@ impl WithModel for CpuBfs<'_> {
             return traced::<P>(crate::explore::run::<P>(args, threads, diag, &live), t, trace::PrunedChecks::Checked, threads);
         }
 
-        let threads = rt_begin::<P>(threads, ck.recover.is_some())?;
+        // the compact set checks a level's invariants once its expansion ends, so they would
+        // read registers its later states wrote or print out of TLC's order, where TLC checks
+        // each successor as found. Refused before the runtime replays what Init printed, so a
+        // refused run prints nothing
+        if compact.is_some() {
+            if writes_registers::<P>() {
+                bail!("{WRITES_REGISTERS}, which --compact and --spill check out of TLC's order; run without them");
+            }
+            if P::meta().runtime.is_some() {
+                bail!("{RUNTIME_OPERATORS}, which --compact and --spill do not run in TLC's order; run without them");
+            }
+        }
         let mut props = Props::Off;
-        if !args.skip_liveness && P::meta().live.on {
+        let live_on = !args.skip_liveness && P::meta().live.on;
+        if live_on {
             view_liveness_ok::<P>()?;
 
             // PROPERTIES of initial-state and [][A]_v conjuncts alone need no state graph, so
@@ -2566,35 +2621,29 @@ impl WithModel for CpuBfs<'_> {
             if spill.spill.is_some() && args.liveness_engine == crate::fair::LiveEngine::Coloring {
                 bail!("the coloring liveness pass keeps its graph in memory; --spill without --compact spills the tarjan pass's (--liveness-engine tarjan)");
             }
-
-            if props == Props::Off
-                && let Some(run) = cpu_live::<P>(args, threads, slots.unwrap_or(LEVEL_SLOTS), &live)
-            {
-                return traced::<P>(run, t, trace::PrunedChecks::Checked, threads);
-            }
+        }
+        // every refusal comes before the runtime replays what Init printed, so a refused run
+        // prints nothing
+        let to_live = live_on && props == Props::Off && P::LIVE;
+        let plan = match (compact, spill.config()?) {
+            (Some(nb), Some(cfg)) => SafetyPlan::Spill(nb, cfg),
+            (Some(nb), None) => SafetyPlan::Compact(nb),
+            (None, Some(_)) if !to_live => bail!("--spill without --compact spills the liveness pass's state graph, and this run has no liveness pass; --spill keeps the hot tier of the safety search's visited set in the compact set, so it needs --compact"),
+            (None, _) => SafetyPlan::Plain(match slots {
+                Some(s) => Sizing::Fixed(s),
+                None => Sizing::Auto(auto.config()?),
+            }),
+        };
+        let threads = rt_begin::<P>(threads, ck.recover.is_some())?;
+        if to_live && let Some(run) = cpu_live::<P>(args, threads, slots.unwrap_or(LEVEL_SLOTS), &live) {
+            return traced::<P>(run, t, trace::PrunedChecks::Checked, threads);
         }
 
         let level = slots.unwrap_or(LEVEL_SLOTS);
-        // the compact set checks a level's invariants once its expansion ends, so they would
-        // read registers its later states wrote or print out of TLC's order, where TLC checks
-        // each successor as found
-        if compact.is_some() {
-            if writes_registers::<P>() {
-                bail!("{WRITES_REGISTERS}, which --compact and --spill check out of TLC's order; run without them");
-            }
-            if P::meta().runtime.is_some() {
-                bail!("{RUNTIME_OPERATORS}, which --compact and --spill do not run in TLC's order; run without them");
-            }
-        }
-        match (compact, spill.config()?) {
-            (Some(nb), Some(cfg)) => traced::<P>(crate::spill::cpu::run::<P>(args.inline, threads, level, nb, &cfg, ck, args.deadlock::<P>()), t, trace::PrunedChecks::Checked, threads),
-            (Some(nb), None) => traced::<P>(cpu_compact_of::<P>(args.inline, threads, level, nb, ck, args.deadlock::<P>()), t, trace::PrunedChecks::Checked, threads),
-            (None, Some(_)) => bail!("--spill without --compact spills the liveness pass's state graph, and this run has no liveness pass; --spill keeps the hot tier of the safety search's visited set in the compact set, so it needs --compact"),
-            (None, None) => {
-                let sizing = match slots {
-                    Some(s) => Sizing::Fixed(s),
-                    None => Sizing::Auto(auto.config()?),
-                };
+        match plan {
+            SafetyPlan::Spill(nb, cfg) => traced::<P>(crate::spill::cpu::run::<P>(args.inline, threads, level, nb, &cfg, ck, args.deadlock::<P>()), t, trace::PrunedChecks::Checked, threads),
+            SafetyPlan::Compact(nb) => traced::<P>(cpu_compact_of::<P>(args.inline, threads, level, nb, ck, args.deadlock::<P>()), t, trace::PrunedChecks::Checked, threads),
+            SafetyPlan::Plain(sizing) => {
                 let run = match cpu_bfs_of::<P>(args.inline, threads, &sizing, ck, args.deadlock::<P>(), props) {
                     Err(e) if e.is::<ToLiveness>() => cpu_live::<P>(args, threads, level, &live).ok_or_else(|| eyre!("the model's build has no liveness pass to report its PROPERTY"))?,
                     run => run,
@@ -2778,7 +2827,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         Sizing::Fixed(_) => None,
         Sizing::Auto(a) => Some(a),
     };
-    let room = NoRoom::of::<P>(auto.is_some());
+    let room = NoRoom::of::<P>(auto.is_some(), threads);
     let st_bytes = std::mem::size_of::<P::St>() as u64;
     let mut ck = Session::open::<P>(ck, Mode::Plain, deadlock)?;
     let slots = match (sizing, ck.as_ref().and_then(Session::resuming)) {
@@ -2894,6 +2943,8 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         }
         let mut from = 0;
         let mut cursor = (0usize, 0usize);
+        // whether an initial state failed, which ends Init's level there, as in TLC
+        let mut init_failed = false;
         loop {
             let done = if single { cursor.0 == cur.len() } else { from == chunks.len() };
             // a finished level with a stopping error checks any waiting states before breaking
@@ -2987,8 +3038,16 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                         let mut sink = CpuSink::<P>::shared(&table, room, false);
                         for s in std::mem::take(&mut part.pending) {
                             sink.admit(&s);
+                            // the waiting initial states are checked in Init's order too
+                            if seed && sink.err & SPEC_ERRORS != 0 {
+                                init_failed = true;
+                                break;
+                            }
                         }
                         part.take(sink);
+                        if init_failed {
+                            break;
+                        }
                         continue;
                     }
                     Room::Fill(t) => trip = t,
@@ -3031,6 +3090,13 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                             stop_now = true;
                             break;
                         }
+                        // TLC checks each initial state as Init finds it and stops on the
+                        // first that fails, so no later one's failure may outrank it
+                        if seed && sink.err & SPEC_ERRORS != 0 {
+                            init_failed = true;
+                            stop_now = true;
+                            break;
+                        }
                         if !stops && sink.err == 0 && (sink.waiting() || sink.table.must_spill::<P>(sink.added, sink.pending.len(), sink.waiting(), &mut sink.probes, sink.room)) {
                             stop_now = true;
                             break;
@@ -3048,6 +3114,9 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                 let grow_err = sink.table.take_err();
                 part.take(sink);
                 grow_err?;
+                if init_failed {
+                    break;
+                }
             } else {
                 let level = Level { segs: &cur, chunks: &chunks };
                 let defer = !part.pending.is_empty();
@@ -3165,15 +3234,24 @@ pub mod gpu {
     pub(crate) const PRUNED_CHECKS: bool = matches!(trace::PrunedChecks::GPU, trace::PrunedChecks::Checked);
 
     /// `check` over a launch's stats, with Init's pruned failures folded in: no kernel sees
-    /// a pruned initial state, since the generated model decides those when it is generated
-    fn check_stats<P: Spec>(st: &[u64], deadlock: bool) -> Result<()> {
+    /// a pruned initial state, since the generated model decides those when it is generated.
+    /// The seed kernel checks Init's states in parallel, so after it (`seed`) the first of them
+    /// to fail in Init's order stands, as in TLC, rather than the lowest code
+    fn check_stats<P: Spec>(st: &[u64], deadlock: bool, seed: bool) -> Result<()> {
         let pruned = if PRUNED_CHECKS {
             init_pruned_inv::<P>()
         } else {
             0
         };
+        let kept = match inv_code(st[4]) {
+            c @ 1.. if seed => match init_kept_failure::<P>() {
+                0 => c,
+                first => first,
+            },
+            c => c,
+        };
         let err = mask_deadlock(st[3], deadlock) | if pruned != 0 { ERR_INVARIANT } else { 0 };
-        check::<P>(err, first_failure(inv_code(st[4]), pruned))
+        check::<P>(err, first_failure(kept, pruned))
     }
 
     pub(crate) fn cfg(threads: u64) -> LaunchConfig {
@@ -3273,7 +3351,7 @@ pub mod gpu {
             let t_level = Instant::now();
             let n_cand = stream.clone_dtoh(&cand_len)?[0];
             let st = stream.clone_dtoh(&stats)?;
-            check_stats::<P>(&st, deadlock)?;
+            check_stats::<P>(&st, deadlock, tot.depth == 0)?;
             if tot.depth == 0 {
                 init_error::<P>()?;
             }
@@ -3384,7 +3462,7 @@ pub mod gpu {
         loop {
             let n_cur = stream.clone_dtoh(&next_len)?[0];
             let st = stream.clone_dtoh(&stats)?;
-            check_stats::<P>(&st, deadlock)?;
+            check_stats::<P>(&st, deadlock, tot.depth == 0)?;
             if tot.depth == 0 {
                 init_error::<P>()?;
             }

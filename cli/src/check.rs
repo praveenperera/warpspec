@@ -40,6 +40,29 @@ impl Threads {
     }
 }
 
+/// The exploration order a check's verdict must follow under the cfg's VIEW, which keeps the
+/// first state found with each view: which state stands for a view, and so the verdict and
+/// counts, follows the order states are expanded and their successors generated
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewOrder {
+    /// TLC's with one worker, under the cfg's VIEW: states expanded in queue order and each
+    /// one's successors in Next's order, which only the CPU search on one thread keeps, as the
+    /// GPU searches expand a level's states in parallel
+    Queue,
+    /// Any order TLC's several workers could take, or no VIEW to make the order matter
+    Free,
+}
+
+impl ViewOrder {
+    /// The order `--threads` or `-workers` asks for with `threads`: one worker's, or several's
+    pub fn of(threads: Threads) -> Self {
+        match threads {
+            Threads::Fixed(n) if n.get() == 1 => Self::Queue,
+            _ => Self::Free,
+        }
+    }
+}
+
 pub fn parse_threads(s: &str) -> Result<Threads, String> {
     if s == "auto" {
         return Ok(Threads::Auto);
@@ -136,6 +159,9 @@ pub struct CheckOptions {
     /// `--replay N`: walk behavior N of the simulation alone, on the CPU
     pub replay: Option<u64>,
     pub threads: Threads,
+    /// The order the verdict follows under the cfg's VIEW: `Queue` from a one-worker request,
+    /// which `run` keeps only when the cfg has a VIEW, and then searches on one CPU thread
+    pub view_order: ViewOrder,
     pub slots: Option<u64>,
     pub compact: Option<u64>,
     /// GPU frontier buffer capacity in states; the runner's default when `None`
@@ -291,6 +317,16 @@ pub fn run(mut opts: CheckOptions) -> Report {
     let postconditions = cfg
         .as_deref()
         .is_some_and(|c| !crate::postcondition::configured(c).is_empty());
+    // one worker's order matters only under a VIEW, where it searches on one CPU thread; the
+    // generator reports a cfg that does not parse
+    let view = cfg
+        .as_deref()
+        .and_then(|c| warpspec_syntax::cfg::parse_file(c).ok())
+        .is_some_and(|c| c.view.is_some());
+    match (opts.view_order, view) {
+        (ViewOrder::Queue, true) => opts.threads = Threads::Fixed(NonZeroUsize::MIN),
+        _ => opts.view_order = ViewOrder::Free,
+    }
     let hide_trace = opts.no_trace;
     if opts.no_trace
         && (opts.generator.ints == Ints::Tlc || (postconditions && !opts.continue_search))
@@ -1543,7 +1579,8 @@ fn diagnostics_conflict(opts: &CheckOptions) -> Result<(), Stop> {
 }
 
 /// The backend `opts` may run on: `--continue`, `--dump-dot` and `--coverage` search on the
-/// CPU alone, as the GPU searches neither continue past a failure nor label transitions
+/// CPU alone, as the GPU searches neither continue past a failure nor label transitions, and
+/// so does one worker under the cfg's VIEW (`ViewOrder::Queue`), whose order they do not keep
 fn backend_choice(opts: &CheckOptions, report: &mut Draft) -> Result<BackendChoice, Stop> {
     let usage = |m: &str, hint: &str| Err(Stop::new(StopKind::Usage, m).with_hint(hint));
     if opts.diagnostics.any() {
@@ -1562,6 +1599,19 @@ fn backend_choice(opts: &CheckOptions, report: &mut Draft) -> Result<BackendChoi
                 "--spill without --compact spills the liveness pass's state graph, which the CPU pass keeps",
                 "drop --gpu, or add --compact to spill the GPU search's visited set",
             );
+        }
+        return Ok(BackendChoice::Cpu);
+    }
+    if opts.view_order == ViewOrder::Queue {
+        let why = "one worker under the cfg's VIEW keeps the first state of each view in TLC's queue order, which the GPU searches, expanding a level's states in parallel, do not";
+        if opts.backend == BackendChoice::Gpu {
+            return usage(
+                &format!("--gpu with --threads 1 is not supported: {why}"),
+                "drop --gpu to check in one worker's order on the CPU, or drop --threads 1 to accept any order TLC's several workers could take",
+            );
+        }
+        if opts.backend == BackendChoice::Auto {
+            note_to(report, opts, format!("checking on one CPU thread: {why}"));
         }
         return Ok(BackendChoice::Cpu);
     }

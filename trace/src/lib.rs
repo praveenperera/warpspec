@@ -24,8 +24,8 @@ pub use lasso::{Lasso, render_action, render_lasso};
 pub use layout::Layout;
 pub use render::{FAULT_ASSERT, FAULT_EVAL, Failure, InvKind, Rendered, render};
 pub use search::{
-    DEFAULT_LIMIT, End, Expand, Expansion, Path, PrunedEnd, PrunedKid, States, Target, label,
-    pruned_init, reconstruct,
+    DEFAULT_LIMIT, End, Expand, Expansion, Path, PrunedEnd, PrunedKid, States, Target,
+    first_initial_failure, label, pruned_init, reconstruct,
 };
 pub use value::Val;
 

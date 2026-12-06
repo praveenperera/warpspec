@@ -98,7 +98,9 @@ impl Found {
     /// The check's verdict once the CPU runner, rerun for the trace, reported `cpu`, with the
     /// notes that say where the verdict and its trace came from. Both searches are exact, so
     /// the CPU stops on the GPU's failure or, when the GPU's last level failed more than one
-    /// way, on whichever of them TLC's order meets first; anything else is a disagreement.
+    /// way, on whichever of them TLC's order meets first, and when it fails on an initial
+    /// state, on the first of Init's states to fail in Init's order, which a GPU's batch over
+    /// them does not keep; anything else is a disagreement.
     /// Under a VIEW the two may keep different states for one view, as two runs of TLC with
     /// several workers may, so there the GPU's failure stands without the CPU's trace
     pub fn settle(self, cpu: &RunnerOutcome) -> Result<Settled, Stop> {
@@ -133,6 +135,15 @@ impl Found {
                 cpu.verdict.clone().with_stats_of(&self.verdict),
                 format!(
                     "the {gpu} search's last level failed more than one way; the CPU runner, in TLC's order, met this failure first"
+                ),
+            )
+        } else if failed_initially(cpu) {
+            // the GPU checks Init's states as a batch and reports its lowest failure, where
+            // TLC, as the CPU runner, checks each as Init finds it and stops on the first
+            (
+                cpu.verdict.clone().with_stats_of(&self.verdict),
+                format!(
+                    "the {gpu} {run} checked Init's states as a batch; the CPU runner, which checks them in TLC's order, met this failure first"
                 ),
             )
         } else if self.view {
@@ -176,6 +187,17 @@ impl Found {
             traced: true,
         })
     }
+}
+
+/// Whether the CPU runner's run `cpu` failed on an initial state: an invariant's evaluation
+/// error there, or a counterexample of that one state
+fn failed_initially(cpu: &RunnerOutcome) -> bool {
+    matches!(cpu.verdict, Verdict::Error(EvalError::InitInvariant(_)))
+        || matches!(&cpu.verdict, Verdict::Violated { .. } | Verdict::Error(EvalError::Invariant(_)) if cpu
+            .trace
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|t| t.len() == 1))
 }
 
 /// Whether the CPU runner's verdict `cpu` is the failure `gpu` the search reported: the same,
@@ -667,7 +689,7 @@ fn search(
         return to_cpu(opts, report, vec![b]).map(Ok);
     }
     crate::progress::search_starts(report);
-    let ran = match warpspec_cuda::search::run(kernels, &search_opts) {
+    let mut ran = match warpspec_cuda::search::run(kernels, &search_opts) {
         Ok(s) => match live {
             Some(lk) => match cuda_live::run(&model.meta, lk, tc, &search_opts, s)? {
                 cuda_live::Live::Ran(r) => r,
@@ -701,6 +723,25 @@ fn search(
             stop: None,
         },
     };
+    // the seed kernel checks Init's states as a batch, so where one fails, TLC's first in
+    // Init's order replaces the batch's lowest code; with no trace kernels to find it, the CPU
+    // runner, which checks them in that order, settles the failure
+    let mut init_unordered = false;
+    if let Some(stop) = ran.stop
+        && model.meta.init_generated > 1
+    {
+        let ordered = Tracer::open(kernels, opts.device())
+            .map_err(|e| format!("{e:#}"))
+            .and_then(|mut t| gpu_trace::init_order(&mut t, &stop));
+        match ordered {
+            Ok(Some(s)) => {
+                ran.stderr = format!("Error: {}", model.meta.stop_message(&s));
+                ran.stop = Some(s);
+            }
+            Ok(None) => {}
+            Err(_) => init_unordered = stop.err & warpspec_lir::meta::ERR_INVARIANT != 0,
+        }
+    }
     report.timings.run_s = ran.seconds;
     let parsed = parse_runner(ran.success, &ran.stdout, &ran.stderr);
     if let Some(stats) = parsed.verdict.stats() {
@@ -728,7 +769,7 @@ fn search(
         parsed.verdict,
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { .. }))
     );
-    if !violation || !opts.traces(overflow) {
+    if !violation || !(opts.traces(overflow) || init_unordered) {
         report.level_overflow = level_overflow;
         return Ok(Ok(Stage::Done(parsed.verdict)));
     }
@@ -750,7 +791,7 @@ fn search(
         .stop
         .as_ref()
         .and_then(|stop| gpu_trace::failure(&model.meta, &verdict, stop));
-    let Some(failure) = failure else {
+    let Some(failure) = failure.filter(|_| !init_unordered) else {
         return Ok(Ok(to_cpu_trace(verdict)));
     };
     // --tlc-ints tells TLC's integer overflow from the trace of a successor that overflowed,

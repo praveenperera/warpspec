@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use crate::backend::BackendChoice;
-use crate::check::{self, CheckOptions, Threads};
+use crate::check::{self, CheckOptions, Threads, ViewOrder};
 use crate::cpu_backend::{self, CpuBackendChoice};
 use crate::generator::{GenFlags, Ints};
 use crate::java::ModulePath;
@@ -64,7 +64,7 @@ invariants do not set the exit code, as TLC's, so a search that found nothing el
 Options:
   -config FILE        the cfg [default: SPEC.cfg]
   -deadlock           do not check for deadlock
-  -workers N|auto     CPU worker threads [default: auto, where TLC's is 1]
+  -workers N|auto     CPU worker threads [default: auto, where TLC's is 1; 1 under a VIEW]
   -continue           keep checking past violations
   -dfid N             depth-first iterative deepening to behaviors of at most N states
   -simulate [num=N]   walk N random behaviors [default: 10000, where TLC's is unbounded]
@@ -212,7 +212,9 @@ pub struct Invocation {
     pub config: Option<PathBuf>,
     /// `-deadlock`: do not check for deadlock
     pub no_deadlock: bool,
-    pub workers: Threads,
+    /// `-workers`; absent, TLC runs one worker, and warpspec one per core where the order
+    /// cannot change the verdict, as it can under the cfg's VIEW (`ViewOrder`)
+    pub workers: Option<Threads>,
     pub continue_search: bool,
     pub dfid: Option<NonZeroU32>,
     pub simulate: Option<runner::Simulate>,
@@ -300,7 +302,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         spec: PathBuf::new(),
         config: None,
         no_deadlock: false,
-        workers: Threads::Auto,
+        workers: None,
         continue_search: false,
         dfid: None,
         simulate: None,
@@ -339,7 +341,8 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             "-deadlock" => inv.no_deadlock = true,
             "-workers" => {
                 let v = value("-workers")?;
-                inv.workers = check::parse_threads(&v).map_err(|why| bad("-workers", &v, why))?;
+                inv.workers =
+                    Some(check::parse_threads(&v).map_err(|why| bad("-workers", &v, why))?);
             }
             "-continue" => inv.continue_search = true,
             "-dfid" => {
@@ -677,7 +680,9 @@ impl Invocation {
             cpu_backend,
             simulate: self.simulate,
             replay: None,
-            threads: self.workers,
+            threads: self.workers.unwrap_or(Threads::Auto),
+            // TLC's default is one worker, whose order decides the state kept for each view
+            view_order: self.workers.map_or(ViewOrder::Queue, ViewOrder::of),
             slots: None,
             compact: None,
             frontier: None,
@@ -2063,7 +2068,10 @@ mod tests {
         assert_eq!(inv.spec, PathBuf::from("Spec.tla"));
         assert_eq!(inv.config, Some(PathBuf::from("M.cfg")));
         assert!(inv.no_deadlock && inv.continue_search && inv.tool && inv.no_warning);
-        assert_eq!(inv.workers, Threads::Fixed(NonZeroUsize::new(4).unwrap()));
+        assert_eq!(
+            inv.workers,
+            Some(Threads::Fixed(NonZeroUsize::new(4).unwrap()))
+        );
         let ignored: Vec<&str> = inv.ignored.iter().map(|(f, _)| f.as_str()).collect();
         assert_eq!(ignored, ["-cleanup", "-fpmem"]);
         assert!(!inv.coverage && inv.dump.is_none());

@@ -696,6 +696,40 @@ fn tlc_and_check_exit_as_tlc_does() {
     });
 }
 
+/// Under the cfg's VIEW, `warpspec tlc` checks in one worker's queue order, as TLC's default of
+/// one worker does, whether `-workers 1` is given or not: TLC 2026.11.28 passes
+/// ViewSharedFrontier with 4 states generated and 3 distinct, reports ViewFrontierFail's Inv
+/// violated (exit 12), and stops on the error evaluating A on ViewInitRank's x = 0 (exit 75)
+#[test]
+fn a_view_checks_in_one_workers_order() {
+    let cases = [
+        (
+            "ViewSharedFrontier",
+            0,
+            "4 states generated, 3 distinct states found",
+        ),
+        ("ViewFrontierFail", 12, "Error: Invariant Inv is violated."),
+        (
+            "ViewInitRank",
+            75,
+            "Evaluating invariant A failed on an initial state",
+        ),
+    ];
+    for (name, exit, line) in cases {
+        let spec = format!("cli/tests/specs/{name}");
+        for workers in [&[][..], &["-workers", "1"]] {
+            let out = tlc(&[workers, &[spec.as_str()]].concat());
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(exit), "{name} {workers:?}:\n{text}");
+            assert!(text.contains(line), "{name} {workers:?}:\n{text}");
+            assert!(
+                text.contains("with 1 worker on the CPU"),
+                "{name} {workers:?}:\n{text}"
+            );
+        }
+    }
+}
+
 /// TLC's jar, when it is at hand
 fn tlc_jar() -> Option<PathBuf> {
     let jar = std::env::var_os("TLA2TOOLS_JAR")

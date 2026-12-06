@@ -103,6 +103,62 @@ fn spill_to_files_keeps_tlc_counts() {
     );
 }
 
+/// A frontier of wide states spills in chunks and batches a byte budget sizes, not a count of
+/// states: WideFan's one state has 20,000 successors of 3 KiB each, which chunks of an
+/// eighth of the 2^27-slot level table and batches of at least 65,536 misses held in host
+/// memory whole, about 400 MiB at its peak where the plain search needs 200 MiB
+#[test]
+fn a_wide_frontier_spills_within_a_byte_budget() {
+    let dir = target().join("spill-wide");
+    std::fs::create_dir_all(&dir).expect("spill dir");
+    let check = |extra: &[&str]| {
+        let base = [
+            "check",
+            "cli/tests/specs/WideFan.tla",
+            "cli/tests/specs/WideFan.cfg",
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--threads",
+            "1",
+            "--json",
+        ];
+        let out = run(&[&base[..], extra].concat());
+        let v = json(&out);
+        // TLC 2026.11.28: 20,001 states generated, 20,001 distinct, depth 2
+        assert_eq!(out.status.code(), Some(0), "{extra:?}: {v}");
+        assert_eq!(counts(&v), (20_001, 20_001, 2), "{extra:?}: {v}");
+        v
+    };
+    let plain = check(&[]);
+    let spilled = check(&[
+        "--compact",
+        "65536",
+        "--spill",
+        dir.to_str().expect("utf-8"),
+        "--spill-ram",
+        "64K",
+    ]);
+    let r = &spilled["runner"];
+    let spill = &r["extra"]["spill"];
+    let state = r["state_bytes"].as_u64().expect("state bytes");
+    assert!(state >= 3 << 10, "{spilled}");
+    for k in ["chunk", "batch"] {
+        let n = spill[k].as_u64().expect(k);
+        assert!(n * state <= 16 << 20, "a {k} of {n} states: {spilled}");
+    }
+    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+    // peak RSS comes from /proc, so other systems report none
+    if cfg!(target_os = "linux") {
+        let peak = |v: &Value| v["runner"]["extra"]["peak_rss"].as_u64().expect("peak RSS");
+        let (plain, spilled) = (peak(&plain), peak(&spilled));
+        assert!(
+            spilled < plain + (160 << 20),
+            "spilled peak RSS {spilled} beside the plain search's {plain}"
+        );
+    }
+}
+
 /// What a `gen-cpu-bfs` of `spec`'s runner, built by `warpspec check --build-only`, gives
 /// with `args`
 fn runner_bfs_output(spec: &str, args: &[&str]) -> Output {
@@ -1888,11 +1944,10 @@ fn view_backends() -> Vec<(&'static str, Vec<&'static str>)> {
 
 /// Every successor of x = 0 shares one view and all but x = 1 violate Inv
 /// (cli/tests/specs/ViewShared.tla): TLC with one worker keeps x = 1 and passes with 2
-/// distinct states of 17 generated, as the CPU does in Next's order. The GPU's racing
-/// inserts may keep another, which fails Inv in a real behavior: that violation is kept,
-/// whether or not the trace search, in Next's order, reaches it, and is never an error
+/// distinct states of 17 generated. Every backend does the same, the GPU too: one parent's
+/// successors come from one call in Next's order, so the first, x = 1, takes the view
 #[test]
-fn a_view_shared_by_a_violating_state_passes_as_tlc_or_keeps_the_violation() {
+fn a_view_shared_by_a_violating_state_passes_as_tlc() {
     let tla = "cli/tests/specs/ViewShared.tla";
     let cfg = "cli/tests/specs/ViewShared.cfg";
     for (backend, flags) in view_backends() {
@@ -1900,27 +1955,8 @@ fn a_view_shared_by_a_violating_state_passes_as_tlc_or_keeps_the_violation() {
         for _ in 0..runs {
             let out = run(&[&["check", tla, cfg, "--json"][..], &flags].concat());
             let v = json(&out);
-            match out.status.code() {
-                Some(0) => assert_eq!(counts(&v), (2, 17, 2), "{backend}: {v}"),
-                Some(12) if backend == "metal" => {
-                    assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
-                    match v["trace"].as_array() {
-                        Some(t) => {
-                            let x = t.last().expect("a step")["vars"]["x"].as_u64();
-                            assert!(x.is_some_and(|x| x > 1), "{backend}: {v}");
-                        }
-                        None => assert!(
-                            v["notes"].as_array().expect("notes").iter().any(|n| n
-                                .as_str()
-                                .is_some_and(
-                                    |n| n.contains("kept another state for one of the cfg's views")
-                                )),
-                            "{backend}: {v}"
-                        ),
-                    }
-                }
-                code => panic!("{backend}: exit {code:?}: {v}"),
-            }
+            assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+            assert_eq!(counts(&v), (2, 17, 2), "{backend}: {v}");
         }
     }
 }
@@ -1967,6 +2003,103 @@ fn two_frontier_states_with_a_shared_view_pass_as_tlc_or_keep_the_violation() {
             }
         }
     }
+}
+
+/// ViewSharedFrontier with Inv turned around (cli/tests/specs/ViewFrontierFail.tla): TLC with
+/// one worker keeps (1, 1), x = 1's successor, for the shared view and reports it violating
+/// Inv (exit 12). The GPU's racing parents may let (2, 1) win the view and pass instead, as
+/// TLC with several workers may, which is why one worker's order is the CPU's
+#[test]
+fn two_frontier_states_with_a_shared_view_fail_as_tlc() {
+    let tla = "cli/tests/specs/ViewFrontierFail.tla";
+    let cfg = "cli/tests/specs/ViewFrontierFail.cfg";
+    for (backend, flags) in view_backends() {
+        let runs = if backend == "metal" { 8 } else { 1 };
+        for _ in 0..runs {
+            let out = run(&[&["check", tla, cfg, "--json"][..], &flags].concat());
+            let v = json(&out);
+            match out.status.code() {
+                Some(12) => {
+                    assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+                    let steps: Vec<_> = v["trace"]
+                        .as_array()
+                        .expect("a trace")
+                        .iter()
+                        .map(|s| (s["vars"]["x"].as_u64(), s["vars"]["y"].as_u64()))
+                        .collect();
+                    assert_eq!(
+                        steps,
+                        [(Some(1), Some(0)), (Some(1), Some(1))],
+                        "{backend}: {v}"
+                    );
+                }
+                Some(0) if backend == "metal" => {
+                    assert_eq!(counts(&v), (3, 4, 2), "{backend}: {v}")
+                }
+                code => panic!("{backend}: exit {code:?}: {v}"),
+            }
+        }
+    }
+}
+
+/// One worker under the cfg's VIEW is TLC's queue order, which the GPU searches do not keep:
+/// `--threads 1` without a backend checks on one CPU thread and says so, to TLC's verdicts on
+/// ViewSharedFrontier (pass, 3 of 4) and ViewFrontierFail (exit 12), and `--gpu --threads 1`
+/// is refused rather than checked in another order
+#[test]
+fn one_worker_under_a_view_checks_on_the_cpu() {
+    let cases = [
+        ("ViewSharedFrontier", Some(0)),
+        ("ViewFrontierFail", Some(12)),
+    ];
+    for (name, exit) in cases {
+        let tla = format!("cli/tests/specs/{name}.tla");
+        let cfg = format!("cli/tests/specs/{name}.cfg");
+        let out = run(&["check", &tla, &cfg, "--threads", "1", "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), exit, "{name}: {v}");
+        assert_eq!(v["backend"], "cpu", "{name}: {v}");
+        assert_eq!(v["threads"], 1, "{name}: {v}");
+        if exit == Some(0) {
+            assert_eq!(counts(&v), (3, 4, 2), "{name}: {v}");
+        }
+        assert!(
+            v["notes"].as_array().expect("notes").iter().any(|n| n
+                .as_str()
+                .is_some_and(|n| n.starts_with("checking on one CPU thread"))),
+            "{name}: {v}"
+        );
+
+        let out = run(&["check", &tla, &cfg, "--gpu", "--threads", "1", "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{name} --gpu: {v}");
+        assert_eq!(v["error"]["kind"], "usage", "{name} --gpu: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("--gpu with --threads 1 is not supported")),
+            "{name} --gpu: {v}"
+        );
+    }
+
+    // without a VIEW one worker's order picks no state over another, so nothing is said
+    let out = run(&[
+        "check",
+        "cli/tests/specs/Jugs.tla",
+        "cli/tests/specs/Jugs.cfg",
+        "--threads",
+        "1",
+        "--cpu",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(v["threads"], 1, "{v}");
+    assert!(
+        !v["notes"]
+            .to_string()
+            .contains("checking on one CPU thread"),
+        "{v}"
+    );
 }
 
 /// The cfg's VIEW checks to TLC's verdict, counts and trace on every backend: TLC's counts

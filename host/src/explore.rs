@@ -553,10 +553,12 @@ fn search<P: Spec>(
 
         level.push(*s);
         let c = P::invariants_hold(s);
+        // TLC checks each initial state as Init finds it and stops on the first that fails
         if c != 0 {
             err |= ERR_INVARIANT;
-            inv = first_failure(inv, c);
+            inv = c;
             dump.stopped = true;
+            break;
         }
     }
 

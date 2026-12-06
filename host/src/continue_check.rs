@@ -392,7 +392,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
         Sizing::Fixed(s) => (*s, None),
         Sizing::Auto(a) => (a.start, Some(a)),
     };
-    let room = NoRoom::of::<P>(auto.is_some());
+    let room = NoRoom::of::<P>(auto.is_some(), threads);
     let st_bytes = std::mem::size_of::<P::St>() as u64;
     let t_alloc = Instant::now();
     let mut table = FpTable::new(slots);

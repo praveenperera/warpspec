@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::{Config, Counts, Engine, Expanded, Faults, Handed, MIN_PIECE, Misses, Store, decode, par_sort, search};
 use crate::checkpoint::{CheckpointArgs, Mode, Session};
 use crate::cset;
-use crate::generated::{Auto, CSet, FpTable, GenSink, LevelSink, Spec, par_over, peak_rss, summary};
+use crate::generated::{Auto, CSet, FpTable, GenSink, LevelSink, Spec, init_in_order, par_over, peak_rss, summary};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE};
 
 /// Probes after which a level-table insert overflows the span; linear probing at half load
@@ -87,17 +87,22 @@ impl<P: Spec> Cpu<P> {
             return Ok((Expanded::Overflow(Faults { err: c.expand.err & (ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT), inv: c.expand.inv }), Vec::new()));
         }
 
-        // the misses' invariants are checked once the runs show which are new, in `check_new`
-        let fresh = par_over(&cands, self.threads, Fresh::default, |f, &(s, fp, slot)| {
-            level.0[slot].store(0, Ordering::Relaxed);
-            if !hot.has(fp) {
-                f.words.extend_from_slice(s.as_ref());
-                f.fps.push(fp);
+        // the misses' invariants are checked once the runs show which are new, in `check_new`.
+        // A chunk of candidates is freed once filtered, so one state's many wide successors
+        // are held about once, not as candidates, filtered copies and misses at the same time
+        for c in cands {
+            let fresh = par_over(&[&c[..]], self.threads, Fresh::default, |f, &(s, fp, slot)| {
+                level.0[slot].store(0, Ordering::Relaxed);
+                if !hot.has(fp) {
+                    f.words.extend_from_slice(s.as_ref());
+                    f.fps.push(fp);
+                }
+            });
+            drop(c);
+            for f in fresh {
+                out.words.extend(f.words);
+                out.fps.extend(f.fps);
             }
-        });
-        for f in fresh {
-            out.words.extend(f.words);
-            out.fps.extend(f.fps);
         }
 
         Ok((Expanded::Done(c), xs))
@@ -188,6 +193,18 @@ impl<P: Spec> Engine for Cpu<P> {
     }
 }
 
+/// Most bytes of packed states a frontier chunk gathers in host memory before it seals into the
+/// store, whose budget holds only sealed chunks: an eighth of the level table's slots of
+/// 512-word states would hold 512 MiB
+const CHUNK_BYTES: u64 = 16 << 20;
+
+/// States a frontier chunk of `P`'s states holds beside a level table of `slots` slots: an
+/// eighth of the slots, and no more than `CHUNK_BYTES` holds
+fn chunk_len<P: Spec>(slots: u64) -> usize {
+    let state = 8 * (P::W as u64).max(1);
+    (slots / 8).min(CHUNK_BYTES / state).max(1) as usize
+}
+
 /// The largest power of two at most `n`, and at least `lo`
 fn floor_pow2(n: u64, lo: u64) -> u64 {
     let n = n.max(lo).max(1);
@@ -203,7 +220,7 @@ pub(crate) fn auto_engine<P: Spec>(inline: bool, threads: usize, a: &Auto) -> Re
     // 8 bytes a slot
     let slots = floor_pow2(a.ram / 16 / 8, 1 << 20).min(1 << 26);
     let nb = floor_pow2(a.ram / 4 / cset::WORDS as u64 / 8, cset::MIN_NB).min(1 << 32);
-    let eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8) as usize, grow: true, _p: PhantomData };
+    let eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: chunk_len::<P>(slots), grow: true, _p: PhantomData };
     Ok((cfg, eng))
 }
 
@@ -224,6 +241,12 @@ pub(crate) fn tier_extra<P: Spec>(eng: &Cpu<P>, spill: Value, extra: &mut Value)
 /// when the search began, and `extra` its summary's extra fields so far
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: Handed<P>, a: &Auto, start: Instant, mut extra: Value, mut ck: Option<Session>) -> Result<Value> {
+    // the plain search checked Init's states before the hand-off in order, and the tier would
+    // check the rest as a batch, so TLC's first failure among them stops it first; `--continue`
+    // hands off through its own engine and keeps every failure
+    if r.seed {
+        init_in_order::<P>(r.acc.expand.inv)?;
+    }
     let (store, ram, runs_s) = runs_of(table, a, threads)?;
     let (_, mut eng) = auto_engine::<P>(inline, threads, a)?;
     if let Some(ck) = &mut ck {
@@ -278,17 +301,17 @@ pub(crate) fn recover<P: Spec>(inline: bool, threads: usize, a: &Auto, mut ck: S
 }
 
 /// `gen-cpu-bfs --compact <nb> --spill`: the hot tier holds `nb` buckets and the level table
-/// `slots` slots, and a frontier chunk `slots / 8` states
+/// `slots` slots, and a frontier chunk `slots / 8` states, fewer for a wide state (`chunk_len`)
 pub(crate) fn run<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, cfg: &Config, ck: &CheckpointArgs, deadlock: bool) -> Result<Value> {
     let mut ck = Session::open::<P>(ck, Mode::Spill, deadlock)?;
     let t_alloc = Instant::now();
-    let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8).max(1) as usize, grow: false, _p: PhantomData };
+    let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: chunk_len::<P>(slots), grow: false, _p: PhantomData };
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
     let (tot, spill, paused) = search::<P, _>(&mut eng, cfg, threads, false, ck.as_mut(), deadlock, true)?;
     let secs = start.elapsed().as_secs_f64();
     let g = eng.hot.g;
-    let out = summary::<P>("cpu", &tot, secs, json!({"threads": threads, "level_slots": slots, "alloc_s": alloc_s, "inline": inline, "compact": {"buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes()}, "spill": spill}));
+    let out = summary::<P>("cpu", &tot, secs, json!({"threads": threads, "level_slots": slots, "alloc_s": alloc_s, "inline": inline, "compact": {"buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes()}, "spill": spill, "peak_rss": peak_rss()}));
     Ok(crate::checkpoint::reported(ck, out, paused))
 }
 

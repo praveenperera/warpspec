@@ -326,7 +326,18 @@ impl ViewMode {
     }
 }
 
+/// The error bit of a failed invariant, whose code `Stop::inv` holds, as every kernel sets it
+pub const ERR_INVARIANT: u64 = 1;
+
 impl Stop {
+    /// The stop of a search that failed the invariant with `code`
+    pub fn invariant(code: u32) -> Self {
+        Self {
+            err: ERR_INVARIANT,
+            inv: code,
+        }
+    }
+
     /// The stop of a search that checked Init's states clean and stops where `INIT_ERROR`
     /// says the VIEW of the next initial state fails
     pub fn init_view() -> Self {
@@ -469,7 +480,7 @@ impl ModelMeta {
             .inv_failure(stop.inv)
             .map_or_else(|| "invariant violated".to_string(), |f| f.to_string());
         let names: [(u64, &str); 7] = [
-            (1, &inv),
+            (ERR_INVARIANT, &inv),
             (2, "frontier full"),
             (4, "encoding overflow"),
             (8, "table full"),
