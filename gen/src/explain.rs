@@ -182,6 +182,8 @@ fn next_error<'a>(
         // every error ends its branch rather than the staging, and quantifiers are
         // enumerated over their constant domains
         witness: true,
+        // a search for the error Next raises does none of Next's prints or register writes
+        effects_barred: true,
         no_family: true,
         ..Default::default()
     };

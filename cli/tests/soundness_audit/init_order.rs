@@ -2145,3 +2145,76 @@ fn init_and_replays_follow_tlcs_order() {
         }
     }
 }
+
+/// TLC adds an initial state to each PROPERTY's liveness graph through its tableau's initial
+/// nodes alone (`MaskForm`): on `x = 0` First's initial node skips Q once P is false, and
+/// Second's initial node evaluates R, which divides by zero, so TLC stops inside Init (exit 255,
+/// 1 generated, 1 distinct, 1 queued) for each way of writing Second. The Init walk once
+/// evaluated the atoms in a later state's order, met Q's error in First's later node first,
+/// set it aside as an error TLC meets only expanding `x = 0`, and so never reached R: the run
+/// passed. With First alone, Q's error comes as TLC expands `x = 0` (2 generated, 2 distinct,
+/// 1 queued, depth 2). Confirmed with TLC 2026.11.28
+#[test]
+fn an_initial_tableau_node_error_is_not_hidden_by_a_later_nodes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let spec = |name: &str, props: &str| {
+        format!(
+            "---- MODULE {name} ----
+EXTENDS Integers, TLC, Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+P == x = 1
+Q == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
+R == IF x = 0 THEN 1 \\div x = 0 ELSE FALSE
+First == P ~> Q
+{props}
+====
+"
+        )
+    };
+    // TLC's (generated, distinct, queue, depth) where the run stopped
+    let stopped = |v: &Value| {
+        let s = &v["runner"]["stopped_bfs"];
+        ["generated", "distinct", "queue", "depth"].map(|k| s[k].as_u64())
+    };
+    let forms = [
+        ("MaskForm0", "Second == ~<>(R)"),
+        ("MaskForm1", "Second == ~[](R)"),
+        ("MaskForm2", "Second == ~<>(~R)"),
+        ("MaskForm3", "Second == ~[]~R"),
+    ];
+    for b in BACKENDS {
+        for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"][..]] {
+            for (name, second) in forms {
+                let _ = std::fs::remove_dir_all(spill);
+                let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTIES First Second\n";
+                let (code, v) = check(dir.path(), name, &spec(name, second), cfg, b, extra);
+                let at = format!("{name} {b} {extra:?}: {v}");
+                assert_eq!(code, Some(255), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert_eq!(stopped(&v), [Some(1); 4], "{at}");
+                // TLC stops computing Init, before it counts the initial states
+                assert_eq!(v["runner"]["stopped_bfs"]["init"], Value::Null, "{at}");
+            }
+
+            let _ = std::fs::remove_dir_all(spill);
+            let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTIES First\n";
+            let (code, v) = check(
+                dir.path(),
+                "FirstOnly",
+                &spec("FirstOnly", ""),
+                cfg,
+                b,
+                extra,
+            );
+            let at = format!("FirstOnly {b} {extra:?}: {v}");
+            assert_eq!(code, Some(255), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(stopped(&v), [Some(2), Some(2), Some(1), Some(2)], "{at}");
+            assert_eq!(xs(&v), vec![0], "{at}");
+        }
+    }
+}

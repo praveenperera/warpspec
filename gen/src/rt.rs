@@ -705,7 +705,7 @@ impl<'a> Gen<'a> {
     /// does: the IF arms and short-circuits around it, and in Next the guards of its branch
     /// evaluated before it
     fn effect_guard(&self, cx: &mut Cx) -> R<Option<String>> {
-        if cx.witness || cx.live {
+        if cx.effects_barred || cx.live {
             return Err(
                 "Print, PrintT or TLCSet inside ENABLED or a liveness PROPERTY is not supported"
                     .into(),

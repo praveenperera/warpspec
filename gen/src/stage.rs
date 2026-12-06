@@ -991,6 +991,12 @@ pub struct Cx {
     /// Staging a liveness atom, which unrolls each runtime domain into at most `LIVE_UNROLL`
     /// branches
     pub live: bool,
+    /// Inside an `ENABLED`, or a first action of `A \\cdot B` one reaches, where Print, PrintT
+    /// and TLCSet are refused, as a liveness atom refuses them: the search for a witness is
+    /// not where TLC does them. `A \\cdot B` in Next searches A as a witness too, but A's
+    /// effects happen there as Next's do, so the composition inherits this rather than
+    /// deriving it from `witness`
+    pub effects_barred: bool,
     /// Set when counting a fork collapsed a function or recursive operator applied to a
     /// loop level's value into one boolean, which counts its forks only for a constant
     /// argument; the family then unrolls instead
@@ -21034,6 +21040,7 @@ impl<'a> Gen<'a> {
             conds: cx.conds.clone(),
             cursor: Some(self.loop_cursor()),
             witness: true,
+            effects_barred: true,
             walk: Walk::Enabled,
             // substitution does not reach the primes of an ENABLED that M states
             fresh: self.inst_scope.get(&(a as *const Ast as usize)).cloned(),
@@ -21124,6 +21131,9 @@ impl<'a> Gen<'a> {
             conds: cx.conds.clone(),
             no_family: true,
             witness: true,
+            // A's effects happen where the composition is evaluated: in Next as Next's, and
+            // refused inside an ENABLED or a liveness atom
+            effects_barred: cx.effects_barred || cx.live,
             when: cx.when,
             level: cx.level,
             // A's successor is a fresh state at TLC's initial level, not one past this one

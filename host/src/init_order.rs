@@ -517,13 +517,16 @@ impl<P: Spec> LiveEval<P> {
     /// The `live_state` code of the first ordinary temporal atom that raises on `s` where TLC
     /// evaluates it as it adds the initial state to its liveness graph, in an initial tableau
     /// node; this leaves out the atoms only initial-state conjuncts read, and those TLC first
-    /// evaluates only as it expands the state, whose error the search meets there
+    /// evaluates only as it expands the state, whose error the search meets there. It walks
+    /// the atoms in the initial state's order, every solution's initial nodes first, as the
+    /// admission of the initial states does: a later node's atom that raises must not hide
+    /// an initial node's that TLC reaches first
     fn temporal(&mut self, s: &P::St) -> Option<u32> {
         if P::meta().live.state_atoms == 0 {
             return None;
         }
         self.bits.fill(0);
-        let code = P::live_state(s, false, &mut self.bits);
+        let code = P::live_state(s, true, &mut self.bits);
         let bits = &self.bits;
         let bit = |a: u32| bits[a as usize / 64] >> (a % 64) & 1 == 1;
         (P::meta().live.atom_at(code, true, bit) == Some(crate::generated::AtomAt::Found)).then_some(code)
@@ -564,12 +567,11 @@ pub fn start_through<P: Spec>(at: u32) {
     crate::rt::start_through(P::meta().init_replay.effects_through(at));
 }
 
-/// `f` with every effect muted, as a search that did Init's effects already checks again
+/// `f` with no lasting effect ([`crate::rt::rehearse`]): nothing prints, and the registers
+/// and Init's pending effects are as they were after it, while the states it checks read the
+/// registers TLC's walk over Init sets before it checks them, the ASSUMEs' too
 fn muted<T>(f: impl FnOnce() -> T) -> T {
-    let was = crate::rt::mute(crate::rt::Mute::All);
-    let out = f();
-    crate::rt::mute(was);
-    out
+    crate::rt::rehearse(f)
 }
 
 /// The first of Init's states, in Init's order, that `kept` or `pruned` says fails, doing

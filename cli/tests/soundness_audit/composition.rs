@@ -373,3 +373,44 @@ Next == IF x = 0 THEN A1 \cdot B ELSE UNCHANGED x
         }
     }
 }
+
+/// Next assigns x' and then evaluates `A \cdot B` as a test of that successor, and A prints
+/// (`CdotAssignPrint`): TLC prints once and passes with 2 generated and 1 distinct. The test
+/// searches A as ENABLED searches an action, and warpspec once refused A's print there as a
+/// print inside ENABLED or a liveness PROPERTY (exit 1). Confirmed with TLC 2026.11.28 and
+/// `-Dtlc2.tool.impl.Tool.cdot=true`
+#[test]
+fn a_print_in_a_composition_tested_by_next_runs_as_nexts() {
+    let tla = r#"---- MODULE CdotAssignPrint ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+A == PrintT("first half") /\ x' = 0
+B == x' = 0
+Next == x' = 0 /\ (A \cdot B)
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (p, f) = write_spec(dir.path(), "CdotAssignPrint", tla, cfg);
+    for b in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&p),
+            arg(&f),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            b,
+            "--json",
+        ]);
+        let v = json(&out);
+        let at = format!("{b}: {v}");
+        assert_eq!(out.status.code(), Some(0), "{at}");
+        assert_eq!(v["result"], "ok", "{at}");
+        assert_eq!(v["stats"]["generated"], 2, "{at}");
+        assert_eq!(v["stats"]["distinct"], 1, "{at}");
+        assert_eq!(v["prints"], json!(["\"first half\""]), "{at}");
+    }
+}

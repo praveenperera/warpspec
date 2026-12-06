@@ -265,3 +265,53 @@ fn init_effects_with_failing_initial_tableau_atom_are_refused() {
         }
     }
 }
+
+/// An ASSUME sets register 0, which Inv reads on the initial state beside a liveness PROPERTY
+/// (`InitSpecAssumeReg`): TLC sets the register before it checks Init's states, so `Inv`
+/// passes where it reads 1 (exit 0, 2 generated, 1 distinct) and is violated where it reads
+/// 0 (exit 12 on `x = 0`), and the ASSUME's print appears once. The liveness pass's walk over
+/// Init once dropped the ASSUME's write and failed evaluating Inv (exit 75). Confirmed with
+/// TLC 2026.11.28
+#[test]
+fn an_assume_register_reaches_the_initial_invariant_beside_a_liveness_property() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let spec = |name: &str, want: u32| {
+        format!(
+            "---- MODULE {name} ----
+EXTENDS Integers, TLC
+VARIABLE x
+ASSUME PrintT(\"assumed\") /\\ TLCSet(0, 1)
+Init == x = 0
+Next == x' = x
+Inv == x = 0 /\\ TLCGet(0) = {want}
+Goal == <>(x = 0)
+====
+"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\nPROPERTY Goal\n";
+    for b in BACKENDS {
+        for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"][..]] {
+            let _ = std::fs::remove_dir_all(spill);
+            let name = "InitSpecAssumeReg";
+            let (code, v) = check(dir.path(), name, &spec(name, 1), cfg, b, extra);
+            let at = format!("{name} {b} {extra:?}: {v}");
+            assert_eq!(code, Some(0), "{at}");
+            assert_eq!(v["result"], "ok", "{at}");
+            assert_eq!(v["stats"]["generated"], 2, "{at}");
+            assert_eq!(v["stats"]["distinct"], 1, "{at}");
+            assert_eq!(prints(&v), ["\"assumed\""], "{at}");
+
+            let _ = std::fs::remove_dir_all(spill);
+            let name = "InitSpecAssumeRegWrong";
+            let (code, v) = check(dir.path(), name, &spec(name, 0), cfg, b, extra);
+            let at = format!("{name} {b} {extra:?}: {v}");
+            assert_eq!(code, Some(12), "{at}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}");
+            assert_eq!(trace(&v), [json!({"x": 0})], "{at}");
+            assert_eq!(prints(&v), ["\"assumed\""], "{at}");
+        }
+    }
+}

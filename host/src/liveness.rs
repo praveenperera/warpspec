@@ -1393,8 +1393,9 @@ fn explore<P: Spec>(
     let ordered = safety && P::meta().runtime.is_some();
     // TLC checks each initial state as Init generates it, kept or pruned, its invariants and
     // then each PROPERTY's state-predicate conjuncts, and stops at the first that fails or
-    // fails to evaluate. The walk deciding where runs muted, which drops the Init effects it
-    // passes, so they are queued again for the admission to do in Init's order up to there
+    // fails to evaluate. The walk deciding where rehearses Init's effects, reading the
+    // registers they set and leaving them queued for the admission to do in Init's order up
+    // to there
     let end = safety.then(|| crate::init_order::live_init::<P>(PrunedChecks::Checked, crate::init_order::Candidates::Distinct));
     // TLC prints an initial state's temporal atom error and then computes Init again, doing
     // Init's and the checks' prints a second time after that error; a run that prints writes
@@ -1403,9 +1404,6 @@ fn explore<P: Spec>(
     let prints = P::meta().runtime.is_some_and(|r| r.prints) || crate::rt::init_prints();
     if matches!(end, Some(LiveInit::Raised { .. })) && prints {
         bail!("{INIT_REPLAY_PRINTS}");
-    }
-    if ordered {
-        crate::rt::replay_from_init();
     }
     let fx = ordered.then(|| InitFx { places: &places, stop: end.and_then(|e| e.stop_at()) });
     let got = admit::<P>(&mut g, 0, threads, safety, ordered, sw, fx)?;
