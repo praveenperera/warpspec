@@ -723,14 +723,26 @@ impl Builtins {
 
     /// `v` as TLC's `ToString` and `PrintT` write it, in TLC's order
     pub fn tlc_string(&self, v: &CV) -> String {
+        self.with_printer(|p| to_tlc_string_in(v, Some(p)))
+    }
+
+    /// `f` with the order TLC prints values in (`Printer`)
+    fn with_printer<T>(&self, f: impl FnOnce(&Printer) -> T) -> T {
         let java = self.java_records.borrow();
-        to_tlc_string_in(
-            v,
-            Some(&Printer {
-                order: &self.order,
-                java: &java,
-            }),
-        )
+        f(&Printer {
+            order: &self.order,
+            java: &java,
+        })
+    }
+
+    /// The string the Json module's `write` makes of `v`, in the order TLC lists values,
+    /// interned as TLC interns each string value it makes (see `ToString`)
+    fn json(&self, v: &CV, write: fn(&CV, Option<&Printer>) -> R<Json>) -> R<CV> {
+        let s = self.with_printer(|p| write(v, Some(p)))?.0;
+        if self.evaluates_once() {
+            self.order.intern(&s);
+        }
+        Ok(CV::Str(s))
     }
 
     /// Starts a frame of `kind` evaluating `name`; every `enter` is matched by a `leave`.
@@ -1795,9 +1807,9 @@ impl Builtins {
                 .map(|i| CV::Int(i as i64))
                 .map_err(|_| eval_error(format!("atoi of \"{s}\""))),
             ("IOUtils!atoi", [v]) => Err(eval_error(format!("atoi of a non-string {v}"))),
-            ("Json!ToJson", [v]) => json_node(v).map(|j| CV::Str(j.0)),
-            ("Json!ToJsonArray", [v]) => json_array(v).map(|j| CV::Str(j.0)),
-            ("Json!ToJsonObject", [v]) => json_object(v).map(|j| CV::Str(j.0)),
+            ("Json!ToJson", [v]) => self.json(v, json_node),
+            ("Json!ToJsonArray", [v]) => self.json(v, json_array),
+            ("Json!ToJsonObject", [v]) => self.json(v, json_object),
             ("Json!JsonSerialize", [CV::Str(p), v]) => self.json_serialize(p, v),
             ("Json!ndJsonSerialize", [CV::Str(p), v]) => self.nd_json_serialize(p, v),
             ("Json!JsonDeserialize", [CV::Str(p)]) => self.json_deserialize(p),
@@ -2251,7 +2263,7 @@ impl Builtins {
                 "JsonSerialize of {v}, which is not a sequence or record"
             )));
         }
-        let text = json_node(v)?.0;
+        let text = self.with_printer(|p| json_node(v, Some(p)))?.0;
         self.write_file(path, text.as_bytes(), false, true, "JsonSerialize")?;
         Ok(CV::Bool(true))
     }
@@ -2264,7 +2276,7 @@ impl Builtins {
         };
         let mut text = String::new();
         for x in xs {
-            text.push_str(&json_node(x)?.0);
+            text.push_str(&self.with_printer(|p| json_node(x, Some(p)))?.0);
             text.push('\n');
         }
         self.write_file(path, text.as_bytes(), false, true, "ndJsonSerialize")?;
@@ -3557,7 +3569,8 @@ pub fn sort_seq(xs: Vec<CV>, mut less: impl FnMut(&CV, &CV) -> R<bool>) -> R<CV>
     Ok(CV::Tup(out))
 }
 
-/// `v` as TLC's `ToString` and `PrintT` write it
+/// `v` as TLC prints it normalized: a `CV` already lists its names in TLC's order, so only
+/// a value TLC built unnormalized (`to_tlc_string_in` with a `Printer`) prints otherwise
 pub fn to_tlc_string(v: &CV) -> String {
     to_tlc_string_in(v, None)
 }
@@ -3790,57 +3803,67 @@ fn json_string(o: &mut String, s: &str) {
 }
 
 /// `v` as the Json module's `getNode` converts it: records and functions as objects (a
-/// function on 1..n as an array), sequences and sets as arrays, model values as strings
-fn json_node(v: &CV) -> R<Json> {
+/// function on 1..n as an array), sequences and sets as arrays, model values as strings,
+/// each set, record and function in the order TLC lists it (`Printer`)
+fn json_node(v: &CV, ord: Option<&Printer>) -> R<Json> {
     let mut o = String::new();
-    write_json(&mut o, v)?;
+    write_json(&mut o, v, ord)?;
     Ok(Json(o))
 }
 
-fn write_json(o: &mut String, v: &CV) -> R<()> {
+/// The members of set `v` in the order TLC lists them, where it is known
+fn json_members(v: &CV, ord: Option<&Printer>) -> R<Vec<CV>> {
+    let xs = v.elems()?;
+    Ok(ord.and_then(|p| p.order.sort(&xs)).unwrap_or(xs))
+}
+
+fn write_json(o: &mut String, v: &CV, ord: Option<&Printer>) -> R<()> {
     match v {
         CV::Bool(b) => o.push_str(if *b { "true" } else { "false" }),
         CV::Int(i) => {
             let _ = write!(o, "{i}");
         }
         CV::Str(s) | CV::Model(s) => json_string(o, s),
-        CV::Tup(xs) => write_json_array(o, xs)?,
-        CV::Set(_) | CV::Sym(_) => write_json_array(o, &v.elems()?)?,
-        CV::Rec(_) | CV::Fun(_) => write_json_object(o, v)?,
+        CV::Tup(xs) => write_json_array(o, xs, ord)?,
+        CV::Set(_) | CV::Sym(_) => write_json_array(o, &json_members(v, ord)?, ord)?,
+        CV::Rec(_) | CV::Fun(_) => write_json_object(o, v, ord)?,
     }
     Ok(())
 }
 
-fn write_json_array(o: &mut String, xs: &[CV]) -> R<()> {
+fn write_json_array(o: &mut String, xs: &[CV], ord: Option<&Printer>) -> R<()> {
     o.push('[');
     for (i, x) in xs.iter().enumerate() {
         if i > 0 {
             o.push(',');
         }
-        write_json(o, x)?;
+        write_json(o, x, ord)?;
     }
     o.push(']');
     Ok(())
 }
 
 /// A record or function as a JSON object: a key that is not a string is written as TLC
-/// prints it, and a tuple's keys are its 0-based positions, as `getObjectNode` writes them
-fn write_json_object(o: &mut String, v: &CV) -> R<()> {
+/// prints it, and a tuple's keys are its 0-based positions, as `getObjectNode` writes them.
+/// A record's fields come in the order TLC prints them (`record_in_order`)
+fn write_json_object(o: &mut String, v: &CV, ord: Option<&Printer>) -> R<()> {
     let pairs: Vec<(String, CV)> = match v {
-        CV::Rec(fs) => fs.clone(),
+        CV::Rec(fs) => record_in_order(v, fs, ord),
         CV::Tup(xs) => xs
             .iter()
             .enumerate()
             .map(|(i, x)| (i.to_string(), x.clone()))
             .collect(),
-        CV::Fun(kv) => kv
-            .iter()
+        CV::Fun(kv) => ord
+            .and_then(|p| p.order.sort_graph(kv.clone()))
+            .unwrap_or_else(|| kv.clone())
+            .into_iter()
             .map(|(k, x)| {
                 let key = match k {
-                    CV::Str(s) => s.clone(),
-                    k => to_tlc_string(k),
+                    CV::Str(s) => s,
+                    k => to_tlc_string_in(&k, ord),
                 };
-                (key, x.clone())
+                (key, x)
             })
             .collect(),
         _ => return Err(eval_error(format!("{v} as a JSON object"))),
@@ -3852,28 +3875,28 @@ fn write_json_object(o: &mut String, v: &CV) -> R<()> {
         }
         json_string(o, k);
         o.push(':');
-        write_json(o, x)?;
+        write_json(o, x, ord)?;
     }
     o.push('}');
     Ok(())
 }
 
-fn json_array(v: &CV) -> R<Json> {
+fn json_array(v: &CV, ord: Option<&Printer>) -> R<Json> {
     let mut o = String::new();
     match v {
-        CV::Tup(xs) => write_json_array(&mut o, xs)?,
-        CV::Set(_) | CV::Sym(_) => write_json_array(&mut o, &v.elems()?)?,
+        CV::Tup(xs) => write_json_array(&mut o, xs, ord)?,
+        CV::Set(_) | CV::Sym(_) => write_json_array(&mut o, &json_members(v, ord)?, ord)?,
         // a function that is not a sequence is an object, as `getArrayNode` falls back to;
         // a record it cannot convert
-        CV::Fun(_) => write_json_object(&mut o, v)?,
+        CV::Fun(_) => write_json_object(&mut o, v, ord)?,
         _ => return Err(eval_error(format!("ToJsonArray of {v}"))),
     }
     Ok(Json(o))
 }
 
-fn json_object(v: &CV) -> R<Json> {
+fn json_object(v: &CV, ord: Option<&Printer>) -> R<Json> {
     let mut o = String::new();
-    write_json_object(&mut o, v)?;
+    write_json_object(&mut o, v, ord)?;
     Ok(Json(o))
 }
 
@@ -4374,7 +4397,7 @@ mod tests {
             ("t".into(), CV::Tup(vec![s("a\nb"), CV::Bool(false)])),
             ("f".into(), CV::fun(vec![(CV::Int(2), CV::Int(0))])),
         ]);
-        let j = json_node(&v).unwrap().0;
+        let j = json_node(&v, None).unwrap().0;
         assert_eq!(j, r#"{"f":{"2":0},"n":3,"s":[1,2],"t":["a\nb",false]}"#);
         let back = from_json(&serde_json::from_str(&j).unwrap()).unwrap();
         // sets come back as sequences and functions as records, as in TLC
