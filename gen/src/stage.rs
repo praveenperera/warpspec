@@ -8725,6 +8725,15 @@ impl<'a> Gen<'a> {
                 return true;
             }
         }
+        // sets of records: TLC compares two records of different sizes without reading a
+        // field, and two of one size field by field
+        if let (Some(xs), Some(ys)) = (Self::record_members(a), Self::record_members(b))
+            && xs
+                .iter()
+                .all(|x| ys.iter().all(|y| self.vals_compare(x, y)))
+        {
+            return true;
+        }
         // sets whose elements are all sequences/tuples of one non-failing element type
         if let (Some(la), Some(lb)) = (Self::listed_elems(a), Self::listed_elems(b)) {
             let mut seq_elem: Option<Ty> = None;
@@ -8764,6 +8773,80 @@ impl<'a> Gen<'a> {
             | (Some(Some(_)), Some(Some(Top::Model(None)))) => true,
             (Some(Some(p)), Some(Some(q))) => p == q,
             _ => false,
+        }
+    }
+
+    /// The members a set of records may hold, whatever holds it: listed, a bitset over its
+    /// universe, or guarded
+    fn record_members(v: &V) -> Option<Vec<V>> {
+        let xs: Vec<V> = match v {
+            V::C(CV::Set(xs)) => xs.iter().cloned().map(V::C).collect(),
+            V::Set(u, _) => u.list.iter().cloned().map(V::C).collect(),
+            V::Elems(xs) => xs.clone(),
+            V::X(sx) => match &**sx {
+                SetX::Guarded(ms) => ms.iter().map(|(x, _)| x.clone()).collect(),
+                SetX::Tagged { set, .. } => return Self::record_members(set),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        xs.iter()
+            .all(|x| matches!(x, V::Rec(_) | V::C(CV::Rec(_))))
+            .then_some(xs)
+    }
+
+    /// Whether TLC compares the constant `c` with every value of type `t` without an error
+    fn cv_compares(t: &Ty, c: &CV) -> bool {
+        match (t, c) {
+            (Ty::Int { .. }, CV::Int(_)) | (Ty::Bool, CV::Bool(_)) => true,
+            (Ty::Enum(u), _) => u.list.iter().all(|m| Self::tlc_equal(m, c).is_some()),
+            (Ty::Seq { elem, .. }, CV::Tup(xs)) => xs.iter().all(|x| Self::cv_compares(elem, x)),
+            (Ty::Rec(fs), CV::Rec(gs)) => {
+                fs.len() != gs.len()
+                    || fs.iter().all(|(n, t)| {
+                        gs.iter()
+                            .find(|(m, _)| m == n)
+                            .is_none_or(|(_, x)| Self::cv_compares(t, x))
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether TLC compares the values `p` and `q` without an error. Two records compare at
+    /// once where their sizes differ, and otherwise where each field both have compares: TLC
+    /// stops at the first field that differs, in an order of its own, so every shared field
+    /// is asked to compare
+    fn vals_compare(&self, p: &V, q: &V) -> bool {
+        let fields = |v: &V| -> Option<Vec<(String, V)>> {
+            match v {
+                V::Rec(fs) => Some(fs.clone()),
+                V::C(CV::Rec(fs)) => Some(
+                    fs.iter()
+                        .map(|(n, c)| (n.clone(), V::C(c.clone())))
+                        .collect(),
+                ),
+                _ => None,
+            }
+        };
+        match (p, q) {
+            (V::C(p), V::C(q)) => Self::tlc_equal(p, q).is_some(),
+            _ if let (Some(fs), Some(gs)) = (fields(p), fields(q)) => {
+                fs.len() != gs.len()
+                    || fs.iter().all(|(n, x)| {
+                        gs.iter()
+                            .find(|(m, _)| m == n)
+                            .is_none_or(|(_, y)| self.vals_compare(x, y))
+                    })
+            }
+            (v, V::C(c)) | (V::C(c), v) => self
+                .ty_of(v)
+                .is_some_and(|t| !Self::ty_may_fail(&t) && Self::cv_compares(&t, c)),
+            _ => self
+                .ty_of(p)
+                .zip(self.ty_of(q))
+                .and_then(|(s, t)| Self::ty_join(&s, &t))
+                .is_some_and(|t| !Self::ty_may_fail(&t)),
         }
     }
 

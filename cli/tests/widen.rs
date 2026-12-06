@@ -86,6 +86,23 @@ fn a_cut_in_an_earlier_action_outranks_a_later_error() {
     }
 }
 
+#[test]
+fn a_record_with_a_sequence_joins_a_set_of_records() {
+    // `sent \cup {[kind |-> "Log", from |-> n, h |-> hist']}`, sent a bitset over listed
+    // records: the check of TLC's comparison errors before a union ranged over the right
+    // operand's members, and a record with a sequence field has no listing to range over
+    for backend in ["jit", "rustc"] {
+        let (out, v) = check(
+            "cli/tests/specs/UnionRecordsBesideBitset.tla",
+            &["--cpu-backend", backend],
+        );
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        // TLC: 81 states generated, 28 distinct, depth 5
+        assert_eq!(counts(&v), (28, 81, 5), "{backend}: {v}");
+        assert_eq!(v["auto_widen"], Value::Null, "{backend}: {v}");
+    }
+}
+
 /// The length of each value `var` takes along `v`'s trace
 fn lens_of(v: &Value, var: &str) -> Vec<Option<usize>> {
     trace_of(v, var)
