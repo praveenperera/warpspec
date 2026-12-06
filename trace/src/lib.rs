@@ -48,4 +48,7 @@ pub use value::Val;
 /// - 5: the action walk of a composition (`\cdot`), the `no-next-action` line for a
 ///   SPECIFICATION with no `[][Next]_v`, TLC's liveness solutions in evaluation order
 ///   (`LIVE_SOLUTIONS`), `live::init` and `live::atom_fault`
-pub const GENERATOR_CONTRACT: u32 = 5;
+/// - 6: `INV_ONE_CODE`, which tells whether a level's lowest invariant code is the first
+///   failure TLC meets, and `GENERATED_SITE` for an error a successor's `CONSTRAINT`,
+///   `ACTION_CONSTRAINT` or fingerprint raises, which TLC counts as generated
+pub const GENERATOR_CONTRACT: u32 = 6;

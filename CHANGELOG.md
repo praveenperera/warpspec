@@ -52,7 +52,7 @@
 
 ### Fixes
 
-- A breadth-first check whose level holds several states failing invariants reports the first one TLC meets, kept or pruned by a `CONSTRAINT`, on the CPU and the GPU, instead of the one failing the earliest invariant in the cfg, so its invariant, exit code and trace match TLC's. Initial states failing different invariants report the first in Init's order under `--simulate` too, on the CPU and the GPU. A kept and a pruned initial state failing different invariants fail in Init's order in every mode.
+- A breadth-first check whose level holds several states failing invariants reports the first one TLC meets, kept or pruned by a `CONSTRAINT`, on the CPU and the GPU, instead of the one failing the earliest invariant in the cfg, so its invariant, exit code and trace match TLC's. The generator contract is now 6, so warpspec refuses a `tla-gpu-gen` that predates this order. Initial states failing different invariants report the first in Init's order under `--simulate` too, on the CPU and the GPU. A kept and a pruned initial state failing different invariants fail in Init's order in every mode.
 - An error evaluating an invariant on a successor a `CONSTRAINT` prunes takes TLC's exit code where the cfg replaces the invariant (`Inv <- Alt`), where the state holds a value warpspec cannot print, and for `TLCGet("-D")` and `TLCGet(TRUE)` (75). Where the exception cannot be told, the check stops with an error instead of exiting 75.
 - GPU `--compact` and `--spill` checks under `SYMMETRY` no longer report a false invariant violation (thanks to Pablo Opazo).
 - A CUDA check whose fingerprint table fills stops promptly instead of spinning, and Metal still reports a deadlock on a level whose table filled (thanks to Pablo Opazo).
