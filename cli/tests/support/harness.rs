@@ -51,8 +51,14 @@ pub fn generator() -> &'static Path {
 }
 
 /// The cache every test shares, so the runner's dependencies compile once per checkout
+///
+/// CI sets `WARPSPEC_TEST_CACHE_DIR` outside `target/` so `Swatinem/rust-cache`'s target cleanup
+/// never strips warpspec's markers and embedded modules while leaving empty directories behind
 pub fn cache_dir() -> PathBuf {
-    target().join("cli-test-cache")
+    std::env::var_os("WARPSPEC_TEST_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| target().join("cli-test-cache"))
 }
 
 pub fn warpspec(args: &[&str]) -> Command {
@@ -61,7 +67,10 @@ pub fn warpspec(args: &[&str]) -> Command {
         .arg("--cache-dir")
         .arg(cache_dir())
         .env("WARPSPEC_GEN", generator())
+        // the shared test cache holds the rustc host target dir and every test's models
+        .env("WARPSPEC_CACHE_MAX", "2G")
         .env_remove("WARPSPEC_CACHE_DIR")
+        .env_remove("WARPSPEC_CODE_CACHE_MAX")
         .current_dir(repo());
     cmd
 }
@@ -92,4 +101,137 @@ pub fn counts(v: &Value) -> (u64, u64, u64) {
         s["generated"].as_u64().expect("generated"),
         s["depth"].as_u64().expect("depth"),
     )
+}
+
+/// Plants `path` as a check would leave it in a cache layout (`.../v1/...`): about `bytes` bytes
+/// in the format warpspec writes in its area (a JSON object in `inputs/`, `<id>\n<digest>` in
+/// `digests/`, whatever `bytes`, the `.wscode` magic in `code/`, PTX text or an ELF cubin in
+/// `ptx/` and `cuda/`), with the ownership stamp of the `models/<key>/` or `tmp/<name>/`
+/// directory it is in. Outside a layout, as releases before it wrote, it is `bytes` of `a`
+pub fn plant_cache_file(path: &Path, bytes: usize) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let names: Vec<&str> = path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    let Some(v1) = names.iter().rposition(|n| *n == "v1") else {
+        std::fs::write(path, vec![b'a'; bytes]).unwrap();
+        return;
+    };
+    let rel = &names[v1 + 1..];
+    let base = path.ancestors().nth(rel.len()).unwrap().to_path_buf();
+    if let [top @ ("models" | "tmp"), entry, _, ..] = rel {
+        let (marker, text) = match *top {
+            "models" => (".warpspec-model", format!("warpspec-model\n{entry}\n")),
+            _ => (".warpspec-scratch", format!("warpspec-scratch\n{entry}\n")),
+        };
+        let dir = base.join(top).join(entry);
+        let marker = dir.join(marker);
+        if !marker.exists() {
+            std::fs::write(&marker, text).unwrap();
+            // a stamp is older than anything in its directory, so it never makes an entry
+            // look recently used
+            std::fs::File::options()
+                .write(true)
+                .open(&marker)
+                .unwrap()
+                .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+    }
+    let name = *rel.last().unwrap();
+    let pad = |head: &[u8], fill: u8| {
+        let mut out = head.to_vec();
+        out.resize(bytes.max(head.len()), fill);
+        out
+    };
+    let content = match rel {
+        ["inputs", _] => {
+            let record = format!(
+                "{{\"warpspec_cache\":\"warpspec-inputs-v1\",\"generated\":{{\"digest\":\"{}\",\"notes\":[],\"summary\":null}}}}",
+                "0".repeat(64)
+            );
+            pad(record.as_bytes(), b' ')
+        }
+        ["digests", _] => {
+            let key = name.split(".partial-").next().unwrap();
+            format!(
+                "warpspec-digest-v1\n{key}{}\n{}\n",
+                "0".repeat(64 - key.len()),
+                "d".repeat(64)
+            )
+            .into_bytes()
+        }
+        ["code", _] if name != "write.lock" => pad(b"WSCODE\0\n", b'a'),
+        ["ptx" | "cuda", _] if name.contains(".cubin") => pad(b"WSCUBIN1\x7fELF", b'a'),
+        ["ptx" | "cuda", _] => pad(b"// warpspec-ptx-v1\n.version 8.0\n", b' '),
+        _ => vec![b'a'; bytes],
+    };
+    std::fs::write(path, content).unwrap();
+}
+
+/// Writes the `.warpspec-nvrtc` manifest an NVRTC install leaves in `install`
+/// (`<cache>/nvrtc/<version>-<platform>/`, or its `.<install>.replaced` copy), listing every
+/// file by length and SHA-256 and every link by target as they are now, and dated as old as
+/// the oldest of them so it never makes the install look recently used; the manifest's length.
+/// Plant the install's files first
+pub fn stamp_nvrtc(install: &Path) -> u64 {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::time::SystemTime;
+    fn collect(
+        dir: &Path,
+        prefix: &str,
+        lines: &mut BTreeMap<String, String>,
+        oldest: &mut Option<SystemTime>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let ft = entry.file_type().unwrap();
+            if ft.is_dir() {
+                collect(&entry.path(), &rel, lines, oldest);
+            } else if ft.is_symlink() {
+                let target = std::fs::read_link(entry.path()).unwrap();
+                let line = format!("link {} {rel}", target.to_str().unwrap());
+                lines.insert(rel, line);
+            } else if name != ".warpspec-nvrtc" {
+                let mut hasher = Sha256::new();
+                let len =
+                    std::io::copy(&mut std::fs::File::open(entry.path()).unwrap(), &mut hasher)
+                        .unwrap();
+                let modified = entry.metadata().unwrap().modified().unwrap();
+                *oldest = Some(oldest.map_or(modified, |o| o.min(modified)));
+                let sha = format!("{:x}", hasher.finalize());
+                lines.insert(rel.clone(), format!("{sha} {len} {rel}"));
+            }
+        }
+    }
+    let name = install.file_name().unwrap().to_str().unwrap();
+    let name = name
+        .strip_prefix('.')
+        .and_then(|n| n.strip_suffix(".replaced"))
+        .unwrap_or(name);
+    let mut lines = BTreeMap::new();
+    let mut oldest = None;
+    collect(install, "", &mut lines, &mut oldest);
+    let mut text = format!("warpspec-tree-v1\nnvrtc {name}\n");
+    for line in lines.values() {
+        text.push_str(line);
+        text.push('\n');
+    }
+    let manifest = install.join(".warpspec-nvrtc");
+    std::fs::write(&manifest, &text).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&manifest)
+        .unwrap()
+        .set_modified(oldest.unwrap_or(SystemTime::UNIX_EPOCH))
+        .unwrap();
+    text.len() as u64
 }

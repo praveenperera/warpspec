@@ -39,6 +39,7 @@ pub struct ConformOptions {
     pub cpu_backend: CpuBackendChoice,
     pub generator: GenFlags,
     pub cache_dir: Option<PathBuf>,
+    pub cache_max: Option<crate::cache::CacheLimit>,
     pub no_cache: bool,
     /// Progress lines and notes on stderr
     pub progress: bool,
@@ -339,6 +340,7 @@ fn check_options(opts: &ConformOptions) -> CheckOptions {
         trace_limit: None,
         continue_search: false,
         cache_dir: opts.cache_dir.clone(),
+        cache_max: opts.cache_max,
         no_cache: opts.no_cache,
         build_only: false,
         install_nvrtc: false,

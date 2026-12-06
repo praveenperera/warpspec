@@ -700,6 +700,7 @@ impl Invocation {
             // one widens it as `warpspec check` does
             auto_widen: true,
             cache_dir: None,
+            cache_max: None,
             no_cache: false,
             build_only: false,
             install_nvrtc: false,
