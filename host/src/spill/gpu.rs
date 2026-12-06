@@ -12,7 +12,7 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, PushKerne
 use cudarc::nvrtc::Ptx;
 use serde_json::{Value, json};
 
-use super::{Config, Counts, Engine, Expanded, Faults, Misses, decode, fingerprints, search};
+use super::{Config, Counts, Engine, Expanded, Faults, Misses, Overflowed, decode, fingerprints, search};
 use crate::cset;
 use crate::generated::gpu::{PRUNED_CHECKS, cfg, inv_code};
 use crate::generated::{Spec, summary};
@@ -93,12 +93,14 @@ impl<P: Spec> Engine for Gpu<P> {
                 return self.expand(words, seed, out);
             }
 
-            return Ok(Expanded::Overflow(Faults { err: st[3] & (ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT), inv: inv_code(st[4]) }));
+            // the kernels keep no order among a state's successors, so every error is one
+            // found before the overflow
+            return Ok(Expanded::Overflow(Overflowed { before: Faults { err: st[3] & (ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT), inv: inv_code(st[4]) }, after: Faults::default() }));
         }
 
         // stats[2] counts the keys the expand added to the level table
         self.fill += st[2];
-        let c = Counts { gen_all: st[0], gen_in: st[1], expand: Faults { err: st[3], inv: inv_code(st[4]) }, reached: Faults::default() };
+        let c = Counts { gen_all: st[0], gen_in: st[1], expand: Faults { err: st[3], inv: inv_code(st[4]) }, reached: Faults::default(), late: Faults::default() };
         if n_cand > 0 {
             self.stream.memset_zeros(&mut self.miss_len)?;
             self.stream.memset_zeros(&mut self.fstats)?;
@@ -213,7 +215,7 @@ pub(crate) fn run<P: Spec>(ptx: Ptx, inline: bool, slots: u64, frontier: u64, ca
     let setup_s = t_setup.elapsed().as_secs_f64();
 
     let start = Instant::now();
-    let (tot, spill, _) = search::<P, _>(&mut eng, cfg, threads, levels, None, deadlock, PRUNED_CHECKS)?;
+    let (tot, spill, _) = search::<P, _>(&mut eng, cfg, threads, levels, None, deadlock, crate::init_order::Gate::Muted(if PRUNED_CHECKS { crate::trace::PrunedChecks::Checked } else { crate::trace::PrunedChecks::Unchecked }))?;
     let secs = start.elapsed().as_secs_f64();
     let g = eng.g;
     let dev = ctx.name()?;

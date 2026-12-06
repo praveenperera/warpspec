@@ -107,6 +107,12 @@ pub trait Expand {
     /// The checks Init's states the CONSTRAINT prunes fail, each 0 or its invariant code, in
     /// the order of the model's `init_pruned`
     fn init_pruned(&self) -> &[u32];
+
+    /// The place in Init's order of each kept initial state, then each `init_pruned` entry;
+    /// empty when the places are the entries' own indices
+    fn init_at(&self) -> &[u32] {
+        &[]
+    }
 }
 
 /// A state the CONSTRAINT prunes that a path ends in, which no level of the search holds
@@ -345,16 +351,38 @@ pub fn reconstruct<X: Expand>(
     let mut levels: Vec<Level> = Vec::new();
 
     let init = x.init().map_err(Error::Expand)?;
+    let pruned = x.init_pruned();
+    let init_at = x.init_at();
+    let kept = init.len();
+    let mut order: Vec<(u32, bool, usize)> = Vec::with_capacity(kept + pruned.len());
+    for i in 0..kept {
+        order.push((init_at.get(i).copied().unwrap_or(i as u32), false, i));
+    }
+    for j in 0..pruned.len() {
+        order.push((
+            init_at.get(kept + j).copied().unwrap_or((kept + j) as u32),
+            true,
+            j,
+        ));
+    }
+    order.sort_by_key(|&(at, _, _)| at);
     let mut first = Level::default();
     let mut bad = None;
-    for i in 0..init.len() {
-        if seen.insert(init.fingerprints[i]) {
-            if bad.is_none() && hit(init.codes[i]) {
+    let mut bad_pruned = None;
+    for (_, is_pruned, idx) in order {
+        if is_pruned {
+            if bad.is_none() && bad_pruned.is_none() && hit(pruned[idx]) {
+                bad_pruned = Some(idx);
+            }
+            continue;
+        }
+        if seen.insert(init.fingerprints[idx]) {
+            if bad.is_none() && bad_pruned.is_none() && hit(init.codes[idx]) {
                 bad = Some(first.len(w));
             }
             first
                 .words
-                .extend_from_slice(&init.words[i * w..(i + 1) * w]);
+                .extend_from_slice(&init.words[idx * w..(idx + 1) * w]);
             first.parents.push(usize::MAX);
             first.slots.push(u32::MAX);
         }
@@ -364,11 +392,7 @@ pub fn reconstruct<X: Expand>(
         return Err(Error::Limit(limit));
     }
     levels.push(first);
-    // TLC checks Init's pruned states with the rest, so a kept one failing the same way
-    // makes as short a trace
-    if bad.is_none()
-        && let Some(j) = x.init_pruned().iter().position(|&c| hit(c))
-    {
+    if let Some(j) = bad_pruned {
         return Ok(pruned_init(j));
     }
 
@@ -508,6 +532,7 @@ mod tests {
         /// The state whose slot 1 overflows
         over: Option<u64>,
         init_pruned: Vec<u32>,
+        init_at: Vec<u32>,
     }
 
     impl Expand for Counter {
@@ -580,6 +605,10 @@ mod tests {
         fn init_pruned(&self) -> &[u32] {
             &self.init_pruned
         }
+
+        fn init_at(&self) -> &[u32] {
+            &self.init_at
+        }
     }
 
     fn counter(init: &[u64], top: u64, bad: u64, run: usize) -> Counter {
@@ -593,6 +622,7 @@ mod tests {
             prune: None,
             over: None,
             init_pruned: Vec::new(),
+            init_at: Vec::new(),
         }
     }
 
@@ -640,6 +670,14 @@ mod tests {
         };
         let p = reconstruct(&mut c, Target::Invariant(1), 100).unwrap();
         assert_eq!((p.states, p.end), (states(&[3]), End::Last));
+        // when init_at places the pruned initial failure before the kept one, the pruned one wins
+        let mut c = Counter {
+            init_pruned: vec![1],
+            init_at: vec![1, 2, 0],
+            ..counter(&[0, 3], 9, 3, 2)
+        };
+        let p = reconstruct(&mut c, Target::Invariant(1), 100).unwrap();
+        assert_eq!(p, pruned_init(0));
     }
 
     #[test]

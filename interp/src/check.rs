@@ -13,7 +13,7 @@ use crate::action::{Label, Sink, enumerate_init, enumerate_named};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine};
 use crate::ir::Expr;
-use crate::load::{CheckKind, ConstantTarget, Program, SpecConstant};
+use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant};
 use crate::value::{Atom, Budget, Lazy, Value};
 
 /// When the interpreter gives a search up for the compiled pipeline
@@ -360,8 +360,12 @@ struct Search<'m, 'p> {
     start: Instant,
     /// The limit the search passed
     limit: Option<String>,
-    /// Whether the search kept as many states as `--slots` allows and met another
+    /// Whether the search kept as many states as `--slots` allows and met another, and
+    /// stopped on it
     full: bool,
+    /// Whether the search kept a distinct state past the `--slots` bound, which it checks as
+    /// TLC does to the level's end before it stops with `table full` ([`OnFull::EndOfLevel`])
+    past_slots: bool,
     /// What the process held in its resident set as the search started
     resident_base: u64,
     /// States kept since the memory the process holds was last read
@@ -535,6 +539,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         start,
         limit: None,
         full: false,
+        past_slots: false,
         resident_base: crate::memory::held().map_or(0, |h| h.resident),
         since_measured: 0,
         out_of_memory: None,
@@ -876,18 +881,39 @@ impl<'m, 'p> Search<'m, 'p> {
         Ok(InModel::Kept)
     }
 
-    /// Keeps `node`, a distinct state, unless `--slots` has no slot left for it, where the
-    /// compiled checker's fixed table fills before it checks the state, and the search stops
+    /// Keeps `node`, a distinct state. Where `--slots` has no slot left for it, the compiled
+    /// checker's fixed table is full: the search stops at once ([`OnFull::Stop`]), or keeps
+    /// the state, which the level's end never expands, to check the level in TLC's order
+    /// ([`OnFull::EndOfLevel`])
     fn keep(&mut self, node: Node) -> R<u32> {
         let index = self.nodes.len();
-        if self.prog.slots.is_some_and(|n| index as u64 >= n) {
-            self.full = true;
-            return Err(Fault::Unsupported("table full".into()));
+        if let Some(bound) = self.prog.slots
+            && index as u64 >= bound.max
+        {
+            match bound.on_full {
+                OnFull::Stop => return Err(self.table_full()),
+                OnFull::EndOfLevel => self.past_slots = true,
+            }
         }
         let id = node_id(index)?;
         self.nodes.push(node);
         self.stats.distinct = self.nodes.len() as u64;
         Ok(id)
+    }
+
+    /// Stops the search with `table full`
+    fn table_full(&mut self) -> Fault {
+        self.full = true;
+        Fault::Unsupported("table full".into())
+    }
+
+    /// Stops the search with `table full` at the end of a level, Init's included, that kept
+    /// a state past the `--slots` bound and found no failure
+    fn end_of_level(&mut self) -> R<()> {
+        match self.past_slots {
+            true => Err(self.table_full()),
+            false => Ok(()),
+        }
     }
 
     /// Makes room to keep one more state in the search's tables and in `queue`, or stops the
@@ -1116,6 +1142,7 @@ impl<'m, 'p> Search<'m, 'p> {
         if let Some(f) = found {
             return self.failed(f);
         }
+        self.end_of_level()?;
         self.stats.init = Some(InitCount {
             generated: self.stats.generated,
             distinct: self.stats.distinct,
@@ -1196,6 +1223,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 self.within_limits()?;
             }
+            self.end_of_level()?;
             level = next_level;
         }
         self.stats.queue = 0;

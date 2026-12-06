@@ -362,3 +362,19 @@ fn each_invariant_is_checked_alone() {
     let codes: Vec<Option<u32>> = (1..=2).map(|k| m.invariant_failed(&init, k)).collect();
     assert_eq!(codes, [Some(1), Some(2)]);
 }
+
+/// Cranelift's library BFS checks initial states (kept and pruned) in Init's generation order
+/// (`init_at`), reporting invariant B (code 2) at x = 0 before invariant A (code 1) at x = 1
+#[test]
+fn bfs_search_respects_init_at_order() {
+    let fixture = |name: &str| {
+        let src = std::fs::read_to_string(root().join(format!("ptx/fixtures/{name}.rs")))
+            .expect("read fixture");
+        CompiledModel::from_source(&src).expect("compile fixture")
+    };
+    let kept = fixture("init_order_gpu");
+    assert_eq!(bfs::search(&kept).stop, Some(Stop::Invariant(2)));
+
+    let pruned = fixture("init_order_pruned");
+    assert_eq!(bfs::search(&pruned).stop, Some(Stop::Pruned(2)));
+}

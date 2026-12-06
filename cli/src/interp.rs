@@ -157,8 +157,11 @@ fn unfit(opts: &CheckOptions) -> Option<&'static str> {
         "--coverage and --dump-dot"
     } else if opts.build_only {
         "--build-only"
-    } else if opts.generator.all_init {
+    } else if opts.generator.init == crate::generator::InitStates::All {
         "--all-init"
+    } else if opts.generator.init == crate::generator::InitStates::Emitted {
+        // tier 0 keeps one state per VIEW, not every state Init emits
+        "--emitted-init"
     } else if opts.compact.is_some() {
         // tier 0 keeps every state it finds in memory, so it would pass a search the compact
         // set's capacity stops, and could not refuse its bounds as the compiled tier does
@@ -834,7 +837,7 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Verdict {
         V::PropertyViolated { kind, property } => Verdict::PropertyViolated {
             kind: kind.name().to_string(),
             property,
-            stats: Some(stats(s)),
+            stats: Some(Box::new(stats(s))),
         },
         // TLC raises an error on an initial state while it computes them, exiting 75
         V::InvariantError {

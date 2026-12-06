@@ -28,8 +28,8 @@ const TICK: Duration = Duration::from_millis(250);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Snapshot {
     /// A breadth-first search at the start of expanding level `depth`, with `init` distinct
-    /// initial states once it has seen level 1 start
-    Bfs { depth: u64, generated: u64, distinct: u64, queue: u64, init: Option<u64> },
+    /// initial states and `init_generated` generated initial states once level 1 starts
+    Bfs { depth: u64, generated: u64, distinct: u64, queue: u64, init: Option<u64>, init_generated: Option<u64> },
     /// A depth-first search with `init` distinct initial states, iterating to behaviors of
     /// `depth` states
     Dfid { depth: u64, generated: u64, distinct: u64, init: u64 },
@@ -40,8 +40,8 @@ pub enum Snapshot {
 impl Snapshot {
     fn to_json(self) -> Value {
         match self {
-            Snapshot::Bfs { depth, generated, distinct, queue, init } => {
-                json!({"kind": "bfs", "depth": depth, "generated": generated, "distinct": distinct, "queue": queue, "init": init})
+            Snapshot::Bfs { depth, generated, distinct, queue, init, init_generated } => {
+                json!({"kind": "bfs", "depth": depth, "generated": generated, "distinct": distinct, "queue": queue, "init": init, "init_generated": init_generated})
             }
             Snapshot::Dfid { depth, generated, distinct, init } => {
                 json!({"kind": "dfid", "depth": depth, "generated": generated, "distinct": distinct, "init": init})
@@ -66,9 +66,11 @@ struct Latest {
     dirty: bool,
     /// Distinct initial states, once level 1 started
     init: Option<u64>,
+    /// Generated initial states (including pruned/duplicate ones), once level 1 started
+    init_generated: Option<u64>,
 }
 
-static LATEST: Mutex<Latest> = Mutex::new(Latest { snapshot: None, dirty: false, init: None });
+static LATEST: Mutex<Latest> = Mutex::new(Latest { snapshot: None, dirty: false, init: None, init_generated: None });
 
 /// What takes the events in place of progress lines, while it is set
 static HOOK: Mutex<Option<fn(Event)>> = Mutex::new(None);
@@ -86,7 +88,7 @@ pub fn set_hook(hook: Option<fn(Event)>) {
 
 /// Forgets the counts of an earlier search, for a process that runs the drivers more than once
 pub fn reset() {
-    *LATEST.lock().unwrap_or_else(PoisonError::into_inner) = Latest { snapshot: None, dirty: false, init: None };
+    *LATEST.lock().unwrap_or_else(PoisonError::into_inner) = Latest { snapshot: None, dirty: false, init: None, init_generated: None };
 }
 
 fn hook() -> Option<fn(Event)> {
@@ -169,11 +171,12 @@ pub fn level(depth: u64, generated: u64, distinct: u64, queue: u64) {
     let on = hook.is_none() && enabled();
     let snapshot = {
         let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
-        // as level 1 starts, every distinct state is an initial one
+        // as level 1 starts, every distinct and generated state is from Init
         if depth == 1 {
             l.init = Some(distinct);
+            l.init_generated = Some(generated);
         }
-        let s = Snapshot::Bfs { depth, generated, distinct, queue, init: l.init };
+        let s = Snapshot::Bfs { depth, generated, distinct, queue, init: l.init, init_generated: l.init_generated };
         l.snapshot = Some(s);
         l.dirty = on;
         s
@@ -187,8 +190,8 @@ pub fn level(depth: u64, generated: u64, distinct: u64, queue: u64) {
 /// its totals when the search stops on a violation or an error
 pub fn last_level() -> Option<Value> {
     match LATEST.lock().unwrap_or_else(PoisonError::into_inner).snapshot {
-        Some(Snapshot::Bfs { depth, generated, distinct, queue, init }) => {
-            Some(json!({"depth": depth, "generated": generated, "distinct": distinct, "queue": queue, "init": init}))
+        Some(Snapshot::Bfs { depth, generated, distinct, queue, init, init_generated }) => {
+            Some(json!({"depth": depth, "generated": generated, "distinct": distinct, "queue": queue, "init": init, "init_generated": init_generated}))
         }
         _ => None,
     }
@@ -222,8 +225,8 @@ mod tests {
 
     #[test]
     fn lines_carry_each_kind_of_count() {
-        let bfs = Snapshot::Bfs { depth: 3, generated: 10, distinct: 7, queue: 2, init: Some(1) }.to_json();
-        assert_eq!(bfs, json!({"kind": "bfs", "depth": 3, "generated": 10, "distinct": 7, "queue": 2, "init": 1}));
+        let bfs = Snapshot::Bfs { depth: 3, generated: 10, distinct: 7, queue: 2, init: Some(1), init_generated: Some(2) }.to_json();
+        assert_eq!(bfs, json!({"kind": "bfs", "depth": 3, "generated": 10, "distinct": 7, "queue": 2, "init": 1, "init_generated": 2}));
         let sim = Snapshot::Simulate { generated: 5, traces: 1 }.to_json();
         assert_eq!(sim, json!({"kind": "simulate", "generated": 5, "traces": 1}));
         let dfid = Snapshot::Dfid { depth: 4, generated: 9, distinct: 6, init: 2 }.to_json();

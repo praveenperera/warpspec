@@ -719,18 +719,31 @@ fn a_symmetry_set_of_fewer_than_two_is_ignored() {
 
 #[test]
 fn slots_fill_where_the_compiled_checkers_table_does() {
-    // x = 5 fails Inv as the sixth distinct state, which five slots cannot hold
+    // x = 5 fails Inv as the sixth distinct state, which five slots cannot hold, but its
+    // level is checked to the end, so the failure is TLC's with TLC's totals
     let with = |slots| Options {
         slots: Some(slots),
         ..Options::default()
     };
+    let r = run_with("SlotsFull", "SlotsFull", &with(5)).expect("a report");
     assert_eq!(
-        run_with("SlotsFull", "SlotsFull", &with(5)),
-        Err(Stop::TableFull)
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (6, 6, 6)
     );
     assert_eq!(
         violated(run_with("SlotsFull", "SlotsFull", &with(6))),
         "Inv"
+    );
+    // x = 3 has no slot and passes Inv, so the table is full at its level's end
+    assert_eq!(
+        run_with("SlotsFull", "SlotsFull", &with(3)),
+        Err(Stop::TableFull)
     );
 }
 

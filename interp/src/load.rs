@@ -90,14 +90,51 @@ pub struct Program {
     /// The constant definitions TLC evaluates at startup for what they print or set
     pub(crate) startup: Vec<OpId>,
     pub(crate) check_deadlock: bool,
-    /// The most distinct states the search keeps (`--slots`)
-    pub(crate) slots: Option<u64>,
+    /// The fixed fingerprint table the compiled checker would fill (`--slots`)
+    pub(crate) slots: Option<SlotBound>,
     /// What Next does with its conjuncts once every variable is assigned
     pub(crate) after_assigned: AfterAssigned,
     /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
     pub(crate) max_set_size: u64,
     /// Why each PROPERTY is checked as it is, as the generator words it
     pub(crate) notes: Vec<String>,
+}
+
+/// The `--slots` bound on the distinct states a fixed fingerprint table holds, and what the
+/// compiled checker does once it is full
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotBound {
+    pub(crate) max: u64,
+    pub(crate) on_full: OnFull,
+}
+
+/// What a search does with a distinct state past a full fixed table
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnFull {
+    /// Stops at once: a model with runtime operators, whose later prints and register writes
+    /// would run out of TLC's order, or with a SYMMETRY or VIEW, where a state with no slot may
+    /// stand for one dropped earlier, which TLC never checks
+    Stop,
+    /// Checks the rest of the level in TLC's order, the states with no slot included, so a
+    /// failure there is TLC's first, and stops with `table full` at the level's end
+    EndOfLevel,
+}
+
+/// Whether `e` calls one of TLC's runtime operators, whose effects or values depend on when
+/// TLC evaluates them
+fn calls_runtime(e: &Expr) -> bool {
+    if matches!(
+        e,
+        Expr::Builtin(
+            Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime,
+            _
+        )
+    ) {
+        return true;
+    }
+    let mut any = false;
+    e.each_child(&mut |c| any = any || calls_runtime(c));
+    any
 }
 
 /// A conjunct of the SPECIFICATION that names a constant, which TLC evaluates as it reads the
@@ -1355,9 +1392,21 @@ impl<'a> Loader<'a> {
         } = self;
         // the compiled tier's liveness pass checks initial-state and [][A]_v PROPERTIES on its
         // own graph and takes no --slots, so a bound on the plain table does not stop those runs
+        let runtime = ops.iter().any(|op| calls_runtime(&op.body))
+            || init.iter().chain([&next]).any(calls_runtime)
+            || invariants.iter().any(|(_, e)| calls_runtime(e))
+            || constraints
+                .iter()
+                .chain(&action_constraints)
+                .any(calls_runtime);
+        let on_full = match runtime || view.is_some() || symmetry.is_some() {
+            true => OnFull::Stop,
+            false => OnFull::EndOfLevel,
+        };
         let slots = (init_props.is_empty() && action_props.is_empty())
             .then_some(opts.slots)
-            .flatten();
+            .flatten()
+            .map(|max| SlotBound { max, on_full });
         Ok(Program {
             interner,
             vars: var_names,

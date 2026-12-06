@@ -1,0 +1,480 @@
+//! `--continue` reports the invariants TLC's `-continue` reports: every invariant an initial
+//! state fails, whether the CONSTRAINT keeps or prunes it, and on a later state only the
+//! first in the cfg's order that fails. A run without `--continue` stops on the first
+//! failure in Init's order alone
+
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::Value;
+
+use crate::harness::{cache_dir, counts, generator, json, repo, run, stdout};
+use crate::support::{BACKENDS, arg, write_spec};
+
+/// x counts 0..3 from `init`; First and Second both fail at x = 1, Third at x = 2, and
+/// `small` is the CONSTRAINT, when there is one
+fn spec(name: &str, init: &str, small: bool) -> (String, String) {
+    let tla = format!(
+        "---- MODULE {name} ----
+EXTENDS Naturals
+VARIABLE x
+Init == {init}
+Next == x < 3 /\\ x' = x + 1
+First == x # 1
+Second == x # 1
+Third == x # 2
+Small == x < 1
+====
+"
+    );
+    let constraint = if small { "CONSTRAINT Small\n" } else { "" };
+    let cfg = format!(
+        "INIT Init\nNEXT Next\n{constraint}INVARIANT First\nINVARIANT Second\nINVARIANT Third\nCHECK_DEADLOCK FALSE\n"
+    );
+    (tla, cfg)
+}
+
+/// Each failure `--continue` lists: its invariant, how many states failed it, the least
+/// depth of one and the `x`s of its trace
+type Failures = Vec<(String, u64, u64, Vec<i64>)>;
+
+fn check(dir: &Path, name: &str, init: &str, small: bool, backend: &str, extra: &[&str]) -> Value {
+    let (tla, cfg) = spec(name, init, small);
+    let (spec, conf) = write_spec(dir, name, &tla, &cfg);
+    let mut args = vec![
+        "check",
+        arg(&spec),
+        arg(&conf),
+        "--cpu",
+        "--cpu-backend",
+        backend,
+        "--json",
+    ];
+    args.extend_from_slice(extra);
+    let out = run(&args);
+    let v = json(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(12),
+        "{name} {backend} {extra:?}: {v}"
+    );
+    v
+}
+
+fn xs(trace: &Value) -> Vec<i64> {
+    trace
+        .as_array()
+        .unwrap_or_else(|| panic!("a trace: {trace}"))
+        .iter()
+        .map(|s| s["vars"]["x"].as_i64().expect("x"))
+        .collect()
+}
+
+fn failures(v: &Value) -> Failures {
+    v["violations"]
+        .as_array()
+        .unwrap_or_else(|| panic!("violations: {v}"))
+        .iter()
+        .map(|f| {
+            let n = |k: &str| f[k].as_u64().unwrap_or_else(|| panic!("{k}: {f}"));
+            (
+                f["name"].as_str().expect("a name").to_string(),
+                n("states"),
+                n("depth"),
+                xs(&f["trace"]),
+            )
+        })
+        .collect()
+}
+
+fn f(name: &str, states: u64, depth: u64, trace: &[i64]) -> (String, u64, u64, Vec<i64>) {
+    (name.to_string(), states, depth, trace.to_vec())
+}
+
+/// TLC 2026.11.28 and 2026.12.01 (`-continue -workers 1`) on each case: the invariants it
+/// reports, in order, its `(distinct, generated, depth)` counts, and the trace a stopping run
+/// gives
+#[test]
+fn continue_reports_what_tlc_continue_reports() {
+    struct Case {
+        name: &'static str,
+        init: &'static str,
+        small: bool,
+        counts: (u64, u64, u64),
+        want: Failures,
+        stop: &'static [i64],
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        // a kept successor failing First and Second: First, then Third one level deeper
+        Case {
+            name: "TwoKept",
+            init: "x = 0",
+            small: false,
+            counts: (4, 4, 4),
+            want: vec![f("First", 1, 2, &[0, 1]), f("Third", 1, 3, &[0, 1, 2])],
+            stop: &[0, 1],
+        },
+        // a pruned successor failing both: First alone
+        Case {
+            name: "TwoPruned",
+            init: "x = 0",
+            small: true,
+            counts: (1, 2, 1),
+            want: vec![f("First", 1, 2, &[0, 1])],
+            stop: &[0, 1],
+        },
+        // a kept initial state failing both: each, then Third
+        Case {
+            name: "TwoKeptInit",
+            init: "x \\in {0, 1}",
+            small: false,
+            counts: (4, 5, 3),
+            want: vec![
+                f("First", 1, 1, &[1]),
+                f("Second", 1, 1, &[1]),
+                f("Third", 1, 2, &[1, 2]),
+            ],
+            stop: &[1],
+        },
+        // a pruned initial state failing both: each, and First again on the pruned
+        // successor x = 1 of x = 0
+        Case {
+            name: "TwoPrunedInit",
+            init: "x \\in {0, 1}",
+            small: true,
+            counts: (1, 3, 1),
+            want: vec![f("First", 2, 1, &[1]), f("Second", 1, 1, &[1])],
+            stop: &[1],
+        },
+    ];
+    for c in cases {
+        for b in BACKENDS {
+            let v = check(dir.path(), c.name, c.init, c.small, b, &["--continue"]);
+            assert_eq!(counts(&v), c.counts, "{} {b}: {v}", c.name);
+            assert_eq!(failures(&v), c.want, "{} {b}: {v}", c.name);
+            let v = check(dir.path(), c.name, c.init, c.small, b, &[]);
+            assert_eq!(v["violation"]["property"], "First", "{} {b}: {v}", c.name);
+            assert_eq!(xs(&v["trace"]), c.stop, "{} {b}: {v}", c.name);
+        }
+    }
+}
+
+/// An evaluation error in an initial state's invariant — whether the CONSTRAINT prunes or
+/// keeps that initial state — stops TLC `-continue` inside Init with exit 75, without
+/// checking later invariants or initial states or expanding Next, without printing an
+/// Init-completion line, and with the distinct initial states still left on the queue
+/// (verified against TLC 2026.11.28 `-workers 1 -continue`)
+#[test]
+fn an_initial_invariant_error_stops_init_under_continue() {
+    struct Case {
+        name: &'static str,
+        constraint: Option<&'static str>,
+        invs: &'static str,
+        counts: (u64, u64, u64),
+        cont_exit: i32,
+        stop_exit: i32,
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        // x = 1 pruned, fails First then divides by zero in Bad: TLC exits 75 (2 gen, 1 dist)
+        Case {
+            name: "PrunedError",
+            constraint: Some("x # 1"),
+            invs: "First Bad Last",
+            counts: (1, 2, 1),
+            cont_exit: 12,
+            stop_exit: 12,
+        },
+        // x = 1 kept (no CONSTRAINT), fails First then divides by zero in Bad: 2 gen, 2 dist
+        Case {
+            name: "KeptError",
+            constraint: None,
+            invs: "First Bad Last",
+            counts: (2, 2, 1),
+            cont_exit: 12,
+            stop_exit: 12,
+        },
+        // x = 0 pruned, x = 1 kept by CONSTRAINT, fails First then Bad: 2 gen, 1 dist
+        Case {
+            name: "KeptErrorConstrained",
+            constraint: Some("x # 0"),
+            invs: "First Bad Last",
+            counts: (1, 2, 1),
+            cont_exit: 12,
+            stop_exit: 12,
+        },
+        // only Bad configured on pruned x = 1: check --continue also exits 75
+        Case {
+            name: "PrunedOnlyBad",
+            constraint: Some("x # 1"),
+            invs: "Bad",
+            counts: (1, 2, 1),
+            cont_exit: 75,
+            stop_exit: 75,
+        },
+        // only Bad configured on kept x = 1: check --continue also exits 75
+        Case {
+            name: "KeptOnlyBad",
+            constraint: None,
+            invs: "Bad",
+            counts: (2, 2, 1),
+            cont_exit: 75,
+            stop_exit: 75,
+        },
+    ];
+
+    for c in cases {
+        let (name, constraint, invs, want_counts, cont_exit, stop_exit) = (
+            c.name,
+            c.constraint,
+            c.invs,
+            c.counts,
+            c.cont_exit,
+            c.stop_exit,
+        );
+        let small = constraint
+            .map(|c| format!("Small == {c}\n"))
+            .unwrap_or_default();
+        let tla = format!(
+            "---- MODULE {name} ----
+EXTENDS Integers
+VARIABLE x
+Init == x \\in 0..2
+Next == UNCHANGED x
+{small}First == x # 1
+Bad == IF x = 1 THEN (1 \\div (x - 1) = 1) ELSE TRUE
+Last == x # 1
+====
+"
+        );
+        let con_cfg = if constraint.is_some() {
+            "CONSTRAINT Small\n"
+        } else {
+            ""
+        };
+        let cfg =
+            format!("INIT Init\nNEXT Next\n{con_cfg}INVARIANTS {invs}\nCHECK_DEADLOCK FALSE\n");
+        let (spec, conf) = write_spec(dir.path(), name, &tla, &cfg);
+        let has_first = invs.contains("First");
+        let want_failures = if has_first {
+            vec![f("First", 1, 1, &[1]), f("Bad", 1, 1, &[1])]
+        } else {
+            vec![f("Bad", 1, 1, &[1])]
+        };
+
+        for b in BACKENDS {
+            // `warpspec check --continue`
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--continue",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(cont_exit), "{name} {b}: {v}");
+            assert_eq!(counts(&v), want_counts, "{name} {b}: {v}");
+            assert_eq!(failures(&v), want_failures, "{name} {b}: {v}");
+
+            // `warpspec tlc -continue`: TLC exits 75 in Init with no Init-completion line and
+            // distinct states left on the queue
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .args([
+                    "tlc",
+                    "-workers",
+                    "1",
+                    "-continue",
+                    "-config",
+                    arg(&conf),
+                    arg(&spec),
+                ])
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env("WARPSPEC_GEN", generator())
+                .env("WARPSPEC_NO_GPU", "1")
+                .env("WARPSPEC_CPU_BACKEND", b)
+                .current_dir(repo())
+                .output()
+                .expect("run warpspec tlc");
+            let text = stdout(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(75),
+                "{name} {b} tlc -continue:\n{text}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !text.contains("Finished computing initial states"),
+                "{name} {b}: Init did not finish:\n{text}"
+            );
+            assert!(
+                text.contains("Evaluating invariant Bad failed on an initial state"),
+                "{name} {b}:\n{text}"
+            );
+            if has_first {
+                assert!(
+                    text.contains("Error: Invariant First is violated by the initial state:"),
+                    "{name} {b}:\n{text}"
+                );
+            }
+            assert!(
+                !text.contains("Invariant Last"),
+                "{name} {b}: Last should not be checked after Bad:\n{text}"
+            );
+            let (dist, gen_n, depth) = want_counts;
+            let stats_line = format!(
+                "{gen_n} states generated, {dist} distinct states found, {dist} states left on queue."
+            );
+            assert!(text.contains(&stats_line), "{name} {b}:\n{text}");
+            assert!(
+                text.contains(&format!(
+                    "The depth of the complete state graph search is {depth}."
+                )),
+                "{name} {b}:\n{text}"
+            );
+
+            // normal stopping `warpspec check`
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(stop_exit), "{name} {b} stop: {v}");
+            assert_eq!(xs(&v["trace"]), vec![1], "{name} {b} stop: {v}");
+            if has_first {
+                assert_eq!(v["violation"]["property"], "First", "{name} {b} stop: {v}");
+            } else {
+                assert_eq!(v["error"]["invariant"], "Bad", "{name} {b} stop: {v}");
+            }
+        }
+    }
+}
+
+/// A failure `--continue` lists: its kind, its invariant, how many states failed it, the
+/// least depth of one and the `x`s of its trace
+type Listed = (String, Option<String>, u64, u64, Vec<i64>);
+
+/// Init generates x = 0 and x = 1, then a branch that raises. TLC 2026.12.01 (`-continue
+/// -workers 1`) on `UnreachedInit` stops on the division by zero in Inv at x = 1 and never
+/// generates the raising branch; on `ReachedInit` Inv is false at x = 1, which -continue goes
+/// past, so Init's walk reaches the branch and its Assert stops TLC after it reports the
+/// violation. Both exit 75 with 2 generated, 2 distinct, 2 left on the queue and depth 1. The
+/// native `--continue` lists exactly the failures reached, and ranks a false invariant first
+/// for its exit code
+#[test]
+fn an_initial_invariant_error_stops_init_before_a_later_raising_branch() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = |name: &str, inv: &str| {
+        format!(
+            "---- MODULE {name} ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == \\/ x = 0
+        \\/ x = 1
+        \\/ x = 2 /\\ Assert(FALSE, \"unreached\")
+Next == UNCHANGED x
+Inv == {inv}
+====
+"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let listed = |v: &Value| -> Vec<Listed> {
+        v["violations"]
+            .as_array()
+            .unwrap_or_else(|| panic!("violations: {v}"))
+            .iter()
+            .map(|f| {
+                let n = |k: &str| f[k].as_u64().unwrap_or_else(|| panic!("{k}: {f}"));
+                let trace = if f["trace"].is_null() {
+                    Vec::new()
+                } else {
+                    xs(&f["trace"])
+                };
+                (
+                    f["kind"].as_str().expect("a kind").to_string(),
+                    f["name"].as_str().map(str::to_string),
+                    n("states"),
+                    n("depth"),
+                    trace,
+                )
+            })
+            .collect()
+    };
+    let inv = |kind: &str| (kind.to_string(), Some("Inv".to_string()), 1, 1, vec![1]);
+    let init = ("init_evaluation".to_string(), None, 0, 0, Vec::new());
+    let cases = [
+        (
+            "UnreachedInit",
+            "IF x = 1 THEN 1 \\div (x - 1) = 0 ELSE TRUE",
+            75,
+            vec![inv("evaluation")],
+        ),
+        ("ReachedInit", "x # 1", 12, vec![inv("invariant"), init]),
+    ];
+    for (name, body, exit, want) in cases {
+        let (spec, conf) = write_spec(dir.path(), name, &spec(name, body), cfg);
+        let reached = want.len() == 2;
+        for b in BACKENDS {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--threads",
+                "1",
+                "--continue",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(exit), "{name} {b}: {v}");
+            assert_eq!(counts(&v), (2, 2, 1), "{name} {b}: {v}");
+            assert_eq!(listed(&v), want, "{name} {b}: {v}");
+
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .args([
+                    "tlc",
+                    "-workers",
+                    "1",
+                    "-continue",
+                    "-config",
+                    arg(&conf),
+                    arg(&spec),
+                ])
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env("WARPSPEC_GEN", generator())
+                .env("WARPSPEC_NO_GPU", "1")
+                .env("WARPSPEC_CPU_BACKEND", b)
+                .current_dir(repo())
+                .output()
+                .expect("run warpspec tlc");
+            let text = stdout(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(75),
+                "{name} {b} tlc -continue:\n{text}"
+            );
+            assert_eq!(
+                text.contains("Evaluating Init failed"),
+                reached,
+                "{name} {b} tlc -continue:\n{text}"
+            );
+            assert!(
+                text.contains(
+                    "2 states generated, 2 distinct states found, 2 states left on queue."
+                ),
+                "{name} {b} tlc -continue:\n{text}"
+            );
+        }
+    }
+}

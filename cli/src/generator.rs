@@ -51,14 +51,29 @@ pub struct GenFlags {
     /// successor the CONSTRAINT prunes keeps the element TLC reads on it
     pub seq_cap_room: bool,
     pub skip_liveness: bool,
-    /// Keep every initial state, not one per VIEW (`--all-init`), as `warpspec conform` does
-    pub all_init: bool,
+    /// Which of the states Init emits the model keeps
+    pub init: InitStates,
     /// What Next does with its conjuncts once every variable is assigned: TLC's Boolean test,
     /// or under `warpspec tlc -nowarning` its walk (`--walk-assigned`)
     pub after_assigned: AfterAssigned,
     /// TLC's `-maxSetSize` bound on constructed enumerated sets (`--max-set-size`); `None`
     /// uses TLC's default 1,000,000
     pub max_set_size: Option<u64>,
+}
+
+/// Which of the states Init emits a generated model keeps
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InitStates {
+    /// Each state once, with each VIEW evaluated as TLC's search fingerprints them; the search
+    /// keeps the first state of each view
+    #[default]
+    Distinct,
+    /// Each state once with no VIEW evaluated (`--all-init`), as `warpspec conform` matches a
+    /// log that may start in any of them
+    All,
+    /// Every state Init emits, in its order, repeats included (`--emitted-init`), as TLC's
+    /// simulator checks each emission and picks a behavior's first state among them
+    Emitted,
 }
 
 /// What one generator run does with the effects of evaluating the constants: TLC's prints, the
@@ -622,8 +637,14 @@ fn run(
     if flags.skip_liveness {
         cmd.arg("--skip-liveness");
     }
-    if flags.all_init {
-        cmd.arg("--all-init");
+    match flags.init {
+        InitStates::Distinct => {}
+        InitStates::All => {
+            cmd.arg("--all-init");
+        }
+        InitStates::Emitted => {
+            cmd.arg("--emitted-init");
+        }
     }
     if flags.after_assigned == AfterAssigned::Walk {
         cmd.arg("--walk-assigned");
@@ -1049,12 +1070,12 @@ pub fn input_key(
         .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE);
     part(
         format!(
-            "{:?} {:?} {} {} {} {:?} {}",
+            "{:?} {:?} {} {} {:?} {:?} {}",
             flags.ints,
             flags.seq_words,
             flags.seq_cap_room,
             flags.skip_liveness,
-            flags.all_init,
+            flags.init,
             flags.after_assigned,
             max_set_size,
         )

@@ -100,6 +100,7 @@ fn toy() -> Model {
             liveness: None,
             runtime: None,
             pruned: Default::default(),
+            init_at: Vec::new(),
             symmetry: false,
             int_bits: 64,
         },

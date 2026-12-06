@@ -8,7 +8,7 @@ use std::time::Instant;
 use color_eyre::eyre::Result;
 use serde_json::{Value, json};
 
-use super::{Config, Counts, Engine, Expanded, Faults, Handed, MIN_PIECE, Misses, Store, decode, par_sort, search};
+use super::{Config, Counts, Engine, Expanded, Faults, Handed, MIN_PIECE, Misses, Overflowed, Store, decode, par_sort, search};
 use crate::checkpoint::{CheckpointArgs, Mode, Session};
 use crate::cset;
 use crate::generated::{Auto, CSet, FpTable, GenSink, LevelSink, Spec, par_over, peak_rss, summary};
@@ -72,7 +72,7 @@ impl<P: Spec> Engine for Cpu<P> {
                 || LevelSink::<P>::bounded(level, probes),
                 |sink, s| {
                     if P::successors(s, inline, sink) == 0 && P::meta().check_deadlock {
-                        sink.err |= ERR_DEADLOCK;
+                        sink.deadlock();
                     }
                 },
             )
@@ -87,6 +87,7 @@ impl<P: Spec> Engine for Cpu<P> {
             c.gen_in += s.gen_in;
             // a successor CONSTRAINT pruned failed an invariant TLC still checks on it
             c.expand.add(Faults { err: s.err, inv: s.inv });
+            c.late.add(s.late);
             cands.extend(s.cand.0);
         }
 
@@ -105,8 +106,10 @@ impl<P: Spec> Engine for Cpu<P> {
                 }
             }
 
-            // a pruned successor is never a miss, so the invariant it failed rides along here
-            return Ok(Expanded::Overflow(Faults { err: c.expand.err & (ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT), inv: c.expand.inv }));
+            // a pruned successor is never a miss, so the invariant it failed rides along here,
+            // and the first failure past the full table after every kept successor's
+            let spec = ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT;
+            return Ok(Expanded::Overflow(Overflowed { before: Faults { err: c.expand.err & spec, inv: c.expand.inv }, after: Faults { err: c.late.err & spec, inv: c.late.inv } }));
         }
 
         // the misses' invariants are checked once the runs show which are new, in `check_new`
@@ -231,15 +234,24 @@ pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: H
     Ok(summary::<P>("cpu", &tot, secs, extra))
 }
 
-/// `gen-cpu-bfs --compact <nb> --spill`: the hot tier holds `nb` buckets and the level table
-/// `slots` slots, and a frontier chunk `slots / 8` states
-pub(crate) fn run<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, cfg: &Config, ck: &CheckpointArgs, deadlock: bool) -> Result<Value> {
+/// The sizes of the spill tier's tables
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tables {
+    /// The level table's slots, a frontier chunk holding an eighth as many states
+    pub slots: u64,
+    /// The hot tier's buckets (`--compact <nb>`)
+    pub buckets: u64,
+}
+
+/// `gen-cpu-bfs --compact <nb> --spill`, its tables sized by `tables`
+pub(crate) fn run<P: Spec>(inline: bool, threads: usize, tables: Tables, cfg: &Config, ck: &CheckpointArgs, deadlock: bool, gate: crate::init_order::Gate) -> Result<Value> {
+    let Tables { slots, buckets: nb } = tables;
     let mut ck = Session::open::<P>(ck, Mode::Spill, deadlock)?;
     let t_alloc = Instant::now();
     let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8).max(1) as usize, grow: false, _p: PhantomData };
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
-    let (tot, spill, paused) = search::<P, _>(&mut eng, cfg, threads, false, ck.as_mut(), deadlock, true)?;
+    let (tot, spill, paused) = search::<P, _>(&mut eng, cfg, threads, false, ck.as_mut(), deadlock, gate)?;
     let secs = start.elapsed().as_secs_f64();
     let g = eng.hot.g;
     let out = summary::<P>("cpu", &tot, secs, json!({"threads": threads, "level_slots": slots, "alloc_s": alloc_s, "inline": inline, "compact": {"buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes()}, "spill": spill}));
@@ -260,7 +272,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         let cfg = Config { dir, ram: 1 << 30 };
         let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(1 << 16)?, threads: 4, inline: false, chunk: 1024, grow, _p: PhantomData };
-        let (t, _, _) = search::<P, _>(&mut eng, &cfg, 4, false, None, P::meta().check_deadlock, true)?;
+        let (t, _, _) = search::<P, _>(&mut eng, &cfg, 4, false, None, P::meta().check_deadlock, crate::init_order::Gate::Muted(crate::trace::PrunedChecks::Checked))?;
         Ok((t.distinct, t.gen_all, t.depth))
     }
 

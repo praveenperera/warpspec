@@ -787,6 +787,73 @@ fn simulation_matches_the_interpreter() {
     assert_eq!(mc.mem.words(codes, n), want);
 }
 
+/// Direct PTX `ws_tr_eval` paired with `ModelMeta::first_init_failure` resolves depth-0
+/// failures in Init's order (`init_at`), both for kept-only (`InitOrderGpu`: invariant B at
+/// x = 0 before invariant A at x = 1) and for pruned-before-kept (`InitOrderPruned`: pruned
+/// x = 0 failing B at init_at = 0 before kept x = 1 failing A at init_at = 1)
+#[test]
+fn init_order_resolves_earliest_failing_initial_state() {
+    use warpspec_lir::meta::{InitItem, ModelMeta, Stop};
+
+    let eval_init = |name: &str| {
+        let m = model(name);
+        let meta = ModelMeta::new(name, &m, None);
+        let p = ptx(&m);
+        let n = meta.init_states() as u64;
+        let mut mc = Machine::new(&p);
+        let cur = mc.mem.buffer(meta.init.len() as u64);
+        mc.mem.write_words(cur, &meta.init);
+        let fp = mc.mem.buffer(n.max(1));
+        let code = mc.mem.buffer(n.div_ceil(2).max(1));
+        sim(mc.launch("ws_tr_eval", &[cur, n, fp, code], n)).expect("ws_tr_eval runs");
+        let fps = mc.mem.words(fp, n);
+        let codes = u32s(&mc, code, n);
+        (meta, fps, codes)
+    };
+
+    // InitOrderGpu: x = 0 fails B (code 2), x = 1 fails A (code 1) -> B at Kept(0)
+    let (meta, fps, codes) = eval_init("init_order_gpu");
+    assert_eq!(codes, vec![2, 1]);
+    let first = meta
+        .first_init_failure(&codes, Some(&fps))
+        .expect("init failure");
+    assert_eq!(first.item, InitItem::Kept(0));
+    assert_eq!(
+        first.stop,
+        Stop::in_init(
+            1,
+            2,
+            warpspec_lir::meta::InitCutoff {
+                generated: 1,
+                distinct: 1,
+            },
+        )
+    );
+    assert_eq!(meta.invariant_names[(first.stop.inv - 1) as usize], "B");
+
+    // InitOrderPruned: pruned x = 0 fails B (code 2, init_at 0) before kept x = 1 fails A
+    // (code 1, init_at 1) -> B at Pruned(0)
+    let (meta, fps, codes) = eval_init("init_order_pruned");
+    assert_eq!(meta.init_at, vec![1, 2, 0]);
+    assert_eq!(codes, vec![1, 0]);
+    let first = meta
+        .first_init_failure(&codes, Some(&fps))
+        .expect("pruned init failure");
+    assert_eq!(first.item, InitItem::Pruned(0));
+    assert_eq!(
+        first.stop,
+        Stop::in_init(
+            1,
+            2,
+            warpspec_lir::meta::InitCutoff {
+                generated: 1,
+                distinct: 0,
+            },
+        )
+    );
+    assert_eq!(meta.invariant_names[(first.stop.inv - 1) as usize], "B");
+}
+
 fn want_failure(r: &Run) -> (u64, Ended) {
     r.1.expect("a failing behavior")
 }

@@ -1,0 +1,38 @@
+{
+  "format": "warpspec-checkpoint",
+  "version": 1,
+  "seq": 0,
+  "data": "ckpt-0",
+  "mode": "plain",
+  "identity": {
+    "source_hash": "b7f478664f091d22",
+    "state_words": 1,
+    "invariants": [],
+    "check_deadlock": false,
+    "init_generated": 2,
+    "little_endian": true
+  },
+  "totals": {
+    "generated_all": 7,
+    "generated_in_model": 6,
+    "distinct": 6,
+    "depth": 5,
+    "widest_level": 1
+  },
+  "visited": [
+    {
+      "file": "visited-0.bin",
+      "words": 6,
+      "sum": "8803c6d6feaffed9",
+      "kind": "keys"
+    }
+  ],
+  "frontier": {
+    "file": "frontier.bin",
+    "words": 1,
+    "sum": "dc9dfabbf78993ea",
+    "states": 1
+  },
+  "milliseconds": 607,
+  "checksum": "f3fcce1bb8a2f701"
+}

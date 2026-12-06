@@ -89,6 +89,21 @@ mod tlc_module_errors;
 #[path = "soundness_audit/domain_forms.rs"]
 mod domain_forms;
 
+#[path = "soundness_audit/print_order.rs"]
+mod print_order;
+
+#[path = "soundness_audit/symmetry_storage.rs"]
+mod symmetry_storage;
+
+#[path = "soundness_audit/continue_invariants.rs"]
+mod continue_invariants;
+
+#[path = "soundness_audit/init_order.rs"]
+mod init_order;
+
+#[path = "soundness_audit/full_table.rs"]
+mod full_table;
+
 #[path = "soundness_audit/view_liveness.rs"]
 mod view_liveness;
 
