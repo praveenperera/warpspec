@@ -81,6 +81,10 @@ pub enum FrameKind {
     /// A POSTCONDITION, evaluated once after the run with constant control, where
     /// `TLCGet`'s counters and `CounterExample` read the finished run
     Postcondition,
+    /// The constant parts of the temporal formulas TLC evaluates once as it builds the
+    /// liveness tableau, before the ASSUMEs, whose prints stand whether or not it then
+    /// refuses a formula (`Liveness.astToLive`)
+    Tableau,
 }
 
 /// TLCExt's `Trace` at one state: `states[span]`, the behavior from its initial state up to

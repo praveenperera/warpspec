@@ -9,7 +9,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, arg, check_modes, write_spec};
+use crate::support::{BACKENDS, Verdict, arg, assert_verdict, check_modes, write_spec};
 
 /// The exit code and report of checking module `M` with `tla` and `cfg` beside `helper`
 fn check(tla: &str, cfg: &str, helper: Option<&str>, backend: &str) -> (Option<i32>, Value) {
@@ -439,6 +439,36 @@ fn subseteq_sorts_its_left_side_first() {
                 assert_eq!(code, Some(75), "{set} on {at}: {v}");
             }
         }
+    }
+}
+
+/// TLC sorts the left side of `\subseteq` with no comparison when it holds one element, so
+/// it never normalizes `{TRUE, 1}` there: against `{}` or an untyped model value no member
+/// compares it, and the subset is FALSE (exit 0, 2 distinct, 3 generated), while against
+/// `{0}`'s set TLC compares the two sets and stops, on the first state checked (exit 75)
+/// or on the step to `x = 1` (exit 76)
+#[test]
+fn subseteq_compares_a_lone_left_element_only_where_the_right_side_does() {
+    let spec = |guard: &str, of: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nCONSTANT m\nInit == x = 0\nNext == x' = (x + 1) % 2\nInv == ({guard}) \\/ ~({{{{TRUE, 1}}}} \\subseteq {of})\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\nINVARIANT Inv\n";
+    for (guard, of, want) in [
+        ("x = 0", "{}", Verdict::Ok(2, 3)),
+        ("x = 1", "{}", Verdict::Ok(2, 3)),
+        ("x = 0", "{m}", Verdict::Ok(2, 3)),
+        ("x = 1", "{m}", Verdict::Ok(2, 3)),
+        ("x = 0", "{{0}}", Verdict::ErrorTrace(76, "x", &["0", "1"])),
+        ("x = 1", "{{0}}", Verdict::Error(75)),
+        (
+            "x = 0",
+            "{{0, 2, 3}}",
+            Verdict::ErrorTrace(76, "x", &["0", "1"]),
+        ),
+    ] {
+        assert_verdict(&format!("{guard} / {of}"), &spec(guard, of), cfg, &[], want);
     }
 }
 

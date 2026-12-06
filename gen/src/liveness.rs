@@ -19,6 +19,71 @@ use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup, witness_groups};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use warpspec_syntax::lower::Ast;
 
+/// Why TLC fails to build the liveness tableau of a temporal formula, each with TLC's own
+/// message (`Liveness.astToLive`), which the CLI reads back to give TLC's message code
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableauError {
+    /// A constant part that is no Boolean (`EC.TLC_EXPECTED_VALUE`), with the expression as
+    /// SANY prints it: a numeral's image, else TLC's value for it, as the generator keeps no
+    /// source location of an expression, which SANY prints for any other
+    NotBoolean(String),
+    /// `<><<A>>_v` under no `[]` (`EC.TLC_LIVE_WRONG_FORMULA_FORMAT`)
+    ActionForm,
+    /// `x \div 0` in a constant part (`EC.TLC_MODULE_DIVISION_BY_ZERO`), which TLC frames
+    /// inside the EvalException it reports as its general error
+    DivisionByZero,
+    /// Any other error evaluating a constant part, as the generator words it, which TLC
+    /// reports as an EvalException
+    Eval(String),
+}
+
+impl TableauError {
+    /// TLC's words for `NotBoolean`, before the expression
+    pub const NOT_BOOLEAN: &str = "TLC expected a boolean value, but did not find one. ";
+    /// TLC's words for `ActionForm`
+    pub const ACTION_FORM: &str =
+        "Temporal formulas containing actions must be of forms <>[]A or []<>A.";
+    /// TLC's words for `DivisionByZero`
+    pub const DIVISION_BY_ZERO: &str = "The second argument of \\div is 0.";
+
+    /// The error of a constant part that is the value `v`, no Boolean, written as `a`
+    fn not_boolean(a: &Ast, v: &CV) -> Self {
+        Self::NotBoolean(match a {
+            Ast::Num(n) => n.to_string(),
+            _ => v.to_string(),
+        })
+    }
+}
+
+/// An evaluation error the generator raised, as TLC reports it building the tableau
+impl From<String> for TableauError {
+    fn from(m: String) -> Self {
+        let div = m
+            .strip_prefix(EVAL_ERROR)
+            .and_then(|r| r.strip_prefix(crate::stage::INT_UNDEFINED))
+            .is_some_and(|r| r.ends_with(" \\div 0"));
+        if div {
+            Self::DivisionByZero
+        } else {
+            Self::Eval(m)
+        }
+    }
+}
+
+impl std::fmt::Display for TableauError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotBoolean(e) => write!(f, "{}{e}", Self::NOT_BOOLEAN),
+            Self::ActionForm => f.write_str(Self::ACTION_FORM),
+            Self::DivisionByZero => f.write_str(Self::DIVISION_BY_ZERO),
+            Self::Eval(m) => f.write_str(m),
+        }
+    }
+}
+
+/// What building the tableau gives, or TLC's error doing so
+type TR<T> = Result<T, TableauError>;
+
 /// A temporal formula in negation normal form over the model's atoms
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tf {
@@ -436,7 +501,7 @@ pub struct Live<'a> {
     pub empty_forall: bool,
     /// The first PROPERTY whose tableau TLC fails to build, as a constant part of it fails to
     /// evaluate or is no Boolean, with TLC's error (its exit 255)
-    pub tlc_error: Option<(String, String)>,
+    pub tlc_error: Option<(String, TableauError)>,
     /// Only finds what TLC makes of the PROPERTYs as it builds the tableau, translating none
     pub classify: bool,
     /// the SPECIFICATION's fairness conjuncts, lowered only when a temporal conjunct needs them
@@ -823,6 +888,8 @@ impl<'a> Live<'a> {
                 },
                 Ast::Temporal(..) | Ast::BoxAction(..) => Level::Temporal,
                 Ast::Prime(_) | Ast::Unchanged(_) => kids(seen).max(Level::Action),
+                // SANY levels a LET as its body, reaching only the definitions it calls
+                Ast::Let(defs, body) => walk(g, body, &g.bind_let(env, defs), seen),
                 Ast::Ident(n) | Ast::Apply(n, _) => {
                     let body: Option<(&'a Ast, Env<'a>)> = match lookup(env, n) {
                         Some(Bind::Lazy(b, e)) | Some(Bind::Op(_, _, b, e)) => {
@@ -896,7 +963,9 @@ impl<'a> Live<'a> {
 
     /// Adds PROPERTY `name`'s formula `a`, split into its conjuncts' kinds
     pub fn property(&mut self, g: &Gen<'a>, name: &str, a: &'a Ast, env: &Env<'a>) -> R<()> {
-        if Self::empty_forall(g, a, env) {
+        // the tableau is built only for PROPERTYs whose `\A`s TLC found nonempty as it read
+        // the cfg (`check_empty_forall`), and computing their domains again would print twice
+        if !self.classify && Self::empty_forall(g, a, env) {
             self.empty_forall = true;
             return Ok(());
         }
@@ -1016,7 +1085,7 @@ impl<'a> Live<'a> {
                     // TLC computes the domain as it builds the tableau, and stops on its error
                     if m.starts_with(crate::cv::EVAL_ERROR) {
                         self.tlc_error
-                            .get_or_insert_with(|| (name.to_string(), m.clone()));
+                            .get_or_insert_with(|| (name.to_string(), m.clone().into()));
                     }
                 })?;
                 for e in instances {
@@ -1075,10 +1144,8 @@ impl<'a> Live<'a> {
         if let Ast::Temporal("<>", xs) = a
             && matches!(xs.as_slice(), [Ast::Temporal("<<>>_", _)])
         {
-            self.tlc_error.get_or_insert_with(|| {
-                let m = "Temporal formulas containing actions must be of forms <>[]A or []<>A.";
-                (name.to_string(), m.to_string())
-            });
+            self.tlc_error
+                .get_or_insert_with(|| (name.to_string(), TableauError::ActionForm));
         }
         match Self::tlc_live(g, a, env, 0) {
             Ok((Some(true), _)) => self.tlc_true += 1,
@@ -1097,7 +1164,7 @@ impl<'a> Live<'a> {
 
     /// TLC's error turning the temporal formula `a` into its tableau, as it does for the
     /// SPECIFICATION's temporal conjuncts and the PROPERTYs (`Liveness.astToLive`)
-    pub fn tlc_error_in(g: &Gen<'a>, a: &'a Ast) -> Option<String> {
+    pub fn tlc_error_in(g: &Gen<'a>, a: &'a Ast) -> Option<TableauError> {
         Self::tlc_live(g, a, &None, 0).err()
     }
 
@@ -1116,7 +1183,7 @@ impl<'a> Live<'a> {
     /// is one atom, a Boolean only when it is constant level, so `TRUE \/ x = 1` stays a state
     /// predicate. An error evaluating a constant part, or one that is no Boolean, is TLC's
     /// error as it builds the tableau
-    fn tlc_live(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, depth: usize) -> R<(Option<bool>, Level)> {
+    fn tlc_live(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, depth: usize) -> TR<(Option<bool>, Level)> {
         // a recursive operator TLC keeps unfolding overflows its stack, which is not this
         if depth > 256 {
             return Ok((None, Level::Temporal));
@@ -1140,8 +1207,8 @@ impl<'a> Live<'a> {
         };
         let not = |(b, l): (Option<bool>, Level)| (b.map(|b| !b), l);
         match a {
-            Ast::And(xs) => node(xs.iter().map(|x| live(x, env)).collect::<R<_>>()?, true),
-            Ast::Or(xs) => node(xs.iter().map(|x| live(x, env)).collect::<R<_>>()?, false),
+            Ast::And(xs) => node(xs.iter().map(|x| live(x, env)).collect::<TR<_>>()?, true),
+            Ast::Or(xs) => node(xs.iter().map(|x| live(x, env)).collect::<TR<_>>()?, false),
             Ast::Not(x) => match live(x, env)? {
                 (b, Level::Temporal) => Ok((b.map(|b| !b), Level::Temporal)),
                 _ => Self::tlc_atom(g, a, env),
@@ -1190,12 +1257,12 @@ impl<'a> Live<'a> {
                 Ok(all) if all.is_empty() => Ok((Some(*univ), Level::State)),
                 // TLC catches a failure building the body and keeps one below temporal level
                 // as an atom, so a disjunct the state guards is never evaluated alone
-                Ok(all) => match all.iter().map(|e| live(body, e)).collect::<R<_>>() {
+                Ok(all) => match all.iter().map(|e| live(body, e)).collect::<TR<_>>() {
                     Ok(kids) => node(kids, *univ),
                     Err(_) if Self::level(g, a, env) < Level::Temporal => Self::tlc_atom(g, a, env),
                     Err(m) => Err(m),
                 },
-                Err(m) if m.starts_with(EVAL_ERROR) => Err(m),
+                Err(m) if m.starts_with(EVAL_ERROR) => Err(m.into()),
                 Err(_) => Self::tlc_atom(g, a, env),
             },
             Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => match Self::unfold(g, a, env) {
@@ -1215,7 +1282,7 @@ impl<'a> Live<'a> {
     /// The value of an IF's guard as TLC computes it on no state, which short-circuits as
     /// evaluation does, so `TRUE \/ x = 0` is TRUE; None where it reads a variable, and
     /// TLC's error where it fails or is no Boolean without reading one
-    fn tlc_guard(g: &Gen<'a>, c: &'a Ast, env: &Env<'a>) -> R<Option<bool>> {
+    fn tlc_guard(g: &Gen<'a>, c: &'a Ast, env: &Env<'a>) -> TR<Option<bool>> {
         if Self::level(g, c, env) == Level::Temporal {
             return Ok(None);
         }
@@ -1230,17 +1297,16 @@ impl<'a> Live<'a> {
         }
         match r {
             Ok(V::C(CV::Bool(b))) => Ok(Some(b)),
-            Ok(V::C(v)) => Err(format!(
-                "{EVAL_ERROR}: the IF's guard is {v}, not a Boolean"
-            )),
-            Err(m) if m.starts_with(EVAL_ERROR) => Err(m),
+            // TLC builds a guard that is no Boolean as an atom, and stops on it there
+            Ok(V::C(v)) => Err(TableauError::not_boolean(c, &v)),
+            Err(m) if m.starts_with(EVAL_ERROR) => Err(m.into()),
             _ => Ok(None),
         }
     }
 
     /// `a` as one atom of TLC's tableau: its value when it is constant level, which TLC
     /// computes as it builds the tableau, and otherwise a predicate or action it keeps
-    fn tlc_atom(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> R<(Option<bool>, Level)> {
+    fn tlc_atom(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> TR<(Option<bool>, Level)> {
         let level = Self::level(g, a, env);
         if level == Level::Temporal {
             return Ok((None, Level::Temporal));
@@ -1256,10 +1322,8 @@ impl<'a> Live<'a> {
         }
         match r {
             Ok(V::C(CV::Bool(b))) => Ok((Some(b), Level::State)),
-            Ok(V::C(v)) => Err(format!(
-                "{EVAL_ERROR}: TLC expected a boolean value, but found {v}"
-            )),
-            Err(m) if m.starts_with(EVAL_ERROR) => Err(m),
+            Ok(V::C(v)) => Err(TableauError::not_boolean(a, &v)),
+            Err(m) if m.starts_with(EVAL_ERROR) => Err(m.into()),
             _ => Ok((None, level)),
         }
     }
@@ -1268,6 +1332,11 @@ impl<'a> Live<'a> {
     /// operator arguments it reaches: TLC evaluates only a constant-level formula as it builds
     /// the tableau, whatever its value would short-circuit
     fn reads_state(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, seen: &mut Vec<usize>) -> bool {
+        // SANY levels a LET as its body, so a definition the body never calls is never read,
+        // and `(LET A == x = 0 IN TRUE) \/ <>P` folds to TRUE (`LetInNode.levelCheck`)
+        if let Ast::Let(defs, body) = a {
+            return Self::reads_state(g, body, &g.bind_let(env, defs), seen);
+        }
         let Some(n) = (match a {
             Ast::Ident(n) | Ast::Apply(n, _) => Some(n),
             _ => None,

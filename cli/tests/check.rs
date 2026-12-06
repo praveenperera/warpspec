@@ -10281,6 +10281,19 @@ fn a_generator_of_another_contract_is_refused() {
             "echo '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2".to_string(),
             "names no generator contract".to_string(),
         ),
+        // the contract before the generator reported the invariant level, the tautology and
+        // the temporal evaluation error, whose startup failures this warpspec would misread
+        (
+            "earlier",
+            format!(
+                "echo 'contract: {}' >&2\nexit 1",
+                warpspec_trace::GENERATOR_CONTRACT - 1
+            ),
+            format!(
+                "writes generator contract {}",
+                warpspec_trace::GENERATOR_CONTRACT - 1
+            ),
+        ),
         (
             "later",
             format!(

@@ -945,6 +945,10 @@ pub fn overflow_text(x: i64, op: &str, y: i64) -> String {
 /// recognizes
 pub const OVERFLOW_PREFIX: &str = "Overflow when computing ";
 
+/// The generator's words for a constant integer operation it cannot compute, such as a
+/// division by zero, before the operation
+pub const INT_UNDEFINED: &str = "integer overflow or division by zero in ";
+
 /// TLC's error for `0^0`
 pub const ZERO_POW: &str = "0^0 is undefined.";
 
@@ -3182,11 +3186,7 @@ impl<'a> Gen<'a> {
         }
         if let (V::C(CV::Int(x)), V::C(CV::Int(y))) = (&a, &b) {
             let (x, y) = (*x, *y);
-            let ovf = || {
-                crate::cv::eval_error(format!(
-                    "integer overflow or division by zero in {x} {op} {y}"
-                ))
-            };
+            let ovf = || crate::cv::eval_error(format!("{INT_UNDEFINED}{x} {op} {y}"));
             // TLC's integers are 32-bit, and leaving that range is its error; it computes
             // 0 - x for a negated x, and reports that as --x
             let fit = |r: i64| {
@@ -6508,12 +6508,15 @@ impl<'a> Gen<'a> {
             // where it lists no member
             let q = q.clone();
             let ps = p.elems()?;
-            // TLC sorts p before it tests any element, and stops on two it cannot compare
-            if Self::unnormalizable(&CV::Set(ps.clone())) {
+            // TLC sorts p before it tests any element, and stops on two it cannot compare; it
+            // compares no element of a set of one, so `{{TRUE, 1}} \subseteq {}` is FALSE, and
+            // an element it cannot normalize stops it only where q's search compares it
+            if sort_stops(&ps, &self.order) {
                 self.check(cx, "false".to_string(), Kind::Error);
                 return Ok(V::C(CV::Bool(false)));
             }
             if let CV::Set(qs) = &q
+                && !ps.iter().any(Self::unnormalizable)
                 && !SortShape::all(ps.iter())
                     .unify(SortShape::all(qs.iter()))
                     .bad()

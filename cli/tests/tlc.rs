@@ -1320,6 +1320,54 @@ const CASES: &[Case] = &[
         &[
             "-config",
             "M.cfg",
+            "cli/tests/specs/tlc/cases/tautology_print/M",
+        ],
+        77,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/tableau_print_checked/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/tautology_let_unused_state/M",
+        ],
+        77,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/temporal_let_used_state/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/subset_lone_left_empty/M",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/subset_lone_left_compared/M",
+        ],
+        76,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
             "cli/tests/specs/tlc/cases/cfg_value_local_param_used/M",
         ],
         12,
@@ -2383,6 +2431,88 @@ fn tool_frames_what_tlc_frames_past_the_verdict() {
         [2262, 2187, 2220, 2219, 2185, 2105, 2186],
         "{f:#?}"
     );
+}
+
+/// TLC's own message for each PROPERTY whose tableau it cannot build, before it computes a
+/// state: a constant part that is no Boolean (2215), `<><<A>>_v` under no `[]` (2214), and
+/// a division by zero, whose 2179 TLC frames on the last line of the EvalException it
+/// reports as its general error; and what the tableau's constant parts print, once, before
+/// a tautology is refused (2253) or the check goes on
+#[test]
+fn tool_frames_tableau_errors_as_tlc_does() {
+    let run = |case: &str| {
+        let out = tlc(&[
+            "-tool",
+            "-config",
+            "M.cfg",
+            &format!("cli/tests/specs/tlc/cases/{case}/M"),
+        ]);
+        (out.status.code(), stdout(&out))
+    };
+    for (case, code, text) in [
+        (
+            "tautology_non_bool",
+            2215,
+            "TLC expected a boolean value, but did not find one. 42",
+        ),
+        (
+            "temporal_angle_plain",
+            2214,
+            "Temporal formulas containing actions must be of forms <>[]A or []<>A.",
+        ),
+    ] {
+        let (exit, out) = run(case);
+        assert_eq!(exit, Some(255), "{case}: {out}");
+        let f = frames(&out);
+        assert_eq!(
+            codes(&f),
+            [2262, 2187, 2220, 2219, 2185, code, 2186],
+            "{case}: {f:#?}"
+        );
+        assert!(f.contains(&(code, 1, text.to_string())), "{case}: {f:#?}");
+    }
+
+    let (exit, out) = run("temporal_quant_domain_error");
+    assert_eq!(exit, Some(255), "{out}");
+    assert!(
+        out.contains(concat!(
+            "@!@!@ENDMSG 2185 @!@!@\n",
+            "@!@!@STARTMSG 1000:1 @!@!@\n",
+            "TLC threw an unexpected exception.\n",
+            "This was probably caused by an error in the spec or model.\n",
+            "See the User Output or TLC Console for clues to what happened.\n",
+            "The exception was a tlc2.tool.EvalException\n",
+            ": @!@!@STARTMSG 2179:0 @!@!@\n",
+            "The second argument of \\div is 0.\n",
+            "@!@!@ENDMSG 2179 @!@!@\n",
+            "@!@!@ENDMSG 1000 @!@!@\n",
+            "@!@!@STARTMSG 2186:0 @!@!@\n",
+        )),
+        "{out}"
+    );
+
+    let (exit, out) = run("tautology_print");
+    assert_eq!(exit, Some(77), "{out}");
+    assert!(
+        out.contains(concat!(
+            "@!@!@ENDMSG 2185 @!@!@\n",
+            "\"RUN-ONCE\"\n",
+            "@!@!@STARTMSG 2253:1 @!@!@\n",
+            "Temporal formula is a tautology (its negation is unsatisfiable).\n",
+            "@!@!@ENDMSG 2253 @!@!@\n",
+            "@!@!@STARTMSG 2186:0 @!@!@\n",
+        )),
+        "{out}"
+    );
+    assert_eq!(out.matches("RUN-ONCE").count(), 1, "{out}");
+
+    let (exit, out) = run("tableau_print_checked");
+    assert_eq!(exit, Some(0), "{out}");
+    assert!(
+        out.contains("@!@!@ENDMSG 2185 @!@!@\n\"RUN-ONCE\"\n"),
+        "{out}"
+    );
+    assert_eq!(out.matches("RUN-ONCE").count(), 1, "{out}");
 }
 
 #[test]

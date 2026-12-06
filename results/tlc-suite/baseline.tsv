@@ -85,7 +85,7 @@ EmptyOrderOfSolutions	match	both reject the tautological PROPERTY (77)
 EmptySetEqAssume	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 44, col 8 to line 44, col 26 of module EmptySetEqAssume (cannot enumerate the infinite set Nat), a
 EmptySetEqStates	expected_unsupported	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing
 EmptySetEqStatesRcd	expected_unsupported	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing
-EmptySubsetEq	match	
+EmptySubsetEq	match
 EvalOrder/InitEvalOrder1	match	
 EvalOrder/InitEvalOrder2	match	
 EvalOrder/InitEvalOrder3	match	

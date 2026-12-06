@@ -299,7 +299,10 @@ pub enum Rejected {
     Tautology,
     /// A constant part of a PROPERTY fails to evaluate, or is no Boolean, as TLC builds its
     /// liveness tableau before it checks the ASSUMEs: TLC's general error, exit 255
-    Temporal { property: String, message: String },
+    Temporal {
+        property: String,
+        error: liveness::TableauError,
+    },
 }
 
 impl Rejected {
@@ -327,7 +330,7 @@ impl std::fmt::Display for Rejected {
             }
             Self::Tautology => f.write_str(TAUTOLOGY),
             // the CLI reads the property and TLC's error back from this text
-            Self::Temporal { property, message } => write!(f, "{TEMPORAL}{property}: {message}"),
+            Self::Temporal { property, error } => write!(f, "{TEMPORAL}{property}: {error}"),
             // the CLI reads the numeral and where it was back from this text
             Self::TooBig { numeral, in_cfg } => {
                 let place = if *in_cfg { " in the cfg" } else { "" };
@@ -1713,10 +1716,27 @@ fn check_tableau(
     spec_temporal: &[SpecTemporal],
     skip_liveness: bool,
 ) -> Result<()> {
+    // TLC evaluates the formulas' constant parts once as it builds the tableau, so what they
+    // print stands before it refuses one, as `PrintT("a") \/ <>P` prints and is a tautology
+    const FRAME: &str = "the liveness tableau";
+    g.builtins.enter(const_eval::FrameKind::Tableau, FRAME);
+    let r = tableau(g, cfg, startup_true, spec_temporal, skip_liveness);
+    g.builtins.leave(true, FRAME).map_err(|m| eyre!(m))?;
+    r
+}
+
+/// `check_tableau` inside the frame that keeps what the tableau prints
+fn tableau(
+    g: &Gen,
+    cfg: &cfg::Base,
+    startup_true: &HashSet<&str>,
+    spec_temporal: &[SpecTemporal],
+    skip_liveness: bool,
+) -> Result<()> {
     // TLC builds the tableau from the SPECIFICATION's temporal conjuncts before the
     // PROPERTYs (`Liveness.parseLiveness`), so an error in one stops it first
     if !skip_liveness
-        && let (Some(s), Some(message)) = (
+        && let (Some(s), Some(error)) = (
             &cfg.spec,
             spec_temporal
                 .iter()
@@ -1725,7 +1745,7 @@ fn check_tableau(
     {
         return Err(Rejected::Temporal {
             property: s.clone(),
-            message,
+            error,
         }
         .into());
     }
@@ -1746,8 +1766,8 @@ fn check_tableau(
     let mut whole = true;
     for (n, d) in temporal {
         whole &= live.property(g, n, &d.body, &None).is_ok();
-        if let Some((property, message)) = live.tlc_error.take() {
-            return Err(Rejected::Temporal { property, message }.into());
+        if let Some((property, error)) = live.tlc_error.take() {
+            return Err(Rejected::Temporal { property, error }.into());
         }
     }
     if whole && live.tautology() {

@@ -4,7 +4,8 @@
 //! held as FALSE makes the spec trivially false at any depth, and a constant's `<-` to a
 //! definition that reads the state fails where computing it fails
 
-use crate::support::{Verdict, assert_verdict, assert_verdicts};
+use crate::harness::counts;
+use crate::support::{BACKENDS, Verdict, assert_verdict, assert_verdicts, check_modes};
 
 /// The module `M` with `defs` and the PROPERTY `P`
 fn spec(defs: &str) -> String {
@@ -81,6 +82,66 @@ fn false_under_a_disjunction_is_checked() {
         Verdict::Violated(13, "P"),
         Verdict::Ok(1, 2),
     );
+}
+
+/// SANY levels a LET as its body, so TLC builds `LET A == x = 0 IN TRUE` as the constant
+/// TRUE, whatever the unused `A` reads, and refuses the disjunction as a tautology (exit 77),
+/// also under a bounded `\A` or `\E` over a nonempty domain; a LET whose body calls `A` is
+/// a state predicate, which holds on the one state (exit 0, 1 distinct, 2 generated)
+#[test]
+fn a_let_is_levelled_by_its_body_building_the_tableau() {
+    for p in [
+        "(LET A == x = 0 IN TRUE) \\/ <>(x = 2)",
+        "\\A a \\in {0} : (LET A == x = 0 IN TRUE) \\/ <>(x = 2)",
+        "\\E a \\in {0} : (LET A == x = 0 IN TRUE) \\/ <>(x = 2)",
+        "(LET A == <>(x = 2) IN TRUE) \\/ <>(x = 2)",
+    ] {
+        assert_verdicts(
+            p,
+            &spec(&format!("P == {p}")),
+            PROP,
+            &[],
+            Verdict::Error(77),
+            Verdict::Ok(1, 2),
+        );
+    }
+    for p in [
+        "(LET A == x = 0 IN A) \\/ <>(x = 2)",
+        "\\A a \\in {0} : (LET A == x = 0 IN A) \\/ <>(x = 2)",
+        "\\E a \\in {0} : (LET A == x = 0 IN A) \\/ <>(x = 2)",
+    ] {
+        assert_verdict(p, &spec(&format!("P == {p}")), PROP, &[], Verdict::Ok(1, 2));
+    }
+}
+
+/// TLC prints what a PROPERTY's constant part prints once, as it builds the tableau: before
+/// it refuses `PrintT("RUN-ONCE") \/ <>(x = 3)` as a tautology (exit 77), and before it
+/// checks the property beside `Q`, which keeps the tableau from folding (exit 0, 2 distinct,
+/// 3 generated); a domain of a bounded `\A` prints once too, though the PROPERTY fails on
+/// stuttering (exit 13)
+#[test]
+fn a_tableau_print_stands_once_whatever_the_verdict() {
+    let tla = "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nP == (PrintT(\"RUN-ONCE\")) \\/ <>(x = 3)\nQ == <>(x \\in {0, 1})\nR == \\A a \\in Print(\"RUN-ONCE\", {1}) : <>(x = a)\n====\n";
+    let base = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for (props, code, prints) in [
+        ("P", 77, vec!["\"RUN-ONCE\""]),
+        ("P Q", 0, vec!["\"RUN-ONCE\""]),
+        ("R", 13, vec!["\"RUN-ONCE\"  {1}"]),
+    ] {
+        let cfg = format!("{base}PROPERTY {props}\n");
+        for b in BACKENDS {
+            let (at, (got, v)) = check_modes(tla, &cfg, &[], b)
+                .into_iter()
+                .find(|(at, _)| at.ends_with("exact"))
+                .expect("the exact search");
+            let at = format!("PROPERTY {props} on {at}");
+            assert_eq!(got, Some(code), "{at}: {v}");
+            assert_eq!(v["prints"], serde_json::json!(prints), "{at}: {v}");
+            if code == 0 {
+                assert_eq!(counts(&v).0, 2, "{at}: {v}");
+            }
+        }
+    }
 }
 
 /// TLC computes `R` for `C <- R` at startup: an `Assert` failing in the branch `IF TRUE`

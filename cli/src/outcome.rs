@@ -158,7 +158,54 @@ pub enum EvalError {
     Tautology,
     /// A constant part of PROPERTY `property` fails to evaluate, or is no Boolean, as TLC
     /// builds its liveness tableau before it checks the ASSUMEs: TLC's general error, exit 255
-    Temporal { property: String, message: String },
+    Temporal {
+        property: String,
+        failure: TemporalFailure,
+    },
+}
+
+/// Why TLC failed to build a temporal formula's tableau, as the generator words it in TLC's
+/// words (`TableauError` in gen/src/liveness.rs), which tells TLC's message codes apart
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TemporalFailure {
+    /// A constant part is no Boolean, `EC.TLC_EXPECTED_VALUE`, naming the expression
+    NotBoolean(String),
+    /// `<><<A>>_v` under no `[]`, `EC.TLC_LIVE_WRONG_FORMULA_FORMAT`
+    ActionForm,
+    /// `x \div 0` in a constant part, `EC.TLC_MODULE_DIVISION_BY_ZERO`, which TLC frames inside
+    /// the EvalException it reports as its general error
+    DivisionByZero,
+    /// Any other error, which TLC reports as an EvalException, as the generator words it
+    Eval(String),
+}
+
+impl TemporalFailure {
+    const NOT_BOOLEAN: &str = "TLC expected a boolean value, but did not find one. ";
+    const ACTION_FORM: &str =
+        "Temporal formulas containing actions must be of forms <>[]A or []<>A.";
+    const DIVISION_BY_ZERO: &str = "The second argument of \\div is 0.";
+
+    /// The failure the generator's message `m` reports
+    pub fn parse(m: &str) -> Self {
+        if let Some(e) = m.strip_prefix(Self::NOT_BOOLEAN) {
+            return Self::NotBoolean(e.to_string());
+        }
+        match m {
+            Self::ACTION_FORM => Self::ActionForm,
+            Self::DIVISION_BY_ZERO => Self::DivisionByZero,
+            _ => Self::Eval(m.to_string()),
+        }
+    }
+
+    /// TLC's message, or the generator's for `Eval`
+    pub fn message(&self) -> String {
+        match self {
+            Self::NotBoolean(e) => format!("{}{e}", Self::NOT_BOOLEAN),
+            Self::ActionForm => Self::ACTION_FORM.to_string(),
+            Self::DivisionByZero => Self::DIVISION_BY_ZERO.to_string(),
+            Self::Eval(m) => m.clone(),
+        }
+    }
 }
 
 /// One of TLC's errors in its 32-bit integer arithmetic, each with TLC's message
@@ -781,7 +828,7 @@ pub fn parse_generator_failure(stderr: &str, status: Option<i32>) -> Verdict {
             {
                 return Verdict::Error(EvalError::Temporal {
                     property: property.to_string(),
-                    message: message.to_string(),
+                    failure: TemporalFailure::parse(message),
                 });
             }
             if let Some(rest) = msg.strip_prefix(TOO_BIG) {
