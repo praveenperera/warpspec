@@ -638,15 +638,18 @@ struct WsTrCount {
 };
 
 /// Writes a state's kept successors from `at` on, each with its fingerprint, invariant code
-/// and slot, and its failed pruned ones from `pat` on, each with its code, slot and cursor
+/// and slot, and its failed pruned ones from `pat` on, each with its code, slot, kept-before
+/// count and cursor
 struct WsTrEmit {
     ws_u64* out;
     ws_u64* fp;
     ws_u32* code;
     ws_u32* slot;
+    ws_u64 at0;
     ws_u64 at;
     ws_u32* pcode;
     ws_u32* pslot;
+    ws_u32* pafter;
     ws_u64* pit;
     ws_u64 pat;
 
@@ -665,6 +668,7 @@ struct WsTrEmit {
         if (ws_tr_pruned_inv(c)) {
             pcode[pat] = c;
             pslot[pat] = k;
+            pafter[pat] = (ws_u32)(at - at0);
             for (unsigned long long j = 0; j < N; j++) {
                 pit[pat * N + j] = from[j];
             }
@@ -711,7 +715,7 @@ WS_KERNEL ws_tr_count(const ws_u64* cur, ws_u64 n, ws_u32* kids, ws_u32* generat
 /// Writes the successors of each state of `cur` from `first[tid]` on and its failed pruned
 /// ones from `pfirst[tid]` on, the offsets the counts of ws_tr_count give
 WS_KERNEL ws_tr_emit(const ws_u64* cur, ws_u64 n, const ws_u64* first, ws_u64* out, ws_u64* fp, ws_u32* code,
-                     ws_u32* slot, const ws_u64* pfirst, ws_u32* pcode, ws_u32* pslot, ws_u64* pit) {
+                     ws_u32* slot, const ws_u64* pfirst, ws_u32* pcode, ws_u32* pslot, ws_u32* pafter, ws_u64* pit) {
     ws_u64 tid = ws_tid();
     if (tid < n) {
         State s = ws_load(cur + tid * WS_W);
@@ -720,9 +724,11 @@ WS_KERNEL ws_tr_emit(const ws_u64* cur, ws_u64 n, const ws_u64* first, ws_u64* o
         e.fp = fp;
         e.code = code;
         e.slot = slot;
-        e.at = first[tid];
+        e.at0 = first[tid];
+        e.at = e.at0;
         e.pcode = pcode;
         e.pslot = pslot;
+        e.pafter = pafter;
         e.pit = pit;
         e.pat = pfirst[tid];
         traced_successors(s, e);

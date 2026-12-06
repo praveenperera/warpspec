@@ -453,15 +453,16 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
         (Cause::Overflow, End::Kept) if !trace => trace::behavior_fault::<P>(&states, trace::PrunedChecks::Checked),
         _ => None,
     };
-    let raised_on = match (cause, &end) {
-        (Cause::Invariant { code, failure: InvFailure::EvalError(_) }, _) if crate::generated::fails_initially::<P>(1, code) => RaisedOn::Initial,
-        (Cause::Invariant { failure: InvFailure::EvalError(_), .. }, End::PrunedSuccessor(_)) => RaisedOn::Pruned,
+    // TLC's DFID replay catches exceptions without replacing errorCode 2111, so a pruned
+    // successor's invariant evaluation error exits 76 just like a kept successor's
+    let raised_on = match cause {
+        Cause::Invariant { code, failure: InvFailure::EvalError(_) } if crate::generated::fails_initially::<P>(1, code) => RaisedOn::Initial,
         _ => RaisedOn::Kept,
     };
     // an overflow beside the failed invariant is named, as the breadth-first search names one
     // in its level, so `warpspec check` settles it with a wider layout
     let other = if beside { crate::ERR_ENCODING } else { 0 };
-    let mut stop = Stopped { cause, other, trace: None, fault, summary: Some(counted), raised_on };
+    let mut stop = Stopped { cause, other, trace: None, fault, summary: Some(counted), raised_on, pruned_state: None };
     if trace {
         let path = match end {
             End::Kept => trace::path_through::<P>(target, states, None),

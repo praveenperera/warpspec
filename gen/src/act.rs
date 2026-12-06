@@ -973,15 +973,25 @@ impl<'a> Gen<'a> {
         a: &'a Ast,
         b: &'a Ast,
         env: &Env<'a>,
-        br: Cx,
+        mut br: Cx,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
-        // TLC reads its property only when it reaches a composition, after the ASSUMEs
+        // TLC reads its property only when it reaches a composition, after the ASSUMEs; behind
+        // a runtime guard or loop, stage the error so an unreached composition passes as in TLC
         if let Some(reason) = self.builtins.cdot_disabled() {
-            return Err(format!(
+            let msg = format!(
                 "action composition (\\cdot), which TLC evaluates only with -D{}=true, and {reason}",
                 crate::const_eval::CDOT_PROPERTY
-            ));
+            );
+            let guarded = br.witness
+                || br.when == crate::rt::When::Init
+                || !(br.pre.is_empty() && br.post.is_empty() && br.family.is_empty());
+            if guarded {
+                br.checks.push(("false".into(), Kind::Error));
+                br.failed = Some(msg);
+                return Ok(vec![br].into());
+            }
+            return Err(msg);
         }
         let out = self.enumerate_cdot(a, b, env, br, cont)?;
         self.run_cont_all(out, cont)

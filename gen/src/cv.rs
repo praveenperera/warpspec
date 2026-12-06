@@ -78,8 +78,48 @@ pub const MAX_LISTED: u128 = 1 << 24;
 /// function outside its domain, as opposed to something the generator cannot lower
 pub const EVAL_ERROR: &str = "evaluation error: ";
 
+/// Which TLC exception class an evaluation error corresponds to, for `tla-gpu-gen --explain-error`
+/// when classifying a pruned-successor invariant error in BFS: TLC's call-stack replay catches
+/// `EvalException` separately from `FingerprintException`/`Throwable`, giving exit 14 for a
+/// false `Assert`, exit 255 for module `EvalException`s (such as `\div`, integer overflow,
+/// `Head`/`Tail`), and exit 75 for core `Tool`/`Value` errors
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvalErrorKind {
+    /// Core `Tool`/`Value` error (`FingerprintException` / `TLCRuntimeException`, exit 75)
+    Core,
+    /// Java module override `EvalException` (`Integers`, `Sequences`, `FiniteSets`, etc., exit 255)
+    Module,
+    /// `TLC!Assert(FALSE, _)` (`EvalException(2132)`, exit 14)
+    Assert,
+}
+
+impl EvalErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Module => "module",
+            Self::Assert => "assert",
+        }
+    }
+}
+
+thread_local! {
+    static LAST_EVAL_ERROR_KIND: std::cell::Cell<EvalErrorKind> =
+        const { std::cell::Cell::new(EvalErrorKind::Core) };
+}
+
 pub fn eval_error(m: String) -> String {
+    LAST_EVAL_ERROR_KIND.with(|k| k.set(EvalErrorKind::Core));
     format!("{EVAL_ERROR}{m}")
+}
+
+pub fn module_eval_error(m: String) -> String {
+    LAST_EVAL_ERROR_KIND.with(|k| k.set(EvalErrorKind::Module));
+    format!("{EVAL_ERROR}{m}")
+}
+
+pub fn last_eval_error_kind() -> EvalErrorKind {
+    LAST_EVAL_ERROR_KIND.with(|k| k.get())
 }
 
 /// The type of a typed model value: TLC types a model value whose name is longer than two

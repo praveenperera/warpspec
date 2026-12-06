@@ -534,3 +534,140 @@ fn warpspec_java_splits_jvm_env_options_on_vertical_tab_and_form_feed() {
         }
     }
 }
+
+/// JVM startup agents (`-javaagent:`, `-agentlib:`, `-agentpath:`, `-Xrun`) run before TLC's
+/// `main` and can mutate system properties (`System.setProperty`) or bytecode, so `warpspec
+/// java` refuses them on both the command line and JVM option env vars with exit 1 instead of
+/// returning a false pass from the CLI's `-D` value
+#[test]
+fn warpspec_java_refuses_jvm_startup_agent_options() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    write_spec(
+        dir.path(),
+        "JvmAgent",
+        "---- MODULE JvmAgent ----\nEXTENDS TLC\nVARIABLE x\nASSUME TLCGet(\"-Dreview.prop\") = \"cli\"\nInit == x = 0\nNext == UNCHANGED x\n====\n",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    let text = |o: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    let agents = [
+        "-javaagent:/tmp/review-agent.jar",
+        "-agentlib:jdwp=transport=dt_socket",
+        "-agentpath:/tmp/libagent.so",
+        "-Xrunhprof:cpu=samples",
+    ];
+    for backend in BACKENDS {
+        // without an agent, `-Dreview.prop=cli` satisfies the ASSUME
+        let ok = java(dir.path(), backend, &["-Dreview.prop=cli"], "JvmAgent.tla");
+        assert_eq!(ok.status.code(), Some(0), "{backend}: {}", text(&ok));
+
+        for opt in agents {
+            let cli = java(
+                dir.path(),
+                backend,
+                &[opt, "-Dreview.prop=cli"],
+                "JvmAgent.tla",
+            );
+            assert_eq!(
+                cli.status.code(),
+                Some(1),
+                "cli {opt} {backend}: {}",
+                text(&cli)
+            );
+            assert!(
+                text(&cli).contains(opt),
+                "cli {opt} {backend}: {}",
+                text(&cli)
+            );
+            for var in ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
+                let env_out = java_with(
+                    dir.path(),
+                    backend,
+                    &["-Dreview.prop=cli"],
+                    "JvmAgent.tla",
+                    &[(var, opt)],
+                );
+                assert_eq!(
+                    env_out.status.code(),
+                    Some(1),
+                    "{var} {opt} {backend}: {}",
+                    text(&env_out)
+                );
+                assert!(
+                    text(&env_out).contains(var),
+                    "{var} {opt} {backend}: {}",
+                    text(&env_out)
+                );
+            }
+        }
+    }
+}
+
+/// Under `warpspec java` without `-Dtlc2.tool.impl.Tool.cdot=true`, a `\cdot` behind a guard
+/// that no reachable state satisfies (`UnreachedCdot`) exits 0 (matching TLC 2026.11.28:
+/// 2 generated, 1 distinct, depth 1), while a guarded `\cdot` that a reachable state enters
+/// (`ReachedCdot`) fails at runtime with exit 75 (matching TLC)
+#[test]
+fn warpspec_java_stages_disabled_cdot_behind_runtime_guard() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    write_spec(
+        dir.path(),
+        "UnreachedCdot",
+        "---- MODULE UnreachedCdot ----\nEXTENDS Integers, TLC, FiniteSets\nVARIABLE x\nInit == x = 0\nA == x' = 1\nB == x' = 1\nNext == IF x = 1 THEN A \\cdot B ELSE UNCHANGED x\nInv == x \\in 0..1\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    write_spec(
+        dir.path(),
+        "ReachedCdot",
+        "---- MODULE ReachedCdot ----\nEXTENDS Integers, TLC, FiniteSets\nVARIABLE x\nInit == x = 0\nA == x' = 1\nB == x' = 1\nNext == IF x = 0 THEN A \\cdot B ELSE UNCHANGED x\nInv == x \\in 0..1\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    let text = |o: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    for backend in BACKENDS {
+        for jvm in [&[][..], &["-Dtlc2.tool.impl.Tool.cdot=false"][..]] {
+            let unreached = java(dir.path(), backend, jvm, "UnreachedCdot.tla");
+            assert_eq!(
+                unreached.status.code(),
+                Some(0),
+                "UnreachedCdot {jvm:?} {backend}: {}",
+                text(&unreached)
+            );
+            assert!(
+                text(&unreached).contains("2 states generated, 1 distinct states found"),
+                "UnreachedCdot {jvm:?} {backend}: {}",
+                text(&unreached)
+            );
+
+            let reached = java(dir.path(), backend, jvm, "ReachedCdot.tla");
+            assert_eq!(
+                reached.status.code(),
+                Some(75),
+                "ReachedCdot {jvm:?} {backend}: {}",
+                text(&reached)
+            );
+        }
+        let enabled = java(
+            dir.path(),
+            backend,
+            &["-Dtlc2.tool.impl.Tool.cdot=true"],
+            "ReachedCdot.tla",
+        );
+        assert_eq!(
+            enabled.status.code(),
+            Some(0),
+            "ReachedCdot cdot=true {backend}: {}",
+            text(&enabled)
+        );
+    }
+}

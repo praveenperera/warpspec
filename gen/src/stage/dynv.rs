@@ -906,7 +906,7 @@ impl Gen<'_> {
         // a member failing several checks raises them in this order, as the loop's caller
         // raises them
         let rank = |k: &Kind| match k {
-            Kind::Error => 0,
+            Kind::Error | Kind::ModuleError => 0,
             Kind::Overflow(_) => 1,
             Kind::Constrained => 2,
             Kind::Truncated => 3,

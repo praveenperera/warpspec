@@ -14,7 +14,7 @@ use warpspec_trace::{
     End, Expand, Failure, InvKind, Layout, Path as TracePath, PrunedEnd, Rendered, Val,
 };
 
-use crate::outcome::{EvalError, OverflowSite, Verdict};
+use crate::outcome::{EvalError, OverflowSite, PrunedCause, Verdict};
 
 /// How a model's states decode for its counterexample trace on the GPU
 pub enum TraceLayout {
@@ -90,7 +90,7 @@ pub fn failure(meta: &ModelMeta, verdict: &Verdict, stop: &KernelStop) -> Option
         | Verdict::Error(
             EvalError::Invariant(_)
             | EvalError::InitInvariant(_)
-            | EvalError::PrunedInvariant(_)
+            | EvalError::PrunedInvariant { .. }
             | EvalError::EncodingOverflow(OverflowSite::Invariant(_)),
         ) => invariant(meta, stop.inv),
         Verdict::Deadlock => Some(Failure::Deadlock),
@@ -130,7 +130,10 @@ impl Traced {
         if let (Verdict::Error(EvalError::Invariant(n)), End::Pruned(PrunedEnd::Successor { .. })) =
             (&*verdict, &self.end)
         {
-            *verdict = Verdict::Error(EvalError::PrunedInvariant(n.clone()));
+            *verdict = Verdict::Error(EvalError::PrunedInvariant {
+                name: n.clone(),
+                cause: PrunedCause::Eval,
+            });
         }
     }
 }

@@ -924,6 +924,11 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                 if let (Some(o), Some(f)) = (out.as_object_mut(), stop.fault) {
                     o.insert("violation".into(), f.violation());
                 }
+                // the failing pruned successor's TLA+ state, so `--explain-error` can classify
+                // the exact TLC error even when no trace is rendered or `--trace-limit` is passed
+                if let (Some(o), Some(ps)) = (out.as_object_mut(), stop.pruned_state.as_ref()) {
+                    o.insert("pruned_state".into(), ps.clone());
+                }
                 // a breadth-first search reports no summary, so its counts as the failing
                 // level started stand in for TLC's totals at the stop
                 if stop.summary.is_none()

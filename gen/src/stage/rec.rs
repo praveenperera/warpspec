@@ -356,7 +356,7 @@ impl Outer {
 fn flags(k: Kind) -> bool {
     matches!(
         k,
-        Kind::Error | Kind::Assert | Kind::Overflow(_) | Kind::Constrained
+        Kind::Error | Kind::ModuleError | Kind::Assert | Kind::Overflow(_) | Kind::Constrained
     )
 }
 /// The flag bit set when the loop runs past `MAX_ITERS`, above every kind's

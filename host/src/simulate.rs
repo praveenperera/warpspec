@@ -749,7 +749,7 @@ fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, end: End, regs: &[B
     };
 
     // TLC's simulator stops on an initial state's error with a code of its own, 255
-    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), raised_on: RaisedOn::Kept })
+    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), raised_on: RaisedOn::Kept, pruned_state: None })
 }
 
 // the tests run compiled-in generated models, which a sweep build leaves out

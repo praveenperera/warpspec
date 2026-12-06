@@ -184,6 +184,10 @@ pub enum Kind {
     /// its domain: the run stops even if a CONSTRAINT or ACTION_CONSTRAINT would prune the
     /// successor
     Error,
+    /// an error a TLC Java module override raises (`EvalException`, such as `Tail(<<>>)` or
+    /// `SubSeq` out of bounds): behaves like `Error` in generated code, and tells
+    /// `--explain-error` that TLC's pruned-invariant BFS replay exits 255 rather than 75
+    ModuleError,
     /// an `Assert` whose first argument is FALSE, an `Error` TLC reports apart (exit 14 in
     /// Next or an action property)
     Assert,
@@ -198,13 +202,14 @@ pub enum CheckClass {
     Truncated,
     Overflow(Why),
     Error,
+    ModuleError,
     Assert,
 }
 
 impl Kind {
     /// Whether a failed check of this kind is an error TLC raises, which stops the run
     pub fn raises(self) -> bool {
-        matches!(self, Kind::Error | Kind::Assert)
+        matches!(self, Kind::Error | Kind::ModuleError | Kind::Assert)
     }
 
     /// Whether a failed check of this kind prunes the successor rather than stopping the run
@@ -219,6 +224,7 @@ impl Kind {
             Kind::Truncated => cut(),
             Kind::Overflow(site) => Kind::Overflow(site),
             Kind::Assert => Kind::Assert,
+            Kind::ModuleError => Kind::ModuleError,
             Kind::Error | Kind::Constrained => Kind::Error,
         }
     }
@@ -236,6 +242,7 @@ impl Kind {
                 CheckClass::Overflow(SITES.with(|t| t.borrow().0[id.0 as usize - 1].why))
             }
             Kind::Error => CheckClass::Error,
+            Kind::ModuleError => CheckClass::ModuleError,
             Kind::Assert => CheckClass::Assert,
         }
     }
@@ -1232,7 +1239,9 @@ fn iv(v: &V) -> R<String> {
         V::I(c) => Ok(c.clone()),
         // TLC stops on a constant or Boolean that is no integer where it needs one, as in
         // `TRUE + 1`
-        V::C(_) | V::B(_) => Err(eval_error(format!("expected an integer, got {v:?}"))),
+        V::C(_) | V::B(_) => Err(crate::cv::module_eval_error(format!(
+            "expected an integer, got {v:?}"
+        ))),
         _ => Err(format!("expected an integer, got {v:?}")),
     }
 }
@@ -2274,7 +2283,9 @@ fn clash_error(a: &V, b: &V) -> String {
             V::C(c) => c.to_string(),
             v => format!("{v:?}"),
         };
-        return eval_error(format!("Attempted to compare ANY with the value\n{other}"));
+        return crate::cv::module_eval_error(format!(
+            "Attempted to compare ANY with the value\n{other}"
+        ));
     }
     eval_error(format!(
         "cannot compare {a:?} and {b:?}, which TLC stops on"
@@ -3412,7 +3423,7 @@ impl<'a> Gen<'a> {
         if let (V::C(CV::Int(x)), V::C(CV::Int(y))) = (&a, &b) {
             let (x, y) = (*x, *y);
             let ovf = || {
-                crate::cv::eval_error(format!(
+                crate::cv::module_eval_error(format!(
                     "integer overflow or division by zero in {x} {op} {y}"
                 ))
             };
@@ -3424,7 +3435,7 @@ impl<'a> Gen<'a> {
                         (0, "-") if neg => format!("-{y}"),
                         _ => overflow_text(x, op, y),
                     };
-                    crate::cv::eval_error(format!("{OVERFLOW_PREFIX}{text}"))
+                    crate::cv::module_eval_error(format!("{OVERFLOW_PREFIX}{text}"))
                 })
             };
             return Ok(V::C(match op {
@@ -3436,9 +3447,11 @@ impl<'a> Gen<'a> {
                 "%" => return Err(ovf()),
                 // TLC rejects a negative exponent before it looks at 0^0
                 "^" if y < 0 => {
-                    return Err(crate::cv::eval_error(format!("{NEG_EXPONENT}\n{y}")));
+                    return Err(crate::cv::module_eval_error(format!("{NEG_EXPONENT}\n{y}")));
                 }
-                "^" if x == 0 && y == 0 => return Err(crate::cv::eval_error(ZERO_POW.into())),
+                "^" if x == 0 && y == 0 => {
+                    return Err(crate::cv::module_eval_error(ZERO_POW.into()));
+                }
                 "^" => CV::Int(fit(match (x, u32::try_from(y)) {
                     (0 | 1, _) => x,
                     (-1, _) => 1 - 2 * (y % 2),
@@ -5601,7 +5614,9 @@ impl<'a> Gen<'a> {
                     .count()
                     .and_then(|n| i32::try_from(n).ok())
                     .ok_or_else(|| {
-                        eval_error(format!("Cardinality of {s:?} overflows TLC's integers"))
+                        crate::cv::module_eval_error(format!(
+                            "Cardinality of {s:?} overflows TLC's integers"
+                        ))
                     })?;
                 Ok(V::C(CV::Int(n as i64)))
             }
@@ -9132,7 +9147,7 @@ impl<'a> Gen<'a> {
         let mut rest = Vec::new();
         let mut stops: Vec<(Kind, Vec<Logged>)> = Vec::new();
         for c in checks {
-            if !matches!(c.2, Kind::Error | Kind::Overflow(_)) {
+            if !matches!(c.2, Kind::Error | Kind::ModuleError | Kind::Overflow(_)) {
                 rest.push(c);
                 continue;
             }
@@ -10375,7 +10390,7 @@ impl<'a> Gen<'a> {
                     CV::Tup(xs) => xs.clone(),
                     CV::Fun(kv) if kv.is_empty() => Vec::new(),
                     _ => {
-                        return Err(self.builtins.fail(eval_error(format!(
+                        return Err(self.builtins.fail(crate::cv::module_eval_error(format!(
                             "SortSeq of {c}, which is not a sequence"
                         ))));
                     }
@@ -10384,7 +10399,7 @@ impl<'a> Gen<'a> {
                     match self.call_vals(cx, &op, vec![V::C(a.clone()), V::C(b.clone())])? {
                         V::C(CV::Bool(r)) => Ok(r),
                         // TLC's Java fails on a value it cannot compare by
-                        V::C(v) => Err(self.builtins.fail(eval_error(format!(
+                        V::C(v) => Err(self.builtins.fail(crate::cv::module_eval_error(format!(
                             "SortSeq's operator gave {v}, which is not a Boolean"
                         )))),
                         v => Err(format!(
@@ -10524,12 +10539,14 @@ impl<'a> Gen<'a> {
                 _ => {
                     let g = graph(s).ok_or("Head of a non-sequence")?;
                     if seq_graph(s).is_none() {
-                        self.check(cx, "false".into(), Kind::Error);
+                        self.check(cx, "false".into(), Kind::ModuleError);
                     }
                     // Head(<<>>) has no value to go on with, so it is an evaluation error,
                     // which stops the run only where it is reached
                     g.into_iter().next().map(|(_, v)| v).ok_or_else(|| {
-                        eval_error("Attempted to apply Head to the empty sequence".into())
+                        crate::cv::module_eval_error(
+                            "Attempted to apply Head to the empty sequence".into(),
+                        )
                     })
                 }
             },
@@ -10538,7 +10555,7 @@ impl<'a> Gen<'a> {
                     // Tail(<<>>) is TLC's error
                     let len = self.seq_len(cx, t, c);
                     let ok = self.arith(cx, ">=", len, V::C(CV::Int(1)))?;
-                    self.check(cx, bv(&ok)?, Kind::Error);
+                    self.check(cx, bv(&ok)?, Kind::ModuleError);
                     Ok(self.seq_tail(cx, t, c))
                 }
                 _ => {
@@ -10546,7 +10563,7 @@ impl<'a> Gen<'a> {
                     // Tail(<<>>), or Tail of a function whose domain is not 1..n, is TLC's
                     // error where it is reached, so an unreached branch holding one still checks
                     if g.is_empty() || seq_graph(s).is_none() {
-                        self.check(cx, "false".into(), Kind::Error);
+                        self.check(cx, "false".into(), Kind::ModuleError);
                     }
                     Ok(norm(V::Tup(
                         g.into_iter().skip(1).map(|(_, v)| v).collect(),
@@ -10558,7 +10575,7 @@ impl<'a> Gen<'a> {
                 _ => {
                     let g = graph(s).ok_or("Append to a non-sequence")?;
                     if seq_graph(s).is_none() {
-                        self.check(cx, "false".into(), Kind::Error);
+                        self.check(cx, "false".into(), Kind::ModuleError);
                     }
                     let mut xs: Vec<V> = g.into_iter().map(|(_, v)| v).collect();
                     xs.push(x.clone());
@@ -10578,7 +10595,7 @@ impl<'a> Gen<'a> {
                 // TLC's SubSeq needs a sequence, is <<>> whenever m > k, and otherwise needs
                 // 1 <= m and k <= Len(s), each an error where it is reached
                 if !is_seq || (m <= k && (m < 1 || k > len)) {
-                    self.check(cx, "false".into(), Kind::Error);
+                    self.check(cx, "false".into(), Kind::ModuleError);
                 }
                 let (lo, hi) = (m.max(1), k.min(len));
                 Ok(V::C(CV::Tup(if lo <= hi {
@@ -12283,12 +12300,12 @@ impl<'a> Gen<'a> {
             // ArithmeticUtils.gcd fails on a gcd of 2^31, which only two operands of -2^31
             // give
             if g > i32::MAX as i64 {
-                return Err(crate::cv::eval_error(
+                return Err(crate::cv::module_eval_error(
                     "DyadicRationals!Reduce: the gcd overflows an int".into(),
                 ));
             }
             if g == 0 {
-                return Err(crate::cv::eval_error(
+                return Err(crate::cv::module_eval_error(
                     "DyadicRationals!Reduce of 0/0".into(),
                 ));
             }
@@ -12456,7 +12473,7 @@ impl<'a> Gen<'a> {
                     let r = self.call_vals(cx, op, vec![x.clone(), cur[k].clone()])?;
                     match r {
                         V::C(CV::Bool(_)) | V::B(_) => Ok(r),
-                        V::C(v) => Err(eval_error(format!(
+                        V::C(v) => Err(crate::cv::module_eval_error(format!(
                             "SortSeq's operator gave {v}, which is not a Boolean"
                         ))),
                         v => Err(format!("SortSeq's operator gave {v:?}, not a Boolean")),
@@ -14820,7 +14837,9 @@ impl<'a> Gen<'a> {
         }
         // a record or a function on another domain is no sequence: TLC's error
         let (Some(g), Some(h)) = (seq_graph(&x), seq_graph(&y)) else {
-            return Err(crate::cv::eval_error(format!("\\o of {x:?} and {y:?}")));
+            return Err(crate::cv::module_eval_error(format!(
+                "\\o of {x:?} and {y:?}"
+            )));
         };
         Ok(norm(V::Tup(
             g.into_iter().chain(h).map(|(_, v)| v).collect(),
@@ -14866,7 +14885,7 @@ impl<'a> Gen<'a> {
             if let C(c) = v
                 && !matches!(c, CV::Int(_))
             {
-                return Err(crate::cv::eval_error(format!(
+                return Err(crate::cv::module_eval_error(format!(
                     "a range bound {c} is not an integer"
                 )));
             }

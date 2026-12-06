@@ -103,6 +103,7 @@ fn pruned_checks_fold_into_the_search() {
 struct PrunedRec {
     code: u32,
     slot: u32,
+    after_kids: u32,
     from: Vec<u64>,
 }
 
@@ -210,6 +211,7 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
                 out.pruned.push(PrunedRec {
                     code,
                     slot: k,
+                    after_kids: out.kept.len() as u32,
                     from,
                 });
             }
@@ -253,7 +255,8 @@ fn ptx_traced(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<Traced> {
         mc.mem.buffer(n.div_ceil(2)),
         mc.mem.buffer(n.div_ceil(2)),
     );
-    let (pcode, pslot, pit) = (
+    let (pcode, pslot, pafter, pit) = (
+        mc.mem.buffer(pn.div_ceil(2)),
         mc.mem.buffer(pn.div_ceil(2)),
         mc.mem.buffer(pn.div_ceil(2)),
         mc.mem.buffer(pn * famw),
@@ -261,7 +264,7 @@ fn ptx_traced(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<Traced> {
     sim(mc.launch(
         "ws_tr_emit",
         &[
-            cur, 1, first, out, fps, codes, slots, pfirst, pcode, pslot, pit,
+            cur, 1, first, out, fps, codes, slots, pfirst, pcode, pslot, pafter, pit,
         ],
         1,
     ))?;
@@ -278,9 +281,10 @@ fn ptx_traced(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<Traced> {
             (slots[i], t, fps[i], codes[i])
         })
         .collect();
-    let (pcodes, pslots, pits) = (
+    let (pcodes, pslots, pafters, pits) = (
         u32s(&mc, pcode, pn),
         u32s(&mc, pslot, pn),
+        u32s(&mc, pafter, pn),
         mc.mem.words(pit, pn * famw),
     );
     let pruned = (pat..pn)
@@ -289,6 +293,7 @@ fn ptx_traced(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<Traced> {
             PrunedRec {
                 code: pcodes[i],
                 slot: pslots[i],
+                after_kids: pafters[i],
                 from: pits[i * famw as usize..(i + 1) * famw as usize].to_vec(),
             }
         })

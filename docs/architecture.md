@@ -545,10 +545,10 @@ hint: pass --skip-liveness to simulate only the invariants and deadlock on the G
 | a deadlock | 11 |
 | an invariant, or a `[]P` or `[][]P` PROPERTY, violated | 12 |
 | a temporal PROPERTY, or one that fails in an initial state or on a step (`[][A]_v`), violated | 13 |
-| an `Assert` whose first argument is FALSE, evaluating an action or a `[][A]_v` PROPERTY | 14 |
-| an error evaluating Init or an action, an invariant on an initial state, or an invariant on a successor `CONSTRAINT` or `ACTION_CONSTRAINT` prunes | 75 |
-| an error evaluating an invariant on a later state that the constraints keep | 76 |
-| another error evaluating a `[][A]_v` PROPERTY, such as a division by zero | 255 |
+| an `Assert` whose first argument is FALSE, evaluating an action, a `[][A]_v` PROPERTY, or an invariant on a pruned successor in BFS | 14 |
+| an error evaluating Init or an action, an invariant on an initial state, or a core evaluation error in an invariant on a successor `CONSTRAINT` or `ACTION_CONSTRAINT` prunes in BFS | 75 |
+| an error evaluating an invariant on a later state that the constraints keep (or on any later state in `--dfid` or `--simulate`) | 76 |
+| another error evaluating a `[][A]_v` PROPERTY, or a module evaluation error (such as division by zero or integer overflow) in an invariant on a pruned successor in BFS | 255 |
 | a spec SANY rejects, or a spec file that is missing | 150 |
 | a cfg TLC rejects: malformed, missing, naming an operator the spec does not define, leaving a CONSTANT without a value, naming SPECIFICATION together with INIT or NEXT, or replacing (`X <- Y`) a name that is neither a constant nor a definition, such as a variable, even one named after a standard operator like `SortSeq` | 151 |
 | anything else that stops the check (a usage error, a construct warpspec cannot lower, a capacity limit) | 1 |

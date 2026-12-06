@@ -16,7 +16,7 @@ use color_eyre::eyre::Result;
 use serde_json::{Value, json};
 
 use super::{ERR_TABLE_FULL, Totals, check_err};
-use crate::generated::{FpTable, GenSink, InitStop, InvFailure, PrunedFail, Spec, TraceArgs, par_over_at, summary};
+use crate::generated::{FpTable, GenSink, InitStop, InvFailure, PrunedFail, RaisedOn, Spec, TraceArgs, par_over_at, summary};
 use crate::trace::{self, PrunedChecks, Target};
 
 /// One kind of failure the search notes
@@ -31,9 +31,13 @@ enum Failure {
 }
 
 impl Failure {
-    fn target(self) -> Target {
+    fn target(self, origin: RaisedOn) -> Target {
         match self {
-            Self::Invariant(code) => Target::Invariant(code),
+            Self::Invariant(code) => match origin {
+                RaisedOn::Pruned => Target::PrunedInvariant(code),
+                RaisedOn::Kept => Target::KeptInvariant(code),
+                RaisedOn::Initial | RaisedOn::Unknown => Target::Invariant(code),
+            },
             Self::Overflow => Target::Overflow,
             Self::Deadlock => Target::Deadlock,
         }
@@ -42,35 +46,52 @@ impl Failure {
 
 /// How often a kind of failure occurred
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Seen {
+struct Seen<St> {
     /// Distinct states that failed this way
     states: u64,
     /// The least depth of one, counting an initial state as 1 as TLC counts a trace's states
     depth: u64,
-    /// Where the search first met one: the level it expanded, 0 for the initial states, and
-    /// the place in that level of the state it expanded, which orders failures in one level as
-    /// a search by one worker meets them
-    first: (u64, u64),
+    /// Where the search first met one: `(level, parent_index, seq)` where `level` is 0 for
+    /// the initial states, `parent_index` is the place in that level of the state expanded,
+    /// and `seq` is the per-parent emission ordinal across kept and pruned successors
+    first: (u64, u64, u64),
+    /// Whether the earliest hit was initial, kept, or pruned
+    first_origin: RaisedOn,
+    /// For a pruned-successor earliest hit, its parent state and invariant code
+    first_pruned: Option<(St, u32)>,
 }
 
 /// The failures one worker saw
-#[derive(Default)]
-struct Found(BTreeMap<Failure, Seen>);
+struct Found<St>(BTreeMap<Failure, Seen<St>>);
 
-impl Found {
-    fn note(&mut self, f: Failure, depth: u64, at: (u64, u64)) {
-        let s = self.0.entry(f).or_insert(Seen { states: 0, depth, first: at });
+impl<St> Default for Found<St> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<St: Copy> Found<St> {
+    fn note(&mut self, f: Failure, depth: u64, at: (u64, u64, u64), origin: RaisedOn, pruned: Option<(St, u32)>) {
+        let s = self.0.entry(f).or_insert(Seen { states: 0, depth, first: at, first_origin: origin, first_pruned: pruned });
         s.states += 1;
         s.depth = s.depth.min(depth);
-        s.first = s.first.min(at);
+        if at < s.first {
+            s.first = at;
+            s.first_origin = origin;
+            s.first_pruned = pruned;
+        }
     }
 
-    fn merge(&mut self, other: Found) {
+    fn merge(&mut self, other: Found<St>) {
         for (f, o) in other.0 {
             let s = self.0.entry(f).or_insert(Seen { states: 0, ..o });
             s.states += o.states;
             s.depth = s.depth.min(o.depth);
-            s.first = s.first.min(o.first);
+            if o.first < s.first {
+                s.first = o.first;
+                s.first_origin = o.first_origin;
+                s.first_pruned = o.first_pruned;
+            }
         }
     }
 }
@@ -90,12 +111,16 @@ struct Sink<'a, P: Spec> {
     overflowed: bool,
     /// The level being expanded and the place in it of the state being expanded
     at: (u64, u64),
-    found: Found,
+    /// Current parent state being expanded (None during Init)
+    parent_state: Option<P::St>,
+    /// Per-parent emission ordinal across kept and pruned successors
+    seq: u64,
+    found: Found<P::St>,
 }
 
 impl<'a, P: Spec> Sink<'a, P> {
     fn new(table: &'a FpTable, depth: u64) -> Self {
-        Self { table, next: Vec::new(), gen_all: 0, gen_in: 0, added: 0, full: false, depth, overflowed: false, at: (0, 0), found: Found::default() }
+        Self { table, next: Vec::new(), gen_all: 0, gen_in: 0, added: 0, full: false, depth, overflowed: false, at: (0, 0), parent_state: None, seq: 0, found: Found::default() }
     }
 }
 
@@ -106,6 +131,8 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
 
     fn emit(&mut self, s: &P::St) {
         self.gen_in += 1;
+        let seq = self.seq;
+        self.seq += 1;
         match self.table.insert::<P>(P::fingerprint(s)) {
             0 => {}
             1 => {
@@ -114,12 +141,12 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
                 // first that fails on a successor
                 if self.depth == 1 {
                     // the initial states are checked in the order Init gives them
-                    let (found, depth, at) = (&mut self.found, self.depth, (0, self.added - 1));
-                    P::invariant_failures(s, &mut |code| found.note(Failure::Invariant(code), depth, at));
+                    let (found, depth, at) = (&mut self.found, self.depth, (0, self.added - 1, 0));
+                    P::invariant_failures(s, &mut |code| found.note(Failure::Invariant(code), depth, at, RaisedOn::Initial, None));
                 } else {
                     let code = P::invariants_hold(s);
                     if code != 0 {
-                        self.found.note(Failure::Invariant(code), self.depth, self.at);
+                        self.found.note(Failure::Invariant(code), self.depth, (self.at.0, self.at.1, seq), RaisedOn::Kept, None);
                     }
                 }
 
@@ -137,8 +164,14 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
     // a pruned successor that fails an invariant is noted at its own depth, each time it is
     // generated, as TLC checks it then; a sequence cut short there leaves the encoding
     fn pruned(&mut self, code: u32) {
+        let seq = self.seq;
+        self.seq += 1;
         match PrunedFail::parse::<P>(code) {
-            PrunedFail::Invariant(c) => self.found.note(Failure::Invariant(c), self.depth, self.at),
+            PrunedFail::Invariant(c) => {
+                let origin = if self.depth == 1 { RaisedOn::Initial } else { RaisedOn::Pruned };
+                let parent = self.parent_state.map(|p| (p, c));
+                self.found.note(Failure::Invariant(c), self.depth, (self.at.0, self.at.1, seq), origin, parent);
+            }
             PrunedFail::Truncated => self.overflowed = true,
             PrunedFail::Property { .. } => {}
         }
@@ -186,7 +219,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
     // Init's states the CONSTRAINT prunes are checked too, as TLC checks them
     for &code in P::meta().init_pruned {
         if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(code) {
-            seed.found.note(Failure::Invariant(c), 1, (0, u64::MAX));
+            seed.found.note(Failure::Invariant(c), 1, (0, u64::MAX, 0), RaisedOn::Initial, None);
         }
     }
 
@@ -216,12 +249,14 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
         let sinks = par_over_at(&cur, threads, || Sink::<P>::new(&table, depth + 1), |sink, i, s| {
             sink.overflowed = false;
             sink.at = (depth, i as u64);
+            sink.parent_state = Some(*s);
+            sink.seq = 0;
             if P::successors(s, inline, sink) == 0 && deadlock {
-                sink.found.note(Failure::Deadlock, depth, sink.at);
+                sink.found.note(Failure::Deadlock, depth, (depth, i as u64, 0), RaisedOn::Kept, None);
             }
 
             if sink.overflowed {
-                sink.found.note(Failure::Overflow, depth, sink.at);
+                sink.found.note(Failure::Overflow, depth, (depth, i as u64, 0), RaisedOn::Kept, None);
             }
         });
 
@@ -259,19 +294,19 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
 /// A kind of failure as the report lists it. Invariant codes that name the same failure count
 /// as one kind: a PROPERTY of several `[]P` clauses checks each clause as an invariant of its
 /// own under the property's name
-struct Kind {
+struct Kind<St> {
     /// The invariant failure it names; `None` for a successor overflow or a deadlock
     inv: Option<InvFailure>,
-    /// The failures it gathers, in rank order
-    failures: Vec<Failure>,
-    seen: Seen,
+    /// The failures it gathers, in rank order, each with its search-determined origin
+    failures: Vec<(Failure, RaisedOn)>,
+    seen: Seen<St>,
 }
 
 /// The failures found, gathered into kinds and in rank order
-fn kinds<P: Spec>(found: Found) -> Result<Vec<Kind>> {
-    let mut failures: Vec<(Failure, Seen)> = found.0.into_iter().collect();
+fn kinds<P: Spec>(found: Found<P::St>) -> Result<Vec<Kind<P::St>>> {
+    let mut failures: Vec<(Failure, Seen<P::St>)> = found.0.into_iter().collect();
     failures.sort_by_key(|(f, _)| rank::<P>(*f));
-    let mut kinds: Vec<Kind> = Vec::new();
+    let mut kinds: Vec<Kind<P::St>> = Vec::new();
     for (f, seen) in failures {
         let inv = match f {
             Failure::Invariant(code) => Some(InvFailure::parse::<P>(code)?),
@@ -280,12 +315,16 @@ fn kinds<P: Spec>(found: Found) -> Result<Vec<Kind>> {
         // a successor overflow and a deadlock are one failure each
         match kinds.iter_mut().find(|k| inv.is_some() && k.inv == inv) {
             Some(k) => {
-                k.failures.push(f);
+                k.failures.push((f, seen.first_origin));
                 k.seen.states += seen.states;
                 k.seen.depth = k.seen.depth.min(seen.depth);
-                k.seen.first = k.seen.first.min(seen.first);
+                if seen.first < k.seen.first {
+                    k.seen.first = seen.first;
+                    k.seen.first_origin = seen.first_origin;
+                    k.seen.first_pruned = seen.first_pruned;
+                }
             }
-            None => kinds.push(Kind { inv, failures: vec![f], seen }),
+            None => kinds.push(Kind { inv, failures: vec![(f, seen.first_origin)], seen }),
         }
     }
 
@@ -294,12 +333,9 @@ fn kinds<P: Spec>(found: Found) -> Result<Vec<Kind>> {
 
 /// Each kind of failure as the report lists it, with its trace when `t` asks for one; prints
 /// each trace on stderr as TLC prints a counterexample
-fn report<P: Spec>(kinds: &[Kind], threads: usize, t: TraceArgs) -> Vec<Value> {
-    let targets: Vec<Target> = kinds.iter().flat_map(|k| k.failures.iter().map(|f| f.target())).collect();
-    // whether a pruned successor raised an invariant's evaluation error changes TLC's exit
-    // code, and only the path to it tells, so it is found even when no trace is printed
-    let settles = |k: &Kind| matches!(k.inv, Some(InvFailure::EvalError(_))) && P::meta().pruned_checks;
-    let mut paths = match (t.no_trace && !kinds.iter().any(settles), targets.is_empty()) {
+fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, t: TraceArgs) -> Vec<Value> {
+    let targets: Vec<Target> = kinds.iter().flat_map(|k| k.failures.iter().map(|&(f, origin)| f.target(origin))).collect();
+    let mut paths = match (t.no_trace, targets.is_empty()) {
         (false, false) => crate::generated::exploring_again::<P, _>(threads, |threads| trace::reconstruct_all::<P>(&targets, PrunedChecks::Checked, threads, t.trace_limit)).into_iter().map(Some).collect(),
         _ => targets.iter().map(|_| None).collect::<Vec<_>>(),
     }
@@ -307,7 +343,7 @@ fn report<P: Spec>(kinds: &[Kind], threads: usize, t: TraceArgs) -> Vec<Value> {
 
     let mut out = Vec::with_capacity(kinds.len());
     for k in kinds {
-        let (kind, name) = match (k.inv, k.failures[0]) {
+        let (kind, name) = match (k.inv, k.failures[0].0) {
             (Some(InvFailure::Violated(n)), _) => ("invariant", Some(n)),
             (Some(InvFailure::EvalError(n)), _) => ("evaluation", Some(n)),
             (Some(InvFailure::Overflow(n)), _) => ("encoding_overflow", Some(n)),
@@ -323,8 +359,14 @@ fn report<P: Spec>(kinds: &[Kind], threads: usize, t: TraceArgs) -> Vec<Value> {
             _ => best,
         });
         let mut v = json!({"kind": kind, "name": name, "states": k.seen.states, "depth": k.seen.depth, "first": [k.seen.first.0, k.seen.first.1], "trace": null, "text": null});
-        if settles(k) && matches!(&path, Some(Ok(p)) if matches!(p.pruned, Some(trace::PrunedEnd::Successor { .. }))) {
+        // origin comes directly from the search, independent of `--trace-limit` and `--no-trace`
+        if matches!(k.inv, Some(InvFailure::EvalError(_))) && k.seen.first_origin == RaisedOn::Pruned {
             v["raised_on"] = json!("pruned");
+            if let Some((parent, code)) = k.seen.first_pruned
+                && let Some(ps) = crate::generated::exploring_again::<P, _>(threads, |_| trace::pruned_state_tla::<P>(&parent, code, k.seen.depth))
+            {
+                v["pruned_state"] = ps;
+            }
         }
         let path = if t.no_trace { None } else { path };
         match path.map(|p| p.and_then(|p| trace::render::<P>(&p, k.inv, PrunedChecks::Checked))) {

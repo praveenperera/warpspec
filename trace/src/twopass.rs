@@ -75,6 +75,8 @@ pub struct Emitted {
     pub slots: Vec<u32>,
     pub pruned_codes: Vec<u32>,
     pub pruned_slots: Vec<u32>,
+    /// Kept successors emitted for the same parent before each pruned record
+    pub pruned_after: Vec<u32>,
     /// `cursor_words` words per pruned record
     pub pruned_its: Vec<u64>,
 }
@@ -171,6 +173,7 @@ impl Counted {
                 parent,
                 slot: e.pruned_slots[p],
                 code: e.pruned_codes[p],
+                after_kids: e.pruned_after[p],
                 it: e.pruned_its[p * cw..(p + 1) * cw].to_vec(),
             })
             .collect();
@@ -260,6 +263,7 @@ mod tests {
             slots: vec![0, 1, 0, 0, 1],
             pruned_codes: vec![1, 2, 3],
             pruned_slots: vec![1, 0, 1],
+            pruned_after: vec![1, 0, 2],
             pruned_its: vec![5, 6, 7, 8, 9, 10],
         };
         let x = c.expansion(&all, true, 2, e);
@@ -269,9 +273,13 @@ mod tests {
         assert_eq!(
             x.pruned
                 .iter()
-                .map(|p| (p.parent, p.code, p.it.clone()))
+                .map(|p| (p.parent, p.code, p.after_kids, p.it.clone()))
                 .collect::<Vec<_>>(),
-            vec![(0, 1, vec![5, 6]), (2, 2, vec![7, 8]), (2, 3, vec![9, 10])]
+            vec![
+                (0, 1, 1, vec![5, 6]),
+                (2, 2, 0, vec![7, 8]),
+                (2, 3, 2, vec![9, 10])
+            ]
         );
         let quiet = c.expansion(
             &all,
@@ -286,6 +294,7 @@ mod tests {
                 slots: vec![0; 5],
                 pruned_codes: vec![0; 3],
                 pruned_slots: vec![0; 3],
+                pruned_after: vec![0; 3],
                 pruned_its: vec![0; 6],
             },
         );

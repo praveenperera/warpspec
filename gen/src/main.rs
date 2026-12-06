@@ -3357,9 +3357,11 @@ fn compile_staged(
                 stage::Kind::Assert if c == "false" => {
                     Some("the first argument of Assert evaluated to FALSE")
                 }
-                stage::Kind::Error if c == "false" => Some(b.failed.as_deref().unwrap_or(
-                    "an evaluation error, such as a function applied outside its domain",
-                )),
+                stage::Kind::Error | stage::Kind::ModuleError if c == "false" => {
+                    Some(b.failed.as_deref().unwrap_or(
+                        "an evaluation error, such as a function applied outside its domain",
+                    ))
+                }
                 _ => None,
             });
             let Some(why) = raised else {
@@ -4173,7 +4175,9 @@ fn compile_staged(
         let (mut errors, mut overflows) = (Vec::new(), Vec::new());
         for (c, k) in &cx.checks[first..] {
             match k {
-                stage::Kind::Error | stage::Kind::Assert => errors.push(format!("({c})")),
+                stage::Kind::Error | stage::Kind::ModuleError | stage::Kind::Assert => {
+                    errors.push(format!("({c})"))
+                }
                 _ => overflows.push(format!("({c})")),
             }
         }
@@ -4606,7 +4610,9 @@ fn stage_pruned<'a>(
         let (mut errors, mut overflows) = (Vec::new(), Vec::new());
         for (c, k) in &cx.checks[first..] {
             match k {
-                stage::Kind::Error | stage::Kind::Assert => errors.push(format!("({c})")),
+                stage::Kind::Error | stage::Kind::ModuleError | stage::Kind::Assert => {
+                    errors.push(format!("({c})"))
+                }
                 _ => overflows.push(format!("({c})")),
             }
         }

@@ -15,7 +15,7 @@
 //! exploring, printing a state's value) is refused here with the operator's name
 
 use crate::cbor;
-use crate::cv::{CV, EVAL_ERROR, R, Sym, eval_error};
+use crate::cv::{CV, EVAL_ERROR, R, Sym, module_eval_error as eval_error};
 use crate::stage::TlcOrder;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};

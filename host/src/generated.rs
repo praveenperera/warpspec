@@ -568,11 +568,16 @@ impl Cause {
         }
     }
 
-    /// The failure a trace leads to
-    fn target(self) -> trace::Target {
+    /// The failure a trace leads to, narrowed to kept or pruned when the search already
+    /// selected which raised the invariant failure
+    fn target_for(self, raised_on: RaisedOn) -> trace::Target {
         match self {
             Self::Deadlock => trace::Target::Deadlock,
-            Self::Invariant { code, .. } => trace::Target::Invariant(code),
+            Self::Invariant { code, .. } => match raised_on {
+                RaisedOn::Pruned => trace::Target::PrunedInvariant(code),
+                RaisedOn::Kept => trace::Target::KeptInvariant(code),
+                RaisedOn::Initial | RaisedOn::Unknown => trace::Target::Invariant(code),
+            },
             Self::Overflow => trace::Target::Overflow,
         }
     }
@@ -596,19 +601,25 @@ pub struct Stopped {
     pub summary: Option<Value>,
     /// Which state raised the invariant's evaluation error, which decides how TLC reports it
     pub raised_on: RaisedOn,
+    /// When `raised_on` is `Pruned`, the failing pruned successor's TLA+ variable values and
+    /// 1-based TLC level (`{"tla": ..., "level": ...}`) so `--explain-error` can classify the
+    /// exact TLC error even when no trace is rendered or `--trace-limit` is passed
+    pub pruned_state: Option<Value>,
 }
 
 /// The state that raised an invariant's evaluation error
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RaisedOn {
+    /// Not yet determined by the search; `traced` settles it independently of `--trace-limit`
+    #[default]
+    Unknown,
     /// A successor the search keeps, or a failure that is no evaluation error: TLC reports the
     /// invariant (exit 76)
-    #[default]
     Kept,
     /// An initial state: TLC reports an error computing the initial states (exit 75)
     Initial,
-    /// A successor CONSTRAINT or ACTION_CONSTRAINT prunes: TLC reports the invariant, then fails
-    /// to fingerprint the state as it prints the trace and exits as for that (exit 75)
+    /// A successor CONSTRAINT or ACTION_CONSTRAINT prunes: TLC reports the invariant, then
+    /// replays the parent state's Next to print the call stack (exit 14 / 255 / 75)
     Pruned,
 }
 
@@ -616,7 +627,7 @@ impl RaisedOn {
     /// What a checker error naming the invariant's evaluation error ends with
     pub fn suffix(self) -> &'static str {
         match self {
-            Self::Kept => "",
+            Self::Unknown | Self::Kept => "",
             Self::Initial => INIT_SUFFIX,
             Self::Pruned => PRUNED_SUFFIX,
         }
@@ -667,10 +678,26 @@ pub(crate) const SPEC_ERRORS: u64 = ERR_DEADLOCK | ERR_INVARIANT | ERR_ENCODING;
 /// error bit a level raised must be in `err`, as it picks the one `Cause` the level reports
 /// and drops the spec's other errors, and a spec error stops the run as `Stopped`
 pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
+    check_with_origin::<P>(err, inv, RaisedOn::Unknown, None)
+}
+
+/// `check`, carrying the invariant failure's search-determined origin and optional decoded
+/// pruned state so `--trace-limit` and `--no-trace` never lose them
+pub(crate) fn check_with_origin<P: Spec>(
+    err: u64,
+    inv: u32,
+    raised_on: RaisedOn,
+    pruned_state: Option<Value>,
+) -> Result<()> {
     match Cause::of::<P>(err, inv)? {
         Some(cause) => {
             let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
-            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, raised_on: RaisedOn::Kept }))
+            let (raised_on, pruned_state) = if matches!(cause, Cause::Invariant { .. }) {
+                (raised_on, pruned_state)
+            } else {
+                (RaisedOn::Kept, None)
+            };
+            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, raised_on, pruned_state }))
         }
         None => check_err(err),
     }
@@ -821,29 +848,52 @@ pub(crate) fn traced<P: Spec>(
     // running while its states are explored again
     crate::progress::pause();
     let mut stop = e.downcast::<Stopped>()?;
+    let inv_code = match stop.cause {
+        Cause::Invariant { code, .. } => Some(code),
+        _ => None,
+    };
     let eval_error = matches!(stop.cause, Cause::Invariant { failure: InvFailure::EvalError(_), .. });
-    if let Cause::Invariant { code, failure: InvFailure::EvalError(_) } = stop.cause
+    if stop.raised_on == RaisedOn::Unknown
+        && let Cause::Invariant { code, failure: InvFailure::EvalError(_) } = stop.cause
         && fails_initially::<P>(threads, code)
     {
         stop.raised_on = RaisedOn::Initial;
+    }
+    if stop.raised_on == RaisedOn::Unknown && (!eval_error || !P::meta().pruned_checks || checks == trace::PrunedChecks::Unchecked) {
+        stop.raised_on = RaisedOn::Kept;
     }
     let inv = match stop.cause {
         Cause::Invariant { failure, .. } => Some(failure),
         _ => None,
     };
-    // whether a pruned successor raised the evaluation error changes TLC's exit code, and only
-    // the path to it tells, so it is found even when no trace is printed
-    let settles_pruned = eval_error && stop.raised_on == RaisedOn::Kept && P::meta().pruned_checks && checks == trace::PrunedChecks::Checked;
-    if !t.no_trace || settles_pruned {
-        let found = exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(stop.cause.target(), checks, threads, t.trace_limit));
-        if settles_pruned && let Ok(p) = &found && matches!(p.pruned, Some(trace::PrunedEnd::Successor { .. })) {
-            stop.raised_on = RaisedOn::Pruned;
+    // if the search has not yet settled whether a kept or pruned successor raised an
+    // invariant evaluation error (e.g., spill tie or liveness engine), settle it independently
+    // of `--trace-limit` and `--no-trace`
+    let needs_origin = eval_error && stop.raised_on == RaisedOn::Unknown;
+    if !t.no_trace {
+        let target = stop.cause.target_for(stop.raised_on);
+        let found = exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(target, checks, threads, t.trace_limit));
+        if needs_origin && let Ok(p) = &found {
+            stop.raised_on = if matches!(p.pruned, Some(trace::PrunedEnd::Successor { .. })) {
+                RaisedOn::Pruned
+            } else {
+                RaisedOn::Kept
+            };
         }
-        if !t.no_trace {
-            match found.and_then(|p| trace::render::<P>(&p, inv, checks)) {
-                Ok(r) => stop.trace = Some(r),
-                Err(e) => eprintln!("no counterexample trace: {e}"),
+        match found.and_then(|p| trace::render::<P>(&p, inv, checks)) {
+            Ok(r) => stop.trace = Some(r),
+            Err(e) => eprintln!("no counterexample trace: {e}"),
+        }
+    }
+    if eval_error && stop.raised_on == RaisedOn::Unknown
+        && let Some(code) = inv_code
+    {
+        match exploring_again::<P, _>(threads, |threads| trace::first_inv_origin::<P>(code, checks, threads)) {
+            Some(trace::InvOrigin::Pruned { parent, level }) => {
+                stop.raised_on = RaisedOn::Pruned;
+                stop.pruned_state = exploring_again::<P, _>(threads, |_| trace::pruned_state_tla::<P>(&parent, code, level));
             }
+            Some(trace::InvOrigin::Kept) | None => stop.raised_on = RaisedOn::Kept,
         }
     }
     // the exit code tells a false Assert and an evaluation error from an overflow, so a run
@@ -1598,6 +1648,13 @@ pub(crate) struct LevelSink<'a, P: Spec> {
     pub(crate) err: u64,
     /// the lowest invariant code a pruned successor failed
     pub(crate) inv: u32,
+    /// current parent position in the level, its state, and per-parent emission ordinal
+    parent_pos: u64,
+    parent_state: Option<P::St>,
+    seq: u64,
+    /// earliest `(parent_pos, seq)` and parent state for `self.inv`
+    pub(crate) pruned_at: (u64, u64),
+    pub(crate) pruned_parent: Option<P::St>,
 }
 
 impl<'a, P: Spec> LevelSink<'a, P> {
@@ -1609,7 +1666,13 @@ impl<'a, P: Spec> LevelSink<'a, P> {
     /// fills its level table, and stopping at a few probes keeps that cheap, where linear
     /// probing near full load costs up to the table's size per insert
     pub(crate) fn bounded(table: &'a FpTable, probes: u32) -> Self {
-        Self { table, probes, cand: Chunks::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0 }
+        Self { table, probes, cand: Chunks::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, parent_pos: 0, parent_state: None, seq: 0, pruned_at: (u64::MAX, u64::MAX), pruned_parent: None }
+    }
+
+    pub(crate) fn set_parent(&mut self, pos: u64, s: P::St) {
+        self.parent_pos = pos;
+        self.parent_state = Some(s);
+        self.seq = 0;
     }
 }
 
@@ -1620,6 +1683,7 @@ impl<P: Spec> GenSink<P::St> for LevelSink<'_, P> {
 
     fn emit(&mut self, s: &P::St) {
         self.gen_in += 1;
+        self.seq += 1;
         // a full table fails each insert only after MAX_PROBE probes, and the level stops (or,
         // spilling, runs again in parts) either way
         if self.err & ERR_TABLE_FULL != 0 {
@@ -1639,7 +1703,18 @@ impl<P: Spec> GenSink<P::St> for LevelSink<'_, P> {
     }
 
     fn pruned(&mut self, code: u32) {
-        PrunedFail::parse::<P>(code).fold_safety(&mut self.err, &mut self.inv);
+        let seq = self.seq;
+        self.seq += 1;
+        let prev = self.inv;
+        let parsed = PrunedFail::parse::<P>(code);
+        parsed.fold_safety(&mut self.err, &mut self.inv);
+        if let PrunedFail::Invariant(c) = parsed
+            && self.inv == c
+            && (prev != c || (self.parent_pos, seq) < self.pruned_at)
+        {
+            self.pruned_at = (self.parent_pos, seq);
+            self.pruned_parent = self.parent_state;
+        }
     }
 }
 
@@ -1665,6 +1740,52 @@ struct Fresh<St> {
 /// holds the error bits and the lowest invariant code expanding the level set, a pruned state's
 /// failed invariant, a deadlock or a full level table among them, so the level weighs them
 /// with the filter's invariants as the plain search weighs one level's failures (`check`)
+/// Resolves whether a pruned or a new kept successor first fails with `code` when expanding
+/// `prev_level` against visited set `v` (which does not yet hold this level's fresh states),
+/// in TLC emission order
+fn resolve_compact_tie<P: Spec>(prev_level: &[Vec<P::St>], v: &CSet, code: u32, depth: u64) -> (RaisedOn, Option<Value>) {
+    struct TieSink<'a, P: Spec> {
+        v: &'a CSet,
+        here: std::collections::HashSet<u64>,
+        code: u32,
+        hit: Option<bool>,
+        _p: std::marker::PhantomData<P>,
+    }
+    impl<P: Spec> GenSink<P::St> for TieSink<'_, P> {
+        fn generated(&mut self) {}
+        fn emit(&mut self, s: &P::St) {
+            if self.hit.is_some() {
+                return;
+            }
+            let fp = P::fingerprint(s);
+            if !self.v.has(fp) && self.here.insert(fp) && P::invariants_hold(s) == self.code {
+                self.hit = Some(false);
+            }
+        }
+        fn overflow(&mut self) {}
+        fn pruned(&mut self, c: u32) {
+            if self.hit.is_none() && PrunedFail::parse::<P>(c) == PrunedFail::Invariant(self.code) {
+                self.hit = Some(true);
+            }
+        }
+    }
+    let mut sink = TieSink::<P> { v, here: std::collections::HashSet::new(), code, hit: None, _p: std::marker::PhantomData };
+    for seg in prev_level {
+        for s in seg {
+            P::successors(s, false, &mut sink);
+            if let Some(is_pruned) = sink.hit {
+                return if is_pruned {
+                    (RaisedOn::Pruned, trace::pruned_state_tla::<P>(s, code, depth + 1))
+                } else {
+                    (RaisedOn::Kept, None)
+                };
+            }
+        }
+    }
+    (RaisedOn::Unknown, None)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn filter_insert<P: Spec>(
     cands: &[Vec<(P::St, u64, usize)>],
     level: &FpTable,
@@ -1672,7 +1793,9 @@ fn filter_insert<P: Spec>(
     threads: usize,
     before: u64,
     depth: u64,
-    expanded: (u64, u32),
+    expanded: (u64, u32, Option<P::St>),
+    prev_level: Option<&[Vec<P::St>]>,
+    seed: bool,
 ) -> Result<Vec<Vec<P::St>>> {
     let fresh = par_over(
         cands,
@@ -1697,13 +1820,26 @@ fn filter_insert<P: Spec>(
             }
         },
     );
-    let inv = fresh.iter().fold(expanded.1, |a, f| first_failure(a, f.inv));
-    let err = fresh
-        .iter()
-        .fold(expanded.0, |a, f| {
-            a | f.err
-        });
-    check::<P>(err, inv)?;
+    let kept_inv = fresh.iter().fold(0, |a, f| first_failure(a, f.inv));
+    let inv = first_failure(expanded.1, kept_inv);
+    let err = fresh.iter().fold(expanded.0, |a, f| a | f.err);
+    let (raised_on, pruned_state) = if err & ERR_INVARIANT != 0 && err & ERR_DEADLOCK == 0 {
+        if seed {
+            (RaisedOn::Initial, None)
+        } else if expanded.1 == inv && kept_inv != inv {
+            let ps = expanded.2.and_then(|p| trace::pruned_state_tla::<P>(&p, inv, depth + 1));
+            (RaisedOn::Pruned, ps)
+        } else if kept_inv == inv && expanded.1 != inv {
+            (RaisedOn::Kept, None)
+        } else if let Some(prev) = prev_level {
+            resolve_compact_tie::<P>(prev, v, inv, depth)
+        } else {
+            (RaisedOn::Unknown, None)
+        }
+    } else {
+        (RaisedOn::Kept, None)
+    };
+    check_with_origin::<P>(err, inv, raised_on, pruned_state)?;
 
     // the filter phase has ended, so these inserts race only with each other, and every key is
     // distinct: the level table let one copy of each through
@@ -1747,10 +1883,20 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
             // an initial state the CONSTRAINT prunes still has its invariants checked, as in TLC;
             // a full level table stops the run after the filter, which checks the initial states
             // the table kept, so a failed invariant among them still outranks it
-            let cur = filter_insert::<P>(&seed.cand.0, &level, &v, threads, 0, 0, {
-                let inv = init_pruned_inv::<P>();
-                (seed.err | if inv != 0 { ERR_INVARIANT } else { 0 }, inv)
-            })?;
+            let cur = filter_insert::<P>(
+                &seed.cand.0,
+                &level,
+                &v,
+                threads,
+                0,
+                0,
+                {
+                    let inv = init_pruned_inv::<P>();
+                    (seed.err | if inv != 0 { ERR_INVARIANT } else { 0 }, inv, None)
+                },
+                None,
+                true,
+            )?;
             init_error::<P>()?;
             tot.distinct += cur.iter().map(|c| c.len() as u64).sum::<u64>();
             (tot, cur)
@@ -1777,19 +1923,27 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
         crate::rt::set_level(tot.depth);
         tot.widest = tot.widest.max(width as u64);
         crate::progress::level(tot.depth, tot.gen_all, tot.distinct, width as u64);
-        let sinks = par_over(&cur, threads, || LevelSink::<P>::new(&level), |sink, s| {
+        let sinks = par_over_at(&cur, threads, || LevelSink::<P>::new(&level), |sink, i, s| {
+            sink.set_parent(i as u64, *s);
             if P::successors(s, inline, sink) == 0 && deadlock {
                 sink.err |= ERR_DEADLOCK;
             }
         });
         let mut cands = Vec::with_capacity(sinks.len());
         // a pruned state's failed invariant is reported with the filter's, as one level's
-        let inv = sinks.iter().fold(0, |a, s| first_failure(a, s.inv));
+        let mut inv = 0;
+        let mut pruned_at = (u64::MAX, u64::MAX);
+        let mut pruned_parent = None;
         let mut err = 0;
         for s in sinks {
             err |= s.err;
             tot.gen_all += s.gen_all;
             tot.gen_in += s.gen_in;
+            if s.inv != 0 && (inv == 0 || s.inv < inv || (s.inv == inv && s.pruned_at < pruned_at)) {
+                inv = s.inv;
+                pruned_at = s.pruned_at;
+                pruned_parent = s.pruned_parent;
+            }
             cands.extend(s.cand.0);
         }
 
@@ -1798,9 +1952,10 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
             check::<P>(err, 0)?;
         }
 
-        // this level's states are expanded; free them before the filter allocates the next
-        drop(std::mem::take(&mut cur));
-        cur = filter_insert::<P>(&cands, &level, &v, threads, tot.distinct, tot.depth, (err, inv))?;
+        // this level's states are expanded; keep them only when a pruned failure may tie a kept
+        // failure of the same code, otherwise free them before the filter allocates the next
+        let prev = if inv != 0 { Some(std::mem::take(&mut cur)) } else { drop(std::mem::take(&mut cur)); None };
+        cur = filter_insert::<P>(&cands, &level, &v, threads, tot.distinct, tot.depth, (err, inv, pruned_parent), prev.as_deref(), false)?;
         tot.distinct += cur.iter().map(|c| c.len() as u64).sum::<u64>();
     }
 
@@ -1946,6 +2101,13 @@ struct CpuSink<'a, P: Spec> {
     told: u64,
     err: u64,
     inv: u32,
+    /// current parent position in the level, its state, and per-parent emission ordinal
+    parent_pos: u64,
+    parent_state: Option<P::St>,
+    seq: u64,
+    /// earliest `(parent_pos, seq)` for `self.inv` and its parent state when pruned
+    inv_at: (u64, u64),
+    inv_pruned: Option<P::St>,
     /// Step atom words a worker evaluates a PROPERTY's `[][A]_v` conjuncts into
     steps: Vec<u64>,
 }
@@ -1961,12 +2123,49 @@ impl<'a, P: Spec> CpuSink<'a, P> {
         // sink grows the table instead and no successor of it waits
         let grow_here = room.filter(|_| solo && writes_registers::<P>());
         let probes = if keep { AUTO_PROBES } else { MAX_PROBE };
-        Self { table, own: None, grows: 0, grow_s: 0.0, probes, keep, grow_here, no_room: None, next: Vec::new(), pending: Vec::new(), gen_all: 0, gen_in: 0, added: 0, told: 0, err: 0, inv: 0, steps: Vec::new() }
+        Self {
+            table,
+            own: None,
+            grows: 0,
+            grow_s: 0.0,
+            probes,
+            keep,
+            grow_here,
+            no_room: None,
+            next: Vec::new(),
+            pending: Vec::new(),
+            gen_all: 0,
+            gen_in: 0,
+            added: 0,
+            told: 0,
+            err: 0,
+            inv: 0,
+            parent_pos: 0,
+            parent_state: None,
+            seq: 0,
+            inv_at: (u64::MAX, u64::MAX),
+            inv_pruned: None,
+            steps: Vec::new(),
+        }
+    }
+
+    fn set_parent(&mut self, pos: u64, s: P::St) {
+        self.parent_pos = pos;
+        self.parent_state = Some(s);
+        self.seq = 0;
+    }
+
+    fn note_inv(&mut self, code: u32, at: (u64, u64), pruned: Option<P::St>) {
+        if self.inv == 0 || code < self.inv || (code == self.inv && at < self.inv_at) {
+            self.inv = code;
+            self.inv_at = at;
+            self.inv_pruned = pruned;
+        }
     }
 
     /// Adds `s` to the table and, when it is new, to the next level
     #[inline(always)]
-    fn admit(&mut self, s: &P::St) {
+    fn admit(&mut self, s: &P::St, seq: u64) {
         if halted::<P>() {
             return;
         }
@@ -1980,7 +2179,7 @@ impl<'a, P: Spec> CpuSink<'a, P> {
                     let c = P::invariants_hold(s);
                     if c != 0 {
                         self.fail(ERR_INVARIANT);
-                        self.inv = first_failure(self.inv, c);
+                        self.note_inv(c, (self.parent_pos, seq), None);
                     }
 
                     self.next.push(*s);
@@ -2052,7 +2251,9 @@ impl<P: Spec> GenSink<P::St> for CpuSink<'_, P> {
 
     fn emit(&mut self, s: &P::St) {
         self.gen_in += 1;
-        self.admit(s);
+        let seq = self.seq;
+        self.seq += 1;
+        self.admit(s, seq);
     }
 
     fn overflow(&mut self) {
@@ -2060,7 +2261,19 @@ impl<P: Spec> GenSink<P::St> for CpuSink<'_, P> {
     }
 
     fn pruned(&mut self, code: u32) {
-        PrunedFail::parse::<P>(code).fold_safety(&mut self.err, &mut self.inv);
+        let seq = self.seq;
+        self.seq += 1;
+        if halted::<P>() {
+            return;
+        }
+        match PrunedFail::parse::<P>(code) {
+            PrunedFail::Invariant(c) => {
+                self.fail(ERR_INVARIANT);
+                self.note_inv(c, (self.parent_pos, seq), self.parent_state);
+            }
+            PrunedFail::Truncated => self.fail(ERR_ENCODING),
+            PrunedFail::Property { .. } => {}
+        }
     }
 }
 
@@ -2076,6 +2289,9 @@ struct Part<St> {
     added: u64,
     err: u64,
     inv: u32,
+    inv_at: (u64, u64),
+    inv_pruned: Option<St>,
+    inv_ambiguous: bool,
     next: Vec<Vec<St>>,
     /// Successors the table had no room for, not yet known to be new
     pending: Vec<St>,
@@ -2083,7 +2299,7 @@ struct Part<St> {
 
 impl<St> Default for Part<St> {
     fn default() -> Self {
-        Self { gen_all: 0, gen_in: 0, added: 0, err: 0, inv: 0, next: Vec::new(), pending: Vec::new() }
+        Self { gen_all: 0, gen_in: 0, added: 0, err: 0, inv: 0, inv_at: (u64::MAX, u64::MAX), inv_pruned: None, inv_ambiguous: false, next: Vec::new(), pending: Vec::new() }
     }
 }
 
@@ -2093,7 +2309,14 @@ impl<St> Part<St> {
         self.gen_in += s.gen_in;
         self.added += s.added;
         self.err |= s.err;
-        self.inv = first_failure(self.inv, s.inv);
+        if s.inv != 0 && (self.inv == 0 || s.inv < self.inv || (s.inv == self.inv && s.inv_at < self.inv_at)) {
+            if s.inv < self.inv {
+                self.inv_ambiguous = false;
+            }
+            self.inv = s.inv;
+            self.inv_at = s.inv_at;
+            self.inv_pruned = s.inv_pruned;
+        }
         if !s.next.is_empty() {
             self.next.push(s.next);
         }
@@ -2125,7 +2348,8 @@ fn expand_from<'t, P: Spec, V: AsRef<[P::St]> + Sync>(table: &'t FpTable, room: 
             let k = idx.fetch_add(1, Ordering::Relaxed);
             let Some(&(g, a)) = chunks.get(k) else { break };
             let seg = segs[g].as_ref();
-            for s in &seg[a..(a + CHUNK).min(seg.len())] {
+            for (off, s) in seg[a..(a + CHUNK).min(seg.len())].iter().enumerate() {
+                sink.set_parent((k as u64) * (CHUNK as u64) + off as u64, *s);
                 work(&mut sink, s);
             }
 
@@ -2506,7 +2730,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             // pruned ones fail stop the run here
             if init.is_empty() {
                 let code = init_pruned_inv::<P>();
-                check::<P>(if code != 0 { ERR_INVARIANT } else { 0 }, code)?;
+                check_with_origin::<P>(if code != 0 { ERR_INVARIANT } else { 0 }, code, RaisedOn::Initial, None)?;
             }
             (vec![init], true)
         }
@@ -2566,7 +2790,13 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     let code = P::invariants_hold(s);
                     if code != 0 {
                         part.err |= ERR_INVARIANT;
-                        part.inv = first_failure(part.inv, code);
+                        if part.inv == 0 || code < part.inv {
+                            part.inv = code;
+                            part.inv_pruned = None;
+                            part.inv_ambiguous = false;
+                        } else if code == part.inv && part.inv_pruned.is_some() {
+                            part.inv_ambiguous = true;
+                        }
                     }
                 }
 
@@ -2627,8 +2857,12 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     // the states that found no room go in now, as if their inserts had waited
                     let room = Room { ram: a.ram, frontier: (width + part.added) * st_bytes, st_bytes };
                     let mut sink = CpuSink::<P>::new(&table, Some(room), true);
+                    sink.parent_pos = u64::MAX;
                     for s in std::mem::take(&mut part.pending) {
-                        sink.admit(&s);
+                        sink.admit(&s, 0);
+                    }
+                    if sink.inv != 0 && sink.inv == part.inv && part.inv_pruned.is_some() {
+                        part.inv_ambiguous = true;
                     }
                     part.take(sink);
                     continue;
@@ -2694,7 +2928,20 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             return Err(Report::new(ToLiveness));
         }
         // a level's errors stop the run once all of it has run, whichever worker found them
-        check::<P>(part.err, part.inv)?;
+        let (raised_on, pruned_state) = if part.err & ERR_INVARIANT != 0 && part.err & ERR_DEADLOCK == 0 {
+            if seed {
+                (RaisedOn::Initial, None)
+            } else if part.inv_ambiguous {
+                (RaisedOn::Unknown, None)
+            } else if let Some(parent) = part.inv_pruned {
+                (RaisedOn::Pruned, trace::pruned_state_tla::<P>(&parent, part.inv, tot.depth + 1))
+            } else {
+                (RaisedOn::Kept, None)
+            }
+        } else {
+            (RaisedOn::Kept, None)
+        };
+        check_with_origin::<P>(part.err, part.inv, raised_on, pruned_state)?;
         // the liveness pass checks a PROPERTY after the level's invariants, deadlock and
         // errors, as TLC does: the initial states' state predicates once the initial states
         // hold the invariants (before init_error, as liveness.rs does), and each level's steps

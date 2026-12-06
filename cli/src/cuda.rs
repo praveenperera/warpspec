@@ -180,7 +180,7 @@ fn same_failure(gpu: &Verdict, cpu: &Verdict) -> bool {
         // trace tells
         (
             Verdict::Error(EvalError::Invariant(a)),
-            Verdict::Error(EvalError::PrunedInvariant(b)),
+            Verdict::Error(EvalError::PrunedInvariant { name: b, .. }),
         ) => a == b,
         _ => (next(gpu) && next(cpu)) || format!("{gpu:?}") == format!("{cpu:?}"),
     }
@@ -687,7 +687,7 @@ fn search(
             | Verdict::Error(
                 EvalError::Invariant(_)
                     | EvalError::InitInvariant(_)
-                    | EvalError::PrunedInvariant(_)
+                    | EvalError::PrunedInvariant { .. }
                     | EvalError::EncodingOverflow(_)
             )
     );
@@ -741,8 +741,26 @@ fn search(
             Stage::Done(verdict)
         }
         Err(NoTrace::Final(note)) => {
-            note_to(report, opts, note);
-            Stage::Done(verdict)
+            // on a model with pruned checks, an invariant evaluation error's exit code depends
+            // on whether a kept or pruned successor raised it; never guess exit 76 if tracing
+            // could not settle that origin
+            if matches!(verdict, Verdict::Error(EvalError::Invariant(_)))
+                && model.meta.pruned.codes().is_some()
+            {
+                Stage::Done(
+                    Stop::new(
+                        StopKind::Runner,
+                        format!(
+                            "cannot determine whether the invariant evaluation error occurred on a kept or pruned successor ({note})"
+                        ),
+                    )
+                    .with_hint("raise --trace-limit or rerun with --cpu")
+                    .into(),
+                )
+            } else {
+                note_to(report, opts, note);
+                Stage::Done(verdict)
+            }
         }
         Err(NoTrace::Gpu(why)) => {
             note_to(
@@ -1154,7 +1172,10 @@ mod tests {
         );
         let (v, _) = gpu.settle(&cpu).expect("the searches agree");
         assert!(
-            matches!(v, Verdict::Error(EvalError::PrunedInvariant(ref n)) if n == "Inv"),
+            matches!(
+                v,
+                Verdict::Error(EvalError::PrunedInvariant { ref name, .. }) if name == "Inv"
+            ),
             "{v:?}"
         );
         assert_eq!(v.exit_code(), 75);

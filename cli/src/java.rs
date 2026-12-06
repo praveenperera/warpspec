@@ -60,9 +60,10 @@ that reaches action composition (\\cdot) without -Dtlc2.tool.impl.Tool.cdot=true
 with an error, as TLC evaluates it only with that property. A property the JVM or TLC sets
 itself, such as java.version, exits 1 with an error unless the command line sets it.
 Other JVM options (-X..., -XX:..., -ea, -server, --add-opens, ...) are skipped. An argument
-file (@FILE) or options file (-XX:VMOptionsFile=, -XX:Flags=, -Xoptionsfile=), on the command
-line or in those variables, exits 1 with an error, as its properties go unread. An unknown
-option, or any other main class, such as tlc2.REPL, exits 1 with an error.";
+file (@FILE), options file (-XX:VMOptionsFile=, -XX:Flags=, -Xoptionsfile=), or startup
+agent (-javaagent:, -agentlib:, -agentpath:, -Xrun), on the command line or in those
+variables, exits 1 with an error, as it may set or mutate properties warpspec cannot read. An
+unknown option, or any other main class, such as tlc2.REPL, exits 1 with an error.";
 
 /// The main classes warpspec runs
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,8 +143,9 @@ pub enum ArgError {
     UnknownJar(String),
     /// A main class warpspec has no counterpart for
     UnsupportedClass(String),
-    /// A JVM option whose system properties warpspec cannot read: an argument file or an
-    /// options file, or quoting in an environment variable
+    /// A JVM option whose system properties warpspec cannot read: an argument file, an
+    /// options file, a startup agent (`-javaagent:`, `-agentlib:`, `-agentpath:`, `-Xrun`),
+    /// or quoting in an environment variable
     Unreadable {
         source: OptionSource,
         option: String,
@@ -173,31 +175,40 @@ impl fmt::Display for OptionSource {
 enum JvmOption<'a> {
     /// `-Dname=value`, or `-Dname`, which Java sets to the empty string
     Property { name: &'a str, value: &'a str },
-    /// An option that reads more options from a file, which may set system properties
-    /// warpspec does not read: an `@` argument file, HotSpot's `-XX:Flags=` and
-    /// `-XX:VMOptionsFile=`, or OpenJ9's `-Xoptionsfile=`
-    OptionsFile,
+    /// An option that reads more options from a file or loads a JVM startup agent, either of
+    /// which may set or mutate system properties before TLC starts: an `@` argument file,
+    /// HotSpot's `-XX:Flags=` and `-XX:VMOptionsFile=`, OpenJ9's `-Xoptionsfile=`, or a
+    /// startup agent (`-javaagent:`, `-agentlib:`, `-agentpath:`, `-Xrun`)
+    Unreadable,
     /// Any other option, which sets no system property
     Other,
 }
 
 impl<'a> JvmOption<'a> {
-    /// Options that name a file of further options, by prefix
-    const OPTIONS_FILES: &'static [&'static str] =
-        &["@", "-XX:Flags=", "-XX:VMOptionsFile=", "-Xoptionsfile="];
+    /// Options that read further options from a file or load a JVM startup agent, by prefix
+    const UNREADABLE: &'static [&'static str] = &[
+        "@",
+        "-XX:Flags=",
+        "-XX:VMOptionsFile=",
+        "-Xoptionsfile=",
+        "-javaagent:",
+        "-agentlib:",
+        "-agentpath:",
+        "-Xrun",
+    ];
 
     fn of(option: &'a str) -> Self {
         if let Some(p) = option.strip_prefix("-D") {
             let (name, value) = p.split_once('=').unwrap_or((p, ""));
             Self::Property { name, value }
-        } else if Self::OPTIONS_FILES.iter().any(|f| option.starts_with(f)) {
-            Self::OptionsFile
+        } else if Self::UNREADABLE.iter().any(|f| option.starts_with(f)) {
+            Self::Unreadable
         } else {
             Self::Other
         }
     }
 
-    /// Sets this option's system property, or refuses an options file read from `source`
+    /// Sets this option's system property, or refuses an unreadable option read from `source`
     fn apply(
         option: &'a str,
         source: OptionSource,
@@ -206,7 +217,7 @@ impl<'a> JvmOption<'a> {
         let kind = Self::of(option);
         match kind {
             Self::Property { name, value } => properties.set(name, value),
-            Self::OptionsFile => {
+            Self::Unreadable => {
                 return Err(ArgError::Unreadable {
                     source,
                     option: option.to_string(),
@@ -236,7 +247,7 @@ impl fmt::Display for ArgError {
             ),
             Self::Unreadable { source, option } => write!(
                 f,
-                "{source} holds {option}, which may set Java system properties warpspec java cannot read; give the options without quotes, argument files or options files"
+                "{source} holds {option}, which may set or mutate Java system properties warpspec java cannot read; give the options without quotes, argument files, options files or JVM startup agents"
             ),
         }
     }
@@ -271,9 +282,6 @@ const SKIPPED_PREFIXES: &[&str] = &[
     "-enablesystemassertions",
     "-disablesystemassertions",
     "-verbose",
-    "-javaagent:",
-    "-agentlib:",
-    "-agentpath:",
     "-splash:",
 ];
 
@@ -296,8 +304,8 @@ fn is_jvm_env_whitespace(c: char) -> bool {
 }
 
 /// Sets the system properties the options of environment variable `var` set, as the JVM
-/// splits them at white space; an option whose properties that split cannot tell (quoting, or
-/// an options file, see [`JvmOption::OptionsFile`]) is refused
+/// splits them at white space; an option whose properties that split cannot tell (quoting, an
+/// options file, or a startup agent, see [`JvmOption::Unreadable`]) is refused
 fn env_properties(
     var: &'static str,
     env: &dyn Fn(&str) -> Option<String>,
@@ -345,8 +353,9 @@ pub fn parse(
                 .map(|v| v.to_string_lossy().into_owned())
                 .ok_or_else(|| ArgError::MissingValue(flag.into()))
         };
-        // a property sets, and an options file is refused, before the JVM's other options are
-        // skipped: `-XX:VMOptionsFile=` and `-Xoptionsfile=` look like options to skip
+        // a property sets, and an options file or startup agent is refused, before the JVM's
+        // other options are skipped: `-XX:VMOptionsFile=`, `-Xoptionsfile=` and `-Xrun` look
+        // like `-X` options to skip
         if let JvmOption::Property { .. } =
             JvmOption::apply(&text, OptionSource::CommandLine, &mut properties)?
         {
@@ -648,6 +657,10 @@ mod tests {
             "-XX:VMOptionsFile=o.txt",
             "-XX:Flags=f",
             "-Xoptionsfile=o.txt",
+            "-javaagent:agent.jar",
+            "-agentlib:jdwp=transport=dt_socket",
+            "-agentpath:/tmp/libagent.so",
+            "-Xrunhprof",
         ] {
             let env = |var: &str| (var == "_JAVA_OPTIONS").then(|| option.to_string());
             assert_eq!(
@@ -669,6 +682,10 @@ mod tests {
             "-XX:Flags=f",
             "-Xoptionsfile=o.txt",
             "@args.txt",
+            "-javaagent:agent.jar=opt",
+            "-agentlib:jdwp",
+            "-agentpath:/tmp/libagent.so",
+            "-Xrunhprof",
         ] {
             assert_eq!(
                 parse(&args(&[
@@ -690,10 +707,14 @@ mod tests {
             "tlc2.TLC",
             "@args.txt",
             "-XX:VMOptionsFile=o",
+            "-javaagent:a.jar",
             "S",
         ]))
         .expect("the arguments parse");
-        assert_eq!(inv.args, args(&["@args.txt", "-XX:VMOptionsFile=o", "S"]));
+        assert_eq!(
+            inv.args,
+            args(&["@args.txt", "-XX:VMOptionsFile=o", "-javaagent:a.jar", "S"])
+        );
     }
 
     #[test]

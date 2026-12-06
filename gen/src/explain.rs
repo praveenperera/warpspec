@@ -20,15 +20,18 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::alias::{const_bool, model_values, parse_value};
-use crate::cv::{CV, EVAL_ERROR};
-use crate::stage::{Cx, Gen, V};
+use crate::cv::{CV, EVAL_ERROR, EvalErrorKind, last_eval_error_kind};
+use crate::stage::{Cx, Gen, Kind, V};
 use crate::{Args, CfgValues, Front, builtins_config, const_eval, front, new_gen, rt};
 use warpspec_syntax::lower::Ast;
 
 /// What staging found at the state
 enum Found {
-    /// TLC's error there, with its message
-    Error(String),
+    /// TLC's error there, with its message and TLC exception class
+    Error {
+        message: String,
+        kind: EvalErrorKind,
+    },
     /// Nothing fails there
     Nothing,
     /// The staging could not decide, for this reason
@@ -130,14 +133,14 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
             None => Found::Refused(format!("{n} is not a definition of the spec")),
         },
     };
-    let (error, refused) = match found {
-        Found::Error(m) => (Some(m), None),
-        Found::Nothing => (None, None),
-        Found::Refused(m) => (None, Some(m)),
+    let (error, kind, refused) = match found {
+        Found::Error { message, kind } => (Some(message), Some(kind.as_str()), None),
+        Found::Nothing => (None, None, None),
+        Found::Refused(m) => (None, None, Some(m)),
     };
     std::fs::write(
         &args.out,
-        serde_json::to_string(&json!({ "error": error, "refused": refused }))?,
+        serde_json::to_string(&json!({ "error": error, "kind": kind, "refused": refused }))?,
     )?;
     Ok(())
 }
@@ -145,9 +148,39 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
 /// A staging error: TLC's error when it is one, else what the staging could not do
 fn from_err(m: String) -> Found {
     match m.strip_prefix(EVAL_ERROR) {
-        Some(m) => Found::Error(m.to_string()),
+        Some(m) => Found::Error {
+            message: m.to_string(),
+            kind: last_eval_error_kind(),
+        },
         None => Found::Refused(m),
     }
+}
+
+/// First failed raising check in `checks`, if any, preserving evaluation order
+fn failed_check(checks: &[(String, Kind)]) -> Option<Found> {
+    let (c, k) = checks
+        .iter()
+        .find(|(c, k)| k.raises() && const_bool(c) != Some(true))?;
+    if const_bool(c).is_none() {
+        return Some(Found::Refused(format!(
+            "a check of the invariant is not constant: {c}"
+        )));
+    }
+    let (message, kind) = match k {
+        Kind::Assert => (
+            "The first argument of Assert evaluated to FALSE".to_string(),
+            EvalErrorKind::Assert,
+        ),
+        Kind::ModuleError => (
+            "a TLC module operator failed".to_string(),
+            EvalErrorKind::Module,
+        ),
+        _ => (
+            "an evaluation error occurred".to_string(),
+            EvalErrorKind::Core,
+        ),
+    };
+    Some(Found::Error { message, kind })
 }
 
 /// The state predicate of a property `[]P`, which TLC checks on each state as the invariant
@@ -203,7 +236,10 @@ fn next_error<'a>(
             continue;
         }
         if let Some(m) = b.failed {
-            return Found::Error(m);
+            return Found::Error {
+                message: m,
+                kind: EvalErrorKind::Core,
+            };
         }
         if b.checks
             .iter()
@@ -248,7 +284,12 @@ fn next_error<'a>(
         if g.holds_lazy_sets(&b) {
             match g.materialize_assigned(&mut b) {
                 Err(m) => return from_err(m),
-                Ok(Some(why)) => return Found::Error(why),
+                Ok(Some(why)) => {
+                    return Found::Error {
+                        message: why,
+                        kind: EvalErrorKind::Core,
+                    };
+                }
                 Ok(None) => {}
             }
         }
@@ -262,7 +303,12 @@ fn holds<'a>(g: &Gen<'a>, cx: &mut Cx, cs: &[&'a Ast], what: &str) -> Result<boo
     for &c in cs {
         match g.ev(cx, &None, c) {
             Err(m) => return Err(from_err(m)),
-            Ok(_) if cx.failed.is_some() => return Err(Found::Error(cx.failed.take().unwrap())),
+            Ok(_) if cx.failed.is_some() => {
+                return Err(Found::Error {
+                    message: cx.failed.take().unwrap(),
+                    kind: EvalErrorKind::Core,
+                });
+            }
             // TLC evaluates the next only where this one holds
             Ok(V::C(CV::Bool(true))) => {}
             Ok(V::C(CV::Bool(false))) => return Ok(false),
@@ -289,23 +335,20 @@ fn invariant_error<'a>(
         when: rt::When::Successor,
         ..Default::default()
     };
-    if let Err(m) = g.ev(&mut cx, &None, body) {
+    let res = g.ev(&mut cx, &None, body);
+    // a check recorded earlier (such as a false Assert on the left of `/\`) ran before any
+    // later error returned by `g.ev`
+    if let Some(found) = failed_check(&cx.checks) {
+        return found;
+    }
+    if let Err(m) = res {
         return from_err(m);
     }
     if let Some(m) = cx.failed.take() {
-        return Found::Error(m);
+        return Found::Error {
+            message: m,
+            kind: last_eval_error_kind(),
+        };
     }
-    match cx
-        .checks
-        .iter()
-        .find(|(c, k)| k.raises() && const_bool(c) != Some(true))
-    {
-        Some((c, _)) if const_bool(c).is_none() => {
-            Found::Refused(format!("a check of the invariant is not constant: {c}"))
-        }
-        Some(_) => Found::Refused(
-            "the invariant raises an error whose message the staging does not keep".into(),
-        ),
-        None => Found::Nothing,
-    }
+    Found::Nothing
 }

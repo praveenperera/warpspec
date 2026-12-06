@@ -416,7 +416,9 @@ pub fn run(mut opts: CheckOptions) -> Report {
 fn unsettled_level(opts: &CheckOptions, draft: &mut Draft, verdict: &mut Verdict) {
     let failed = match &*verdict {
         Verdict::Violated { property } => property.clone(),
-        Verdict::Error(EvalError::Invariant(n) | EvalError::PrunedInvariant(n)) => n.clone(),
+        Verdict::Error(EvalError::Invariant(n) | EvalError::PrunedInvariant { name: n, .. }) => {
+            n.clone()
+        }
         _ => unreachable!("a same-level cause names a failed invariant"),
     };
     *verdict = Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
@@ -445,9 +447,12 @@ fn after_search(
     verdict: &mut Verdict,
 ) -> Result<(), Stop> {
     // every backend's trace is in the draft by now, so one pass explains them all, over the
-    // states' own variables, before the ALIAS rewrites them
-    if opts.generator.ints == Ints::Tlc {
-        crate::explain::apply(check, draft, verdict)?;
+    // states' own variables, before the ALIAS rewrites them; pruned-successor invariant errors
+    // also run here without `--tlc-ints` to classify Assert (14), module EvalException (255)
+    // and core errors (75)
+    let tlc_ints = opts.generator.ints == Ints::Tlc;
+    if tlc_ints || crate::explain::needs_pruned(verdict) {
+        crate::explain::apply(check, draft, verdict, tlc_ints)?;
     }
     if let Some(name) = crate::alias::configured(&check.cfg) {
         let run = AliasRun {

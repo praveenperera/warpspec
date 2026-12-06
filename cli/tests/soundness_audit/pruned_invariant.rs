@@ -62,3 +62,191 @@ fn an_invariant_error_on_a_pruned_successor_exits_75() {
         }
     }
 }
+
+/// `LaterPrunedErr`: `x = 0, 1, 2` are kept and `x = 3` is pruned while raising an invariant
+/// evaluation error. Its pruned origin is determined during search, independent of
+/// `--trace-limit` and `--no-trace`, across exact/`--compact`/`--spill`/`--continue`, while
+/// DFID and `--simulate` keep exit 76 as TLC 2026.11.28 does
+#[test]
+fn pruned_invariant_origin_is_independent_of_trace_limit_and_mode() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "LaterPrunedErr",
+        "---- MODULE LaterPrunedErr ----\nEXTENDS Integers, TLC, FiniteSets\nVARIABLES x, y\nInit == x = 0 /\\ y = {}\nNext == x' = x + 1 /\\ y' = {}\nInv == x < 3 \\/ 1 \\in ({0} \\X {0})\nKeep == x < 3\n====\n",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\nCONSTRAINT Keep\n",
+    );
+    let mut bfs_runs = modes(dir.path(), "LaterPrunedErr").to_vec();
+    bfs_runs.push(vec!["--trace-limit".into(), "1".into()]);
+    bfs_runs.push(vec![
+        "--trace-limit".into(),
+        "1".into(),
+        "--no-trace".into(),
+    ]);
+    bfs_runs.push(vec![
+        "--continue".into(),
+        "--trace-limit".into(),
+        "1".into(),
+    ]);
+    // compact + tight trace limit exercises the compact frontier tie-breaker
+    bfs_runs.push(vec![
+        "--compact".into(),
+        "16".into(),
+        "--skip-liveness".into(),
+        "--trace-limit".into(),
+        "1".into(),
+    ]);
+    for backend in BACKENDS {
+        for (i, extra) in bfs_runs.iter().enumerate() {
+            let (code, v) = check(&tla, &cfg, backend, extra);
+            let what = format!("LaterPrunedErr run {i} {extra:?} {backend}: {v}");
+            assert_eq!(code, Some(75), "{what}");
+        }
+        // DFID and simulation keep exit 76 on pruned invariant evaluation errors (matching TLC)
+        for extra in [
+            vec!["--dfid".into(), "5".into()],
+            vec!["--simulate".into(), "--seed".into(), "1".into()],
+        ] {
+            let (code, v) = check(&tla, &cfg, backend, &extra);
+            let what = format!("LaterPrunedErr {extra:?} {backend}: {v}");
+            assert_eq!(code, Some(76), "{what}");
+        }
+    }
+}
+
+/// `PrunedFirst` vs `KeptFirst`: when one parent emits both a pruned successor (`x = 1`) and a
+/// kept successor (`x = 2`) that raise the same invariant error, warpspec preserves TLC
+/// 2026.11.28's emission order across exact, `--compact`, `--spill`, `--trace-limit 1`, and
+/// `--continue` on both CPU backends
+#[test]
+fn pruned_and_kept_invariant_errors_preserve_tlc_emission_order() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (pruned_tla, pruned_cfg) = write_spec(
+        dir.path(),
+        "PrunedFirst",
+        "---- MODULE PrunedFirst ----\nEXTENDS Integers, TLC, FiniteSets\nVARIABLE x\nInit == x = 0\nCut == x' = 1\nKept == x' = 2\nNext == Cut \\/ Kept\nKeep == x # 1\nInv == x = 0 \\/ 1 \\in ({0} \\X {0})\n====\n",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\nCONSTRAINT Keep\n",
+    );
+    let (kept_tla, kept_cfg) = write_spec(
+        dir.path(),
+        "KeptFirst",
+        "---- MODULE KeptFirst ----\nEXTENDS Integers, TLC, FiniteSets\nVARIABLE x\nInit == x = 0\nCut == x' = 1\nKept == x' = 2\nNext == Kept \\/ Cut\nKeep == x # 1\nInv == x = 0 \\/ 1 \\in ({0} \\X {0})\n====\n",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\nCONSTRAINT Keep\n",
+    );
+    let mut pruned_runs = modes(dir.path(), "PrunedFirst").to_vec();
+    pruned_runs.push(vec!["--no-trace".into()]);
+    let mut kept_runs = modes(dir.path(), "KeptFirst").to_vec();
+    kept_runs.push(vec!["--no-trace".into()]);
+    for backend in BACKENDS {
+        for (i, mode) in pruned_runs.iter().enumerate() {
+            let (code, v) = check(&pruned_tla, &pruned_cfg, backend, mode);
+            let what = format!("PrunedFirst mode {i} {backend}: {v}");
+            assert_eq!(code, Some(75), "{what}");
+            if mode.iter().any(|a| a == "--no-trace") {
+                assert!(v["trace"].is_null(), "{what}");
+            } else {
+                let trace = v["trace"].as_array().expect("a trace");
+                let xs: Vec<_> = trace.iter().map(|s| s["tla"]["x"].clone()).collect();
+                assert_eq!(xs, ["0", "1"], "{what}");
+                assert_eq!(trace[1]["pruned"].as_bool(), Some(true), "{what}");
+                assert_eq!(trace[1]["action"].as_str(), Some("Cut"), "{what}");
+            }
+        }
+        for (i, mode) in kept_runs.iter().enumerate() {
+            let (code, v) = check(&kept_tla, &kept_cfg, backend, mode);
+            let what = format!("KeptFirst mode {i} {backend}: {v}");
+            assert_eq!(code, Some(76), "{what}");
+            if mode.iter().any(|a| a == "--no-trace") {
+                assert!(v["trace"].is_null(), "{what}");
+            } else {
+                let trace = v["trace"].as_array().expect("a trace");
+                let xs: Vec<_> = trace.iter().map(|s| s["tla"]["x"].clone()).collect();
+                assert_eq!(xs, ["0", "2"], "{what}");
+                assert!(!trace[1]["pruned"].as_bool().unwrap_or(false), "{what}");
+                assert_eq!(trace[1]["action"].as_str(), Some("Kept"), "{what}");
+            }
+        }
+    }
+}
+
+/// TLC 2026.11.28's exact BFS exit codes for pruned-successor invariant errors depend on the
+/// raised exception class: false `Assert` -> 14, module `EvalException` (`\div` by 0,
+/// `--tlc-ints` overflow, `Head(<<>>)`) -> 255, core `Tool`/`Value` error (`<<0>>[2]`) -> 75,
+/// even with `--trace-limit 1`, `--no-trace`, or `--continue`, while `--dfid 2` exits 76 on all
+/// of them
+#[test]
+fn pruned_invariant_preserves_tlc_error_cause_and_search_mode_exits() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cases = [
+        (
+            "PrunedAssertErr",
+            "Inv == x = 0 \\/ Assert(FALSE, \"invariant assertion\")",
+            false,
+            14,
+        ),
+        (
+            "PrunedDivErr",
+            "Inv == x = 0 \\/ 1 \\div (x - 1) = 0",
+            false,
+            255,
+        ),
+        (
+            "PrunedHeadErr",
+            "Inv == x = 0 \\/ Head(<<>>) = 0",
+            false,
+            255,
+        ),
+        (
+            "PrunedIntErr",
+            "Inv == x = 0 \\/ 2147483647 + x < 0",
+            true,
+            255,
+        ),
+        (
+            "PrunedIndexErr",
+            "Inv == x = 0 \\/ <<0>>[x + 1] = 0",
+            false,
+            75,
+        ),
+    ];
+    for (name, inv, tlc_ints, bfs_want) in cases {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nKeep == x < 1\n{inv}\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\nCONSTRAINT Keep\n",
+        );
+        let base: Vec<String> = if tlc_ints {
+            vec!["--tlc-ints".into()]
+        } else {
+            Vec::new()
+        };
+        let bfs_variants: Vec<Vec<String>> = vec![
+            base.clone(),
+            [base.clone(), vec!["--no-trace".into()]].concat(),
+            [
+                base.clone(),
+                vec!["--trace-limit".into(), "1".into(), "--no-trace".into()],
+            ]
+            .concat(),
+            [
+                base.clone(),
+                vec!["--continue".into(), "--trace-limit".into(), "1".into()],
+            ]
+            .concat(),
+        ];
+        let dfid_args = [base.clone(), vec!["--dfid".into(), "2".into()]].concat();
+        for backend in BACKENDS {
+            for extra in &bfs_variants {
+                let (code, v) = check(&tla, &cfg, backend, extra);
+                let what = format!("{name} {extra:?} {backend}: {v}");
+                assert_eq!(code, Some(bfs_want), "{what}");
+            }
+            let (code, v) = check(&tla, &cfg, backend, &dfid_args);
+            let what = format!("{name} dfid {backend}: {v}");
+            assert_eq!(code, Some(76), "{what}");
+        }
+    }
+}

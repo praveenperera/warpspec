@@ -122,7 +122,7 @@ enum Body {
 fn fault_code(kind: Kind) -> &'static str {
     match kind.stopping() {
         Kind::Assert => "FAULT_ASSERT",
-        Kind::Error => "FAULT_EVAL",
+        Kind::Error | Kind::ModuleError => "FAULT_EVAL",
         Kind::Overflow(_) | Kind::Truncated | Kind::Constrained => "FAULT_OVERFLOW",
     }
 }

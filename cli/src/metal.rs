@@ -1213,7 +1213,27 @@ pub fn stage(
                 report.trace = r.json.get("trace").cloned();
                 report.trace_text = Some(r.text.trim_end().to_string());
             }
-            Err(note) => note_to(report, opts, note),
+            Err(note) => {
+                // on a model with pruned checks, an invariant evaluation error's exit code
+                // depends on whether a kept or pruned successor raised it; never guess exit 76
+                // if tracing could not settle that origin
+                if matches!(
+                    verdict,
+                    Verdict::Error(crate::outcome::EvalError::Invariant(_))
+                ) && model.meta.pruned.codes().is_some()
+                {
+                    verdict = Stop::new(
+                        StopKind::Runner,
+                        format!(
+                            "cannot determine whether the invariant evaluation error occurred on a kept or pruned successor ({note})"
+                        ),
+                    )
+                    .with_hint("raise --trace-limit or rerun with --cpu")
+                    .into();
+                } else {
+                    note_to(report, opts, note);
+                }
+            }
         }
         report.timings.run_s += start.elapsed().as_secs_f64();
     }
