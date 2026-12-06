@@ -433,7 +433,8 @@ fn last_state(o: &Outcome, check: impl Fn(&Value) -> bool) -> Result<(), String>
     }
 }
 
-/// TraceTwoInv: x starts at 0 and steps to 1 or 2; TLC stops at x = 1 and reports B
+/// TraceTwoInv: x starts at 0 and steps to 1 or 2; B fails at 1 and A at 2, and as in TLC the
+/// run reports B, as Next builds x = 1 first, whichever thread found which
 fn twoinv_valid(o: &Outcome) -> Result<(), String> {
     let xs = trace_of(o)?
         .iter()

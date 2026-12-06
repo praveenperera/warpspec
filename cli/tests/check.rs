@@ -359,6 +359,107 @@ fn a_printing_model_stops_at_the_budget_rather_than_spill_out_of_order() {
     }
 }
 
+/// A `--continue` search that spills keeps where its one failure was raised: the spill tier
+/// checks a level's states apart from the states that generated them, so it cannot order two
+/// failures in a level, yet the first and only one it meets, `x = 500`'s pruned successor
+/// whose `Assert` fails, stays a pruned failure with its state, from which `check` exits 14
+/// as TLC 2026.11.28's `-continue` does (500 distinct, 501 generated), under each CPU backend
+#[test]
+fn a_continued_search_keeps_a_pruned_failure_through_a_spill() {
+    let dir = target().join("continue-spill");
+    let _ = std::fs::remove_dir_all(&dir);
+    let spill = dir.join("spill");
+    std::fs::create_dir_all(&spill).expect("spill dir");
+    let spill = spill.to_str().expect("utf-8");
+    let flags = [
+        "--threads",
+        "1",
+        "--continue",
+        "--auto-start",
+        "16",
+        "--auto-ram",
+        "4096",
+        "--auto-spill-dir",
+        spill,
+    ];
+    let spec = "cli/tests/specs/ContinueSpill.tla";
+    // the JIT, through the runner command line `check` hands it
+    let model = dir.join("model.rs");
+    let lowered = Command::new(generator())
+        .arg(repo().join(spec))
+        .arg(repo().join("cli/tests/specs/ContinueSpill.cfg"))
+        .arg(&model)
+        .arg("--emit-lir")
+        .arg(dir.join("model.lir"))
+        .output()
+        .expect("run the generator");
+    assert!(
+        lowered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lowered.stderr)
+    );
+    let jit = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .arg("__runner")
+        .arg("--model")
+        .arg(&model)
+        .arg("--description")
+        .arg(dir.join("model.json"))
+        .args([
+            "--",
+            "gen-cpu-bfs",
+            "--installed",
+            "--skip-liveness",
+            "--no-trace",
+        ])
+        .args(flags)
+        .output()
+        .expect("run the zero-rustc runner");
+    let rustc = runner_bfs_output(spec, &flags);
+    for (backend, out) in [("jit", jit), ("rustc", rustc)] {
+        let v: Value = stdout(&out)
+            .lines()
+            .last()
+            .and_then(|l| serde_json::from_str(l).ok())
+            .unwrap_or(Value::Null);
+        assert_eq!(v["extra"]["auto"]["spilled"], true, "{backend}: {v}");
+        assert_eq!(runner_counts(&v), (500, 501, 500), "{backend}: {v}");
+        let found = &v["violations"];
+        assert_eq!(found.as_array().map(Vec::len), Some(1), "{backend}: {v}");
+        let f = &found[0];
+        assert_eq!(
+            (&f["kind"], &f["name"], &f["states"], &f["depth"]),
+            (
+                &Value::from("evaluation"),
+                &Value::from("Inv"),
+                &Value::from(1),
+                &Value::from(501)
+            ),
+            "{backend}: {v}"
+        );
+        assert_eq!(f["raised_on"], "pruned", "{backend}: {v}");
+        assert_eq!(f["pruned_state"]["tla"]["x"], "500", "{backend}: {v}");
+        assert_eq!(
+            std::fs::read_dir(spill).expect("spill dir").count(),
+            0,
+            "{backend}"
+        );
+    }
+    // the same report from a search that never spills is TLC's exit 14
+    let out = run(&[
+        "check",
+        spec,
+        "--cpu",
+        "--threads",
+        "1",
+        "--continue",
+        "--no-trace",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(14), "{v}");
+    assert_eq!(counts(&v), (500, 501, 500), "{v}");
+}
+
 #[test]
 fn a_full_table_checks_a_register_writers_successor_as_next_generates_it() {
     // Init's state and successors 1 to 15 fill 16 slots, so x = 16 finds no room, and x = 17
@@ -13220,13 +13321,20 @@ fn review_fixtures_exit_as_tlc_does() {
 
 /// TLC searches a set the spec writes in the order it was written, and comparing `Any` with
 /// a value other than a model value stops it: `"a" \in {Any, "a"}` fails the ASSUME (exit
-/// 10) where `"a" \in {"a", Any}` holds (exit 0), as TLC 2026.12.01 gives, and the check
-/// keeps that order
+/// 10) where `"a" \in {"a", Any}` holds (exit 0), as TLC 2026.11.28 answers. The generator
+/// keeps that order, so it gives each verdict
 #[test]
-fn any_before_a_match_stops_as_tlc_does() {
+fn any_before_a_match_stops_the_assume_as_tlc_does() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     std::fs::write(dir.path().join("Rj.cfg"), "INIT Init\nNEXT Next\n").expect("write Rj.cfg");
-    for (set, exit) in [(r#"{Any, "a"}"#, 10), (r#"{"a", Any}"#, 0)] {
+    for (set, want, says) in [
+        (
+            r#"{Any, "a"}"#,
+            10,
+            r#"Attempted to compare ANY with the value "a""#,
+        ),
+        (r#"{"a", Any}"#, 0, "No error has been found"),
+    ] {
         std::fs::write(
             dir.path().join("Rj.tla"),
             format!(
@@ -13238,13 +13346,8 @@ fn any_before_a_match_stops_as_tlc_does() {
             .current_dir(dir.path())
             .output()
             .expect("run warpspec");
-        assert_eq!(out.status.code(), Some(exit), "{set}: {}", stdout(&out));
-        assert_eq!(
-            stdout(&out).contains("Attempted to compare ANY with the value \"a\""),
-            exit == 10,
-            "{set}: {}",
-            stdout(&out)
-        );
+        assert_eq!(out.status.code(), Some(want), "{set}: {}", stdout(&out));
+        assert!(stdout(&out).contains(says), "{set}: {}", stdout(&out));
     }
 }
 

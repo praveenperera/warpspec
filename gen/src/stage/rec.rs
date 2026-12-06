@@ -356,7 +356,7 @@ impl Outer {
 fn flags(k: Kind) -> bool {
     matches!(
         k,
-        Kind::Error | Kind::Assert | Kind::Overflow(_) | Kind::Constrained
+        Kind::Error | Kind::ModuleError | Kind::Assert | Kind::Overflow(_) | Kind::Constrained
     )
 }
 /// The flag bit set when the loop runs past `MAX_ITERS`, above every kind's
@@ -548,7 +548,10 @@ impl<'a> Gen<'a> {
         at.iter()
             .zip(lts)
             .map(|(a, t)| match (a, t) {
-                (Some(j), _) => self.read_lay(cx, src, &lay.vars[*j].1),
+                (Some(j), _) => {
+                    cx.vars_read.insert(lay.vars[*j].0.clone());
+                    self.read_lay(cx, src, &lay.vars[*j].1)
+                }
                 (None, Lt::C(c)) => Ok(V::C(c.clone())),
                 (None, Lt::T(_)) => unreachable!(),
             })

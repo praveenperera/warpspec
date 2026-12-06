@@ -1073,3 +1073,37 @@ fn a_specification_temporal_conjunct_is_evaluated_only_with_a_tableau() {
         Verdict::Error(1),
     );
 }
+
+/// TLC computes a definition without parameters once at startup unless it reads the checker's
+/// state, as `TLCGet` does: then at each use. A declared constant named `Trace`, without
+/// TLCExt, is the cfg's value and no such operator. TLC 2026.11.28 prints once for the
+/// constant and once per distinct state for `TLCGet`
+#[test]
+fn a_constant_named_like_a_state_reading_operator_stays_constant() {
+    let head = "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLES x\n";
+    let tail = "Init == x \\in 0..2\nNext == UNCHANGED x\nInv == D\n====\n";
+    let constant = format!("{head}CONSTANT Trace\nD == PrintT(<<\"D\", Trace>>)\n{tail}");
+    let level = format!("{head}D == PrintT(<<\"D\", TLCGet(\"level\")>>)\n{tail}");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for b in BACKENDS {
+        for (at, (code, v)) in check_modes(&constant, &format!("CONSTANT Trace = 5\n{cfg}"), &[], b)
+        {
+            assert_eq!(code, Some(0), "constant {at}: {v}");
+            assert_eq!(counts(&v), (3, 6, 1), "constant {at}: {v}");
+            assert_eq!(
+                v["prints"],
+                serde_json::json!(["<<\"D\", 5>>"]),
+                "constant {at}: {v}"
+            );
+        }
+        for (at, (code, v)) in check_modes(&level, cfg, &[], b) {
+            assert_eq!(code, Some(0), "level {at}: {v}");
+            assert_eq!(counts(&v), (3, 6, 1), "level {at}: {v}");
+            assert_eq!(
+                v["prints"],
+                serde_json::json!(["<<\"D\", 1>>", "<<\"D\", 1>>", "<<\"D\", 1>>"]),
+                "level {at}: {v}"
+            );
+        }
+    }
+}

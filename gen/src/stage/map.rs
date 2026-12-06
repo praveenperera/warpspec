@@ -2292,22 +2292,8 @@ impl<'a> Gen<'a> {
             SetX::RecSet(fs) => self.map_in_rec(cx, keys, dom, vals, intv, fs)?,
             SetX::Subset(_) => self.non_set(cx),
             SetX::Guarded(_) => return self.mem_guarded(cx, x, sx),
-            SetX::Cup(first, second) => {
-                let in_first = self.mem(cx, x, first)?;
-                let not_first = self.not(cx, in_first.clone())?;
-                let in_second = self.test_reached(cx, &not_first, |cx| self.mem(cx, x, second))?;
-                self.or(cx, in_first, in_second)?
-            }
-            SetX::Cap(a, b) => {
-                let in_a = self.mem(cx, x, a)?;
-                let in_b = self.test_reached(cx, &in_a, |cx| self.mem(cx, x, b))?;
-                self.and(cx, in_a, in_b)?
-            }
-            SetX::Diff(a, b) => {
-                let in_a = self.mem(cx, x, a)?;
-                let in_b = self.test_reached(cx, &in_a, |cx| self.mem(cx, x, b))?;
-                let not_b = self.not(cx, in_b)?;
-                self.and(cx, in_a, not_b)?
+            SetX::Cap(..) | SetX::Diff(..) | SetX::Cup(..) => {
+                unreachable!("handled in mem_x before map_in_x")
             }
             SetX::Filter(base, filtered) => {
                 let in_base = self.mem(cx, x, base)?;

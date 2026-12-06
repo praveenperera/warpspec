@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+/// The stack rustc gets, as the runner gives it: rustc reads `RUST_MIN_STACK` too, so a small
+/// one set for the test threads would otherwise overflow it on deeply nested generated code
+const RUSTC_STACK: &str = "268435456";
+
 fn regress(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../specs/regress")
@@ -32,6 +36,7 @@ fn generate_and_build(name: &str, cfg: &str) -> String {
     assert!(g.status.success(), "{}", String::from_utf8_lossy(&g.stderr));
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     let built = Command::new(rustc)
+        .env("RUST_MIN_STACK", RUSTC_STACK)
         .args(["--edition", "2024", "--crate-type", "lib", "--crate-name"])
         .arg(&crate_name)
         .arg("--out-dir")
@@ -105,9 +110,10 @@ fn bag_keys_built_by_arithmetic_settle_at_the_integer_room() {
 
 /// EWD998PCal's token passes on q + counter in a bag of messages, which widened until the
 /// round limit, past five minutes; settled, its keys are the payload message and a token of
-/// either color for each q in the default encoding's room. The key count is the check; the
-/// time limit only stops a run that widens to the round limit, with room for a slow debug
-/// build
+/// either color for each q in the default encoding's room. The key count is the check, and a
+/// run still widening at the round limit fails the generator. The time limit only stops a
+/// runaway run, with room for a slow debug build: a settled run takes about 105 s in a debug
+/// build on four cores here, and 270 to 300 s on a GitHub-hosted runner
 #[test]
 fn ewd998_pcal_bag_keys_settle() {
     let dir =
@@ -120,7 +126,7 @@ fn ewd998_pcal_bag_keys_settle() {
         &dir.join("EWD998PCal.tla"),
         &dir.join("EWD998PCal.cfg"),
         None,
-        Duration::from_secs(240),
+        Duration::from_secs(600),
     );
     assert!(src.contains("function over a subset of 65 keys"));
 }
@@ -258,6 +264,7 @@ fn main() {
     std::fs::write(dir.join("main.rs"), main).unwrap();
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     let built = Command::new(rustc)
+        .env("RUST_MIN_STACK", RUSTC_STACK)
         .args(["--edition", "2024", "-o"])
         .arg(dir.join("run"))
         .arg(dir.join("main.rs"))
@@ -377,6 +384,7 @@ fn invariants_src(name: &str, tla: &str, cfg: &str) -> String {
     assert!(g.status.success(), "{}", String::from_utf8_lossy(&g.stderr));
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     let built = Command::new(rustc)
+        .env("RUST_MIN_STACK", RUSTC_STACK)
         .args(["--edition", "2024", "--crate-type", "lib", "--out-dir"])
         .arg(&dir)
         .arg(&out)

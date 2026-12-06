@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 
 use super::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 use crate::check_err;
-use crate::generated::{Cause, GenArgs, GenSink, OverflowAction, PrunedFail, Raised, SPEC_ERRORS, Spec, Stopped};
+use crate::generated::{Cause, GenArgs, GenSink, OverflowAction, PrunedFail, Raised, RaisedOn, SPEC_ERRORS, Spec, Stopped};
 use crate::liveness::{self, BehaviorViolation};
 use crate::trace::{self, PropertyKind, PrunedChecks, Target};
 
@@ -895,7 +895,7 @@ fn stopped<P: Spec>(safety: crate::init_order::Safety, initial: bool, states: Ve
 
     // TLC's simulator stops on an initial state's invariant error with exit 255; marking
     // `initial` lets the CLI tell an initial-state error apart even under `--no-trace`
-    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), initial, rebuild: None, init_item: None, cutoff: None })
+    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), raised_on: if initial { RaisedOn::Initial } else { RaisedOn::Kept }, pruned_state: None, rebuild: None, init_item: None, cutoff: None })
 }
 
 // the tests run compiled-in generated models, which a sweep build leaves out

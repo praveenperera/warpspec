@@ -925,6 +925,11 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                 if let (Some(o), Some(f)) = (out.as_object_mut(), stop.fault) {
                     o.insert("violation".into(), f.violation());
                 }
+                // the failing pruned successor's TLA+ state, so `--explain-error` can classify
+                // the exact TLC error even when no trace is rendered or `--trace-limit` is passed
+                if let (Some(o), Some(ps)) = (out.as_object_mut(), stop.pruned_state.as_ref()) {
+                    o.insert("pruned_state".into(), ps.clone());
+                }
                 // the error TLC raises printing the trace, after the states before its last
                 if let (Some(o), Some(r)) = (out.as_object_mut(), stop.rebuild) {
                     o.insert("trace_rebuild".into(), r.name().into());

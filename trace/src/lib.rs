@@ -24,8 +24,8 @@ pub use lasso::{Lasso, render_initial, render_lasso};
 pub use layout::Layout;
 pub use render::{FAULT_ASSERT, FAULT_EVAL, Failure, InvKind, Rendered, render};
 pub use search::{
-    DEFAULT_LIMIT, End, Expand, Expansion, Path, PrunedEnd, PrunedKid, States, Target, label,
-    pruned_init, reconstruct,
+    DEFAULT_LIMIT, End, Expand, Expansion, FirstInvariant, Path, PrunedEnd, PrunedKid, States,
+    Target, label, pruned_init, reconstruct, reconstruct_first_invariant,
 };
 pub use value::Val;
 
@@ -48,10 +48,13 @@ pub use value::Val;
 /// - 5: the action walk of a composition (`\cdot`), the `no-next-action` line for a
 ///   SPECIFICATION with no `[][Next]_v`, TLC's liveness solutions in evaluation order
 ///   (`LIVE_SOLUTIONS`), `live::init` and `live::atom_fault`
-/// - 6: fault codes flagged with the CONSTRAINT or action-constraint stage that raised them
+/// - 6: `INV_ONE_CODE`, which tells whether a level's lowest invariant code is the first
+///   failure TLC meets, and `GENERATED_SITE` for an error a successor's `CONSTRAINT`,
+///   `ACTION_CONSTRAINT` or fingerprint raises, which TLC counts as generated
+/// - 7: fault codes flagged with the CONSTRAINT or action-constraint stage that raised them
 ///   (`FAULT_PRUNING`), the trace module's `pruned_var` and the cursor `overflows` reports,
 ///   `_POSSIBLE` predicates and their witness log, the flags `--postcondition`,
 ///   `--parse-module`, `--eval-postcondition`, `--picked-seed`, `--fp`, `--simulate-num`,
 ///   `--simulate-depth`, `--workers` and `--no-deadlock`, and `--seed` given only when the
 ///   command line gave one
-pub const GENERATOR_CONTRACT: u32 = 6;
+pub const GENERATOR_CONTRACT: u32 = 7;

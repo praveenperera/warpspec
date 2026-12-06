@@ -15,7 +15,7 @@
 
 use std::cmp::Ordering;
 
-use crate::cv::{CV, Sym, eval_error, model_type};
+use crate::cv::{CV, Sym, model_type, module_eval_error as eval_error};
 use crate::stage::TlcOrder;
 use std::collections::HashMap;
 

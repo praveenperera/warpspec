@@ -14,6 +14,9 @@ mod multiplicity;
 #[path = "soundness_audit/shadowing.rs"]
 mod shadowing;
 
+#[path = "soundness_audit/invariant_order.rs"]
+mod invariant_order;
+
 #[path = "soundness_audit/hostile_text.rs"]
 mod hostile_text;
 
@@ -28,6 +31,8 @@ mod after_run;
 
 #[path = "soundness_audit/first_failure.rs"]
 mod first_failure;
+#[path = "soundness_audit/jvm_properties.rs"]
+mod jvm_properties;
 
 #[path = "soundness_audit/assigned.rs"]
 mod assigned;
@@ -57,6 +62,12 @@ mod sim_order;
 
 #[path = "soundness_audit/view.rs"]
 mod view;
+
+#[path = "soundness_audit/lazy_union.rs"]
+mod lazy_union;
+
+#[path = "soundness_audit/lazy_fingerprint.rs"]
+mod lazy_fingerprint;
 
 #[path = "soundness_audit/stop_counts.rs"]
 mod stop_counts;
@@ -129,6 +140,9 @@ mod possible_dump;
 
 #[path = "soundness_audit/trace_rebuild.rs"]
 mod trace_rebuild;
+
+#[path = "soundness_audit/pruned_invariant.rs"]
+mod pruned_invariant;
 
 #[path = "soundness_audit/composition.rs"]
 mod composition;

@@ -70,6 +70,40 @@ pub fn between(text: &str, from: &str, to: &str) -> String {
     lines[start..end].join("\n")
 }
 
+/// The storage modes a check runs under: exact, `--compact` and `--spill`, the spill
+/// directory under `dir`
+pub fn modes(dir: &Path, name: &str) -> [Vec<String>; 3] {
+    let spill = dir.join(format!("spill-{name}"));
+    let compact = ["--compact", "16", "--skip-liveness"].map(String::from);
+    let mut spilled: Vec<String> = ["--compact", "16", "--slots", "64", "--spill"]
+        .map(String::from)
+        .to_vec();
+    spilled.push(arg(&spill).to_string());
+    spilled.extend(["--spill-ram", "0", "--skip-liveness"].map(String::from));
+    [Vec::new(), compact.to_vec(), spilled]
+}
+
+/// `tla`/`cfg` checked on `backend` with extra arguments `extra`, as JSON
+pub fn check(
+    tla: &Path,
+    cfg: &Path,
+    backend: &str,
+    extra: &[String],
+) -> (Option<i32>, serde_json::Value) {
+    let mut args = vec![
+        "check",
+        arg(tla),
+        arg(cfg),
+        "--cpu",
+        "--cpu-backend",
+        backend,
+        "--json",
+    ];
+    args.extend(extra.iter().map(String::as_str));
+    let out = run(&args);
+    (out.status.code(), json(&out))
+}
+
 /// The exit code and report of checking module `M` with `tla` and `cfg` beside the modules
 /// `others`, on `backend` under each storage mode: exact, `--compact` and `--spill`, each
 /// with the label it is reported by
@@ -307,4 +341,16 @@ pub fn steps_follow_tlc(dir: &Path, cases: &[Step<'_>]) {
             assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
         });
     }
+}
+
+/// TLC's (distinct, generated, depth) where a check stopped: the final stats where the report
+/// has them, else the totals where the search stopped (`runner.stopped_bfs`)
+pub fn stopped_counts(v: &Value) -> (u64, u64, u64) {
+    let s = if v["stats"].is_null() {
+        &v["runner"]["stopped_bfs"]
+    } else {
+        &v["stats"]
+    };
+    let n = |k: &str| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {v}"));
+    (n("distinct"), n("generated"), n("depth"))
 }

@@ -683,7 +683,11 @@ fn main() -> ExitCode {
             let cache = args.code_cache.clone();
             zero_rustc::runner_main(args.installed(), cache, args.args)
         }
-        Cmd::Tlc(args) => tlc::main(&args.args, &java::ModulePath::default()),
+        Cmd::Tlc(args) => tlc::main(
+            &args.args,
+            &java::ModulePath::default(),
+            &generator::JvmProperties::default(),
+        ),
         // clap drops a `--`, which SANY's command line and java's pass on, so these two read
         // their arguments as given
         Cmd::Sany(_) => sany::main(&passed_args(), sany::Search::Warpspec),
@@ -697,6 +701,8 @@ fn main() -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 init: generator::InitStates::Distinct,
+                // `-D` properties come only from a `java` command line (`warpspec java`)
+                jvm_properties: generator::JvmProperties::default(),
                 no_assigned_shortcut: false,
                 postconditions: Vec::new(),
                 ..Default::default()
@@ -1011,6 +1017,8 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             lib_first: Vec::new(),
             skip_liveness: args.generator.skip_liveness,
             init: generator::InitStates::Distinct,
+            // `-D` properties come only from a `java` command line (`warpspec java`)
+            jvm_properties: generator::JvmProperties::default(),
             no_assigned_shortcut: false,
             postconditions: Vec::new(),
             // `TLCGet("config").worker` is the threads the check asks for
@@ -1059,6 +1067,8 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 init: generator::InitStates::All,
+                // `-D` properties come only from a `java` command line (`warpspec java`)
+                jvm_properties: generator::JvmProperties::default(),
                 no_assigned_shortcut: false,
                 postconditions: Vec::new(),
                 ..Default::default()

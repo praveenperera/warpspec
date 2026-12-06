@@ -160,7 +160,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v16: bool = v15;
             let v17: bool = v8 < 6i64;
             let v18: bool = if v15 { true } else { v17 };
-            if !((!v16 || (false))) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !((!v16 || (false))) { t[0] = 18446744073709551610; break 'b (1 << 2) | OVERFLOW; }
             if !((v18)) { break 'b (1 << 2) | CONSTRAINED; }
             if !(v8 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
             if !(v8 <= 31) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
@@ -175,7 +175,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v20: bool = v19;
             let v21: bool = v11 < 6i64;
             let v22: bool = if v19 { true } else { v21 };
-            if !((!v20 || (false))) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !((!v20 || (false))) { t[0] = 18446744073709551610; break 'b (1 << 2) | OVERFLOW; }
             if !((v22)) { break 'b (1 << 2) | CONSTRAINED; }
             if !(v11 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
             if !(v11 <= 31) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
@@ -190,7 +190,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v24: bool = v23;
             let v25: bool = v14 < 6i64;
             let v26: bool = if v23 { true } else { v25 };
-            if !((!v24 || (false))) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !((!v24 || (false))) { t[0] = 18446744073709551610; break 'b (1 << 2) | OVERFLOW; }
             if !((v26)) { break 'b (1 << 2) | CONSTRAINED; }
             if !(v14 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
             if !(v14 <= 31) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
@@ -325,7 +325,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v16: bool = v15;
             let v17: bool = v8 < 6i64;
             let v18: bool = if v15 { true } else { v17 };
-            if !((!v16 || (false))) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !((!v16 || (false))) { t[0] = 18446744073709551610; break 'b (1 << 2) | OVERFLOW; }
             if !((v18)) { break 'b (1 << 2) | CONSTRAINED; }
             if !(v8 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
             if !(v8 <= 31) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
@@ -363,7 +363,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v20: bool = v19;
             let v21: bool = v11 < 6i64;
             let v22: bool = if v19 { true } else { v21 };
-            if !((!v20 || (false))) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !((!v20 || (false))) { t[0] = 18446744073709551610; break 'b (1 << 2) | OVERFLOW; }
             if !((v22)) { break 'b (1 << 2) | CONSTRAINED; }
             if !(v11 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
             if !(v11 <= 31) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
@@ -401,7 +401,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v24: bool = v23;
             let v25: bool = v14 < 6i64;
             let v26: bool = if v23 { true } else { v25 };
-            if !((!v24 || (false))) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !((!v24 || (false))) { t[0] = 18446744073709551610; break 'b (1 << 2) | OVERFLOW; }
             if !((v26)) { break 'b (1 << 2) | CONSTRAINED; }
             if !(v14 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
             if !(v14 <= 31) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
@@ -448,6 +448,10 @@ pub const PRUNED_PROPERTY: u32 = 1 << 28;
 /// The code `Sink::pruned` takes for a pruned successor whose sequence the slot cut short at
 /// its capacity, so no check can run on it: an encoding overflow
 pub const PRUNED_TRUNCATED: u32 = 1 << 27;
+
+/// Whether `invariants_hold` fails with one code only: one invariant, whose evaluation
+/// raises no error and gives no value outside the encoding
+pub const INV_ONE_CODE: bool = false;
 
 /// The cfg's INVARIANTs in order: 0 when every one holds, else the 1-based index into
 /// `INVARIANT_NAMES` of the first that fails, with `INV_OVERFLOW` or `INV_EVAL_ERROR` set

@@ -128,8 +128,48 @@ pub const MAX_LISTED: u128 = 1 << 24;
 /// function outside its domain, as opposed to something the generator cannot lower
 pub const EVAL_ERROR: &str = "evaluation error: ";
 
+/// Which TLC exception class an evaluation error corresponds to, for `tla-gpu-gen --explain-error`
+/// when classifying a pruned-successor invariant error in BFS: TLC's call-stack replay catches
+/// `EvalException` separately from `FingerprintException`/`Throwable`, giving exit 14 for a
+/// false `Assert`, exit 255 for module `EvalException`s (such as `\div`, integer overflow,
+/// `Head`/`Tail`), and exit 75 for core `Tool`/`Value` errors
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvalErrorKind {
+    /// Core `Tool`/`Value` error (`FingerprintException` / `TLCRuntimeException`, exit 75)
+    Core,
+    /// Java module override `EvalException` (`Integers`, `Sequences`, `FiniteSets`, etc., exit 255)
+    Module,
+    /// `TLC!Assert(FALSE, _)` (`EvalException(2132)`, exit 14)
+    Assert,
+}
+
+impl EvalErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Module => "module",
+            Self::Assert => "assert",
+        }
+    }
+}
+
+thread_local! {
+    static LAST_EVAL_ERROR_KIND: std::cell::Cell<EvalErrorKind> =
+        const { std::cell::Cell::new(EvalErrorKind::Core) };
+}
+
 pub fn eval_error(m: String) -> String {
+    LAST_EVAL_ERROR_KIND.with(|k| k.set(EvalErrorKind::Core));
     format!("{EVAL_ERROR}{m}")
+}
+
+pub fn module_eval_error(m: String) -> String {
+    LAST_EVAL_ERROR_KIND.with(|k| k.set(EvalErrorKind::Module));
+    format!("{EVAL_ERROR}{m}")
+}
+
+pub fn last_eval_error_kind() -> EvalErrorKind {
+    LAST_EVAL_ERROR_KIND.with(|k| k.get())
 }
 
 /// A value's kind, as TLC's equality tells kinds apart: tuples, records and functions are all
@@ -335,6 +375,22 @@ impl CV {
             CV::Model(m) if model_type(m).is_none() => Ok(false),
             _ => Err(eval_error(format!(
                 "Attempted to check if the value {self} is an element of a set of functions"
+            ))),
+        }
+    }
+
+    /// A value that is no tuple tested against a Cartesian product, as TLC's
+    /// `SetOfTuplesValue.member` tests it: an untyped model value and a function on integers
+    /// other than `1..n` are outside, and anything else stops TLC rather than being outside
+    pub(crate) fn outside_product(&self) -> R<bool> {
+        match self {
+            CV::Model(m) if model_type(m).is_none() => Ok(false),
+            CV::Model(m) => Err(eval_error(format!(
+                "Attempted to check if the typed model value {m} is an element of a set of tuples"
+            ))),
+            CV::Fun(g) if g.iter().all(|(k, _)| matches!(k, CV::Int(_))) => Ok(false),
+            _ => Err(eval_error(format!(
+                "Attempted to check if non-tuple\n{self}\nis in the set of tuples"
             ))),
         }
     }
@@ -868,6 +924,72 @@ impl CV {
             _ => Err(format!("expected a set, got {self}")),
         }
     }
+}
+
+/// TLC's outer `Enumerable` value-class classification (`val instanceof Enumerable` in
+/// `SetCapValue$Enumerator`), independent of whether enumerating inner operands succeeds
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlcEnumerableClass {
+    /// Implements `tlc2.value.impl.Enumerable` (`SetEnumValue`, `IntervalValue`, `SetCapValue`,
+    /// `SetDiffValue`, `SetCupValue`, `SetPredValue`, `SetOfTuplesValue`, `SetOfFcnsValue`,
+    /// `SetOfRcdsValue`, `SubsetValue`, `UnionValue`)
+    Enumerable,
+    /// Does not implement `Enumerable` (`UserValue` such as `Int`, `Nat`, `STRING`, `Seq(S)`,
+    /// `ANY`, and non-set values)
+    NonEnumerable,
+    /// Outer `Enumerable` class varies across runtime values and cannot be fixed statically
+    Unknown,
+}
+
+/// Which operand TLC's `SetCapValue$Enumerator` enumerates
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapSide {
+    Left,
+    Right,
+}
+
+/// Chooses which operand TLC's `SetCapValue$Enumerator` lists, matching
+/// `if (set1 instanceof Enumerable) ... else if (set2 instanceof Enumerable) ...`
+pub fn cap_enumerated_side(left: TlcEnumerableClass, right: TlcEnumerableClass) -> R<CapSide> {
+    match (left, right) {
+        (TlcEnumerableClass::Enumerable, _) => Ok(CapSide::Left),
+        (TlcEnumerableClass::NonEnumerable, TlcEnumerableClass::Enumerable) => Ok(CapSide::Right),
+        (TlcEnumerableClass::NonEnumerable, TlcEnumerableClass::NonEnumerable) => {
+            Err("cannot enumerate intersection when neither operand is Enumerable in TLC".into())
+        }
+        (TlcEnumerableClass::Unknown, _)
+        | (TlcEnumerableClass::NonEnumerable, TlcEnumerableClass::Unknown) => {
+            Err("cannot determine whether intersection operand implements Enumerable in TLC".into())
+        }
+    }
+}
+
+impl CV {
+    /// Whether TLC's outer value class for this constant implements `Enumerable`
+    pub fn tlc_enumerable_class(&self) -> TlcEnumerableClass {
+        match self {
+            CV::Set(_) => TlcEnumerableClass::Enumerable,
+            CV::Sym(sym) => match &**sym {
+                Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) | Sym::Any => {
+                    TlcEnumerableClass::NonEnumerable
+                }
+                Sym::Product(_)
+                | Sym::FuncSet(..)
+                | Sym::RecSet(_)
+                | Sym::Subset(_)
+                | Sym::Perms(_)
+                | Sym::Cup(_)
+                | Sym::Diff(..) => TlcEnumerableClass::Enumerable,
+            },
+            CV::Int(_)
+            | CV::Bool(_)
+            | CV::Str(_)
+            | CV::Model(_)
+            | CV::Tup(_)
+            | CV::Rec(_)
+            | CV::Fun(_) => TlcEnumerableClass::NonEnumerable,
+        }
+    }
 
     /// Whether this is TLC's `Any`
     pub fn is_any(&self) -> bool {
@@ -1278,11 +1400,7 @@ impl CV {
                         Ok(true)
                     }
                     (Some(_), _) => Ok(false),
-                    (None, Some(_)) if FcnDomain::of_cv(self).is_some_and(|d| d.ints) => Ok(false),
-                    (None, Some(_)) => Err(eval_error(format!(
-                        "Attempted to check if non-tuple {self} is in the set of tuples {s}"
-                    ))),
-                    (None, None) => self.wrong_kind(s),
+                    _ => self.outside_product(),
                 },
             },
             _ => Err(format!("membership in a non-set {s}")),

@@ -246,12 +246,11 @@ impl CheckOptions {
         self.gpu_device.unwrap_or(0)
     }
 
-    /// Whether a GPU backend traces a failure, `overflow` saying it is an overflow computing a
-    /// successor: that one always, as its action, site and fault pick what a wider layout
-    /// moves and TLC's exit code, which `--no-trace` must not change; `run` then leaves the
-    /// trace out of the report
-    pub fn traces(&self, overflow: bool) -> bool {
-        !self.no_trace || overflow
+    /// Whether a GPU backend traces a failure, `settles` saying only its trace settles the
+    /// verdict (`gpu_trace::settled_by_trace`): that one always, as `--no-trace` must not
+    /// change the verdict or TLC's exit code; `run` then leaves the trace out of the report
+    pub fn traces(&self, settles: bool) -> bool {
+        !self.no_trace || settles
     }
 }
 
@@ -673,7 +672,9 @@ fn simulated_constraint_error(
 fn unsettled_level(opts: &CheckOptions, draft: &mut Draft, verdict: &mut Verdict) {
     let failed = match &*verdict {
         Verdict::Violated { property } => property.clone(),
-        Verdict::Error(EvalError::Invariant(n)) => n.clone(),
+        Verdict::Error(EvalError::Invariant(n) | EvalError::PrunedInvariant { name: n, .. }) => {
+            n.clone()
+        }
         _ => unreachable!("a same-level cause names a failed invariant"),
     };
     *verdict = Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
@@ -774,7 +775,9 @@ fn after_search(
     let opts = ctx.opts;
     let log = opts.diagnostics.possible_log.as_deref();
     // every backend's trace is in the draft by now, so one pass explains them all, over the
-    // states' own variables, before witness replay or the ALIAS reads them
+    // states' own variables, before witness replay or the ALIAS reads them; pruned-successor
+    // invariant errors also run here without `--tlc-ints` to classify Assert (14), module
+    // EvalException (255) and core errors (75)
     // a simulation's error raised in CONSTRAINT or ACTION_CONSTRAINT, before `--tlc-ints`
     // rewrites it
     let raised = match &*verdict {
@@ -783,8 +786,9 @@ fn after_search(
         }
         _ => None,
     };
-    if !ctx.unsettled && opts.generator.ints == Ints::Tlc {
-        crate::explain::apply(check, draft, verdict)?;
+    let tlc_ints = opts.generator.ints == Ints::Tlc;
+    if !ctx.unsettled && (tlc_ints || crate::explain::needs_pruned(verdict)) {
+        crate::explain::apply(check, draft, verdict, tlc_ints)?;
     }
     resolve_unknown_stop(draft, verdict);
     if matches!(verdict, Verdict::Stopped(_)) {

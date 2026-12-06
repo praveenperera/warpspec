@@ -9,6 +9,23 @@ use warpspec_syntax::lower::{Ast, Def, children};
 
 use crate::stage::Gen;
 
+/// The operators TLC implements in Java and levels above constant whatever their arguments
+/// (`minLevel = 1`), as they read the checker's state: TLC's `TLCGet` and TLCExt's `Trace`
+/// and `CounterExample`
+const STATE_LEVEL_JAVA: &[&str] = &["TLCGet", "Trace", "CounterExample"];
+
+/// Whether the name `n` the spec uses, unbound in its formula, is one of the Java operators
+/// that read the checker's state ([`STATE_LEVEL_JAVA`]): a spec's own definition of the
+/// name, a declared constant of it the cfg gives a value, and a cfg substitution for it are
+/// no such operator
+pub fn reads_checker_state(g: &Gen, n: &str) -> bool {
+    let r = g.subst.get(n).map_or(n, String::as_str);
+    STATE_LEVEL_JAVA.contains(&r)
+        && !g.defs.contains_key(r)
+        && !g.consts.contains_key(r)
+        && !g.vars.iter().any(|v| v == r)
+}
+
 /// How much of a behavior a formula reads, in TLC's order
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Bound {
@@ -62,7 +79,12 @@ impl<'a> Walk<'_, 'a> {
         }
         let r = self.g.subst.get(n).map_or(n, String::as_str);
         let Some(d) = self.g.defs.get(r).copied() else {
-            // a cfg value, a declared constant or a built-in operator
+            // a Java operator that reads the checker's state is above constant level, so TLC
+            // computes a definition calling it at each use, not once at startup
+            if reads_checker_state(self.g, n) {
+                return l.max(Bound::State);
+            }
+            // a cfg value, a declared constant or any other built-in operator
             return l;
         };
         if let Some(&b) = self.done.get(&(d as *const Def)) {

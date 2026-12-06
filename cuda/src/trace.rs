@@ -238,9 +238,9 @@ impl Expand for Tracer {
         )
         .map_err(|e| SearchError::Stopped(e.to_string()))?;
         let cw = self.cursor_words;
-        // a successor's words, fingerprint, code and slot; a pruned record's code, slot and
-        // cursor
-        let o = counted.offsets((w as u64) * 8 + 16, (cw as u64) * 8 + 8, KIDS_BYTES);
+        // a successor's words, fingerprint, code and slot; a pruned record's code, slot,
+        // kept-before count and cursor
+        let o = counted.offsets((w as u64) * 8 + 16, (cw as u64) * 8 + 12, KIDS_BYTES);
         let mut e = Emitted::default();
         if o.total_kids + o.total_pruned > 0 {
             let (k, p) = (o.total_kids, o.total_pruned);
@@ -249,11 +249,11 @@ impl Expand for Tracer {
             let words = self.dev.alloc((k * w).max(1))?;
             let fp = self.dev.alloc(k.max(1))?;
             let (code, slot) = (self.u32s(k)?, self.u32s(k)?);
-            let (pcode, pslot) = (self.u32s(p)?, self.u32s(p)?);
+            let (pcode, pslot, pafter) = (self.u32s(p)?, self.u32s(p)?, self.u32s(p)?);
             let pit = self.dev.alloc((p * cw).max(1))?;
             // SAFETY: ws_tr_emit(cur, n, first, out, fp, code, slot, pfirst, pcode, pslot,
-            // pit), all 8 bytes; the offsets of the first `o.done` states index within the
-            // `k` successors and `p` pruned records the counts total
+            // pafter, pit), all 8 bytes; the offsets of the first `o.done` states index within
+            // the `k` successors and `p` pruned records the counts total
             unsafe {
                 self.run(
                     &self.emit,
@@ -269,6 +269,7 @@ impl Expand for Tracer {
                         Arg::Buf(&pstarts),
                         Arg::Buf(&pcode),
                         Arg::Buf(&pslot),
+                        Arg::Buf(&pafter),
                         Arg::Buf(&pit),
                     ],
                 )
@@ -282,6 +283,7 @@ impl Expand for Tracer {
                 slots: read_u32s(&slot, k)?,
                 pruned_codes: read_u32s(&pcode, p)?,
                 pruned_slots: read_u32s(&pslot, p)?,
+                pruned_after: read_u32s(&pafter, p)?,
                 pruned_its: pit.download_prefix(p * cw)?,
             };
         }

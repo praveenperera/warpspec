@@ -8,13 +8,13 @@
 //!   none) with the overflow site it left (`TRUNCATED_SITE` for a cut, `FORK_SITE` for a
 //!   count past `MULT_MAX`, `NO_SITE` for none), and the builds whose pruned successor failed
 //!   an invariant; each count saturates at `u32::MAX`
-//! - `ws_tr_emit(cur, n, first, out, fp, code, slot, pfirst, pcode, pslot, pit)`: per state,
-//!   from index `first[i]` on, each kept successor's words, fingerprint, invariant code and
-//!   slot, and from index `pfirst[i]` on each pruned one that failed an invariant: its code,
-//!   slot and the cursor its slot built it from, `max(FAM, 1)` words
+//! - `ws_tr_emit(cur, n, first, out, fp, code, slot, pfirst, pcode, pslot, pafter, pit)`: per
+//!   state, from index `first[i]` on, each kept successor's words, fingerprint, invariant code
+//!   and slot, and from index `pfirst[i]` on each pruned one that failed an invariant: its
+//!   code, slot, kept-before count and the cursor its slot built it from, `max(FAM, 1)` words
 //!
 //! Every parameter is 8 bytes, a pointer or a u64; `kids`, `generated`, `over`, `npruned`,
-//! `code`, `slot`, `pcode` and `pslot` are u32 arrays, the rest u64. One thread takes one
+//! `code`, `slot`, `pcode`, `pslot` and `pafter` are u32 arrays, the rest u64. One thread takes one
 //! state. The successors come in the order `successors` emits them, which needs the slot of
 //! each, so the kernels walk the slots themselves over the functions every generated model has
 //! (`enabled`, `build`, `cursor_done` and `pruned` when it has them), as lir/src/traced.rs
@@ -417,14 +417,14 @@ impl<'m> Kernels<'_, 'm> {
         Ok(entry("ws_tr_count", &P, b))
     }
 
-    /// `ws_tr_emit(cur, n, first, out, fp, code, slot, pfirst, pcode, pslot, pit)`
+    /// `ws_tr_emit(cur, n, first, out, fp, code, slot, pfirst, pcode, pslot, pafter, pit)`
     pub(crate) fn tr_emit(&self, slots: &Slots<'m>, data: &mut DataSet) -> R<Function> {
-        const P: [&str; 11] = [
+        const P: [&str; 12] = [
             "p_cur", "p_n", "p_first", "p_out", "p_fp", "p_code", "p_slot", "p_pfirst", "p_pcode",
-            "p_pslot", "p_pit",
+            "p_pslot", "p_pafter", "p_pit",
         ];
         let mut b = Body::default();
-        let mut ptrs = [true; 11];
+        let mut ptrs = [true; 12];
         ptrs[1] = false;
         let p = params(&mut b, &P, &ptrs);
         let [
@@ -438,15 +438,16 @@ impl<'m> Kernels<'_, 'm> {
             pfirst,
             pcode,
             pslot,
+            pafter,
             pit,
         ] = [
-            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10],
+            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11],
         ];
         let done = b.label();
         let (t, s) = self.state_of(&mut b, cur, n, done);
         let a = entry_addr(&mut b, first, t, 1);
-        let at = b.ld(Space::GlobalNc, Mt::U64, a, 0);
-        let at = b.copy(at);
+        let base_at = b.ld(Space::GlobalNc, Mt::U64, a, 0);
+        let at = b.copy(base_at);
         let a = entry_addr(&mut b, pfirst, t, 1);
         let pat = b.ld(Space::GlobalNc, Mt::U64, a, 0);
         let pat = b.copy(pat);
@@ -488,6 +489,9 @@ impl<'m> Kernels<'_, 'm> {
                 b.branch(inv, false, skip);
                 store_u32(b, pcode, pat, code);
                 store_u32(b, pslot, pat, bd.k);
+                let diff = b.op2(Op2::Sub, It::U64, at, base_at);
+                let after = b.cvt(It::U32, It::U64, diff);
+                store_u32(b, pafter, pat, after);
                 let a = entry_addr(b, pit, pat, famw);
                 store_state(b, a, &bd.from);
                 update(b, Op2::Add, It::U64, pat, 1);

@@ -225,3 +225,53 @@ fn functions_and_unreached_function_set_tests_pass_as_in_tlc() {
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(v["result"], "ok", "{v}");
 }
+
+/// Konnov's edges on each CPU backend: TLC fails computing the initial states on
+/// `x = Tail(<<>>)` (exit 75, no state), and never evaluates `Head(Tail(<<>>))` in an `IF`
+/// branch Init and Next do not take (3 generated, 3 distinct, depth 3)
+#[test]
+fn tail_of_empty_in_init_and_an_unreached_branch_match_tlc_on_each_backend() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let cases = [
+        ("TailInit", "Init == x = Tail(<<>>)\nNext == UNCHANGED x"),
+        (
+            "HeadTailUnreached",
+            "Init == x = IF FALSE THEN Head(Tail(<<>>)) ELSE 0\nNext == x < 2 /\\ x' = IF x > 10 THEN Head(Tail(<<>>)) ELSE x + 1",
+        ),
+    ];
+    for (name, body) in cases {
+        let spec = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, Sequences\nVARIABLE x\n{body}\n====\n"
+        );
+        let tla = dir.path().join(format!("{name}.tla"));
+        std::fs::write(&tla, spec).expect("write spec");
+        std::fs::write(
+            dir.path().join(format!("{name}.cfg")),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("write cfg");
+        for backend in ["jit", "rustc"] {
+            let out = run(&[
+                "check",
+                tla.to_str().expect("utf-8 path"),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            if name == "TailInit" {
+                assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+                assert_eq!(v["error"]["kind"], "init_evaluation", "{backend}: {v}");
+                assert_eq!(v["trace"], serde_json::Value::Null, "{backend}: {v}");
+            } else {
+                assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+                assert_eq!(
+                    harness::counts(&v),
+                    (3, 3, 3),
+                    "{backend}: generated, distinct, depth: {v}"
+                );
+            }
+        }
+    }
+}
