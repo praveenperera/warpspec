@@ -493,6 +493,8 @@ struct Loaded {
     live: Option<LiveFns>,
     /// The PROPERTIES' initial predicates alone, from a model compiled in this process
     live_init: Option<LiveInitFn>,
+    /// One liveness atom's checks told apart, from a model compiled in this process
+    live_atom_fault: Option<LiveAtomFaultFn>,
     overflow_slot: Option<OverflowSlotFn>,
     overflow_fault: Option<OverflowSlotFn>,
     action_fault: Option<ActionFaultFn>,
@@ -642,6 +644,11 @@ pub unsafe fn install(vt: *const ModelVTable, lib: Option<libloading::Library>, 
 /// of the first whose evaluation raised an error. `ctx` is ignored
 pub type LiveInitFn = unsafe extern "C" fn(*mut c_void, *const u64, *mut u64) -> u32;
 
+/// `live_atom_fault(ctx, s, t, k)`: the `FAULT_*` code of the first check that fails in
+/// liveness atom `k`, the state atoms counted first: a state atom on `s`, a step atom on
+/// `s -> t`; 0 when none does. `ctx` is ignored
+pub type LiveAtomFaultFn = unsafe extern "C" fn(*mut c_void, *const u64, *const u64, u32) -> u32;
+
 /// What a model compiled in this process gives the runner beyond the C ABI's table, which a
 /// model library cannot
 #[derive(Clone, Copy)]
@@ -651,18 +658,21 @@ pub struct Extras {
     /// The model's `live_init`, which TLC's replay of Init after an initial state's atom
     /// error needs
     pub live_init: Option<LiveInitFn>,
+    /// The model's `live_atom_fault`, which tells a false Assert in a liveness atom from
+    /// another error, as TLC reports them apart
+    pub live_atom_fault: Option<LiveAtomFaultFn>,
 }
 
 impl Extras {
     /// Nothing beyond the table, as a model library gives
-    pub const NONE: Self = Self { init_order: &[], live_init: None };
+    pub const NONE: Self = Self { init_order: &[], live_init: None, live_atom_fault: None };
 }
 
 /// [`install`] with what the table leaves out
 ///
 /// # Safety
-/// As [`install`], and `extras.live_init`, where set, must follow its contract over states of
-/// the table's width, for as long as the model stays installed
+/// As [`install`], and `extras.live_init` and `extras.live_atom_fault`, where set, must follow
+/// their contracts over states of the table's width, for as long as the model stays installed
 pub unsafe fn install_with(vt: *const ModelVTable, lib: Option<libloading::Library>, code: ModelCode, extras: Extras) -> Result<()> {
     // SAFETY: the caller's contract
     let loaded = unsafe { parse(vt, lib, code, extras)? };
@@ -886,6 +896,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         fingerprint,
         live: live_fns,
         live_init: extras.live_init,
+        live_atom_fault: extras.live_atom_fault,
         overflow_slot,
         overflow_fault,
         action_fault,
@@ -1562,6 +1573,12 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         let l = model::<W>();
         // SAFETY: the ABI's action_fault contract
         l.action_fault.map_or(0, |f| unsafe { f(l.ctx, s.as_ptr(), t.as_ptr()) })
+    }
+
+    fn atom_fault(s: &[u64; W], t: &[u64; W], k: u32) -> u32 {
+        let l = model::<W>();
+        // SAFETY: `install_with`'s contract
+        l.live_atom_fault.map_or(0, |f| unsafe { f(l.ctx, s.as_ptr(), t.as_ptr(), k) })
     }
 
     fn live_step(s: &[u64; W], t: &[u64; W], real: bool, out: &mut [u64]) -> u32 {
@@ -2399,8 +2416,21 @@ mod tests {
         let vt = Bridge::<P>::vtable(true).cast_mut();
         unsafe { (*(*vt).meta.cast_mut()).has_view = true };
         unsafe { install(vt, None, P::meta().code) }.unwrap();
-        // the library's fingerprint is its own, so the graph of views is the graph of states
-        assert_eq!(run(&args(None, true)), want_live);
+        // the library's fingerprint is its own, so the graph of views is the graph of states,
+        // with the same verdict and totals. With no fairness the counter may stutter anywhere:
+        // the pass over states takes the shortest lasso, and the pass over views replays the
+        // one TLC prints (`regress/live_unfair-w1.log`), which climbs to x = 2 first
+        let lassoless = |out: &str| {
+            let mut v: Value = serde_json::from_str(out).unwrap_or_else(|e| panic!("{e}: {out}"));
+            let lasso = (v["lasso"].take(), v["counterexample"]["back_to"].take());
+            v.as_object_mut().map(|m| m.remove("counterexample"));
+            (v, lasso)
+        };
+        let (got, got_lasso) = lassoless(&run(&args(None, true)));
+        let (want, want_lasso) = lassoless(&want_live);
+        assert_eq!(got, want);
+        assert_eq!(want_lasso, (json!({"stem": 0, "cycle": 1}), json!({"state": 1, "action": "Stuttering"})));
+        assert_eq!(got_lasso, (json!({"stem": 2, "cycle": 1}), json!({"state": 3, "action": "Stuttering"})));
         assert_eq!(run(&GenArgs { skip_liveness: true, ..args(None, true) }), want_safety);
         unsafe { (*(*vt).meta.cast_mut()).has_symmetry = true };
         unsafe { install(vt, None, P::meta().code) }.unwrap();
@@ -2487,7 +2517,7 @@ mod tests {
                 (*vt).intern = if version < 7 { std::ptr::dangling() } else { table(Some(noop_export), Some(noop_install)) };
             }
             // parsed, not installed, so no other test's model is replaced
-            let loaded = unsafe { parse(vt, None, ModelCode::Library(0)) }.expect("a table");
+            let loaded = unsafe { parse(vt, None, ModelCode::Library(0), Extras::NONE) }.expect("a table");
             (loaded.intern.is_some(), loaded.meta.intern.is_some())
         };
         assert_eq!(interned(6), (false, false));
@@ -2497,7 +2527,7 @@ mod tests {
         let vt = Bridge::<generated::live_weak::Params>::vtable(true).cast_mut();
         unsafe { (*(*vt).meta.cast_mut()).has_symmetry = true };
         // parsed, not installed, so no other test's model is replaced
-        let loaded = unsafe { parse(vt, None, ModelCode::Library(0)) }.expect("a symmetric liveness model");
+        let loaded = unsafe { parse(vt, None, ModelCode::Library(0), Extras::NONE) }.expect("a symmetric liveness model");
         assert!(loaded.meta.symmetry && !loaded.meta.live.checks.is_empty());
         assert!(!loaded.meta.live.solutions.is_empty());
         // ABI 10 and 11 omit `live_solutions`, falling back to non-initial state atoms found on admission
@@ -2507,7 +2537,7 @@ mod tests {
                 (*vt_old).abi_version = old;
                 (*vt_old).live_solutions = std::ptr::null();
             }
-            let loaded_old = unsafe { parse(vt_old, None, ModelCode::Library(0)) }.expect("older ABI liveness fallback");
+            let loaded_old = unsafe { parse(vt_old, None, ModelCode::Library(0), Extras::NONE) }.expect("older ABI liveness fallback");
             assert_eq!(loaded_old.meta.live.solutions.len(), 1);
             assert_eq!(loaded_old.meta.live.tableau.is_some(), old >= 11);
         }

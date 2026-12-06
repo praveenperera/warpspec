@@ -260,7 +260,11 @@ impl Report {
                     EvalError::NoNextAction => ("no_next_action", None),
                     EvalError::NumberTooBig { .. } => ("number_too_big", None),
                     EvalError::LivenessSetup(_) => ("liveness_setup", None),
-                    EvalError::LivenessAtom(_) => ("liveness_evaluation", None),
+                    EvalError::LivenessAtom {
+                        raised: Some(Raised::Assert),
+                        ..
+                    } => ("liveness_assert", None),
+                    EvalError::LivenessAtom { .. } => ("liveness_evaluation", None),
                     EvalError::Int { at, error } => (
                         match error {
                             IntError::Overflow { .. } => "int_overflow",
@@ -289,7 +293,7 @@ impl Report {
                     EvalError::ActionProperty { property, .. } => {
                         error["property"] = json!(property)
                     }
-                    EvalError::LivenessAtom(atom) => error["atom"] = json!(atom),
+                    EvalError::LivenessAtom { atom, .. } => error["atom"] = json!(atom),
                     _ => {}
                 }
                 if let EvalError::NumberTooBig { numeral, in_cfg } = e {
@@ -990,7 +994,10 @@ pub fn describe(v: &Verdict) -> String {
         },
         Verdict::Error(EvalError::Init(m)) => format!("Error: {m}."),
         Verdict::Error(EvalError::LivenessSetup(m)) => format!("Error: {m}."),
-        Verdict::Error(EvalError::LivenessAtom(a)) => format!("Error: Evaluating the liveness check {a} failed."),
+        Verdict::Error(EvalError::LivenessAtom { atom, raised }) => match raised {
+            Some(Raised::Assert) => format!("Error: Evaluating the liveness check {atom} failed: the first argument of Assert evaluated to FALSE."),
+            Some(Raised::Error) | None => format!("Error: Evaluating the liveness check {atom} failed."),
+        },
         Verdict::Error(EvalError::NoNextAction) => "Error: No next state actions defined to generate successor states from.".to_string(),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a), .. })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed."),
         Verdict::Error(EvalError::Int { at: OverflowAt::Invariant { name, initial: false }, error }) => format!("Error: Evaluating invariant {name} failed.\n{}", error.message()),
@@ -1033,7 +1040,13 @@ pub fn eval_hint(
         (EvalError::Invariant(_) | EvalError::InitInvariant(_), _) => Some(
             "TLC reports an error evaluating this invariant too, such as a failed Assert or a function applied outside its domain".to_string(),
         ),
-        (EvalError::LivenessAtom(_), _) => Some(
+        (
+            EvalError::LivenessAtom {
+                raised: Some(Raised::Error) | None,
+                ..
+            },
+            _,
+        ) => Some(
             "TLC stops with this error too as it checks the temporal PROPERTY or fairness condition on a state or step, such as a division by zero".to_string(),
         ),
         (EvalError::LivenessSetup(_), _) => Some(
@@ -1070,6 +1083,10 @@ pub fn eval_hint(
             }
             | EvalError::ActionProperty {
                 raised: Raised::Assert,
+                ..
+            }
+            | EvalError::LivenessAtom {
+                raised: Some(Raised::Assert),
                 ..
             }
             | EvalError::Assumption(_)

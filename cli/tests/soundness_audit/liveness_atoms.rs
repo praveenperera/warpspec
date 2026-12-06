@@ -677,3 +677,158 @@ Inv == x \div x = 1
         }
     }
 }
+
+/// A spec whose temporal PROPERTY `P` raises in a state atom, and TLC's answer
+struct AtomRaise {
+    name: &'static str,
+    next: &'static str,
+    prop: &'static str,
+    exit: i32,
+    /// TLC's generated, distinct, queue and depth totals
+    totals: [u64; 4],
+    /// The x of each state of TLC's behavior
+    xs: &'static [i64],
+}
+
+/// A temporal PROPERTY whose state atom calls `Assert`, false on x = 0 (`TemporalAssert`) or
+/// x = 2 (`TemporalAssert2`), and one whose atom applies a sequence outside its domain
+/// (`EvalTemporalAtom`)
+const ATOM_RAISES: [AtomRaise; 3] = [
+    AtomRaise {
+        name: "TemporalAssert",
+        next: "x' = 1",
+        prop: r#"<>Assert(x = 0, "temporal failure")"#,
+        exit: 14,
+        totals: [2, 2, 1, 2],
+        xs: &[0],
+    },
+    AtomRaise {
+        name: "TemporalAssert2",
+        next: "x' = (x + 1) % 3",
+        prop: r#"<>Assert(x # 2, "temporal failure")"#,
+        exit: 14,
+        totals: [3, 3, 1, 3],
+        xs: &[0, 1],
+    },
+    AtomRaise {
+        name: "EvalTemporalAtom",
+        next: "x' = 1",
+        prop: "<>(<<7>>[x + 1] = 0)",
+        exit: 255,
+        totals: [2, 2, 1, 2],
+        xs: &[0],
+    },
+];
+
+/// TLC stops on a false `Assert` in a liveness atom as it adds the state to the liveness
+/// graph with its assertion failure (exit 14, message 2132) and the behavior to the state it
+/// was expanding, and on any other error in the atom with its general error (exit 255) and the
+/// same behavior. warpspec once reported both as its general error with no trace. TLC's
+/// exit, (generated, distinct, queue, depth) and trace with one worker, in memory and spilled,
+/// with and without a trace, and as `warpspec tlc -tool`
+#[test]
+fn a_raising_liveness_atom_stops_with_tlcs_error_and_trace() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let modes: &[&[&str]] = &[
+        &[],
+        &["--no-trace"],
+        &["--spill", spill, "--spill-ram", "0"],
+    ];
+    for b in BACKENDS {
+        for AtomRaise {
+            name,
+            next,
+            prop,
+            exit,
+            totals,
+            xs,
+        } in ATOM_RAISES
+        {
+            let tla = format!(
+                "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\n\
+                 Next == {next}\nP == {prop}\n====\n"
+            );
+            let (spec, conf) =
+                write_spec(dir.path(), name, &tla, "INIT Init\nNEXT Next\nPROPERTY P\n");
+            for extra in modes {
+                let _ = std::fs::remove_dir_all(spill);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&conf),
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(*extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{name} {b} {extra:?}: {v}");
+                assert_eq!(out.status.code(), Some(exit), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                let kind = if exit == 14 {
+                    "liveness_assert"
+                } else {
+                    "liveness_evaluation"
+                };
+                assert_eq!(v["error"]["kind"], kind, "{at}");
+                assert_eq!(v["error"]["atom"], "P: state predicate 0", "{at}");
+                let s = &v["runner"]["stopped_bfs"];
+                let got = ["generated", "distinct", "queue", "depth"]
+                    .map(|k| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {at}")));
+                assert_eq!(got, totals, "{at}");
+                if extra.contains(&"--no-trace") {
+                    assert!(v["trace"].is_null(), "{at}");
+                } else {
+                    let trace: Vec<i64> = v["trace"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("a trace: {at}"))
+                        .iter()
+                        .map(|s| s["vars"]["x"].as_i64().expect("x"))
+                        .collect();
+                    assert_eq!(trace, xs, "{at}");
+                }
+            }
+            if exit != 14 {
+                continue;
+            }
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .args(["tlc", "-tool", "-workers", "1", name])
+                .env("WARPSPEC_GEN", crate::harness::generator())
+                .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
+                .env("WARPSPEC_CPU_BACKEND", b)
+                .env("WARPSPEC_NO_GPU", "1")
+                .current_dir(dir.path())
+                .output()
+                .expect("run warpspec tlc -tool");
+            let text = crate::harness::stdout(&out);
+            let at = format!("{name} tlc -tool {b}: {text}");
+            assert_eq!(out.status.code(), Some(14), "{at}");
+            assert!(
+                text.contains(
+                    "@!@!@STARTMSG 2132:1 @!@!@\nThe first argument of Assert evaluated to FALSE."
+                ),
+                "{at}"
+            );
+            assert!(text.contains("1: <Initial predicate>\nx = 0\n"), "{at}");
+            let [generated, distinct, queue, depth] = totals;
+            assert!(
+                text.contains(&format!(
+                    "{generated} states generated, {distinct} distinct states found, {queue} states left on queue."
+                )),
+                "{at}"
+            );
+            assert!(
+                text.contains(&format!(
+                    "The depth of the complete state graph search is {depth}."
+                )),
+                "{at}"
+            );
+        }
+    }
+}

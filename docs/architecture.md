@@ -550,14 +550,14 @@ hint: pass --skip-liveness to simulate only the invariants and deadlock on the G
 | a deadlock | 11 |
 | an invariant, or a `[]P` or `[][]P` PROPERTY, violated | 12 |
 | a temporal PROPERTY, or one that fails in an initial state or on a step (`[][A]_v`), violated | 13 |
-| an `Assert` whose first argument is FALSE, evaluating an action or a `[][A]_v` PROPERTY | 14 |
+| an `Assert` whose first argument is FALSE, evaluating an action or a `[][A]_v` PROPERTY, or a temporal PROPERTY's or fairness condition's atom on a state or step past Init (`liveness_assert`, TLC's message 2132, with the behavior to the state the search was expanding) | 14 |
 | an error evaluating Init or an action, or an invariant on an initial state | 75 |
 | a successor that leaves a variable unassigned, which TLC generates and then rejects (`incomplete_successor`, TLC's `Successor state is not completely specified`) | 75 |
 | an error evaluating an invariant on a later state | 76 |
 | another error evaluating a `[][A]_v` PROPERTY, such as a division by zero | 255 |
 | an error other than a false `Assert` evaluating an action composition `A \cdot B`, in A, B or the conjuncts after it, which TLC raises as its general error (`composed_evaluation`); TLC collects all of A's successors before it counts any of them or runs B, so an error in A counts none | 255 |
 | a false `Assert` or an error in a constant part of a temporal PROPERTY or fairness condition, which TLC evaluates once as it sets up the liveness checks, before any state (`liveness_setup`) | 255 |
-| an error evaluating a temporal PROPERTY or fairness condition on a state or step, as TLC adds it to the liveness graph or searches for an `ENABLED` witness (`liveness_evaluation`, with the failing part in `atom`); one raised on a kept initial state stops with TLC's totals there, whatever Init's replay then meets | 255 |
+| an error evaluating a temporal PROPERTY or fairness condition on a state or step, as TLC adds it to the liveness graph or searches for an `ENABLED` witness (`liveness_evaluation`, with the failing part in `atom`); past Init it prints the behavior to the state the search was expanding, as TLC does, and one raised on a kept initial state stops with TLC's totals there and no behavior, whatever Init's replay then meets | 255 |
 | a spec SANY rejects, or a spec file that is missing | 150 |
 | a cfg TLC rejects: malformed, missing, naming an operator the spec does not define, leaving a CONSTANT without a value, naming SPECIFICATION together with INIT or NEXT, or replacing (`X <- Y`) a name that is neither a constant nor a definition, such as a variable, even one named after a standard operator like `SortSeq` | 151 |
 | anything else that stops the check (a usage error, a construct warpspec cannot lower, a capacity limit) | 1 |

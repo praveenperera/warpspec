@@ -108,6 +108,11 @@ pub trait Spec: 'static {
     /// conjuncts on the transition `s -> t`, which `live_step` reports only as an error; 0
     /// when none does or the model cannot tell
     fn step_fault(s: &Self::St, t: &Self::St) -> u32;
+    /// The `FAULT_*` code of the first check that fails in liveness atom `k`, counting the
+    /// state atoms and then the step atoms as `LiveMeta::atom_names` does: a state atom on
+    /// `s`, a step atom on `s -> t`. `live_state` and `live_step` report only that an atom
+    /// raised; 0 when none of its checks fails or the model cannot tell
+    fn atom_fault(s: &Self::St, t: &Self::St, k: u32) -> u32;
     /// Variable `i` of `s` as a TLA+ value
     fn decode_var(s: &Self::St, i: usize) -> Result<trace::Val>;
     /// Variable `i` of `s` as TLA+ text
@@ -214,14 +219,40 @@ pub const INCOMPLETE_SITE: u64 = u64::MAX - 3;
 /// table
 pub const COMPOSED_SITE: u64 = u64::MAX - 4;
 
+/// The registers a state's expansion starts from, taken before the model's `successors` runs,
+/// which [`overflow_counts`] expands the state again from; none for a model that writes no
+/// register, whose expansion reads the same registers whenever it runs
+pub(crate) struct ExpandFrom(Option<std::collections::BTreeMap<i64, i64>>);
+
+impl ExpandFrom {
+    /// The registers now, before the expansion of a state, where the model writes them
+    pub(crate) fn now<P: Spec>() -> Self {
+        Self(writes_registers::<P>().then(crate::rt::snapshot))
+    }
+}
+
 /// Whether the build that overflowed from `s`, the first in Next's order, is a successor TLC
 /// generates and then rejects, one that leaves a variable unassigned, which counts as
 /// generated where one whose evaluation raised an error does not. It expands `s` again, so a
-/// sink asks only once the model's `successors` returned, and with no effect
-pub(crate) fn overflow_counts<P: Spec>(s: &P::St) -> bool {
-    let was = crate::rt::mute(crate::rt::Mute::All);
+/// sink asks only once the model's `successors` returned, printing nothing, from the
+/// registers `from` the expansion started with: a register the expansion wrote before the
+/// overflow is read again as the expansion read it, so the walk meets the same build. The
+/// registers are left as the expansion left them
+pub(crate) fn overflow_counts<P: Spec>(s: &P::St, from: &ExpandFrom) -> bool {
+    let after = from.0.as_ref().map(|r| {
+        let after = crate::rt::snapshot();
+        crate::rt::restore(r);
+        after
+    });
+    // writes on where the expansion wrote, so a slot reads what a sibling before it wrote, as
+    // `trace::overflow_from` names the action of a behavior's last state
+    let was = crate::rt::mute(if after.is_some() { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
+    crate::rt::expand_begin();
     let action = P::overflow_action(s, crate::trace::PrunedChecks::Unchecked);
     crate::rt::mute(was);
+    if let Some(r) = &after {
+        crate::rt::restore(r);
+    }
     matches!(action, Some(OverflowAction::Slot { site: Some(INCOMPLETE_SITE), .. }))
 }
 
@@ -786,8 +817,8 @@ pub(crate) enum StopReplay {
 /// first failure TLC meets in that level, recording TLC's totals there (`stopped_bfs`) and
 /// returning that failure as `Stopped`. `find` replays the level on one worker in TLC's order
 /// when the level has a spec error, with no effect ([`replay_quietly`]). If replay is
-/// unavailable past `RECOUNT_STATES` and the level's failures could disagree on which TLC
-/// reports first, stops with an explicit error instead of guessing
+/// unavailable past `RECOUNT_STATES`, stops with an explicit error instead of guessing which
+/// failure TLC reports first or its totals there
 pub(crate) fn check_level_stop<P: Spec>(err: u64, inv: u32, multi_inv: bool, find: impl FnOnce() -> StopReplay) -> Result<()> {
     if Cause::of::<P>(err, inv)?.is_none() {
         return check_err(err);
@@ -797,14 +828,12 @@ pub(crate) fn check_level_stop<P: Spec>(err: u64, inv: u32, multi_inv: bool, fin
             crate::progress::stopped(Some(found.at));
             found.stop.check::<P>(err, inv)
         }
+        // the level's counts as it started are not TLC's at the failure, which may come
+        // anywhere in it, so the run stops with no totals rather than with the wrong ones
         StopReplay::TooLarge => {
             let ambiguous_kind = (err & ERR_DEADLOCK != 0) && (err & (ERR_INVARIANT | ERR_ENCODING) != 0);
             let ambiguous_inv = (err & ERR_INVARIANT != 0) && multi_inv;
-            if ambiguous_kind || ambiguous_inv {
-                bail!("the failing level had multiple failures past the {RECOUNT_STATES}-state replay limit, so warpspec cannot tell which failure TLC reports first; rerun without --compact or --spill");
-            }
-            crate::progress::stopped(None);
-            check::<P>(err, inv)
+            Err(RecountLimit { ambiguous: ambiguous_kind || ambiguous_inv }.into())
         }
         StopReplay::NoFailure => {
             crate::progress::stopped(None);
@@ -812,6 +841,28 @@ pub(crate) fn check_level_stop<P: Spec>(err: u64, inv: u32, multi_inv: bool, fin
         }
     }
 }
+
+/// A level failed past the `RECOUNT_STATES`-state replay limit, so warpspec knows neither
+/// TLC's totals at the failure nor, when the level failed more than one way, which failure
+/// TLC reports first. The run stops with no totals: the level's counts as it started are not
+/// TLC's
+#[derive(Debug)]
+pub struct RecountLimit {
+    /// The level failed more than one way, so which failure TLC reports first is unknown too
+    ambiguous: bool,
+}
+
+impl std::fmt::Display for RecountLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.ambiguous {
+            write!(f, "the failing level had multiple failures past the {RECOUNT_STATES}-state replay limit, so warpspec cannot tell which failure TLC reports first; {RECOUNT_RERUN}")
+        } else {
+            write!(f, "the run failed in a level past the {RECOUNT_STATES}-state replay limit, so warpspec cannot recount TLC's totals at the failure; {RECOUNT_RERUN}")
+        }
+    }
+}
+
+impl std::error::Error for RecountLimit {}
 
 /// Stops Init with error bits `err` and lowest failing invariant code `inv` on the first
 /// initial state that fails in TLC's order, kept or pruned, recording TLC's totals there
@@ -976,10 +1027,11 @@ where
 {
     let mut sink = OrderSink::<P> { new, met: Default::default(), keep, next: Vec::new(), generated: 0, building: false, uncounted: false, added: 0, stop: None, unqueued: 0, replay: Replay::Off };
     for (i, s) in level.into_iter().enumerate() {
+        let from = ExpandFrom::now::<P>();
         if P::successors(s, false, &mut sink) == 0 && deadlock && sink.stop.is_none() {
             sink.stop = Some(SafetyStop::Deadlock);
         }
-        if std::mem::take(&mut sink.uncounted) && overflow_counts::<P>(s) {
+        if std::mem::take(&mut sink.uncounted) && overflow_counts::<P>(s, &from) {
             sink.generated += 1;
         }
         if let Some(stop) = sink.stop {
@@ -1000,6 +1052,10 @@ where
 /// Distinct states past which `recount_stop` gives up: it holds each one's fingerprint and a
 /// level's states in memory, on one worker
 const RECOUNT_STATES: u64 = 1 << 22;
+
+/// How to rerun a search whose failure `recount_stop` could not place: the plain search on
+/// one worker keeps each level in TLC's order, so it places the failure with no replay
+const RECOUNT_RERUN: &str = "rerun with --threads 1 and without --compact or --spill";
 
 /// Runs `replay`, which explores states the search already explored, as the search ran them
 /// but with no effect, for a model with TLC's runtime operators: no print, and the registers
@@ -1542,6 +1598,10 @@ macro_rules! models {
 
                 fn step_fault(s: &Self::St, t: &Self::St) -> u32 {
                     $name::live::step_fault(s, t)
+                }
+
+                fn atom_fault(s: &Self::St, t: &Self::St, k: u32) -> u32 {
+                    $name::live::atom_fault(s, t, k)
                 }
 
                 fn live_step(s: &Self::St, t: &Self::St, real: bool, out: &mut [u64]) -> u32 {
@@ -2929,10 +2989,10 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             }
             let init = P::init().to_vec();
             // with every initial state pruned no level is expanded, so the invariants the
-            // pruned ones fail stop the run here
+            // pruned ones fail stop the run here, at the one TLC meets first in Init's order
             if init.is_empty() {
                 let code = init_pruned_inv::<P>();
-                check::<P>(if code != 0 { ERR_INVARIANT } else { 0 }, code)?;
+                check_init_stop::<P>(if code != 0 { ERR_INVARIANT } else { 0 }, code)?;
             }
             (vec![init], true)
         }
@@ -3490,6 +3550,25 @@ pub mod gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failure_past_the_replay_limit_stops_without_totals() {
+        // the level's counts as it started are not TLC's at the failure, so the run stops with
+        // a typed error the runner prints no totals for
+        let e = check_level_stop::<pc_r2::Params>(ERR_DEADLOCK, 0, false, || StopReplay::TooLarge).unwrap_err();
+        assert!(!e.downcast_ref::<RecountLimit>().expect("a recount limit").ambiguous);
+        assert_eq!(
+            e.to_string(),
+            "the run failed in a level past the 4194304-state replay limit, so warpspec cannot recount TLC's totals at the failure; rerun with --threads 1 and without --compact or --spill"
+        );
+        // a deadlock beside a violated invariant leaves which one TLC reports first unknown too
+        let e = check_level_stop::<pc_r2::Params>(ERR_DEADLOCK | ERR_INVARIANT, 1, false, || StopReplay::TooLarge).unwrap_err();
+        assert!(e.downcast_ref::<RecountLimit>().expect("a recount limit").ambiguous);
+        assert_eq!(
+            e.to_string(),
+            "the failing level had multiple failures past the 4194304-state replay limit, so warpspec cannot tell which failure TLC reports first; rerun with --threads 1 and without --compact or --spill"
+        );
+    }
 
     #[test]
     fn enabled_over_a_cut_short_append_stops_the_run() {

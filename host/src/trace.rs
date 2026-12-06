@@ -252,6 +252,9 @@ pub enum Target {
     /// walked: a state predicate on its initial state, or a `[][A]_v` conjunct on its last
     /// step. Only rendered, never searched for
     Property(PropertyKind, &'static str),
+    /// The named liveness atom, whose evaluation raised an error as TLC's search expanded
+    /// the path's last state. Only rendered, never searched for
+    Atom(&'static str),
 }
 
 /// A PROPERTY conjunct a behavior violates outside the temporal checks
@@ -1108,6 +1111,7 @@ pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Prun
         (Target::Invariant(c), None) => bail!("invariant code {c:#x} with no failure to name"),
         (Target::Property(PropertyKind::Initial, n), _) => ("initial property", Some(n), format!("Error: Property {n} is violated")),
         (Target::Property(PropertyKind::Action, n), _) => ("action property", Some(n), format!("Error: Action property {n} is violated")),
+        (Target::Atom(n), _) => ("liveness atom error", Some(n), format!("Error: Evaluating the liveness check {n} failed")),
     };
     // TLC words a false invariant or initial-state property on an initial state apart
     let lone_initial = matches!(inv, Some(InvFailure::Violated(_))) || matches!(path.target, Target::Property(PropertyKind::Initial, _));
@@ -1590,7 +1594,7 @@ pub(crate) mod tests {
                 P::successors(s, false, &mut c);
                 c.overflowed
             }
-            Target::Property(..) => unreachable!("no search looks for a property's state"),
+            Target::Property(..) | Target::Atom(_) => unreachable!("no search looks for a property's state"),
         }
     }
 
@@ -1654,7 +1658,7 @@ pub(crate) mod tests {
             Target::Invariant(code) => assert_eq!(P::invariants_hold(last), code),
             Target::Deadlock => assert_eq!(successors_of::<P>(last).0, 0),
             Target::Overflow => assert!(fails::<P>(last, target)),
-            Target::Property(..) => unreachable!("no search looks for a property's state"),
+            Target::Property(..) | Target::Atom(_) => unreachable!("no search looks for a property's state"),
         }
 
         // (d) it is as long as the BFS depth of the first failure

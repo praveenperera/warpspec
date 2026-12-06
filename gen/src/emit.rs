@@ -1533,7 +1533,7 @@ fn state_atoms(o: &mut String, l: &crate::liveness::LiveCode, ks: &[usize], init
     for &k in &ks {
         let (h, oks) = &l.state[k];
         roots.push(h);
-        roots.extend(oks.iter().map(|c| c.as_str()));
+        roots.extend(oks.iter().map(|(c, _)| c.as_str()));
     }
     let mut block = Block::default();
     for st in needed(&l.state_stmts, &roots) {
@@ -1544,7 +1544,7 @@ fn state_atoms(o: &mut String, l: &crate::liveness::LiveCode, ks: &[usize], init
     for k in ks {
         let (h, oks) = &l.state[k];
         let h = &block.rename(h);
-        let oks: &Vec<String> = &oks.iter().map(|c| block.rename(c)).collect();
+        let oks: &Vec<String> = &oks.iter().map(|(c, _)| block.rename(c)).collect();
         // TLC evaluates an initial-state conjunct on the initial states alone
         let only = if only(k) { "init && " } else { "" };
         if !oks.is_empty() {
@@ -1660,7 +1660,7 @@ pub mod live {{
         let mut emit_atom = |o: &mut String, k: usize, apad: &str| {
             let (h, oks) = &l.state[k];
             let h = block.rename(h);
-            let oks: Vec<String> = oks.iter().map(|c| block.rename(c)).collect();
+            let oks: Vec<String> = oks.iter().map(|(c, _)| block.rename(c)).collect();
             let idx = seen[k];
             seen[k] += 1;
             let guarded = uses[k] > 1 && idx > 0;
@@ -1760,7 +1760,7 @@ pub mod live {{
         for (k, (h, oks)) in l.state.iter().enumerate() {
             if oks.is_empty() || used_err[k] {
                 roots.push(h);
-                roots.extend(oks.iter().map(|c| c.as_str()));
+                roots.extend(oks.iter().map(|(c, _)| c.as_str()));
             }
         }
         let mut block = Block::default();
@@ -1860,7 +1860,7 @@ pub mod live {{
         for &k in &l.tableau_atoms {
             let (h, oks) = &l.state[k];
             roots.push(h);
-            roots.extend(oks.iter().map(|c| c.as_str()));
+            roots.extend(oks.iter().map(|(c, _)| c.as_str()));
         }
         let mut block = Block::default();
         for st in needed(&l.state_stmts, &roots) {
@@ -1910,7 +1910,7 @@ pub mod live {{
     for &k in &preds {
         let (h, oks) = &l.state[k];
         roots.push(h);
-        roots.extend(oks.iter().map(|c| c.as_str()));
+        roots.extend(oks.iter().map(|(c, _)| c.as_str()));
     }
     let mut block = Block::default();
     for st in needed(&l.state_stmts, &roots) {
@@ -1921,7 +1921,7 @@ pub mod live {{
     for &k in &preds {
         let (h, oks) = &l.state[k];
         let h = block.rename(h);
-        let oks: Vec<String> = oks.iter().map(|c| block.rename(c)).collect();
+        let oks: Vec<String> = oks.iter().map(|(c, _)| block.rename(c)).collect();
         if !oks.is_empty() {
             writeln!(
                 o,
@@ -2049,6 +2049,45 @@ pub mod live {{
             .unwrap();
         }
         writeln!(o, "        }}").unwrap();
+    }
+    writeln!(o, "        0\n    }}\n").unwrap();
+
+    // atom_fault: one atom's checks again, told apart, on the cold path a run takes once
+    // `state` or `step` reported that atom raised an error, so a false Assert stops it as
+    // TLC's Assert does rather than as its general error
+    writeln!(
+        o,
+        "    /// The `FAULT_*` code of the first check that fails in atom `k` of [`ATOM_NAMES`], in
+    /// the order the atom evaluates them: a state atom on `s`, or past [`STATE_ATOMS`] a step
+    /// atom on the step `s -> t`; 0 when none does
+    pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {{"
+    )
+    .unwrap();
+    let fault_checks =
+        |o: &mut String, k: usize, stmts: &[crate::stage::Stmt], oks: &[(String, Kind)]| {
+            if oks.is_empty() {
+                return;
+            }
+            let roots: Vec<&str> = oks.iter().map(|(c, _)| c.as_str()).collect();
+            writeln!(o, "        if k == {k} {{").unwrap();
+            for st in needed(stmts, &roots) {
+                writeln!(o, "            {st}").unwrap();
+            }
+            for (c, kind) in oks {
+                writeln!(
+                    o,
+                    "            if !{c} {{\n                return {};\n            }}",
+                    fault_code(*kind)
+                )
+                .unwrap();
+            }
+            writeln!(o, "        }}").unwrap();
+        };
+    for (k, (_, oks)) in l.state.iter().enumerate() {
+        fault_checks(o, k, &l.state_stmts, oks);
+    }
+    for (k, (stmts, _, oks)) in l.step.iter().enumerate() {
+        fault_checks(o, l.state.len() + k, stmts, oks);
     }
     writeln!(o, "        0\n    }}\n").unwrap();
 

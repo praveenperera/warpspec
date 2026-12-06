@@ -680,6 +680,20 @@ pub mod live {
         0
     }
 
+    /// The `FAULT_*` code of the first check that fails in atom `k` of [`ATOM_NAMES`], in
+    /// the order the atom evaluates them: a state atom on `s`, or past [`STATE_ATOMS`] a step
+    /// atom on the step `s -> t`; 0 when none does
+    pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {
+        if k == 0 {
+            let v82: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v83: u64 = v82 & 0xf;
+            if !(!(true) || (v83 < 12)) {
+                return FAULT_OVERFLOW;
+            }
+        }
+        0
+    }
+
     /// The SPECIFICATION's fairness: (strong, ENABLED <<A>>_v state atom, <<A>>_v step atom)
     pub const FAIR: &[(bool, u32, u32)] = &[];
     /// The state atoms the checks' tableaux read, which TLC tests on each successor as Next

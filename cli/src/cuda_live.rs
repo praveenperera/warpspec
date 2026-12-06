@@ -238,8 +238,16 @@ pub fn run(
             // the same failure the safety search's kernels stop on, so the GPU can trace it
             ran.stop = Some(stop);
         }
+        // the kernels evaluate no atom's checks apart, so the CPU pass tells a false Assert
+        // from another error, as TLC exits apart on them, and gives the behavior TLC prints
         Verdict::AtomError(name) => {
-            ran.stderr = format!("Error: checker error: error evaluating liveness atom {name}");
+            return Ok(Live::Cpu(Blocker::new(
+                Kind::Liveness,
+                format!(
+                    "evaluating the liveness atom {name} raised an error, which the CUDA liveness pass cannot tell apart as TLC does, nor trace"
+                ),
+                SKIP,
+            )));
         }
         Verdict::InitialViolated(property) => {
             summary["status"] = json!("property_violated");

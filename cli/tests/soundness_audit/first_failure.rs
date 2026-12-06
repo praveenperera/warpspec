@@ -399,7 +399,7 @@ fn constrained_and_cdot_states_before_first_action_failure_are_counted() {
 
 /// Expanding x = 1 generates x = 3, which divides by zero in P's state atom before expanding
 /// x = 2 in the same level generates x = 4 violating Inv. TLC stops on P's evaluation error
-/// (exit 255, 4 generated, 4 distinct, 2 on queue, depth 3, trace 0 -> 1); warpspec stops on
+/// (exit 255, 4 generated, 4 distinct, 2 on queue, depth 3, behavior 0 -> 1); warpspec stops on
 /// it too rather than hiding it behind Inv (exit 12, trace 0 -> 2 -> 4)
 const ATOM_THIS_LEVEL: &str = r"---- MODULE AtomThisLevel ----
 EXTENDS Integers
@@ -437,7 +437,7 @@ fn an_earlier_source_states_atom_error_stops_before_a_later_invariant_in_the_sam
             assert_eq!(v["result"], "error", "{at}");
             assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
             assert!(v["violation"].is_null(), "{at}");
-            assert!(v["trace"].is_null(), "{at}");
+            assert_eq!(trace(&v), [json!({"x": 0}), json!({"x": 1})], "{at}");
             assert!(
                 v["error"]["message"]
                     .as_str()
@@ -644,8 +644,9 @@ NonInit == (~P) ~> Q
 /// - `Short1` with `Inv`: `~P` short-circuits on `x = 0`, so `Inv` fails (exit 12, trace `x = 0`)
 /// - `Short1` without `Inv`: passes (exit 0, 3 generated, 2 distinct)
 /// - `Short2` (`<>Q \/ <>P`): `~Q` runs first on `x = 0`, stopping on `Short2: state predicate 0`
-/// - `Short3` (`<>P \/ <>R`): `~P` skips `~R` on `x = 0`; on `x = 1` `~P` holds and `~R` fails
-///   (2 generated, 2 distinct, 1 queued)
+///   with the general error (exit 255) even for `Assert`, since `x = 0` is an initial state
+/// - `Short3` (`<>P \/ <>R`): `~P` skips `~R` on `x = 0`; on `x = 1` `~P` holds and `~R`'s
+///   `Assert` fails (exit 14, 2 generated, 2 distinct, 1 queued, behavior `x = 0`)
 /// - `Short4` (`[]~P ~> <>Q`): `~P` skips `~Q` on `x = 0`; violated at `0 -> 1 -> 1...` (exit 13)
 /// - `Short5` (`<>P \/ (P ~> Q)`): `P` and `~P` clash, so `Q` is in no consistent node (exit 0)
 /// - `NonInit` (`~P ~> Q`) with `Inv`: `~P` is false on `x = 0` in the initial node, and the
@@ -704,7 +705,9 @@ fn a_skipped_tableau_predicate_does_not_mask_an_invariant_or_pass() {
                 extra,
             );
             let at = format!("Short3 {b} {extra:?}: {v}");
-            assert_eq!(code, Some(255), "{at}");
+            assert_eq!(code, Some(14), "{at}");
+            assert_eq!(v["error"]["kind"], "liveness_assert", "{at}");
+            assert_eq!(trace(&v), [json!({"x": 0})], "{at}");
             assert!(
                 v["error"]["message"]
                     .as_str()
@@ -755,7 +758,8 @@ TargetGoal == <>TargetAtom
 /// `checkAction`, in property order), `TargetGoal` before `StepGoal` in `target-step`
 /// (solution 0's tableau finishes before solution 1's `checkAction`), and reverses the choice
 /// when the cfg lists `StepGoal` first; holds on exact, forced spill, and the ordered runtime
-/// search (`TLCGet("level")` in Next)
+/// search (`TLCGet("level")` in Next). Each `Assert` stops TLC with exit 14 and the behavior
+/// `x = 0`
 #[test]
 fn liveness_atom_errors_keep_each_solutions_checks_together() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -774,8 +778,10 @@ fn liveness_atom_errors_keep_each_solutions_checks_together() {
                 let cfg = format!("INIT Init\nNEXT {next}\nPROPERTIES {props}\n");
                 let (code, v) = check(dir.path(), "AtomOrder", ATOM_ORDER, &cfg, b, extra);
                 let at = format!("{next} [{props}] {b} {extra:?}: {v}");
-                assert_eq!(code, Some(255), "{at}");
+                assert_eq!(code, Some(14), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
+                assert_eq!(v["error"]["kind"], "liveness_assert", "{at}");
+                assert_eq!(trace(&v), [json!({"x": 0})], "{at}");
                 assert!(v["violation"].is_null(), "{at}");
                 assert!(
                     v["error"]["message"]

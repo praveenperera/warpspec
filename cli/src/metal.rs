@@ -502,8 +502,16 @@ fn live(
             ran.stderr = format!("Error: {}", model.meta.stop_message(&stop));
             ran.stop = Some(stop);
         }
+        // the kernels evaluate no atom's checks apart, so the CPU pass tells a false Assert
+        // from another error, as TLC exits apart on them, and gives the behavior TLC prints
         live::Verdict::AtomError(name) => {
-            ran.stderr = format!("Error: checker error: error evaluating liveness atom {name}");
+            return Ok(Searched::Cpu(Blocker::new(
+                Kind::Liveness,
+                format!(
+                    "evaluating the liveness atom {name} raised an error, which the Metal liveness pass cannot tell apart as TLC does, nor trace"
+                ),
+                "rerun with --skip-liveness to check safety only on the GPU",
+            )));
         }
         live::Verdict::InitialViolated(property) => {
             summary["status"] = json!("property_violated");

@@ -100,9 +100,9 @@ struct Expansion<St> {
     building: bool,
     /// a step atom whose evaluation raised an error (1-based)
     atom_err: u32,
-    /// in an ordered search, the first liveness atom error `(base, code)` TLC's
-    /// `LiveCheck.addNextState` raises while expanding the halted source state
-    ordered_atom: Option<(usize, u32)>,
+    /// in an ordered search, the first liveness atom error TLC's `LiveCheck.addNextState`
+    /// raises while expanding the halted source state, with that state's id
+    ordered_atom: Option<(AtomRaised<St>, u32)>,
     /// a state atom whose evaluation on a successor raised an error (1-based)
     succ_err: u32,
     /// The first error reading the spilled runs, which ends the search
@@ -436,8 +436,9 @@ enum Stop<St> {
     /// A new state fails an invariant, a successor leaves the encoding, a pruned successor
     /// fails a check or a state deadlocks
     Safety(SafetyStop),
-    /// Evaluating a liveness atom failed on a source state's steps or new successors
-    Atom { base: usize, code: u32 },
+    /// Evaluating a liveness atom failed on a source state's steps or new successors, as TLC
+    /// expanded the source state of this id
+    Atom { raised: AtomRaised<St>, src: u32 },
 }
 
 /// A level replayed in order up to its first failure, with the counts up to and including it
@@ -576,13 +577,12 @@ impl<P: Spec> GenSink<P::St> for ReplaySink<'_, P> {
 /// into `next_states` (its distinct kept successors in generation order, then `s0` if not
 /// already among them): each solution's `checkAction` across `next_states`, its `checkState`
 /// on `s0`, and its tableau's nodes across `next_states`, before moving on to the next
-/// solution (`LiveCheck.java:95,121,675`). Returns `(base, code)` with `base` 0 for a state
-/// atom and `live.state_atoms` for a step atom
+/// solution (`LiveCheck.java:95,121,675`), with the state or step that raised it
 pub(crate) fn first_next_state_atom_err<P: Spec>(
     s0: &P::St,
     s0_init: bool,
     next_states: &[P::St],
-) -> Option<(usize, u32)> {
+) -> Option<AtomRaised<P::St>> {
     let live = &P::meta().live;
     if live.solutions.is_empty() {
         return None;
@@ -602,15 +602,15 @@ pub(crate) fn first_next_state_atom_err<P: Spec>(
     for &(action, state, _, nodes) in live.solutions {
         // 1. oos.checkAction across each s1 in next_states (LiveCheck.java:122)
         if !action.is_empty() {
-            for &step_err in &step_errs {
+            for (s1, &step_err) in next_states.iter().zip(&step_errs) {
                 for &entry in action {
                     let atom = entry >> 1;
                     if entry & 1 == 0 {
                         if s0_err == atom + 1 {
-                            return Some((0, s0_err));
+                            return Some(AtomRaised { code: s0_err, on: AtomOn::State(*s0) });
                         }
                     } else if step_err == atom + 1 {
-                        return Some((live.state_atoms, step_err));
+                        return Some(AtomRaised { code: step_err, on: AtomOn::Step(*s0, *s1) });
                     }
                 }
             }
@@ -618,7 +618,7 @@ pub(crate) fn first_next_state_atom_err<P: Spec>(
         // 2. oos.checkState on s0 (LiveCheck.java:128)
         for &atom in state {
             if s0_err == atom + 1 {
-                return Some((0, s0_err));
+                return Some(AtomRaised { code: s0_err, on: AtomOn::State(*s0) });
             }
         }
         // 3. TableauLiveChecker.addNextState: every tableau node across every s1 in
@@ -637,7 +637,7 @@ pub(crate) fn first_next_state_atom_err<P: Spec>(
                 if *e != 0 {
                     let bit = |a: u32| bits[a as usize / 64] >> (a % 64) & 1 != 0;
                     if node_reaches(node, *e - 1, &bit) {
-                        return Some((0, *e));
+                        return Some(AtomRaised { code: *e, on: AtomOn::State(next_states[sidx]) });
                     }
                 }
             }
@@ -684,10 +684,11 @@ fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: 
             sink.cur_id = (a + i) as u32;
             sink.next.clear();
             sink.next_fps.clear();
+            let from = crate::generated::ExpandFrom::now::<P>();
             if P::successors(&s, false, &mut sink) == 0 && deadlock {
                 sink.stop(Stop::Safety(SafetyStop::Deadlock));
             }
-            if std::mem::take(&mut sink.uncounted) && crate::generated::overflow_counts::<P>(&s) {
+            if std::mem::take(&mut sink.uncounted) && crate::generated::overflow_counts::<P>(&s, &from) {
                 sink.out.gen_all += 1;
             }
             // TLC calls LiveCheck.addNextState for this source state before expanding the next
@@ -698,8 +699,9 @@ fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: 
                 if sink.next_fps.insert(fp0) {
                     sink.next.push(s);
                 }
-                if let Some((base, code)) = first_next_state_atom_err::<P>(&s, lo == 0, &sink.next) {
-                    sink.stop(Stop::Atom { base, code });
+                if let Some(raised) = first_next_state_atom_err::<P>(&s, lo == 0, &sink.next) {
+                    let src = sink.cur_id;
+                    sink.stop(Stop::Atom { raised, src });
                 }
             }
             if sink.out.stop.is_some() {
@@ -994,6 +996,92 @@ pub(crate) fn pruned_init_property<P: Spec>(pruned: &[u32]) -> Option<PrunedInit
         PrunedFail::Property { k, error } => Some(PrunedInitProperty { j, k, error }),
         PrunedFail::Invariant(_) | PrunedFail::Truncated => None,
     })
+}
+
+/// What a liveness atom that raised an error was evaluated on
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtomOn<St> {
+    /// A state atom, on this state
+    State(St),
+    /// A step atom, on the step from the first state to the second
+    Step(St, St),
+}
+
+/// A liveness atom whose evaluation raised an error, as TLC's search met it while expanding a
+/// state: its 1-based code among the state atoms or the step atoms, as `on` says which
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AtomRaised<St> {
+    pub code: u32,
+    pub on: AtomOn<St>,
+}
+
+impl<St> AtomRaised<St> {
+    /// The atoms before the atom's kind in `LiveMeta::atom_names`: none for a state atom, the
+    /// state atoms for a step atom
+    pub(crate) fn base<P: Spec<St = St>>(&self) -> usize {
+        match self.on {
+            AtomOn::State(_) => 0,
+            AtomOn::Step(..) => P::meta().live.state_atoms,
+        }
+    }
+
+    /// What the atom raised, as the model tells its checks apart: None where it cannot
+    pub(crate) fn fault<P: Spec<St = St>>(&self) -> Option<Fault> {
+        let k = u32::try_from(self.base::<P>()).ok()?.checked_add(self.code.checked_sub(1)?)?;
+        let code = match &self.on {
+            AtomOn::State(s) => P::atom_fault(s, s, k),
+            AtomOn::Step(s, t) => P::atom_fault(s, t, k),
+        };
+        Fault::from_code(code)
+    }
+}
+
+/// The `raised` of a run's `property_error` for an error TLC raises evaluating a PROPERTY,
+/// `None` for an encoding check, which TLC never raises: "assert" for a false Assert, which
+/// TLC exits 14 on, "error" for another, its exit 255
+pub(crate) fn raised_name(fault: Option<Fault>) -> Option<&'static str> {
+    match fault {
+        Some(Fault::Assert) => Some("assert"),
+        Some(Fault::Eval) => Some("error"),
+        Some(Fault::Overflow) | None => None,
+    }
+}
+
+/// Stops the run where evaluating a liveness atom raised `raised` as TLC's search expanded
+/// graph state `src`, with `tot` TLC's totals there. TLC stops with the error the atom raised
+/// and the behavior up to `src`: a false Assert exits 14 and another error 255. An atom whose
+/// encoding failed a check, or whose model does not tell its checks apart, stops as the
+/// general error with no behavior ([`atom_error`])
+fn atom_raised<P: Spec>(raised: AtomRaised<P::St>, src: u32, g: Rec, tot: &Totals, start: Instant, text: Option<&mut Option<String>>, mem: &Mem) -> Result<Value> {
+    let (base, code) = (raised.base::<P>(), raised.code);
+    let Some(kind) = raised_name(raised.fault::<P>()) else {
+        return atom_error::<P>(base, code, false).map(|()| unreachable!("a nonzero code is an error"));
+    };
+    let name = atom_name::<P>(base, code);
+    let counts = (g.states(), g.edges());
+    let g = g.finish(mem)?;
+    let mut out = report::<P>(tot, counts, start, json!({"status": "property_error", "kind": "atom", "property": name, "raised": kind}), None, mem);
+    if let Some(at) = crate::progress::last_level() {
+        out["stopped_bfs"] = at;
+    }
+    out["violation"] = json!({"kind": "liveness atom error", "name": name});
+    if let Some(text) = text {
+        let mut head = format!("Error: Evaluating the liveness check {name} failed.");
+        if kind == "assert" {
+            head.push_str("\nThe first argument of Assert evaluated to FALSE.");
+        }
+        let path = behavior_at::<P>(&g, src, mem)
+            .and_then(|b| b.ok_or_else(|| eyre!("no path in the graph leads to state {src}")))
+            .and_then(|b| trace::path_through::<P>(trace::Target::Atom(name), b, None));
+        match path.and_then(|p| render_step_failure::<P>(&head, &p)) {
+            Ok(r) => {
+                *text = Some(r.text);
+                out["trace"] = r.json;
+            }
+            Err(e) => eprintln!("no counterexample trace: {e}"),
+        }
+    }
+    Ok(out)
 }
 
 /// Stops the run where evaluating the liveness atom `code` names failed, `initial` where an
@@ -1379,10 +1467,11 @@ fn explore<P: Spec>(
                         };
                         // the stuttering step, which every behavior may take
                         sink.push(&s, false);
+                        let from = crate::generated::ExpandFrom::now::<P>();
                         if P::successors(&s, inline, &mut sink) == 0 && deadlock {
                             sink.fail(ERR_DEADLOCK);
                         }
-                        if sink.uncounted && crate::generated::overflow_counts::<P>(&s) {
+                        if sink.uncounted && crate::generated::overflow_counts::<P>(&s, &from) {
                             sink.out.gen_all += 1;
                         }
                         // in an ordered search, finish this source state's atom checks before
@@ -1408,7 +1497,7 @@ fn explore<P: Spec>(
                                     sink.ordered_next.push(s);
                                 }
                                 if let Some(err) = first_next_state_atom_err::<P>(&s, lo == 0, &sink.ordered_next) {
-                                    sink.out.ordered_atom = Some(err);
+                                    sink.out.ordered_atom = Some((err, id));
                                     crate::rt::halt();
                                     sink.out.halt = Some(Halt { src: id, new: false });
                                 }
@@ -1552,6 +1641,8 @@ fn explore<P: Spec>(
         tot.distinct = g.states() as u64;
         let mut action_stop = None;
         let mut action_depth = None;
+        // the depth an ordered search that halted reports, TLC's state-graph depth there
+        let mut halt_depth = None;
         if safety && !ordered && (err | ierr != 0 || action.is_some() || atom_err != 0 || iaerr != 0 || succ_err != 0 || src_here.is_some()) {
             // TLC stops at the first failure it meets, in the order one worker generates the
             // level, finishing each source state's temporal graph checks before expanding the
@@ -1579,9 +1670,10 @@ fn explore<P: Spec>(
                     action_stop = crate::progress::last_level();
                     action = Some((f, from, to));
                 }
-                Some(Stop::Atom { base, code }) => {
+                Some(Stop::Atom { raised, src }) => {
                     crate::progress::stopped(Some(at));
-                    atom_error::<P>(base, code, false)?;
+                    let reported = Totals { depth, ..*tot };
+                    return atom_raised::<P>(raised, src, g, &reported, start, text, mem);
                 }
                 None => bail!("checker error: the level at depth {} failed where its replay in order did not", tot.depth),
             }
@@ -1591,6 +1683,7 @@ fn explore<P: Spec>(
             if let Some(h) = halt {
                 let at = h.at(tot.depth, gen_all0, hi, tot);
                 crate::progress::stopped(Some(at));
+                halt_depth = Some(at.depth);
                 if action.is_some() {
                     action_depth = Some(at.depth);
                     action_stop = crate::progress::last_level();
@@ -1683,8 +1776,9 @@ fn explore<P: Spec>(
             }
             None => {}
         }
-        if let Some((base, code)) = ordered_atom {
-            atom_error::<P>(base, code, false)?;
+        if let Some((raised, src)) = ordered_atom {
+            let reported = Totals { depth: halt_depth.unwrap_or(tot.depth), ..*tot };
+            return atom_raised::<P>(raised, src, g, &reported, start, text, mem);
         }
         atom_error::<P>(P::meta().live.state_atoms, atom_err, false)?;
         // a search for the temporal checks alone keeps no order within the level; an ordered

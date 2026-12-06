@@ -431,7 +431,7 @@
       "required": ["kind", "message", "hint"],
       "properties": {
         "kind": {
-          "enum": ["usage", "spec", "config", "generation", "build", "gpu_unavailable", "capacity", "runner"]
+          "enum": ["usage", "spec", "config", "generation", "build", "gpu_unavailable", "capacity", "recount_limit", "runner"]
         },
         "message": { "type": "string" },
         "hint": { "type": ["string", "null"] }

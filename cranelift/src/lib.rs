@@ -71,7 +71,9 @@ pub fn can_run_code() -> Result<(), Error> {
     exec::probe().map_err(|e| Error::new("module", format!("map compiled code executable: {e}")))
 }
 pub use intern::Arena;
-pub use live::{LiveImage, LiveInitFn, LiveModel, LiveStateFn, LiveStepFaultFn, LiveStepFn};
+pub use live::{
+    LiveAtomFaultFn, LiveImage, LiveInitFn, LiveModel, LiveStateFn, LiveStepFaultFn, LiveStepFn,
+};
 pub use traced::{FirstFailure, TracedModel};
 
 /// The addresses of the checker's runtime functions, in [`HostFn::ALL`]'s order, which compiled

@@ -790,8 +790,11 @@ pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
                 }),
             );
             let mut report = check::run(inv.check_options(choice, started));
-            // an in-process GPU search counts its levels only through the progress hook
-            if report.draft.stopped_bfs.is_none() && report.verdict.stats().is_none() {
+            // an in-process GPU search counts its levels only through the progress hook; a
+            // level past the replay limit started at counts that are not TLC's at the failure
+            let recount =
+                matches!(&report.verdict, Verdict::Stopped(s) if s.kind == StopKind::RecountLimit);
+            if report.draft.stopped_bfs.is_none() && report.verdict.stats().is_none() && !recount {
                 report.draft.stopped_bfs = progress::last_level();
             }
             report
@@ -1881,6 +1884,15 @@ fn failure(
                     2113,
                     format!("Evaluating action property {property} failed."),
                 ),
+                // TLC's Assert message for a false Assert in a liveness atom, whose second
+                // argument the model does not keep
+                EvalError::LivenessAtom {
+                    raised: Some(Raised::Assert),
+                    ..
+                } => error(
+                    2132,
+                    "The first argument of Assert evaluated to FALSE.".into(),
+                ),
                 // TLC's EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_NEXT
                 EvalError::Incomplete { .. } => {
                     let text = report::describe(v);
@@ -1896,7 +1908,7 @@ fn failure(
                 // TLC raises these while it computes a state, or sets up the liveness checks,
                 // as a general error
                 EvalError::LivenessSetup(_)
-                | EvalError::LivenessAtom(_)
+                | EvalError::LivenessAtom { .. }
                 | EvalError::Composed { .. }
                 | EvalError::EncodingOverflow(OverflowSite::Next { .. })
                 | EvalError::Next { .. }

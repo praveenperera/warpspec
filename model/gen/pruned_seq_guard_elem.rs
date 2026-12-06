@@ -744,6 +744,32 @@ pub mod live {
         0
     }
 
+    /// The `FAULT_*` code of the first check that fails in atom `k` of [`ATOM_NAMES`], in
+    /// the order the atom evaluates them: a state atom on `s`, or past [`STATE_ATOMS`] a step
+    /// atom on the step `s -> t`; 0 when none does
+    pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {
+        if k == 0 {
+            let v100: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v101: u64 = v100 & 0xf;
+            let v102: u64 = ((((v100 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v101) as u32))) | (v101 + 1)) & 0xffffffffffffffff);
+            let v103: u64 = (s[1] >> 0) & 0xf;
+            let v104: i64 = (v103 as i64) + 1;
+            let v105: i64 = (v102 & 0xf) as i64;
+            let v106: bool = v104 <= v105;
+            let v107: u64 = v102.wrapping_shr(((4 + 5 * (v104 - 1)) as u32)) & 0x1f;
+            let v108: i64 = (v107 as i64) + -16;
+            let v109: bool = v108 == 1i64;
+            let v110: bool = !v109;
+            if !(!(true) || (!(true) || (v106))) {
+                return FAULT_EVAL;
+            }
+            if !(!(v110) || (!(true) || (v101 < 12))) {
+                return FAULT_OVERFLOW;
+            }
+        }
+        0
+    }
+
     /// The SPECIFICATION's fairness: (strong, ENABLED <<A>>_v state atom, <<A>>_v step atom)
     pub const FAIR: &[(bool, u32, u32)] = &[];
     /// The state atoms the checks' tableaux read, which TLC tests on each successor as Next

@@ -592,3 +592,115 @@ fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
         }
     }
 }
+
+/// `Next` reads register 0, which `Init` sets to 0, and writes 1 before it assigns x', so the
+/// branch it takes differs from the one a recount with the written register would take.
+/// `StopAfterWrite0` leaves y' unassigned: TLC's incomplete successor, counted as generated,
+/// (2, 1, 0, 1). `StopAfterWrite8` divides by zero: never generated, (1, 1, 0, 1). The JIT
+/// once recounted with the register as the failing step left it, so took the ELSE branch and
+/// got each the other's count
+#[test]
+fn a_register_writing_step_recounts_the_branch_it_took() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        (
+            "StopAfterWrite0",
+            r"TLCSet(0, 1) /\ (x' = 1)",
+            "UNCHANGED <<x, y>>",
+            "incomplete_successor",
+            (2, 1, 0, 1),
+        ),
+        (
+            "StopAfterWrite8",
+            r"TLCSet(0, 1) /\ (x' = 1 \div y /\ y' = y)",
+            "x' = 0",
+            "next_evaluation",
+            (1, 1, 0, 1),
+        ),
+    ];
+    for b in BACKENDS {
+        for (name, then, other, kind, totals) in cases {
+            let tla = format!(
+                "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLES x, y\n\
+                 Init == x = 0 /\\ y = 0 /\\ TLCSet(0, 0)\n\
+                 Next == IF TLCGet(0) = 0 THEN {then} ELSE {other}\n====\n"
+            );
+            let (p, f) = write_spec(dir.path(), name, &tla, "INIT Init\nNEXT Next\n");
+            let out = run(&[
+                "check",
+                arg(&p),
+                arg(&f),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                b,
+                "--json",
+            ]);
+            let v = json(&out);
+            let at = format!("{name} {b}: {v}");
+            // TLC exits 255 on StopAfterWrite8's division by zero, a known gap: warpspec
+            // reports it as its general error (75)
+            assert_eq!(out.status.code(), Some(75), "{at}");
+            assert_eq!(v["error"]["kind"], kind, "{at}");
+            assert_eq!(stopped(&v), totals, "{at}");
+            assert_eq!(v["trace"][0]["vars"], json!({"x": 0, "y": 0}), "{at}");
+        }
+    }
+}
+
+/// `InitOrNext4`: the CONSTRAINT prunes x = 0, then x = 1 raises the invariant's Assert, so
+/// no initial state is kept. TLC exits 75 with (2, 0, 0, 1), which the in-memory search once
+/// dropped, in `check --json` and as `warpspec tlc -tool`'s closing message 2199
+#[test]
+fn an_init_stop_with_no_state_kept_reports_tlcs_totals() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = r#"---- MODULE InitOrNext4 ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x \in 0..3
+Next == x' \in 0..3
+I == Assert(x # 1, "check")
+C == x > 1
+====
+"#;
+    let (p, f) = write_spec(
+        dir.path(),
+        "InitOrNext4",
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT I\nCONSTRAINT C\n",
+    );
+    for b in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&p),
+            arg(&f),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            b,
+            "--json",
+        ]);
+        let v = json(&out);
+        let at = format!("InitOrNext4 {b}: {v}");
+        assert_eq!(out.status.code(), Some(75), "{at}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+        assert_eq!(stopped(&v), (2, 0, 0, 1), "{at}");
+
+        let out = tlc_tool(dir.path(), "InitOrNext4", b);
+        let text = stdout(&out);
+        let at = format!("InitOrNext4 tlc -tool {b}: {text}");
+        assert_eq!(out.status.code(), Some(75), "{at}");
+        assert!(
+            text.contains(
+                "@!@!@STARTMSG 2199:0 @!@!@\n2 states generated, 0 distinct states found, 0 states left on queue."
+            ),
+            "{at}"
+        );
+        assert!(
+            text.contains("The depth of the complete state graph search is 1."),
+            "{at}"
+        );
+    }
+}

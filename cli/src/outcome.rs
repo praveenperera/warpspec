@@ -147,10 +147,16 @@ pub enum EvalError {
     /// Evaluating a PROPERTY's `[][A]_v` conjunct on a step raised an error
     ActionProperty { property: String, raised: Raised },
     /// Evaluating the named atom of a temporal PROPERTY or a fairness condition raised an
-    /// error as the liveness checks evaluated it on a state or a step, which TLC raises as its
-    /// general error (exit 255). An error in a PROPERTY's initial predicate on an initial state
-    /// is `InitInvariant`, as TLC raises it while computing the initial states
-    LivenessAtom(String),
+    /// error as the liveness checks evaluated it on a state or a step, while TLC's search
+    /// expanded a state. With what it raised, TLC stops with that error and the behavior up to
+    /// the state, exiting 14 for a false Assert and 255 for another; with none, the model
+    /// could not tell, and the run stops with TLC's general error (exit 255) and no behavior.
+    /// An error in a PROPERTY's initial predicate on an initial state is `InitInvariant`, as
+    /// TLC raises it while computing the initial states
+    LivenessAtom {
+        atom: String,
+        raised: Option<Raised>,
+    },
     /// Evaluating the cfg's VIEW on an initial state failed (TLC's exit 75)
     InitView,
     /// The SPECIFICATION has no `[][Next]_v`, which TLC raises on the first state it would
@@ -483,7 +489,7 @@ impl Violations {
 }
 
 /// Why a check stopped without a verdict
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stop {
     pub kind: StopKind,
     pub message: String,
@@ -508,6 +514,9 @@ pub enum StopKind {
     GpuUnavailable,
     /// The fingerprint table, frontier or compact set filled up
     Capacity,
+    /// A level failed past the CPU search's replay limit under `--compact`, `--spill` or
+    /// several threads, so warpspec cannot recount TLC's totals at the failure and reports none
+    RecountLimit,
     /// The runner failed in a way the CLI does not recognise
     Runner,
 }
@@ -524,6 +533,7 @@ impl StopKind {
             | Self::Build
             | Self::GpuUnavailable
             | Self::Capacity
+            | Self::RecountLimit
             | Self::Runner => 1,
         }
     }
@@ -606,6 +616,10 @@ impl Verdict {
                 | EvalError::ActionProperty {
                     raised: Raised::Assert,
                     ..
+                }
+                | EvalError::LivenessAtom {
+                    raised: Some(Raised::Assert),
+                    ..
                 },
             ) => 14,
             // TLC's exit for an error raised while computing an initial state, a successor or
@@ -632,7 +646,10 @@ impl Verdict {
                 EvalError::NumberTooBig { .. }
                 | EvalError::Composed { .. }
                 | EvalError::LivenessSetup(_)
-                | EvalError::LivenessAtom(_),
+                | EvalError::LivenessAtom {
+                    raised: Some(Raised::Error) | None,
+                    ..
+                },
             ) => 255,
             // TLC's generic error exit, for any other error evaluating a [][A]_v conjunct
             Self::Error(EvalError::ActionProperty {
@@ -1030,15 +1047,25 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
                 property: prop,
                 stats,
             },
-            // evaluating a [][A]_v conjunct raised an error, which TLC stops on with the
-            // behavior up to the step
-            "property_error" => Verdict::Error(EvalError::ActionProperty {
-                property: prop,
-                raised: match v.get("raised").and_then(Value::as_str) {
+            // evaluating a [][A]_v conjunct, or a liveness atom as the search expanded a
+            // state, raised an error, which TLC stops on with the behavior up to the step or
+            // the state
+            "property_error" => {
+                let raised = match v.get("raised").and_then(Value::as_str) {
                     Some("assert") => Raised::Assert,
                     _ => Raised::Error,
-                },
-            }),
+                };
+                match v.get("kind").and_then(Value::as_str) {
+                    Some("atom") => Verdict::Error(EvalError::LivenessAtom {
+                        atom: prop,
+                        raised: Some(raised),
+                    }),
+                    _ => Verdict::Error(EvalError::ActionProperty {
+                        property: prop,
+                        raised,
+                    }),
+                }
+            }
             other => Stop::new(StopKind::Runner, format!("runner status: {other}")).into(),
         };
         let lasso_trace = v.get("counterexample").cloned();
@@ -1096,6 +1123,10 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             Stop::new(StopKind::Capacity, msg)
                 .with_hint(FRONTIER_HINT)
                 .into()
+        }
+        // the runner's `RecountLimit` (host/src/generated.rs), which carries no totals
+        None if msg.contains("-state replay limit") => {
+            Stop::new(StopKind::RecountLimit, msg).into()
         }
         // the flags ask for what the model cannot give, which only the runner can tell
         None if msg.contains("--checkpoint and --recover need --skip-liveness") => {
@@ -1204,6 +1235,10 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         EvalError::ActionProperty { property, .. } => {
             field("kind") == Some("action property error") && field("name") == Some(property)
         }
+        EvalError::LivenessAtom {
+            atom,
+            raised: Some(_),
+        } => field("kind") == Some("liveness atom error") && field("name") == Some(atom.as_str()),
         EvalError::Assumption(_)
         | EvalError::Init(_)
         | EvalError::InitView
@@ -1211,7 +1246,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         | EvalError::Int { .. }
         | EvalError::NumberTooBig { .. }
         | EvalError::LivenessSetup(_)
-        | EvalError::LivenessAtom(_) => false,
+        | EvalError::LivenessAtom { raised: None, .. } => false,
     }
 }
 
@@ -1565,7 +1600,10 @@ fn checker_errors(errs: &str) -> Verdict {
     if let Some(CheckerError::LivenessAtom(n)) =
         find(|e| matches!(e, CheckerError::LivenessAtom(_)))
     {
-        return Verdict::Error(EvalError::LivenessAtom(n.clone()));
+        return Verdict::Error(EvalError::LivenessAtom {
+            atom: n.clone(),
+            raised: None,
+        });
     }
     // the initial states hold no deeper error, and the run stops once they are checked
     if find(|e| matches!(e, CheckerError::InitView)).is_some() {
@@ -1604,7 +1642,10 @@ pub fn level_failures(stderr: &str) -> Vec<Verdict> {
             CheckerError::Violated(property) => Some(Verdict::Violated { property }),
             CheckerError::EvalError(n) => Some(Verdict::Error(EvalError::Invariant(n))),
             CheckerError::InitEvalError(n) => Some(Verdict::Error(EvalError::InitInvariant(n))),
-            CheckerError::LivenessAtom(n) => Some(Verdict::Error(EvalError::LivenessAtom(n))),
+            CheckerError::LivenessAtom(n) => Some(Verdict::Error(EvalError::LivenessAtom {
+                atom: n,
+                raised: None,
+            })),
             CheckerError::Overflow(n) => Some(Verdict::Error(EvalError::EncodingOverflow(n))),
             CheckerError::InitView => Some(Verdict::Error(EvalError::InitView)),
             CheckerError::Deadlock => Some(Verdict::Deadlock),
@@ -1629,6 +1670,18 @@ pub fn level_overflowed(stderr: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failure_past_the_replay_limit_is_a_recount_limit_stop() {
+        let msg = "the run failed in a level past the 4194304-state replay limit, so warpspec cannot recount TLC's totals at the failure; rerun with --threads 1 and without --compact or --spill";
+        let stderr = format!("Error: \n   0: \u{1b}[91m{msg}\u{1b}[0m\n");
+        let out = parse_runner(false, "", &stderr);
+        let Verdict::Stopped(stop) = out.verdict else {
+            panic!("a stop: {:?}", out.verdict)
+        };
+        assert_eq!(stop, Stop::new(StopKind::RecountLimit, msg));
+        assert_eq!(out.stopped_bfs, None);
+    }
 
     #[test]
     fn a_level_lists_each_of_its_failures() {

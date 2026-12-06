@@ -488,6 +488,10 @@ pub enum SetupStop {
 /// error its failure raises
 pub type StepAtom = (Vec<crate::stage::Stmt>, String, Vec<(String, Kind)>);
 
+/// A state atom over `LiveCode::state_stmts`: its value, and the checks that must hold for it
+/// to be defined, each with the kind of failure it stands for, in the order it evaluates them
+pub type StateAtom = (String, Vec<(String, Kind)>);
+
 /// One TLC `OrderOfSolution`, matching `Liveness.processLiveness` and `LiveCheck`:
 /// its `checkAction` atoms (`atom << 1 | step`, 0 for a state atom and 1 for a step atom),
 /// its `checkState` state atoms, and its particle tableau nodes (the first `init_nodes`
@@ -899,8 +903,8 @@ fn build_solutions(fair: &[Fair], checks_tf: &[Tf]) -> R<Vec<Solution>> {
 pub struct LiveCode {
     /// statements shared by the state atoms, over `s`
     pub state_stmts: Vec<crate::stage::Stmt>,
-    /// each state atom's value and the checks that must hold for it to be defined
-    pub state: Vec<(String, Vec<String>)>,
+    /// each state atom
+    pub state: Vec<StateAtom>,
     /// each step atom
     pub step: Vec<StepAtom>,
     /// labels of the state atoms, then the step atoms
@@ -2043,12 +2047,15 @@ impl<'a> Live<'a> {
                 AtomKind::Pred => g.ev(&mut cx, &at.env, at.ast).and_then(|v| {
                     // a value that is no Boolean is TLC's error evaluating the predicate
                     if !crate::stage::may_be_bool(&v) {
-                        return Ok(("true".to_string(), vec!["(false)".to_string()]));
+                        return Ok((
+                            "true".to_string(),
+                            vec![("(false)".to_string(), Kind::Error)],
+                        ));
                     }
                     let oks = cx.checks[first..]
                         .iter()
                         .filter(|(_, k)| *k != Kind::Constrained)
-                        .map(|(c, _)| format!("({c})"))
+                        .map(|(c, k)| (format!("({c})"), *k))
                         .collect();
                     Ok((code(v)?, oks))
                 }),
@@ -2071,7 +2078,6 @@ impl<'a> Live<'a> {
                         seen.insert(st.clone());
                     }
                     action(g, at, v, base, Form::Enabled, &mut cx, &mut seen)
-                        .map(|(h, oks)| (h, oks.into_iter().map(|(c, _)| c).collect()))
                 }
                 _ => unreachable!("a step atom among the state atoms"),
             };
@@ -2106,7 +2112,7 @@ impl<'a> Live<'a> {
         }
 
         // atoms whose value is constant fold away, and the rest are renumbered
-        let fold = |vals: &[(String, Vec<String>)]| -> Vec<Result<usize, bool>> {
+        let fold = |vals: &[StateAtom]| -> Vec<Result<usize, bool>> {
             vals.iter()
                 .map(|(h, oks)| match (h.as_str(), oks.is_empty()) {
                     ("true", true) => Err(true),
@@ -2116,9 +2122,9 @@ impl<'a> Live<'a> {
                 .collect()
         };
         let st_fold = fold(&state);
-        let sp_vals: Vec<(String, Vec<String>)> = step
+        let sp_vals: Vec<StateAtom> = step
             .iter()
-            .map(|(_, h, o)| (h.clone(), o.iter().map(|(c, _)| c.clone()).collect()))
+            .map(|(_, h, o)| (h.clone(), o.clone()))
             .collect();
         let sp_fold = fold(&sp_vals);
         // identity numbering for now; the used atoms are compacted below
