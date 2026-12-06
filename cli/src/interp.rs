@@ -233,7 +233,7 @@ fn warm_record(opts: &CheckOptions, flags: &GenFlags, inputs: &Inputs) -> Option
         Some(Lowering::Lir),
     )?;
     let digest = cache.known_exe_digest(&gen_bin)?;
-    Some((cache, key.key(&digest)))
+    Some((cache, key.key(&digest.digest)))
 }
 
 /// Marks the inputs of a cold check with the generator flags `flags` disputed in the cache,
@@ -244,8 +244,9 @@ pub(crate) fn dispute_warm(opts: &CheckOptions, flags: &GenFlags) {
     let Ok(inputs) = Inputs::resolve(&opts.spec, opts.cfg.as_deref()) else {
         return;
     };
+    // failing to mark them fails nothing this check reports, as it stopped already
     if let Some((cache, key)) = warm_record(opts, flags, &inputs) {
-        cache.dispute(&key);
+        let _ = cache.dispute(&key);
     }
 }
 
@@ -277,7 +278,7 @@ fn after_check(
         spec: inputs.spec.clone(),
         cfg: inputs.cfg.clone(),
         flags: opts.generator.clone(),
-        bundled: bundled.modules_dir(),
+        bundled,
         cache,
     }))
 }

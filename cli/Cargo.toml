@@ -41,6 +41,8 @@ toml = "1"
 # sweep feature keeps the repository's own models out, and lean the ablation drivers
 tla-gpu-host = { path = "../host", features = ["dynamic", "sweep", "lean"] }
 warpspec-cranelift = { path = "../cranelift" }
+# versioned even before the fold, so package-check gains no blocker for it
+warpspec-cachefile = { workspace = true }
 warpspec-cuda = { path = "../cuda" }
 warpspec-lir = { path = "../lir" }
 # reads the cfg's ALIAS, which the traces are printed through, and the cfg's syntax before

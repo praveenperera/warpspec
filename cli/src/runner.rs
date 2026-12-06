@@ -222,10 +222,20 @@ impl From<Stop> for BuildError {
 
 /// The runner in `model_dir`, compiled unless it is there already
 pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
-    let bin = plan
-        .model_dir
-        .join(format!("runner{}", std::env::consts::EXE_SUFFIX));
-    if bin.is_file() {
+    let bin_name = format!("runner{}", std::env::consts::EXE_SUFFIX);
+    let model_cache = plan.cache.dir_for(plan.model_dir);
+    let bin = plan.model_dir.join(&bin_name);
+    let check_cached = || -> Result<bool, Stop> {
+        match model_cache.open_regular(&bin_name) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Stop::new(
+                StopKind::Build,
+                format!("open {}: {e}", bin.display()),
+            )),
+        }
+    };
+    if check_cached()? {
         return Ok(Runner {
             path: bin,
             cached: true,
@@ -244,7 +254,7 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
         })
         .map_err(|e| io("build lock", e))?;
     // another process may have built it while this one waited
-    if bin.is_file() {
+    if check_cached()? {
         return Ok(Runner {
             path: bin,
             cached: true,
@@ -283,13 +293,16 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
     } else {
         ""
     };
-    std::fs::write(
-        &list,
-        format!(
-            "// written by warpspec check\nmodels! {{\n    {MODEL_NAME} => {model_lit:?}{flag},\n}}\n"
-        ),
-    )
-    .map_err(|e| io("write models.rs", e.into()))?;
+    model_cache
+        .write_atomic(
+            "models.rs",
+            format!(
+                "// written by warpspec check\nmodels! {{\n    {MODEL_NAME} => {model_lit:?}{flag},\n}}\n"
+            )
+            .as_bytes(),
+            crate::cache::MODEL_FILE,
+        )
+        .map_err(|e| io("write models.rs", e.into()))?;
 
     if plan.progress {
         eprintln!(
@@ -297,7 +310,10 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
             if plan.gpu.is_some() { "GPU" } else { "CPU" }
         );
     }
-    let target = plan.cache.target_dir(crate::runtime::hash());
+    let target = plan
+        .cache
+        .prepare_host_target_dir(crate::runtime::hash())
+        .map_err(|e| io("prepare the build directory", e))?;
     let mut cmd = cargo();
     cmd.args([
         "build",
@@ -332,7 +348,17 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
             "cargo reported no tla-gpu-host executable for the runner",
         )
     })?;
-    cache::copy_atomic(&built, &bin).map_err(|e| io("store the runner", e))?;
+    model_cache
+        .copy_atomic(&built, &bin_name, crate::cache::MODEL_FILE)
+        .map_err(|e| io("store the runner", e.into()))?;
+    plan.cache.protect(plan.model_dir);
+    plan.cache.protect(&target);
+    plan.cache
+        .protect(&plan.cache.runtime_dir(crate::runtime::hash()));
+    if let Some(tc) = plan.gpu {
+        plan.cache.protect(&plan.cache.oxide_target_dir(&tc.arch));
+    }
+    plan.cache.note_write();
     Ok(Runner {
         path: bin,
         cached: false,
@@ -716,23 +742,76 @@ fn spill_dirs(bfs: &Bfs, skip_liveness: bool) -> Vec<&Path> {
     dirs
 }
 
+/// Whether `dir` itself is a real directory (never a symlink or reparse point)
+fn is_real_dir(dir: &Path) -> bool {
+    match (dir.parent(), dir.file_name()) {
+        (Some(parent), Some(leaf)) if !parent.as_os_str().is_empty() => {
+            warpspec_cachefile::verify_real_dir_under(parent, Path::new(leaf)).is_ok()
+        }
+        _ => std::fs::symlink_metadata(dir).is_ok_and(|m| !m.is_symlink() && m.is_dir()),
+    }
+}
+
+/// Removes a warpspec-owned spill directory at `path` (regular non-symlink dir holding only
+/// `<n>.bin` / `live-<n>.bin` regular files, zero foreign files or subdirectories): unlinks
+/// verified spill files one by one and removes the empty directory, never calling `remove_dir_all`
+fn remove_owned_spill_dir(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    if !cache::is_spill_tree(path) {
+        return Ok(());
+    }
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if cache::FileKind::of(ft) != cache::FileKind::File {
+                continue;
+            }
+            let name = entry.file_name();
+            if name.to_str().is_some_and(cache::is_spill_file) {
+                let _ = warpspec_cachefile::remove_regular_under(path, Path::new(&name));
+            }
+        }
+    }
+    std::fs::remove_dir(path)
+}
+
 /// Removes what the runner `pid` left in `dirs`: the spill tier names its directory
-/// `warpspec-spill-<pid>-<nanos>`, and the files in it are unlinked once written
+/// `warpspec-spill-<pid>-<nanos>`, and the files in it are unlinked once written. Never follows
+/// a symlinked spill root or child directory, and never removes a directory containing any
+/// foreign file
 fn remove_spill_dirs(dirs: &[&Path], pid: u32) {
     let prefix = format!("warpspec-spill-{pid}-");
     for d in dirs {
+        if !is_real_dir(d) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(d) else {
             continue;
         };
         for e in entries.flatten() {
+            let Ok(ft) = e.file_type() else {
+                continue;
+            };
+            if cache::FileKind::of(ft) != cache::FileKind::Dir {
+                continue;
+            }
             if e.file_name()
                 .to_str()
-                .is_some_and(|n| n.starts_with(&prefix))
+                .is_some_and(|n| n.starts_with(&prefix) && cache::is_spill_dir(n))
             {
+                let path = e.path();
                 // a search still running in this process may add a file as the directory goes,
                 // which fails the removal, so it tries again
                 for _ in 0..100 {
-                    match std::fs::remove_dir_all(e.path()) {
+                    if !cache::is_spill_tree(&path) {
+                        break;
+                    }
+                    match remove_owned_spill_dir(&path) {
                         Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
                             std::thread::sleep(std::time::Duration::from_millis(1));
                         }
@@ -1159,15 +1238,35 @@ mod tests {
     fn a_runners_leftover_spill_directory_goes_and_others_stay() {
         let tmp = tempfile::tempdir().expect("temp dir");
         let ours = tmp.path().join("warpspec-spill-4242-17");
+        let ours_with_bin = tmp.path().join("warpspec-spill-4242-18");
+        let ours_foreign = tmp.path().join("warpspec-spill-4242-19");
         let other = tmp.path().join("warpspec-spill-42420-17");
         let user = tmp.path().join("keep");
-        for d in [&ours, &other, &user] {
+        for d in [&ours, &ours_with_bin, &ours_foreign, &other, &user] {
             std::fs::create_dir(d).expect("create dir");
         }
+        std::fs::write(ours_with_bin.join("0.bin"), b"spilled").expect("spill file");
+        std::fs::write(ours_with_bin.join("live-1.bin"), b"live").expect("live spill file");
+        std::fs::write(ours_foreign.join("notes.txt"), b"keep").expect("foreign file");
+
         remove_spill_dirs(&[tmp.path()], 4242);
         assert!(!ours.exists());
+        assert!(!ours_with_bin.exists());
+        assert!(ours_foreign.join("notes.txt").is_file());
         assert!(other.exists());
         assert!(user.exists());
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().expect("outside dir");
+            let ext_spill = outside.path().join("warpspec-spill-4242-99");
+            std::fs::create_dir(&ext_spill).expect("ext spill");
+            std::fs::write(ext_spill.join("notes.txt"), b"keep").expect("ext notes");
+            let link = tmp.path().join("spill-link");
+            std::os::unix::fs::symlink(outside.path(), &link).expect("symlink");
+            remove_spill_dirs(&[&link], 4242);
+            assert!(ext_spill.join("notes.txt").is_file());
+        }
     }
 
     #[test]

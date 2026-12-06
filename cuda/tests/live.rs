@@ -383,7 +383,8 @@ fn cached_liveness_kernels_match_the_metadata_tables() {
     let src = source(name);
     let model = lowered(name, &src);
     let dir = tempfile::tempdir().expect("a cache directory");
-    let fresh = live::compile_direct_live(&model, &src, "sm_89", Some(dir.path()))
+    let cache = warpspec_cuda::CacheDir::root(dir.path());
+    let fresh = live::compile_direct_live(&model, &src, "sm_89", Some(&cache))
         .expect("the liveness kernels");
     assert!(!fresh.cached);
     assert!(
@@ -393,24 +394,37 @@ fn cached_liveness_kernels_match_the_metadata_tables() {
         "{}",
         &fresh.ptx[..80]
     );
-    let hit = live::compile_direct_live(&model, &src, "sm_89", Some(dir.path())).expect("a hit");
+    let hit = live::compile_direct_live(&model, &src, "sm_89", Some(&cache)).expect("a hit");
     assert!(hit.cached);
     assert_eq!(
         (hit.key.as_str(), hit.ptx.as_str()),
         (fresh.key.as_str(), fresh.ptx.as_str())
     );
 
-    // a file under the key without its header, such as another writer's, is written again
+    // warpspec's own PTX under the key without the tables' line is written again
     let file = dir.path().join(format!("{}.ptx", fresh.key));
-    let body = fresh.ptx.split_once('\n').expect("the header line").1;
-    std::fs::write(&file, body).expect("overwrite the entry");
-    let rewritten =
-        live::compile_direct_live(&model, &src, "sm_89", Some(dir.path())).expect("a rewrite");
-    assert!(!rewritten.cached);
+    let stamped = std::fs::read_to_string(&file).expect("the entry");
     assert_eq!(
-        std::fs::read_to_string(&file).expect("the entry"),
-        fresh.ptx
+        stamped,
+        format!("{}{}", warpspec_cuda::compile::PTX_CACHE_HEADER, fresh.ptx)
     );
+    let body = fresh.ptx.split_once('\n').expect("the header line").1;
+    let untabled = format!("{}{body}", warpspec_cuda::compile::PTX_CACHE_HEADER);
+    std::fs::write(&file, &untabled).expect("overwrite the entry");
+    let rewritten =
+        live::compile_direct_live(&model, &src, "sm_89", Some(&cache)).expect("a rewrite");
+    assert!(!rewritten.cached && rewritten.cache_written);
+    assert_eq!(rewritten.ptx, fresh.ptx);
+    assert_eq!(std::fs::read_to_string(&file).expect("the entry"), stamped);
+
+    // PTX without warpspec's cache header, as another tool may leave, is never read or
+    // replaced: the kernels compile in memory and the file stays
+    std::fs::write(&file, body).expect("plant foreign PTX");
+    let foreign =
+        live::compile_direct_live(&model, &src, "sm_89", Some(&cache)).expect("the kernels");
+    assert!(!foreign.cached && !foreign.cache_written);
+    assert_eq!(foreign.ptx, fresh.ptx);
+    assert_eq!(std::fs::read_to_string(&file).expect("the entry"), body);
 
     // other tables are another key, and the IR does not have them
     let mut other = model.clone();
@@ -418,7 +432,7 @@ fn cached_liveness_kernels_match_the_metadata_tables() {
         unreachable!("lowered above")
     };
     t.fair.clear();
-    let err = live::compile_direct_live(&other, &src, "sm_89", Some(dir.path()))
+    let err = live::compile_direct_live(&other, &src, "sm_89", Some(&cache))
         .expect_err("tables the IR does not have");
     assert!(
         err.to_string()

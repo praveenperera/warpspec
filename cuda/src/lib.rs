@@ -45,6 +45,7 @@ pub use compile::{
     CompileError, Compiler, Kernels, compile, compile_direct, compile_direct_program,
     compile_program,
 };
+pub use warpspec_cachefile::CacheDir;
 pub use warpspec_lir::meta::{ModelMeta, Stop};
 
 /// Types and helpers every model sees, after `#define WS_W <words>`; `WS_HOST` builds it for

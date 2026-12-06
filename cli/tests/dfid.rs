@@ -50,12 +50,19 @@ fn generator() -> &'static Path {
     })
 }
 
+fn cache_dir() -> PathBuf {
+    std::env::var_os("WARPSPEC_TEST_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| target().join("cli-test-cache"))
+}
+
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .env("WARPSPEC_TIER0", "off")
         .args(args)
         .arg("--cache-dir")
-        .arg(target().join("cli-test-cache"))
+        .arg(cache_dir())
         .env("WARPSPEC_GEN", generator())
         .env_remove("WARPSPEC_CACHE_DIR")
         .current_dir(repo())

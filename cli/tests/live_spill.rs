@@ -267,7 +267,7 @@ fn a_spilled_lasso_without_its_trace_and_in_tlcs_output() {
     );
     assert!(v.iter().any(|l| l.contains("Stuttering")), "{v:?}");
     assert_eq!(v, verdict(&mem));
-    assert_eq!(left_in(&cache.join("spill")), Vec::<String>::new());
+    assert_eq!(left_in(&cache.join("v1/spill")), Vec::<String>::new());
 
     // a value that is no byte count stops the run rather than pass for no budget
     let bad = tlc(Some("lots"));
