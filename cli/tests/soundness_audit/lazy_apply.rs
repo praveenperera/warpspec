@@ -888,3 +888,113 @@ fn container_projections_drop_unused_origins_and_view_normalizes_direct_function
     assert_eq!(v["result"], "ok", "ViewDropsFunction: {v}");
     assert_eq!(counts(&v), (2, 2, 2), "ViewDropsFunction: {v}");
 }
+
+/// TLC 2026.11.28 evaluates both arguments of `Print(out, val)` before it formats `out`,
+/// which normalizes a function `out` holds. So `val` sees the function lazy: over one bound
+/// the lazy EXCEPT tests `m` against the domain and stops (exit 76 at `v = 1`), and over two
+/// bounds the lazy application at a key outside the domain passes (2 distinct, 2 generated,
+/// depth 2). `PrintT({f, f})` in an earlier conjunct normalizes `f` first and passes. The
+/// generator once recorded the formatting before evaluating `val`, with both verdicts
+/// reversed
+#[test]
+fn print_formats_its_first_argument_after_evaluating_its_second() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    let module = |name: &str, f: &str, inv: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC, FiniteSets\nCONSTANT m\nVARIABLE v\nInit == v = 0\nNext == v = 0 /\\ v' = 1\nInv == IF v = 0 THEN TRUE ELSE\n  LET f == {f}\n  IN {inv}\n====\n"
+        )
+    };
+    let one = r"[i \in SUBSET {{1}} |-> 0]";
+    let two = r"[i \in SUBSET {{1}}, j \in {1} |-> 0]";
+    let name = "PrintArgumentOrder";
+    let tla = module(name, one, r"Print({f, f}, [f EXCEPT ![m] = 1][{}] = 0)");
+    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(76), "{at}: {v}");
+        assert_eq!(v["result"], "error", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        let trace = v["trace"].as_array().expect("trace");
+        assert_eq!(trace.len(), 2, "{at}: {v}");
+        assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
+    });
+    for (name, f, inv) in [
+        (
+            "PrintArgumentOrderMulti",
+            two,
+            r"Print({f, f}, f[<<{}, 1, 2>>] = 0)",
+        ),
+        (
+            "PrintArgumentOrderControl",
+            one,
+            r"PrintT({f, f}) /\ [f EXCEPT ![m] = 1][{}] = 0",
+        ),
+    ] {
+        check_all_modes(
+            dir.path(),
+            name,
+            &module(name, f, inv),
+            cfg,
+            |at, code, v| {
+                assert_eq!(code, Some(0), "{at}: {v}");
+                assert_eq!(v["result"], "ok", "{at}: {v}");
+                assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
+            },
+        );
+    }
+}
+
+/// TLC 2026.11.28 sorts a set literal before ranging over it (`ValueVec.sort`), inserting
+/// each element after the first by comparing it, as the receiver, with the members already
+/// placed. A function receiver normalizes itself, and the argument too, while an untyped
+/// model value receiver touches neither. With `f` over two bounds, applied at a key outside
+/// its domain, `{f, m}` and `{f, m, m}` leave `f` lazy and pass (2 distinct, 2 generated,
+/// depth 2), as `{f}` does with no comparison, while `{m, f}` and `{f, <<1>>}` normalize it
+/// and stop (exit 76 at `v = 1`). In `{f, m, <<1>>}` whether the tuple reaches `f` depends
+/// on the order of the comparisons, which warpspec refuses rather than guess (TLC exits 76).
+/// The generator once took every function a literal holds as normalized (exit 76 on `{f, m}`)
+#[test]
+fn sorting_a_literal_normalizes_the_functions_it_compares() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    let module = |name: &str, set: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC, FiniteSets\nCONSTANT m\nVARIABLE v\nInit == v = 0\nNext == v = 0 /\\ v' = 1\nInv == IF v = 0 THEN TRUE ELSE\n  LET f == [i \\in SUBSET {{{{1}}}}, j \\in {{1}} |-> 0]\n  IN (\\E n \\in {set} : TRUE) /\\ f[<<{{}}, 1, 2>>] = 0\n====\n"
+        )
+    };
+    for (name, set) in [
+        ("SortFnFirst", "{f, m}"),
+        ("SortFnThree", "{f, m, m}"),
+        ("SortFnSingle", "{f}"),
+    ] {
+        check_all_modes(dir.path(), name, &module(name, set), cfg, |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
+        });
+    }
+    for (name, set) in [("SortFnLast", "{m, f}"), ("SortFnTupleAfter", "{f, <<1>>}")] {
+        check_all_modes(dir.path(), name, &module(name, set), cfg, |at, code, v| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
+        });
+    }
+    let name = "SortFnModelThenTuple";
+    check_all_modes(
+        dir.path(),
+        name,
+        &module(name, "{f, m, <<1>>}"),
+        cfg,
+        |at, code, v| {
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            let msg = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(msg.contains("conditionally normalized"), "{at}: {v}");
+        },
+    );
+}

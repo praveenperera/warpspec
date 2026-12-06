@@ -1541,10 +1541,12 @@ impl<'a> Gen<'a> {
     ) -> Cx {
         b0.label.push(format!("{v}'=<{} members>", members.len()));
         let rep = self.members_set_rep(&v, env, rhs, &members);
+        let nested = self.members_nested_reps(&v, &members);
         b0.init_members = Some(crate::stage::InitMembers {
             var: v,
             members: Rc::new(members),
             rep,
+            nested,
         });
         b0
     }

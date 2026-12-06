@@ -23,7 +23,10 @@ mod cycle;
 pub mod dynv;
 mod map;
 mod member;
+mod nested;
 use member::{Members, Search};
+pub(crate) use nested::NestedReps;
+use nested::join_nested;
 mod rec;
 mod words;
 use map::holds_map;
@@ -706,6 +709,18 @@ pub struct InitMembers {
     /// How TLC holds the sets among the members once the variable stores them, joined over
     /// every member (`Gen::members_set_rep`)
     pub(crate) rep: VarSetRep,
+    /// How TLC holds the sets inside the members, joined over every member
+    /// (`Gen::members_nested_reps`)
+    pub(crate) nested: NestedReps,
+}
+
+/// How the live branches of Init or Next store each variable (`Gen::branch_set_reps`)
+#[derive(Default)]
+pub(crate) struct BranchSetReps {
+    /// How each variable's own set is held
+    top: HashMap<String, VarSetRep>,
+    /// How the sets inside each variable's records, tuples and functions are held
+    nested: HashMap<String, NestedReps>,
 }
 
 /// The overflow site a failed check of kind `k` leaves in `t[0]`: its entry in the site
@@ -1171,13 +1186,40 @@ fn merge_branch_origins(a: Vec<(CacheId, bool)>, b: Vec<(CacheId, bool)>) -> Vec
     out
 }
 
+/// Records in `out` the cached function bindings TLC's sort of a set literal normalizes, its
+/// elements in written order. `ValueVec.sort` inserts each element after the first by
+/// comparing it, as the receiver, with members already placed, which normalizes a function
+/// it holds directly; the first element is only ever the argument, which a function, record
+/// or tuple receiver normalizes (`toFcnRcd`), an untyped model value leaves lazy, and any
+/// other receiver stops TLC comparing. A binding held deeper, or whose normalization the
+/// order of the comparisons decides, may or may not be normalized
+fn literal_sort_norms(elems: &[(Option<&CV>, &OriginTree)], out: &mut MemberOrigins) {
+    let untyped = |c: Option<&CV>| matches!(c, Some(CV::Model(m)) if model_type(m).is_none());
+    for (i, (_, eo)) in elems.iter().enumerate() {
+        merge_origins(&mut out.maybe, eo.nested_conditional());
+        if i > 0 {
+            merge_origins(&mut out.sorted, eo.direct.clone());
+            continue;
+        }
+        let Some((second, _)) = elems.get(1) else {
+            continue;
+        };
+        if second.is_some() && !untyped(*second) {
+            merge_origins(&mut out.sorted, eo.direct.clone());
+        } else if !elems[1..].iter().all(|(c, _)| untyped(*c)) {
+            merge_origins(&mut out.maybe, conditional_origins(&eo.direct));
+        }
+    }
+}
+
 /// Cached function bindings TLC reaches while ranging over a set whose value reached them
 /// (`Gen::member_fn_origins`): what sorting the set normalizes, and what each member holds
 #[derive(Default)]
 pub(crate) struct MemberOrigins {
     /// Normalized when TLC sorts a set of two or more members (`SetEnumValue.normalize`)
-    /// before ranging over it: each cached function that is itself a member, which every
-    /// comparison of it converts (`toFcnRcd`)
+    /// before ranging over it: each cached function that is itself a member a comparison
+    /// converts (`toFcnRcd`), as the receiver or as a function-like receiver's argument
+    /// (`literal_sort_norms`)
     pub(crate) sorted: FnOrigins,
     /// Normalized by the sort only if comparing two members reaches them, as one nested in
     /// a member may be: each marked conditional
@@ -1741,6 +1783,10 @@ pub struct Gen<'a> {
     /// How TLC holds the set each state variable holds, joined over the values the staged
     /// Init and Next store in it (`Gen::settle_var_set_reps`)
     pub var_set_reps: RefCell<HashMap<String, VarSetRep>>,
+    /// How TLC holds the sets inside each state variable's records, tuples and functions,
+    /// joined over the values the staged Init and Next store in it
+    /// (`Gen::settle_var_set_reps`)
+    pub(crate) var_nested_reps: RefCell<HashMap<String, NestedReps>>,
     /// Lazy-constructor domain metadata for pure constant entries cached in `self.memo`
     pub memo_lazy: RefCell<HashMap<String, LazyDom>>,
     /// Cached function origins for pure constant entries cached in `self.memo`
@@ -7191,31 +7237,11 @@ impl<'a> Gen<'a> {
                         }
                         return Ok(norm(V::Elems(a_elems)));
                     }
-                    // check each member of b against a for TLC comparison errors
-                    match &b {
-                        V::Set(u, ws) => {
-                            for (i, e) in u.list.iter().enumerate() {
-                                let (code, may) = &ws[i / 64];
-                                if may >> (i % 64) & 1 == 0 {
-                                    continue;
-                                }
-                                let held = self.bit(cx, code, (i % 64) as u32);
-                                self.test_reached(cx, &held, |cx| {
-                                    self.mem(cx, &V::C(e.clone()), &a)
-                                })?;
-                            }
-                        }
-                        V::Elems(ys) => {
-                            for e in ys {
-                                self.mem(cx, e, &a)?;
-                            }
-                        }
-                        V::C(CV::Set(ys)) => {
-                            for e in ys {
-                                self.mem(cx, &V::C(e.clone()), &a)?;
-                            }
-                        }
-                        _ => {}
+                    // check each member b may hold against a for TLC comparison errors,
+                    // whatever encodes b: a stored interval is tagged, and an unchecked
+                    // encoding would pass members TLC stops comparing
+                    for (e, held) in self.domain_vals_of(cx, &b, false)? {
+                        self.test_reached(cx, &held, |cx| self.mem(cx, &e, &a))?;
                     }
                 }
             }
@@ -10268,6 +10294,7 @@ impl<'a> Gen<'a> {
             .clone();
         let x = self.read_lay(cx, src, &lay)?;
         let x = self.tag_state_set(v, x);
+        let x = self.tag_nested_sets(v, x)?;
         cx.cache.insert(key, x.clone());
         cx.read_of = Some(v.to_string());
         Ok(x)
@@ -11622,40 +11649,43 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// How the live branches `brs` of Init or Next store each variable's set, joined
-    /// over the values they assign, leaving out those a branch keeps as they are
-    pub(crate) fn branch_set_reps(&self, brs: &[Cx]) -> HashMap<String, VarSetRep> {
-        let mut out: HashMap<String, VarSetRep> = HashMap::new();
+    /// How the live branches `brs` of Init or Next store each variable's set and the sets
+    /// inside it, joined over the values they assign, leaving out those a branch keeps as
+    /// they are
+    pub(crate) fn branch_set_reps(&self, brs: &[Cx]) -> BranchSetReps {
+        let mut out = BranchSetReps::default();
+        let mut top = |n: &str, r: VarSetRep| {
+            let r = match out.top.remove(n) {
+                Some(o) => o.join(r),
+                None => r,
+            };
+            out.top.insert(n.to_string(), r);
+        };
+        let mut nested = HashMap::new();
         for b in brs.iter().filter(|b| !b.dead) {
             for (n, v) in &b.assigns {
                 if b.keeps.contains(n) {
                     continue;
                 }
-                let r = self.stored_set_rep(n, v);
-                let r = match out.remove(n) {
-                    Some(o) => o.join(r),
-                    None => r,
-                };
-                out.insert(n.clone(), r);
+                top(n, self.stored_set_rep(n, v));
+                join_nested(&mut nested, n, self.nested_set_reps(n, v));
             }
             if let Some(im) = &b.init_members {
-                let r = match out.remove(&im.var) {
-                    Some(o) => o.join(im.rep.clone()),
-                    None => im.rep.clone(),
-                };
-                out.insert(im.var.clone(), r);
+                top(&im.var, im.rep.clone());
+                join_nested(&mut nested, &im.var, im.nested.clone());
             }
         }
+        out.nested = nested;
         out
     }
 
-    /// Settles how each state variable's set is held, joining `reps` into what was assumed
-    /// while staging: true where a read of some variable now stages differently, so the
-    /// actions that read it must be staged again
-    pub(crate) fn settle_var_set_reps(&self, reps: HashMap<String, VarSetRep>) -> bool {
-        let mut map = self.var_set_reps.borrow_mut();
+    /// Settles how each state variable's set, and each set inside it, is held, joining
+    /// `reps` into what was assumed while staging: true where a read of some variable now
+    /// stages differently, so the actions that read it must be staged again
+    pub(crate) fn settle_var_set_reps(&self, reps: BranchSetReps) -> bool {
         let mut changed = false;
-        for (v, r) in reps {
+        let mut map = self.var_set_reps.borrow_mut();
+        for (v, r) in reps.top {
             let was = map.get(&v).cloned();
             // a variable not settled yet reads as a listed set
             changed |= !r.reads_as(was.as_ref().unwrap_or(&VarSetRep::Enum))
@@ -11668,7 +11698,27 @@ impl<'a> Gen<'a> {
             };
             map.insert(v, now);
         }
+        let mut map = self.var_nested_reps.borrow_mut();
+        for (v, r) in reps.nested {
+            // a variable not settled yet reads its sets as listed
+            let was = map.remove(&v).unwrap_or_default();
+            let now = was.clone().join(r);
+            changed |= !now.reads_as(&was);
+            map.insert(v, now);
+        }
         changed
+    }
+
+    /// How many places the settling of the state variables' set reps follows, each of
+    /// which moves up a lattice of height three at most
+    pub(crate) fn set_rep_places(&self) -> usize {
+        self.vars.len()
+            + self
+                .var_nested_reps
+                .borrow()
+                .values()
+                .map(NestedReps::places)
+                .sum::<usize>()
     }
 
     /// The type the state layout stores variable `v` as, when it is stored in leaves of its
@@ -14809,10 +14859,12 @@ impl<'a> Gen<'a> {
             && s_orig.elems.iter().all(|(k, _)| k.is_some())
         {
             let mut out = MemberOrigins::default();
-            for (_, eo) in &s_orig.elems {
-                merge_origins(&mut out.sorted, eo.direct.clone());
-                merge_origins(&mut out.maybe, eo.nested_conditional());
-            }
+            let written: Vec<(Option<&CV>, &OriginTree)> = s_orig
+                .elems
+                .iter()
+                .map(|(c, eo)| (c.as_ref(), eo))
+                .collect();
+            literal_sort_norms(&written, &mut out);
             for m in members {
                 let Some(m) = m else {
                     return unsure();
@@ -14853,10 +14905,9 @@ impl<'a> Gen<'a> {
             elems.push((c, origins));
         }
         let mut out = MemberOrigins::default();
-        for (_, origins) in &elems {
-            merge_origins(&mut out.sorted, origins.direct.clone());
-            merge_origins(&mut out.maybe, origins.nested_conditional());
-        }
+        let written: Vec<(Option<&CV>, &OriginTree)> =
+            elems.iter().map(|(c, eo)| (Some(c), eo)).collect();
+        literal_sort_norms(&written, &mut out);
         for m in members {
             let Some(m) = m else {
                 return unsure();

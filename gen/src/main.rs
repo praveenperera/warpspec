@@ -2703,6 +2703,7 @@ fn new_gen<'a>(
         quiet_sets: Default::default(),
         var_doms: Default::default(),
         var_set_reps: Default::default(),
+        var_nested_reps: Default::default(),
         memo_lazy: Default::default(),
         memo_origins: Default::default(),
         global_fn_norms: Default::default(),
@@ -3598,8 +3599,9 @@ fn compile_staged(
         }
         reps_moved = true;
         restaged += 1;
-        // each restage moves some variable up a lattice of height three
-        if restaged > 3 * g.vars.len() {
+        // each restage moves some variable, or some place inside one, up a lattice of
+        // height three
+        if restaged > 3 * g.set_rep_places() {
             bail!("the representations of the sets the state variables store did not settle");
         }
         g.rt.restore(&rt_snap);

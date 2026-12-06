@@ -466,3 +466,146 @@ fn unknown_stored_set_forms_refuse_and_function_stored_intervals_keep_rep() {
         |at, code, v| holds(at, code, v, (2, 2, 2)),
     );
 }
+
+/// TLC 2026.11.28: `{TRUE} \cup s` with `s = 1..2` stored compares each integer of the
+/// interval with `TRUE` and stops: exit 76 at `v = 1` in the invariant, after the states
+/// `v = 0` and `v = 1` with `s = 1..2`, and exit 75 on the initial state where Next takes
+/// the union. The union once checked the members of a listed right operand alone and
+/// passed a stored interval, which a read tags, unchecked (exit 0)
+#[test]
+fn a_stored_interval_on_the_right_of_a_union_is_compared() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        (
+            "StoredIntervalUnion",
+            r"Init == v = 0 /\ f = 1..2
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE Cardinality({TRUE} \cup f) = 3",
+        ),
+        (
+            "StoredIntervalUnionLeft",
+            r"Init == v = 0 /\ f = 1..2
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE Cardinality(f \cup {TRUE}) = 3",
+        ),
+        (
+            "StoredIntervalUnionDynamic",
+            r"Init == v = 0 /\ f = 1..2
+Next == v = 0 /\ v' = 1 /\ f' = 1..(v + 2)
+Inv == IF v = 0 THEN TRUE ELSE Cardinality({TRUE} \cup f) = 3",
+        ),
+    ];
+    for (name, body) in cases {
+        check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("a trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(trace[0]["tla"]["f"], "{1, 2}", "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["f"], "{1, 2}", "{at}: {v}");
+        });
+    }
+    let name = "StoredIntervalUnionNext";
+    let body = r"Init == v = 0 /\ f = 1..2
+Next == v = 0 /\ v' = Cardinality({TRUE} \cup f) /\ UNCHANGED f
+Inv == TRUE";
+    check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+        assert_eq!(code, Some(75), "{at}: {v}");
+        assert_eq!(v["result"], "error", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 1, "{at}: {v}");
+        assert_eq!(trace[0]["tla"]["v"], "0", "{at}: {v}");
+        assert_eq!(trace[0]["tla"]["f"], "{1, 2}", "{at}: {v}");
+    });
+}
+
+/// TLC 2026.11.28 keeps `SUBSET {1}` a `SubsetValue` wherever a state stores it, so testing
+/// the untyped model value `m` against it in a record field, a tuple slot or a function's
+/// image stops: exit 76 at `v = 1`. The same test against a listed image, or a set-valued
+/// test against the `SubsetValue`, passes (2 distinct, 2 generated, depth 2). A state read
+/// once tagged only the variable's own set and passed the nested cases (exit 0). Where the
+/// image is chosen at a runtime key warpspec cannot tell TLC's error from its encoding's
+/// and stops as an overflow
+#[test]
+fn sets_inside_stored_values_keep_their_form() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let errs = [
+        (
+            "NestedSubsetRecord",
+            r"Init == v = 0 /\ f = [a |-> SUBSET {1}]
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f.a",
+        ),
+        (
+            "NestedSubsetTuple",
+            r"Init == v = 0 /\ f = <<SUBSET {1}>>
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f[1]",
+        ),
+        (
+            "NestedSubsetImage",
+            r"Init == v = 0 /\ f = [i \in 1..2 |-> SUBSET {i}]
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f[1]",
+        ),
+        (
+            "NestedSubsetMixedImage",
+            r"Init == v = 0 /\ f = [i \in {1, 2} |-> IF i = 1 THEN SUBSET {1} ELSE {{}}]
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f[1]",
+        ),
+        (
+            "NestedSubsetExcept",
+            r"Init == v = 0 /\ f = [a |-> SUBSET {1}, b |-> {1}]
+Next == v = 0 /\ v' = 1 /\ f' = [f EXCEPT !.b = {2}]
+Inv == IF v = 0 THEN TRUE ELSE m \notin f.a",
+        ),
+    ];
+    for (name, body) in errs {
+        check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("a trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+        });
+    }
+    let passes = [
+        (
+            "NestedListedImage",
+            r"Init == v = 0 /\ f = [i \in {1, 2} |-> IF i = 1 THEN SUBSET {1} ELSE {{}}]
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f[2]",
+        ),
+        (
+            "NestedSubsetSetQuery",
+            r"Init == v = 0 /\ f = [a |-> SUBSET {1}]
+Next == v = 0 /\ v' = 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE {1} \in f.a /\ {} \in f.a",
+        ),
+    ];
+    for (name, body) in passes {
+        check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+            holds(at, code, v, (2, 2, 2));
+        });
+    }
+    let name = "NestedSubsetRuntimeKey";
+    let body = r"Init == v = 0 /\ f = [i \in 1..2 |-> SUBSET {i}]
+Next == v < 2 /\ v' = v + 1 /\ UNCHANGED f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f[v]";
+    check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+        assert_eq!(code, Some(76), "{at}: {v}");
+        assert_eq!(v["result"], "error", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 2, "{at}: {v}");
+        assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+    });
+}

@@ -411,10 +411,12 @@ impl<'a> Gen<'a> {
             ("Print", [o, x]) => Some((|| {
                 let o = self.ev(cx, env, o)?;
                 let o_orig = std::mem::take(&mut cx.fn_origins);
-                self.record_print_norm(cx, &o, &o_orig)?;
                 let x = self.ev(cx, env, x)?;
                 let x_orig = std::mem::take(&mut cx.fn_origins);
                 let x_lazy = cx.lazy_dom.take();
+                // TLC evaluates both arguments before `Print` formats the first, so the
+                // second sees a function the first holds as it was
+                self.record_print_norm(cx, &o, &o_orig)?;
                 self.print(cx, "Print", &[o, x.clone()])?;
                 cx.fn_origins = x_orig;
                 cx.lazy_dom = x_lazy;
