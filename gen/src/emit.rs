@@ -303,10 +303,28 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     // the checks in order, so the first that fails names the fault and leaves its site; the
     // hot path tells an error TLC raises apart only by its site, 0, so a run of them is one
     // branch, and each encoding check is one of its own
-    let stop = |o: &mut String, xs: &[(String, Kind)]| {
+    // an error the CONSTRAINT or ACTION_CONSTRAINT raises comes on a successor TLC generated,
+    // which the trace shows where `pruned_var` decodes it with no cursor
+    let shown = (sl.pruned.is_some() || sl.raised.is_some()) && sl.cx.family.is_empty();
+    let generated = if shown {
+        " | FAULT_GENERATED | FAULT_SHOWN"
+    } else {
+        " | FAULT_GENERATED"
+    };
+    let stop = |o: &mut String, xs: &[(String, Kind)], after: bool| {
         if fault {
             for (c, k) in xs {
-                writeln!(o, "{ind}    if !{c} {{ break 'b {}; }}", fault_code(*k)).unwrap();
+                let flags = if after && k.stopping().raises() {
+                    generated
+                } else {
+                    ""
+                };
+                writeln!(
+                    o,
+                    "{ind}    if !{c} {{ break 'b {}{flags}; }}",
+                    fault_code(*k)
+                )
+                .unwrap();
             }
             return;
         }
@@ -339,20 +357,20 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             writeln!(o, "{ind}    if !({}) {{ break 'b {r}; }}", conj(xs)).unwrap();
         }
     };
-    stop(&mut o, &stops_next);
+    stop(&mut o, &stops_next, false);
     prune(&mut o, &cons);
     if let Some(c) = &sl.constraint {
         // an error evaluating the CONSTRAINT, which TLC raises too: the first check that fails
         // names it
-        stop(&mut o, &c.checks);
+        stop(&mut o, &c.checks, true);
         if c.holds != "true" {
             prune(&mut o, &[format!("({})", c.holds)]);
         }
     }
-    stop(&mut o, &stops_action);
+    stop(&mut o, &stops_action, true);
     prune(&mut o, &action_cons);
     if fault {
-        stop(&mut o, &ovf);
+        stop(&mut o, &ovf, false);
         // the CONSTRAINT's runtime checks and the VIEW read the packed successor, which an
         // encoding check that passed lets them
         let rt_constraint = m.rt.as_ref().is_some_and(|r| r.constraint.is_some());
@@ -367,7 +385,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             }
             writeln!(
                 o,
-                "{ind}    let cf: u32 = constraint_fault(t);\n{ind}    if cf != 0 {{ break 'b cf; }}"
+                "{ind}    let cf: u32 = constraint_fault(t);\n{ind}    if cf != 0 {{ break 'b if cf == FAULT_OVERFLOW {{ cf }} else {{ cf{generated} }}; }}"
             )
             .unwrap();
         }
@@ -380,7 +398,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         }
         return o;
     }
-    stop(&mut o, &ovf);
+    stop(&mut o, &ovf, false);
     for (w, off, width, raw) in &sl.writes {
         let mask = crate::stage::mask(*width) << off;
         writeln!(
@@ -876,6 +894,12 @@ const FORK_SITE: u64 = u64::MAX - 2;
 pub const FAULT_OVERFLOW: u32 = 1;
 pub const FAULT_EVAL: u32 = 2;
 pub const FAULT_ASSERT: u32 = 3;
+/// Flags on a `fault` code: the check failed on a successor TLC generated, a CONSTRAINT's or
+/// ACTION_CONSTRAINT's error, and the trace module's `pruned_var` decodes it with no cursor
+#[allow(dead_code)]
+pub const FAULT_GENERATED: u32 = 4;
+#[allow(dead_code)]
+pub const FAULT_SHOWN: u32 = 8;
 
 "#,
     );
@@ -945,6 +969,10 @@ pub const FAULT_ASSERT: u32 = 3;
             InitClass::Pruned => 2,
         };
         writeln!(o, "/// Which list holds the first initial state whose PROPERTY conjunct fails, where that comes\n/// before every invariant failure among them: 1 `INIT`, 2 `INIT_PRUNED`\npub const INIT_PROPERTY_FIRST: u32 = {n};").unwrap();
+    }
+    // left out where no slot has one, so an unchanged model hashes as it did before
+    if m.slots.iter().any(|s| s.raised.is_some()) {
+        writeln!(o, "/// Set where `trace::pruned_var` decodes a successor a CONSTRAINT or ACTION_CONSTRAINT raised an\n/// error on, which a slot with no pruned checks marks with FAULT_SHOWN\npub const RAISED_SHOWN: u32 = 1;").unwrap();
     }
     writeln!(o, "/// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one\n/// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`\npub const INIT_PRUNED: &[u32] = &[{}];\n", init_pruned.join(", ")).unwrap();
     // the test gpu::oxide_pruned_checks makes: a `pruned_<k>` function or a pruned initial state
@@ -2450,14 +2478,15 @@ fn trace_module(m: &Model, families: bool) -> String {
     // a pruned successor decodes from the values its slot staged, which need not fit the layout
     let mut pruned_arms = String::new();
     for (k, sl) in m.slots.iter().enumerate() {
-        let Some(p) = &sl.pruned else {
-            continue;
+        let (shown, shown_stmts) = match (&sl.pruned, &sl.raised) {
+            (Some(p), _) => (&p.shown, &p.shown_stmts),
+            (None, Some(r)) => (&r.vars, &r.stmts),
+            (None, None) => continue,
         };
         let mut vars = Vec::new();
         for (n, _) in &m.layout.vars {
             let mut calls = String::new();
-            let x = p
-                .shown
+            let x = shown
                 .get(n)
                 .expect("a built successor assigns every variable");
             // a value the trace cannot print visits nothing, which the host reports as such
@@ -2468,7 +2497,7 @@ fn trace_module(m: &Model, families: bool) -> String {
         }
         let roots: Vec<&str> = vars.iter().map(|c| c.as_str()).collect();
         writeln!(pruned_arms, "            {k} => {{").unwrap();
-        for st in needed(&p.shown_stmts, &roots) {
+        for st in needed(shown_stmts, &roots) {
             writeln!(pruned_arms, "                {st}").unwrap();
         }
         writeln!(pruned_arms, "                match i {{").unwrap();

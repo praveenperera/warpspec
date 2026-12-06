@@ -36,6 +36,10 @@ pub enum Failure {
     },
 }
 
+/// The bits of a model's `fault` code that name its kind; the bits above flag where it was
+/// raised (`FAULT_GENERATED`, `FAULT_SHOWN`)
+pub const FAULT_KIND: u32 = 3;
+
 /// The model's `FAULT_EVAL`: a check of an error TLC raises failed
 pub const FAULT_EVAL: u32 = 2;
 

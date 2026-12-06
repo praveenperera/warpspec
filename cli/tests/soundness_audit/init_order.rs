@@ -374,8 +374,9 @@ fn an_initial_property_error_does_not_hide_an_earlier_false_one() {
 
 /// On one initial state `x = 0`, `P` is false and `Q` raises Assert. TLC checks PROPERTIES in
 /// cfg order per state, so `PROPERTIES P Q` reports `P` (exit 13) while `PROPERTIES Q P`
-/// reports `Q`'s error (exit 75); a temporal atom that errs on `x = 0` also must not hide an
-/// initial-state predicate `P` that is false on `x = 0`
+/// reports `Q`'s error (exit 75). TLC evaluates a state's temporal atoms as it adds it, before
+/// any initial predicate, so `PROPERTIES T P`, whose atom errs on `x = 0` where `P` is false,
+/// stops on the atom's error (TLC 2.19 exits 255)
 #[test]
 fn initial_properties_respect_cfg_order_on_one_state() {
     let tla = "---- MODULE InitPropOrder ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x \\in 0..1\nNext == UNCHANGED x\nP == x # 0\nQ == IF x = 0 THEN Assert(FALSE, \"later property\") ELSE TRUE\n====\n";
@@ -401,9 +402,9 @@ fn initial_properties_respect_cfg_order_on_one_state() {
 
             let at = format!("TP {b} {mode:?}");
             let (code, v) = check("InitPropAfterTemporal", temp_tla, temp_cfg, b, mode);
-            assert_eq!(code, Some(13), "{at}: {v}");
-            assert_eq!(v["violation"]["kind"], "initial", "{at}: {v}");
-            assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
+            assert_eq!(code, Some(255), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "liveness_atom_evaluation", "{at}: {v}");
         }
     }
 }

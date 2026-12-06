@@ -396,7 +396,7 @@ fn action_property_holds_on_every_step_into_a_matched_state() {
 }
 
 #[test]
-fn an_error_in_a_temporal_property_stops_the_run_after_initial_properties() {
+fn an_error_in_a_temporal_property_stops_the_run_before_initial_properties() {
     let dir = tempfile::tempdir().expect("temp dir");
     // Small holds on Init's states, and Eventually's temporal atom then fails to evaluate
     let either = log(dir.path(), "either.jsonl", &[r#"{}"#, r#"{"x": 2}"#]);
@@ -419,17 +419,23 @@ fn an_error_in_a_temporal_property_stops_the_run_after_initial_properties() {
             serde_json::json!(["Eventually"]),
             "{backend}: {v}"
         );
-        // MustBeOne is evaluated before Eventually's temporal atom and fails on x = 0
+        // TLC evaluates Eventually's temporal atom as it adds x = 0, before MustBeOne, which is
+        // false there: TLC 2.19 reports the atom's error first and exits 255
         let zero = log(dir.path(), "zero.jsonl", &[r#"{"x": 0}"#]);
         let (code, v) = conform_json(INIT_ERROR, &zero, &["--cpu-backend", backend]);
         assert_eq!(code, Some(22), "{backend}: {v}");
         assert_eq!(
-            v["violation"]["kind"], "initial-state property",
+            v["violation"]["kind"], "property evaluation error",
             "{backend}: {v}"
         );
-        assert_eq!(v["violation"]["name"], "MustBeOne", "{backend}: {v}");
+        assert!(
+            v["violation"]["name"]
+                .as_str()
+                .is_some_and(|n| n.contains("temporal property")),
+            "{backend}: {v}"
+        );
         assert_eq!(v["violation"]["line"], 1, "{backend}: {v}");
-        // on x = 1, MustBeOne holds, so Eventually's temporal atom error stops the run
+        // on x = 1, MustBeOne holds, and Eventually's temporal atom error stops the run
         let one = log(dir.path(), "one.jsonl", &[r#"{"x": 1}"#]);
         let (code, v) = conform_json(INIT_ERROR, &one, &["--cpu-backend", backend]);
         assert_eq!(code, Some(22), "{backend}: {v}");
@@ -520,6 +526,38 @@ fn an_error_in_a_temporal_property_stops_the_run_after_initial_properties() {
             "QP {backend}: {v}"
         );
         assert_eq!(v["violation"]["name"], "Q", "QP {backend}: {v}");
+    }
+
+    // TLC checks an initial state's invariants before its initial predicates: on x = 0, Inv
+    // and Q both fail, and TLC 2.19 reports Inv (exit 12)
+    let inv_cfg = dir.path().join("InvQ.cfg");
+    std::fs::write(
+        &inv_cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Q\n",
+    )
+    .expect("write cfg");
+    let inv_tla = dir.path().join("ConformInitInv.tla");
+    std::fs::write(
+        &inv_tla,
+        "---- MODULE ConformInitInv ----\n\
+         EXTENDS Naturals\n\
+         VARIABLE x\n\
+         Init == x \\in 0..1\n\
+         Next == UNCHANGED x\n\
+         Inv == x # 0\n\
+         Q == x # 0\n\
+         ====\n",
+    )
+    .expect("write tla");
+    let inv_q = [
+        inv_tla.to_str().expect("UTF-8 tla path"),
+        inv_cfg.to_str().expect("UTF-8 cfg path"),
+    ];
+    for backend in ["jit", "rustc"] {
+        let (code, v) = conform_json(inv_q, &zero, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "InvQ {backend}: {v}");
+        assert_eq!(v["violation"]["kind"], "invariant", "InvQ {backend}: {v}");
+        assert_eq!(v["violation"]["name"], "Inv", "InvQ {backend}: {v}");
     }
 }
 

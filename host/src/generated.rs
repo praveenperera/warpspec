@@ -140,11 +140,56 @@ pub enum Fault {
     Assert,
 }
 
+/// The bits of a model's `fault` code that name the [`Fault`]
+pub const FAULT_KIND: u32 = 3;
+/// The flag a model's `fault` code carries where the check failed after TLC generated the
+/// successor, a CONSTRAINT's or ACTION_CONSTRAINT's error, which TLC counts and shows
+pub const FAULT_GENERATED: u32 = 4;
+/// The flag beside [`FAULT_GENERATED`] where the model's `pruned_var` decodes that successor
+/// with no cursor, so a trace shows it
+pub const FAULT_SHOWN: u32 = 8;
+
+/// Where in TLC's steps a slot's failed check stopped it
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FaultAt {
+    /// Building the successor, which TLC never generated
+    #[default]
+    Build,
+    /// Checking a CONSTRAINT or ACTION_CONSTRAINT on a successor TLC generated, counts and
+    /// shows in the trace; `shown` where the model decodes it
+    Generated { shown: bool },
+}
+
+impl FaultAt {
+    /// Where a model's `fault` code `code` says the check failed
+    pub fn of(code: u32) -> Self {
+        match code & FAULT_GENERATED {
+            0 => Self::Build,
+            _ => Self::Generated { shown: code & FAULT_SHOWN != 0 },
+        }
+    }
+
+    /// The flags of a `fault` code that say it
+    pub fn flags(self) -> u32 {
+        match self {
+            Self::Build => 0,
+            Self::Generated { shown: false } => FAULT_GENERATED,
+            Self::Generated { shown: true } => FAULT_GENERATED | FAULT_SHOWN,
+        }
+    }
+
+    /// The successors TLC generated with the failing one, which an ordered count that took
+    /// one off for the failure gives back
+    pub fn generated(self) -> u64 {
+        u64::from(matches!(self, Self::Generated { .. }))
+    }
+}
+
 impl Fault {
-    /// The model's `FAULT_*` code: 1 an overflow, 2 an evaluation error, 3 a false Assert;
-    /// `None` for 0, no fault, or a code no model writes
+    /// The model's `FAULT_*` code: 1 an overflow, 2 an evaluation error, 3 a false Assert,
+    /// past the [`FaultAt`] flags; `None` for 0, no fault, or a code no model writes
     pub fn from_code(code: u32) -> Option<Self> {
-        match code {
+        match code & FAULT_KIND {
             1 => Some(Self::Overflow),
             2 => Some(Self::Eval),
             3 => Some(Self::Assert),
@@ -178,6 +223,7 @@ impl Fault {
 pub struct Failed {
     pub fault: Fault,
     pub site: Option<u64>,
+    pub at: FaultAt,
 }
 
 impl Failed {
@@ -207,7 +253,7 @@ pub enum OverflowAction {
     /// The first slot, in the order `successors` tries them, whose action overflowed, what
     /// stopped it, and the overflow site its failed check left when the model names one: 0 for
     /// an error TLC raises too, else an entry of the generator's `site:` table, from 1
-    Slot { slot: u32, fault: Fault, site: Option<u64> },
+    Slot { slot: u32, fault: Fault, site: Option<u64>, at: FaultAt },
     /// An action overflowed, but the model does not say which: a model library's overflow
     /// event names no slot
     #[cfg_attr(not(feature = "dynamic"), allow(dead_code, reason = "only the dynamic feature loads model libraries"))]
@@ -218,7 +264,7 @@ impl OverflowAction {
     /// How the named slot failed, or None when the model does not name it
     pub fn failed(self) -> Option<Failed> {
         match self {
-            Self::Slot { fault, site, .. } => Some(Failed { fault, site }),
+            Self::Slot { fault, site, at, .. } => Some(Failed { fault, site, at }),
             Self::Unnamed => None,
         }
     }
@@ -369,6 +415,17 @@ pub(crate) fn fails_action<P: Spec>(s: &P::St, t: &P::St, bits: &mut [u64]) -> b
     bits.fill(0);
     let e = P::live_step(s, t, true, bits);
     P::meta().live.action.iter().any(|&(_, a)| e == a + 1 || bits[a as usize / 64] >> (a % 64) & 1 == 0)
+}
+
+/// Whether TLC meets a step that fails a PROPERTY's `[][A]_v` conjunct before the failure the
+/// error bits `err` of the level a search stops in name: false when `err` names none of the
+/// spec's failures, whose search goes on to report the step
+pub(crate) fn step_first<P: Spec>(threads: usize, err: u64) -> bool {
+    err & SPEC_ERRORS != 0
+        && exploring_again::<P, _>(threads, |threads| {
+            let weigh = trace::Weigh { dead: err & ERR_DEADLOCK != 0, steps: true };
+            matches!(trace::level_first::<P>(threads, trace::PrunedChecks::Checked, weigh), Some(trace::LevelFirst::Step))
+        })
 }
 
 /// Whether initial state `s` fails a PROPERTY's state-predicate conjunct or cannot evaluate
@@ -878,23 +935,31 @@ pub(crate) fn traced<P: Spec>(
     // the trace ends in and the totals together, with or without a trace. An overflow beside a
     // failed invariant is settled with a wider layout, which may hold the successor that left
     // the encoding; an error TLC raises fails in every layout, so the first of the two TLC
-    // meets in the level is its verdict
-    if trace_target.is_none() && !stop.initial && matches!(stop.cause, Cause::Invariant { .. } | Cause::Overflow) {
+    // meets in the level is its verdict. A deadlock ranks first in the search's fold, while TLC
+    // meets it only after the successors of the states before it, which may fail first
+    if trace_target.is_none() && !stop.initial && matches!(stop.cause, Cause::Invariant { .. } | Cause::Overflow | Cause::Deadlock) {
         let beside = stop.other & ERR_ENCODING != 0;
-        match exploring_again::<P, _>(threads, |threads| trace::level_first::<P>(threads, checks)) {
+        let dead = matches!(stop.cause, Cause::Deadlock);
+        match exploring_again::<P, _>(threads, |threads| trace::level_first::<P>(threads, checks, trace::Weigh { dead, steps: false })) {
             Some(trace::LevelFirst::Invariant { code, end, at }) => {
                 stop.cause = Cause::Invariant { code, failure: InvFailure::parse::<P>(code)? };
                 stop.other &= !ERR_ENCODING;
                 stop.at = Some(at);
                 trace_target = Some(trace::Target::InvariantAt { code, end });
             }
-            Some(trace::LevelFirst::Error { at, fault }) if beside || matches!(stop.cause, Cause::Overflow) => {
+            Some(trace::LevelFirst::Error { at, fault }) if beside || matches!(stop.cause, Cause::Overflow | Cause::Deadlock) => {
                 stop.cause = Cause::Overflow;
                 stop.other &= !ERR_ENCODING;
                 stop.at = Some(at);
                 stop.fault = Some(fault);
             }
-            Some(trace::LevelFirst::Error { .. } | trace::LevelFirst::Unsettled) | None => {}
+            Some(trace::LevelFirst::Deadlock { at }) => {
+                stop.cause = Cause::Deadlock;
+                stop.at = Some(at);
+                trace_target = Some(trace::Target::Deadlock);
+            }
+            // weighing no step, the scan meets none
+            Some(trace::LevelFirst::Error { .. } | trace::LevelFirst::Unsettled | trace::LevelFirst::Step) | None => {}
         }
     }
     let inv = match stop.cause {
@@ -904,6 +969,11 @@ pub(crate) fn traced<P: Spec>(
     if !t.no_trace {
         let target = trace_target.unwrap_or_else(|| stop.cause.target());
         let found = exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(target, checks, threads, t.trace_limit));
+        // a CONSTRAINT's error comes on a successor TLC generated, which its trace shows
+        let found = match target {
+            trace::Target::Overflow => found.and_then(|p| exploring_again::<P, _>(threads, |_| trace::ends_raised::<P>(p, checks))),
+            _ => found,
+        };
         match found {
             Ok(p) => {
                 match trace::render::<P>(&p, inv, checks) {
@@ -1225,18 +1295,19 @@ macro_rules! models {
                 }
 
                 fn overflow_action(s: &Self::St, checks: $crate::trace::PrunedChecks) -> Option<$crate::generated::OverflowAction> {
-                    let mut first: Option<(u32, $crate::generated::Fault, Option<u64>)> = None;
+                    let mut first: Option<(u32, $crate::generated::Fault, Option<u64>, $crate::generated::FaultAt)> = None;
                     // a sequence a pruned successor's capacity cut short leaves the encoding
                     // too where the run checked pruned states, as the search counts it, and
                     // the build Next makes first is the one the search met
                     let cuts = checks == $crate::trace::PrunedChecks::Checked;
                     $name::trace::overflows(s, cuts, |slot, fault, site| {
+                        let at = $crate::generated::FaultAt::of(fault);
                         let fault = $crate::generated::Fault::from_code(fault).unwrap_or($crate::generated::Fault::Overflow);
                         // the model's NO_SITE, for a check that names none such as the VIEW's
                         let site = (site != u64::MAX).then_some(site);
-                        first.get_or_insert((slot, fault, site));
+                        first.get_or_insert((slot, fault, site, at));
                     });
-                    first.map(|(slot, fault, site)| $crate::generated::OverflowAction::Slot { slot, fault, site })
+                    first.map(|(slot, fault, site, at)| $crate::generated::OverflowAction::Slot { slot, fault, site, at })
                 }
 
                 fn slot_of(fp: u64, cap: u64) -> u64 {
@@ -2042,6 +2113,9 @@ struct CpuSink<'a, P: Spec> {
     /// In-order single-worker settlement for the current level, so `traced` avoids a second
     /// full-graph BFS when the level's first failure is settled on the fly
     solo: Option<SoloTrack>,
+    /// Whether `solo` settled the level's first failure, where TLC stops: nothing this sink
+    /// meets after it counts. Set with each settled [`SoloFirst`], so the hot path reads one flag
+    settled: bool,
 }
 
 /// In-order single-worker level tracking, matching TLC's single-worker expansion order
@@ -2091,18 +2165,20 @@ impl<'a, P: Spec> CpuSink<'a, P> {
         // sink grows the table instead and no successor of it waits
         let grow_here = room.filter(|_| solo && writes_registers::<P>());
         let probes = if keep { AUTO_PROBES } else { MAX_PROBE };
-        Self { table, own: None, grows: 0, grow_s: 0.0, probes, keep, grow_here, no_room: None, next: Vec::new(), pending: Vec::new(), gen_all: 0, gen_in: 0, added: 0, told: 0, err: 0, inv: 0, steps: Vec::new(), solo: track }
+        Self { table, own: None, grows: 0, grow_s: 0.0, probes, keep, grow_here, no_room: None, next: Vec::new(), pending: Vec::new(), gen_all: 0, gen_in: 0, added: 0, told: 0, err: 0, inv: 0, steps: Vec::new(), solo: track, settled: false }
     }
 
     #[inline(always)]
     fn solo_stopped(&self) -> bool {
-        self.solo.as_ref().is_some_and(|s| s.valid && s.first.is_some_and(SoloFirst::is_settled))
+        debug_assert_eq!(self.settled, self.solo.as_ref().is_some_and(|s| s.settled().is_some()));
+        self.settled
     }
 
-    /// Adds `s` to the table and, when it is new, to the next level
+    /// Adds `s` to the table and, when it is new, to the next level; the caller has checked
+    /// that the level has not settled its first failure
     #[inline(always)]
     fn admit(&mut self, s: &P::St) {
-        if halted::<P>() || self.solo_stopped() {
+        if halted::<P>() {
             return;
         }
         let fp = P::fingerprint(s);
@@ -2131,6 +2207,7 @@ impl<'a, P: Spec> CpuSink<'a, P> {
                                     queue: (t.width - t.state_idx - 1) + found - 1,
                                 },
                             });
+                            self.settled = true;
                         }
                     }
 
@@ -2259,6 +2336,7 @@ impl<P: Spec> GenSink<P::St> for CpuSink<'_, P> {
                             queue: (t.width - t.state_idx - 1) + found,
                         },
                     });
+                    self.settled = true;
                 }
                 PrunedFail::Truncated => {
                     t.first = Some(SoloFirst::Unsettled);
@@ -2354,9 +2432,11 @@ fn expand_from<'t, P: Spec, V: AsRef<[P::St]> + Sync>(
                         let fault = P::overflow_action(s, trace::PrunedChecks::Checked).and_then(|a| a.failed());
                         crate::rt::mute(was);
                         t.first = match fault {
-                            Some(fault) if fault.fault != Fault::Overflow => Some(SoloFirst::Error { at, fault }),
+                            // a CONSTRAINT's error comes once TLC generated the successor
+                            Some(fault) if fault.fault != Fault::Overflow => Some(SoloFirst::Error { at: StopCounts { generated: at.generated + fault.at.generated(), ..at }, fault }),
                             _ => Some(SoloFirst::Unsettled),
                         };
+                        sink.settled = t.settled().is_some();
                     }
                     t.state_idx += 1;
                     if t.settled().is_some() {
@@ -2753,6 +2833,10 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         }
     };
     let mut paused = false;
+    // whether the frontier holds its states in the order TLC's one worker finds them: Init's
+    // states go in in Init's order, and each level one worker expanded with every successor
+    // admitted as it came keeps it, while a checkpoint's frontier comes in an unknown order
+    let mut in_order = seed;
     // whether a step a level generated failed a PROPERTY's [][A]_v conjunct, with Props::Checked
     let failed = AtomicBool::new(false);
     let step_words = P::meta().live.step_atoms.div_ceil(64).max(1);
@@ -2796,7 +2880,11 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             }
         }
         let mut from = 0;
-        let mut solo_valid = threads == 1 && !seed && props == Props::Off && !writes_registers::<P>();
+        // a level of one chunk runs on one worker whatever the thread count, so a deep, narrow
+        // search settles its failure in TLC's order as it meets it, with no replay
+        let level_in_order = in_order && (seed || threads == 1 || chunks.len() <= 1);
+        let mut solo_valid = level_in_order && !seed && props == Props::Off && !writes_registers::<P>();
+        let mut had_pending = false;
         let mut solo_idx = 0u64;
         let mut solo_settled: Option<SoloFirst> = None;
         loop {
@@ -2929,6 +3017,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                                     queue: (t.width - t.state_idx - 1) + found,
                                 },
                             });
+                            sink.settled = true;
                         }
                     }
                 })
@@ -2952,6 +3041,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                 no_room = no_room.or(s.no_room);
                 part.take(s);
             }
+            had_pending |= !part.pending.is_empty();
             if solo_settled.is_some() {
                 break;
             }
@@ -3022,18 +3112,18 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             };
             return Err(Report::new(stop));
         }
-        // a level's errors stop the run once all of it has run, whichever worker found them
-        check::<P>(part.err, part.inv)?;
-        // the liveness pass checks a PROPERTY after the level's invariants, deadlock and
-        // errors, as TLC does: the initial states' state predicates once the initial states
-        // hold the invariants (before init_error, as liveness.rs does), and each level's steps
-        // once its new states do
+        // TLC checks each initial state's properties right after its invariants, and each
+        // successor's [][A]_v conjuncts right after its invariants, so a failing PROPERTY may
+        // come before the level's other failures; the liveness pass, which reports it, settles
+        // their order
         if props == Props::Checked {
             let mut bits = vec![0u64; P::meta().live.state_atoms.div_ceil(64).max(1)];
             if failed.load(Ordering::Relaxed) || (seed && part.next.iter().flatten().any(|s| fails_initial::<P>(s, &mut bits))) {
                 return Err(Report::new(ToLiveness));
             }
         }
+        // a level's errors stop the run once all of it has run, whichever worker found them
+        check::<P>(part.err, part.inv)?;
         if seed {
             init_error::<P>()?;
         }
@@ -3043,6 +3133,8 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         tot.distinct += part.added;
         cur = part.next;
         seed = false;
+        // a state that waited for room went in after ones found later
+        in_order = level_in_order && !had_pending;
     }
 
     let secs = start.elapsed().as_secs_f64();

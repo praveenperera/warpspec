@@ -74,6 +74,12 @@ const FORK_SITE: u64 = u64::MAX - 2;
 pub const FAULT_OVERFLOW: u32 = 1;
 pub const FAULT_EVAL: u32 = 2;
 pub const FAULT_ASSERT: u32 = 3;
+/// Flags on a `fault` code: the check failed on a successor TLC generated, a CONSTRAINT's or
+/// ACTION_CONSTRAINT's error, and the trace module's `pruned_var` decodes it with no cursor
+#[allow(dead_code)]
+pub const FAULT_GENERATED: u32 = 4;
+#[allow(dead_code)]
+pub const FAULT_SHOWN: u32 = 8;
 
 /// Reads one state from `W` consecutive words
 ///

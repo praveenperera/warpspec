@@ -1016,9 +1016,6 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
         tot.gen_all = meta.init_generated + pair(R_GEN_ALL);
         tot.gen_in = (model.init_states() as u64) + pair(R_GEN_IN);
         tot.distinct = u64::from(c[R_STATES]);
-        if let Some(v) = stop(&c)? {
-            return Ok(Some(v));
-        }
         let unordered = |a: String, b: String| {
             Verdict::Unordered(format!(
                 "at depth {} one step {a} and another {b}",
@@ -1037,6 +1034,20 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
                 )
             }
         };
+        let stopped = stop(&c)?;
+        // TLC checks a successor's [][A]_v conjuncts right after its invariants, before the
+        // next successor, an order the GPU does not keep within a level
+        if let (Some(v), Some((a, _))) = (&stopped, failures(&c, 0)) {
+            let why = match v {
+                Verdict::Stopped(s) if s.err & ERR_INVARIANT != 0 => "fails an invariant",
+                Verdict::Stopped(s) if s.err & ERR_DEADLOCK != 0 => "deadlocks",
+                _ => "fails computing a successor",
+            };
+            return Ok(Some(unordered(step(a), why.to_string())));
+        }
+        if let Some(v) = stopped {
+            return Ok(Some(v));
+        }
         // TLC checks a [][A]_v conjunct on each transition as it generates it, before it
         // evaluates any liveness predicate on the states reached
         if let Some((a, b)) = failures(&c, 0) {

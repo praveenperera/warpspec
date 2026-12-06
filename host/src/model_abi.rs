@@ -35,7 +35,10 @@
 //! with a VIEW gives; an older model runs no temporal check under its VIEW. Version 12 appends
 //! `init_constraint_error`, the error a CONSTRAINT raises on an initial state after the states
 //! before it, and `init_property_first`, which list holds the first initial state failing a
-//! PROPERTY when that comes before every invariant failure; an older table loads with neither
+//! PROPERTY when that comes before every invariant failure; an older table loads with neither.
+//! Its `overflow_fault` code carries `FAULT_GENERATED` for a CONSTRAINT's or ACTION_CONSTRAINT's
+//! error, raised on a successor TLC generated and counts, and `FAULT_SHOWN` where the pruned
+//! table decodes that successor, which a model with no pruned checks then gives too
 //!
 //! A state is `words` 64-bit words. The drivers keep states in fixed-size arrays, so a model of
 //! `words` words runs as `DynamicSpec<W>` for the smallest width in `WIDTHS` that holds it, with
@@ -65,7 +68,7 @@ use std::sync::{Mutex, OnceLock};
 
 use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 
-use crate::generated::{Fault, GenSink, InitClass, InitStop, LiveCheck, LiveMeta, ModelCode, OverflowAction, Spec, SpecMeta};
+use crate::generated::{Fault, FaultAt, GenSink, InitClass, InitStop, LiveCheck, LiveMeta, ModelCode, OverflowAction, Spec, SpecMeta};
 use crate::trace;
 
 /// The version of the table layout this runner reads, and a model it builds declares
@@ -1608,7 +1611,7 @@ impl<const W: usize> Spec for DynamicSpec<W> {
             k => {
                 // SAFETY: the ABI's overflow_fault contract
                 let fault = l.overflow_fault.map_or(0, |f| unsafe { f(l.ctx, s.as_ptr()) });
-                Some(OverflowAction::Slot { slot: k - 1, fault: Fault::from_code(fault).unwrap_or(Fault::Overflow), site })
+                Some(OverflowAction::Slot { slot: k - 1, fault: Fault::from_code(fault).unwrap_or(Fault::Overflow), site, at: FaultAt::of(fault) })
             }
         }
     }
@@ -1876,7 +1879,7 @@ mod tests {
         unsafe extern "C" fn overflow_fault(_: *mut c_void, s: *const u64) -> u32 {
             enter();
             match P::overflow_action(&Self::state(s), crate::trace::PrunedChecks::Checked) {
-                Some(OverflowAction::Slot { fault, .. }) => fault.code(),
+                Some(OverflowAction::Slot { fault, at, .. }) => fault.code() | at.flags(),
                 Some(OverflowAction::Unnamed) | None => 0,
             }
         }

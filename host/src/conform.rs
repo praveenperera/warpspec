@@ -442,7 +442,9 @@ impl<P: Spec> Engine<'_, P> {
     }
 
     /// The first failure among the nodes from `first` on, which hold every state kept since
-    /// the frontier: each after its parent, so the earliest failure on a path is found first
+    /// the frontier: each after its parent, so the earliest failure on a path is found first.
+    /// Each state's checks run in TLC's order: an initial state's temporal atoms as TLC adds
+    /// it, then the invariants, then its initial predicates, or a successor's implied actions
     fn check_from(&mut self, first: usize) -> Result<Option<Failed>> {
         let live = &P::meta().live;
         let mut state_bits = vec![0u64; live.state_atoms.div_ceil(64).max(1)];
@@ -450,13 +452,36 @@ impl<P: Spec> Engine<'_, P> {
         let holds = |bits: &[u64], atom: u32| bits[atom as usize / 64] >> (atom % 64) & 1 == 1;
         for id in first..self.nodes.len() {
             let n = &self.nodes[id];
+            if matches!(n.via, Via::Init) && self.checks.state_atoms {
+                state_bits.fill(0);
+                at_level(0);
+                // an error in a temporal property's atom ends TLC's run before it checks the
+                // state's invariants or initial predicates
+                let failed = P::live_state(&n.state, false, &mut state_bits);
+                if failed != 0 {
+                    return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.init, failed - 1) }));
+                }
+            }
+            // a stuttering step repeats a state already checked
+            if self.checks.invariants && !matches!(n.via, Via::Stutter) {
+                // the model checks a state at the level of the state it steps from
+                at_level(n.level - 1);
+                let code = P::invariants_hold(&n.state);
+                if code != 0 {
+                    let (kind, name) = match InvFailure::parse::<P>(code)? {
+                        InvFailure::Violated(n) => ("invariant", n),
+                        InvFailure::EvalError(n) => ("invariant evaluation error", n),
+                        InvFailure::Overflow(n) => ("invariant encoding overflow", n),
+                    };
+                    return Ok(Some(Failed { node: id, kind, name: name.to_string() }));
+                }
+            }
             match (n.via, n.parent) {
                 (Via::Init, _) if self.checks.state_atoms => {
                     state_bits.fill(0);
                     at_level(0);
-                    // initial-state conjuncts are evaluated first in cfg order, stopping at an
-                    // error, so walking cfg order reports whichever fails or errs first; a later
-                    // error in a temporal property's atom still stops the run as in TLC
+                    // initial-state conjuncts are evaluated in cfg order, stopping at an error,
+                    // so walking cfg order reports whichever fails or errs first
                     let failed = P::live_state(&n.state, true, &mut state_bits);
                     for &(p, a) in self.checks.init {
                         if failed == a + 1 {
@@ -486,20 +511,6 @@ impl<P: Spec> Engine<'_, P> {
                     }
                 }
                 _ => {}
-            }
-            // a stuttering step repeats a state already checked
-            if self.checks.invariants && !matches!(n.via, Via::Stutter) {
-                // the model checks a state at the level of the state it steps from
-                at_level(n.level - 1);
-                let code = P::invariants_hold(&n.state);
-                if code != 0 {
-                    let (kind, name) = match InvFailure::parse::<P>(code)? {
-                        InvFailure::Violated(n) => ("invariant", n),
-                        InvFailure::EvalError(n) => ("invariant evaluation error", n),
-                        InvFailure::Overflow(n) => ("invariant encoding overflow", n),
-                    };
-                    return Ok(Some(Failed { node: id, kind, name: name.to_string() }));
-                }
             }
         }
         Ok(None)

@@ -259,7 +259,8 @@ pub fn finish(
         (Failure::Overflow, End::Overflow(_, site), Some(last))
             if *site != Some(tla_gpu_host::generated::TRUNCATED_SITE) =>
         {
-            match cpu_fault(rs, last) {
+            // the kind alone: a fault raised on a generated successor carries flags above it
+            match cpu_fault(rs, last).map(|f| f & warpspec_trace::FAULT_KIND) {
                 Some(warpspec_trace::FAULT_ASSERT) => Some(Failure::Raised { assert: true }),
                 Some(warpspec_trace::FAULT_EVAL) => Some(Failure::Raised { assert: false }),
                 _ => None,

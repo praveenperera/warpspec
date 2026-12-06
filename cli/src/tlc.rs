@@ -1840,6 +1840,14 @@ fn failure(
                     2113,
                     format!("Evaluating action property {property} failed."),
                 ),
+                // TLC raises an atom's error as an exception of its own, its general error
+                EvalError::LivenessAtom(_) => {
+                    let text = report::describe(v);
+                    error(
+                        CODE_GENERAL,
+                        text.strip_prefix("Error: ").unwrap_or(&text).to_string(),
+                    )
+                }
                 // TLC raises these while it computes a state, as a general error
                 EvalError::EncodingOverflow(OverflowSite::Next { .. })
                 | EvalError::Next { .. }

@@ -87,9 +87,10 @@ fn every_kind_of_report_matches_the_schema() {
     assert_eq!(violated["violation"]["property"], "First");
     assert!(violated["trace"].as_array().is_some_and(|t| !t.is_empty()));
 
+    // without the invariant, which TLC meets at x = 2 before the deadlock at x = 11
     let deadlock = check(
         &v,
-        &[dead, "cli/tests/specs/ContinueDeadlock.cfg", "--cpu"],
+        &[dead, "cli/tests/specs/ContinueDeadlockOnly.cfg", "--cpu"],
         11,
         "deadlock",
     );

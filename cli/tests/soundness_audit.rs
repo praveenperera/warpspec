@@ -55,3 +55,6 @@ mod successor_order;
 
 #[path = "soundness_audit/primed_split.rs"]
 mod primed_split;
+
+#[path = "soundness_audit/stop_cause.rs"]
+mod stop_cause;

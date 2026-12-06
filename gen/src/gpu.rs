@@ -207,6 +207,28 @@ pub(crate) fn asserts(model: &Model) -> Option<Blocker> {
     )
 }
 
+/// The blocker for a GPU target when a CONSTRAINT or ACTION_CONSTRAINT can raise TLC's error on
+/// a successor Next generated: TLC counts that successor and its trace ends in it, while the
+/// kernels report the error as their parent's overflow; none when no such check raises
+pub(crate) fn raises_generated(model: &Model) -> Option<Blocker> {
+    let raises = |checks: &[(String, crate::stage::Kind)]| checks.iter().any(|(_, k)| k.raises());
+    let slot = model.slots.iter().find(|s| {
+        s.constraint.as_ref().is_some_and(|c| raises(&c.checks))
+            || raises(&s.cx.checks[s.ac_from..])
+    })?;
+    let action = slot.label.as_str();
+    Some(
+        Blocker::new(
+            Kind::UnsupportedConstruct,
+            format!(
+                "the CONSTRAINT or ACTION_CONSTRAINT can raise an error on a successor of action {action}, which TLC counts as generated and ends its trace in, where the GPU kernels report an overflow of its parent"
+            ),
+            "the CPU runner counts and prints that successor as TLC does",
+        )
+        .about(SubjectKind::Operator, action),
+    )
+}
+
 /// The blockers for `backend` behind the lowering's blocker `b`: the checks on pruned states,
 /// which the lowering keeps but the backend's liveness pass does not make, become one per
 /// constraint, named with the checks it leaves to the CPU

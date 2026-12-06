@@ -35,8 +35,8 @@ use tla_gpu_host::model_abi::{
 use tla_gpu_host::rt::{HOOKS, Hooks};
 use warpspec_cranelift::wscode::Artifact;
 use warpspec_cranelift::{
-    Arena, BufEvent, EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel,
-    LiveStateFn, LiveStepFn, ModelImage, Runtime, StateBuf, TracedModel,
+    Arena, EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel, LiveStateFn,
+    LiveStepFn, ModelImage, Runtime, StateBuf, TracedModel,
 };
 use warpspec_intern::{ArenaVal, InternArena, gm};
 use warpspec_lir::interp;
@@ -432,7 +432,8 @@ fn install_ready(ready: Ready) -> Result<()> {
             meta.words
         ));
     }
-    let pruned_checks = image_meta.pruned_checks;
+    // the pruned table also decodes a successor a CONSTRAINT error was raised on, for its trace
+    let pruned_table = image_meta.pruned_checks || image_meta.raised_shown;
     let init_codes = leak_u32s(&image_meta.init_pruned);
     let compiled = artifact
         .model
@@ -518,7 +519,7 @@ fn install_ready(ready: Ready) -> Result<()> {
             })),
             None => std::ptr::null(),
         },
-        pruned: if pruned_checks {
+        pruned: if pruned_table {
             Box::leak(Box::new(ModelPruned {
                 init_codes,
                 traced: Some(traced_pruned),
@@ -851,27 +852,12 @@ enum Event<'a> {
 
 /// The events of the successors in `buf`, in the exact order Next generated them
 fn each_event(buf: &StateBuf, mut f: impl FnMut(Event<'_>)) {
-    if let Some((events, trailing)) = buf.events() {
-        let mut states = buf.states();
-        for &e in events {
-            match e {
-                BufEvent::Kept => f(Event::Kept(states.next().expect("a kept state"))),
-                BufEvent::Constrained => f(Event::Constrained),
-                BufEvent::Overflow => f(Event::Overflow),
-                BufEvent::Pruned(code) => f(Event::Pruned(code)),
-            }
-        }
-        for _ in 0..trailing {
-            f(Event::Constrained);
-        }
-        return;
-    }
-    for t in buf.states() {
-        f(Event::Kept(t));
-    }
-    for _ in 0..buf.generated_count().saturating_sub(buf.len() as u64) {
-        f(Event::Constrained);
-    }
+    buf.each_event(|e| match e {
+        Forwarded::State(t) => f(Event::Kept(t)),
+        Forwarded::Constrained => f(Event::Constrained),
+        Forwarded::Overflow => f(Event::Overflow),
+        Forwarded::Pruned(code) => f(Event::Pruned(code)),
+    });
 }
 
 unsafe extern "C" fn traced_successors(

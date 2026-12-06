@@ -1952,40 +1952,22 @@ impl<'a> Tr<'a, '_> {
                 for (k, w) in words.iter().enumerate() {
                     self.b.ins().store(fl, *w, at, 8 * k as i32);
                 }
+                // the host places the successors the CONSTRAINT pruned among the kept ones by
+                // the count Next had generated at each
+                let g = self
+                    .b
+                    .ins()
+                    .load(types::I64, fl, sink, sink_layout::GENERATED);
+                let gens = self.b.ins().load(types::I64, fl, sink, sink_layout::GENS);
+                let goff = self.b.ins().imul_imm_u(len, 8);
+                let gat = self.b.ins().iadd(gens, goff);
+                self.b.ins().store(fl, g, gat, 0);
                 let len1 = self.b.ins().iadd_imm_s(len, 1);
                 self.b.ins().store(fl, len1, sink, sink_layout::LEN);
                 // TLC checks each successor as Next generates it, before the next one prints
                 // or sets anything, so the sink's owner sees it here
                 if self.cx.runtime {
                     self.call_grow(sink);
-                } else {
-                    // fast path: every generated successor so far was a plain kept state;
-                    // otherwise record this kept state's exact position among constrained,
-                    // pruned and overflow events
-                    let gen_n = self
-                        .b
-                        .ins()
-                        .load(types::I64, fl, sink, sink_layout::GENERATED);
-                    let pg = self
-                        .b
-                        .ins()
-                        .load(types::I64, fl, sink, sink_layout::PLAIN_GEN);
-                    let plain = self.b.ins().icmp(IntCC::Equal, gen_n, pg);
-                    let (fast, slow, done) = (
-                        self.b.create_block(),
-                        self.b.create_block(),
-                        self.b.create_block(),
-                    );
-                    self.b.set_cold_block(slow);
-                    self.branch(plain, fast, slow);
-                    self.open(fast);
-                    let pg1 = self.b.ins().iadd_imm_s(pg, 1);
-                    self.b.ins().store(fl, pg1, sink, sink_layout::PLAIN_GEN);
-                    self.goto(done);
-                    self.open(slow);
-                    self.call_sink_fn(sink, sink_layout::ON_EMIT);
-                    self.goto(done);
-                    self.open(done);
                 }
             }
         }

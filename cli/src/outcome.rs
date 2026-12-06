@@ -140,6 +140,9 @@ pub enum EvalError {
     },
     /// Evaluating a PROPERTY's `[][A]_v` conjunct on a step raised an error
     ActionProperty { property: String, raised: Raised },
+    /// Evaluating the named state or step atom of a temporal PROPERTY raised an error, which
+    /// TLC reports with its generic error (exit 255)
+    LivenessAtom(String),
     /// Evaluating the cfg's VIEW on an initial state failed (TLC's exit 75)
     InitView,
     /// Computing the initial states raised an error TLC raises there too, such as
@@ -556,7 +559,7 @@ impl Verdict {
                 // TLC raises it as a general error while it computes a successor
                 OverflowAt::Next { .. } => 255,
             },
-            Self::Error(EvalError::NumberTooBig { .. }) => 255,
+            Self::Error(EvalError::NumberTooBig { .. } | EvalError::LivenessAtom(_)) => 255,
             // TLC's generic error exit, for any other error evaluating a [][A]_v conjunct
             Self::Error(EvalError::ActionProperty {
                 raised: Raised::Error,
@@ -1087,7 +1090,8 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         | EvalError::Init(_)
         | EvalError::InitView
         | EvalError::Int { .. }
-        | EvalError::NumberTooBig { .. } => false,
+        | EvalError::NumberTooBig { .. }
+        | EvalError::LivenessAtom(_) => false,
     }
 }
 
@@ -1350,6 +1354,8 @@ enum CheckerError {
     EvalError(String),
     /// An invariant's evaluation error an initial state raised
     InitEvalError(String),
+    /// A temporal property's atom raised an evaluation error
+    AtomError(String),
     Overflow(OverflowSite),
     InitView,
     Deadlock,
@@ -1370,9 +1376,10 @@ fn parse_errors(errs: &str) -> Vec<CheckerError> {
                 None => CheckerError::EvalError(n.to_string()),
             }
         } else if let Some(n) = part.strip_prefix("error evaluating liveness atom ") {
+            // an initial predicate's error on an initial state is TLC's error computing them
             match n.strip_suffix(tla_gpu_host::generated::INIT_SUFFIX) {
                 Some(n) => CheckerError::InitEvalError(n.to_string()),
-                None => CheckerError::EvalError(n.to_string()),
+                None => CheckerError::AtomError(n.to_string()),
             }
         } else if let Some(n) = part.strip_prefix("encoding overflow in invariant ") {
             CheckerError::Overflow(OverflowSite::Invariant(n.to_string()))
@@ -1431,6 +1438,9 @@ fn checker_errors(errs: &str) -> Verdict {
     {
         return Verdict::Error(EvalError::InitInvariant(n.clone()));
     }
+    if let Some(CheckerError::AtomError(n)) = find(|e| matches!(e, CheckerError::AtomError(_))) {
+        return Verdict::Error(EvalError::LivenessAtom(n.clone()));
+    }
     // the initial states hold no deeper error, and the run stops once they are checked
     if find(|e| matches!(e, CheckerError::InitView)).is_some() {
         return Verdict::Error(EvalError::InitView);
@@ -1468,6 +1478,7 @@ pub fn level_failures(stderr: &str) -> Vec<Verdict> {
             CheckerError::Violated(property) => Some(Verdict::Violated { property }),
             CheckerError::EvalError(n) => Some(Verdict::Error(EvalError::Invariant(n))),
             CheckerError::InitEvalError(n) => Some(Verdict::Error(EvalError::InitInvariant(n))),
+            CheckerError::AtomError(n) => Some(Verdict::Error(EvalError::LivenessAtom(n))),
             CheckerError::Overflow(n) => Some(Verdict::Error(EvalError::EncodingOverflow(n))),
             CheckerError::InitView => Some(Verdict::Error(EvalError::InitView)),
             CheckerError::Deadlock => Some(Verdict::Deadlock),

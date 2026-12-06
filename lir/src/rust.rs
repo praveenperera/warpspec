@@ -121,6 +121,7 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         } else {
             None
         },
+        raised_shown: m.consts.contains_key("RAISED_SHOWN") && m.int_const("RAISED_SHOWN")? != 0,
     };
     // the atoms only the liveness pass reads: outside the subset, they are left out with the
     // reason, so the safety search still lowers
@@ -134,7 +135,7 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
     };
     // the decoders only a trace ending in a pruned state runs: outside the subset, the trace
     // fails to print that state, and the search keeps its checks
-    let pruned_trace = keep_pruned.then(|| {
+    let pruned_trace = (keep_pruned || meta.raised_shown).then(|| {
         m.trace_items
             .take()
             .ok_or_else(|| "the model has no trace module".to_string())
@@ -844,7 +845,9 @@ impl ModuleCx {
                     }
                     live_items = on.then_some(items);
                 }
-                Item::Mod(md) if md.ident == "trace" && self.keep_pruned => {
+                // kept for a model whose raised successors a trace prints too (`RAISED_SHOWN`),
+                // which the consts after it may set
+                Item::Mod(md) if md.ident == "trace" => {
                     self.trace_items = md.content.as_ref().map(|(_, items)| items.clone());
                 }
                 Item::Const(c) if c.ident == "INIT_PRUNED" => {

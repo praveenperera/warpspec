@@ -22,8 +22,8 @@
  * call. Version 10 appends overflow_site, which names what an overflowing action's failed
  * check was. Version 11 appends tableau_atoms to the liveness tables and live_tableau to the
  * table, which a model with a VIEW gives; a runner checks no temporal property under a VIEW
- * for an older model. Version 12 appends init_constraint_error and init_property_first; a
- * runner reads all twelve
+ * for an older model. Version 12 appends init_constraint_error and init_property_first, and
+ * flags in overflow_fault's code where a CONSTRAINT raised the error; a runner reads all twelve
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -41,6 +41,12 @@
                                   names no slot: its trace names overflow_slot's action, if any */
 #define WS_SUCC_PRUNED 3u      /* version 5: a pruned successor failed a check TLC still makes; `state`
                                   points at one word holding the code, and it is no successor */
+
+/* version 12: flags in an overflow_fault code. The check failed on a successor TLC generated,
+   a CONSTRAINT's or ACTION_CONSTRAINT's error, which TLC counts and shows last in the trace;
+   and the pruned table's decode_var decodes that successor with an empty cursor */
+#define WS_FAULT_GENERATED 4u
+#define WS_FAULT_SHOWN 8u
 
 /* flags in a pruned state's code, beside an invariants_hold code or 1 + a property's index */
 #define WS_PRUNED_PROPERTY (1u << 28)
@@ -226,7 +232,8 @@ typedef struct {
     uint32_t (*overflow_slot)(void *ctx, const uint64_t *state);
     /* version 4: for a model that calls the checker's runtime, else NULL */
     const ws_model_runtime *runtime;
-    /* version 5: for a model that checks pruned states, else NULL */
+    /* version 5: for a model that checks pruned states, or (version 12) whose overflow_fault
+       sets WS_FAULT_SHOWN, else NULL */
     const ws_model_pruned *pruned;
     /* version 6, optional: the invariants_hold code of the invariant at the 1-based index k
        into invariant_names alone, 0 when it holds; NULL with a runtime table */
@@ -234,7 +241,8 @@ typedef struct {
     /* version 7: for a model whose states hold interned handles, else NULL */
     const ws_model_intern *intern;
     /* version 8, optional: what stopped the slot overflow_slot names from state, 1 an encoding
-       overflow, 2 an evaluation error, 3 a false Assert, or 0 when the model cannot tell */
+       overflow, 2 an evaluation error, 3 a false Assert, or 0 when the model cannot tell;
+       version 12 may add WS_FAULT_GENERATED and WS_FAULT_SHOWN */
     uint32_t (*overflow_fault)(void *ctx, const uint64_t *state);
     /* version 8, optional: the code, as overflow_fault's, of the first check that fails among
        the PROPERTY's [][A]_v conjuncts on s -> t, or 0 when none does or the model cannot tell */

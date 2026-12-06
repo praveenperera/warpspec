@@ -250,6 +250,7 @@ impl Report {
                     EvalError::Init(_) => ("init_evaluation", None),
                     EvalError::InitView => ("view_evaluation", None),
                     EvalError::NumberTooBig { .. } => ("number_too_big", None),
+                    EvalError::LivenessAtom(_) => ("liveness_atom_evaluation", None),
                     EvalError::Int { at, error } => (
                         match error {
                             IntError::Overflow { .. } => "int_overflow",
@@ -955,6 +956,7 @@ pub fn describe(v: &Verdict) -> String {
             Raised::Error => format!("Error: Evaluating action property {property} failed."),
         },
         Verdict::Error(EvalError::Init(m)) => format!("Error: {m}."),
+        Verdict::Error(EvalError::LivenessAtom(n)) => format!("Error: Evaluating the liveness atom {n} of a temporal property failed."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a), .. })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed."),
         Verdict::Error(EvalError::Int { at: OverflowAt::Invariant { name, initial: false }, error }) => format!("Error: Evaluating invariant {name} failed.\n{}", error.message()),
         Verdict::Error(EvalError::Int { error, .. }) => format!("Error: {}", error.message()),
@@ -995,6 +997,9 @@ pub fn eval_hint(
         (EvalError::EncodingOverflow(_), _) => Some(overflow_hint(notes)),
         (EvalError::Invariant(_) | EvalError::InitInvariant(_), _) => Some(
             "TLC reports an error evaluating this invariant too, such as a failed Assert or a function applied outside its domain".to_string(),
+        ),
+        (EvalError::LivenessAtom(_), _) => Some(
+            "TLC stops with its generic error here too, such as for a failed Assert or a division by zero in the property".to_string(),
         ),
         (EvalError::InitView, _) => Some(
             "TLC stops with this error too, such as a function the view applies outside its domain".to_string(),

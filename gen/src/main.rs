@@ -1881,6 +1881,17 @@ pub struct Slot {
     /// Where the ACTION_CONSTRAINT's checks start in `cx.checks`: TLC evaluates it only on a
     /// successor the CONSTRAINT keeps, so its errors come after the CONSTRAINT's pruning
     pub ac_from: usize,
+    /// The successor as a trace shows it, for a slot with no `pruned` checks whose CONSTRAINT
+    /// or ACTION_CONSTRAINT may raise an error on it: TLC generated it, so its trace ends there
+    pub raised: Option<Shown>,
+}
+
+/// A successor's value of each variable as a trace prints it, every runtime set literal placed
+/// in a universe so its members print once and in order, or why it cannot be printed, with the
+/// statements that compute them
+pub struct Shown {
+    pub vars: BTreeMap<String, Result<V, String>>,
+    pub stmts: Vec<stage::Stmt>,
 }
 
 /// What one bound did to the type it bounds
@@ -4194,6 +4205,7 @@ fn compile_staged(
                 pruned: None,
                 constraint: None,
                 ac_from,
+                raised: None,
             });
         }
         if b.dead {
@@ -4212,6 +4224,7 @@ fn compile_staged(
                     pruned: None,
                     constraint: None,
                     ac_from,
+                    raised: None,
                 });
             }
             continue;
@@ -4347,6 +4360,15 @@ fn compile_staged(
             b.post.splice(0..0, dep);
         }
         let ac_from = ac_from.unwrap_or(b.checks.len());
+        // an error the CONSTRAINT or ACTION_CONSTRAINT raises comes on a successor TLC
+        // generated, which its trace shows; a family slot's depends on its cursor
+        let raises_generated = rt_checks
+            || constraint
+                .as_ref()
+                .is_some_and(|c| c.checks.iter().any(|(_, k)| k.raises()))
+            || b.checks[ac_from..].iter().any(|(_, k)| k.raises());
+        let raised = (builds && pruned.is_none() && b.family.is_empty() && raises_generated)
+            .then(|| stage_shown(&g, &b));
         slots.push(Slot {
             label,
             cx: b,
@@ -4354,6 +4376,7 @@ fn compile_staged(
             pruned,
             constraint,
             ac_from,
+            raised,
         });
     }
     if !incomplete.is_empty() {
@@ -4630,8 +4653,12 @@ fn compile_staged(
         ));
     }
     for s in &slots {
-        let Some(p) = &s.pruned else { continue };
-        for (n, v) in &p.shown {
+        let shown = match (&s.pruned, &s.raised) {
+            (Some(p), _) => &p.shown,
+            (None, Some(r)) => &r.vars,
+            (None, None) => continue,
+        };
+        for (n, v) in shown {
             if let Err(m) = v {
                 notes.push(format!(
                     "{}: a counterexample trace ending in a successor it builds and CONSTRAINT or ACTION_CONSTRAINT prunes cannot print {n} ({m}); the check itself still runs",
@@ -4949,6 +4976,30 @@ fn stage_pruned<'a>(
         shown,
         shown_stmts: cx.stmts,
     })
+}
+
+/// The successor slot `b` builds, as a trace shows it ([`Shown`])
+fn stage_shown(g: &Gen, b: &Cx) -> Shown {
+    let mut cx = Cx {
+        src: b.src,
+        stmts: b.stmts.clone(),
+        assigns: b.assigns.clone(),
+        no_family: true,
+        ..Default::default()
+    };
+    let mut vars = BTreeMap::new();
+    for (n, v) in &b.assigns {
+        let at = cx.stmts.len();
+        let v = show(g, &mut cx, v);
+        if v.is_err() {
+            cx.stmts.truncate(at);
+        }
+        vars.insert(n.clone(), v);
+    }
+    Shown {
+        vars,
+        stmts: cx.stmts,
+    }
 }
 
 /// Why `show` gives no value for a set kept as sparse slots
@@ -5984,6 +6035,11 @@ fn run(args: &Args) -> Result<()> {
             refused.push((*target, vec![b]));
             continue;
         }
+        if let (Target::Gpu(_), Some(b)) = (target, gpu::raises_generated(&model)) {
+            stale()?;
+            refused.push((*target, vec![b]));
+            continue;
+        }
         let blockers = match target {
             Target::Gpu(dialect) => lower_gpu(
                 &src,
@@ -6012,6 +6068,7 @@ fn run(args: &Args) -> Result<()> {
                 ));
                 blockers.extend(gpu::oxide_pruned_checks(&model, spec_src.as_ref()));
                 blockers.extend(gpu::asserts(&model));
+                blockers.extend(gpu::raises_generated(&model));
                 blockers.extend(gpu::init_raises(&model));
                 blockers.extend(gpu::init_seeds(&model));
                 if let Some(r) = &model.rt {

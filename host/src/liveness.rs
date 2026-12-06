@@ -527,6 +527,71 @@ pub(crate) fn init_atom_errors<P: Spec>(code: u64) -> (u64, u64) {
     }
 }
 
+/// What TLC meets first on the initial states the CONSTRAINT keeps, in Init's order: it adds
+/// each to the liveness graph, evaluating the temporal properties' state atoms, then checks
+/// its invariants, then each PROPERTY's initial predicates in cfg order, before the next state
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InitFirst {
+    /// Evaluating a temporal property's state atom failed on the state at index `at`, with the
+    /// code `live_state` gives, which TLC records and goes on ([`init_atom_stop`])
+    Atom { code: u32, at: usize },
+    /// The state fails an invariant or cannot evaluate one
+    Invariant,
+    /// The state fails an initial predicate or cannot evaluate one
+    Property,
+}
+
+/// The first of [`InitFirst`] TLC meets on the distinct kept initial `states`, in their order;
+/// without `safety` only the temporal atoms, as a search for the temporal checks alone makes
+pub(crate) fn init_first<P: Spec>(states: &[P::St], safety: bool) -> Option<InitFirst> {
+    init_walk::<P>(states, safety, true)
+}
+
+/// [`init_first`], evaluating the temporal atoms only where `atoms` is set
+fn init_walk<P: Spec>(states: &[P::St], safety: bool, atoms: bool) -> Option<InitFirst> {
+    let mut bits = vec![0u64; P::meta().live.state_atoms.div_ceil(64).max(1)];
+    for (at, s) in states.iter().enumerate() {
+        bits.fill(0);
+        // the atoms an initial predicate alone reads are left to the predicate's check
+        let code = if atoms { P::live_state(s, false, &mut bits) } else { 0 };
+        if code != 0 {
+            return Some(InitFirst::Atom { code, at });
+        }
+        if !safety {
+            continue;
+        }
+        if P::invariants_hold(s) != 0 {
+            return Some(InitFirst::Invariant);
+        }
+        bits.fill(0);
+        let e = u64::from(P::live_state(s, true, &mut bits));
+        let (pred_err, _) = init_atom_errors::<P>(e);
+        if pred_err != 0 || P::meta().live.init.iter().any(|&(_, a)| bits[a as usize / 64] >> (a % 64) & 1 == 0) {
+            return Some(InitFirst::Property);
+        }
+    }
+    None
+}
+
+/// Stops the run on the atom error [`init_first`] met first on the kept initial `states`, as
+/// TLC does: it records the error and goes on computing the initial states, so a later state's
+/// failed invariant or initial predicate stops it with the atom's error still (exit 255), while
+/// an error Init, its CONSTRAINT or its VIEW raises after the kept states is the one it
+/// reports. `pruned_fails` says a state the CONSTRAINT prunes fails a check, whose place among
+/// them this search does not keep
+pub(crate) fn init_atom_stop<P: Spec>(states: &[P::St], first: Option<InitFirst>, safety: bool, pruned_fails: bool) -> Result<()> {
+    let Some(InitFirst::Atom { code, at }) = first else {
+        return Ok(());
+    };
+    if pruned_fails {
+        bail!("checker error: a temporal property's atom fails to evaluate on an initial state and a check fails on one the CONSTRAINT prunes, whose order in Init this search does not keep");
+    }
+    if init_walk::<P>(&states[at + 1..], safety, false).is_none() {
+        crate::generated::init_error::<P>()?;
+    }
+    atom_error::<P>(0, code, false)
+}
+
 /// Stops the run where evaluating the liveness atom `code` names failed, `initial` where an
 /// initial state raised it. TLC reports that in a PROPERTY's initial predicate while computing
 /// the initial states (exit 75), and in any other atom with an exception of its own
@@ -814,11 +879,23 @@ fn explore<P: Spec>(
         }
         Ok(None)
     };
-    // TLC checks each initial state's invariants and then its properties before the next
-    // state's, so where the generator found a property failing on a state before any fails
-    // an invariant, that property is TLC's verdict
-    if let Some(class) = P::meta().init_property_first.filter(|_| safety)
-        && let Some(out) = property_fails(class)?
+    // TLC takes the initial states one at a time: a temporal atom's error, an invariant or an
+    // initial predicate on one state comes before any on a later state
+    let kept = g.init.iter().map(|&s| g.states.range(s as usize * P::W, (s as usize + 1) * P::W).map(|w| P::load(&w))).collect::<Result<Vec<_>>>()?;
+    let first = init_first::<P>(&kept, safety);
+    // the generator found a property failing on a pruned initial state before any state
+    // fails an invariant, where a kept state's atom error has no known place
+    let pruned_first = safety && P::meta().init_property_first == Some(InitClass::Pruned);
+    let pruned_fails = pruned_first || (safety && P::meta().init_error.is_some() && init_pruned_inv::<P>() != 0);
+    init_atom_stop::<P>(&kept, first, safety, pruned_fails)?;
+    if pruned_first && let Some(out) = property_fails(InitClass::Pruned)? {
+        return Ok(out);
+    }
+    // a kept state's predicate before any kept state's invariant, unless a pruned state may
+    // fail an invariant earlier in Init, which the generator would have marked
+    if first == Some(InitFirst::Property)
+        && (init_pruned_inv::<P>() == 0 || P::meta().init_property_first == Some(InitClass::Kept))
+        && let Some(out) = property_fails(InitClass::Kept)?
     {
         return Ok(out);
     }
@@ -1031,7 +1108,12 @@ fn explore<P: Spec>(
         }
 
         if safety {
-            check::<P>(err | ierr, first_failure(iinv, pruned))?;
+            let err = err | ierr;
+            // TLC checks a successor's [][A]_v conjuncts right after its invariants, before the
+            // next successor, so a step failing one may come before what the level stops on
+            if action.is_none() || !crate::generated::step_first::<P>(threads, err) {
+                check::<P>(err, first_failure(iinv, pruned))?;
+            }
         } else {
             // an error generating a successor (an overflow, say) leaves the graph without a
             // step; the invariants' verdicts and deadlock are the search by orbits'

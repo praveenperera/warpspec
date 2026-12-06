@@ -901,6 +901,11 @@ pub struct Meta {
     /// `INIT_PROPERTY_FIRST` says; None where neither does
     #[serde(default)]
     pub init_property_first: Option<crate::meta::InitList>,
+    /// Whether the trace module decodes a successor a CONSTRAINT or ACTION_CONSTRAINT raised
+    /// an error on in a slot with no pruned checks (the model's `RAISED_SHOWN`), so the
+    /// lowering keeps the decoders and a host offers them
+    #[serde(default)]
+    pub raised_shown: bool,
 }
 
 /// The liveness pass a model's PROPERTIES need, as the generator's `live` module gives it

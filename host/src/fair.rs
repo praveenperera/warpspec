@@ -576,11 +576,21 @@ pub fn run<P: Spec, D: Dev>(
             }),
         }
     };
-    // TLC checks each initial state's invariants and then its properties before the next
-    // state's, so where the generator found a property failing on a state before any fails
-    // an invariant, that property is TLC's verdict
     tot.distinct = c[ctl::STATES];
-    if let Some(found) = P::meta().init_property_first.and_then(property_fails) {
+    // TLC takes the initial states one at a time: a temporal atom's error, an invariant or an
+    // initial predicate on one state comes before any on a later state
+    let mut seen = HashSet::new();
+    let kept: Vec<P::St> = init.iter().filter(|s| seen.insert(P::fingerprint(s))).copied().collect();
+    let first = crate::liveness::init_first::<P>(&kept, true);
+    // the generator found a property failing on a pruned initial state before any state
+    // fails an invariant, where a kept state's atom error has no known place
+    let pruned_first = P::meta().init_property_first == Some(InitClass::Pruned) && !init_pruned.is_empty();
+    let pruned_fails = pruned_first || (P::meta().init_error.is_some() && !init_pruned.is_empty() && init_pruned_inv::<P>() != 0);
+    crate::liveness::init_atom_stop::<P>(&kept, first, true, pruned_fails)?;
+    let kept_first = first == Some(crate::liveness::InitFirst::Property)
+        && (init_pruned.is_empty() || init_pruned_inv::<P>() == 0 || P::meta().init_property_first == Some(InitClass::Kept));
+    let class = if pruned_first { Some(InitClass::Pruned) } else { kept_first.then_some(InitClass::Kept) };
+    if let Some(found) = class.and_then(property_fails) {
         match found {
             InitProp::Violated(name) => return Ok(report(&tot, violation("initial", name), 0, None)),
             InitProp::Error(code) => atom_error::<P>(0, code, true)?,
@@ -623,7 +633,12 @@ pub fn run<P: Spec, D: Dev>(
         check_room(c[ctl::ERR], caps, slots)?;
         tot.gen_all = P::meta().init_generated + c[ctl::GEN_ALL];
         tot.gen_in = init.len() as u64 + c[ctl::GEN_IN];
-        check::<P>(mask_deadlock(c[ctl::ERR], deadlock), inv_code(c[ctl::INV]))?;
+        let err = mask_deadlock(c[ctl::ERR], deadlock);
+        // TLC checks a successor's [][A]_v conjuncts right after its invariants, before the
+        // next successor, so a step failing one may come before what the level stops on
+        if c[ctl::ACTION] == ctl::NONE || !crate::generated::step_first::<P>(1, err) {
+            check::<P>(err, inv_code(c[ctl::INV]))?;
+        }
         tot.distinct = c[ctl::STATES];
         // the sweeps tell whether the level has an action failure or an atom error, but not
         // which one a one-worker search meets first, which the Tarjan pass reports
@@ -2144,9 +2159,14 @@ mod tests {
             fn slot_of(fp: u64, cap: u64) -> u64 {
                 fp % cap
             }
-            fn live_state(_: &[u64; 1], _: bool, _out: &mut [u64]) -> u32 {
-                // P is false (bit left 0) and Q raises an error
-                if ERROR_FIRST { 1 } else { 2 }
+            fn live_state(_: &[u64; 1], init: bool, _out: &mut [u64]) -> u32 {
+                // P is false (bit left 0) and Q raises an error; both are initial predicates,
+                // which a state that is not initial leaves unevaluated, as a model's do
+                match (init, ERROR_FIRST) {
+                    (false, _) => 0,
+                    (true, true) => 1,
+                    (true, false) => 2,
+                }
             }
             fn live_tableau(_: &[u64; 1], _: &mut [u64]) -> u32 {
                 0

@@ -907,15 +907,15 @@ fn one_levels_failures_weigh_alike_in_every_search() {
     // With no deadlock check TLC stops on Inv at the pruned x = 4 (LevelFailures.cfg), and on
     // Early at the kept x = 3 before Late at x = 4 (LevelFailuresOrder.cfg), and so must the
     // plain, compact and spill searches, which weigh the level's failures together. With it,
-    // every search reports the deadlock at x = 2, the shorter counterexample
-    // (LevelFailuresDead.cfg), where TLC reports Inv, as its queue reaches x = 4 first
+    // TLC still reports Inv at x = 4 (LevelFailuresDead.cfg, exit 12): it expands x = 1, whose
+    // pruned successor fails Inv, before it dequeues x = 2 and finds the deadlock
     let dir = target().join("spill-level-failures");
     std::fs::create_dir_all(&dir).expect("spill dir");
     let spill = dir.to_str().expect("utf-8");
     for (cfg, name, trace) in [
         ("LevelFailures.cfg", "Inv", &["0", "1", "4"][..]),
         ("LevelFailuresOrder.cfg", "Early", &["0", "1", "3"][..]),
-        ("LevelFailuresDead.cfg", "deadlock", &["0", "2"][..]),
+        ("LevelFailuresDead.cfg", "Inv", &["0", "1", "4"][..]),
     ] {
         let cfg = format!("cli/tests/specs/{cfg}");
         for mode in [
@@ -936,13 +936,8 @@ fn one_levels_failures_weigh_alike_in_every_search() {
             .concat();
             let out = run(&args);
             let v = json(&out);
-            if name == "deadlock" {
-                assert_eq!(out.status.code(), Some(11), "{args:?}: {v}");
-                assert_eq!(v["result"], "deadlock", "{args:?}: {v}");
-            } else {
-                assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
-                assert_eq!(v["violation"]["property"], name, "{args:?}: {v}");
-            }
+            assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
+            assert_eq!(v["violation"]["property"], name, "{args:?}: {v}");
             let xs: Vec<&str> = v["trace"]
                 .as_array()
                 .expect("a trace")
@@ -5167,6 +5162,8 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
         Pass(u64, u64, u64),
         /// An error evaluating the named invariant
         EvalError(&'static str),
+        /// An error evaluating a state atom of the named temporal property, exit 255
+        AtomError(&'static str),
         /// An error evaluating the named action property
         ActionEvalError(&'static str),
         /// The named invariant violated by a trace of the given length
@@ -5193,7 +5190,7 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
         (
             "ViewTableau",
             "ViewTableauError",
-            Tlc::EvalError("ReachesOneError"),
+            Tlc::AtomError("ReachesOneError"),
         ),
         // TLC flips on both ViewEdgeOrder configs between -fp 0 and -fp 34 because Wrong and
         // Right both reach (view 0, q0) with different <<Right>>_x bits
@@ -5246,6 +5243,15 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
                 let message = v["error"]["message"].as_str().unwrap_or_default();
                 assert!(
                     message.starts_with(&format!("Error: Evaluating invariant {name}")),
+                    "{cfg}: {v}"
+                );
+            }
+            Tlc::AtomError(name) => {
+                assert_eq!(o.status.code(), Some(255), "{cfg}: {v}");
+                assert_eq!(v["error"]["kind"], "liveness_atom_evaluation", "{cfg}: {v}");
+                let message = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    message.starts_with(&format!("Error: Evaluating the liveness atom {name}")),
                     "{cfg}: {v}"
                 );
             }
@@ -5368,10 +5374,11 @@ Prop == IF Assert(FALSE, \"boom\") THEN <>(x = 0) ELSE <>(x = 1)
         "--json",
     ]);
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(if_out.status.code(), Some(76), "{}", stdout(&if_out));
+    // TLC 2.19 stops on the property's EvalException with its generic error, exit 255
+    assert_eq!(if_out.status.code(), Some(255), "{}", stdout(&if_out));
     let if_v = json(&if_out);
     assert_eq!(if_v["result"], "error");
-    assert_eq!(if_v["error"]["kind"], "evaluation");
+    assert_eq!(if_v["error"]["kind"], "liveness_atom_evaluation");
 }
 
 /// `--continue` against TLC's `-continue`, whose single-worker logs are in
@@ -9511,28 +9518,29 @@ fn cpu_backends_agree_on_liveness() {
         (r, "FairScope", "FairScope", &[], "ok", 0),
         (r, "FairScope", "FairScopeArgs", &[], "ok", 0),
         (r, "FairScope", "FairScopeOwn", &[], "violation", 13),
-        (r, "SearchOrder", "SearchOrderLiveFails", &[], "error", 76),
+        // TLC exits 255 for an error evaluating a temporal property's atom
+        (r, "SearchOrder", "SearchOrderLiveFails", &[], "error", 255),
         (t, "MiniLock", "MiniLock", &[], "ok", 0),
         (t, "MiniLock", "MiniLockWeak", &[], "violation", 13),
         (t, "MiniLock", "MiniLockWeak", &["--skip-liveness"], "ok", 0),
-        (t, "LiveAtomErrors", "LiveAtomStateErr", &[], "error", 76),
+        (t, "LiveAtomErrors", "LiveAtomStateErr", &[], "error", 255),
         (
             t,
             "LiveAtomErrors",
             "LiveAtomStateOverflow",
             &[],
             "error",
-            76,
+            255,
         ),
-        (t, "LiveAtomErrors", "LiveAtomFairErr", &[], "error", 76),
-        (t, "LiveAtomErrors", "LiveAtomStepErr", &[], "error", 76),
+        (t, "LiveAtomErrors", "LiveAtomFairErr", &[], "error", 255),
+        (t, "LiveAtomErrors", "LiveAtomStepErr", &[], "error", 255),
         (
             t,
             "LiveAtomErrors",
             "LiveAtomStepOverflow",
             &[],
             "error",
-            76,
+            255,
         ),
         // TLC exits 255 for an error evaluating a [][A]_v property
         (t, "LiveAtomErrors", "LiveAtomActionErr", &[], "error", 255),
