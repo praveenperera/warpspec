@@ -35,7 +35,15 @@ use warpspec_trace::Val;
 
 use crate::cv::{CV, EVAL_ERROR, R, Sym, eval_error};
 use crate::layout::value;
-use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup};
+use crate::stage::{Bind, Cx, Env, Gen, Kind, NextLevel, StepLevels, V, lookup};
+
+/// The levels of a trace step's state and of the state it steps to, as TLC numbers the
+/// states it prints: the next state of a trace's last state is the state itself
+#[derive(Clone, Copy, Debug)]
+pub struct StepLevel {
+    pub cur: i64,
+    pub next: i64,
+}
 
 /// The field TLC reads a format string from
 const FORMAT: &str = "_format";
@@ -288,12 +296,15 @@ impl<'a> Alias<'a> {
     }
 
     /// The ALIAS on the step from `cur` to `next` (the state itself for a trace's last
-    /// state); an error is something the stager cannot fold, which TLC would evaluate
+    /// state), at `levels`, the places of the two in their behavior, which `TLCGet("level")`
+    /// and `TLCGet("level")'` read; an error is something the stager cannot fold, which TLC
+    /// would evaluate
     pub fn eval(
         &self,
         g: &Gen<'a>,
         cur: &BTreeMap<String, CV>,
         next: &BTreeMap<String, CV>,
+        levels: StepLevel,
     ) -> R<Aliased> {
         let (Some(def), false) = (self.def, self.level == Level::Constant) else {
             return Ok(Aliased::EvalError(format!(
@@ -311,6 +322,11 @@ impl<'a> Alias<'a> {
         let mut cx = Cx {
             over: Some(Rc::new(consts(cur))),
             assigns: consts(next),
+            level: Some(levels.cur),
+            step_levels: StepLevels {
+                now: 0,
+                next: NextLevel::Past(levels.next - levels.cur),
+            },
             ..Default::default()
         };
         let v = match self.shaped(g, &mut cx, &None, &def.body, 0) {
@@ -368,9 +384,12 @@ impl<'a> Alias<'a> {
         g: &Gen<'a>,
         cur: &BTreeMap<String, CV>,
         next: &BTreeMap<String, CV>,
+        levels: StepLevel,
         state: &[(String, CV)],
     ) -> Value {
-        let aliased = self.eval(g, cur, next).unwrap_or_else(Aliased::Refused);
+        let aliased = self
+            .eval(g, cur, next, levels)
+            .unwrap_or_else(Aliased::Refused);
         let (aliased, p) = match print(&aliased, state) {
             Ok(p) => (aliased, p),
             Err(m) => {

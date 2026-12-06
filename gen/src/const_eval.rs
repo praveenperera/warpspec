@@ -1157,6 +1157,13 @@ impl Builtins {
             }
             CV::Str(s) => match s.as_str() {
                 "config" => Ok(self.config()),
+                // an ALIAS evaluated on a trace's state reads that state's level, its place in
+                // the behavior from its initial state, as TLC numbers the states it prints
+                "level" if self.trace.borrow().is_some() && !self.in_assume() => {
+                    self.volatile();
+                    let n = self.trace.borrow().as_ref().map_or(0, |b| b.span.len());
+                    Ok(CV::Int(n as i64))
+                }
                 "level" | "diameter" | "distinct" | "generated" | "queue" | "duration" => {
                     if !self.in_assume() {
                         return Err(per_state(

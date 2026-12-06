@@ -27,8 +27,9 @@ const TICK: Duration = Duration::from_millis(250);
 /// What a search has counted so far
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Snapshot {
-    /// A breadth-first search at the start of expanding level `depth`, with `init` distinct
-    /// initial states and `init_generated` generated initial states once level 1 starts
+    /// A breadth-first search at the start of expanding level `depth`, or where it stopped in
+    /// it (`stopped`), with `init` distinct initial states and `init_generated` generated
+    /// initial states once level 1 starts
     Bfs { depth: u64, generated: u64, distinct: u64, queue: u64, init: Option<u64>, init_generated: Option<u64> },
     /// A depth-first search with `init` distinct initial states, iterating to behaviors of
     /// `depth` states
@@ -68,9 +69,12 @@ struct Latest {
     init: Option<u64>,
     /// Generated initial states (including pruned/duplicate ones), once level 1 started
     init_generated: Option<u64>,
+    /// The counts of the level a breadth-first search last started, which `stopped` may
+    /// replace in `snapshot` with where the search stopped in it
+    started: Option<Snapshot>,
 }
 
-static LATEST: Mutex<Latest> = Mutex::new(Latest { snapshot: None, dirty: false, init: None, init_generated: None });
+static LATEST: Mutex<Latest> = Mutex::new(Latest { snapshot: None, dirty: false, init: None, init_generated: None, started: None });
 
 /// What takes the events in place of progress lines, while it is set
 static HOOK: Mutex<Option<fn(Event)>> = Mutex::new(None);
@@ -88,7 +92,7 @@ pub fn set_hook(hook: Option<fn(Event)>) {
 
 /// Forgets the counts of an earlier search, for a process that runs the drivers more than once
 pub fn reset() {
-    *LATEST.lock().unwrap_or_else(PoisonError::into_inner) = Latest { snapshot: None, dirty: false, init: None, init_generated: None };
+    *LATEST.lock().unwrap_or_else(PoisonError::into_inner) = Latest { snapshot: None, dirty: false, init: None, init_generated: None, started: None };
 }
 
 fn hook() -> Option<fn(Event)> {
@@ -178,9 +182,68 @@ pub fn level(depth: u64, generated: u64, distinct: u64, queue: u64) {
         }
         let s = Snapshot::Bfs { depth, generated, distinct, queue, init: l.init, init_generated: l.init_generated };
         l.snapshot = Some(s);
+        l.started = Some(s);
         l.dirty = on;
         s
     };
+    if let Some(h) = hook {
+        h(Event::Count(snapshot));
+    }
+}
+
+/// Where a breadth-first search stopped partway through a level, with TLC's totals there
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stop {
+    /// The level's depth, generated and distinct counts as `level` took them
+    pub start: (u64, u64, u64),
+    /// The depth of the state graph searched: the level's, or the next one's once the level
+    /// found a new state, the failing one included
+    pub depth: u64,
+    /// States generated, up to and including the failing one
+    pub generated: u64,
+    /// Distinct states found, a new failing state included, as TLC adds a state before it
+    /// checks it
+    pub distinct: u64,
+    /// States left on the queue: the level's after the failing one's source, and the new
+    /// states found before the failing one
+    pub queue: u64,
+}
+
+/// Records where a breadth-first search stopped partway through the level it last started,
+/// or with `at` None the level's counts again; when `at` is about another level than the
+/// search's last, the counts stay
+pub fn stopped(at: Option<Stop>) {
+    let hook = hook();
+    let on = hook.is_none() && enabled();
+    let snapshot = {
+        let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(level @ Snapshot::Bfs { depth: d, generated: g, distinct: x, init, init_generated, .. }) = l.started else { return };
+        let s = match at {
+            Some(at) if at.start != (d, g, x) => return,
+            Some(Stop { depth, generated, distinct, queue, .. }) => Snapshot::Bfs { depth, generated, distinct, queue, init, init_generated },
+            None => level,
+        };
+        l.snapshot = Some(s);
+        l.dirty = on;
+        s
+    };
+    if let Some(h) = hook {
+        h(Event::Count(snapshot));
+    }
+}
+
+/// Records a breadth-first search that stopped while it computed the initial states, having
+/// generated `generated` of them and found `distinct`, each queued as TLC queues it: TLC's
+/// totals there, at depth 1, where TLC reports no total of Init
+pub fn stopped_in_init(generated: u64, distinct: u64) {
+    let hook = hook();
+    let on = hook.is_none() && enabled();
+    let snapshot = Snapshot::Bfs { depth: 1, generated, distinct, queue: distinct, init: None, init_generated: None };
+    {
+        let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
+        l.snapshot = Some(snapshot);
+        l.dirty = on;
+    }
     if let Some(h) = hook {
         h(Event::Count(snapshot));
     }

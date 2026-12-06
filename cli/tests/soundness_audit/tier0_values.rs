@@ -202,23 +202,18 @@ fn let_aliases_assign_variables_identically_across_every_cpu_run() {
     // LET aliases in Next, Init, ENABLED, chained LETs, operator-shadowed LETs, membership
     // assignments, UNCHANGED, and LHS LET wrappers match TLC on every backend and storage mode
     let step = [json!({ "x": 0 }), json!({ "x": 1 })];
-    for module in ["LetAssign", "LetInitAssign", "LetChainedAssign"] {
+    for module in [
+        "LetAssign",
+        "LetInitAssign",
+        "LetChainedAssign",
+        "LetLhsAssign",
+    ] {
         assert_every_run(
             module,
             &[],
             &Expect::everywhere(Tlc::Violated("Inv", &step)),
         );
     }
-    // the generator refuses a LET wrapper directly on Init's LHS, so tier 0 answers it
-    assert_every_run(
-        "LetLhsAssign",
-        &[],
-        &Expect {
-            tier0: Tlc::Violated("Inv", &step),
-            compiled: Tlc::Refused,
-            compact: Tlc::Refused,
-        },
-    );
     assert_every_run(
         "EnabledLet",
         &[],

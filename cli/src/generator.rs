@@ -54,7 +54,7 @@ pub struct GenFlags {
     /// Which of the states Init emits the model keeps
     pub init: InitStates,
     /// What Next does with its conjuncts once every variable is assigned: TLC's Boolean test,
-    /// or under `warpspec tlc -nowarning` its walk (`--walk-assigned`)
+    /// or under `warpspec tlc -nowarning` its walk (`--no-assigned-shortcut`)
     pub after_assigned: AfterAssigned,
     /// TLC's `-maxSetSize` bound on constructed enumerated sets (`--max-set-size`); `None`
     /// uses TLC's default 1,000,000
@@ -259,6 +259,10 @@ pub struct Generated {
     /// successor it evaluated and exits by the kind of error
     #[serde(default)]
     pub constraint_raises: bool,
+    /// The SPECIFICATION has no `[][Next]_v` (the `no-next-action` line), so any error the
+    /// search raises computing a successor is TLC's TLC_STATES_AND_NO_NEXT_ACTION
+    #[serde(default)]
+    pub no_next_action: bool,
     /// Time the generator took; zero for a recorded generation
     #[serde(skip)]
     pub seconds: f64,
@@ -647,7 +651,7 @@ fn run(
         }
     }
     if flags.after_assigned == AfterAssigned::Walk {
-        cmd.arg("--walk-assigned");
+        cmd.arg("--no-assigned-shortcut");
     }
     if let Some(n) = flags.max_set_size
         && n != warpspec_interp::DEFAULT_MAX_SET_SIZE
@@ -769,6 +773,7 @@ fn run(
         .map(crate::widen::Site::parse)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| Stop::new(StopKind::Generation, e))?;
+    let no_next_action = text.lines().any(|l| l == "no-next-action");
     Ok(Generated {
         digest: hex(&Sha256::digest(&source)),
         notes,
@@ -781,6 +786,7 @@ fn run(
         under_symmetry,
         sites,
         constraint_raises: text.lines().any(|l| l == "constraint-raises"),
+        no_next_action,
         seconds,
         io_record: record.filter(|r| r.is_file()).map(Path::to_path_buf),
     })

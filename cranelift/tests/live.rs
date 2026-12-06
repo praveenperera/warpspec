@@ -25,6 +25,14 @@ mod live_idle;
 #[allow(dead_code)]
 mod live_loop;
 #[rustfmt::skip]
+#[path = "../../model/gen/live_source_atom.rs"]
+#[allow(dead_code)]
+mod live_source_atom;
+#[rustfmt::skip]
+#[path = "../../model/gen/live_square_order.rs"]
+#[allow(dead_code)]
+mod live_square_order;
+#[rustfmt::skip]
 #[path = "../../model/gen/live_stayslow.rs"]
 #[allow(dead_code)]
 mod live_stayslow;
@@ -206,6 +214,8 @@ fn live_atoms_agree_with_rustc() {
         compare("live_eachdone", rustc_live!(live_eachdone)),
         compare("live_idle", rustc_live!(live_idle)),
         compare("live_loop", rustc_live!(live_loop)),
+        compare("live_source_atom", rustc_live!(live_source_atom)),
+        compare("live_square_order", rustc_live!(live_square_order)),
         compare("live_stayslow", rustc_live!(live_stayslow)),
         compare("live_strong", rustc_live!(live_strong)),
         compare("live_unfair", rustc_live!(live_unfair)),
@@ -220,6 +230,28 @@ fn live_atoms_agree_with_rustc() {
     );
     // atoms that never hold would compare nothing but zeros
     assert!(set > 100, "{set} calls set a bit");
+}
+
+/// LiveSquareOrder's `[A]_y` evaluates A before it compares y, as TLC does: x = 1's stutter,
+/// which leaves y unchanged, divides by zero in A, and x = 0 -> 1 sets the atom's bit, as A
+/// is false there and y unchanged
+#[test]
+fn a_square_atom_evaluates_its_action_before_its_subscript() {
+    let src = std::fs::read_to_string(format!(
+        "{}/../model/gen/live_square_order.rs",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("read the model");
+    let module = warpspec_lir::lower(&src).expect("the module");
+    let live = LiveModel::compile(&module)
+        .expect("the atoms compile")
+        .expect("a model with liveness PROPERTIES");
+    let mut out = vec![0u64; live.step_words()];
+    // x in the low five bits, y in the next five
+    assert_eq!(live.live_step(&[1], &[1], true, &mut out), 1);
+    out.fill(0);
+    assert_eq!(live.live_step(&[0], &[1], true, &mut out), 0);
+    assert_eq!(out, [1]);
 }
 
 /// A model without liveness PROPERTIES has no atoms to compile

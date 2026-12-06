@@ -77,9 +77,9 @@ fn invariant_outranks_an_error_in_next_whichever_worker_found_them() {
         for _ in 0..4 {
             let (ok, stdout, stderr) = run("trace_samelevel", &mode, &[]);
             assert!(!ok, "{name}");
-            // the level's error in Next stays beside the invariant it is outranked by, as the
-            // successor it could not build might have failed an invariant TLC checks
-            assert_eq!(error(&stderr).as_deref(), Some("invariant violated: Inv, encoding overflow"), "{name}: {stderr}");
+            // the level's replay on one worker in TLC's order meets a = 60's Inv before c = 60's
+            // error in Next, so the run stops on Inv alone, as TLC does
+            assert_eq!(error(&stderr).as_deref(), Some("invariant violated: Inv"), "{name}: {stderr}");
             let t = trace(&stdout);
             assert_eq!(t["violation"], serde_json::json!({"kind": "invariant", "name": "Inv"}), "{name}");
             assert_eq!(t["trace"].as_array().map(Vec::len), Some(62), "{name}");

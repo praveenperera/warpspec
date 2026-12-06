@@ -33,6 +33,7 @@ fn site(verdict: &Verdict) -> Option<Site> {
     Some(match verdict {
         Verdict::Error(
             EvalError::EncodingOverflow(OverflowSite::Next { action, .. })
+            | EvalError::Composed { action }
             | EvalError::Next {
                 action,
                 raised: Raised::Error | Raised::Module,

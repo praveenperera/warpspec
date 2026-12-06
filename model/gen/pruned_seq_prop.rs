@@ -176,9 +176,9 @@ pub fn pruned(s: &State, k: u32, it: &[u64]) -> u32 {
 #[cfg_attr(not(warpspec_gpu_pruned_checks), cold, inline(never))]
 fn pruned_0(s: &State, it: &[u64]) -> u32 {
     let _ = it;
-    let v38: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-    let v39: u64 = v38 & 0xf;
-    if !((!(true) || (v39 < 12))) {
+    let v50: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+    let v51: u64 = v50 & 0xf;
+    if !((!(true) || (v51 < 12))) {
         return PRUNED_PROPERTY | INV_OVERFLOW | 1;
     }
     0
@@ -626,8 +626,10 @@ pub mod live {
     pub const ATOM_NAMES: &[&str] = &["Prop: [A]_v"];
 
     /// Sets bit k of `out` when state atom k holds in `s`; returns 0, or 1 + the index of
-    /// the first atom whose evaluation raised an error. Atoms only initial-state conjuncts
-    /// read are evaluated where `init` is set
+    /// the first atom whose evaluation raised an error. Error-capable atoms are evaluated in
+    /// TLC's order: initial tableau nodes (or all tableau nodes when `!init`) short-circuiting
+    /// each node at its first false literal, then where `init` is set the PROPERTIES' initial
+    /// predicates, then each solution's expansion-time atoms in solution order
     #[inline(always)]
     pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {
         0
@@ -639,16 +641,23 @@ pub mod live {
         0
     }
 
+    /// Sets bit k of `out` for the state atom k of each PROPERTY's initial predicate that
+    /// holds in `s`, in [`INIT`]'s order, evaluating no other atom; returns 0, or 1 + the
+    /// index of the first whose evaluation raised an error, past which none is evaluated
+    pub fn init(s: &State, out: &mut [u64]) -> u32 {
+        0
+    }
+
     /// Sets bit k of `out` when step atom k holds on the step `s -> t`; returns 0, or 1 +
     /// the index of the first atom whose evaluation raised an error. A PROPERTY's `[][A]_v`
     /// conjuncts are evaluated first, in order, where `real` is set, on a transition Next
-    /// generated
+    /// generated; remaining step atoms follow TLC's solution order
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         if real {
-            let v82: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v83: u64 = v82 & 0xf;
-            if !((!(true) || (v83 < 12))) {
+            let v106: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v107: u64 = v106 & 0xf;
+            if !((!(true) || (v107 < 12))) {
                 return 1;
             }
             if true {
@@ -662,9 +671,23 @@ pub mod live {
     /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
     pub fn step_fault(s: &State, t: &State) -> u32 {
         {
-            let v82: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v83: u64 = v82 & 0xf;
-            if !(!(true) || (v83 < 12)) {
+            let v106: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v107: u64 = v106 & 0xf;
+            if !(!(true) || (v107 < 12)) {
+                return FAULT_OVERFLOW;
+            }
+        }
+        0
+    }
+
+    /// The `FAULT_*` code of the first check that fails in atom `k` of [`ATOM_NAMES`], in
+    /// the order the atom evaluates them: a state atom on `s`, or past [`STATE_ATOMS`] a step
+    /// atom on the step `s -> t`; 0 when none does
+    pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {
+        if k == 0 {
+            let v106: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v107: u64 = v106 & 0xf;
+            if !(!(true) || (v107 < 12)) {
                 return FAULT_OVERFLOW;
             }
         }
@@ -680,6 +703,12 @@ pub mod live {
     pub const INIT: &[(&str, u32)] = &[];
     /// `[][A]_v` property conjuncts checked on every step: (property, step atom)
     pub const ACTION: &[(&str, u32)] = &[("Prop", 0)];
+    /// TLC's liveness solutions, in order: `(check_action, check_state, init_nodes,
+    /// tableau_nodes)`. Each `check_action` entry is `atom << 1 | step`, each `check_state`
+    /// entry is a state atom, and the first `init_nodes` of `tableau_nodes` are initial, each
+    /// node an ordered slice of state literals `atom << 1 | positive`
+    pub const SOLUTIONS: &[(&[u32], &[u32], usize, &[&[u32]])] = &[
+    ];
     /// The step atoms of `ACTION`, in order
     pub const ACTION_ATOMS: [u32; 1] = [0];
     /// One tableau per check: the property, its nodes as (initial, literals, successors) with

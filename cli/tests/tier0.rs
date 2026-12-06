@@ -753,8 +753,6 @@ enum Answer {
     Error(i32, &'static [&'static str]),
     /// TLC's config error
     Config(&'static str),
-    /// a stop at a value past the compiled encoding, with exit 75 but not TLC's trace
-    Overflow,
     /// a refusal before the search
     Refused,
 }
@@ -786,7 +784,7 @@ fn a_square_action_keeps_the_name_of_the_action_holding_it() {
 
 #[test]
 fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
-    use Answer::{Config, Error, Overflow, Pass, Refused, Violation};
+    use Answer::{Config, Error, Pass, Refused, Violation};
     const SPECS: &str = "interp/tests/specs";
     let skip: &[&str] = &["--skip-liveness"];
     // (module, extra flags, interp, auto, jit), confirmed with TLC 2026.12.01
@@ -885,37 +883,37 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
             &[],
             Config("The spec is trivially false because FALSE is false."),
             Config("The spec is trivially false because FALSE is false."),
-            Refused,
+            Config("The spec is trivially false because FALSE is false."),
         ),
         (
             "SpecFalseDef",
             &[],
             Config("The spec is trivially false because CF is false."),
             Config("The spec is trivially false because CF is false."),
-            Refused,
+            Config("The spec is trivially false because CF is false."),
         ),
         (
             "SpecConstant",
             &[],
             Config("The configuration file did not specify the initial state predicate."),
             Config("The configuration file did not specify the initial state predicate."),
-            Refused,
+            Config("The configuration file did not specify the initial state predicate."),
         ),
-        // a constant conjunct the compiled model would read as an Init with no state, and
+        // a constant conjunct TLC reads by its value rather than as an initial predicate, and
         // TLC's order: the INVARIANTs' values, the SPECIFICATION, then the PROPERTYs' values
         (
             "SpecFalseTyped",
             &[],
             Config("The spec is trivially false because CF is false."),
             Config("The spec is trivially false because CF is false."),
-            Refused,
+            Config("The spec is trivially false because CF is false."),
         ),
         (
             "NoVarFalse",
             &[],
             Config("The spec is trivially false because FALSE is false."),
             Config("The spec is trivially false because FALSE is false."),
-            Refused,
+            Config("The spec is trivially false because FALSE is false."),
         ),
         (
             "NoVarNoInit",
@@ -936,7 +934,7 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
             &[],
             Config("The spec is trivially false because FALSE is false."),
             Config("The spec is trivially false because FALSE is false."),
-            Refused,
+            Config("The spec is trivially false because FALSE is false."),
         ),
         (
             "NoInitProp",
@@ -963,13 +961,14 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
             Error(75, &["0", "1"]),
             Refused,
         ),
-        // TLC traces the successor Next left incomplete
+        // TLC traces the successor Next left incomplete, which the compiled tiers, with no
+        // null in a state, stop short of
         (
             "ImpliedAssign",
             &[],
             Error(75, &["0", "1", "2", "null"]),
             Error(75, &["0", "1", "2", "null"]),
-            Overflow,
+            Error(75, &["0", "1", "2"]),
         ),
         // a cfg value outranks the invariant it names
         (
@@ -1027,10 +1026,6 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
                 Config(message) => {
                     assert_eq!(out.status.code(), Some(151), "{at}");
                     assert_eq!(v["error"]["message"], message, "{at}");
-                }
-                Overflow => {
-                    assert_eq!(out.status.code(), Some(75), "{at}");
-                    assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}");
                 }
                 Refused => {
                     assert_eq!(out.status.code(), Some(1), "{at}");
@@ -1432,9 +1427,10 @@ fn tier0_gives_tlcs_verdict_trace_and_totals_on_the_r12_repros() {
     }
 }
 
-/// TLC's closing totals after a failure are tier 0's alone: a compiled search records its
-/// counts as the failing level started, which the JSON report carries apart as
-/// `compiled_bfs` and never as `stopped_bfs`
+/// TLC's closing totals after a failure are tier 0's alone: a compiled search's counts, which
+/// are TLC's where it replays the failing level on one worker and may otherwise be those as the
+/// failing level started, the JSON report carries apart as `compiled_bfs`, never as
+/// `stopped_bfs`
 #[test]
 fn stopped_bfs_holds_only_tlcs_totals_at_the_failure() {
     let s = "interp/tests/specs/TraceOrder.tla";
@@ -1477,9 +1473,10 @@ fn stopped_bfs_holds_only_tlcs_totals_at_the_failure() {
             assert!(v["compiled_bfs"].is_null(), "{at}");
         } else {
             assert!(v["stopped_bfs"].is_null(), "{at}");
+            // the in-memory search replays the failing level, so its counts are TLC's too
             assert_eq!(
                 totals(&v["compiled_bfs"]),
-                (Some(1), Some(1), Some(1), Some(1)),
+                (Some(3), Some(3), Some(1), Some(2)),
                 "{at}"
             );
         }

@@ -15,7 +15,8 @@ use crate::eligibility::{self, Gpu};
 use crate::generator::{self, AfterCheck, EffectMode, GenFlags, Generated, Ints, Lowering};
 use crate::nvrtc_install;
 use crate::outcome::{
-    Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, Verdict, parse_runner,
+    BfsTotals, Diagnostics, EvalError, Failure, InitTotals, OverflowSite, Stop, StopKind,
+    StoppedBfs, Verdict, parse_runner,
 };
 use crate::report::{CacheInfo, Draft, Mode, Report, Simulation};
 use crate::runner::{self, BuildError, BuildPlan, Exe, RunPlan, Search, Simulate};
@@ -313,11 +314,34 @@ fn initial_invariant_error(draft: &mut Draft, verdict: &mut Verdict) {
     }
 }
 
-/// Runs a whole check; every failure ends up as the report's verdict. A check that stops on
-/// an encoding overflow computing a successor runs again from scratch with a wider layout
-/// while one holds the value (`widen`), and the report is the last run's. Tier 0's cold
-/// check runs once, before the first compiled run, and its fallback takes only what the
-/// last compiled run left: a refusal, or an overflow no wider layout settled
+/// A model whose SPECIFICATION has no `[][Next]_v` stops on the first state it expands, where
+/// TLC raises its own error, with no trace as TLC prints none; Next's only slot raises that
+/// error, so the search failing to compute a successor is it
+fn no_next_action(draft: &mut Draft, verdict: &mut Verdict) {
+    if !draft.no_next_action || !verdict.computing_a_successor_failed() {
+        return;
+    }
+    // a --continue search runs to its end and names no level it stopped in, and Next
+    // generates nothing here, so its totals are Init's, where TLC stops as level 1 starts
+    if let Verdict::Violations { stats, .. } = &*verdict {
+        let generated = draft.init_generated.unwrap_or(stats.generated);
+        draft.stopped_bfs = Some(StoppedBfs::Compiled(BfsTotals {
+            depth: 1,
+            generated,
+            distinct: stats.distinct,
+            queue: stats.distinct,
+            init: Some(InitTotals {
+                distinct: stats.distinct,
+                generated,
+            }),
+        }));
+    }
+    *verdict = Verdict::Error(EvalError::NoNextAction);
+    draft.trace = None;
+    draft.lasso_trace = None;
+    draft.trace_text = None;
+}
+
 /// Stops a compiled run on an error computing a successor where the model's CONSTRAINT or
 /// ACTION_CONSTRAINT may have raised it: the runner reports it as Next's error with the trace
 /// up to the state before, where TLC traces the successor it evaluated and exits by the kind
@@ -341,6 +365,11 @@ fn untraced_constraint_error(draft: &mut Draft, verdict: &mut Verdict) {
     ));
 }
 
+/// Runs a whole check; every failure ends up as the report's verdict. A check that stops on
+/// an encoding overflow computing a successor runs again from scratch with a wider layout
+/// while one holds the value (`widen`), and the report is the last run's. Tier 0's cold
+/// check runs once, before the first compiled run, and its fallback takes only what the
+/// last compiled run left: a refusal, or an overflow no wider layout settled
 pub fn run(mut opts: CheckOptions) -> Report {
     let start = Instant::now();
     // TLC's integer overflow is told from the failing state, and a POSTCONDITION reads the
@@ -395,8 +424,11 @@ pub fn run(mut opts: CheckOptions) -> Report {
                 Ran::Settled(v) => (v, false),
                 Ran::Compiled(v) => (v, true),
             };
+        // tier 0 declines a SPECIFICATION with no [][Next]_v, so only a compiled verdict
+        // reads the model's own stop there
         if compiled {
             untraced_constraint_error(&mut draft, &mut verdict);
+            no_next_action(&mut draft, &mut verdict);
         }
         let unbuilt = match &verdict {
             Verdict::Stopped(s) if compiled && s.kind == StopKind::Generation => {
@@ -729,13 +761,23 @@ fn run_compiled(
     }
 
     let mut plan = run_plan(opts, gpu);
+    if report.no_next_action
+        && let Search::Bfs(bfs) = &mut plan.search
+    {
+        // TLC stops at level 1 on TLC_STATES_AND_NO_NEXT_ACTION even under -continue,
+        // without expanding states through Next's synthetic error slot
+        bfs.continue_search = false;
+    }
     // TLC's registers are shared by every state's expansion, so a model that writes them is
     // searched on one worker, as TLC's -workers 1 does
     let source = std::fs::read_to_string(&ready.model_src)
         .map_err(|e| Stop::new(StopKind::Usage, format!("read the generated model: {e}")))?;
     // a tla-gpu-gen older than this warpspec writes no `invariant_failed`, so the zero-rustc
     // backends would report only the first invariant an initial state fails
-    if opts.continue_search && !source.contains("pub fn invariant_failed(") {
+    if opts.continue_search
+        && !report.no_next_action
+        && !source.contains("pub fn invariant_failed(")
+    {
         return Err(Stop::new(
             StopKind::Generation,
             "unsupported: the generator wrote no invariant_failed, so --continue would report only the first invariant an initial state fails".to_string(),
@@ -786,7 +828,7 @@ fn run_compiled(
     // fail an invariant TLC checks first
     let rerun_overflow = crate::outcome::level_overflowed(&output.stderr);
     report.level_overflow = rerun_overflow;
-    if opts.continue_search {
+    if opts.continue_search && !report.no_next_action {
         continued(report, opts, &mut parsed.verdict);
     }
     // a CUDA check reran the CPU runner for the trace, and keeps the GPU search's log
@@ -810,10 +852,14 @@ fn run_compiled(
             note_to(report, opts, n);
         }
         // a rerun that stopped on the same failure has counts that stand for TLC's totals
-        // where the verdict carries none
-        if s.traced && s.verdict.stats().is_none() {
+        // where the verdict carries none (or stopped mid-level on an action property)
+        if s.traced
+            && (s.verdict.stats().is_none()
+                || matches!(s.verdict, Verdict::PropertyViolated { ref kind, .. } if kind == "action"))
+        {
             report.stopped_bfs = parsed.stopped_bfs;
         }
+        report.init_generated = parsed.init_generated;
         return Ok(s.verdict);
     }
     report.timings.run_s = output.seconds;
@@ -838,6 +884,7 @@ fn run_compiled(
     }
     report.stopped_dfid = parsed.stopped_dfid;
     report.stopped_bfs = parsed.stopped_bfs;
+    report.init_generated = parsed.init_generated;
     report.diagnostics = Diagnostics::parse(report.runner.as_ref());
     if let Some(c) = report.diagnostics.coverage.as_mut() {
         c.list_untaken(&ready.actions);
@@ -1069,6 +1116,7 @@ pub(crate) fn prepare(
     report.prints = generated.prints.clone();
     report.overflow_sites = generated.sites.clone();
     report.constraint_raises = generated.constraint_raises;
+    report.no_next_action = generated.no_next_action;
     report.effects = !generated.effects.is_empty();
 
     // what keeps the model off its GPU (liveness PROPERTIES, what the lowering refused) sends
@@ -2199,6 +2247,7 @@ mod tests {
             under_symmetry: None,
             sites: Vec::new(),
             constraint_raises: false,
+            no_next_action: false,
             seconds: 0.0,
             io_record: None,
             actions: Vec::new(),

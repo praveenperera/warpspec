@@ -294,15 +294,66 @@ fn write_exe(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// A copy of the built warpspec in `dir`, which the upgrade then replaces
+/// A copy of the built warpspec in `dir`, which the upgrade then replaces. It is a hard link
+/// to [`linkable`], never to the built binary: every link and unlink changes the inode's
+/// change time, which `cache::file_identity` reads, so a check run from a binary another test
+/// links would see it replaced. A test that runs `check` from the install takes
+/// [`install_alone`]
 fn install(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     let exe = dir.join(format!("warpspec{EXE}"));
     // a hard link costs nothing; the upgrade renames over the name, never writes through it
-    if std::fs::hard_link(env!("CARGO_BIN_EXE_warpspec"), &exe).is_err() {
+    if std::fs::hard_link(linkable(), &exe).is_err() {
         std::fs::copy(env!("CARGO_BIN_EXE_warpspec"), &exe).unwrap();
     }
     exe
+}
+
+/// A copy of the built warpspec in `dir` whose inode nothing else shares, for a test that runs
+/// `check` from it: a check finding its generator beside it compares the install's identity,
+/// change time included, before and after it takes the upgrade lock
+fn install_alone(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let exe = dir.join(format!("warpspec{EXE}"));
+    std::fs::copy(env!("CARGO_BIN_EXE_warpspec"), &exe).unwrap();
+    exe
+}
+
+/// A copy of the built warpspec only [`install`] links to, made once per build beside the
+/// tests' temporary directories, where it can be linked. Copies of earlier builds are removed
+fn linkable() -> &'static Path {
+    static COPY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    COPY.get_or_init(|| {
+        let built = Path::new(env!("CARGO_BIN_EXE_warpspec"));
+        let meta = std::fs::metadata(built).unwrap();
+        let modified = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("upgrade-linkable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = format!("warpspec-{}-{modified}{EXE}", meta.len());
+        let copy = dir.join(&name);
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            // a copy another test process is still making is left to it
+            let stale = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n != name && !n.ends_with(".partial"));
+            if stale {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        if !copy.is_file() {
+            // renamed into place whole, so a concurrent test process never links half a copy
+            let partial = dir.join(format!("{name}.{}.partial", std::process::id()));
+            std::fs::copy(built, &partial).unwrap();
+            std::fs::rename(&partial, &copy).unwrap();
+        }
+        copy
+    })
 }
 
 fn upgrade(server: &Server, exe: &Path, home: &Path, args: &[&str]) -> Output {
@@ -758,7 +809,7 @@ fn legacy_cleanup_keeps_a_generator_the_install_runs() {
     server.latest(&tag);
     publish(&server, t.path(), &tag, Gen::Omitted);
     let bin = t.path().join("bin");
-    let exe = install(&bin);
+    let exe = install_alone(&bin);
     let before = std::fs::read(&exe).unwrap();
     std::fs::copy(harness::generator(), bin.join("tla-gpu-gen")).unwrap();
 
@@ -1445,7 +1496,7 @@ fn upgrade_during_a_check_never_changes_its_trace() {
 
     for backend in ["jit", "rustc"] {
         let bin = t.path().join(format!("bin-{backend}"));
-        let exe = install(&bin);
+        let exe = install_alone(&bin);
         let gen_path = bin.join("tla-gpu-gen");
         write_exe(&gen_path, PAUSING_GENERATOR);
         let pause = t.path().join(format!("pause-{backend}"));
@@ -1535,7 +1586,7 @@ fn launcher_swapped_underlying_generator_stops_check_cleanly() {
         let work = t.path().join(format!("work-{backend}"));
         let bindir = work.join("bin");
         std::fs::create_dir_all(&bindir).unwrap();
-        let exe = install(&bindir);
+        let exe = install_alone(&bindir);
         let gen_path = bindir.join("tla-gpu-gen");
         std::fs::copy(real_gen, &gen_path).unwrap();
 
@@ -1622,7 +1673,7 @@ fn sibling_cli_replaced_before_lock_acquired_stops_cleanly() {
     let t = tmp();
     let bindir = t.path().join("bin");
     std::fs::create_dir_all(&bindir).unwrap();
-    let exe = install(&bindir);
+    let exe = install_alone(&bindir);
     let gen_path = bindir.join("tla-gpu-gen");
     std::fs::copy(harness::generator(), &gen_path).unwrap();
 
@@ -1689,7 +1740,7 @@ fn byte_identical_reinstall_keeps_warm_alias_checks() {
     for backend in ["jit", "rustc"] {
         let work = t.path().join(format!("work-{backend}"));
         let bindir = work.join("bin");
-        let exe = install(&bindir);
+        let exe = install_alone(&bindir);
         let gen_path = bindir.join(format!("tla-gpu-gen{EXE}"));
         std::fs::copy(harness::generator(), &gen_path).unwrap();
         let cache = work.join("cache");

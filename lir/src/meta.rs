@@ -207,6 +207,19 @@ pub struct LiveMeta {
     pub action: Vec<(String, u32)>,
     /// One tableau per liveness check
     pub checks: Vec<Check>,
+    /// TLC's liveness solutions (`OrderOfSolution[]`), in evaluation order
+    pub solutions: Vec<Solution>,
+}
+
+/// One TLC liveness solution: its `checkAction` entries (`atom << 1 | step`), its `checkState`
+/// state atoms, and its particle-tableau nodes (the first `init_nodes` initial), each an
+/// ordered list of state literals `atom << 1 | positive`
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Solution {
+    pub action: Vec<u32>,
+    pub state: Vec<u32>,
+    pub init_nodes: usize,
+    pub nodes: Vec<Vec<u32>>,
 }
 
 /// `WF_v(A)` or `SF_v(A)`: the state atom `ENABLED <<A>>_v` and the step atom `<<A>>_v`
@@ -294,7 +307,68 @@ impl LiveMeta {
             }
             c.accept.iter().flatten().try_for_each(node)?;
         }
+        for (k, s) in self.solutions.iter().enumerate() {
+            let what = format!("solution {k}");
+            for &entry in &s.action {
+                atom(entry >> 1, entry & 1 != 0, &what)?;
+            }
+            for &a in &s.state {
+                atom(a, false, &what)?;
+            }
+            if s.init_nodes > s.nodes.len() {
+                return Err(format!(
+                    "{what} names {} initial nodes of {}",
+                    s.init_nodes,
+                    s.nodes.len()
+                ));
+            }
+            for nd in &s.nodes {
+                for &lit in nd {
+                    atom(lit >> 1, false, &what)?;
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Whether state atom `code - 1` (from a live function's 1-based error code) is only
+    /// evaluated on an initial state in `LiveCheck.addInitState` (never in an expansion-time
+    /// check or non-initial tableau node)
+    pub fn only_found_on_init(&self, code: u32) -> bool {
+        let Some(a) = code.checked_sub(1) else {
+            return false;
+        };
+        let in_init_tab = self.solutions.iter().any(|s| {
+            s.nodes[..s.init_nodes.min(s.nodes.len())]
+                .iter()
+                .any(|nd| nd.iter().any(|&l| l >> 1 == a))
+        });
+        let in_expanded = self.solutions.iter().any(|s| {
+            s.action.iter().any(|&e| e & 1 == 0 && e >> 1 == a)
+                || s.state.contains(&a)
+                || s.nodes[s.init_nodes.min(s.nodes.len())..]
+                    .iter()
+                    .any(|nd| nd.iter().any(|&l| l >> 1 == a))
+        });
+        in_init_tab && !in_expanded
+    }
+
+    /// Whether state atom `code - 1` (from a live function's 1-based error code) is only
+    /// evaluated in a tableau on non-initial states (never as an expansion-time `checkAction`
+    /// or `checkState` atom), so a GPU recording error on admission is unambiguous
+    pub fn only_found_on_admission(&self, code: u32) -> bool {
+        let Some(a) = code.checked_sub(1) else {
+            return false;
+        };
+        let in_tab = self
+            .solutions
+            .iter()
+            .any(|s| s.nodes.iter().any(|nd| nd.iter().any(|&l| l >> 1 == a)));
+        let in_expanded = self
+            .solutions
+            .iter()
+            .any(|s| s.action.iter().any(|&e| e & 1 == 0 && e >> 1 == a) || s.state.contains(&a));
+        in_tab && !in_expanded
     }
 
     /// The label of state atom `code - 1` (`base` 0) or step atom `code - 1` (`base`
@@ -855,6 +929,12 @@ mod tests {
                 }],
                 accept: vec![vec![0]],
             }],
+            solutions: vec![Solution {
+                action: vec![1],
+                state: vec![1],
+                init_nodes: 1,
+                nodes: vec![vec![0]],
+            }],
         };
         assert_eq!(good.check(), Ok(()));
         let bad = |edit: fn(&mut LiveMeta)| {
@@ -873,6 +953,8 @@ mod tests {
         assert!(bad(|l| l.checks[0].nodes[0].lits[0] = 1 << 2 | 2).contains("step atom 1"));
         assert!(bad(|l| l.checks[0].nodes[0].succ[0] = 1).contains("node 1 of 1"));
         assert!(bad(|l| l.checks[0].accept[0][0] = 3).contains("node 3 of 1"));
+        assert!(bad(|l| l.solutions[0].init_nodes = 2).contains("2 initial nodes of 1"));
+        assert!(bad(|l| l.solutions[0].nodes[0][0] = 2 << 1).contains("state atom 2 of 2"));
     }
 
     #[test]
@@ -1019,6 +1101,7 @@ mod tests {
             init: vec![("P".into(), 0), ("Q".into(), 1)],
             action: Vec::new(),
             checks: Vec::new(),
+            solutions: Vec::new(),
         };
         // PropOrder: atom 0 false, atom 1 errored -> Violated(0) beats Error(2)
         assert_eq!(live.check_init_props(&[0], 2), InitPropCheck::Violated(0));

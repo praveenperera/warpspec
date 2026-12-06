@@ -108,12 +108,11 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
     let found = match site {
         Site::Next => {
             let next = match (&cfg.spec, &cfg.next) {
-                (Some(spec), _) => g
-                    .spec_parts(spec)
-                    .map_err(|m| eyre!(m))?
-                    .next
-                    .ok_or(eyre!("SPECIFICATION {spec} has no [][Next]_vars"))?,
-                (None, Some(n)) => &g.defs.get(n.as_str()).ok_or(eyre!("no NEXT {n}"))?.body,
+                (Some(spec), _) => g.spec_parts(spec).map_err(|m| eyre!("{m:?}"))?.next,
+                (None, Some(n)) => Some((
+                    &g.defs.get(n.as_str()).ok_or(eyre!("no NEXT {n}"))?.body,
+                    None,
+                )),
                 (None, None) => bail!("the cfg names no NEXT"),
             };
             let constraints = cfg
@@ -126,7 +125,11 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
                         .ok_or(eyre!("no ACTION_CONSTRAINT {n}"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            next_error(&g, next, &constraints, state, level)
+            match next {
+                Some(next) => next_error(&g, next, &constraints, state, level),
+                // TLC stops on the first state it would explore
+                None => Found::Error(crate::NO_NEXT.into()),
+            }
         }
         Site::Invariant(n) => match g.defs.get(n.as_str()) {
             Some(d) => invariant_error(&g, always_body(&d.body), state, level),
@@ -166,7 +169,7 @@ fn always_body(body: &Ast) -> &Ast {
 /// branches, and then the first an ACTION_CONSTRAINT raises on a successor
 fn next_error<'a>(
     g: &Gen<'a>,
-    next: &'a Ast,
+    (next, next_env): crate::act::Scoped<'a>,
     constraints: &[&'a Ast],
     state: BTreeMap<String, V>,
     level: i64,
@@ -179,10 +182,12 @@ fn next_error<'a>(
         // every error ends its branch rather than the staging, and quantifiers are
         // enumerated over their constant domains
         witness: true,
+        // a search for the error Next raises does none of Next's prints or register writes
+        effects_barred: true,
         no_family: true,
         ..Default::default()
     };
-    let brs = match g.enumerate(next, &None, base) {
+    let brs = match g.enumerate(next, &next_env, base) {
         Ok(b) => b,
         Err(m) => return from_err(m),
     };

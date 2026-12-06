@@ -134,9 +134,9 @@ pub struct Ran {
     pub notes: Vec<String>,
     /// The liveness pass's counterexample, when a temporal property failed
     pub lasso: Option<warpspec_trace::Lasso>,
-    /// Where a property conjunct failed outside a liveness check, when one did: the
-    /// initial state, or the liveness pass's behavior through the step that violates it
-    pub violated: Option<live::Violated>,
+    /// The initial state, in Init's order, on which a PROPERTY's initial predicate is false,
+    /// when one is
+    pub initial_violation: Option<warpspec_lir::meta::InitItem>,
     /// TLC's counts when an error stopped the search inside Init
     pub stopped_bfs: Option<crate::outcome::StoppedBfs>,
 }
@@ -153,7 +153,7 @@ impl Ran {
             run_s: 0.0,
             notes: Vec::new(),
             lasso: None,
-            violated: None,
+            initial_violation: None,
             stopped_bfs: None,
         }
     }
@@ -524,27 +524,31 @@ fn live(
                 "rerun with --skip-liveness to check safety only on the GPU",
             )));
         }
+        // the kernels evaluate no atom's checks apart, so the CPU pass tells a false Assert
+        // from another error the search meets, as TLC exits apart on them, and gives the
+        // behavior TLC prints
+        live::Verdict::AtomError(e) if e.phase == warpspec_lir::meta::AtomPhase::Search => {
+            return Ok(Searched::Cpu(Blocker::new(
+                Kind::Liveness,
+                format!(
+                    "evaluating the liveness atom {} raised an error, which the Metal liveness pass cannot tell apart as TLC does, nor trace",
+                    e.atom
+                ),
+                "rerun with --skip-liveness to check safety only on the GPU",
+            )));
+        }
         live::Verdict::AtomError(e) => {
             ran.stderr = format!("Error: {}", crate::outcome::liveness_atom_error(&e));
             if let warpspec_lir::meta::AtomPhase::Init(cut) = e.phase {
                 ran.stopped_bfs = Some(crate::outcome::StoppedBfs::of_init_cutoff(cut));
             }
         }
-        live::Verdict::ActionError(property) => {
-            // the GPU cannot tell a false Assert, which keeps the model on the CPU, from any
-            // other error
-            summary["status"] = json!("property_error");
-            summary["kind"] = json!("action");
-            summary["property"] = json!(property);
-            summary["raised"] = json!("error");
-            ran.stdout = summary.to_string();
-        }
-        live::Verdict::PropertyViolated { property, at } => {
+        live::Verdict::InitialViolated { property, at } => {
             summary["status"] = json!("property_violated");
-            summary["kind"] = json!(at.kind());
+            summary["kind"] = json!("initial");
             summary["property"] = json!(property);
             ran.stdout = summary.to_string();
-            ran.violated = Some(at);
+            ran.initial_violation = Some(at);
         }
         live::Verdict::Temporal {
             property,
@@ -676,7 +680,7 @@ pub fn run_compact(
             run_s: 0.0,
             notes: Vec::new(),
             lasso: None,
-            violated: None,
+            initial_violation: None,
             stopped_bfs: None,
         }));
     }
@@ -757,7 +761,7 @@ pub fn run_compact(
                     run_s: 0.0,
                     notes: Vec::new(),
                     lasso: None,
-                    violated: None,
+                    initial_violation: None,
                     stopped_bfs: None,
                 }))
             };
@@ -775,7 +779,7 @@ pub fn run_compact(
             run_s,
             notes: Vec::new(),
             lasso: None,
-            violated: None,
+            initial_violation: None,
         }));
     }
 
@@ -809,7 +813,7 @@ pub fn run_compact(
         run_s,
         notes: Vec::new(),
         lasso: None,
-        violated: None,
+        initial_violation: None,
         stopped_bfs: None,
     }))
 }
@@ -1067,35 +1071,6 @@ fn initial_trace(
     }
 }
 
-/// The liveness pass's behavior through a step that violates the `[][A]_v` property
-/// `property`, decoded on the GPU with each step's action found by the trace kernels, or the
-/// note saying why there is none
-fn action_trace(
-    model: &Model,
-    layout: &TraceLayout,
-    property: &str,
-    behavior: &[Vec<u64>],
-) -> Result<Rendered, String> {
-    let cpu = "rerun with --cpu for the CPU runner's trace";
-    let layout = match layout {
-        TraceLayout::Ready(l) => l,
-        TraceLayout::Unavailable(why) => {
-            return Err(format!(
-                "no counterexample trace: the GPU cannot decode this model's states ({why}); {cpu}"
-            ));
-        }
-    };
-    let mut tracer = Tracer::new(model).map_err(|e| {
-        format!("no counterexample trace: the GPU trace kernels failed ({e:#}); {cpu}")
-    })?;
-    warpspec_trace::render_action(&mut tracer, layout, property, behavior).map_err(|e| match e {
-        warpspec_trace::lasso::Error::Expand(e) => {
-            format!("no counterexample trace: the GPU trace kernels failed ({e:#}); {cpu}")
-        }
-        e => format!("no counterexample trace: {e}, a bug in the Metal liveness pass; {cpu}"),
-    })
-}
-
 /// The cache key of the model directory, `models/<key>/`, that keeps the compiled Metal
 /// pipelines of the generated model whose source has SHA-256 `digest`; each archive in it is
 /// named by its program's MSL and the machine, so another lowering or OS build never loads it
@@ -1285,18 +1260,18 @@ pub fn stage(
     report.runner_log = parsed.log;
     report.runner = parsed.raw;
     report.stopped_bfs = parsed.stopped_bfs.or(ran.stopped_bfs);
+    report.init_generated = parsed.init_generated;
     let mut verdict = parsed.verdict;
-    // the liveness pass records no behavior to a step whose [][A]_v conjunct failed to
-    // evaluate, so the CPU runner's search, which stops on the same step, traces it
-    if matches!(
-        verdict,
-        Verdict::Error(crate::outcome::EvalError::ActionProperty { .. })
-    ) && !opts.no_trace
-    {
+    let stop_err = ran.stop.as_ref().map_or(0, |s| s.err);
+    let ambiguous = ran
+        .stop
+        .as_ref()
+        .is_some_and(|stop| crate::cuda::ambiguous_gpu_stop(&model.meta, stop.err));
+    if ambiguous {
         describe(report, opts, &Backend::Cpu);
         return Ok(Stage::Trace(crate::cuda::Found {
             gpu: crate::eligibility::Gpu::Metal,
-            level: vec![verdict.clone()],
+            level: crate::cuda::level_verdicts(&model.meta, &ran.stderr, stop_err),
             verdict,
             replay: None,
             view: model.meta.view,
@@ -1321,7 +1296,7 @@ pub fn stage(
         describe(report, opts, &Backend::Cpu);
         return Ok(Stage::Trace(crate::cuda::Found {
             gpu: crate::eligibility::Gpu::Metal,
-            level: vec![verdict.clone()],
+            level: crate::cuda::level_verdicts(&model.meta, &ran.stderr, stop_err),
             verdict,
             replay: None,
             view: model.meta.view,
@@ -1347,16 +1322,13 @@ pub fn stage(
         }
         report.timings.run_s += start.elapsed().as_secs_f64();
     }
-    if let (Verdict::PropertyViolated { property, .. }, Some(at)) = (&verdict, &ran.violated)
+    if let (Verdict::PropertyViolated { property, .. }, Some(item)) =
+        (&verdict, ran.initial_violation)
         && !opts.no_trace
     {
         let start = std::time::Instant::now();
         // as for a safety trace, the verdict stands without it
-        let rendered = match at {
-            live::Violated::Action(behavior) => action_trace(&model, &layout, property, behavior),
-            live::Violated::Initial(item) => initial_trace(&model, &layout, property, *item),
-        };
-        match rendered {
+        match initial_trace(&model, &layout, property, item) {
             Ok(r) => {
                 report.trace = r.json.get("trace").cloned();
                 report.trace_text = Some(r.text.trim_end().to_string());
@@ -1648,11 +1620,11 @@ mod tests {
         let layout = TraceLayout::Ready(
             warpspec_trace::Layout::new(1, vec![x], vec!["Next".into()], vec![]).expect("a layout"),
         );
-        let at = live::Violated::Initial(InitItem::Kept(1));
+        let at = InitItem::Kept(1);
         let summary = json!({
             "init": 3, "distinct": 2, "generated_all": 2, "depth": 1, "widest_level": 0,
             "seconds": 0.01, "distinct_per_s": 200.0, "generated_per_s": 200.0,
-            "status": "property_violated", "kind": at.kind(), "property": "P",
+            "status": "property_violated", "kind": "initial", "property": "P",
         });
         let verdict = parse_runner(false, &summary.to_string(), "").verdict;
         assert_eq!(verdict.exit_code(), 13);
@@ -1660,10 +1632,7 @@ mod tests {
             matches!(&verdict, Verdict::PropertyViolated { kind, property, .. } if kind == "initial" && property == "P"),
             "{verdict:?}"
         );
-        let live::Violated::Initial(item) = at else {
-            unreachable!("an initial state")
-        };
-        let r = initial_trace(&model, &layout, "P", item).expect("a trace");
+        let r = initial_trace(&model, &layout, "P", at).expect("a trace");
         assert_eq!(
             r.text,
             "Error: Property P is violated by the initial state:\nx = 1\n\n"

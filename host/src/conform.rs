@@ -450,21 +450,20 @@ impl<P: Spec> Engine<'_, P> {
             let n = &self.nodes[id];
             match (n.via, n.parent) {
                 (Via::Init, _) if !self.checks.init.is_empty() => {
-                    state_bits.fill(0);
                     at_level(0);
-                    let failed = P::live_state(&n.state, true, &mut state_bits);
-                    // initial-predicate atoms are ordered first in cfg order; check them up to
-                    // the first false result or error so neither an error in a later initial
-                    // predicate nor one in a temporal property's atom masks an earlier false
-                    // initial predicate
-                    match crate::init_order::check_init_props(self.checks.init, &state_bits, failed) {
+                    // the initial predicates in cfg order, up to the first false result or
+                    // error, so neither an error in a later initial predicate nor one in a
+                    // temporal property's atom masks an earlier false initial predicate
+                    match crate::init_order::init_props::<P>(&n.state, &mut state_bits) {
                         // conform runs no liveness pass after Init, so an error in a temporal
-                        // property's state atom, evaluated after the initial predicates, still
-                        // stops the run once they all hold
-                        crate::init_order::InitPropCheck::Holds if failed != 0 => {
-                            return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.init, failed - 1) }));
+                        // property's state atom still stops the run once they all hold
+                        crate::init_order::InitPropCheck::Holds => {
+                            state_bits.fill(0);
+                            let failed = P::live_state(&n.state, true, &mut state_bits);
+                            if failed != 0 {
+                                return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.init, failed - 1) }));
+                            }
                         }
-                        crate::init_order::InitPropCheck::Holds => {}
                         crate::init_order::InitPropCheck::Violated(k) => {
                             return Ok(Some(Failed { node: id, kind: "initial-state property", name: self.checks.init[k].0.to_string() }));
                         }

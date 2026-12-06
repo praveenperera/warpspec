@@ -27,16 +27,17 @@ use color_eyre::eyre::{Result, WrapErr, eyre};
 use tla_gpu_host::generated::{Fault, ModelCode, TRUNCATED_SITE};
 use tla_gpu_host::model_abi::{
     self, ABI_VERSION, EmitPruned, EmitState, EmitSuccessor, EmitTraced, Fairness, INV_EVAL_ERROR,
-    INV_OVERFLOW, KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, LivenessCheck, LivenessTables,
-    ModelAbiMeta, ModelIntern, ModelPruned, ModelRuntime, ModelVTable, PRUNED_PROPERTY,
-    PRUNED_TRUNCATED, PropertyAtom, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED,
-    StrRef, SuccessorBatch, TableauNode, U32Slice, ValueVisitor, WriteBytes,
+    INV_OVERFLOW, KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, LiveSolutionAbi, LiveSolutions,
+    LivenessCheck, LivenessTables, ModelAbiMeta, ModelIntern, ModelPruned, ModelRuntime,
+    ModelVTable, PRUNED_PROPERTY, PRUNED_TRUNCATED, PropertyAtom, SUCC_CONSTRAINED, SUCC_KEPT,
+    SUCC_OVERFLOW, SUCC_PRUNED, StrRef, SuccessorBatch, TableauNode, U32Slice, ValueVisitor,
+    WriteBytes,
 };
 use tla_gpu_host::rt::{HOOKS, Hooks};
 use warpspec_cranelift::wscode::Artifact;
 use warpspec_cranelift::{
     Arena, EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel, LiveStateFn,
-    LiveStepFn, ModelImage, Runtime, StateBuf, TracedModel,
+    LiveStepFn, ModelImage, Runtime, SinkEvent, StateBuf, TracedModel,
 };
 use warpspec_intern::{ArenaVal, InternArena, gm};
 use warpspec_lir::interp;
@@ -559,14 +560,46 @@ fn install_ready(ready: Ready) -> Result<()> {
             std::ptr::null()
         },
         overflow_site: Some(overflow_site),
+        live_solutions: match &meta.liveness {
+            Some(Liveness::Lowered(tables)) => {
+                let sols: &'static [LiveSolutionAbi] = Vec::leak(
+                    tables
+                        .solutions
+                        .iter()
+                        .map(|s| {
+                            let nodes: &'static [U32Slice] =
+                                Vec::leak(s.nodes.iter().map(|n| leak_u32s(n)).collect());
+                            LiveSolutionAbi {
+                                action: leak_u32s(&s.action),
+                                state: leak_u32s(&s.state),
+                                init_nodes: s.init_nodes,
+                                nodes: nodes.as_ptr(),
+                                n_nodes: nodes.len(),
+                            }
+                        })
+                        .collect(),
+                );
+                Box::leak(Box::new(LiveSolutions {
+                    solutions: sols.as_ptr(),
+                    n_solutions: sols.len(),
+                }))
+            }
+            _ => std::ptr::null(),
+        },
         init_at,
     }));
     // a checkpoint is the generated model's, whichever backend compiled it
     let code = ModelCode::Generated(src.as_bytes());
+    // the C table has no room for a VIEW's error on Init, the initial predicates alone or an
+    // atom's checks told apart, which a model compiled here hands the runner beside it
+    let extras = model_abi::Extras {
+        init_error,
+        live_init: jit._live.as_ref().and_then(LiveModel::init_entry),
+        live_atom_fault: jit._live.as_ref().and_then(LiveModel::atom_fault_entry),
+    };
     // SAFETY: the table, its names and the code it points at are leaked, so they live as long
     // as the process, and the callbacks below keep the ABI's contract
-    let extra = model_abi::Extra { init_error };
-    unsafe { model_abi::install_with(vt, None, code, extra) }
+    unsafe { model_abi::install_with(vt, None, code, extras) }
 }
 
 /// The runner's runtime functions, which the compiled code calls by address
@@ -740,24 +773,16 @@ unsafe extern "C" fn successors(
         if m.entry.rt_start.is_some() {
             // a model that calls the runtime hands each successor on as it builds it, so the
             // runner checks it before the next one prints or sets anything, as TLC does
-            let mut met = 0u64;
-            let mut each = |x: Forwarded<'_>| {
-                met += 1;
-                match x {
-                    // SAFETY: the ABI's emit contract; an overflow carries no state
-                    Forwarded::Overflow => unsafe { emit(user, SUCC_OVERFLOW, std::ptr::null()) },
-                    // SAFETY: the ABI's emit contract; `t` is one aligned state
-                    Forwarded::State(t) => unsafe { emit(user, SUCC_KEPT, t.as_ptr()) },
-                    // the pruned successor the check failed on counts as generated where Next
-                    // built it, before its failure, as the rustc runner counts it, so a stop
-                    // there counts TLC's totals
-                    Forwarded::Pruned(code) => {
-                        // SAFETY: the ABI's emit contract; a pruned state carries no state
-                        unsafe { emit(user, SUCC_CONSTRAINED, std::ptr::null()) };
-                        let word = u64::from(code);
-                        // SAFETY: the ABI's emit contract; the event's state is one word
-                        unsafe { emit(user, SUCC_PRUNED, &word) }
-                    }
+            let mut each = |x: Forwarded<'_>| match x {
+                // SAFETY: the ABI's emit contract; an overflow or constrained event carries no state
+                Forwarded::Overflow => unsafe { emit(user, SUCC_OVERFLOW, std::ptr::null()) },
+                Forwarded::Constrained => unsafe { emit(user, SUCC_CONSTRAINED, std::ptr::null()) },
+                // SAFETY: the ABI's emit contract; `t` is one aligned state
+                Forwarded::State(t) => unsafe { emit(user, SUCC_KEPT, t.as_ptr()) },
+                Forwarded::Pruned(code) => {
+                    let word = u64::from(code);
+                    // SAFETY: the ABI's emit contract; the event's state is one word
+                    unsafe { emit(user, SUCC_PRUNED, &word) }
                 }
             };
             // SAFETY: the ABI passes one state, which is not the buffer's, and the compiled
@@ -767,11 +792,6 @@ unsafe extern "C" fn successors(
                     (m.entry.successors)(s, sink);
                 })
             };
-            // the ones the CONSTRAINT pruned with no failed check
-            for _ in 0..buf.generated_count().saturating_sub(met) {
-                // SAFETY: as above
-                unsafe { emit(user, SUCC_CONSTRAINED, std::ptr::null()) };
-            }
             return;
         }
         // SAFETY: the ABI passes one state, which is not the buffer's; the compiled code
@@ -831,20 +851,15 @@ unsafe extern "C" fn successors_batch(
             ..SuccessorBatch::EMPTY
         };
         // the usual case: every successor Next generated is kept
-        let plain = buf.pruned().is_empty()
-            && !buf.overflowed()
-            && buf.generated_count() == buf.len() as u64;
-        if !plain {
+        if !buf.events().is_empty() {
             EVENTS.with_borrow_mut(|events| {
                 events.clear();
-                each_event(buf, |e| {
-                    events.push(match e {
-                        Event::Kept(_) => u64::from(SUCC_KEPT),
-                        Event::Overflow => u64::from(SUCC_OVERFLOW),
-                        Event::Constrained => u64::from(SUCC_CONSTRAINED),
-                        Event::Pruned(code) => u64::from(SUCC_PRUNED) | u64::from(code) << 32,
-                    })
-                });
+                events.extend(buf.events().iter().map(|&e| match e {
+                    SinkEvent::Kept => u64::from(SUCC_KEPT),
+                    SinkEvent::Overflow => u64::from(SUCC_OVERFLOW),
+                    SinkEvent::Constrained => u64::from(SUCC_CONSTRAINED),
+                    SinkEvent::Pruned(code) => u64::from(SUCC_PRUNED) | u64::from(code) << 32,
+                }));
                 batch.events = events.as_ptr();
                 batch.n_events = events.len();
             });
@@ -865,48 +880,26 @@ enum Event<'a> {
     Pruned(u32),
 }
 
-/// The events of the successors in `buf`, in the order Next generated them: the kept ones
-/// with the overflows where the first came among them (the sink places only the first) and
-/// each pruned successor with a failed check, then its failure, where they came, then the
-/// rest the CONSTRAINT pruned
+/// The events of the successors in `buf`, in the exact order Next generated them
 fn each_event(buf: &StateBuf, mut f: impl FnMut(Event<'_>)) {
-    let at = buf.overflow_at().unwrap_or(usize::MAX);
-    let mut pruned = buf.pruned().iter().peekable();
-    let mut pruned_until = |f: &mut dyn FnMut(Event<'_>), i: usize, after_overflow: bool| {
-        while let Some(p) =
-            pruned.next_if(|p| p.at < i || (p.at == i && (p.overflows == 0 || after_overflow)))
-        {
-            // the pruned successor counts as generated where Next built it, before its failure
-            f(Event::Constrained);
-            f(Event::Pruned(p.code));
+    let mut states = buf.states();
+    if buf.events().is_empty() {
+        for t in states {
+            f(Event::Kept(t));
         }
-    };
-    let overflows = |f: &mut dyn FnMut(Event<'_>)| {
-        for _ in 0..buf.overflow_count() {
-            f(Event::Overflow);
-        }
-    };
-    let mut overflowed = false;
-    for (i, t) in buf.states().enumerate() {
-        pruned_until(&mut f, i, overflowed);
-        if i == at {
-            overflows(&mut f);
-            overflowed = true;
-            pruned_until(&mut f, i, true);
-        }
-        f(Event::Kept(t));
+        return;
     }
-    pruned_until(&mut f, buf.len(), overflowed);
-    if at >= buf.len() && buf.overflowed() {
-        overflows(&mut f);
-    }
-    pruned_until(&mut f, usize::MAX, true);
-    // the successors the CONSTRAINT pruned with no failed check, which no event places
-    let rest = buf
-        .generated_count()
-        .saturating_sub(buf.len() as u64 + buf.overflow_count() + buf.pruned().len() as u64);
-    for _ in 0..rest {
-        f(Event::Constrained);
+    for &e in buf.events() {
+        match e {
+            SinkEvent::Kept => {
+                f(Event::Kept(
+                    states.next().expect("a kept state for each Kept event"),
+                ));
+            }
+            SinkEvent::Overflow => f(Event::Overflow),
+            SinkEvent::Constrained => f(Event::Constrained),
+            SinkEvent::Pruned(code) => f(Event::Pruned(code)),
+        }
     }
 }
 

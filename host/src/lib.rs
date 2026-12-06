@@ -33,8 +33,8 @@ mod dfid;
 mod dump;
 mod explore;
 mod fair;
-mod init_order;
 pub mod generated;
+pub mod init_order;
 mod lamport;
 mod liveness;
 pub mod memory;
@@ -944,6 +944,13 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
             } else if let Some(d) = e.downcast_ref::<explore::Diagnosed>() {
                 // what --dump-dot and --coverage measured before another error stopped the run
                 println!("{}", d.diagnostics);
+            } else if e.downcast_ref::<generated::RecountLimit>().is_none()
+                && let Some(at) = progress::last_level()
+            {
+                // a run that stopped on an evaluation error (such as a liveness atom) keeps
+                // its last level's counts for TLC's closing summary; one past the replay
+                // limit has no totals to keep
+                println!("{}", json!({"stopped_bfs": at}));
             }
 
             return Err(e);

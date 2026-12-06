@@ -101,10 +101,19 @@ pub trait Spec: 'static {
     /// Sets the bits of the state atoms [`LiveMeta::tableau`] lists that hold in `s`, evaluating
     /// no other atom; nonzero names an atom that failed
     fn live_tableau(s: &Self::St, out: &mut [u64]) -> u32;
+    /// Sets the bits of the state atoms of the PROPERTIES' initial predicates that hold in
+    /// `s`, evaluating no other atom, in [`LiveMeta::init`]'s order; nonzero names one that
+    /// failed, past which none is evaluated. None for a model that cannot evaluate them alone
+    fn live_init(s: &Self::St, out: &mut [u64]) -> Option<u32>;
     /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
     /// conjuncts on the transition `s -> t`, which `live_step` reports only as an error; 0
     /// when none does or the model cannot tell
     fn step_fault(s: &Self::St, t: &Self::St) -> u32;
+    /// The `FAULT_*` code of the first check that fails in liveness atom `k`, counting the
+    /// state atoms and then the step atoms as `LiveMeta::atom_names` does: a state atom on
+    /// `s`, a step atom on `s -> t`. `live_state` and `live_step` report only that an atom
+    /// raised; 0 when none of its checks fails or the model cannot tell
+    fn atom_fault(s: &Self::St, t: &Self::St, k: u32) -> u32;
     /// Variable `i` of `s` as a TLA+ value
     fn decode_var(s: &Self::St, i: usize) -> Result<trace::Val>;
     /// Variable `i` of `s` as TLA+ text
@@ -201,6 +210,52 @@ pub const TRUNCATED_SITE: u64 = u64::MAX - 1;
 /// successor past `MULT_MAX` copies, more than a run counts, which no check of the slot's
 /// failed and no layout flag widens; no entry of the generator's `site:` table
 pub const FORK_SITE: u64 = u64::MAX - 2;
+
+/// The overflow site a model names for a successor that leaves a variable unassigned, which
+/// TLC generates and then rejects with its error; no entry of the generator's `site:` table
+pub const INCOMPLETE_SITE: u64 = u64::MAX - 3;
+
+/// The overflow site a model names for an error TLC raises inside an action composition
+/// `A \cdot B`, which TLC reports as its general error; no entry of the generator's `site:`
+/// table
+pub const COMPOSED_SITE: u64 = u64::MAX - 4;
+
+/// The registers a state's expansion starts from, taken before the model's `successors` runs,
+/// which [`overflow_counts`] expands the state again from; none for a model that writes no
+/// register, whose expansion reads the same registers whenever it runs
+pub(crate) struct ExpandFrom(Option<std::collections::BTreeMap<i64, i64>>);
+
+impl ExpandFrom {
+    /// The registers now, before the expansion of a state, where the model writes them
+    pub(crate) fn now<P: Spec>() -> Self {
+        Self(writes_registers::<P>().then(crate::rt::snapshot))
+    }
+}
+
+/// Whether the build that overflowed from `s`, the first in Next's order, is a successor TLC
+/// generates and then rejects, one that leaves a variable unassigned, which counts as
+/// generated where one whose evaluation raised an error does not. It expands `s` again, so a
+/// sink asks only once the model's `successors` returned, printing nothing, from the
+/// registers `from` the expansion started with: a register the expansion wrote before the
+/// overflow is read again as the expansion read it, so the walk meets the same build. The
+/// registers are left as the expansion left them
+pub(crate) fn overflow_counts<P: Spec>(s: &P::St, from: &ExpandFrom) -> bool {
+    let after = from.0.as_ref().map(|r| {
+        let after = crate::rt::snapshot();
+        crate::rt::restore(r);
+        after
+    });
+    // writes on where the expansion wrote, so a slot reads what a sibling before it wrote, as
+    // `trace::overflow_from` names the action of a behavior's last state
+    let was = crate::rt::mute(if after.is_some() { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
+    crate::rt::expand_begin();
+    let action = P::overflow_action(s, crate::trace::PrunedChecks::Unchecked);
+    crate::rt::mute(was);
+    if let Some(r) = &after {
+        crate::rt::restore(r);
+    }
+    matches!(action, Some(OverflowAction::Slot { site: Some(INCOMPLETE_SITE), .. }))
+}
 
 /// The action of Next that overflowed from a state, as far as the model can name it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -357,6 +412,65 @@ pub struct LiveMeta {
     /// node holds. `None` for a model library older than ABI version 11, which does not list
     /// them
     pub tableau: Option<&'static [u32]>,
+    /// TLC's liveness solutions, in evaluation order, giving each solution's `checkAction`,
+    /// `checkState`, and ordered particle-tableau predicates
+    pub solutions: &'static [LiveSolution],
+}
+
+/// One TLC liveness solution as a generated model lists it: `(check_action, check_state,
+/// init_nodes, tableau_nodes)`. Each `check_action` entry is `atom << 1 | step`, each
+/// `check_state` entry is a state atom, and the first `init_nodes` of `tableau_nodes` are
+/// initial, each node an ordered slice of state literals `atom << 1 | positive`
+pub type LiveSolution = (&'static [u32], &'static [u32], usize, &'static [&'static [u32]]);
+
+/// When TLC first evaluates a state atom on a state, which places an error evaluating it among
+/// the search's other failures
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomAt {
+    /// As TLC finds the state, the atom a tableau's (LiveCheck.addInitState and the tableau
+    /// nodes' consistency in addNextState): on an initial state before its invariants, and on
+    /// a successor once its source state's successors and their checks are done
+    Found,
+    /// On an initial state, as a PROPERTY's initial predicate, after its invariants
+    Initial,
+    /// As TLC expands the state, once its successors and their checks are done
+    /// (OrderOfSolution.checkState and checkAction in LiveCheck.addNextState)
+    Expanded,
+}
+
+/// Whether walking `node`'s ordered state literals `atom << 1 | positive` reaches `atom`
+/// before any earlier literal evaluates false according to `bit` (`TBGraphNode.isConsistent`)
+pub fn node_reaches(node: &[u32], atom: u32, bit: &impl Fn(u32) -> bool) -> bool {
+    for &lit in node {
+        let a = lit >> 1;
+        if a == atom {
+            return true;
+        }
+        if bit(a) != (lit & 1 != 0) {
+            return false;
+        }
+    }
+    false
+}
+
+impl LiveMeta {
+    /// When TLC first evaluates the state atom of `code`, a live function's 1-based error
+    /// code, on an initial state (`initial`) or another, given `bit` reading the atoms
+    /// evaluated before it; `None` for no error
+    pub fn atom_at(&self, code: u32, initial: bool, bit: impl Fn(u32) -> bool) -> Option<AtomAt> {
+        let a = code.checked_sub(1)?;
+        let in_tableau = self.solutions.iter().any(|&(_, _, init_nodes, nodes)| {
+            let slice = if initial { &nodes[..init_nodes.min(nodes.len())] } else { nodes };
+            slice.iter().any(|node| node_reaches(node, a, &bit))
+        });
+        Some(if in_tableau {
+            AtomAt::Found
+        } else if initial && self.init.iter().any(|&(_, k)| k == a) {
+            AtomAt::Initial
+        } else {
+            AtomAt::Expanded
+        })
+    }
 }
 
 impl LiveMeta {
@@ -723,6 +837,331 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
         }
         None => check_err(err),
     }
+}
+
+/// The safety failure a one-worker search meets first in a level, where TLC stops
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SafetyStop {
+    /// A new state, or a successor CONSTRAINT or ACTION_CONSTRAINT prunes, fails the
+    /// invariant with this `invariants_hold` code
+    Invariant(u32),
+    /// A state has no successor, and the run checks deadlock
+    Deadlock,
+    /// A successor leaves the encoding or raises TLC's error, or a pruned successor holds a
+    /// sequence cut short: the run cannot tell yet which TLC meets
+    Overflow,
+}
+
+impl SafetyStop {
+    /// Stops the run on this failure, with `err` and `inv` the level's error bits and lowest
+    /// failing invariant code. A successor outside the encoding may be the layout's own limit,
+    /// past which TLC goes on to a failed invariant in the same level, so it is reported as the
+    /// level's (without a later deadlock hiding it), which settles it with a wider layout
+    pub(crate) fn check<P: Spec>(self, err: u64, inv: u32) -> Result<()> {
+        let capacity = err & !SPEC_ERRORS;
+        match self {
+            Self::Invariant(code) => check::<P>(ERR_INVARIANT | capacity, code),
+            Self::Deadlock => check::<P>(ERR_DEADLOCK | capacity, 0),
+            Self::Overflow => check::<P>(err & !ERR_DEADLOCK, inv),
+        }
+    }
+}
+
+/// The first failure a one-worker search meets in a level, with TLC's totals there
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LevelStop {
+    pub stop: SafetyStop,
+    pub at: crate::progress::Stop,
+}
+
+/// Result of replaying a failing level on one worker in TLC's BFS order
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopReplay {
+    /// Replaying met this first failure and its TLC totals
+    Found(LevelStop),
+    /// Replaying from Init exceeded `RECOUNT_STATES` before reaching the failing level
+    TooLarge,
+    /// Replaying met no failure (for example, a full table dropped states, or a multi-worker
+    /// SYMMETRY/VIEW race admitted another orbit representative)
+    NoFailure,
+}
+
+/// Stops a level past Init with error bits `err` and lowest failing invariant code `inv` on the
+/// first failure TLC meets in that level, recording TLC's totals there (`stopped_bfs`) and
+/// returning that failure as `Stopped`. `find` replays the level on one worker in TLC's order
+/// when the level has a spec error, with no effect ([`replay_quietly`]). If replay is
+/// unavailable past `RECOUNT_STATES`, stops with an explicit error instead of guessing which
+/// failure TLC reports first or its totals there
+pub(crate) fn check_level_stop<P: Spec>(err: u64, inv: u32, multi_inv: bool, find: impl FnOnce() -> StopReplay) -> Result<()> {
+    if Cause::of::<P>(err, inv)?.is_none() {
+        return check_err(err);
+    }
+    match find() {
+        StopReplay::Found(found) => {
+            crate::progress::stopped(Some(found.at));
+            found.stop.check::<P>(err, inv)
+        }
+        // the level's counts as it started are not TLC's at the failure, which may come
+        // anywhere in it, so the run stops with no totals rather than with the wrong ones
+        StopReplay::TooLarge => {
+            let ambiguous_kind = (err & ERR_DEADLOCK != 0) && (err & (ERR_INVARIANT | ERR_ENCODING) != 0);
+            let ambiguous_inv = (err & ERR_INVARIANT != 0) && multi_inv;
+            Err(RecountLimit { ambiguous: ambiguous_kind || ambiguous_inv }.into())
+        }
+        StopReplay::NoFailure => {
+            crate::progress::stopped(None);
+            check::<P>(err, inv)
+        }
+    }
+}
+
+/// A level failed past the `RECOUNT_STATES`-state replay limit, so warpspec knows neither
+/// TLC's totals at the failure nor, when the level failed more than one way, which failure
+/// TLC reports first. The run stops with no totals: the level's counts as it started are not
+/// TLC's
+#[derive(Debug)]
+pub struct RecountLimit {
+    /// The level failed more than one way, so which failure TLC reports first is unknown too
+    ambiguous: bool,
+}
+
+impl std::fmt::Display for RecountLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.ambiguous {
+            write!(f, "the failing level had multiple failures past the {RECOUNT_STATES}-state replay limit, so warpspec cannot tell which failure TLC reports first; {RECOUNT_RERUN}")
+        } else {
+            write!(f, "the run failed in a level past the {RECOUNT_STATES}-state replay limit, so warpspec cannot recount TLC's totals at the failure; {RECOUNT_RERUN}")
+        }
+    }
+}
+
+impl std::error::Error for RecountLimit {}
+
+/// A level's expansion on one worker in TLC's order: where it stopped, or the next level
+pub(crate) enum LevelRun<St> {
+    Stopped(LevelStop),
+    /// The level's new states in the order TLC's queue holds them, when the run keeps them,
+    /// and the states it generated
+    Done { next: Vec<St>, generated: u64 },
+}
+
+/// The sink of a level's run in order, which notes its first failure and counts up to it
+struct OrderSink<'a, P: Spec> {
+    new: &'a dyn Fn(u64) -> bool,
+    met: std::collections::HashSet<u64>,
+    keep: bool,
+    next: Vec<P::St>,
+    generated: u64,
+    /// Whether the last event was `generated`, for the successor the next event is about
+    building: bool,
+    /// Whether the overflow that stopped the level took back the count of the successor it
+    /// was building, which [`overflow_counts`] may give back
+    uncounted: bool,
+    added: u64,
+    stop: Option<SafetyStop>,
+    /// The new states found that TLC never queues: one that fails a check, which TLC adds
+    /// before it checks it
+    unqueued: u64,
+    replay: Replay,
+}
+
+/// TLC's replay of the expansion that stopped on a new successor whose invariant raised an
+/// error (ModelChecker.java `doNext` under `keepCallStack`): TLC expands that state again
+/// with the visited set the first pass left, so each later new successor is found and,
+/// unless a check fails on it, queued, without counting a state generated
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Replay {
+    /// The level has not stopped, or stopped where TLC replays nothing
+    Off,
+    /// Going through the rest of the failing state's successors
+    Running,
+    /// A check failed in the replay, which ends it
+    Ended,
+}
+
+impl Replay {
+    /// Whether a stop on an invariant code `code` of a new successor starts TLC's replay: an
+    /// error TLC raises evaluating the invariant does, a false one does not
+    pub(crate) fn after<P: Spec>(code: u32) -> Self {
+        match InvFailure::parse::<P>(code) {
+            Ok(InvFailure::EvalError(_)) => Self::Running,
+            Ok(InvFailure::Violated(_) | InvFailure::Overflow(_)) | Err(_) => Self::Off,
+        }
+    }
+}
+
+impl<P: Spec> GenSink<P::St> for OrderSink<'_, P> {
+    fn generated(&mut self) {
+        if self.stop.is_none() {
+            self.generated += 1;
+            self.building = true;
+        }
+    }
+
+    fn emit(&mut self, t: &P::St) {
+        self.building = false;
+        if self.stop.is_some() && self.replay != Replay::Running {
+            return;
+        }
+        let fp = P::fingerprint(t);
+        if (self.new)(fp) && self.met.insert(fp) {
+            self.added += 1;
+            let c = P::invariants_hold(t);
+            if self.stop.is_some() {
+                // the replay finds the state, and queues it unless it fails
+                if c != 0 {
+                    self.unqueued += 1;
+                    self.replay = Replay::Ended;
+                }
+            } else if c != 0 {
+                self.stop = Some(SafetyStop::Invariant(c));
+                self.unqueued += 1;
+                self.replay = Replay::after::<P>(c);
+            } else if self.keep {
+                self.next.push(*t);
+            }
+        }
+    }
+
+    fn overflow(&mut self) {
+        // TLC never generates the successor whose evaluation raised its error; a value past
+        // the layout's limit is the layout's, which a wider one settles
+        if self.stop.is_none() && std::mem::take(&mut self.building) {
+            self.generated -= 1;
+            self.uncounted = true;
+        }
+        // an error expanding the state again ends TLC's replay
+        if self.replay == Replay::Running {
+            self.replay = Replay::Ended;
+        }
+        self.stop.get_or_insert(SafetyStop::Overflow);
+    }
+
+    fn pruned(&mut self, code: u32) {
+        self.building = false;
+        if self.stop.is_some() {
+            // the replay checks a pruned successor too, and a failure there ends it
+            if self.replay == Replay::Running && !matches!(PrunedFail::parse::<P>(code), PrunedFail::Property { .. }) {
+                self.replay = Replay::Ended;
+            }
+            return;
+        }
+        match PrunedFail::parse::<P>(code) {
+            PrunedFail::Invariant(c) => self.stop = Some(SafetyStop::Invariant(c)),
+            PrunedFail::Truncated => self.stop = Some(SafetyStop::Overflow),
+            // the liveness pass checks a PROPERTY's conjuncts
+            PrunedFail::Property { .. } => {}
+        }
+    }
+}
+
+/// Expands `level`, the `width` states of depth `start.0` in the order of TLC's queue, on one
+/// worker up to the first failure TLC meets there: a new successor or a successor the
+/// CONSTRAINT prunes that fails an invariant, a successor that leaves the encoding or raises
+/// TLC's error, or, with `deadlock`, a state with no successor. `start` is the depth and the
+/// search's generated and distinct counts as the level started, and `new(fp)` whether a kept
+/// successor's fingerprint was first found in this level. The level's new states are kept
+/// when `keep`. A model with TLC's runtime operators runs it inside [`replay_quietly`], so it
+/// has no effect
+pub(crate) fn run_level<'s, P: Spec>(level: impl IntoIterator<Item = &'s P::St>, width: u64, start: (u64, u64, u64), new: &dyn Fn(u64) -> bool, keep: bool, deadlock: bool) -> LevelRun<P::St>
+where
+    P::St: 's,
+{
+    let mut sink = OrderSink::<P> { new, met: Default::default(), keep, next: Vec::new(), generated: 0, building: false, uncounted: false, added: 0, stop: None, unqueued: 0, replay: Replay::Off };
+    for (i, s) in level.into_iter().enumerate() {
+        let from = ExpandFrom::now::<P>();
+        if P::successors(s, false, &mut sink) == 0 && deadlock && sink.stop.is_none() {
+            sink.stop = Some(SafetyStop::Deadlock);
+        }
+        if std::mem::take(&mut sink.uncounted) && overflow_counts::<P>(s, &from) {
+            sink.generated += 1;
+        }
+        if let Some(stop) = sink.stop {
+            let (depth, generated, distinct) = start;
+            let at = crate::progress::Stop {
+                start,
+                depth: depth + u64::from(sink.added > 0),
+                generated: generated + sink.generated,
+                distinct: distinct + sink.added,
+                queue: (width - 1 - i as u64) + sink.added - sink.unqueued,
+            };
+            return LevelRun::Stopped(LevelStop { stop, at });
+        }
+    }
+    LevelRun::Done { next: sink.next, generated: sink.generated }
+}
+
+/// Distinct states past which `recount_stop` gives up: it holds each one's fingerprint and a
+/// level's states in memory, on one worker
+const RECOUNT_STATES: u64 = 1 << 22;
+
+/// How to rerun a search whose failure `recount_stop` could not place: the plain search on
+/// one worker keeps each level in TLC's order, so it places the failure with no replay
+const RECOUNT_RERUN: &str = "rerun with --threads 1 and without --compact or --spill";
+
+/// Runs `replay`, which explores states the search already explored, as the search ran them
+/// but with no effect, for a model with TLC's runtime operators: no print, and the registers
+/// from `regs`, as the search had them where the replay starts, with the writes on so each
+/// state reads what the search read there. A model that writes no register needs no `regs`.
+/// Puts the effects and TLCGet("level") back as they were after
+pub(crate) fn replay_quietly<P: Spec, R>(regs: Option<&std::collections::BTreeMap<i64, i64>>, replay: impl FnOnce() -> R) -> R {
+    if P::meta().runtime.is_none() {
+        return replay();
+    }
+    let level = crate::rt::level();
+    let was = crate::rt::mute(crate::rt::Mute::All);
+    if let Some(r) = regs {
+        crate::rt::restore(r);
+        crate::rt::mute(crate::rt::Mute::Prints);
+    }
+    let out = replay();
+    crate::rt::mute(was);
+    crate::rt::set_level(u64::try_from(level).unwrap_or(0));
+    out
+}
+
+/// The first failure a one-worker search from Init meets, with TLC's totals there, for a
+/// search that no longer holds the failing level's states or did not expand it in TLC's order
+/// (`--compact`, `--spill`, several workers). A model that writes TLC's registers cannot be
+/// searched again from Init, as its registers were Init's only once
+pub(crate) fn recount_stop<P: Spec>(deadlock: bool) -> StopReplay {
+    if P::meta().runtime.is_some_and(|r| r.one_worker) || crate::init_order::first_failure::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Distinct).is_some() {
+        return StopReplay::NoFailure;
+    }
+    replay_quietly::<P, _>(None, || recount_from_init::<P>(deadlock))
+}
+
+/// [`recount_stop`] once its effects are off, setting TLCGet("level") as the search does
+fn recount_from_init<P: Spec>(deadlock: bool) -> StopReplay {
+    let mut seen = std::collections::HashSet::new();
+    let mut cur = Vec::new();
+    crate::rt::set_level(0);
+    for s in P::init() {
+        if seen.insert(P::fingerprint(s)) {
+            if P::invariants_hold(s) != 0 {
+                return StopReplay::NoFailure;
+            }
+            cur.push(*s);
+        }
+    }
+    let (mut depth, mut generated) = (0, P::meta().init_generated);
+    while !cur.is_empty() {
+        if seen.len() as u64 > RECOUNT_STATES {
+            return StopReplay::TooLarge;
+        }
+        depth += 1;
+        crate::rt::set_level(depth);
+        let start = (depth, generated, seen.len() as u64);
+        match run_level::<P>(&cur, cur.len() as u64, start, &|fp| !seen.contains(&fp), true, deadlock) {
+            LevelRun::Stopped(s) => return StopReplay::Found(s),
+            LevelRun::Done { next, generated: g } => {
+                generated += g;
+                seen.extend(next.iter().map(P::fingerprint));
+                cur = next;
+            }
+        }
+    }
+    StopReplay::NoFailure
 }
 
 /// [`check`] for a failure found by Init's ordered walk, preserving the failing initial state
@@ -1187,6 +1626,7 @@ macro_rules! models {
                             action: $name::live::ACTION,
                             checks: $name::live::CHECKS,
                             tableau: Some($name::live::TABLEAU_ATOMS),
+                            solutions: $name::live::SOLUTIONS,
                         },
                         intern: $crate::intern_of!($name),
                         runtime: $crate::__runtime_meta!($name $($rt)?),
@@ -1313,12 +1753,20 @@ macro_rules! models {
                     $name::live::step_fault(s, t)
                 }
 
+                fn atom_fault(s: &Self::St, t: &Self::St, k: u32) -> u32 {
+                    $name::live::atom_fault(s, t, k)
+                }
+
                 fn live_step(s: &Self::St, t: &Self::St, real: bool, out: &mut [u64]) -> u32 {
                     $name::live::step(s, t, real, out)
                 }
 
                 fn live_tableau(s: &Self::St, out: &mut [u64]) -> u32 {
                     $name::live::tableau(s, out)
+                }
+
+                fn live_init(s: &Self::St, out: &mut [u64]) -> Option<u32> {
+                    Some($name::live::init(s, out))
                 }
             }
         )*
@@ -1411,6 +1859,8 @@ models! {
     live_eachdone => "../../model/gen/live_eachdone.rs",
     live_loop => "../../model/gen/live_loop.rs",
     live_anglestutter => "../../model/gen/live_anglestutter.rs",
+    live_square_order => "../../model/gen/live_square_order.rs",
+    live_source_atom => "../../model/gen/live_source_atom.rs",
     live_counter => "../../model/gen/live_counter.rs",
     live_counter_action => "../../model/gen/live_counter_action.rs",
     live_counter_init => "../../model/gen/live_counter_init.rs",
@@ -1419,6 +1869,13 @@ models! {
     live_review_mixed => "../../model/gen/live_review_mixed.rs",
     live_strong_only => "../../model/gen/live_strong_only.rs",
     live_action_order => "../../model/gen/live_action_order.rs",
+    live_pure_order => "../../model/gen/live_pure_order.rs",
+    live_init_order => "../../model/gen/live_init_order.rs",
+    live_init_replay => "../../model/gen/live_init_replay.rs",
+    live_init_prune_div => "../../model/gen/live_init_prune_div.rs",
+    live_safety_order => "../../model/gen/live_safety_order.rs",
+    live_safety_order_dead => "../../model/gen/live_safety_order_dead.rs",
+    live_fair_walk => "../../model/gen/live_fair_walk.rs",
     live_ewd998_atd => "../../model/gen/live_ewd998_atd.rs",
     live_aba_asyn_byz => "../../model/gen/live_aba_asyn_byz.rs",
     trace_pruned => "../../model/gen/trace_pruned.rs",
@@ -1939,24 +2396,28 @@ struct Fresh<St> {
 /// Filters one level's candidates against `v` and adds the new ones to it; clears the
 /// level table's slots as it goes, so the next level starts from an empty one
 ///
-/// `before` states are in `v` already and the candidates come from level `depth`. `expanded`
+/// `tot.distinct` states are in `v` already and the candidates come from level `tot.depth`, 0
+/// for Init's. `expanded`
 /// holds the error bits and the lowest invariant code expanding the level set, a pruned state's
 /// failed invariant, a deadlock or a full level table among them, so the level weighs them
 /// with the filter's invariants as the plain search weighs one level's failures (`check`),
 /// and the late failures the expansion met past a full level table, which every candidate
 /// precedes ([`Late`]). `checks` says whether the new candidates' invariants are checked here,
-/// or, for Init's states, were checked with their effects by Init's walk before
+/// or, for Init's states, were checked with their effects by Init's walk before. The level's
+/// states are gone by then, so a failure past Init takes TLC's totals at it from a search from
+/// Init again (`recount_stop`), which reports deadlocks when `deadlock`
 #[allow(clippy::too_many_arguments)]
 fn filter_insert<P: Spec>(
     cands: &[Vec<(P::St, u64, usize)>],
     level: &FpTable,
     v: &CSet,
     threads: usize,
-    before: u64,
-    depth: u64,
+    tot: &Totals,
     expanded: Expansion,
     checks: crate::spill::SeedChecks,
+    deadlock: bool,
 ) -> Result<Vec<Vec<P::St>>> {
+    let (before, depth) = (tot.distinct, tot.depth);
     let check_new = checks == crate::spill::SeedChecks::Check;
     let fresh = par_over(
         cands,
@@ -1981,10 +2442,24 @@ fn filter_insert<P: Spec>(
             }
         },
     );
-    let inv = fresh.iter().fold(expanded.inv, |a, f| first_failure(a, f.inv));
+    let mut multi_inv = false;
+    let inv = fresh.iter().fold(expanded.inv, |a, f| {
+        if a != 0 && f.inv != 0 && a != f.inv {
+            multi_inv = true;
+        }
+        first_failure(a, f.inv)
+    });
     let err = fresh.iter().fold(expanded.err, |a, f| a | f.err);
     let (err, inv) = weigh(err, inv, expanded.late);
-    check::<P>(err, inv)?;
+    if depth > 0 {
+        // also treat multiple configured invariants in a single worker bucket as ambiguous if
+        // recount_stop ever passes RECOUNT_STATES
+        let multi = multi_inv || P::meta().invariant_names.len() > 1;
+        check_level_stop::<P>(err, inv, multi, || recount_stop::<P>(deadlock))?;
+    } else {
+        // Init's walk stopped at the first of Init's failures in TLC's order before the seed
+        check::<P>(err, inv)?;
+    }
 
     // the filter phase has ended, so these inserts race only with each other, and every key is
     // distinct: the level table let one copy of each through
@@ -2032,7 +2507,7 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
             // stops the run after the filter
             let mut found = Expansion::default();
             found.add(&seed);
-            let cur = filter_insert::<P>(&seed.cand.0, &level, &v, threads, 0, 0, Expansion { inv: 0, ..found }, seed_checks)?;
+            let cur = filter_insert::<P>(&seed.cand.0, &level, &v, threads, &tot, Expansion { inv: 0, ..found }, seed_checks, deadlock)?;
             init_error::<P>()?;
             tot.init = cur.iter().map(|c| c.len() as u64).sum::<u64>();
             tot.distinct += tot.init;
@@ -2059,7 +2534,8 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
         tot.depth += 1;
         crate::rt::set_level(tot.depth);
         tot.widest = tot.widest.max(width as u64);
-        crate::progress::level(tot.depth, tot.gen_all, tot.distinct, width as u64);
+        let gen_all0 = tot.gen_all;
+        crate::progress::level(tot.depth, gen_all0, tot.distinct, width as u64);
         let sinks = par_over(&cur, threads, || LevelSink::<P>::new(&level), |sink, s| {
             if P::successors(s, inline, sink) == 0 && deadlock {
                 sink.deadlock();
@@ -2075,14 +2551,27 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
             cands.extend(s.cand.0);
         }
 
-        // a deadlock outranks whatever the filter could find in the level
+        // a deadlock ends the level before the filter: replay in TLC's one-worker order to pick
+        // whichever failure TLC meets first along with its totals (`cur` is already in that order
+        // on one worker; with several workers, recount from Init)
         if found.err & ERR_DEADLOCK != 0 {
-            check::<P>(found.err, 0)?;
+            check_level_stop::<P>(found.err, found.inv, P::meta().invariant_names.len() > 1, || {
+                if threads == 1 {
+                    // --compact refuses a model that writes TLC's registers
+                    let run = || run_level::<P>(cur.iter().flatten(), width as u64, (tot.depth, gen_all0, tot.distinct), &|fp| !v.has(fp), false, deadlock);
+                    match replay_quietly::<P, _>(None, run) {
+                        LevelRun::Stopped(s) => StopReplay::Found(s),
+                        LevelRun::Done { .. } => StopReplay::NoFailure,
+                    }
+                } else {
+                    recount_stop::<P>(deadlock)
+                }
+            })?;
         }
 
         // this level's states are expanded; free them before the filter allocates the next
         drop(std::mem::take(&mut cur));
-        cur = filter_insert::<P>(&cands, &level, &v, threads, tot.distinct, tot.depth, found, crate::spill::SeedChecks::Check)?;
+        cur = filter_insert::<P>(&cands, &level, &v, threads, &tot, found, crate::spill::SeedChecks::Check, deadlock)?;
         tot.distinct += cur.iter().map(|c| c.len() as u64).sum::<u64>();
     }
 
@@ -3144,6 +3633,8 @@ fn cpu_live<P: Spec>(args: &GenArgs, threads: usize, slots: u64, live: &dyn Fn()
         let (inline, caps, decode, deadlock) = (args.inline, &args.live_caps, !args.trace.no_trace, args.deadlock::<P>());
         Some(match args.liveness_engine {
             LiveEngine::Tarjan => live().and_then(|l| crate::liveness::run::<P>(inline, threads, decode, deadlock, &l, args.symmetry_liveness)),
+            // the other passes expand states out of the search's order, some more than once
+            _ if P::meta().runtime.is_some() => Err(eyre!("{RUNTIME_OPERATORS}, which only the tarjan liveness pass runs as TLC does; use --liveness-engine tarjan")),
             _ if P::meta().symmetry => Err(eyre!("the coloring pass does not check liveness under SYMMETRY; use --liveness-engine tarjan")),
             // its graph's nodes are states, where TLC's under a VIEW are views
             _ if P::meta().view => Err(eyre!("the coloring pass does not check liveness under a VIEW; use --liveness-engine tarjan")),
@@ -3453,6 +3944,8 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             crate::progress::level(tot.depth, tot.gen_all, tot.distinct, width);
         }
         crate::rt::set_level(tot.depth);
+        // TLC's registers as the level starts, which a replay of the level reads again
+        let regs = P::meta().runtime.filter(|r| r.one_worker).map(|_| crate::rt::snapshot());
 
         let single = seed || threads == 1;
         let chunks = if single { Vec::new() } else { chunks_of(&cur) };
@@ -3665,37 +4158,53 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         }
 
         // the liveness pass sizes its own graph, which --slots does not bound, so a full table
-        // hands the run to it rather than stop where the pass would not
-        if props == Props::Checked && part.err & ERR_TABLE_FULL != 0 {
+        // hands the run to it rather than stop where the pass would not; likewise a step that
+        // failed a PROPERTY hands off to the pass so TLC's exact per-state failure order and
+        // counts win
+        if props == Props::Checked && (part.err & ERR_TABLE_FULL != 0 || failed.load(Ordering::Relaxed)) {
             return Err(Report::new(ToLiveness));
         }
-        // a level's errors stop the run once all of it has run, whichever worker found them;
-        // one that stopped in TLC's order reports TLC's totals at the failure it met
         let (err, inv) = weigh(part.err, part.inv, part.late);
-        if let Err(mut e) = check::<P>(err, inv) {
-            if stopped_in_order
-                && let Some(SinkCut::Counted { generated, added, queued }) = part.cut
-                && let Some(stop) = e.downcast_mut::<Stopped>()
-            {
-                // the states expanded through the one that met the failure leave the rest of
-                // the level queued, and TLC's depth is that of the last new state it found
-                let expanded = cur[..cursor.0].iter().map(|v| v.len() as u64).sum::<u64>() + cursor.1 as u64;
-                stop.cutoff = Some(Cutoff::Level(LevelCut {
-                    depth: tot.depth + u64::from(added > 0),
-                    generated: tot.gen_all + generated,
-                    distinct: tot.distinct + added,
-                    queue: width - expanded + queued,
-                    init: tot.init,
-                    init_generated: P::meta().init_generated,
-                }));
+        if seed || stopped_in_order {
+            // a level's errors stop the run once all of it has run; one that stopped in TLC's
+            // order reports TLC's totals at the failure it met
+            if let Err(mut e) = check::<P>(err, inv) {
+                if stopped_in_order
+                    && let Some(SinkCut::Counted { generated, added, queued }) = part.cut
+                    && let Some(stop) = e.downcast_mut::<Stopped>()
+                {
+                    // the states expanded through the one that met the failure leave the rest of
+                    // the level queued, and TLC's depth is that of the last new state it found
+                    let expanded = cur[..cursor.0].iter().map(|v| v.len() as u64).sum::<u64>() + cursor.1 as u64;
+                    stop.cutoff = Some(Cutoff::Level(LevelCut {
+                        depth: tot.depth + u64::from(added > 0),
+                        generated: tot.gen_all + generated,
+                        distinct: tot.distinct + added,
+                        queue: width - expanded + queued,
+                        init: tot.init,
+                        init_generated: P::meta().init_generated,
+                    }));
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-        // the liveness pass checks a PROPERTY's steps after the level's invariants, deadlock
-        // and errors, as TLC does, each level's once its new states hold them; the initial
-        // states' predicates were checked as Init generated them
-        if props == Props::Checked && failed.load(Ordering::Relaxed) {
-            return Err(Report::new(ToLiveness));
+        } else {
+            // any other level's errors, whichever worker found them, replay in TLC's one-worker
+            // order so verdict, trace and totals agree: on one worker `cur` is already in that
+            // order (with new states in `part.next` and `part.pending`); with several workers,
+            // recount from Init so worker chunk order cannot change the stop
+            check_level_stop::<P>(err, inv, P::meta().invariant_names.len() > 1, || {
+                if threads == 1 {
+                    let mut new: std::collections::HashSet<u64> = part.next.iter().flatten().map(P::fingerprint).collect();
+                    new.extend(table.lacks::<P>(&part.pending, threads).into_iter().map(P::fingerprint));
+                    let run = || run_level::<P>(cur.iter().flatten(), width, (tot.depth, tot.gen_all, tot.distinct), &|fp| new.contains(&fp), false, deadlock);
+                    match replay_quietly::<P, _>(regs.as_ref(), run) {
+                        LevelRun::Stopped(s) => StopReplay::Found(s),
+                        LevelRun::Done { .. } => StopReplay::NoFailure,
+                    }
+                } else {
+                    recount_stop::<P>(deadlock)
+                }
+            })?;
         }
         if seed {
             init_error::<P>()?;
@@ -3773,9 +4282,15 @@ pub mod gpu {
 
     /// `check` over a launch's stats. No kernel sees a pruned initial state, since the
     /// generated model decides those when it is generated: Init's walk stops the run at the
-    /// first of Init's failures before the seed ([`seed_checks`])
-    fn check_stats<P: Spec>(st: &[u64], deadlock: bool) -> Result<()> {
-        check::<P>(mask_deadlock(st[3], deadlock), inv_code(st[4]))
+    /// first of Init's failures before the seed ([`seed_checks`]). A later level's failure
+    /// replays in TLC's order for its totals ([`check_level_stop`])
+    fn check_stats<P: Spec>(st: &[u64], depth: u64, deadlock: bool) -> Result<()> {
+        let (err, inv) = (mask_deadlock(st[3], deadlock), inv_code(st[4]));
+        if depth > 0 {
+            check_level_stop::<P>(err, inv, P::meta().invariant_names.len() > 1, || recount_stop::<P>(deadlock))
+        } else {
+            check::<P>(err, inv)
+        }
     }
 
     /// Init's states in TLC's order, before the kernels seed them, stopping at the first
@@ -3884,7 +4399,7 @@ pub mod gpu {
             let t_level = Instant::now();
             let n_cand = stream.clone_dtoh(&cand_len)?[0];
             let st = stream.clone_dtoh(&stats)?;
-            check_stats::<P>(&st, deadlock)?;
+            check_stats::<P>(&st, tot.depth, deadlock)?;
             if tot.depth == 0 {
                 init_error::<P>()?;
             }
@@ -3999,7 +4514,7 @@ pub mod gpu {
         loop {
             let n_cur = stream.clone_dtoh(&next_len)?[0];
             let st = stream.clone_dtoh(&stats)?;
-            check_stats::<P>(&st, deadlock)?;
+            check_stats::<P>(&st, tot.depth, deadlock)?;
             if tot.depth == 0 {
                 init_error::<P>()?;
                 tot.init = n_cur;
@@ -4043,6 +4558,25 @@ pub mod gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failure_past_the_replay_limit_stops_without_totals() {
+        // the level's counts as it started are not TLC's at the failure, so the run stops with
+        // a typed error the runner prints no totals for
+        let e = check_level_stop::<pc_r2::Params>(ERR_DEADLOCK, 0, false, || StopReplay::TooLarge).unwrap_err();
+        assert!(!e.downcast_ref::<RecountLimit>().expect("a recount limit").ambiguous);
+        assert_eq!(
+            e.to_string(),
+            "the run failed in a level past the 4194304-state replay limit, so warpspec cannot recount TLC's totals at the failure; rerun with --threads 1 and without --compact or --spill"
+        );
+        // a deadlock beside a violated invariant leaves which one TLC reports first unknown too
+        let e = check_level_stop::<pc_r2::Params>(ERR_DEADLOCK | ERR_INVARIANT, 1, false, || StopReplay::TooLarge).unwrap_err();
+        assert!(e.downcast_ref::<RecountLimit>().expect("a recount limit").ambiguous);
+        assert_eq!(
+            e.to_string(),
+            "the failing level had multiple failures past the 4194304-state replay limit, so warpspec cannot tell which failure TLC reports first; rerun with --threads 1 and without --compact or --spill"
+        );
+    }
 
     #[test]
     fn enabled_over_a_cut_short_append_stops_the_run() {

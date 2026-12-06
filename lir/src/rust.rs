@@ -332,7 +332,8 @@ struct LiveCode {
     state_atoms: u64,
     step_atoms: u64,
     /// `state` and `step`, renamed `live_state` and `live_step`, with `out` given its length,
-    /// and `step_fault`, renamed `live_step_fault`, where the model has it
+    /// `step_fault`, renamed `live_step_fault`, `init`, renamed `live_init` with `out` given its
+    /// length, and `atom_fault`, renamed `live_atom_fault`, where the model has them
     fns: Vec<(ItemFn, Sig)>,
     tables: BTreeMap<String, Table>,
 }
@@ -365,6 +366,7 @@ impl LiveCode {
             ("init", "INIT"),
             ("action", "ACTION"),
             ("checks", "CHECKS"),
+            ("solutions", "SOLUTIONS"),
         ] {
             tables.insert(
                 key.to_string(),
@@ -407,6 +409,41 @@ impl LiveCode {
         }) {
             let mut f = (*f).clone();
             f.sig.ident = syn::Ident::new("live_step_fault", f.sig.ident.span());
+            let sig = m.sig(&f)?;
+            fns.push((f, sig));
+        }
+        // the PROPERTIES' initial predicates alone, which the CPU's replay of Init after an
+        // error in an initial state's tableau checks and a model generated before it lacks
+        if let Some(f) = items.iter().find_map(|it| match it {
+            Item::Fn(f) if f.sig.ident == "init" => Some(f),
+            _ => None,
+        }) {
+            let mut f = (*f).clone();
+            f.sig.ident = syn::Ident::new("live_init", f.sig.ident.span());
+            let out = f
+                .sig
+                .inputs
+                .iter_mut()
+                .find_map(|a| match a {
+                    FnArg::Typed(pt) if matches!(&*pt.pat, Pat::Ident(i) if i.ident == "out") => {
+                        Some(pt)
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| "live::init has no out parameter".to_string())?;
+            *out.ty = syn::parse_str::<Type>(&format!("&mut [u64; {}]", words(state_atoms)))
+                .map_err(|e| e.to_string())?;
+            let sig = m.sig(&f)?;
+            fns.push((f, sig));
+        }
+        // one atom's checks told apart, which a run reads once an atom raised an error and a
+        // model generated before it lacks
+        if let Some(f) = items.iter().find_map(|it| match it {
+            Item::Fn(f) if f.sig.ident == "atom_fault" => Some(f),
+            _ => None,
+        }) {
+            let mut f = (*f).clone();
+            f.sig.ident = syn::Ident::new("live_atom_fault", f.sig.ident.span());
             let sig = m.sig(&f)?;
             fns.push((f, sig));
         }

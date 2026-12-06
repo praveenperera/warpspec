@@ -367,10 +367,13 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v10: u64 = (s[0] >> 12) & 0x3;
             let v11: u64 = (s[0] >> 14) & 0x3;
             let v12: u64 = (s[0] >> 16) & 0x3;
+            let v786: u64 = (v10) as u64;
+            let v787: u64 = (v11) as u64;
+            let v788: u64 = (v12) as u64;
             t[0] = (t[0] & !0xc0000) | (v3 << 18);
-            t[0] = (t[0] & !0x300000) | (v10 << 20);
-            t[0] = (t[0] & !0xc00000) | (v11 << 22);
-            t[0] = (t[0] & !0x3000000) | (v12 << 24);
+            t[0] = (t[0] & !0x300000) | (v786 << 20);
+            t[0] = (t[0] & !0xc00000) | (v787 << 22);
+            t[0] = (t[0] & !0x3000000) | (v788 << 24);
             (1 << 2) | BUILT
         },
         1 => 'b: {
@@ -379,10 +382,13 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v27: u64 = (s[0] >> 12) & 0x3;
             let v28: u64 = (s[0] >> 14) & 0x3;
             let v29: u64 = (s[0] >> 16) & 0x3;
+            let v789: u64 = (v27) as u64;
+            let v790: u64 = (v28) as u64;
+            let v791: u64 = (v29) as u64;
             t[0] = (t[0] & !0xc0000) | (v20 << 18);
-            t[0] = (t[0] & !0xc000000) | (v27 << 26);
-            t[0] = (t[0] & !0x30000000) | (v28 << 28);
-            t[0] = (t[0] & !0xc0000000) | (v29 << 30);
+            t[0] = (t[0] & !0xc000000) | (v789 << 26);
+            t[0] = (t[0] & !0x30000000) | (v790 << 28);
+            t[0] = (t[0] & !0xc0000000) | (v791 << 30);
             (1 << 2) | BUILT
         },
         2 => 'b: {
@@ -721,9 +727,12 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v758: bool = (v757 >> 1) & 1 != 0;
             let v759: u64 = v737 | v738;
             let v760: u64 = if v758 { v759 } else { 0x0u64 };
-            t[0] = (t[0] & !0x3000) | (v752 << 12);
-            t[0] = (t[0] & !0xc000) | (v754 << 14);
-            t[0] = (t[0] & !0x30000) | (v756 << 16);
+            let v792: u64 = (v752) as u64;
+            let v793: u64 = (v754) as u64;
+            let v794: u64 = (v756) as u64;
+            t[0] = (t[0] & !0x3000) | (v792 << 12);
+            t[0] = (t[0] & !0xc000) | (v793 << 14);
+            t[0] = (t[0] & !0x30000) | (v794 << 16);
             t[0] = (t[0] & !0xc0000) | (v757 << 18);
             t[0] = (t[0] & !0x300000) | (0u64 << 20);
             t[0] = (t[0] & !0xc00000) | (0u64 << 22);
@@ -753,9 +762,12 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v783: bool = (v782 >> 0) & 1 != 0;
             let v784: u64 = v761 | v764;
             let v785: u64 = if v783 { v784 } else { 0x0u64 };
-            t[0] = (t[0] & !0x3000) | (v777 << 12);
-            t[0] = (t[0] & !0xc000) | (v779 << 14);
-            t[0] = (t[0] & !0x30000) | (v781 << 16);
+            let v795: u64 = (v777) as u64;
+            let v796: u64 = (v779) as u64;
+            let v797: u64 = (v781) as u64;
+            t[0] = (t[0] & !0x3000) | (v795 << 12);
+            t[0] = (t[0] & !0xc000) | (v796 << 14);
+            t[0] = (t[0] & !0x30000) | (v797 << 16);
             t[0] = (t[0] & !0xc0000) | (v782 << 18);
             t[0] = (t[0] & !0xc000000) | (0u64 << 26);
             t[0] = (t[0] & !0x30000000) | (0u64 << 28);
@@ -779,6 +791,9 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v10: u64 = (s[0] >> 12) & 0x3;
             let v11: u64 = (s[0] >> 14) & 0x3;
             let v12: u64 = (s[0] >> 16) & 0x3;
+            let v786: u64 = (v10) as u64;
+            let v787: u64 = (v11) as u64;
+            let v788: u64 = (v12) as u64;
             0
         },
         1 => 'b: {
@@ -787,6 +802,9 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v27: u64 = (s[0] >> 12) & 0x3;
             let v28: u64 = (s[0] >> 14) & 0x3;
             let v29: u64 = (s[0] >> 16) & 0x3;
+            let v789: u64 = (v27) as u64;
+            let v790: u64 = (v28) as u64;
+            let v791: u64 = (v29) as u64;
             0
         },
         2 => 'b: {
@@ -1029,6 +1047,9 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v758: bool = (v757 >> 1) & 1 != 0;
             let v759: u64 = v737 | v738;
             let v760: u64 = if v758 { v759 } else { 0x0u64 };
+            let v792: u64 = (v752) as u64;
+            let v793: u64 = (v754) as u64;
+            let v794: u64 = (v756) as u64;
             0
         },
         47 => 'b: {
@@ -1051,6 +1072,9 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v783: bool = (v782 >> 0) & 1 != 0;
             let v784: u64 = v761 | v764;
             let v785: u64 = if v783 { v784 } else { 0x0u64 };
+            let v795: u64 = (v777) as u64;
+            let v796: u64 = (v779) as u64;
+            let v797: u64 = (v781) as u64;
             0
         },
         _ => FAULT_OVERFLOW,
@@ -1129,10 +1153,13 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v10: u64 = (s[0] >> 12) & 0x3;
             let v11: u64 = (s[0] >> 14) & 0x3;
             let v12: u64 = (s[0] >> 16) & 0x3;
+            let v786: u64 = (v10) as u64;
+            let v787: u64 = (v11) as u64;
+            let v788: u64 = (v12) as u64;
             t[0] = (t[0] & !0xc0000) | (v3 << 18);
-            t[0] = (t[0] & !0x300000) | (v10 << 20);
-            t[0] = (t[0] & !0xc00000) | (v11 << 22);
-            t[0] = (t[0] & !0x3000000) | (v12 << 24);
+            t[0] = (t[0] & !0x300000) | (v786 << 20);
+            t[0] = (t[0] & !0xc00000) | (v787 << 22);
+            t[0] = (t[0] & !0x3000000) | (v788 << 24);
             (1 << 2) | BUILT
         };
         let c = r & 3;
@@ -1164,10 +1191,13 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v27: u64 = (s[0] >> 12) & 0x3;
             let v28: u64 = (s[0] >> 14) & 0x3;
             let v29: u64 = (s[0] >> 16) & 0x3;
+            let v789: u64 = (v27) as u64;
+            let v790: u64 = (v28) as u64;
+            let v791: u64 = (v29) as u64;
             t[0] = (t[0] & !0xc0000) | (v20 << 18);
-            t[0] = (t[0] & !0xc000000) | (v27 << 26);
-            t[0] = (t[0] & !0x30000000) | (v28 << 28);
-            t[0] = (t[0] & !0xc0000000) | (v29 << 30);
+            t[0] = (t[0] & !0xc000000) | (v789 << 26);
+            t[0] = (t[0] & !0x30000000) | (v790 << 28);
+            t[0] = (t[0] & !0xc0000000) | (v791 << 30);
             (1 << 2) | BUILT
         };
         let c = r & 3;
@@ -2541,9 +2571,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v758: bool = (v757 >> 1) & 1 != 0;
             let v759: u64 = v737 | v738;
             let v760: u64 = if v758 { v759 } else { 0x0u64 };
-            t[0] = (t[0] & !0x3000) | (v752 << 12);
-            t[0] = (t[0] & !0xc000) | (v754 << 14);
-            t[0] = (t[0] & !0x30000) | (v756 << 16);
+            let v792: u64 = (v752) as u64;
+            let v793: u64 = (v754) as u64;
+            let v794: u64 = (v756) as u64;
+            t[0] = (t[0] & !0x3000) | (v792 << 12);
+            t[0] = (t[0] & !0xc000) | (v793 << 14);
+            t[0] = (t[0] & !0x30000) | (v794 << 16);
             t[0] = (t[0] & !0xc0000) | (v757 << 18);
             t[0] = (t[0] & !0x300000) | (0u64 << 20);
             t[0] = (t[0] & !0xc00000) | (0u64 << 22);
@@ -2596,9 +2629,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v783: bool = (v782 >> 0) & 1 != 0;
             let v784: u64 = v761 | v764;
             let v785: u64 = if v783 { v784 } else { 0x0u64 };
-            t[0] = (t[0] & !0x3000) | (v777 << 12);
-            t[0] = (t[0] & !0xc000) | (v779 << 14);
-            t[0] = (t[0] & !0x30000) | (v781 << 16);
+            let v795: u64 = (v777) as u64;
+            let v796: u64 = (v779) as u64;
+            let v797: u64 = (v781) as u64;
+            t[0] = (t[0] & !0x3000) | (v795 << 12);
+            t[0] = (t[0] & !0xc000) | (v796 << 14);
+            t[0] = (t[0] & !0x30000) | (v797 << 16);
             t[0] = (t[0] & !0xc0000) | (v782 << 18);
             t[0] = (t[0] & !0xc000000) | (0u64 << 26);
             t[0] = (t[0] & !0x30000000) | (0u64 << 28);
@@ -2654,127 +2690,127 @@ pub const PRUNED_TRUNCATED: u32 = 1 << 27;
 /// when a check its evaluation raised failed
 #[inline(always)]
 pub fn invariants_hold(s: &State, p: &Params) -> u32 {
-    let v786: u64 = (s[0] >> 12) & 0x3;
-    let v787: u64 = (s[0] >> 14) & 0x3;
-    let v788: u64 = (s[0] >> 16) & 0x3;
-    let v789: bool = (0xfu64 >> v786) & 1 != 0;
-    let v790: bool = (0xfu64 >> v787) & 1 != 0;
-    let v791: bool = v789 & v790;
-    let v792: bool = (0xfu64 >> v788) & 1 != 0;
-    let v793: bool = v791 & v792;
-    let v794: u64 = (s[0] >> 18) & 0x3;
-    let v795: u64 = (s[0] >> 20) & 0x3;
-    let v796: u64 = (s[0] >> 22) & 0x3;
-    let v797: u64 = (s[0] >> 24) & 0x3;
-    let v798: u64 = (s[0] >> 26) & 0x3;
-    let v799: u64 = (s[0] >> 28) & 0x3;
-    let v800: u64 = (s[0] >> 30) & 0x3;
-    let v801: bool = (0xfu64 >> v795) & 1 != 0;
-    let v802: bool = (0xfu64 >> v796) & 1 != 0;
+    let v798: u64 = (s[0] >> 12) & 0x3;
+    let v799: u64 = (s[0] >> 14) & 0x3;
+    let v800: u64 = (s[0] >> 16) & 0x3;
+    let v801: bool = (0xfu64 >> v798) & 1 != 0;
+    let v802: bool = (0xfu64 >> v799) & 1 != 0;
     let v803: bool = v801 & v802;
-    let v804: bool = (0xfu64 >> v797) & 1 != 0;
+    let v804: bool = (0xfu64 >> v800) & 1 != 0;
     let v805: bool = v803 & v804;
-    let v806: bool = (0xfu64 >> v798) & 1 != 0;
-    let v807: bool = (0xfu64 >> v799) & 1 != 0;
-    let v808: bool = v806 & v807;
-    let v809: bool = (0xfu64 >> v800) & 1 != 0;
-    let v810: bool = v808 & v809;
-    let v811: bool = v805 & v810;
-    let v812: bool = v793 & v811;
-    let v813: u64 = (s[0] >> 0) & 0x7;
-    let v814: u64 = (s[0] >> 3) & 0x7;
-    let v815: u64 = (s[0] >> 6) & 0x7;
-    let v816: u64 = (s[0] >> 9) & 0x7;
-    let v817: bool = (v794 >> 0) & 1 != 0;
-    let v818: bool = (v794 >> 1) & 1 != 0;
-    let v819: bool = v786 == v795;
-    let v820: bool = !v819;
-    let v821: bool = (v813 >> 0) & 1 != 0;
-    let v822: bool = !v821;
-    let v823: bool = v820 & v822;
-    let v824: bool = !v823;
-    let v825: bool = (v815 >> 0) & 1 != 0;
-    let v826: bool = v824 | v825;
-    let v827: bool = v787 == v796;
-    let v828: bool = !v827;
-    let v829: bool = (v813 >> 1) & 1 != 0;
-    let v830: bool = !v829;
-    let v831: bool = v828 & v830;
-    let v832: bool = !v831;
-    let v833: bool = (v815 >> 1) & 1 != 0;
-    let v834: bool = v832 | v833;
-    let v835: bool = v826 & v834;
-    let v836: bool = v788 == v797;
-    let v837: bool = !v836;
-    let v838: bool = (v813 >> 2) & 1 != 0;
-    let v839: bool = !v838;
-    let v840: bool = v837 & v839;
-    let v841: bool = !v840;
-    let v842: bool = (v815 >> 2) & 1 != 0;
-    let v843: bool = v841 | v842;
-    let v844: bool = v835 & v843;
-    let v845: bool = !v817;
-    let v846: bool = v845 | v844;
-    let v848: bool = v786 == v798;
-    let v849: bool = !v848;
-    let v850: bool = (v814 >> 0) & 1 != 0;
-    let v851: bool = !v850;
-    let v852: bool = v849 & v851;
-    let v853: bool = !v852;
-    let v854: bool = (v816 >> 0) & 1 != 0;
-    let v855: bool = v853 | v854;
-    let v856: bool = v787 == v799;
-    let v857: bool = !v856;
-    let v858: bool = (v814 >> 1) & 1 != 0;
-    let v859: bool = !v858;
-    let v860: bool = v857 & v859;
-    let v861: bool = !v860;
-    let v862: bool = (v816 >> 1) & 1 != 0;
-    let v863: bool = v861 | v862;
-    let v864: bool = v855 & v863;
-    let v865: bool = v788 == v800;
-    let v866: bool = !v865;
-    let v867: bool = (v814 >> 2) & 1 != 0;
-    let v868: bool = !v867;
-    let v869: bool = v866 & v868;
-    let v870: bool = !v869;
-    let v871: bool = (v816 >> 2) & 1 != 0;
-    let v872: bool = v870 | v871;
-    let v873: bool = v864 & v872;
-    let v874: bool = !v818;
-    let v875: bool = v874 | v873;
-    let v876: bool = v846 & v875;
-    let v877: u64 = 0x3u64 & !v794;
-    let v878: bool = (v877 >> 0) & 1 != 0;
-    let v879: bool = (v877 >> 1) & 1 != 0;
-    let v880: bool = v795 == 0;
-    let v881: bool = v796 == 0;
-    let v882: bool = v880 & v881;
-    let v883: bool = v797 == 0;
-    let v884: bool = v882 & v883;
-    let v885: bool = (v813 == 0x0u64);
-    let v886: bool = v884 & v885;
-    let v887: bool = (v815 == 0x0u64);
-    let v888: bool = v886 & v887;
-    let v889: bool = !v878;
-    let v890: bool = v889 | v888;
-    let v892: bool = v798 == 0;
-    let v893: bool = v799 == 0;
-    let v894: bool = v892 & v893;
-    let v895: bool = v800 == 0;
-    let v896: bool = v894 & v895;
-    let v897: bool = (v814 == 0x0u64);
-    let v898: bool = v896 & v897;
-    let v899: bool = (v816 == 0x0u64);
+    let v806: u64 = (s[0] >> 18) & 0x3;
+    let v807: bool = (v806 >> 0) & 1 != 0;
+    let v808: bool = (v806 >> 1) & 1 != 0;
+    let v809: bool = !v807;
+    let v810: bool = !v808;
+    let v811: u64 = (s[0] >> 20) & 0x3;
+    let v812: u64 = (s[0] >> 22) & 0x3;
+    let v813: u64 = (s[0] >> 24) & 0x3;
+    let v814: u64 = (s[0] >> 26) & 0x3;
+    let v815: u64 = (s[0] >> 28) & 0x3;
+    let v816: u64 = (s[0] >> 30) & 0x3;
+    let v817: bool = (0xfu64 >> v811) & 1 != 0;
+    let v818: bool = (0xfu64 >> v812) & 1 != 0;
+    let v819: bool = v817 & v818;
+    let v820: bool = (0xfu64 >> v813) & 1 != 0;
+    let v821: bool = v819 & v820;
+    let v822: bool = (0xfu64 >> v814) & 1 != 0;
+    let v823: bool = (0xfu64 >> v815) & 1 != 0;
+    let v824: bool = v822 & v823;
+    let v825: bool = (0xfu64 >> v816) & 1 != 0;
+    let v826: bool = v824 & v825;
+    let v827: bool = v821 & v826;
+    let v828: bool = v805 & v827;
+    let v829: u64 = (s[0] >> 0) & 0x7;
+    let v830: u64 = (s[0] >> 3) & 0x7;
+    let v831: bool = (v829 >> 0) & 1 != 0;
+    let v832: bool = (v829 >> 1) & 1 != 0;
+    let v833: bool = (v829 >> 2) & 1 != 0;
+    let v834: bool = !v831;
+    let v835: bool = !v832;
+    let v836: bool = !v833;
+    let v837: bool = (v830 >> 0) & 1 != 0;
+    let v838: bool = (v830 >> 1) & 1 != 0;
+    let v839: bool = (v830 >> 2) & 1 != 0;
+    let v840: bool = !v837;
+    let v841: bool = !v838;
+    let v842: bool = !v839;
+    let v843: u64 = (s[0] >> 6) & 0x7;
+    let v844: u64 = (s[0] >> 9) & 0x7;
+    let v845: bool = (v843 >> 0) & 1 != 0;
+    let v846: bool = (v843 >> 1) & 1 != 0;
+    let v847: bool = (v843 >> 2) & 1 != 0;
+    let v851: bool = (v844 >> 0) & 1 != 0;
+    let v852: bool = (v844 >> 1) & 1 != 0;
+    let v853: bool = (v844 >> 2) & 1 != 0;
+    let v857: bool = v798 == v811;
+    let v858: bool = !v857;
+    let v859: bool = v858 & v834;
+    let v860: bool = !v859;
+    let v861: bool = v860 | v845;
+    let v862: bool = v799 == v812;
+    let v863: bool = !v862;
+    let v864: bool = v863 & v835;
+    let v865: bool = !v864;
+    let v866: bool = v865 | v846;
+    let v867: bool = v861 & v866;
+    let v868: bool = v800 == v813;
+    let v869: bool = !v868;
+    let v870: bool = v869 & v836;
+    let v871: bool = !v870;
+    let v872: bool = v871 | v847;
+    let v873: bool = v867 & v872;
+    let v874: bool = v809 | v873;
+    let v876: bool = v798 == v814;
+    let v877: bool = !v876;
+    let v878: bool = v877 & v840;
+    let v879: bool = !v878;
+    let v880: bool = v879 | v851;
+    let v881: bool = v799 == v815;
+    let v882: bool = !v881;
+    let v883: bool = v882 & v841;
+    let v884: bool = !v883;
+    let v885: bool = v884 | v852;
+    let v886: bool = v880 & v885;
+    let v887: bool = v800 == v816;
+    let v888: bool = !v887;
+    let v889: bool = v888 & v842;
+    let v890: bool = !v889;
+    let v891: bool = v890 | v853;
+    let v892: bool = v886 & v891;
+    let v893: bool = v810 | v892;
+    let v894: bool = v874 & v893;
+    let v895: u64 = 0x3u64 & !v806;
+    let v896: bool = (v895 >> 0) & 1 != 0;
+    let v897: bool = (v895 >> 1) & 1 != 0;
+    let v898: bool = v811 == 0;
+    let v899: bool = v812 == 0;
     let v900: bool = v898 & v899;
-    let v901: bool = !v879;
-    let v902: bool = v901 | v900;
-    let v903: bool = v890 & v902;
-    let v904: bool = v876 & v903;
-    if !(v812) {
+    let v901: bool = v813 == 0;
+    let v902: bool = v900 & v901;
+    let v903: bool = (v829 == 0x0u64);
+    let v904: bool = v902 & v903;
+    let v905: bool = (v843 == 0x0u64);
+    let v906: bool = v904 & v905;
+    let v907: bool = !v896;
+    let v908: bool = v907 | v906;
+    let v910: bool = v814 == 0;
+    let v911: bool = v815 == 0;
+    let v912: bool = v910 & v911;
+    let v913: bool = v816 == 0;
+    let v914: bool = v912 & v913;
+    let v915: bool = (v830 == 0x0u64);
+    let v916: bool = v914 & v915;
+    let v917: bool = (v844 == 0x0u64);
+    let v918: bool = v916 & v917;
+    let v919: bool = !v897;
+    let v920: bool = v919 | v918;
+    let v921: bool = v908 & v920;
+    let v922: bool = v894 & v921;
+    if !(v828) {
         return 1;
     }
-    if !(v904) {
+    if !(v922) {
         return 2;
     }
     0
@@ -2785,130 +2821,130 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 /// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
 /// only as `invariants_hold` runs them, and the runner checks it that way
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
-    let v786: u64 = (s[0] >> 12) & 0x3;
-    let v787: u64 = (s[0] >> 14) & 0x3;
-    let v788: u64 = (s[0] >> 16) & 0x3;
-    let v789: bool = (0xfu64 >> v786) & 1 != 0;
-    let v790: bool = (0xfu64 >> v787) & 1 != 0;
-    let v791: bool = v789 & v790;
-    let v792: bool = (0xfu64 >> v788) & 1 != 0;
-    let v793: bool = v791 & v792;
-    let v794: u64 = (s[0] >> 18) & 0x3;
-    let v795: u64 = (s[0] >> 20) & 0x3;
-    let v796: u64 = (s[0] >> 22) & 0x3;
-    let v797: u64 = (s[0] >> 24) & 0x3;
-    let v798: u64 = (s[0] >> 26) & 0x3;
-    let v799: u64 = (s[0] >> 28) & 0x3;
-    let v800: u64 = (s[0] >> 30) & 0x3;
-    let v801: bool = (0xfu64 >> v795) & 1 != 0;
-    let v802: bool = (0xfu64 >> v796) & 1 != 0;
+    let v798: u64 = (s[0] >> 12) & 0x3;
+    let v799: u64 = (s[0] >> 14) & 0x3;
+    let v800: u64 = (s[0] >> 16) & 0x3;
+    let v801: bool = (0xfu64 >> v798) & 1 != 0;
+    let v802: bool = (0xfu64 >> v799) & 1 != 0;
     let v803: bool = v801 & v802;
-    let v804: bool = (0xfu64 >> v797) & 1 != 0;
+    let v804: bool = (0xfu64 >> v800) & 1 != 0;
     let v805: bool = v803 & v804;
-    let v806: bool = (0xfu64 >> v798) & 1 != 0;
-    let v807: bool = (0xfu64 >> v799) & 1 != 0;
-    let v808: bool = v806 & v807;
-    let v809: bool = (0xfu64 >> v800) & 1 != 0;
-    let v810: bool = v808 & v809;
-    let v811: bool = v805 & v810;
-    let v812: bool = v793 & v811;
-    let v813: u64 = (s[0] >> 0) & 0x7;
-    let v814: u64 = (s[0] >> 3) & 0x7;
-    let v815: u64 = (s[0] >> 6) & 0x7;
-    let v816: u64 = (s[0] >> 9) & 0x7;
-    let v817: bool = (v794 >> 0) & 1 != 0;
-    let v818: bool = (v794 >> 1) & 1 != 0;
-    let v819: bool = v786 == v795;
-    let v820: bool = !v819;
-    let v821: bool = (v813 >> 0) & 1 != 0;
-    let v822: bool = !v821;
-    let v823: bool = v820 & v822;
-    let v824: bool = !v823;
-    let v825: bool = (v815 >> 0) & 1 != 0;
-    let v826: bool = v824 | v825;
-    let v827: bool = v787 == v796;
-    let v828: bool = !v827;
-    let v829: bool = (v813 >> 1) & 1 != 0;
-    let v830: bool = !v829;
-    let v831: bool = v828 & v830;
-    let v832: bool = !v831;
-    let v833: bool = (v815 >> 1) & 1 != 0;
-    let v834: bool = v832 | v833;
-    let v835: bool = v826 & v834;
-    let v836: bool = v788 == v797;
-    let v837: bool = !v836;
-    let v838: bool = (v813 >> 2) & 1 != 0;
-    let v839: bool = !v838;
-    let v840: bool = v837 & v839;
-    let v841: bool = !v840;
-    let v842: bool = (v815 >> 2) & 1 != 0;
-    let v843: bool = v841 | v842;
-    let v844: bool = v835 & v843;
-    let v845: bool = !v817;
-    let v846: bool = v845 | v844;
-    let v848: bool = v786 == v798;
-    let v849: bool = !v848;
-    let v850: bool = (v814 >> 0) & 1 != 0;
-    let v851: bool = !v850;
-    let v852: bool = v849 & v851;
-    let v853: bool = !v852;
-    let v854: bool = (v816 >> 0) & 1 != 0;
-    let v855: bool = v853 | v854;
-    let v856: bool = v787 == v799;
-    let v857: bool = !v856;
-    let v858: bool = (v814 >> 1) & 1 != 0;
-    let v859: bool = !v858;
-    let v860: bool = v857 & v859;
-    let v861: bool = !v860;
-    let v862: bool = (v816 >> 1) & 1 != 0;
-    let v863: bool = v861 | v862;
-    let v864: bool = v855 & v863;
-    let v865: bool = v788 == v800;
-    let v866: bool = !v865;
-    let v867: bool = (v814 >> 2) & 1 != 0;
-    let v868: bool = !v867;
-    let v869: bool = v866 & v868;
-    let v870: bool = !v869;
-    let v871: bool = (v816 >> 2) & 1 != 0;
-    let v872: bool = v870 | v871;
-    let v873: bool = v864 & v872;
-    let v874: bool = !v818;
-    let v875: bool = v874 | v873;
-    let v876: bool = v846 & v875;
-    let v877: u64 = 0x3u64 & !v794;
-    let v878: bool = (v877 >> 0) & 1 != 0;
-    let v879: bool = (v877 >> 1) & 1 != 0;
-    let v880: bool = v795 == 0;
-    let v881: bool = v796 == 0;
-    let v882: bool = v880 & v881;
-    let v883: bool = v797 == 0;
-    let v884: bool = v882 & v883;
-    let v885: bool = (v813 == 0x0u64);
-    let v886: bool = v884 & v885;
-    let v887: bool = (v815 == 0x0u64);
-    let v888: bool = v886 & v887;
-    let v889: bool = !v878;
-    let v890: bool = v889 | v888;
-    let v892: bool = v798 == 0;
-    let v893: bool = v799 == 0;
-    let v894: bool = v892 & v893;
-    let v895: bool = v800 == 0;
-    let v896: bool = v894 & v895;
-    let v897: bool = (v814 == 0x0u64);
-    let v898: bool = v896 & v897;
-    let v899: bool = (v816 == 0x0u64);
+    let v806: u64 = (s[0] >> 18) & 0x3;
+    let v807: bool = (v806 >> 0) & 1 != 0;
+    let v808: bool = (v806 >> 1) & 1 != 0;
+    let v809: bool = !v807;
+    let v810: bool = !v808;
+    let v811: u64 = (s[0] >> 20) & 0x3;
+    let v812: u64 = (s[0] >> 22) & 0x3;
+    let v813: u64 = (s[0] >> 24) & 0x3;
+    let v814: u64 = (s[0] >> 26) & 0x3;
+    let v815: u64 = (s[0] >> 28) & 0x3;
+    let v816: u64 = (s[0] >> 30) & 0x3;
+    let v817: bool = (0xfu64 >> v811) & 1 != 0;
+    let v818: bool = (0xfu64 >> v812) & 1 != 0;
+    let v819: bool = v817 & v818;
+    let v820: bool = (0xfu64 >> v813) & 1 != 0;
+    let v821: bool = v819 & v820;
+    let v822: bool = (0xfu64 >> v814) & 1 != 0;
+    let v823: bool = (0xfu64 >> v815) & 1 != 0;
+    let v824: bool = v822 & v823;
+    let v825: bool = (0xfu64 >> v816) & 1 != 0;
+    let v826: bool = v824 & v825;
+    let v827: bool = v821 & v826;
+    let v828: bool = v805 & v827;
+    let v829: u64 = (s[0] >> 0) & 0x7;
+    let v830: u64 = (s[0] >> 3) & 0x7;
+    let v831: bool = (v829 >> 0) & 1 != 0;
+    let v832: bool = (v829 >> 1) & 1 != 0;
+    let v833: bool = (v829 >> 2) & 1 != 0;
+    let v834: bool = !v831;
+    let v835: bool = !v832;
+    let v836: bool = !v833;
+    let v837: bool = (v830 >> 0) & 1 != 0;
+    let v838: bool = (v830 >> 1) & 1 != 0;
+    let v839: bool = (v830 >> 2) & 1 != 0;
+    let v840: bool = !v837;
+    let v841: bool = !v838;
+    let v842: bool = !v839;
+    let v843: u64 = (s[0] >> 6) & 0x7;
+    let v844: u64 = (s[0] >> 9) & 0x7;
+    let v845: bool = (v843 >> 0) & 1 != 0;
+    let v846: bool = (v843 >> 1) & 1 != 0;
+    let v847: bool = (v843 >> 2) & 1 != 0;
+    let v851: bool = (v844 >> 0) & 1 != 0;
+    let v852: bool = (v844 >> 1) & 1 != 0;
+    let v853: bool = (v844 >> 2) & 1 != 0;
+    let v857: bool = v798 == v811;
+    let v858: bool = !v857;
+    let v859: bool = v858 & v834;
+    let v860: bool = !v859;
+    let v861: bool = v860 | v845;
+    let v862: bool = v799 == v812;
+    let v863: bool = !v862;
+    let v864: bool = v863 & v835;
+    let v865: bool = !v864;
+    let v866: bool = v865 | v846;
+    let v867: bool = v861 & v866;
+    let v868: bool = v800 == v813;
+    let v869: bool = !v868;
+    let v870: bool = v869 & v836;
+    let v871: bool = !v870;
+    let v872: bool = v871 | v847;
+    let v873: bool = v867 & v872;
+    let v874: bool = v809 | v873;
+    let v876: bool = v798 == v814;
+    let v877: bool = !v876;
+    let v878: bool = v877 & v840;
+    let v879: bool = !v878;
+    let v880: bool = v879 | v851;
+    let v881: bool = v799 == v815;
+    let v882: bool = !v881;
+    let v883: bool = v882 & v841;
+    let v884: bool = !v883;
+    let v885: bool = v884 | v852;
+    let v886: bool = v880 & v885;
+    let v887: bool = v800 == v816;
+    let v888: bool = !v887;
+    let v889: bool = v888 & v842;
+    let v890: bool = !v889;
+    let v891: bool = v890 | v853;
+    let v892: bool = v886 & v891;
+    let v893: bool = v810 | v892;
+    let v894: bool = v874 & v893;
+    let v895: u64 = 0x3u64 & !v806;
+    let v896: bool = (v895 >> 0) & 1 != 0;
+    let v897: bool = (v895 >> 1) & 1 != 0;
+    let v898: bool = v811 == 0;
+    let v899: bool = v812 == 0;
     let v900: bool = v898 & v899;
-    let v901: bool = !v879;
-    let v902: bool = v901 | v900;
-    let v903: bool = v890 & v902;
-    let v904: bool = v876 & v903;
+    let v901: bool = v813 == 0;
+    let v902: bool = v900 & v901;
+    let v903: bool = (v829 == 0x0u64);
+    let v904: bool = v902 & v903;
+    let v905: bool = (v843 == 0x0u64);
+    let v906: bool = v904 & v905;
+    let v907: bool = !v896;
+    let v908: bool = v907 | v906;
+    let v910: bool = v814 == 0;
+    let v911: bool = v815 == 0;
+    let v912: bool = v910 & v911;
+    let v913: bool = v816 == 0;
+    let v914: bool = v912 & v913;
+    let v915: bool = (v830 == 0x0u64);
+    let v916: bool = v914 & v915;
+    let v917: bool = (v844 == 0x0u64);
+    let v918: bool = v916 & v917;
+    let v919: bool = !v897;
+    let v920: bool = v919 | v918;
+    let v921: bool = v908 & v920;
+    let v922: bool = v894 & v921;
     if k == 1 {
-        if !(v812) {
+        if !(v828) {
             return 1;
         }
     }
     if k == 2 {
-        if !(v904) {
+        if !(v922) {
             return 2;
         }
     }
@@ -3330,8 +3366,10 @@ pub mod live {
     pub const ATOM_NAMES: &[&str] = &[];
 
     /// Sets bit k of `out` when state atom k holds in `s`; returns 0, or 1 + the index of
-    /// the first atom whose evaluation raised an error. Atoms only initial-state conjuncts
-    /// read are evaluated where `init` is set
+    /// the first atom whose evaluation raised an error. Error-capable atoms are evaluated in
+    /// TLC's order: initial tableau nodes (or all tableau nodes when `!init`) short-circuiting
+    /// each node at its first false literal, then where `init` is set the PROPERTIES' initial
+    /// predicates, then each solution's expansion-time atoms in solution order
     #[inline(always)]
     pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {
         0
@@ -3343,10 +3381,17 @@ pub mod live {
         0
     }
 
+    /// Sets bit k of `out` for the state atom k of each PROPERTY's initial predicate that
+    /// holds in `s`, in [`INIT`]'s order, evaluating no other atom; returns 0, or 1 + the
+    /// index of the first whose evaluation raised an error, past which none is evaluated
+    pub fn init(s: &State, out: &mut [u64]) -> u32 {
+        0
+    }
+
     /// Sets bit k of `out` when step atom k holds on the step `s -> t`; returns 0, or 1 +
     /// the index of the first atom whose evaluation raised an error. A PROPERTY's `[][A]_v`
     /// conjuncts are evaluated first, in order, where `real` is set, on a transition Next
-    /// generated
+    /// generated; remaining step atoms follow TLC's solution order
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         0
@@ -3355,6 +3400,13 @@ pub mod live {
     /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
     /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
     pub fn step_fault(s: &State, t: &State) -> u32 {
+        0
+    }
+
+    /// The `FAULT_*` code of the first check that fails in atom `k` of [`ATOM_NAMES`], in
+    /// the order the atom evaluates them: a state atom on `s`, or past [`STATE_ATOMS`] a step
+    /// atom on the step `s -> t`; 0 when none does
+    pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {
         0
     }
 
@@ -3367,6 +3419,12 @@ pub mod live {
     pub const INIT: &[(&str, u32)] = &[];
     /// `[][A]_v` property conjuncts checked on every step: (property, step atom)
     pub const ACTION: &[(&str, u32)] = &[];
+    /// TLC's liveness solutions, in order: `(check_action, check_state, init_nodes,
+    /// tableau_nodes)`. Each `check_action` entry is `atom << 1 | step`, each `check_state`
+    /// entry is a state atom, and the first `init_nodes` of `tableau_nodes` are initial, each
+    /// node an ordered slice of state literals `atom << 1 | positive`
+    pub const SOLUTIONS: &[(&[u32], &[u32], usize, &[&[u32]])] = &[
+    ];
     /// The step atoms of `ACTION`, in order
     pub const ACTION_ATOMS: [u32; 0] = [];
     /// One tableau per check: the property, its nodes as (initial, literals, successors) with

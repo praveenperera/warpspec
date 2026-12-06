@@ -1083,17 +1083,16 @@ fn invariant_violation_exits_12_and_names_the_invariant() {
 fn one_levels_failures_weigh_alike_in_every_search() {
     // the level after x = 1 holds a kept x = 3, a pruned x = 4 and the deadlock at x = 2.
     // With no deadlock check TLC stops on Inv at the pruned x = 4 (LevelFailures.cfg), and on
-    // Early at the kept x = 3 before Late at x = 4 (LevelFailuresOrder.cfg), and so must the
-    // plain, compact and spill searches, which weigh the level's failures together. With it,
-    // every search reports the deadlock at x = 2, the shorter counterexample
-    // (LevelFailuresDead.cfg), where TLC reports Inv, as its queue reaches x = 4 first
+    // Early at the kept x = 3 before Late at x = 4 (LevelFailuresOrder.cfg). With deadlock
+    // checking on, TLC still stops on Inv at x = 4 first (LevelFailuresDead.cfg), because its
+    // queue expands x = 1 before x = 2, and every search mode must agree with TLC
     let dir = target().join("spill-level-failures");
     std::fs::create_dir_all(&dir).expect("spill dir");
     let spill = dir.to_str().expect("utf-8");
     for (cfg, name, trace) in [
         ("LevelFailures.cfg", "Inv", &["0", "1", "4"][..]),
         ("LevelFailuresOrder.cfg", "Early", &["0", "1", "3"][..]),
-        ("LevelFailuresDead.cfg", "deadlock", &["0", "2"][..]),
+        ("LevelFailuresDead.cfg", "Inv", &["0", "1", "4"][..]),
     ] {
         let cfg = format!("cli/tests/specs/{cfg}");
         for mode in [
@@ -1794,6 +1793,431 @@ fn subexpression_selectors_match_tlc() {
     assert_eq!(xs, ["0", "2", "4"], "{v}");
 }
 
+/// What TLC 2026.12.01 (faafd17, one worker, `-Dtlc2.tool.impl.Tool.cdot=true`) gives for a
+/// SPECIFICATION it splits without a top-level `[][Next]_v`, with or without checks that need
+/// one, an action-level PROPERTY, a `\cdot` followed by more conjuncts, the states and levels
+/// its actions read, an error in its first action after a branch that composes, a primed
+/// variable read before Next assigns it, with or without a guard before it, an ALIAS and a
+/// CONSTRAINT reading `TLCGet("level")`, a liveness search that prints stopping at its first
+/// failure, and `Tail(<<>>)` in Init, on both CPU backends
+#[test]
+fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
+    /// What TLC reported: its exit code, and its counts on a pass
+    struct Case {
+        spec: &'static str,
+        cfg: &'static str,
+        code: i32,
+        counts: Option<(u64, u64, u64)>,
+        message: Option<&'static str>,
+    }
+    let case = |spec, cfg, code, counts, message| Case {
+        spec,
+        cfg,
+        code,
+        counts,
+        message,
+    };
+    let cases = [
+        // TLC_STATES_AND_NO_NEXT_ACTION, on the first state it would expand
+        case("SpecParts", "SpecPartsInitOnly", 75, None, None),
+        // an initial predicate PROPERTY needs no Next
+        case("SpecParts", "SpecPartsInitOnlyStarts", 75, None, None),
+        // TLC_CONFIG_MISSING_NEXT, before any state is computed
+        case(
+            "SpecParts",
+            "SpecPartsInitOnlyInv",
+            151,
+            None,
+            Some("did not specify the next state predicate"),
+        ),
+        case(
+            "SpecParts",
+            "SpecPartsInitOnlyProp",
+            151,
+            None,
+            Some("did not specify the next state predicate"),
+        ),
+        case("SpecParts", "SpecPartsLetBoxed", 0, Some((2, 3, 2)), None),
+        case(
+            "SpecParts",
+            "SpecPartsFalseConjunct",
+            151,
+            None,
+            Some("The spec is trivially false because Sane is false."),
+        ),
+        case(
+            "SpecParts",
+            "SpecPartsVarSpec",
+            151,
+            None,
+            Some("The operator x, which is a variable, cannot be used as a spec"),
+        ),
+        case(
+            "ActProp",
+            "ActProp",
+            151,
+            None,
+            Some("The formula Grows is an action-level formula"),
+        ),
+        case("CdotRest", "CdotRest", 0, Some((2, 4, 2)), None),
+        // the first action reads x' as x's current value, so x' = x holds there
+        case("CdotState", "CdotStatePrior", 12, None, None),
+        case("CdotState", "CdotStateEnabled", 0, Some((2, 5, 2)), None),
+        // each step holds only where each action and conjunct reads TLC's level
+        case("CdotState", "CdotStateLevel", 0, Some((3, 5, 3)), None),
+        // TLC exits 255 for an error evaluating a [][A]_v property
+        case("CdotAFail", "CdotAFailProp", 255, None, None),
+        case(
+            "CdotAFail",
+            "CdotAFailEnabled",
+            75,
+            None,
+            Some("Evaluating invariant CanCompose failed"),
+        ),
+        case(
+            "PrimeOrder",
+            "PrimeOrderReached",
+            75,
+            None,
+            Some("computing a successor with action Reached"),
+        ),
+        case(
+            "PrimeOrder",
+            "PrimeOrderUnreached",
+            0,
+            Some((1, 2, 1)),
+            None,
+        ),
+        case(
+            "PrimeUnguarded",
+            "PrimeUnguarded",
+            75,
+            None,
+            Some("computing a successor with action Next"),
+        ),
+        // the invariant x = 0's successor fails, not the deadlock of x = 1 after it, and the
+        // disjunct after the failing one never prints
+        case("LiveFirst", "LiveFirst", 12, None, None),
+        case("AliasLevel", "AliasLevel", 12, None, None),
+        case("AliasLevel", "AliasLevelNext", 12, None, None),
+        // the ACTION_CONSTRAINT reads the step's source level, so x = 2 is admitted from
+        // x = 0 and its step to x = 4 fails the invariant
+        case("CdotConstraint", "CdotConstraint", 12, None, None),
+        // [][A \cdot B]_x is tested on the step to the pruned state, which it holds on and
+        // [][A]_x does not
+        case("CdotPruned", "CdotPruned", 0, Some((1, 3, 1)), None),
+        case("CdotPruned", "CdotPrunedBad", 13, None, None),
+        // TLC_CANT_HANDLE_CONJUNCT, an action outside [][Next]_v
+        case(
+            "SpecAction",
+            "SpecAction",
+            151,
+            None,
+            Some("TLC cannot handle this conjunct of the spec"),
+        ),
+        // the cycle back to x = 0 meets a state that is not new, whose invariants hold only at
+        // level 1
+        case(
+            "LiveRuntimeReturn",
+            "LiveRuntimeReturn",
+            0,
+            Some((101, 102, 101)),
+            None,
+        ),
+        // the first initial state fails, and the invariant never prints the second
+        case("LiveRuntimeInit", "LiveRuntimeInit", 12, None, None),
+        // the first initial state fails its initial property before the second's invariant
+        // runs
+        case("LiveInitProp", "LiveInitProp", 13, None, None),
+        // x = 257, reached from initial states in two chunks, is checked once
+        case(
+            "LiveChunkShared",
+            "LiveChunkShared",
+            13,
+            Some((258, 515, 2)),
+            None,
+        ),
+        // the successors after the violating step are not generated
+        case("LiveActionStops", "LiveActionStops", 13, None, None),
+        // A's successor in a Boolean A \cdot B is at TLC's initial level
+        case("CdotConstraintLevel", "CdotConstraintLevel", 12, None, None),
+        // ENABLED Next is an initial predicate, so the spec has no next-state action
+        case("SpecLevels", "SpecLevelsEnabled", 75, None, None),
+        case(
+            "SpecLevels",
+            "SpecLevelsAngle",
+            151,
+            None,
+            Some("TLC cannot handle this conjunct of the spec"),
+        ),
+        case("SpecLevels", "SpecLevelsIgnore", 0, Some((2, 3, 2)), None),
+        case("PropIgnoreArg", "PropIgnoreArg", 0, Some((2, 3, 2)), None),
+        // the late y' read is never reached in the property, and is reached under ENABLED
+        case(
+            "CdotPrimeLate",
+            "CdotPrimeLateProp",
+            0,
+            Some((2, 3, 2)),
+            None,
+        ),
+        case(
+            "CdotPrimeLate",
+            "CdotPrimeLateEnabled",
+            75,
+            None,
+            Some("Evaluating invariant Can failed"),
+        ),
+        // the second composition follows the first, and only the first's A counts
+        case("CdotSeq", "CdotSeq", 0, Some((2, 3, 2)), None),
+        case("CdotSeq", "CdotSeqInv", 12, None, None),
+        // TLC keeps no state the CONSTRAINT rejects, and finds no behavior failing either
+        // PROPERTY in what it keeps
+        case("LevelLive", "LevelLive", 0, Some((3, 4, 3)), None),
+        case("LevelLive", "LevelLiveViolated", 0, Some((3, 4, 3)), None),
+        case(
+            "InitTailEmpty",
+            "InitTailEmpty",
+            75,
+            None,
+            Some("Attempted to apply Tail to the empty sequence"),
+        ),
+        // with x assigned, A \cdot B is a Boolean, false where B leaves x at 1, so Next's step
+        // to x = 1 holds
+        case("CdotAssigned", "CdotAssigned", 12, None, None),
+        // a disjunction after every variable is assigned is a Boolean and forks no successor
+        case("CdotAssigned", "CdotAssignedFork", 0, Some((2, 3, 2)), None),
+        case("CdotAssigned", "CdotAssignedOr", 0, Some((2, 3, 2)), None),
+        case(
+            "SpecCall",
+            "SpecCall",
+            151,
+            None,
+            Some("The spec is trivially false because FALSE is false."),
+        ),
+        case(
+            "SpecCall",
+            "SpecCallDef",
+            151,
+            None,
+            Some("The spec is trivially false because F is false."),
+        ),
+        case("SpecCall", "SpecCallState", 0, Some((2, 3, 2)), None),
+        // WF over A \cdot B: enabled where B's x differs from A's, which x = 1 never is
+        case("LiveCdotFair", "LiveCdotFair", 13, Some((2, 3, 2)), None),
+        case("LiveCdotFair", "LiveCdotFairOn", 0, Some((3, 3, 3)), None),
+        case(
+            "LiveCdotFair",
+            "LiveCdotFairOnBad",
+            13,
+            Some((3, 3, 3)),
+            None,
+        ),
+        // each initial state's invariants, then its PROPERTIES' initial predicates in turn,
+        // the states the CONSTRAINT prunes in their place among them
+        case("LiveInitOrder", "LiveInitOrder", 13, None, None),
+        case(
+            "LiveInitOrder",
+            "LiveInitOrderError",
+            75,
+            None,
+            Some("FailsOnZero"),
+        ),
+        case("LiveInitOrder", "LiveInitOrderFalse", 13, None, None),
+        case("LiveInitOrder", "LiveInitOrderKeptInv", 12, None, None),
+        case("LiveInitOrder", "LiveInitOrderPruned", 13, None, None),
+        case("LiveInitOrder", "LiveInitOrderPrunedInv", 13, None, None),
+        case("LiveInitPropOrder", "LiveInitPropOrder", 13, None, None),
+        case("LivePrunedOrder", "LivePrunedOrder", 13, None, None),
+        case("LiveInitPrint", "LiveInitPrint", 13, None, None),
+        // a composition in the first action of a Boolean composition is a Boolean
+        case("CdotNested", "CdotNested", 13, None, None),
+        case("CdotNested", "CdotNestedConstraint", 12, None, None),
+        // the domain once, before the argument
+        case("ActionFnOrder", "ActionFnOrder", 0, Some((2, 3, 2)), None),
+    ];
+    // the trace TLC reports, as x in each state, and the PROPERTY or invariant that fails
+    let traced: &[(&str, &str, &[i64])] = &[
+        ("LiveInitOrder", "NotZero", &[0]),
+        ("LiveInitOrderFalse", "NotZero", &[0]),
+        ("LiveInitOrderKeptInv", "NotZero", &[0]),
+        ("LiveInitOrderPruned", "NotOne", &[1]),
+        ("LiveInitOrderPrunedInv", "NotZero", &[0]),
+        ("LiveInitPropOrder", "First", &[0]),
+        ("LivePrunedOrder", "Initially", &[0]),
+        ("LiveInitPrint", "Initially", &[0]),
+        ("CdotNested", "Prop", &[0, 1]),
+        ("CdotNestedConstraint", "Inv", &[0, 1, 2]),
+    ];
+    // TLC's distinct and generated states at a violation; its depth there is the trace's
+    let stopped: &[(&str, u64, u64)] = &[("LiveActionStops", 2, 2), ("CdotNested", 2, 2)];
+    // cfgs checked under --compact and --spill too, which store the states another way
+    let stored = ["CdotNestedConstraint"];
+    let spill = tempfile::tempdir().expect("a temporary directory");
+    let spill = spill.path().to_str().expect("utf-8 path");
+    // each check spends most of its time starting up or compiling, so they run side by side
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = cases
+            .iter()
+            .flat_map(|c| ["jit", "rustc"].map(move |b| (c, b)))
+            .flat_map(|(c, b)| {
+                let modes: &[&str] = if stored.contains(&c.cfg) {
+                    &["exact", "compact", "spill"]
+                } else {
+                    &["exact"]
+                };
+                modes.iter().map(move |m| (c, b, *m))
+            })
+            .map(|(c, backend, mode)| {
+                scope.spawn(move || {
+                    let spec = format!("specs/regress/{}.tla", c.spec);
+                    let cfg = format!("specs/regress/{}.cfg", c.cfg);
+                    let dir = format!("{spill}/{}-{backend}", c.cfg);
+                    let mut args = vec![
+                        "check",
+                        &spec,
+                        &cfg,
+                        "--cpu",
+                        "--cpu-backend",
+                        backend,
+                        "--json",
+                    ];
+                    match mode {
+                        "compact" => args.extend(["--compact", "64"]),
+                        "spill" => {
+                            args.extend(["--compact", "64", "--spill", &dir, "--spill-ram", "0"])
+                        }
+                        _ => {}
+                    }
+                    let out = run(&args);
+                    let v = json(&out);
+                    let mut why = Vec::new();
+                    if out.status.code() != Some(c.code) {
+                        why.push(format!("exit {:?}, TLC {}", out.status.code(), c.code));
+                    }
+                    if let Some(want) = c.counts
+                        && (v["stats"].is_null() || counts(&v) != want)
+                    {
+                        why.push(format!("counts {}, TLC {want:?}", v["stats"]));
+                    }
+                    if let Some(m) = c.message
+                        && !v["error"]["message"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .contains(m)
+                    {
+                        why.push(format!("message {}, TLC {m}", v["error"]["message"]));
+                    }
+                    if c.cfg == "LiveFirst" && v["prints"] != serde_json::json!([]) {
+                        why.push(format!("prints {}, TLC none", v["prints"]));
+                    }
+                    if let Some(&(_, name, xs)) = traced.iter().find(|t| t.0 == c.cfg) {
+                        let failed = v["violation"]["property"].as_str();
+                        let trace: Vec<Value> = v["trace"]
+                            .as_array()
+                            .map(|t| t.iter().map(|s| s["vars"]["x"].clone()).collect())
+                            .unwrap_or_default();
+                        let want: Vec<Value> = xs.iter().map(|&x| Value::from(x)).collect();
+                        if failed != Some(name) || trace != want {
+                            why.push(format!(
+                                "failed {failed:?} on {trace:?}, TLC {name} on x = {xs:?}"
+                            ));
+                        }
+                    }
+                    if let Some(&(_, distinct, generated)) = stopped.iter().find(|t| t.0 == c.cfg)
+                        && (v["stats"]["distinct"] != distinct
+                            || v["stats"]["generated"] != generated)
+                    {
+                        why.push(format!(
+                            "stats {}, TLC {distinct} distinct of {generated} generated",
+                            v["stats"]
+                        ));
+                    }
+                    if matches!(c.cfg, "LiveRuntimeInit" | "LiveInitProp" | "LiveInitPrint")
+                        && v["prints"] != serde_json::json!(["0"])
+                    {
+                        why.push(format!("prints {}, TLC 0", v["prints"]));
+                    }
+                    if c.cfg == "LiveChunkShared"
+                        && v["prints"] != serde_json::json!(["\"check 257\""])
+                    {
+                        why.push(format!("prints {}, TLC \"check 257\" once", v["prints"]));
+                    }
+                    if c.cfg == "AliasLevelNext" {
+                        // the primed level and x' are the next state's, and the last state's
+                        // next is itself
+                        let vars = |k: &str| -> Vec<Value> {
+                            v["trace"]
+                                .as_array()
+                                .map(|t| t.iter().map(|s| s["vars"][k].clone()).collect())
+                                .unwrap_or_default()
+                        };
+                        if vars("after") != [2, 3, 4, 4].map(Value::from)
+                            || vars("nextX") != [1, 2, 3, 3].map(Value::from)
+                        {
+                            why.push(format!(
+                                "ALIAS after {:?} nextX {:?}, TLC 2,3,4,4 and 1,2,3,3",
+                                vars("after"),
+                                vars("nextX")
+                            ));
+                        }
+                    }
+                    if c.cfg == "AliasLevel" {
+                        // TLC prints each state's level, 1 to 4, through the ALIAS
+                        let levels: Vec<Value> = v["trace"]
+                            .as_array()
+                            .map(|t| t.iter().map(|s| s["vars"]["level"].clone()).collect())
+                            .unwrap_or_default();
+                        if levels != [1, 2, 3, 4].map(Value::from) {
+                            why.push(format!("ALIAS levels {levels:?}, TLC 1 to 4"));
+                        }
+                    }
+                    (!why.is_empty())
+                        .then(|| format!("{} {backend} {mode}: {}: {v}", c.cfg, why.join("; ")))
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .filter_map(|r| r.join().expect("a check"))
+            .collect()
+    });
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A print in Next is refused with liveness PROPERTIES whose fairness evaluates Next again,
+/// where TLC's liveness checker prints once more for each evaluation
+#[test]
+fn printt_with_fairness_is_refused() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    std::fs::write(
+        dir.path().join("PrintLive.tla"),
+        "---- MODULE PrintLive ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ PrintT(x) /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nDone == <>(x = 2)\n====\n",
+    )
+    .expect("write the spec");
+    std::fs::write(
+        dir.path().join("PrintLive.cfg"),
+        "SPECIFICATION Spec\nPROPERTY Done\n",
+    )
+    .expect("write the cfg");
+    let spec = dir.path().join("PrintLive.tla");
+    let cfg = dir.path().join("PrintLive.cfg");
+    let out = run(&[
+        "check",
+        spec.to_str().unwrap(),
+        cfg.to_str().unwrap(),
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let v = json(&out);
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("PrintT with liveness PROPERTIES is not supported"),
+        "{v}"
+    );
+}
+
 /// Tree and mutual recursion that walks a ledger the state holds, whose calls may reach
 /// themselves as far as the generator can tell, is staged to a bound and matches TLC's counts
 #[test]
@@ -1810,7 +2234,6 @@ fn recursion_walking_state_data_matches_tlc() {
     assert_eq!(v["result"], "ok");
     assert_eq!(counts(&v), (36, 469, 3));
 }
-
 /// The VIEW fails on Init's second state (ViewEvalErrorInit), or on its first, so that no
 /// initial state is kept (ViewEvalErrorNat): TLC's exit 75, named for the view rather than for
 /// a successor's encoding, which wider ints cannot fix
@@ -5749,6 +6172,8 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
         EvalError(&'static str),
         /// An error evaluating the named action property
         ActionEvalError(&'static str),
+        /// An error evaluating an atom of the named temporal property, TLC's general error
+        LivenessEvalError(&'static str),
         /// The named invariant violated by a trace of the given length
         Violation(&'static str, usize),
         /// TLC's verdict on the named temporal property rests on a tableau node it expands
@@ -5773,7 +6198,7 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
         (
             "ViewTableau",
             "ViewTableauError",
-            Tlc::EvalError("ReachesOneError"),
+            Tlc::LivenessEvalError("ReachesOneError"),
         ),
         // TLC flips on both ViewEdgeOrder configs between -fp 0 and -fp 34 because Wrong and
         // Right both reach (view 0, q0) with different <<Right>>_x bits
@@ -5840,6 +6265,12 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
                     "{cfg}: {v}"
                 );
                 assert_eq!(v["error"]["property"], name, "{cfg}: {v}");
+            }
+            Tlc::LivenessEvalError(name) => {
+                assert_eq!(o.status.code(), Some(255), "{cfg}: {v}");
+                assert_eq!(v["error"]["kind"], "liveness_evaluation", "{cfg}: {v}");
+                let atom = v["error"]["atom"].as_str().unwrap_or_default();
+                assert!(atom.starts_with(&format!("{name}:")), "{cfg}: {v}");
             }
             Tlc::Violation(name, len) => {
                 assert_eq!(o.status.code(), Some(12), "{cfg}: {v}");
@@ -8969,13 +9400,11 @@ fn dump_dot_and_coverage_match_tlc() {
             pruned: 0,
         },
         Case {
-            // Big's step to the state that fails Small is written before Div fails to
-            // evaluate, as TLC tries Big first. Div's error in Small's level may come first
-            // in TLC's order (`MultiOverflowInv`), which no layout settles, so the run stops
-            // on it (75) rather than report the violation
+            // Big's step to x = 2 fails Small before Div's division by zero runs, so TLC exits
+            // 12 on Small and writes Big's step to the dump
             args: &["cli/tests/specs/DivStep.tla"],
             oracle: "divstep",
-            exit: 75,
+            exit: 12,
             coverage: None,
             pruned: 0,
         },
@@ -9274,7 +9703,7 @@ fn dump_dot_and_coverage_match_tlc() {
         "--coverage",
         "--json",
     ]);
-    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
     let v = json(&out);
     assert_eq!(v["coverage_constraint_pruned"], 0);
 
@@ -10151,17 +10580,17 @@ fn cpu_backends_agree_on_liveness() {
             "LiveAtomStateOverflow",
             &[],
             "error",
-            76,
+            255,
         ),
-        (t, "LiveAtomErrors", "LiveAtomFairErr", &[], "error", 76),
-        (t, "LiveAtomErrors", "LiveAtomStepErr", &[], "error", 76),
+        (t, "LiveAtomErrors", "LiveAtomFairErr", &[], "error", 255),
+        (t, "LiveAtomErrors", "LiveAtomStepErr", &[], "error", 255),
         (
             t,
             "LiveAtomErrors",
             "LiveAtomStepOverflow",
             &[],
             "error",
-            76,
+            255,
         ),
         // TLC exits 255 for an error evaluating a [][A]_v property
         (t, "LiveAtomErrors", "LiveAtomActionErr", &[], "error", 255),
@@ -11038,8 +11467,9 @@ fn the_jit_runs_the_generators_ir_or_lowers_the_model_itself() {
 
 /// A generator of another contract than this warpspec's stops the check with what to do,
 /// whatever it wrote: one from before the contract that refuses a flag, one that wrote a
-/// model whose first state word means something else (an overflow read as TLC's error), and
-/// one of a later contract. None is recorded, so the right generator runs next time
+/// model whose first state word means something else (an overflow read as TLC's error), one
+/// of the previous contract that writes a model (whose action walk counts what TLC does not),
+/// and one of a later contract. None is recorded, so the right generator runs next time
 #[cfg(unix)]
 #[test]
 fn a_generator_of_another_contract_is_refused() {
@@ -11062,6 +11492,17 @@ fn a_generator_of_another_contract_is_refused() {
         // finds the invariant violated
         (
             "earlier",
+            format!(
+                "echo 'contract: {}' >&2\necho '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2",
+                warpspec_trace::GENERATOR_CONTRACT - 1
+            ),
+            format!(
+                "writes generator contract {}",
+                warpspec_trace::GENERATOR_CONTRACT - 1
+            ),
+        ),
+        (
+            "previous",
             format!(
                 "echo 'contract: {}' >&2\necho '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2",
                 warpspec_trace::GENERATOR_CONTRACT - 1
@@ -12135,9 +12576,8 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
         ("cli/tests/specs/MultiLabel.tla", &[], "ok", 0),
         // a state whose successors the CONSTRAINT all pruned is ranked
         ("cli/tests/specs/OnlyPruned.tla", &[], "ok", 0),
-        // the dump keeps Big's step, built before Div fails to evaluate, and Div's error in
-        // Small's level stops the run
-        ("cli/tests/specs/DivStep.tla", &[], "error", 75),
+        // Big's step fails Small before Div divides by zero, matching TLC (exit 12)
+        ("cli/tests/specs/DivStep.tla", &[], "violation", 12),
         ("specs/regress/TraceDeadlock.tla", &[], "deadlock", 11),
         (
             "specs/regress/TraceDeadlock.tla",

@@ -780,6 +780,12 @@ fn run(
         | warpspec_interp::Verdict::PropertyViolated { .. }
         | warpspec_interp::Verdict::Deadlock => false,
         // without --tlc-ints the compiled pipeline reports an overflow as another error
+        // the compiled runners trace an incomplete successor only up to the state it came
+        // from, where TLC and the interpreter trace the successor too
+        warpspec_interp::Verdict::NextError {
+            cause: warpspec_interp::NextCause::Incomplete,
+            ..
+        } => false,
         warpspec_interp::Verdict::NextError { cause, .. } => {
             !cause.module() || (cause.overflow() && opts.generator.ints != Ints::Tlc)
         }
@@ -911,6 +917,12 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats, ints: Ints) 
         // TLC exits 14 for a false Assert computing a successor, 255 for a standard-module
         // EvalException (e.g. `\div` by 0 in Next or VIEW), and 75 for another error; an
         // overflow is TLC's 255 only under --tlc-ints, as the compiled pipeline reports it
+        // TLC's EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_NEXT (exit 75)
+        V::NextError {
+            action,
+            cause: warpspec_interp::NextCause::Incomplete,
+            ..
+        } => Verdict::Error(EvalError::Incomplete { action }),
         V::NextError { action, cause, .. } => Verdict::Error(EvalError::Next {
             action,
             raised: if cause.assert() {

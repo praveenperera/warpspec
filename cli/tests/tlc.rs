@@ -308,8 +308,8 @@ const CASES: &[Case] = &[
     case(&["cli/tests/specs/tlc/SimRegisterPrefix"], 14),
     // an initial state that fails a PROPERTY's initial predicate before Init's error
     case(&["cli/tests/specs/tlc/InitPropertyFault"], 13),
-    // a temporal atom that fails on an initial state is evaluated only after Init, whose
-    // error stops TLC first
+    // a temporal atom that fails on an initial state sends TLC through Init again to find
+    // the expression that failed, and Init's own error stops that replay
     case(&["cli/tests/specs/tlc/InitTemporalFault"], 75),
     case(&["cli/tests/specs/tlc/AssumeNotBoolean"], 10),
     // every element of SUBSET (1..3) is a set, which TLC stops testing against 1..4
@@ -2503,6 +2503,128 @@ fn tool_frames_every_message_as_tlc_does() {
     assert!(!f.iter().any(|(c, ..)| *c == 2219), "{f:#?}");
 }
 
+/// A SPECIFICATION with no `[][Next]_v`: TLC computes the initial states and stops on the
+/// first it would expand with its TLC_STATES_AND_NO_NEXT_ACTION (2115, exit 75), under
+/// -continue too, and frames neither a behavior nor the search's totals. warpspec once
+/// framed a general error evaluating Next (1000) with the behavior and the counts
+#[test]
+fn tool_frames_a_spec_with_no_next_state_action() {
+    for extra in [&[][..], &["-continue"]] {
+        let mut args = vec!["-tool", "-config", "NoNextAction.cfg"];
+        args.extend(extra);
+        args.push("cli/tests/specs/tlc/NoNextAction");
+        let out = tlc(&args);
+        assert_eq!(out.status.code(), Some(75), "{extra:?}");
+        let f = frames(&stdout(&out));
+        let tail: Vec<&(u16, u8, String)> = f.iter().skip_while(|(c, ..)| *c != 2189).collect();
+        let tail_codes: Vec<u16> = tail.iter().map(|(c, ..)| *c).collect();
+        assert_eq!(tail_codes, [2189, 2190, 2115, 2186], "{extra:?} {f:#?}");
+        assert_eq!(
+            (tail[2].1, tail[2].2.as_str()),
+            (
+                1,
+                "No next state actions defined to generate successor states from."
+            ),
+            "{extra:?} {f:#?}"
+        );
+        assert!(
+            tail[1]
+                .2
+                .starts_with("Finished computing initial states: 1 distinct state generated at "),
+            "{extra:?} {f:#?}"
+        );
+    }
+}
+
+/// Duplicate initial disjuncts (`x = 0 \/ x = 0`) and pruned initial states (`x \in 0..2`
+/// under `CONSTRAINT x > 0`) generate more states than stay distinct: TLC frames 2191 with
+/// both counts before 2115, under `-continue` too, without synthetic Next errors inflating
+/// `runner.generated_all`
+#[test]
+fn tool_frames_2191_for_no_next_action_when_init_generates_more_than_distinct() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        (
+            "InitDuplicate",
+            "---- MODULE InitDuplicate ----\nVARIABLE x\nSpec == x = 0 \\/ x = 0\n====\n",
+            "SPECIFICATION Spec\n",
+            "Finished computing initial states: 2 states generated, with 1 of them distinct at ",
+            2u64,
+            1u64,
+        ),
+        (
+            "NoNextCount",
+            "---- MODULE NoNextCount ----\nEXTENDS Integers\nVARIABLE x\nSpec == x \\in 0..2\nKeep == x > 0\n====\n",
+            "SPECIFICATION Spec\nCONSTRAINT Keep\n",
+            "Finished computing initial states: 3 states generated, with 2 of them distinct at ",
+            3u64,
+            2u64,
+        ),
+    ];
+    for (name, tla, cfg, init_prefix, want_gen, want_dist) in cases {
+        let spec = dir.path().join(format!("{name}.tla"));
+        let conf = dir.path().join(format!("{name}.cfg"));
+        std::fs::write(&spec, tla).expect("write spec");
+        std::fs::write(&conf, cfg).expect("write cfg");
+        let spec_s = spec.to_str().expect("utf8 path");
+        let conf_s = conf.to_str().expect("utf8 path");
+        for extra in [&[][..], &["-continue"]] {
+            let mut args = vec!["-tool", "-workers", "1", "-config", conf_s];
+            args.extend(extra);
+            args.push(spec_s);
+            let out = tlc(&args);
+            assert_eq!(out.status.code(), Some(75), "{name} {extra:?}");
+            let f = frames(&stdout(&out));
+            let tail: Vec<&(u16, u8, String)> = f.iter().skip_while(|(c, ..)| *c != 2189).collect();
+            let tail_codes: Vec<u16> = tail.iter().map(|(c, ..)| *c).collect();
+            assert_eq!(
+                tail_codes,
+                [2189, 2191, 2115, 2186],
+                "{name} {extra:?} {f:#?}"
+            );
+            assert!(
+                tail[1].2.starts_with(init_prefix),
+                "{name} {extra:?} {f:#?}"
+            );
+            assert_eq!(
+                (tail[2].1, tail[2].2.as_str()),
+                (
+                    1,
+                    "No next state actions defined to generate successor states from."
+                ),
+                "{name} {extra:?} {f:#?}"
+            );
+        }
+        // check --continue --json must not inflate generated counts via synthetic Next errors
+        let out = harness::run(&[
+            "check",
+            spec_s,
+            conf_s,
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--continue",
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(75), "{name}");
+        let v = json(&out);
+        assert_eq!(v["error"]["kind"], "no_next_action", "{name}: {v}");
+        assert_eq!(
+            v["runner"]["stopped_bfs"]["generated"], want_gen,
+            "{name}: {v}"
+        );
+        assert_eq!(
+            v["runner"]["stopped_bfs"]["distinct"], want_dist,
+            "{name}: {v}"
+        );
+        assert_eq!(
+            v["runner"]["stopped_bfs"]["init_generated"], want_gen,
+            "{name}: {v}"
+        );
+        assert!(v["runner"]["generated_all"].is_null(), "{name}: {v}");
+    }
+}
+
 /// The codes of `frames`
 fn codes(frames: &[(u16, u8, String)]) -> Vec<u16> {
     frames.iter().map(|(c, ..)| *c).collect()
@@ -4114,8 +4236,9 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
 #[test]
 fn a_quantifier_lists_its_set_under_max_set_size() {
     // Under -maxSetSize 10 TLC 2026.12.01 lists the 16 functions of [1..4 -> BOOLEAN] for
-    // `\E f \in ...` and raises its evaluation error (exit 75). The compiled tier walks the
-    // set and passes, so a cold default check stops on the dispute (exit 1) rather than pass
+    // `\E f \in ...` and raises its evaluation error (exit 75), naming the state in its message
+    // with no behavior trace. The compiled tier walks the set and passes, so a cold default
+    // check stops on the dispute (exit 1) rather than pass
     for (backend, code) in [("interp", 75), ("auto", 1)] {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .arg("tlc")
@@ -4138,7 +4261,7 @@ fn a_quantifier_lists_its_set_under_max_set_size() {
         if code == 75 {
             assert!(
                 text.contains("Error: Evaluating invariant Inv failed on an initial state.")
-                    && text.contains("State 1: <Initial predicate>\nx = 0"),
+                    && !text.contains("State 1: <Initial predicate>"),
                 "{backend}: {text}"
             );
         }

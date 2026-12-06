@@ -58,6 +58,21 @@ mod symmetry_sets;
 #[path = "soundness_audit/fixed_table.rs"]
 mod fixed_table;
 
+#[path = "soundness_audit/first_failure.rs"]
+mod first_failure;
+
+#[path = "soundness_audit/assigned.rs"]
+mod assigned;
+
+#[path = "soundness_audit/startup_checks.rs"]
+mod startup_checks;
+
+#[path = "soundness_audit/liveness_atoms.rs"]
+mod liveness_atoms;
+
+#[path = "soundness_audit/init_effects.rs"]
+mod init_effects;
+
 #[path = "soundness_audit/same_level.rs"]
 mod same_level;
 
@@ -90,6 +105,12 @@ mod tlc_module_errors;
 
 #[path = "soundness_audit/domain_forms.rs"]
 mod domain_forms;
+
+#[path = "soundness_audit/stop_counts.rs"]
+mod stop_counts;
+
+#[path = "soundness_audit/property_setup.rs"]
+mod property_setup;
 
 #[path = "soundness_audit/startup.rs"]
 mod startup;
@@ -147,6 +168,12 @@ mod primed_split;
 
 #[path = "soundness_audit/record_order.rs"]
 mod record_order;
+
+#[path = "soundness_audit/composition.rs"]
+mod composition;
+
+#[path = "soundness_audit/property_names.rs"]
+mod property_names;
 
 #[path = "soundness_audit/table_growth_order.rs"]
 mod table_growth_order;

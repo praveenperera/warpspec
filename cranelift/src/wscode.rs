@@ -27,7 +27,7 @@ use crate::{LiveImage, ModelImage};
 
 /// The version of the layout below; a change to it, or to how an image's code reaches its data
 /// and imports, takes a new one
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 
 /// The bytes every `.wscode` file starts with, which tell a compiled model apart from a file
 /// warpspec did not write

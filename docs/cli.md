@@ -194,7 +194,7 @@ A release whose archive has no `tla-gpu-gen` is installed only if its `warpspec`
 | 75 | An error evaluating Init or an action, or computing a successor, including a value outside its inferred type, or an invariant on an initial state |
 | 76 | An error evaluating an invariant on a later state, or an `INVARIANT` that is not a state predicate (it has primes or temporal operators), refused before any state |
 | 77 | `PROPERTY` temporal formulas that simplify to a tautology, refused before any state |
-| 255 | Another error evaluating a `[][A]_v` property, such as a division by zero, or a constant part of a temporal `PROPERTY` or of the `SPECIFICATION`'s temporal conjuncts that fails to evaluate or is not a Boolean as TLC builds its liveness tableau, before any state |
+| 255 | Another error evaluating a `[][A]_v` property, such as a division by zero, or a constant part of a temporal `PROPERTY`, of a fairness condition or of the `SPECIFICATION`'s temporal conjuncts that fails to evaluate or is not a Boolean, which TLC evaluates once before any state |
 | 150 | A spec SANY rejects, or a missing spec file |
 | 151 | A cfg TLC rejects: malformed, missing, or naming what the spec does not define |
 | 1 | Anything else that stopped the check: a usage error, an unsupported construct, a full table, a build failure |

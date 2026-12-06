@@ -205,6 +205,25 @@ pub fn replay_from_init() {
     }
 }
 
+/// `f` as a rehearsal of the search's next steps, with no lasting effect: nothing prints, and
+/// register writes, Init's recorded effects done as `f` passes them and this thread's effects
+/// and reads already done for the state it expands all happen, so `f` reads the registers the
+/// search will read there, but are as they were once `f` returns
+pub fn rehearse<T>(f: impl FnOnce() -> T) -> T {
+    let regs_were = snapshot();
+    let pending_was = PENDING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let done_was = DONE.with(|d| d.borrow().clone());
+    let reads_were = READS.with(|r| r.borrow().clone());
+    let was = mute(Mute::Prints);
+    let out = f();
+    mute(was);
+    restore(&regs_were);
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = pending_was;
+    DONE.with(|d| *d.borrow_mut() = done_was);
+    READS.with(|r| *r.borrow_mut() = reads_were);
+    out
+}
+
 /// The registers now, to put back with [`restore`]
 pub fn snapshot() -> BTreeMap<i64, i64> {
     regs().clone()
@@ -355,6 +374,11 @@ pub(crate) fn start_through(cut: EffectCut) {
             None => return,
         }
     }
+}
+
+/// Whether Init's effects, as [`record_start`] kept them, print a line
+pub fn init_prints() -> bool {
+    INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(_, e)| matches!(e, Effect::Print(_)))
 }
 
 /// Does the rest of Init's recorded effects, once the search has checked Init's states

@@ -71,7 +71,9 @@ pub fn can_run_code() -> Result<(), Error> {
     exec::probe().map_err(|e| Error::new("module", format!("map compiled code executable: {e}")))
 }
 pub use intern::Arena;
-pub use live::{LiveImage, LiveModel, LiveStateFn, LiveStepFaultFn, LiveStepFn};
+pub use live::{
+    LiveAtomFaultFn, LiveImage, LiveInitFn, LiveModel, LiveStateFn, LiveStepFaultFn, LiveStepFn,
+};
 pub use traced::{FirstFailure, TracedModel};
 
 /// The addresses of the checker's runtime functions, in [`HostFn::ALL`]'s order, which compiled
@@ -155,11 +157,12 @@ impl std::error::Error for Error {}
 /// calling `grow` first whenever `len == cap`; `grow` must leave `cap > len` (it may move
 /// `states`). Code compiled with a [`Runtime`] also calls `grow` after each append, and reads
 /// `len` again after each call, so its `grow` may take the states out and set `len` to 0. It
-/// adds one to `generated` per successor Next generates, and one to `overflow` per successor
-/// whose value leaves the range its encoding holds, setting `overflow_at` to `len` at the first
-/// of those, so a host can place it among the states. It calls `pruned` with the code of each
-/// failed check on a successor the CONSTRAINT or ACTION_CONSTRAINT pruned, which only code
-/// lowered with its pruned checks reports. [`StateBuf`] is a safe owner of one
+/// adds one to `generated` per successor Next generates, calls `sync_emit` before storing an
+/// emitted state whenever `generated != fast_gen + 1` so constrained states stay in order,
+/// calls `on_overflow` per successor whose value leaves the range its encoding holds, and
+/// calls `pruned` with the code of each failed check on a successor the CONSTRAINT or
+/// ACTION_CONSTRAINT pruned, which only code lowered with its pruned checks reports.
+/// [`StateBuf`] is a safe owner of one
 #[repr(C)]
 #[derive(Debug)]
 pub struct Sink {
@@ -174,6 +177,13 @@ pub struct Sink {
     /// The states emitted before the first overflow; meaningful once `overflow` is nonzero
     pub overflow_at: u64,
     pub pruned: unsafe extern "C" fn(*mut Sink, u32),
+    /// Fast-path generated count: equals `len` while every generated successor has been kept
+    /// in order; set to `u64::MAX - 1` once ordered events are recorded
+    pub fast_gen: u64,
+    /// Called on the slow path of `Emit` whenever `generated != fast_gen + 1`
+    pub sync_emit: unsafe extern "C" fn(*mut Sink),
+    /// Called on `Overflow`, to record the overflow in event order
+    pub on_overflow: unsafe extern "C" fn(*mut Sink),
 }
 
 /// Byte offsets of [`Sink`]'s fields, as the compiled code addresses them
@@ -186,6 +196,9 @@ pub(crate) mod sink_layout {
     pub const GROW: i32 = 40;
     pub const OVERFLOW_AT: i32 = 48;
     pub const PRUNED: i32 = 56;
+    pub const FAST_GEN: i32 = 64;
+    pub const SYNC_EMIT: i32 = 72;
+    pub const ON_OVERFLOW: i32 = 80;
 }
 
 const _: () = {
@@ -197,7 +210,25 @@ const _: () = {
     assert!(std::mem::offset_of!(Sink, grow) == sink_layout::GROW as usize);
     assert!(std::mem::offset_of!(Sink, overflow_at) == sink_layout::OVERFLOW_AT as usize);
     assert!(std::mem::offset_of!(Sink, pruned) == sink_layout::PRUNED as usize);
+    assert!(std::mem::offset_of!(Sink, fast_gen) == sink_layout::FAST_GEN as usize);
+    assert!(std::mem::offset_of!(Sink, sync_emit) == sink_layout::SYNC_EMIT as usize);
+    assert!(std::mem::offset_of!(Sink, on_overflow) == sink_layout::ON_OVERFLOW as usize);
 };
+
+/// One successor event in the order the compiled code generated it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SinkEvent {
+    /// A successor Next generated that the CONSTRAINT kept (corresponds to the next state in
+    /// [`StateBuf::states`])
+    Kept,
+    /// A successor Next generated that the CONSTRAINT or ACTION_CONSTRAINT pruned (or an
+    /// intermediate `\cdot` state)
+    Constrained,
+    /// A successor whose value left the range its encoding holds
+    Overflow,
+    /// A pruned successor failed a check TLC still makes on it, with this code
+    Pruned(u32),
+}
 
 /// A growable buffer of states behind a [`Sink`], for one `successors` call at a time
 #[repr(C)]
@@ -206,10 +237,14 @@ pub struct StateBuf {
     sink: Sink,
     words: usize,
     store: Vec<u64>,
-    /// Where `grow` hands what it takes out, during [`StateBuf::forward`]
+    /// Where callbacks hand what they take out, during [`StateBuf::forward`]
     forward: Option<Forward>,
-    /// The overflows `forward` has handed on
-    forwarded_overflows: u64,
+    /// Whether `events` has been activated for this call (non-plain event stream)
+    has_events: bool,
+    /// How many `sink.generated` increments have been accounted for in `events` or `forward`
+    synced_gen: u64,
+    /// Ordered events for a non-plain call; empty when every generated successor was kept
+    events: Vec<SinkEvent>,
     /// The failed checks on pruned successors since the last clear, in order
     pruned: Vec<PrunedAt>,
 }
@@ -233,6 +268,9 @@ pub enum Forwarded<'a> {
     Overflow,
     /// A successor the CONSTRAINT kept
     State(&'a [u64]),
+    /// A successor the CONSTRAINT or ACTION_CONSTRAINT pruned (or an intermediate `\cdot`
+    /// state)
+    Constrained,
     /// A successor the CONSTRAINT or ACTION_CONSTRAINT pruned failed a check TLC still makes
     /// on it, with this code
     Pruned(u32),
@@ -260,11 +298,16 @@ impl StateBuf {
                 grow: grow_state_buf,
                 overflow_at: 0,
                 pruned: pruned_state_buf,
+                fast_gen: 0,
+                sync_emit: sync_emit_state_buf,
+                on_overflow: overflow_state_buf,
             },
             words,
             store,
             forward: None,
-            forwarded_overflows: 0,
+            has_events: false,
+            synced_gen: 0,
+            events: Vec::new(),
             pruned: Vec::new(),
         }
     }
@@ -276,7 +319,27 @@ impl StateBuf {
         self.sink.generated = 0;
         self.sink.overflow = 0;
         self.sink.overflow_at = 0;
+        self.sink.fast_gen = 0;
+        self.has_events = false;
+        self.synced_gen = 0;
+        self.events.clear();
         self.pruned.clear();
+    }
+
+    /// Switches from the plain-kept fast path to recording the exact event stream, backfilling
+    /// the kept states already emitted
+    fn activate_events(&mut self) {
+        if !self.has_events {
+            self.has_events = true;
+            let kept = self.sink.len as usize;
+            self.events.reserve(kept + 4);
+            for _ in 0..kept {
+                self.events.push(SinkEvent::Kept);
+            }
+            self.synced_gen = kept as u64;
+            // disable the inline fast path for every remaining Emit in this call
+            self.sink.fast_gen = u64::MAX - 1;
+        }
     }
 
     /// Points the sink at the store as it is now
@@ -304,12 +367,25 @@ impl StateBuf {
         debug_assert!(self.sink.len <= self.sink.cap);
         // the compiled code wrote `len` whole states below `cap`
         unsafe { self.store.set_len(self.sink.len as usize * self.words) };
+        if self.has_events {
+            for _ in self.synced_gen..self.sink.generated {
+                self.events.push(SinkEvent::Constrained);
+            }
+            self.synced_gen = self.sink.generated;
+        } else if self.sink.generated > self.sink.len {
+            self.activate_events();
+            for _ in self.synced_gen..self.sink.generated {
+                self.events.push(SinkEvent::Constrained);
+            }
+            self.synced_gen = self.sink.generated;
+        }
     }
 
     /// Runs `run` on an empty buffer's sink, handing `each` every state the compiled code
-    /// appends and every overflow it meets, in order, as soon as a model compiled with a
-    /// [`Runtime`] has appended the state after it, and the rest once `run` returns; the
-    /// buffer holds no states afterwards, and its counts are the call's
+    /// appends and every constrained state, overflow and pruned failure it meets, in order, as
+    /// soon as a model compiled with a [`Runtime`] has appended the state after it, and the
+    /// rest once `run` returns; the buffer holds no states afterwards, and its counts are the
+    /// call's
     ///
     /// # Safety
     /// `run` may only call compiled code on the sink, which keeps the [`Sink`] contract
@@ -325,39 +401,48 @@ impl StateBuf {
             unsafe { (*ctx.cast::<F>())(x) }
         }
         self.clear();
-        self.forwarded_overflows = 0;
         self.forward = Some(Forward {
             ctx: std::ptr::from_mut(each).cast(),
             each: call::<F>,
         });
         run(self.sink());
         self.forward = None;
-        // SAFETY: the caller's contract
-        unsafe { self.finish() };
-        // code compiled without a runtime hands nothing on during the call, so its first
-        // overflow goes where it met it among the states
-        let pending = self.sink.overflow - self.forwarded_overflows;
-        let at = match pending {
-            0 => usize::MAX,
-            _ => (self.sink.overflow_at as usize).min(self.len()),
-        };
-        for (i, s) in self.store.chunks_exact(self.words).enumerate() {
-            if i == at {
-                (0..pending).for_each(|_| each(Forwarded::Overflow));
-            }
+        debug_assert!(self.sink.len <= self.sink.cap);
+        // not `finish`, which would record the trailing constrained states as events this
+        // call never reads and count them as handed on
+        // SAFETY: the caller's contract; the compiled code wrote `len` whole states below `cap`
+        unsafe { self.store.set_len(self.sink.len as usize * self.words) };
+        for s in self.store.chunks_exact(self.words) {
             each(Forwarded::State(s));
         }
-        if at == self.len() {
-            (0..pending).for_each(|_| each(Forwarded::Overflow));
+        self.synced_gen = (self.synced_gen + self.sink.len).min(self.sink.generated);
+        for _ in self.synced_gen..self.sink.generated {
+            each(Forwarded::Constrained);
         }
-        self.forwarded_overflows = self.sink.overflow;
+        self.synced_gen = self.sink.generated;
         self.store.clear();
+        self.events.clear();
+        self.has_events = false;
     }
 
     /// Appends one state, as a Rust sink does
     pub fn push(&mut self, s: &[u64]) {
         debug_assert_eq!(s.len(), self.words);
+        let len = (self.store.len() / self.words) as u64;
+        self.sink.len = len;
+        if self.has_events || self.sink.generated != self.sink.fast_gen.wrapping_add(1) {
+            self.activate_events();
+            let before = self.sink.generated.saturating_sub(1);
+            for _ in self.synced_gen..before {
+                self.events.push(SinkEvent::Constrained);
+            }
+            self.events.push(SinkEvent::Kept);
+            self.synced_gen = self.sink.generated;
+        } else {
+            self.sink.fast_gen = self.sink.generated;
+        }
         self.store.extend_from_slice(s);
+        self.sink.len = (self.store.len() / self.words) as u64;
     }
 
     pub fn generated(&mut self) {
@@ -365,10 +450,23 @@ impl StateBuf {
     }
 
     pub fn overflow(&mut self) {
+        self.sink.len = (self.store.len() / self.words) as u64;
         if self.sink.overflow == 0 {
-            self.sink.overflow_at = self.len() as u64;
+            self.sink.overflow_at = self.sink.len;
         }
         self.sink.overflow += 1;
+        self.activate_events();
+        let before = self.sink.generated.saturating_sub(1);
+        for _ in self.synced_gen..before {
+            self.events.push(SinkEvent::Constrained);
+        }
+        self.events.push(SinkEvent::Overflow);
+        self.synced_gen = self.sink.generated;
+    }
+
+    /// Ordered events for a non-plain call; empty when every generated successor was kept
+    pub fn events(&self) -> &[SinkEvent] {
+        &self.events
     }
 
     /// Successors generated since the last clear
@@ -415,6 +513,83 @@ impl StateBuf {
     }
 }
 
+/// Flushes the kept states currently sitting in `buf.sink.states[0..len]` through `f`
+///
+/// # Safety
+/// The compiled code wrote `len` whole states from the sink's `states`
+unsafe fn flush_states(buf: &mut StateBuf, f: Forward) {
+    let words = buf.words;
+    for k in 0..buf.sink.len as usize {
+        // SAFETY: the caller's contract
+        let s = unsafe { std::slice::from_raw_parts(buf.sink.states.add(k * words), words) };
+        // SAFETY: `forward` set `f` from the callback it holds borrowed for the call
+        unsafe { (f.each)(f.ctx, Forwarded::State(s)) };
+    }
+    buf.synced_gen = (buf.synced_gen + buf.sink.len).min(buf.sink.generated);
+    buf.sink.len = 0;
+}
+
+unsafe extern "C" fn sync_emit_state_buf(sink: *mut Sink) {
+    // SAFETY: as in grow_state_buf
+    let buf = unsafe { &mut *(sink as *mut StateBuf) };
+    match buf.forward {
+        Some(f) => {
+            // SAFETY: the compiled code wrote `len` whole states from `states`
+            unsafe { flush_states(buf, f) };
+            let before = buf.sink.generated.saturating_sub(1);
+            for _ in buf.synced_gen..before {
+                // SAFETY: `forward` set `f` from the callback it holds borrowed for the call
+                unsafe { (f.each)(f.ctx, Forwarded::Constrained) };
+            }
+            buf.synced_gen = before;
+            // the Emit that called us is about to write the state for `generated`
+            buf.sink.fast_gen = buf.sink.generated;
+        }
+        None => {
+            buf.activate_events();
+            let before = buf.sink.generated.saturating_sub(1);
+            for _ in buf.synced_gen..before {
+                buf.events.push(SinkEvent::Constrained);
+            }
+            buf.events.push(SinkEvent::Kept);
+            buf.synced_gen = buf.sink.generated;
+        }
+    }
+}
+
+unsafe extern "C" fn overflow_state_buf(sink: *mut Sink) {
+    // SAFETY: as in grow_state_buf
+    let buf = unsafe { &mut *(sink as *mut StateBuf) };
+    if buf.sink.overflow == 0 {
+        buf.sink.overflow_at = buf.sink.len;
+    }
+    buf.sink.overflow += 1;
+    match buf.forward {
+        Some(f) => {
+            // SAFETY: the compiled code wrote `len` whole states from `states`
+            unsafe { flush_states(buf, f) };
+            let before = buf.sink.generated.saturating_sub(1);
+            for _ in buf.synced_gen..before {
+                // SAFETY: `forward` set `f` from the callback it holds borrowed for the call
+                unsafe { (f.each)(f.ctx, Forwarded::Constrained) };
+            }
+            buf.synced_gen = buf.sink.generated;
+            buf.sink.fast_gen = buf.sink.generated;
+            // SAFETY: as above
+            unsafe { (f.each)(f.ctx, Forwarded::Overflow) };
+        }
+        None => {
+            buf.activate_events();
+            let before = buf.sink.generated.saturating_sub(1);
+            for _ in buf.synced_gen..before {
+                buf.events.push(SinkEvent::Constrained);
+            }
+            buf.events.push(SinkEvent::Overflow);
+            buf.synced_gen = buf.sink.generated;
+        }
+    }
+}
+
 unsafe extern "C" fn pruned_state_buf(sink: *mut Sink, code: u32) {
     // SAFETY: as in grow_state_buf
     let buf = unsafe { &mut *(sink as *mut StateBuf) };
@@ -422,39 +597,30 @@ unsafe extern "C" fn pruned_state_buf(sink: *mut Sink, code: u32) {
         Some(f) => {
             // what came before it goes first
             // SAFETY: the compiled code calls this only on the sink StateBuf::sink handed out
-            unsafe { hand_on(buf, f) };
-            // SAFETY: `forward` set `f` from the callback it holds borrowed for the call
+            unsafe { flush_states(buf, f) };
+            for _ in buf.synced_gen..buf.sink.generated {
+                // SAFETY: `forward` set `f` from the callback it holds borrowed for the call
+                unsafe { (f.each)(f.ctx, Forwarded::Constrained) };
+            }
+            buf.synced_gen = buf.sink.generated;
+            buf.sink.fast_gen = buf.sink.generated;
+            // SAFETY: as above
             unsafe { (f.each)(f.ctx, Forwarded::Pruned(code)) };
         }
-        None => buf.pruned.push(PrunedAt {
-            at: buf.sink.len as usize,
-            overflows: buf.sink.overflow,
-            code,
-        }),
+        None => {
+            buf.pruned.push(PrunedAt {
+                at: buf.sink.len as usize,
+                overflows: buf.sink.overflow,
+                code,
+            });
+            buf.activate_events();
+            for _ in buf.synced_gen..buf.sink.generated {
+                buf.events.push(SinkEvent::Constrained);
+            }
+            buf.events.push(SinkEvent::Pruned(code));
+            buf.synced_gen = buf.sink.generated;
+        }
     }
-}
-
-/// Hands on, through `f`, the overflows and states the compiled code met since the last time,
-/// leaving the sink's buffer empty
-///
-/// # Safety
-/// The compiled code wrote `len` whole states from the sink's `states`
-unsafe fn hand_on(buf: &mut StateBuf, f: Forward) {
-    let words = buf.words;
-    // every state before this call was handed on, so the overflows since came before the
-    // states appended since
-    for _ in buf.forwarded_overflows..buf.sink.overflow {
-        // SAFETY: `forward` set `f` from the callback it holds borrowed for the call
-        unsafe { (f.each)(f.ctx, Forwarded::Overflow) };
-    }
-    buf.forwarded_overflows = buf.sink.overflow;
-    for k in 0..buf.sink.len as usize {
-        // SAFETY: the caller's contract
-        let s = unsafe { std::slice::from_raw_parts(buf.sink.states.add(k * words), words) };
-        // SAFETY: as above
-        unsafe { (f.each)(f.ctx, Forwarded::State(s)) };
-    }
-    buf.sink.len = 0;
 }
 
 unsafe extern "C" fn grow_state_buf(sink: *mut Sink) {
@@ -462,9 +628,15 @@ unsafe extern "C" fn grow_state_buf(sink: *mut Sink) {
     // only on the sink StateBuf::sink handed out
     let buf = unsafe { &mut *(sink as *mut StateBuf) };
     let words = buf.words;
-    if let Some(f) = buf.forward {
+    // a runtime model calls grow right after appending one state (len < cap, since cap >= 64)
+    // to hand it on immediately; a full buffer (len == cap) needs capacity before the next write
+    if let Some(f) = buf.forward
+        && buf.sink.len < buf.sink.cap
+    {
         // SAFETY: the compiled code wrote `len` whole states from `states`
-        unsafe { hand_on(buf, f) };
+        unsafe { flush_states(buf, f) };
+        buf.sink.fast_gen = buf.sink.generated;
+        return;
     }
     unsafe { buf.store.set_len(buf.sink.len as usize * words) };
     let want = buf.store.len().max(words * 64);
@@ -979,3 +1151,76 @@ const _: () = {
     const fn is<T: Send + Sync>() {}
     is::<CompiledModel>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{Forwarded, Sink, StateBuf};
+
+    /// One successor Next generates, as code compiled with a runtime counts it
+    ///
+    /// # Safety
+    /// `sink` is the one [`StateBuf::forward`] handed `run`
+    unsafe fn generated(sink: *mut Sink) {
+        unsafe { (*sink).generated += 1 };
+    }
+
+    /// One kept successor, as code compiled with a runtime emits it: the ordered check, the
+    /// write, then `grow` to hand it on
+    ///
+    /// # Safety
+    /// As for [`generated`]
+    unsafe fn emit(sink: *mut Sink, word: u64) {
+        unsafe {
+            let s = &mut *sink;
+            if s.generated != s.fast_gen.wrapping_add(1) {
+                (s.sync_emit)(sink);
+            } else {
+                s.fast_gen = s.generated;
+            }
+            if s.len == s.cap {
+                (s.grow)(sink);
+            }
+            let s = &mut *sink;
+            *s.states.add(s.len as usize) = word;
+            s.len += 1;
+            (s.grow)(sink);
+        }
+    }
+
+    /// Forwards what `run` does to a one-word buffer, as kept words and `None` for each
+    /// constrained successor
+    fn forwarded(run: impl FnOnce(*mut Sink)) -> Vec<Option<u64>> {
+        let mut buf = StateBuf::new(1);
+        let mut got = Vec::new();
+        let mut each = |x: Forwarded<'_>| match x {
+            Forwarded::State(s) => got.push(Some(s[0])),
+            Forwarded::Constrained => got.push(None),
+            Forwarded::Overflow | Forwarded::Pruned(_) => panic!("no overflow or failed check"),
+        };
+        // SAFETY: `run` keeps the sink contract
+        unsafe { buf.forward(&mut each, run) };
+        got
+    }
+
+    #[test]
+    fn a_trailing_constrained_successor_is_handed_on() {
+        // SAFETY: each closure only drives the sink `forward` hands it
+        let only = forwarded(|s| unsafe { generated(s) });
+        assert_eq!(only, [None]);
+        let after = forwarded(|s| unsafe {
+            generated(s);
+            emit(s, 7);
+            generated(s);
+        });
+        assert_eq!(after, [Some(7), None]);
+        let between = forwarded(|s| unsafe {
+            generated(s);
+            emit(s, 1);
+            generated(s);
+            generated(s);
+            emit(s, 3);
+            generated(s);
+        });
+        assert_eq!(between, [Some(1), None, Some(3), None]);
+    }
+}

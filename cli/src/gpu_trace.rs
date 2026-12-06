@@ -145,6 +145,8 @@ fn no_trace<E: std::fmt::Display>(e: SearchError<E>, run: &str, view: bool) -> N
         SearchError::Unreached(_) | SearchError::Broken(_) => {
             NoTrace::Gpu(format!("{e}, a bug in the {run}"))
         }
+        // the CPU runner, which replays the level in order, settles it
+        SearchError::Unordered(_) => NoTrace::Gpu(e.to_string()),
         SearchError::Expand(e) => kernels(e),
     }
 }

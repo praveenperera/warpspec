@@ -145,6 +145,16 @@ const NO_VIEW_LINES: [&[u8]; 2] = [b"pub const INIT_ERROR: bool = false;", b"pub
 /// such a model's checkpoints still resume; a model whose order differs hashes its places
 const EMPTY_INIT_AT: &[u8] = b"pub const INIT_AT: &[u32] = &[];";
 
+/// The `live` items a model checks nothing with that the generator emitted once it followed
+/// TLC's liveness solutions: an initial-predicate check and an atom fault that both give 0, and
+/// no solutions. `source_hash` leaves each out, with the blank line after it, so that a model
+/// whose items are these keeps the identity it had before them and its checkpoints still resume
+const EMPTY_LIVE_ITEMS: [&[&[u8]]; 3] = [
+    &[b"    pub fn init(s: &State, out: &mut [u64]) -> u32 {", b"        0", b"    }"],
+    &[b"    pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {", b"        0", b"    }"],
+    &[b"    pub const SOLUTIONS: &[(&[u32], &[u32], usize, &[&[u32]])] = &[", b"    ];"],
+];
+
 /// The `INIT_AT` declaration `source_hash` leaves out of a model whose places `at` rise:
 /// its kept states, then its pruned failures, come in the order a model without places lists
 /// them, and the places count only the initial states Init generated between them that the
@@ -161,14 +171,24 @@ fn skipped_only_init_at(at: &[u32]) -> Option<String> {
 fn source_hash(src: &[u8], init_at: &[u32]) -> u64 {
     let skipped = skipped_only_init_at(init_at);
     let legacy = |l: &[u8]| l == EMPTY_INIT_AT || skipped.as_deref().is_some_and(|d| l == d.as_bytes());
+    let lines: Vec<&[u8]> = src.split(|&b| b == b'\n').filter(|l| !l.trim_ascii_start().starts_with(b"//") && !NO_VIEW_LINES.contains(l)).collect();
     let mut code: Vec<&[u8]> = Vec::new();
-    let mut lines = src.split(|&b| b == b'\n').filter(|l| !l.trim_ascii_start().starts_with(b"//") && !NO_VIEW_LINES.contains(l)).peekable();
-    while let Some(l) = lines.next() {
-        if legacy(l) {
-            lines.next_if(|l| l.is_empty());
+    let mut i = 0;
+    while i < lines.len() {
+        let rest = &lines[i..];
+        let skip = match EMPTY_LIVE_ITEMS.iter().find(|item| rest.starts_with(item)) {
+            Some(item) => item.len(),
+            None => usize::from(legacy(lines[i])),
+        };
+        if skip == 0 {
+            code.push(lines[i]);
+            i += 1;
             continue;
         }
-        code.push(l);
+        i += skip;
+        if lines.get(i).is_some_and(|l| l.is_empty()) {
+            i += 1;
+        }
     }
     fnv(&code.join(&b'\n'))
 }
@@ -1138,6 +1158,38 @@ mod tests {
         }
         let raised = src.replace("pub const INIT_EVAL_ERROR: &str = \"\";", "pub const INIT_EVAL_ERROR: &str = \"boom\";");
         assert_ne!(source_hash(raised.as_bytes(), &[]), source_hash(src.as_bytes(), &[]), "INIT_EVAL_ERROR");
+    }
+
+    /// A model whose `live` items check nothing keeps the identity it had before the generator
+    /// emitted them, so a checkpoint an older warpspec saved resumes, while an item that checks
+    /// something counts
+    #[test]
+    fn a_model_without_live_items_hashes_as_before_them() {
+        let src = include_str!("../../model/gen/trace_diehard.rs");
+        let lines: Vec<&str> = src.split('\n').filter(|l| !l.trim_start().starts_with("//")).collect();
+        let mut before = Vec::new();
+        let mut i = 0;
+        let mut found = 0;
+        while i < lines.len() {
+            match EMPTY_LIVE_ITEMS.iter().find(|item| lines[i..].iter().map(|l| l.as_bytes()).take(item.len()).eq(item.iter().copied())) {
+                Some(item) => {
+                    found += 1;
+                    i += item.len();
+                    if lines.get(i).is_some_and(|l| l.is_empty()) {
+                        i += 1;
+                    }
+                }
+                None => {
+                    before.push(lines[i]);
+                    i += 1;
+                }
+            }
+        }
+        assert_eq!(found, 3, "init, atom_fault and SOLUTIONS, each empty");
+        assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.join("\n").as_bytes(), &[]));
+        let checks = src.replacen("    pub fn init(s: &State, out: &mut [u64]) -> u32 {\n        0\n", "    pub fn init(s: &State, out: &mut [u64]) -> u32 {\n        1\n", 1);
+        assert_ne!(checks, src, "the empty init");
+        assert_ne!(source_hash(checks.as_bytes(), &[]), source_hash(src.as_bytes(), &[]));
     }
 
     /// A model whose initial states come in `INIT`'s order keeps the identity it had before

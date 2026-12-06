@@ -42,6 +42,9 @@ const EVAL_EXCEPTION: &str = "TLC threw an unexpected exception.\nThis was proba
 const CODE_BAD_COMMAND_LINE: u16 = 1102;
 /// TLC's code for a message with no code of its own (`EC.GENERAL`)
 const CODE_GENERAL: u16 = 1000;
+/// TLC's code for a successor that leaves a variable unassigned
+/// (`EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_NEXT`)
+const CODE_INCOMPLETE: u16 = 2109;
 /// TLC's code for a numeral outside its integers (`EC.TLC_NUMBER_TOO_BIG`)
 const CODE_NUMBER_TOO_BIG: u16 = 2265;
 /// TLC's code for a cfg it cannot read (`EC.CFG_ERROR_READING_FILE`)
@@ -81,7 +84,8 @@ Options:
   -recover DIR        resume the search a checkpoint in DIR saved
   -metadir DIR        where -checkpoint saves [default: SPEC's directory/states/TIME]
   -tool               frame each message for tools, as TLC's -tool does
-  -nowarning          print no warnings
+  -nowarning          print no warnings, and, as TLC then does, walk the conjuncts of Next
+                      left once every variable is assigned as actions, not as Booleans
   -coverage MIN       report each action's coverage once the search ends (warpspec reports
                       it once, not every MIN minutes)
   -dump FILE          write every distinct state to FILE (.dump added)
@@ -812,8 +816,11 @@ pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
                 }),
             );
             let mut report = check::run(inv.check_options(choice, started));
-            // an in-process GPU search counts its levels only through the progress hook
-            if report.draft.stopped_bfs.is_none() && report.verdict.stats().is_none() {
+            // an in-process GPU search counts its levels only through the progress hook; a
+            // level past the replay limit started at counts that are not TLC's at the failure
+            let recount =
+                matches!(&report.verdict, Verdict::Stopped(s) if s.kind == StopKind::RecountLimit);
+            if report.draft.stopped_bfs.is_none() && report.verdict.stats().is_none() && !recount {
                 report.draft.stopped_bfs = progress::last_level();
             }
             report
@@ -1364,8 +1371,8 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         }
     }
     let now = timestamp(clock.finished, ' ');
-    // TLC checks the ASSUMEs, and refuses an INVARIANT above state level and the PROPERTYs it
-    // cannot build a tableau for, before it computes any state
+    // TLC checks the ASSUMEs, sets up the liveness checks, and refuses an INVARIANT above state
+    // level and the PROPERTYs it cannot build a tableau for, before it computes any state
     let searched = !matches!(
         verdict,
         Verdict::Stopped(_)
@@ -1567,7 +1574,11 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 s.generated, s.distinct
             ),
         ));
-    } else if let Some(s) = closing(verdict, draft, searched) {
+    } else if let Some(s) = closing(verdict, draft, searched)
+        // with no next-state action TLC stops on the first state it would expand, before its
+        // search counts one
+        && !matches!(verdict, Verdict::Error(EvalError::NoNextAction))
+    {
         if inv.tool {
             // TLC's final report counts its rates over the whole run
             let minutes = clock
@@ -1657,6 +1668,12 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<BfsTotals
         && let Some(t) = draft.stopped_bfs.and_then(|b| b.at_failure())
     {
         return Some(t);
+    }
+    // an action-property stop ends BFS mid-level with states still left on the queue
+    if matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "action")
+        && let Some(stopped) = draft.stopped_bfs
+    {
+        return Some(stopped.totals());
     }
     // -continue stops at its first error, so its totals are the ones there, which
     // `unordered_stops` made sure the runner gave
@@ -2049,8 +2066,31 @@ fn failure(
                     };
                     error(2102, body)
                 }
-                // TLC raises these while it computes a state, as a general error
-                EvalError::EncodingOverflow(OverflowSite::Next { .. })
+                // TLC's Assert message for a false Assert in a liveness atom, whose second
+                // argument the model does not keep
+                EvalError::LivenessAtom {
+                    raised: Some(Raised::Assert),
+                    ..
+                } => error(
+                    2132,
+                    "The first argument of Assert evaluated to FALSE.".into(),
+                ),
+                // TLC's EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_NEXT
+                EvalError::Incomplete { .. } => {
+                    let text = report::describe(v);
+                    error(
+                        CODE_INCOMPLETE,
+                        text.strip_prefix("Error: ").unwrap_or(&text).to_string(),
+                    )
+                }
+                EvalError::NoNextAction => error(
+                    2115,
+                    "No next state actions defined to generate successor states from.".into(),
+                ),
+                // TLC raises these while it computes a state as a general error
+                EvalError::LivenessAtom { .. }
+                | EvalError::Composed { .. }
+                | EvalError::EncodingOverflow(OverflowSite::Next { .. })
                 | EvalError::Next { .. }
                 | EvalError::Init(_)
                 | EvalError::InitInvariant(_)
@@ -2067,16 +2107,27 @@ fn failure(
                 msg.text.push_str(&format!("\nhint: {h}"));
             }
             out.push(msg);
-            if !steps.is_empty() && !matches!(e, EvalError::InitIncomplete(_)) {
+            // TLC prints no behavior trace for an incomplete initial state, whose partial
+            // state is in its message, or when evaluating an invariant or property fails on
+            // an initial state
+            if !steps.is_empty()
+                && !matches!(
+                    e,
+                    EvalError::InitIncomplete(_) | EvalError::InitInvariant(_)
+                )
+            {
                 out.push(behavior());
             }
         }
         other => out.push(error(CODE_GENERAL, report::describe(other))),
     }
     // the initial state of an invariant violated there or an incomplete initial state is in
-    // its message
-    if matches!(v, Verdict::Error(EvalError::InitIncomplete(_)))
-        || (matches!(v, Verdict::Violated { .. }) && steps.len() == 1)
+    // its message, and an initial invariant evaluation error prints no behavior trace in TLC
+    if (matches!(v, Verdict::Violated { .. }) && steps.len() == 1)
+        || matches!(
+            v,
+            Verdict::Error(EvalError::InitIncomplete(_) | EvalError::InitInvariant(_))
+        )
     {
         return;
     }

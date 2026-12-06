@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::Totals;
 use crate::checkpoint::{Kind, Loaded, Out, Session, Stage};
-use crate::generated::{Spec, check, init_error, mask_deadlock};
+use crate::generated::{Spec, StopReplay, check, check_level_stop, init_error, mask_deadlock, recount_stop};
 use tier::{Checkpoints, Handover, Put, Resume, Save, Shape};
 pub(crate) use tier::{Config, Counts, Engine, Expanded, Faults, MIN_PIECE, Misses, Overflowed, SeedChecks, SpillTotals, Store, as_bytes, as_bytes_mut, decode, first_failure, par_sort};
 
@@ -86,8 +86,13 @@ pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usi
     // the first level the tier checks is Init's, after which TLC stops where a later branch
     // of Init raises its error, or evaluating the VIEW of the next initial state fails
     let seeded = std::cell::Cell::new(false);
+    let found = std::cell::OnceCell::new();
     let check = |err: u64, inv: u32| {
-        check::<P>(mask_deadlock(err, deadlock), inv)?;
+        let err = mask_deadlock(err, deadlock);
+        if seeded.get() {
+            return stop_level::<P>(&found, err, inv, deadlock);
+        }
+        check::<P>(err, inv)?;
         if !seeded.replace(true) {
             init_error::<P>()?;
         }
@@ -100,6 +105,13 @@ pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usi
     let shape = Shape { w: P::W, init: &init, init_generated: P::meta().init_generated, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults, orbits: orbits::<P>(), seed_checks };
     let (t, report, paused) = tier::search(eng, &shape, cfg, threads, levels, ck.map(|c| c as &mut dyn Checkpoints))?;
     Ok((totals(&t), report, paused))
+}
+
+/// Stops a level past Init on the first failure TLC meets, with TLC's totals there: the tier
+/// no longer holds the level's states, so a search from Init finds it once (`recount_stop`),
+/// kept in `found` across the tier's checks of the level
+fn stop_level<P: Spec>(found: &std::cell::OnceCell<StopReplay>, err: u64, inv: u32, deadlock: bool) -> Result<()> {
+    check_level_stop::<P>(err, inv, P::meta().invariant_names.len() > 1, || *found.get_or_init(|| recount_stop::<P>(deadlock)))
 }
 
 /// A search the plain CPU search began with an auto-sized table and hands over partway through
@@ -167,15 +179,20 @@ pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, th
         checked,
         acc: r.acc,
     };
-    let (deadlock, seed) = (r.deadlock, r.seed);
+    let deadlock = r.deadlock;
+    let at_init = std::cell::Cell::new(r.seed);
+    let found = std::cell::OnceCell::new();
     // a later branch of Init that raises, or a VIEW that fails on the next initial state, stops
-    // TLC once Init's level is checked, as `search` stops; `init_error` fails always or never,
-    // so checking it at each check of Init's level stops the run where its end would
+    // TLC once Init's level is checked, as `search` stops; a later level's failure replays in
+    // TLC's order for its totals
     let check = |err: u64, inv: u32| {
-        check::<P>(mask_deadlock(err, deadlock), inv)?;
-        if seed {
-            init_error::<P>()?;
+        let err = mask_deadlock(err, deadlock);
+        if !at_init.get() {
+            return stop_level::<P>(&found, err, inv, deadlock);
         }
+        check::<P>(err, inv)?;
+        init_error::<P>()?;
+        at_init.set(false);
         Ok(())
     };
     // Init's pruned failures, when this is Init's level, are among the handed-over counts, and
