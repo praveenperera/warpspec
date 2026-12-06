@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 
-use crate::harness::{json, run, tier0};
+use crate::harness::{AUTO_COLD, json, run, tier0};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// Grow appends a 102nd 10-bit element, 1,027 bits past the 16-word carrier, and breaks A;
@@ -52,7 +52,9 @@ fn an_overflow_no_layout_holds_beside_a_violation_stops_the_check() {
         ],
         &["--dfid", "10"],
     ];
-    for backend in BACKENDS {
+    // the default backend hands the overflow to tier 0, which reaches TLC's violation, as the
+    // next test checks
+    for backend in BACKENDS.into_iter().filter(|b| *b != AUTO_COLD) {
         for (i, mode) in modes.iter().enumerate() {
             let at = format!("{backend} {mode:?}");
             if i == 3 {

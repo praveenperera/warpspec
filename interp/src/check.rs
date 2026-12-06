@@ -166,7 +166,7 @@ impl Raised {
         match f {
             Fault::Eval(_) => Some(Raised::Tlc),
             Fault::Sourced(_) => Some(Raised::Sourced),
-            Fault::Module(_) | Fault::Assert(_) => Some(Raised::Module),
+            Fault::Module(_) | Fault::Overflow(_) | Fault::Assert(_) => Some(Raised::Module),
             Fault::MaybeEval(_) | Fault::Unsupported(_) => None,
         }
     }
@@ -198,6 +198,9 @@ pub enum NextCause {
     /// A standard-module `EvalException` evaluating Next or VIEW on a successor (TLC's exit
     /// 255), traced up to the state it was expanding
     Module,
+    /// [`NextCause::Module`] for a result outside TLC's 32-bit integers, which only
+    /// `--tlc-ints` reports with TLC's exit code
+    Overflow,
     /// A false Assert evaluating Next (exit 14), traced up to the state it was expanding
     Assert,
     /// A successor Next left with a variable unassigned (exit 75), traced up to that
@@ -219,7 +222,12 @@ impl NextCause {
 
     /// Whether a standard-module `EvalException` raised it, which TLC exits 255 for
     pub fn module(self) -> bool {
-        matches!(self, Self::Module)
+        matches!(self, Self::Module | Self::Overflow)
+    }
+
+    /// Whether leaving TLC's 32-bit integers raised it
+    pub fn overflow(self) -> bool {
+        matches!(self, Self::Overflow)
     }
 }
 
@@ -416,15 +424,17 @@ fn stop(f: Fault) -> Stop {
     match f {
         Fault::MaybeEval(w) => Stop::MaybeEval(w),
         Fault::Unsupported(w) => Stop::Unsupported(w),
-        Fault::Eval(w) | Fault::Sourced(w) | Fault::Module(w) | Fault::Assert(w) => {
-            Stop::MaybeEval(format!("an evaluation error outside a state: {w}"))
-        }
+        Fault::Eval(w)
+        | Fault::Sourced(w)
+        | Fault::Module(w)
+        | Fault::Overflow(w)
+        | Fault::Assert(w) => Stop::MaybeEval(format!("an evaluation error outside a state: {w}")),
     }
 }
 
 /// Stops as TLC does on a constant INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT of
-/// `kind` whose cfg value is not TRUE or whose constant definition computed to FALSE; a
-/// definition that failed to compute is checked on each state instead
+/// `kind` whose cfg value is not TRUE or whose constant definition computed to anything but
+/// TRUE; a definition that failed to compute is checked on each state instead
 fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(), Stop> {
     for c in prog.constant_checks.iter().filter(|c| c.kind == kind) {
         match &c.target {
@@ -443,16 +453,25 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
                 )));
             }
             ConstantTarget::Op(op) => match m.call_global(*op, &[], &None, &Ctx::CONSTANT) {
-                Ok(Value::Bool(false)) => {
+                Ok(Value::Bool(true)) => {}
+                // TLC holds the value it computed in place of the definition and refuses any
+                // that is not TRUE, one that is no Boolean too
+                Ok(v) => {
+                    let mut shown = String::new();
+                    v.write_tla(&mut shown);
                     return Err(Stop::Config(format!(
-                        "The {} of {} is equal to FALSE",
+                        "The {} of {} is equal to {shown}",
                         kind.word(),
                         c.name
                     )));
                 }
-                // a value that is no Boolean is TLC's evaluation error on the first state
-                Ok(_)
-                | Err(Fault::Eval(_) | Fault::Sourced(_) | Fault::Module(_) | Fault::Assert(_)) => {
+                Err(
+                    Fault::Eval(_)
+                    | Fault::Sourced(_)
+                    | Fault::Module(_)
+                    | Fault::Overflow(_)
+                    | Fault::Assert(_),
+                ) => {
                     continue;
                 }
                 Err(u) => return Err(stop(u)),
@@ -473,6 +492,20 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
             _ => continue,
         }
     }
+    // TLC refuses the cfg where computing a definition it substitutes for a constant fails;
+    // the compiled pipeline reports that in TLC's words
+    for (x, y, id) in &prog.substitutes {
+        match m.call_global(*id, &[], &None, &Ctx::CONSTANT) {
+            Ok(_) => {}
+            Err(Fault::Unsupported(w)) => return Err(Stop::Unsupported(w)),
+            Err(f) => {
+                return Err(Stop::Unsupported(format!(
+                    "the cfg substitutes {y} for the constant {x}, and computing {y} fails, which TLC reports as it reads the cfg: {}",
+                    f.message()
+                )));
+            }
+        }
+    }
     // TLC reads the cfg in `SpecProcessor.processConfig`'s order: the value each constant
     // invariant computed to, the SPECIFICATION's constant conjuncts, the value each constant
     // property computed to, then whether there is an initial predicate, all before the
@@ -485,7 +518,13 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
                 Ok(Value::Bool(true)) => continue,
                 Ok(Value::Bool(false)) => n,
                 Ok(_)
-                | Err(Fault::Eval(_) | Fault::Sourced(_) | Fault::Module(_) | Fault::Assert(_)) => {
+                | Err(
+                    Fault::Eval(_)
+                    | Fault::Sourced(_)
+                    | Fault::Module(_)
+                    | Fault::Overflow(_)
+                    | Fault::Assert(_),
+                ) => {
                     return Err(Stop::Unsupported(format!(
                         "the SPECIFICATION's conjunct {n}, a constant TLC does not read as \
                          TRUE or FALSE"
@@ -516,7 +555,11 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
                 format!("ASSUME at {at}: its value {s} is not a Boolean")
             }
             Err(
-                Fault::Eval(why) | Fault::Sourced(why) | Fault::Module(why) | Fault::Assert(why),
+                Fault::Eval(why)
+                | Fault::Sourced(why)
+                | Fault::Module(why)
+                | Fault::Overflow(why)
+                | Fault::Assert(why),
             ) => {
                 format!("ASSUME at {at}: {why}")
             }
@@ -779,6 +822,14 @@ impl<'m, 'p> Search<'m, 'p> {
     /// level, or under SYMMETRY the least of its permutations. TLC fingerprints the value
     /// the key is taken from, listing the filters it holds
     fn key(&self, t: &Rc<[Value]>, level: u64) -> R<Value> {
+        let sorts = |v: &Value| -> R<()> {
+            if value::holds_unsorted(v) {
+                return Err(Fault::maybe_eval(format!(
+                    "fingerprinting {v}, which holds a set whose members TLC fails to sort"
+                )));
+            }
+            Ok(())
+        };
         if let Some(v) = &self.prog.view {
             if !self.perms.is_empty() {
                 return Err(Fault::unsupported("a VIEW together with a SYMMETRY"));
@@ -788,9 +839,11 @@ impl<'m, 'p> Search<'m, 'p> {
                 .m
                 .eval(v, &None, &Ctx::state(t))?
                 .normalized(self.m.budget())?;
+            sorts(&key)?;
             value::fingerprinted(&key);
             return Ok(key);
         }
+        t.iter().try_for_each(sorts)?;
         // TLC fingerprints the state, or permutes each value under SYMMETRY, either of
         // which lists the filters it holds
         t.iter().for_each(value::fingerprinted);
@@ -858,7 +911,13 @@ impl<'m, 'p> Search<'m, 'p> {
                 Ok(Value::Bool(true)) => {}
                 Ok(Value::Bool(false)) => return Ok(Some(k)),
                 Ok(_)
-                | Err(Fault::Eval(_) | Fault::Sourced(_) | Fault::Module(_) | Fault::Assert(_)) => {
+                | Err(
+                    Fault::Eval(_)
+                    | Fault::Sourced(_)
+                    | Fault::Module(_)
+                    | Fault::Overflow(_)
+                    | Fault::Assert(_),
+                ) => {
                     return Err(Fault::unsupported(format!(
                         "an error evaluating the PROPERTY {name}, which TLC words its own way"
                     )));
@@ -1152,6 +1211,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 Fault::Eval(message)
                 | Fault::Sourced(message)
                 | Fault::Module(message)
+                | Fault::Overflow(message)
                 | Fault::Assert(message) => {
                     let at = InitStep::Predicate;
                     return Ok((Verdict::InitError { message, at }, None));
@@ -1228,6 +1288,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         }
                         (Fault::Eval(why) | Fault::Sourced(why), None) => (why, NextCause::Eval),
                         (Fault::Module(why), _) => (why, NextCause::Module),
+                        (Fault::Overflow(why), _) => (why, NextCause::Overflow),
                         (Fault::Assert(why), _) => (why, NextCause::Assert),
                     };
                     let successor = f.partial.map(|p| (Rc::from(p.vars), p.label));
@@ -1326,7 +1387,9 @@ impl<'m, 'p> Search<'m, 'p> {
             Ok(InModel::Pruned) => false,
             Ok(InModel::NotBoolean(why)) => return broken(why, NextCause::ConstraintNotBoolean),
             Err(Fault::Assert(why)) => return broken(why, NextCause::ConstraintAssert),
-            Err(Fault::Eval(why) | Fault::Sourced(why) | Fault::Module(why)) => {
+            Err(
+                Fault::Eval(why) | Fault::Sourced(why) | Fault::Module(why) | Fault::Overflow(why),
+            ) => {
                 return Err(Fault::unsupported(format!(
                     "an error evaluating a CONSTRAINT or ACTION_CONSTRAINT on a successor, \
                      whose exit code TLC takes from the kind of error: {why}"

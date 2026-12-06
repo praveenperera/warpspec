@@ -36,7 +36,8 @@ place left open somewhere else.
 ## Tests
 
 - Keep `cli/tests/soundness_audit.rs` (one module per bug class) and
-  `gen/tests/hostile_text.rs` green. A new soundness bug gets a case there on both CPU
+  `gen/tests/hostile_text.rs` green. Its `BACKENDS` include a cold default check with tier 0
+  on (`AUTO_COLD`), since tier 0's verdict is final there: never turn tier 0 off for it. A new soundness bug gets a case there on both CPU
   backends, with TLC's verdict, confirmed with a TLC jar where one is available.
 - Assert exit codes, counts and traces, not just "no error".
 

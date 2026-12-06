@@ -316,7 +316,7 @@ fn max_set_size_bounds_only_the_sets_tlc_lists() {
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_GEN", generator())
                 .env("WARPSPEC_NO_GPU", "1")
-                .env("WARPSPEC_CPU_BACKEND", backend)
+                .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
                 .current_dir(repo())
                 .output()
                 .expect("run warpspec tlc");

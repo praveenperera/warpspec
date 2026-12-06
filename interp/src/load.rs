@@ -43,6 +43,19 @@ const STANDARD: &[&str] = &[
     "Reals",
 ];
 
+/// The standard modules TLC has no Java methods for, whose definitions it evaluates as written
+/// and the interpreter skips
+const PROOF: &[&str] = &[
+    "TLAPS",
+    "NaturalsInduction",
+    "WellFoundedInduction",
+    "FiniteSetTheorems",
+    "SequenceTheorems",
+    "SequencesExtTheorems",
+    "FunctionTheorems",
+    "Reals",
+];
+
 /// Operators TLC overrides in Java whose definitions mean something else for some arguments
 /// or cannot be evaluated, by module
 const JAVA_DIFFERS: &[(&str, &str)] = &[
@@ -89,6 +102,10 @@ pub struct Program {
     pub(crate) assumes: Vec<(String, Expr)>,
     /// The constant definitions TLC evaluates at startup for what they print or set
     pub(crate) startup: Vec<OpId>,
+    /// Each definition the cfg substitutes for a declared constant (`C <- D`), which TLC
+    /// computes as it reads the cfg and refuses the cfg where that fails: the constant and the
+    /// definition by name, and the definition
+    pub(crate) substitutes: Vec<(String, String, OpId)>,
     pub(crate) check_deadlock: bool,
     /// The fixed fingerprint table the compiled checker would fill (`--slots`)
     pub(crate) slots: Option<SlotBound>,
@@ -396,7 +413,47 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
     let interner = Interner::with_order(
         cfg_names(&cfg).chain(warpspec_syntax::tlc_interned_names(spec, &library)),
     );
-    Loader::new(&cfg, &out, skipped, &locals, hidden, interner)?.finish(&cfg, opts)
+    // TLC puts a standard module's Java methods into its cfg table over the root's own
+    // definitions of the same names when an INSTANCE loads the module, which the one
+    // namespace does not model
+    let instantiates_java = sources.values().filter_map(|m| m.as_ref().ok()).any(|m| {
+        m.instances
+            .iter()
+            .any(|i| STANDARD.contains(&i.module.as_str()) && !PROOF.contains(&i.module.as_str()))
+    });
+    if instantiates_java
+        && let Some(n) = out
+            .iter()
+            .flat_map(|m| m.defs.iter().map(|d| &d.name).chain(&m.constants))
+            .find(|n| is_standard_op(n))
+    {
+        return Err(unsupported(format!(
+            "{n}, which the spec defines beside an INSTANCE of a standard module that TLC computes {n} for in Java"
+        )));
+    }
+    let fresh = unkept_modules(&sources);
+    let mut loader = Loader::new(&cfg, &out, skipped, &locals, hidden, interner)?;
+    loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
+    loader.finish(&cfg, opts, &fresh)
+}
+
+/// The modules whose definitions TLC computes anew at each use rather than once at startup:
+/// those an INSTANCE instantiates that declare a CONSTANT or VARIABLE
+/// (`ModuleNode.processConstantDefns`), as a module extending them reads their definitions;
+/// the copies an INSTANCE makes of them TLC keeps
+fn unkept_modules(sources: &HashMap<String, Result<Module, String>>) -> HashSet<String> {
+    let instantiated: HashSet<&str> = sources
+        .values()
+        .filter_map(|m| m.as_ref().ok())
+        .flat_map(|m| m.instances.iter().map(|i| i.module.as_str()))
+        .collect();
+    instantiated
+        .into_iter()
+        .filter(|n| {
+            matches!(sources.get(*n), Some(Ok(m)) if !m.constants.is_empty() || !m.variables.is_empty())
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// The definitions the root module `root` sees: its own, LOCAL ones too, and what each
@@ -694,6 +751,9 @@ struct Loader<'a> {
     defs: Vec<Rc<Def>>,
     /// Each definition's module of origin and its name there
     origins: Vec<(String, String)>,
+    /// Whether each definition is an INSTANCE's copy, which TLC keeps once computed whatever
+    /// module it came from
+    copied: Vec<bool>,
     index: HashMap<String, OpId>,
     ambiguous: HashMap<String, String>,
     vars: HashMap<String, u32>,
@@ -703,6 +763,12 @@ struct Loader<'a> {
     skipped: HashSet<String>,
     /// The definitions another module makes LOCAL, which the cfg cannot name
     hidden: HashSet<String>,
+    /// The names a cfg value or replacement may reach more than one declaration by, which
+    /// TLC tells apart and the one namespace does not, each with why
+    shared: HashMap<String, String>,
+    /// Whether a standard module the interpreter skips is loaded, whose definitions a cfg
+    /// name the spec does not define may be
+    proof: bool,
     interner: Interner,
 }
 
@@ -719,6 +785,7 @@ impl<'a> Loader<'a> {
             modules,
             defs: Vec::new(),
             origins: Vec::new(),
+            copied: Vec::new(),
             index: HashMap::new(),
             ambiguous: HashMap::new(),
             vars: HashMap::new(),
@@ -727,9 +794,18 @@ impl<'a> Loader<'a> {
             replace: HashMap::new(),
             skipped,
             hidden,
+            shared: HashMap::new(),
+            proof: false,
             interner,
         };
         for m in modules {
+            // an INSTANCE copies a definition apart from the one a module extending the
+            // instantiated module reads, and TLC's cfg reaches only some of the copies
+            for (om, on) in m.origins.values() {
+                l.shared
+                    .entry(on.clone())
+                    .or_insert_with(|| format!("{on}, which an INSTANCE copies from {om}"));
+            }
             for d in &m.defs {
                 let origin = m
                     .origins
@@ -737,7 +813,13 @@ impl<'a> Loader<'a> {
                     .cloned()
                     .unwrap_or_else(|| (m.name.clone(), d.name.clone()));
                 match l.index.get(&d.name) {
-                    Some(&id) if *l.defs[id as usize] == **d => {}
+                    // two modules defining a name alike share one definition here, where
+                    // TLC keeps a declaration in each
+                    Some(&id) if *l.defs[id as usize] == **d => {
+                        l.shared.entry(d.name.clone()).or_insert_with(|| {
+                            format!("{}, which two loaded modules define", d.name)
+                        });
+                    }
                     // a LOCAL definition may share its name with another module's, and each
                     // module reads its own, which one namespace cannot tell apart
                     Some(_) => {
@@ -750,6 +832,7 @@ impl<'a> Loader<'a> {
                         l.index.insert(d.name.clone(), l.defs.len() as OpId);
                         l.defs.push(d.clone());
                         l.origins.push(origin);
+                        l.copied.push(m.origins.contains_key(&d.name));
                     }
                 }
             }
@@ -759,6 +842,13 @@ impl<'a> Loader<'a> {
                     l.var_names.push(v.clone());
                 }
             }
+        }
+        // the cfg cannot name another module's LOCAL definition, which shares its name here
+        // with any other definition of it
+        for n in locals {
+            l.shared.entry(n.clone()).or_insert_with(|| {
+                format!("{n}, which a module other than the root defines LOCALly")
+            });
         }
         // a LOCAL definition named like a standard operator is its own module's, and the
         // standard one everyone else's, which one namespace cannot tell apart
@@ -785,6 +875,21 @@ impl<'a> Loader<'a> {
 
     /// The cfg's `X = v` and `X <- Y`, after checking every declared constant has one
     fn bind_constants(&mut self, cfg: &Config) -> L<()> {
+        // a declared constant is one declaration, which every copy substitutes or reads
+        let declared: HashSet<&str> = self
+            .modules
+            .iter()
+            .flat_map(|m| &m.constants)
+            .map(String::as_str)
+            .collect();
+        for c in &cfg.constants {
+            let n = c.name().name.as_str();
+            if let Some(why) = self.shared.get(n).filter(|_| !declared.contains(n)) {
+                return Err(unsupported(format!(
+                    "the cfg's entry for {why}, which TLC gives to some of its declarations alone"
+                )));
+            }
+        }
         for c in &cfg.constants {
             match c {
                 Constant::Value {
@@ -806,15 +911,36 @@ impl<'a> Loader<'a> {
                         && !declared
                         && literal(&by.name).is_none()
                     {
+                        // an operator symbol the spec does not define may be a standard
+                        // module's, such as `+`, which TLC takes and the interpreter does not
+                        // replace
+                        if is_symbol(&by.name) {
+                            return Err(unsupported(format!(
+                                "the cfg replaces {name} by the operator {by}"
+                            )));
+                        }
                         return Err(config(format!(
                             "the cfg replaces {name} by {by}, which the spec does not define"
                         )));
                     }
                     // TLC refuses a replacement that takes another number of arguments than
-                    // what it replaces, whether or not the spec applies it
+                    // what it replaces, whether or not the spec applies it, except by a
+                    // standard operator, which it holds as a Java method, or by a name the cfg
+                    // gives a value, which it holds as that value: it checks neither's arity
+                    // and the interpreter has no rule for applying them
                     if let (Some(a), Some(b)) = (self.arity(&name.name), self.arity(&by.name))
                         && a != b
                     {
+                        let valued = cfg.constants.iter().any(
+                            |c| matches!(c, Constant::Value { name: v, .. } if v.name == by.name),
+                        );
+                        if valued
+                            || (!self.index.contains_key(&by.name) && is_standard_op(&by.name))
+                        {
+                            return Err(unsupported(format!(
+                                "the cfg replaces {name} by {by}, which takes another number of arguments and which TLC holds without checking that"
+                            )));
+                        }
                         return Err(config(format!(
                             "The configuration file substitutes for {name} with {by} of different number of arguments."
                         )));
@@ -873,6 +999,13 @@ impl<'a> Loader<'a> {
         // come as `v = v`), but not a replacement of one
         for n in self.replace.keys() {
             let declared = self.modules.iter().any(|m| m.constants.contains(n));
+            // TLC replaces a standard module's operator, `+` or `Len`, which the interpreter
+            // evaluates natively
+            if !declared && !self.index.contains_key(n) && (is_symbol(n) || is_standard_op(n)) {
+                return Err(unsupported(format!(
+                    "the cfg replaces the standard operator {n}"
+                )));
+            }
             if !declared && !self.index.contains_key(n) {
                 return Err(config(format!(
                     "In the configuration file, the identifier {n} does not appear in the specification"
@@ -906,7 +1039,6 @@ impl<'a> Loader<'a> {
         })
     }
 
-    /// The definition a name means, after the cfg's replacements
     /// How many arguments `n` takes as the spec defines or declares it, or as a standard
     /// operator, before any replacement
     fn arity(&self, n: &str) -> Option<usize> {
@@ -985,7 +1117,41 @@ impl<'a> Loader<'a> {
         a
     }
 
-    fn finish(self, cfg: &Config, opts: &Options) -> L<Program> {
+    fn finish(mut self, cfg: &Config, opts: &Options, fresh: &HashSet<String>) -> L<Program> {
+        // TLC computes a definition the cfg substitutes for a constant (`C <- D`) anew at each
+        // use of the constant, keeping its value on `D` alone, so a use of `C` reads a value of
+        // its own: `C` becomes a copy of `D` the interpreter does not keep
+        let mut substituted: Vec<(String, String)> = self
+            .replace
+            .iter()
+            .filter(|(x, _)| self.modules.iter().any(|m| m.constants.contains(*x)))
+            .filter(|(_, y)| {
+                self.index
+                    .get(y.as_str())
+                    .is_some_and(|&id| self.defs[id as usize].params.is_empty())
+            })
+            .map(|(x, y)| (x.clone(), y.clone()))
+            .collect();
+        substituted.sort();
+        let mut copies: Vec<(String, String, OpId)> = Vec::new();
+        for (x, y) in substituted {
+            let by = self.index[y.as_str()];
+            let id = self.defs.len() as OpId;
+            let of = &self.defs[by as usize];
+            let d = Def {
+                name: x.clone(),
+                params: of.params.clone(),
+                op_arity: of.op_arity.clone(),
+                body: of.body.clone(),
+            };
+            self.defs.push(Rc::new(d));
+            let origin = self.origins[by as usize].clone();
+            self.origins.push(origin);
+            self.copied.push(false);
+            self.index.insert(x.clone(), id);
+            self.replace.remove(&x);
+            copies.push((x, y, id));
+        }
         let op_params: Vec<Vec<u32>> = self
             .defs
             .iter()
@@ -1037,9 +1203,13 @@ impl<'a> Loader<'a> {
             .collect();
         let levels = op_levels(&ops);
         let volatile = op_volatile(&ops);
-        for ((op, &l), &v) in ops.iter_mut().zip(&levels).zip(&volatile) {
+        let copy_ids: HashSet<OpId> = copies.iter().map(|&(_, _, id)| id).collect();
+        for (i, ((op, &l), &v)) in ops.iter_mut().zip(&levels).zip(&volatile).enumerate() {
             op.constant = l == 0;
-            op.kept = op.constant && !v;
+            op.kept = op.constant
+                && !v
+                && !copy_ids.contains(&(i as OpId))
+                && (self.copied[i] || !fresh.contains(&self.origins[i].0));
         }
         let top = |a: &Ast| Compiler::new(&g).top(a);
         let level = |e: &Expr| level_of(e, &levels);
@@ -1060,6 +1230,9 @@ impl<'a> Loader<'a> {
         let named = |what: &str, n: &cfg::Name| -> L<OpId> {
             match self.cfg_def(n.as_str()) {
                 Some((id, d)) if d.params.is_empty() => Ok(id),
+                None if self.proof => Err(unsupported(format!(
+                    "the {what} {n} named in the cfg, which a standard module the interpreter skips may define"
+                ))),
                 _ => Err(config(format!(
                     "the {what} {n} named in the cfg is not defined in the spec"
                 ))),
@@ -1071,9 +1244,12 @@ impl<'a> Loader<'a> {
                 let (_, d) = self
                     .cfg_def(s.as_str())
                     .filter(|(_, d)| d.params.is_empty())
+                    // TLC checks the cfg's other entries, such as an invariant's level,
+                    // before it looks the specification up, in an order the interpreter does
+                    // not follow
                     .ok_or_else(|| {
-                        config(format!(
-                            "the SPECIFICATION {s} named in the cfg is not defined in the spec"
+                        unsupported(format!(
+                            "the SPECIFICATION {s} named in the cfg, which the spec does not define"
                         ))
                     })?;
                 let (conjuncts, next) = self.spec_parts(&d.body)?;
@@ -1188,9 +1364,19 @@ impl<'a> Loader<'a> {
         };
         // TLC computes a constant definition at startup and checks the value it got as it
         // reads the cfg; one whose computation fails stays a predicate checked per state, as
-        // does a constant the cfg replaces by a definition
+        // does a constant the cfg replaces by a definition. A body that is a bare numeral or
+        // string is no operator application to SANY, so TLC never computes it at startup and
+        // evaluates it on each state instead (TLC 2026.11.28: `Inv == 1` exits 75 on the first
+        // state, and `Inv == 1 + 1` exits 151); `FALSE` is an application, so TLC computes it
+        let literal = |id: OpId| {
+            matches!(
+                ops[id as usize].body,
+                Expr::Lit(Value::Int(_) | Value::Str(_))
+            )
+        };
         let startup_check = |kind: CheckKind, n: &cfg::Name, id: OpId| {
-            (ops[id as usize].kept && !self.replace.contains_key(&n.name)).then(|| ConstantCheck {
+            let at_startup = ops[id as usize].kept && !literal(id);
+            (at_startup && !self.replace.contains_key(&n.name)).then(|| ConstantCheck {
                 kind,
                 name: n.name.clone(),
                 target: ConstantTarget::Op(id),
@@ -1241,6 +1427,11 @@ impl<'a> Loader<'a> {
                 .cfg_def(n.as_str())
                 .filter(|(_, d)| d.params.is_empty())
             else {
+                if self.proof {
+                    return Err(unsupported(format!(
+                        "the PROPERTY {n} named in the cfg, which a standard module the interpreter skips may define"
+                    )));
+                }
                 constant_checks.push(ConstantCheck {
                     kind: CheckKind::Property,
                     name: n.name.clone(),
@@ -1261,6 +1452,18 @@ impl<'a> Loader<'a> {
                     "the PROPERTY {n}, which conjoins a temporal formula under a quantifier, \
                      an operator's arguments or a LET, whose invariants TLC checks scoped as \
                      written"
+                )));
+            }
+            // TLC computes a constant conjunct of a PROPERTY as it builds the tableau, drops
+            // it where TRUE and refuses the spec where it is anything else, rather than check
+            // it on the initial states
+            if parts.len() > 1
+                && parts
+                    .iter()
+                    .any(|p| matches!(p, Part::Init(_, a) if level(&top(a)) == 0))
+            {
+                return Err(unsupported(format!(
+                    "the PROPERTY {n}, which conjoins a constant TLC computes building its tableau"
                 )));
             }
             if opts.skip_liveness {
@@ -1340,6 +1543,15 @@ impl<'a> Loader<'a> {
             .as_ref()
             .map(|n| state_level("VIEW", n))
             .transpose()?;
+        // TLC computes a constant VIEW at startup and refuses it where it normalizes, and
+        // keeps it as an expression where it does not, which the interpreter does not follow;
+        // a bare numeral or string it never computes, so that VIEW is the same on every state
+        if let (Some(n), Some(e)) = (&cfg.view, &view)
+            && level(e) == 0
+            && !matches!(e, Expr::Call(id, _) if literal(*id))
+        {
+            return Err(unsupported(format!("the VIEW {n}, a constant")));
+        }
         let symmetry = cfg
             .symmetry
             .as_ref()
@@ -1384,6 +1596,19 @@ impl<'a> Loader<'a> {
             .filter(|&(i, op)| op.kept && op.params.is_empty() && effects[i])
             .map(|(i, _)| i as OpId)
             .collect();
+        // TLC computes a definition the cfg substitutes for a constant before its checker
+        // exists, refusing the cfg where it reads the state or a register, or fails, whether
+        // the spec uses the constant or not; the interpreter computes the constant ones and
+        // leaves the rest to the compiled pipeline, which follows TLC there
+        let mut substitutes = Vec::new();
+        for (x, y, id) in copies {
+            if levels[id as usize] > 0 || volatile[id as usize] {
+                return Err(unsupported(format!(
+                    "the cfg substitutes {y}, which reads the state or TLC's registers, for the constant {x}, which TLC computes before its checker exists"
+                )));
+            }
+            substitutes.push((x, y, id));
+        }
 
         let Loader {
             interner,
@@ -1424,6 +1649,7 @@ impl<'a> Loader<'a> {
             symmetry,
             assumes,
             startup,
+            substitutes,
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,
             slots,
             after_assigned: opts.after_assigned,
@@ -1676,6 +1902,11 @@ fn literal(n: &str) -> Option<R<Value>> {
         ]))),
         _ => None,
     }
+}
+
+/// Whether `n` is an operator symbol, such as `+` or `\ominus`, rather than an identifier
+fn is_symbol(n: &str) -> bool {
+    n.starts_with('\\') || !n.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
 /// Whether `n` is an operator of the standard modules a cfg may name as a replacement

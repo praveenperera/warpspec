@@ -113,7 +113,7 @@ fn one_worker_stops_where_next_emits_the_failure() {
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_GEN", generator())
                 .env("WARPSPEC_NO_GPU", "1")
-                .env("WARPSPEC_CPU_BACKEND", backend)
+                .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
                 .current_dir(repo())
                 .output()
                 .expect("run warpspec tlc");

@@ -8,7 +8,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::harness::{cache_dir, counts, generator, json, repo, run, stdout};
+use crate::harness::{AUTO_COLD, cache_dir, counts, generator, json, repo, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// The exit code and report of checking `tla` on one worker on `backend` with `extra` flags
@@ -272,7 +272,7 @@ Late == x # 2
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_NO_GPU", "1")
-            .env("WARPSPEC_CPU_BACKEND", b)
+            .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
             .current_dir(repo())
             .output()
             .expect("run warpspec tlc");
@@ -374,7 +374,7 @@ Prop == Bad /\\ []<>(x # 1)
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_GEN", generator())
                 .env("WARPSPEC_NO_GPU", "1")
-                .env("WARPSPEC_CPU_BACKEND", b)
+                .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
                 .current_dir(repo())
                 .output()
                 .expect("run warpspec tlc");
@@ -514,7 +514,7 @@ P == (x # 0) /\\ []<>(x = 2)
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_NO_GPU", "1")
-            .env("WARPSPEC_CPU_BACKEND", b)
+            .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
             .current_dir(repo())
             .output()
             .expect("run warpspec tlc");
@@ -594,7 +594,7 @@ Inv == IF x = 1 THEN 1 \\div (x - 1) = 0 ELSE TRUE
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_NO_GPU", "1")
-            .env("WARPSPEC_CPU_BACKEND", b)
+            .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
             .current_dir(repo())
             .output()
             .expect("run warpspec tlc");
@@ -690,7 +690,7 @@ Inv == x # 0
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_NO_GPU", "1")
-            .env("WARPSPEC_CPU_BACKEND", b)
+            .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
             .current_dir(repo())
             .output()
             .expect("run warpspec tlc");
@@ -868,6 +868,15 @@ Safe == x # 2
         "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANTS Write Safe\nCHECK_DEADLOCK FALSE\n";
     for b in BACKENDS {
         let (code, v) = check(dir.path(), "ConstraintWrongVerdict", tla, cfg, b, &[]);
+        if b == AUTO_COLD {
+            // tier 0 evaluates the CONSTRAINT on x = 1 after the invariants of x = 0 wrote the
+            // register, as TLC does: TLC 2026.11.28 (-workers 1) prunes x = 1 and passes, 1
+            // distinct of 3 generated, 2 of them initial
+            assert_eq!(code, Some(0), "{b}: {v}");
+            assert_eq!(counts(&v), (1, 3, 1), "{b}: {v}");
+            assert_eq!(v["stats"]["init_generated"], 2, "{b}: {v}");
+            continue;
+        }
         assert_eq!(code, Some(1), "{b}: {v}");
         assert_eq!(v["result"], "stopped", "{b}: {v}");
         assert_eq!(v["error"]["kind"], "generation", "{b}: {v}");
@@ -1002,7 +1011,7 @@ B == x # 0
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_NO_GPU", "1")
-            .env("WARPSPEC_CPU_BACKEND", b)
+            .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
             .current_dir(repo())
             .output()
             .expect("run warpspec tlc");
@@ -1033,7 +1042,7 @@ B == x # 0
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_NO_GPU", "1")
-            .env("WARPSPEC_CPU_BACKEND", b)
+            .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
             .current_dir(repo())
             .output()
             .expect("run warpspec tlc -tool");
@@ -1059,7 +1068,7 @@ fn tlc(spec: &Path, conf: &Path, backend: &str, extra: &[&str]) -> (Option<i32>,
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_NO_GPU", "1")
-        .env("WARPSPEC_CPU_BACKEND", backend)
+        .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
         .current_dir(repo())
         .output()
         .expect("run warpspec tlc");

@@ -215,6 +215,11 @@ pub enum Dom {
     Interval,
     /// Built on its keys listed, so `DOMAIN` is the set of its keys
     Listed,
+    /// Built on a set TLC does not reduce (neither a set enumeration nor an interval), which
+    /// TLC holds unbuilt, as a `FcnLambdaValue`, until it normalizes it: it tests a key
+    /// against the set it was built on, so applying or `EXCEPT` at a key outside the domain is
+    /// TLC's error or not by whether it normalized the function. `DOMAIN` lists its keys
+    Unbuilt,
 }
 
 impl Dom {
@@ -278,6 +283,11 @@ pub enum Origin {
     Diff(Value, Value),
     /// `UNION S`, holding S, whose members TLC tests in turn
     Union(Value),
+    /// A set enumeration or `{e : x \in S}` whose members do not compare, which TLC holds
+    /// unsorted as built: it tests a member against them in turn, in the order the
+    /// interpreter met them, and sorts them, raising the comparison's error, wherever it
+    /// lists the set
+    Enum,
 }
 
 /// Whether TLC has listed a filter (`SetPredValue.convertAndCache`), which it does to
@@ -417,6 +427,22 @@ impl Value {
         Value::Lazy(Rc::new(Lazy::Unreduced(Rc::from(xs), walk, origin)))
     }
 
+    /// A set enumeration or `{e : x \in S}` of `xs` as TLC builds it: sorted where its
+    /// members compare, else held unsorted as [`Origin::Enum`], which TLC sorts only where it
+    /// lists the set
+    pub(crate) fn enumeration(xs: Vec<Value>, budget: Budget<'_>) -> R<Value> {
+        let written = (xs.len() > 1).then(|| xs.clone());
+        match Self::set_unsized(xs, budget, false) {
+            Err(Fault::MaybeEval(_)) if let Some(mut xs) = written => {
+                for x in &mut xs {
+                    normalize_in_place(x, budget)?;
+                }
+                Ok(Value::unreduced_walk(xs, false, Origin::Enum))
+            }
+            r => r,
+        }
+    }
+
     /// A set from members in any order, sorted and deduplicated in TLC's order under `budget`,
     /// without a `ValueVec` growth check (for literal `{e1, ..., en}` which TLC pre-allocates
     /// with `new ValueVec(alen)`, and sets whose `ValueVec` pushes were already checked)
@@ -545,13 +571,21 @@ impl Value {
         }
     }
 
+    /// Whether TLC holds this function unbuilt ([`Dom::Unbuilt`])
+    pub(crate) fn unbuilt(&self) -> bool {
+        matches!(
+            self,
+            Value::Seq(_, Dom::Unbuilt) | Value::Fun(_, Dom::Unbuilt)
+        )
+    }
+
     /// The domain of a function, in the form it was built in
     pub fn domain(&self) -> R<Value> {
         match self {
             Value::Seq(xs, Dom::Interval) => {
                 Ok(Value::Lazy(Rc::new(Lazy::Interval(1, xs.len() as i64))))
             }
-            Value::Seq(xs, Dom::Listed) => Ok(Value::set_sorted(
+            Value::Seq(xs, Dom::Listed | Dom::Unbuilt) => Ok(Value::set_sorted(
                 (1..=xs.len() as i64).map(Value::Int).collect(),
             )),
             Value::Rec(fs) => Ok(Value::set_sorted(
@@ -563,7 +597,7 @@ impl Value {
                 }
                 _ => unreachable!("a function on an interval has integer keys"),
             },
-            Value::Fun(kv, Dom::Listed) => Ok(Value::set_sorted(
+            Value::Fun(kv, Dom::Listed | Dom::Unbuilt) => Ok(Value::set_sorted(
                 kv.iter().map(|(k, _)| k.clone()).collect(),
             )),
             v => Err(Fault::eval(format!(
@@ -1087,6 +1121,14 @@ pub(crate) fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
 fn mixed(a: &Value, b: &Value) -> R<()> {
     // TLC finds <<>> unequal to, and before, any other function, whatever it is built as
     let empty = |v: &Value| matches!(v, Value::Seq(xs, _) if xs.is_empty());
+    // a record tests the other side as a record, which a function built on an interval is
+    // not even when empty, while `<<>>` is the empty record, and the two are held alike
+    if matches!(a, Value::Rec(_)) && matches!(b, Value::Seq(xs, Dom::Interval) if xs.is_empty()) {
+        return Err(Fault::unsupported(format!(
+            "comparing record {a} with {b}, which TLC fails to compare when it built {b} on an \
+             interval"
+        )));
+    }
     if empty(a) || empty(b) {
         return Ok(());
     }
@@ -1234,6 +1276,21 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             });
         }
     }
+    // a set held inside a value is the object TLC built, which it compares as built
+    let built = |v: &Value| -> Option<Rc<Lazy>> {
+        match v {
+            Value::Lazy(l) => match &**l {
+                Lazy::Held(_, Value::Lazy(h)) => Some(h.clone()),
+                _ => Some(l.clone()),
+            },
+            _ => None,
+        }
+    };
+    if let (Some(x), Some(y)) = (built(a), built(b))
+        && let Some(r) = same_kind_eq(&x, &y, budget)
+    {
+        return r;
+    }
     let unlisted = |v: &Value| match v {
         Value::Lazy(l) => is_unlisted(l),
         _ => false,
@@ -1252,6 +1309,79 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             eq(&Value::Set(x), &Value::Set(y), budget)
         }
     }
+}
+
+/// Equality of two lazy sets TLC holds as objects of one class that compares them by how they
+/// were built rather than by their members: `SUBSET S` by S, `[S -> T]` by whether either
+/// domain, then either range, is empty, else by domains and ranges, and record sets and
+/// products by emptiness, then field by field. A comparison of the parts can raise an error
+/// listing the members would not, as `[1..2 -> {0}] = [BOOLEAN -> BOOLEAN]` does. `None` for
+/// sets of different classes, which TLC lists to compare
+fn same_kind_eq(x: &Lazy, y: &Lazy, budget: Budget<'_>) -> Option<R<bool>> {
+    let empty = |s: &Value| tlc_is_empty(s, budget);
+    let both = |l: &Lazy, r: &Lazy| -> R<Option<bool>> {
+        let e = tlc_is_empty(&Value::Lazy(Rc::new(l.clone())), budget)?;
+        if e {
+            return tlc_is_empty(&Value::Lazy(Rc::new(r.clone())), budget).map(Some);
+        }
+        if tlc_is_empty(&Value::Lazy(Rc::new(r.clone())), budget)? {
+            return Ok(Some(false));
+        }
+        Ok(None)
+    };
+    let all = |pairs: &mut dyn Iterator<Item = (&Value, &Value)>| -> R<bool> {
+        for (s, t) in pairs {
+            if !eq(s, t, budget)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    Some(match (x, y) {
+        (Lazy::Subset(s), Lazy::Subset(t)) => eq(s, t, budget),
+        (Lazy::FunSet(d, r), Lazy::FunSet(e, s)) => (|| {
+            let (u, v) = (empty(d)?, empty(e)?);
+            if u || v {
+                return Ok(u == v);
+            }
+            let (u, v) = (empty(r)?, empty(s)?);
+            if u || v {
+                return Ok(u == v);
+            }
+            Ok(eq(d, e, budget)? && eq(r, s, budget)?)
+        })(),
+        (Lazy::RecSet(fs), Lazy::RecSet(gs)) => (|| {
+            if let Some(e) = both(x, y)? {
+                return Ok(e);
+            }
+            if fs.len() != gs.len() {
+                return Ok(false);
+            }
+            // TLC holds a record set's fields sorted by name
+            let sorted = |fs: &[(Atom, Value)]| {
+                let mut v: Vec<(Atom, Value)> = fs.to_vec();
+                v.sort_by(|(a, _), (b, _)| a.cmp(b));
+                v
+            };
+            let (fs, gs) = (sorted(fs), sorted(gs));
+            for ((a, s), (b, t)) in fs.iter().zip(&gs) {
+                if a != b || !eq(s, t, budget)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })(),
+        (Lazy::Product(ss), Lazy::Product(ts)) => (|| {
+            if let Some(e) = both(x, y)? {
+                return Ok(e);
+            }
+            if ss.len() != ts.len() {
+                return Ok(false);
+            }
+            all(&mut ss.iter().zip(ts.iter()))
+        })(),
+        _ => return None,
+    })
 }
 
 /// Comparing sets one of which is non-enumerable or a difference or union TLC lists to compare:
@@ -1693,6 +1823,8 @@ pub(crate) fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
         }
     };
     match &**l {
+        // an unsorted set enumeration is empty when built of nothing, unsorted
+        Lazy::Unreduced(xs, _, Origin::Enum) => Ok(xs.is_empty()),
         // TLC sizes a lazy filter, intersection, difference or union to tell, normalizing it
         Lazy::Interval(..) | Lazy::Unreduced(..) => Ok(tlc_size(v, budget)? == 0),
         Lazy::Held(xs, _) => Ok(xs.is_empty()),
@@ -1880,6 +2012,7 @@ pub(crate) fn fun_sorted(kv: Vec<(Value, Value)>, dom: Dom) -> Value {
     }
     let dom = match (dom, &kv[0].0) {
         (Dom::Interval, Value::Int(lo)) if consecutive_from(*lo) => Dom::Interval,
+        (Dom::Unbuilt, _) => Dom::Unbuilt,
         _ => Dom::Listed,
     };
     Value::Fun(Rc::from(kv), dom)
@@ -1905,15 +2038,19 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
             }
             return Ok(());
         }
-        Lazy::Held(..) => return Ok(()),
+        // TLC holds an unsorted set enumeration inside a value as it is, sorting it only
+        // where it lists it
+        Lazy::Held(..) | Lazy::Unreduced(_, _, Origin::Enum) => return Ok(()),
         _ => {}
     }
     let listed = materialize(l, budget).map_err(|f| match f {
-        Fault::Eval(why) | Fault::Sourced(why) | Fault::Module(why) | Fault::Assert(why) => {
-            Fault::maybe_eval(format!(
+        Fault::Eval(why)
+        | Fault::Sourced(why)
+        | Fault::Module(why)
+        | Fault::Overflow(why)
+        | Fault::Assert(why) => Fault::maybe_eval(format!(
             "listing a set kept inside a value or state, which TLC lists only when it must: {why}"
-            ))
-        }
+        )),
         u => u,
     })?;
     let Value::Set(xs) = listed else {
@@ -1922,6 +2059,37 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
     let held = v.clone();
     *v = Value::Lazy(Rc::new(Lazy::Held(xs, held)));
     Ok(())
+}
+
+/// The members of `v` in the order written where `v` is a set enumeration whose members do
+/// not compare ([`Origin::Enum`]), a `SetEnumValue` TLC holds unsorted and walks in that order
+/// as a `Reducible` operand of `\cap` or `\`
+pub(crate) fn unsorted_enum(v: &Value) -> Option<&Rc<[Value]>> {
+    match v {
+        Value::Lazy(l) => match &**l {
+            Lazy::Unreduced(xs, _, Origin::Enum) => Some(xs),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `v` holds a set enumeration whose members do not compare ([`Origin::Enum`]),
+/// which TLC sorts, and so fails, to fingerprint or compare `v`
+pub fn holds_unsorted(v: &Value) -> bool {
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(holds_unsorted),
+        Value::Rec(fs) => fs.iter().any(|(_, x)| holds_unsorted(x)),
+        Value::Fun(kv, _) => kv
+            .iter()
+            .any(|(k, x)| holds_unsorted(k) || holds_unsorted(x)),
+        Value::Lazy(l) => match &**l {
+            Lazy::Unreduced(_, _, Origin::Enum) => true,
+            Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => xs.iter().any(holds_unsorted),
+            _ => false,
+        },
+    }
 }
 
 /// Records that TLC has listed each filter it lists to fingerprint `v`, a value of a state
@@ -2026,11 +2194,13 @@ pub(crate) fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
 /// order written until then: a comparison that fails sorting may be one TLC never makes
 fn unsorted(r: R<()>, what: &str) -> R<()> {
     r.map_err(|f| match f {
-        Fault::Eval(why) | Fault::Sourced(why) | Fault::Module(why) | Fault::Assert(why) => {
-            Fault::maybe_eval(format!(
-                "sorting {what}, which TLC sorts only when it must: {why}"
-            ))
-        }
+        Fault::Eval(why)
+        | Fault::Sourced(why)
+        | Fault::Module(why)
+        | Fault::Overflow(why)
+        | Fault::Assert(why) => Fault::maybe_eval(format!(
+            "sorting {what}, which TLC sorts only when it must: {why}"
+        )),
         u => u,
     })
 }
@@ -2354,8 +2524,11 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             _ => wrong_module(),
         },
         Lazy::Subset(base) => {
+            // TLC's SubsetValue fails any value that is no set, an untyped model value too
             if !x.is_set() {
-                return wrong();
+                return Err(Fault::eval(format!(
+                    "Attempted to check if the non-enumerable value {x} is element of {s}"
+                )));
             }
             for m in x.members_for_enum(budget)?.iter() {
                 if !member(m, base, budget).map_err(Fault::demote_module)? {
@@ -2395,8 +2568,14 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
                 }
                 Ok(true)
             }
-            // TLC asks a function or tuple for its record form, which it has only on strings
-            Value::Seq(xs, _) if xs.is_empty() => Ok(false),
+            // TLC asks a function or tuple for its record form, which it has only on strings:
+            // the empty tuple and an empty function on a listed set are the empty record, and
+            // an empty function on an interval has none, which stops TLC
+            Value::Seq(xs, Dom::Listed | Dom::Unbuilt) if xs.is_empty() => Ok(false),
+            // the interpreter holds `<<>>` and an empty function on an interval alike
+            Value::Seq(xs, Dom::Interval) if xs.is_empty() => Err(Fault::unsupported(format!(
+                "testing the empty function {x} against the set of records {s}, which TLC answers by whether it was built on an interval"
+            ))),
             _ if x.is_fcn() => Err(Fault::eval(format!(
                 "Attempted to check if non-record\n{x}\nis in the set of records:\n{s}"
             ))),
@@ -2461,6 +2640,16 @@ fn unreduced_member(
     // TLC's lazy sets wrap an error a member test raises in a FingerprintException
     let inside = |set: &Value| member(x, set, budget).map_err(Fault::demote_module);
     match origin {
+        // SetEnumValue.member searches an unsorted set in turn, asking each member
+        Origin::Enum => {
+            for m in xs.iter() {
+                budget.tick()?;
+                if eq(m, x, budget)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         Origin::Cap(a, b) => Ok(inside(a)? && inside(b)?),
         Origin::Diff(a, b) => Ok(inside(a)? && !inside(b)?),
         // UnionValue.member walks S normalized, stopping at the first member that holds x

@@ -75,10 +75,17 @@ fn a_cold_check_never_passes_a_spec_whose_evaluation_error_tier0_found() {
     let v = assert_tlc("TypedSetTail", "auto", &Tlc::Evaluation);
     assert_eq!(v["tier0"]["outcome"], "declined", "{v}");
     assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
+    // TLC's IsFiniteSet answers for the set enumeration {x, s} without sorting it, and so
+    // does tier 0, which holds it unsorted: Inv fails on the initial state on both backends
+    let init = [json!({ "x": 0, "s": "a" })];
+    for backend in ["interp", "auto"] {
+        assert_tlc("FiniteUnsorted", backend, &Tlc::Violated("Inv", &init));
+    }
     // when the compiled tier produces a counterexample trace that disagrees with what tier 0
-    // met, the agreement stop drops the rejected trace and lasso trace too. Tier 0 sorts
-    // {x, s} for IsFiniteSet and declines on comparing 0 with "a", while the compiled tier
-    // reports the violation TLC reports (exit 12), so a cold check stops on the dispute
+    // met, the agreement stop drops the rejected trace and lasso trace too. Tier 0 lists the
+    // intersection TLC keeps lazy for IsFiniteSet and meets comparing "a" with 1, while the
+    // compiled tier reports the violation TLC reports (exit 12), so a cold check stops on
+    // the dispute
     assert_tlc("FiniteDisagrees", "interp", &Tlc::Refused);
     let v = assert_tlc("FiniteDisagrees", "auto", &Tlc::Stopped("runner"));
     assert_eq!(v["tier0"]["outcome"], "declined", "{v}");

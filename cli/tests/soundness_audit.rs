@@ -1,5 +1,7 @@
-//! Adversarial soundness regressions checked against TLC 2.19's verdicts, on the Cranelift JIT
-//! and the `rustc` CPU backends, and for the local modules of `shadowing` and the tier-0
+//! Adversarial soundness regressions checked against TLC 2.19's verdicts, on the Cranelift JIT,
+//! the `rustc` CPU backend and the default backend on a cold check with tier 0 on
+//! (`AUTO_COLD`), which gives tier 0's verdict wherever tier 0 checks the spec, and for the
+//! local modules of `shadowing` and the tier-0
 //! fixtures of the modules from `let_effects` on, on the default backend cold and warm, the
 //! interpreter, and for the later ones the JIT's `--compact` and `--spill` too: each
 //! module holds one bug class that once let a check finish with a wrong answer or a duplicated
@@ -160,3 +162,6 @@ mod stop_totals;
 
 #[path = "soundness_audit/lazy_sets.rs"]
 mod lazy_sets;
+
+#[path = "soundness_audit/fresh_constants.rs"]
+mod fresh_constants;

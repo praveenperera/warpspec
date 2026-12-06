@@ -79,7 +79,7 @@ fn table_growth_preserves_tlc_order_for_continue_failures() {
     for backend in BACKENDS {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .env("WARPSPEC_GEN", generator())
-            .env("WARPSPEC_CPU_BACKEND", backend)
+            .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .current_dir(repo())
             .args([

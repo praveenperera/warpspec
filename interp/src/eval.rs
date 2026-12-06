@@ -530,7 +530,7 @@ impl<'p> Machine<'p> {
                     vs.push(self.eval(x, env, cx)?);
                 }
                 // TLC's SetEnumerate allocates `new ValueVec(alen)` and never grows it
-                Value::set_unsized(vs, budget, false)
+                Value::enumeration(vs, budget)
             }
             Expr::SetFilter(b, body) => {
                 let set = self.eval(&b.set, env, cx)?;
@@ -539,7 +539,17 @@ impl<'p> Machine<'p> {
                 // ValueVec, which -maxSetSize bounds, and keeps a filter of any other set as
                 // a lazy SetPredValue
                 let reducible = value::is_reducible(&set);
-                let members = Members::of(&set, budget)?;
+                // the interpreter lists a filter TLC keeps lazy, and a base it cannot list
+                // (SUBSET of a set whose members do not compare) TLC may never list: TLC
+                // tests a member against the base and P alone, a rule the interpreter lacks
+                let members = match Members::of(&set, budget) {
+                    Err(Fault::MaybeEval(why)) if !reducible => {
+                        return Err(Fault::unsupported(format!(
+                            "a filter TLC keeps lazy over a set it lists only where it must: {why}"
+                        )));
+                    }
+                    r => r?,
+                };
                 let mut out = Vec::new();
                 for i in 0..members.len() {
                     budget.tick()?;
@@ -568,7 +578,7 @@ impl<'p> Machine<'p> {
                     budget.check_set_size(out.len() as u64)?;
                     Ok(true)
                 })?;
-                Value::set_unsized(out, budget, false)
+                Value::enumeration(out, budget)
             }
             Expr::FuncCons(binds, body) => {
                 let sets = self.bind_sets(binds, env, cx)?;
@@ -592,8 +602,10 @@ impl<'p> Machine<'p> {
                     Ok(true)
                 })?;
                 // TLC keeps the domain it built the function on: one interval as written, and
-                // the keys listed for any other set or for several bounds
+                // the keys listed for any other set or for several bounds, and holds it unbuilt
+                // where a bound is neither a set enumeration nor an interval
                 let dom = match &sets[..] {
+                    _ if !sets.iter().all(value::is_reducible) => Dom::Unbuilt,
                     [set] => Dom::of(set),
                     _ => Dom::Listed,
                 };
@@ -986,7 +998,18 @@ impl<'p> Machine<'p> {
             )?
         };
         // the key's part for each bound: the key itself for one, else its components
+        // TLC takes one component of the key for each name, or tuple, it binds
+        let names: usize = binds
+            .iter()
+            .map(|b| if b.tuple { 1 } else { b.n as usize })
+            .sum();
         let parts: Vec<Value> = match (binds.len(), &key) {
+            (_, Value::Seq(xs, _)) if names > 1 && xs.len() > names => {
+                return Err(Fault::unsupported(format!(
+                    "applying a function constructor of {names} bounds at the longer tuple \
+                     {key}, whose first components TLC binds"
+                )));
+            }
             (1, k) => vec![k.clone()],
             (n, Value::Seq(xs, _)) if xs.len() == n => xs.to_vec(),
             _ => return Ok(None),
@@ -1242,8 +1265,10 @@ impl<'p> Machine<'p> {
         let Some((k, rest)) = keys.split_first() else {
             return Ok(v.clone());
         };
-        let Some(old) = v.apply(k, self.budget())? else {
+        let found = v.apply(k, self.budget()).map_err(|f| unbuilt_at(v, k, f));
+        let Some(old) = found? else {
             return match (v, k) {
+                (v, k) if v.unbuilt() => Err(unbuilt_at(v, k, Fault::eval(""))),
                 // TLC fails a tuple, a function over 1..n or a record at a key of the wrong
                 // type, but leaves a function over another set unchanged, and the
                 // interpreter holds them alike
@@ -1253,10 +1278,36 @@ impl<'p> Machine<'p> {
                 (Value::Rec(_), k) if !matches!(k, Value::Str(_)) => Err(Fault::unsupported(
                     format!("EXCEPT at the key {k}, which is not a string, of {v}"),
                 )),
+                // TLC fails a function it holds on an interval at a key that is no integer,
+                // but keeps one it applies lazily, which only tests the key against the
+                // interval; the interpreter does not tell the two apart
+                (Value::Fun(_, Dom::Interval), k) if !matches!(k, Value::Int(_)) => {
+                    Err(Fault::unsupported(format!(
+                        "EXCEPT at the key {k}, which is not an integer, of the function on an interval {v}"
+                    )))
+                }
                 _ if !v.is_fcn() => Err(Fault::eval(format!(
                     "Attempted to apply EXCEPT to {} {v}, which is not a function",
                     v.describe()
                 ))),
+                // TLC holds a function of several bounds unbuilt where it applies it
+                // (`[F EXCEPT ![k] = e][a]`), and its select fails a key that is no tuple
+                // as long as the bounds where the built one compares it as any other key; the
+                // interpreter does not tell the two apart
+                (Value::Fun(kv, _), k)
+                    if kv.first().is_some_and(|(first, _)| {
+                        let Value::Seq(names, _) = first else {
+                            return false;
+                        };
+                        kv.iter().all(
+                            |(key, _)| matches!(key, Value::Seq(xs, _) if xs.len() == names.len()),
+                        ) && !matches!(k, Value::Seq(xs, _) if xs.len() >= names.len())
+                    }) =>
+                {
+                    Err(Fault::unsupported(format!(
+                        "EXCEPT at the key {k}, no tuple as long as its keys, of the function on tuples {v}"
+                    )))
+                }
                 // TLC leaves a function unchanged at a key outside its domain
                 _ => Ok(v.clone()),
             };
@@ -1293,11 +1344,13 @@ impl<'p> Machine<'p> {
 /// there may be one TLC never meets, so the interpreter cannot report it as TLC would
 fn lazily<T>(r: R<T>, what: &str) -> R<T> {
     r.map_err(|f| match f {
-        Fault::Eval(why) | Fault::Sourced(why) | Fault::Module(why) | Fault::Assert(why) => {
-            Fault::unsupported(format!(
-                "an error in {what}, which TLC evaluates only where it is used: {why}"
-            ))
-        }
+        Fault::Eval(why)
+        | Fault::Sourced(why)
+        | Fault::Module(why)
+        | Fault::Overflow(why)
+        | Fault::Assert(why) => Fault::unsupported(format!(
+            "an error in {what}, which TLC evaluates only where it is used: {why}"
+        )),
         u => u,
     })
 }
@@ -1410,6 +1463,8 @@ impl Members {
                     let mb = Self::of(b, budget)?;
                     return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
                 }
+                // TLC sorts an unsorted set enumeration to walk it
+                Lazy::Unreduced(_, _, value::Origin::Enum) => {}
                 Lazy::Unreduced(xs, value::Walk::Elements, _) => {
                     return Ok(Self::Walk(xs.clone()));
                 }
@@ -1494,11 +1549,30 @@ pub(crate) fn bind_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {
 
 /// `f[k]`, an error outside the domain
 pub(crate) fn apply(f: &Value, k: &Value, budget: value::Budget<'_>) -> R<Value> {
-    match f.apply(k, budget)? {
+    match f.apply(k, budget).map_err(|e| unbuilt_at(f, k, e))? {
         Some(v) => Ok(v),
-        None => Err(Fault::eval(format!(
-            "Attempted to apply function:\n{f}\nto argument {k}, which is not in the domain of the function."
-        ))),
+        None => Err(unbuilt_at(
+            f,
+            k,
+            Fault::eval(format!(
+                "Attempted to apply function:\n{f}\nto argument {k}, which is not in the domain of the function."
+            )),
+        )),
+    }
+}
+
+/// The fault `e` met applying `f` at `k`, which is TLC's only when TLC built `f`: TLC tests a
+/// key of a function it holds unbuilt against the set it was built on, and of one it
+/// normalized against its keys, so an error there depends on which TLC holds
+fn unbuilt_at(f: &Value, k: &Value, e: Fault) -> Fault {
+    match e {
+        Fault::Eval(_) | Fault::Sourced(_) | Fault::Module(_) | Fault::Assert(_) if f.unbuilt() => {
+            Fault::unsupported(format!(
+                "applying a function TLC may hold unbuilt at {k}, outside its domain, which TLC \
+                 answers by whether it has normalized the function"
+            ))
+        }
+        e => e,
     }
 }
 

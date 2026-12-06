@@ -1869,11 +1869,34 @@ fn tlc(args: &[&str]) -> Output {
         .expect("run warpspec tlc")
 }
 
-/// `warpspec check --cpu --json` on what the TLC command line `args` checks
+/// `warpspec check --cpu --json` on what the TLC command line `args` checks, on the compiled
+/// pipeline
 fn check(args: &[&str]) -> Output {
+    check_with(args, Tier0::Off)
+}
+
+/// Whether a check may run tier 0
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tier0 {
+    /// The compiled pipeline alone
+    Off,
+    /// The default backend on a cold check, which gives tier 0's verdict wherever tier 0
+    /// checks the spec
+    Cold,
+}
+
+/// [`check`] with tier 0 as `tier0` says
+fn check_with(args: &[&str], tier0: Tier0) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
-    cmd.env("WARPSPEC_TIER0", "off");
     cmd.arg("check");
+    match tier0 {
+        Tier0::Off => {
+            cmd.env("WARPSPEC_TIER0", "off");
+        }
+        Tier0::Cold => {
+            cmd.env_remove("WARPSPEC_TIER0").arg("--no-cache");
+        }
+    }
     let mut args = args.iter();
     let mut spec_and_cfg: (Option<String>, Option<String>) = (None, None);
     while let Some(&a) = args.next() {
@@ -2064,10 +2087,22 @@ fn exit_as_tlc_does(cases: &[Case]) {
     std::thread::scope(|s| {
         let runs: Vec<_> = cases
             .iter()
-            .map(|c| s.spawn(move || (c, tlc(c.args), check(c.args))))
+            .map(|c| {
+                s.spawn(move || {
+                    let cold = check_with(c.args, Tier0::Cold);
+                    (c, tlc(c.args), check(c.args), cold)
+                })
+            })
             .collect();
         for run in runs {
-            let (c, tlc, check) = run.join().expect("the run finished");
+            let (c, tlc, check, cold) = run.join().expect("the run finished");
+            let v = json(&cold);
+            assert_eq!(
+                cold.status.code(),
+                Some(c.exit),
+                "warpspec check {:?} cold with tier 0: {v}",
+                c.args
+            );
             assert_eq!(
                 tlc.status.code(),
                 Some(c.exit),

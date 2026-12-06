@@ -10,7 +10,7 @@ use crate::value::{self, Dom, Lazy, Origin, Value, is_empty_reducible, is_reduci
 /// TLC's integers are 32-bit, and leaving that range raises TLC's module `EvalException`
 fn int(n: i64, what: &str) -> R<Value> {
     if n < i64::from(i32::MIN) || n > i64::from(i32::MAX) {
-        return Err(Fault::module(format!(
+        return Err(Fault::overflow(format!(
             "Overflow when computing the value of {what}: TLC's integers are 32-bit"
         )));
     }
@@ -51,6 +51,26 @@ fn count(n: u64, what: &str) -> R<Value> {
         Fault::eval(format!(
             "Overflow when computing the value of {what}: TLC's integers are 32-bit"
         ))
+    })
+}
+
+/// `r`, a step of listing `what`, an intersection or difference: TLC lists one with a
+/// `Reducible` operand as it builds it, raising its errors, and keeps any other lazy, listing
+/// it only where it must, so an error the interpreter meets listing that one may be one TLC
+/// never raises
+fn listing<T>(r: R<T>, reducible: bool, what: &str) -> R<T> {
+    if reducible {
+        return r;
+    }
+    r.map_err(|f| match f {
+        Fault::Eval(why)
+        | Fault::Sourced(why)
+        | Fault::Module(why)
+        | Fault::Overflow(why)
+        | Fault::Assert(why) => Fault::maybe_eval(format!(
+            "listing {what}, which TLC lists only when it must: {why}"
+        )),
+        u => u,
     })
 }
 
@@ -182,7 +202,7 @@ impl<'p> Machine<'p> {
                     .ok()
                     .and_then(|b| a.checked_pow(b))
                     .ok_or_else(|| {
-                        Fault::module(
+                        Fault::overflow(
                             "Overflow when computing the value of ^: TLC's integers are 32-bit",
                         )
                     })?;
@@ -207,6 +227,14 @@ impl<'p> Machine<'p> {
             Bi::Boolean => Ok(Value::set_sorted(vec![Value::FALSE, Value::TRUE])),
             Bi::Union => {
                 let (a, b) = (ev(0)?, ev(1)?);
+                // TLC's SetEnumValue.cup lists the other side's members with elements(), which
+                // sorts an unsorted enumeration and fails where its members do not compare, and
+                // otherwise keeps the enumeration's members in the order written
+                if value::unsorted_enum(&a).is_some() || value::unsorted_enum(&b).is_some() {
+                    return Err(Fault::unsupported(
+                        "a union with a set enumeration whose members do not compare",
+                    ));
+                }
                 // TLC dispatches \cup on the first Reducible operand (SetEnumValue or
                 // IntervalValue): an empty Reducible returns the other operand untouched; two
                 // Reducibles materialize eagerly; otherwise SetCupValue puts the Reducible
@@ -254,13 +282,15 @@ impl<'p> Machine<'p> {
                 // enumerable set, so `0 \cap {}` iterates `{}` and returns `{}` without
                 // rejecting `0`
                 let unlisted = |v: &Value| matches!(v, Value::Lazy(l) if is_unlisted(l));
+                // an unsorted set enumeration is a SetEnumValue, Reducible like any other
+                let red = |v: &Value| is_reducible(v) || value::unsorted_enum(v).is_some();
                 // a Reducible operand lists the intersection into a ValueVec, which
                 // -maxSetSize bounds; without one TLC keeps a lazy SetCapValue
-                let reducible = is_reducible(&a) || is_reducible(&b);
+                let reducible = red(&a) || red(&b);
                 let origin = (!reducible).then(|| Origin::Cap(a.clone(), b.clone()));
-                let (small, other) = if is_reducible(&a) {
+                let (small, other) = if red(&a) {
                     (a, b)
-                } else if is_reducible(&b) {
+                } else if red(&b) {
                     (b, a)
                 } else if a.is_set() && !unlisted(&a) {
                     (a, b)
@@ -270,12 +300,19 @@ impl<'p> Machine<'p> {
                     (a, b)
                 };
                 let budget = self.budget();
-                let ms = Members::of(&small, budget)?;
+                // SetEnumValue.cap walks an unsorted enumeration in the order written and
+                // keeps what it picks unsorted
+                let written = value::unsorted_enum(&small).cloned();
+                let ms = match &written {
+                    Some(xs) => Members::Walk(xs.clone()),
+                    None => listing(Members::of(&small, budget), reducible, "S \\cap T")?,
+                };
                 let mut out = Vec::new();
                 for i in 0..ms.len() {
                     budget.tick()?;
                     let x = ms.get(i);
-                    if value::member(&x, &other, budget).map_err(Fault::demote_module)? {
+                    let r = value::member(&x, &other, budget).map_err(Fault::demote_module);
+                    if listing(r, reducible, "S \\cap T")? {
                         out.push(x);
                         if reducible {
                             budget.check_set_size(out.len() as u64)?;
@@ -284,6 +321,7 @@ impl<'p> Machine<'p> {
                 }
                 match origin {
                     Some(origin) => Ok(ms.unreduced(out, origin)),
+                    None if written.is_some() => Value::enumeration(out, budget),
                     None => ms.subset(out, budget),
                 }
             }
@@ -294,19 +332,29 @@ impl<'p> Machine<'p> {
                 }
                 // a Reducible `a` lists the difference into a ValueVec, which -maxSetSize
                 // bounds; any other `a` TLC keeps as a lazy SetDiffValue
-                let reducible = is_reducible(&a);
+                let written = value::unsorted_enum(&a).cloned();
+                let reducible = is_reducible(&a) || written.is_some();
                 let budget = self.budget();
-                let ma = Members::of(&a, budget)?;
+                // SetEnumValue.diff walks an unsorted enumeration in the order written and
+                // keeps what it picks unsorted
+                let ma = match &written {
+                    Some(xs) => Members::Walk(xs.clone()),
+                    None => listing(Members::of(&a, budget), reducible, "S \\ T")?,
+                };
                 let mut out = Vec::new();
                 for i in 0..ma.len() {
                     budget.tick()?;
                     let x = ma.get(i);
-                    if !value::member(&x, &b, budget).map_err(Fault::demote_module)? {
+                    let r = value::member(&x, &b, budget).map_err(Fault::demote_module);
+                    if !listing(r, reducible, "S \\ T")? {
                         out.push(x);
                         if reducible {
                             budget.check_set_size(out.len() as u64)?;
                         }
                     }
+                }
+                if written.is_some() {
+                    return Value::enumeration(out, budget);
                 }
                 if reducible {
                     return ma.subset(out, budget);
@@ -545,8 +593,20 @@ impl<'p> Machine<'p> {
                         "Attempted to apply @@ to {f} and {g}, which are not both functions"
                     )));
                 };
+                // TLC's CombineFcn asks each key of g whether it equals a key of f, in turn,
+                // which compares sets as built rather than by their listings
+                let budget = self.budget();
+                let n = kv.len();
                 for (k, v) in gv {
-                    if f.apply(&k, self.budget())?.is_none() {
+                    let mut found = false;
+                    for (fk, _) in &kv[..n] {
+                        budget.tick()?;
+                        if value::eq(&k, fk, budget)? {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
                         kv.push((k, v));
                     }
                 }

@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::harness::{counts, json, run, tier0};
+use crate::harness::{AUTO_COLD, counts, json, run, tier0};
 
-/// The CPU backends every audit case runs on
-pub const BACKENDS: [&str; 2] = ["jit", "rustc"];
+/// The CPU backends every audit case runs on: the JIT, the rustc runner, and the default
+/// backend on a cold check, which gives tier 0's verdict wherever tier 0 checks the spec
+pub const BACKENDS: [&str; 3] = ["jit", "rustc", AUTO_COLD];
 
 /// A spec's `.tla` and `.cfg` written under `dir` as `name`
 pub fn write_spec(dir: &Path, name: &str, tla: &str, cfg: &str) -> (PathBuf, PathBuf) {
@@ -293,6 +294,9 @@ pub fn check_modes(
         ("spill", &spilled),
     ]
     .into_iter()
+    // tier 0 runs no compact or spilled search, so a cold default check of either is the
+    // JIT's, which the JIT's own runs cover
+    .filter(|(mode, _)| backend != AUTO_COLD || *mode == "exact")
     .map(|(mode, extra)| {
         let mut args = vec![
             "check",
@@ -343,13 +347,42 @@ pub fn assert_verdicts(
     exact: Verdict,
     compact: Verdict,
 ) {
+    assert_each(what, tla, cfg, others, |_, at| {
+        if at.ends_with("exact") {
+            exact
+        } else {
+            compact
+        }
+    });
+}
+
+/// Asserts as [`assert_verdict`] does, wanting `compiled` from the compiled checks, which stop
+/// on the spec (an overflow or a refusal), and `tier0` from the default check with tier 0 on,
+/// which checks it past the compiled check's stop and reaches TLC's verdict
+pub fn assert_verdict_past(
+    what: &str,
+    tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    compiled: Verdict,
+    tier0: Verdict,
+) {
+    assert_each(what, tla, cfg, others, |b, _| {
+        if b == AUTO_COLD { tier0 } else { compiled }
+    });
+}
+
+/// Asserts each backend and storage mode's run gives `want(backend, mode)`
+fn assert_each(
+    what: &str,
+    tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    want: impl Fn(&str, &str) -> Verdict,
+) {
     for b in BACKENDS {
         for (at, (code, v)) in check_modes(tla, cfg, others, b) {
-            let want = if at.ends_with("exact") {
-                exact
-            } else {
-                compact
-            };
+            let want = want(b, &at);
             let at = format!("{what} on {at}");
             match want {
                 Verdict::Ok(distinct, generated) => {
@@ -404,6 +437,10 @@ pub fn check_all_modes(
     ];
     for backend in BACKENDS {
         for (label, extra) in modes {
+            if backend == AUTO_COLD && label != "exact" {
+                // tier 0 runs no compact or spilled search
+                continue;
+            }
             if label == "spill" {
                 // each spilling run starts from an empty directory
                 let _ = std::fs::remove_dir_all(&spill);
@@ -426,6 +463,12 @@ pub fn check_all_modes(
     }
 }
 
+/// Whether `at`, a run as [`check_all_modes`] names it, is the default check with tier 0 on,
+/// to which the compiled check hands an encoding overflow, so that it reaches TLC's verdict
+pub fn tier0_on(at: &str) -> bool {
+    at.split(' ').any(|w| w == AUTO_COLD)
+}
+
 /// What TLC 2.19 answers on a [`Step`], and so what warpspec must
 #[derive(Clone, Copy, Debug)]
 pub enum StepTlc {
@@ -434,7 +477,8 @@ pub enum StepTlc {
     /// An error evaluating `Inv` in the second state (exit 76), which warpspec raises too
     Errs,
     /// An error evaluating `Inv` in the second state (exit 76), where warpspec cannot tell
-    /// TLC's error from a value its encoding cannot hold, and stops as an overflow instead
+    /// TLC's error from a value its encoding cannot hold, and stops as an overflow instead,
+    /// except where tier 0 checks it past the overflow
     StopsUnsure,
 }
 
@@ -496,6 +540,11 @@ pub fn steps_follow_tlc(dir: &Path, cases: &[Step<'_>]) {
                     return;
                 }
                 StepTlc::Errs => "evaluation",
+                // tier 0 raises TLC's error where it answers, and leaves the rest to the
+                // compiled check, which stops as an overflow
+                StepTlc::StopsUnsure if tier0_on(at) && v["cpu_backend"] == "interp" => {
+                    "evaluation"
+                }
                 StepTlc::StopsUnsure => "encoding_overflow",
             };
             assert_eq!(code, Some(76), "{at}: {v}");

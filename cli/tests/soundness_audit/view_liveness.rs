@@ -14,7 +14,7 @@
 
 use serde_json::Value;
 
-use crate::harness::{counts, json, repo, run};
+use crate::harness::{AUTO_COLD, counts, json, repo, run};
 use crate::support::{BACKENDS, arg};
 
 /// The exit code and report of checking specs/regress/`spec` with `cfg` on `backend`, with
@@ -70,7 +70,9 @@ fn a_successor_its_view_stands_for_raises_no_other_atoms_error() {
                 let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
                 let (code, v) = check("ViewMixedAtoms", cfg, backend, &mode);
                 let at = format!("{cfg} {backend} {mode:?}");
-                if backend == "jit" {
+                // tier 0 checks no PROPERTY beyond safety, and the default backend's JIT
+                // refuses the liveness pass under the VIEW, as the JIT does
+                if backend == "jit" || backend == AUTO_COLD {
                     assert_eq!(code, Some(1), "{at}: {v}");
                     assert!(
                         v["error"]["message"]

@@ -19,6 +19,10 @@ pub enum Fault {
     /// Sequences, FiniteSets, TLC module ops, and direct membership in `Nat`/`Int`/`STRING`/`Seq`):
     /// TLC exits 75 in Init and Init invariants, 76 in Next invariants, and 255 in Next / VIEW
     Module(String),
+    /// A standard-module `EvalException` for a result outside TLC's 32-bit integers, which
+    /// TLC raises as it does [`Fault::Module`] and `--tlc-ints` alone reports with TLC's exit
+    /// code: the compiled pipeline reports it as another error otherwise
+    Overflow(String),
     /// An Assert whose first argument is FALSE, which TLC stops on with this message and,
     /// computing a successor, an exit code of its own
     Assert(String),
@@ -50,6 +54,10 @@ impl Fault {
         Fault::Module(m.into())
     }
 
+    pub fn overflow(m: impl Into<String>) -> Self {
+        Fault::Overflow(m.into())
+    }
+
     pub fn maybe_eval(m: impl Into<String>) -> Self {
         Fault::MaybeEval(m.into())
     }
@@ -62,7 +70,7 @@ impl Fault {
     /// set values that catch `RuntimeException` and wrap it in `FingerprintException` (exit 75)
     pub fn demote_module(self) -> Self {
         match self {
-            Fault::Module(m) => Fault::Eval(m),
+            Fault::Module(m) | Fault::Overflow(m) => Fault::Eval(m),
             other => other,
         }
     }
@@ -73,6 +81,7 @@ impl Fault {
             Fault::Eval(m)
             | Fault::Sourced(m)
             | Fault::Module(m)
+            | Fault::Overflow(m)
             | Fault::Assert(m)
             | Fault::MaybeEval(m)
             | Fault::Unsupported(m) => m,
@@ -83,9 +92,11 @@ impl Fault {
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Fault::Eval(m) | Fault::Sourced(m) | Fault::Module(m) | Fault::Assert(m) => {
-                f.write_str(m)
-            }
+            Fault::Eval(m)
+            | Fault::Sourced(m)
+            | Fault::Module(m)
+            | Fault::Overflow(m)
+            | Fault::Assert(m) => f.write_str(m),
             Fault::MaybeEval(m) | Fault::Unsupported(m) => write!(f, "unsupported: {m}"),
         }
     }

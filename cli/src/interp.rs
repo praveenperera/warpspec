@@ -681,6 +681,15 @@ fn run(
         (Err(warpspec_interp::Stop::Memory(why)), Use::Fallback) => {
             return declined(report, Outcome::Refused, why);
         }
+        // a cold check hands a full table to the compiled checker, whose table fills at the
+        // same state and whose report keeps what the search printed before it
+        (Err(warpspec_interp::Stop::TableFull), Use::Cold) => {
+            return declined(
+                report,
+                Outcome::Promoted,
+                "the table --slots fixes is full".into(),
+            );
+        }
         // `--slots` fills tier 0's table where it fills the compiled checker's
         (Err(warpspec_interp::Stop::TableFull), _) => {
             report.tier0 = Some(tier0(Outcome::Checked, None));
@@ -735,7 +744,10 @@ fn run(
         | warpspec_interp::Verdict::Violated { .. }
         | warpspec_interp::Verdict::PropertyViolated { .. }
         | warpspec_interp::Verdict::Deadlock => false,
-        warpspec_interp::Verdict::NextError { cause, .. } => !cause.module(),
+        // without --tlc-ints the compiled pipeline reports an overflow as another error
+        warpspec_interp::Verdict::NextError { cause, .. } => {
+            !cause.module() || (cause.overflow() && opts.generator.ints != Ints::Tlc)
+        }
         warpspec_interp::Verdict::InitError {
             at: warpspec_interp::InitStep::Incomplete,
             ..
@@ -750,7 +762,7 @@ fn run(
             Outcome::Declined,
             "it met an evaluation error, which the compiled pipeline reports".to_string(),
         )?;
-        let exit = verdict(r.verdict.clone(), &r.stats).exit_code();
+        let exit = verdict(r.verdict.clone(), &r.stats, opts.generator.ints).exit_code();
         let totals = stopped(&r.verdict, &r.stats).and_then(|b| b.at_failure());
         if let Some(t) = report.tier0.as_mut() {
             t.handed = Some(Handed {
@@ -815,7 +827,7 @@ fn run(
         crate::check::note_to(report, opts, format!("TLC's error: {message}"));
     }
     report.stopped_bfs = stopped(&r.verdict, &r.stats);
-    let v = verdict(r.verdict, &r.stats);
+    let v = verdict(r.verdict, &r.stats, opts.generator.ints);
     *after = after_check(opts, generator, inputs, report.trace.is_some(), &v)?;
     // the trace's heading is the verdict's, which the JSON and the exit code read too
     if let (Verdict::Error(EvalError::Next { .. }), Some(t)) = (&v, &mut report.trace_text) {
@@ -825,8 +837,8 @@ fn run(
     Ok(Some(v))
 }
 
-/// The report's verdict for the interpreter's
-fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Verdict {
+/// The report's verdict for the interpreter's, under the check's `ints`
+fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats, ints: Ints) -> Verdict {
     use warpspec_interp::Verdict as V;
     match v {
         V::Passed => Verdict::Passed(stats(s)),
@@ -847,12 +859,13 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Verdict {
         } => Verdict::Error(EvalError::InitInvariant(invariant)),
         V::InvariantError { invariant, .. } => Verdict::Error(EvalError::Invariant(invariant)),
         // TLC exits 14 for a false Assert computing a successor, 255 for a standard-module
-        // EvalException (e.g. `\div` by 0 in Next or VIEW), and 75 for another error
+        // EvalException (e.g. `\div` by 0 in Next or VIEW), and 75 for another error; an
+        // overflow is TLC's 255 only under --tlc-ints, as the compiled pipeline reports it
         V::NextError { action, cause, .. } => Verdict::Error(EvalError::Next {
             action,
             raised: if cause.assert() {
                 Raised::Assert
-            } else if cause.module() {
+            } else if cause.module() && (ints == Ints::Tlc || !cause.overflow()) {
                 Raised::Module
             } else {
                 Raised::Error

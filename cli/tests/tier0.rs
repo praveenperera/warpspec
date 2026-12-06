@@ -252,6 +252,141 @@ fn forcing_the_interpreter_stops_on_what_it_does_not_evaluate() {
     assert_eq!(counts(&v), (64, 193, 7));
 }
 
+/// A cfg replacing a standard operator (`+ <- Left`, `++ <- +`) or replacing by one of
+/// another arity (`Id <- Len`, which TLC holds as a Java method whose arity it never checks),
+/// or naming a SPECIFICATION the spec lacks beside an INVARIANT TLC checks first, is no cfg
+/// error of TLC's (exit 0, 10 and 76 there): the interpreter does not follow TLC on these, so `--cpu-backend interp`
+/// stops as unsupported (exit 1) rather than report a cfg error (exit 151), and a cold check
+/// gives the compiled pipeline's answer, TLC's
+#[test]
+fn a_cfg_the_interpreter_does_not_model_is_unsupported_not_a_cfg_error() {
+    for (spec, cfg, tlc) in [
+        ("StandardOverride", "StandardOverride.cfg", 0),
+        ("CfgSymbols", "CfgSymbolsStandardRhs.cfg", 0),
+        ("StandardAssume", "StandardAssume.cfg", 10),
+        ("InvalidInvariant", "InvalidInvariantTemporal.cfg", 76),
+        (
+            "cases/standard_named_rhs_arity/M",
+            "cases/standard_named_rhs_arity/M.cfg",
+            0,
+        ),
+    ] {
+        let (s, c) = (
+            format!("cli/tests/specs/tlc/{spec}.tla"),
+            format!("cli/tests/specs/tlc/{cfg}"),
+        );
+        let out = tier0(&[
+            "check",
+            &s,
+            &c,
+            "--cpu",
+            "--cpu-backend",
+            "interp",
+            "--no-cache",
+            "--json",
+        ])
+        .output()
+        .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{cfg} on interp: {v}");
+        let msg = v["error"]["message"].as_str().expect("a message");
+        assert!(
+            msg.starts_with("unsupported by the tier-0 interpreter"),
+            "{cfg} on interp: {msg}"
+        );
+        let out = tier0(&["check", &s, &c, "--cpu", "--no-cache", "--json"])
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(tlc), "{cfg} cold: {v}");
+        assert_eq!(outcome(&v), "declined", "{cfg} cold: {v}");
+    }
+}
+
+/// TLC 2026.11.28 computes a constant INVARIANT at startup and refuses the cfg where the value
+/// is not TRUE, a value that is no Boolean too ("The invariant of Two is equal to 2", exit 151),
+/// before it computes a state
+#[test]
+fn a_constant_invariant_that_is_no_boolean_refuses_the_cfg() {
+    let (s, c) = (
+        "cli/tests/specs/tlc/cases/invariant_constant_nonbool/M.tla",
+        "cli/tests/specs/tlc/cases/invariant_constant_nonbool/M.cfg",
+    );
+    for backend in ["interp", "auto"] {
+        let out = tier0(&[
+            "check",
+            s,
+            c,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--no-cache",
+            "--json",
+        ])
+        .output()
+        .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(151), "{backend}: {v}");
+        let msg = v["error"]["message"].as_str().expect("a message");
+        assert!(
+            msg.contains("The invariant of Two is equal to 2"),
+            "{backend}: {msg}"
+        );
+    }
+    // TLC 2026.11.28 refuses each cfg kind the same way; a body that is a bare numeral is no
+    // operator application, which TLC fails on the first state instead (`StateConstraintInt`)
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (def, entry, want) in [
+        (
+            "D == 1 + 1",
+            "CONSTRAINT D",
+            "The constraint of D is equal to 2",
+        ),
+        (
+            "D == 1 + 1",
+            "ACTION_CONSTRAINT D",
+            "The action constraint of D is equal to 2",
+        ),
+        (
+            "D == 1 + 1",
+            "PROPERTY D",
+            "The property of D is equal to 2",
+        ),
+        (
+            "D == {1}",
+            "INVARIANT D",
+            "The invariant of D is equal to {1}",
+        ),
+        (
+            "D == ~TRUE",
+            "CONSTRAINT D",
+            "The constraint of D is equal to FALSE",
+        ),
+    ] {
+        let tla = dir.path().join("M.tla");
+        let cfg = dir.path().join("M.cfg");
+        std::fs::write(
+            &tla,
+            format!(
+                "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x\n{def}\n====\n"
+            ),
+        )
+        .expect("write the module");
+        std::fs::write(&cfg, format!("INIT Init\nNEXT Next\n{entry}\n")).expect("write the cfg");
+        for backend in ["interp", "auto"] {
+            let out = tier0(&["check"])
+                .arg(&tla)
+                .arg(&cfg)
+                .args(["--cpu", "--cpu-backend", backend, "--no-cache", "--json"])
+                .output()
+                .expect("run warpspec");
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(151), "{entry} on {backend}: {v}");
+            assert_eq!(v["error"]["message"], want, "{entry} on {backend}: {v}");
+        }
+    }
+}
+
 #[test]
 fn a_warm_cache_runs_the_compiled_model() {
     let dir = harness::target().join("cli-test-tier0-cache");
@@ -1613,9 +1748,9 @@ fn let_assignment_targets_agree_with_tlc_across_cold_promoted_and_warm_paths() {
 
 #[test]
 fn engine_disagreement_clears_the_rejected_compiled_trace_in_json_and_text() {
-    // tier 0 sorts FiniteDisagrees's {x, s} for IsFiniteSet and declines on comparing 0 with
-    // "a", which it says TLC raises, while the compiled pipeline reports a violation of Inv
-    // on the initial state; cold auto rejects that compiled verdict rather than pick one and
+    // tier 0 lists FiniteDisagrees's intersection, which TLC keeps lazy for IsFiniteSet, and
+    // declines on comparing "a" with 1, which TLC may raise, while the compiled pipeline
+    // reports a violation of Inv on the second state; cold auto rejects that compiled verdict rather than pick one and
     // must publish no rejected counterexample in JSON or text output
     let spec = "interp/tests/specs/FiniteDisagrees.tla";
     let interp = tier0(&[
