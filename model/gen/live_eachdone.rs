@@ -411,6 +411,10 @@ pub const PRUNED_PROPERTY: u32 = 1 << 28;
 /// its capacity, so no check can run on it: an encoding overflow
 pub const PRUNED_TRUNCATED: u32 = 1 << 27;
 
+/// Whether `invariants_hold` fails with one code only: one invariant, whose evaluation
+/// raises no error and gives no value outside the encoding
+pub const INV_ONE_CODE: bool = false;
+
 /// The cfg's INVARIANTs in order: 0 when every one holds, else the 1-based index into
 /// `INVARIANT_NAMES` of the first that fails, with `INV_OVERFLOW` or `INV_EVAL_ERROR` set
 /// when a check its evaluation raised failed

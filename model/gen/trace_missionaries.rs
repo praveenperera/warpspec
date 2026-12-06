@@ -168,9 +168,9 @@ fn build(s: &State, t: &mut State, k: u32, it: &mut [u64; FAM]) -> u32 {
             let v25: bool = !v19;
             let v26: bool = v23 & v25;
             let v33: i64 = if v26 { 1i64 } else { 0i64 };
-            let v34: u64 = v13 & 0x7u64;
+            let v34: u64 = 0x7u64 & v13;
             let v35: i64 = (v34.count_ones() as i64);
-            let v36: u64 = v13 & 0x38u64;
+            let v36: u64 = 0x38u64 & v13;
             let v37: i64 = (v36.count_ones() as i64);
             let v38: bool = v35 <= v37;
             let v39: i64 = if v38 { 1i64 } else { 0i64 };
@@ -189,9 +189,9 @@ fn build(s: &State, t: &mut State, k: u32, it: &mut [u64; FAM]) -> u32 {
             let v61: bool = !v55;
             let v62: bool = v59 & v61;
             let v69: i64 = if v62 { 1i64 } else { 0i64 };
-            let v70: u64 = v49 & 0x7u64;
+            let v70: u64 = 0x7u64 & v49;
             let v71: i64 = (v70.count_ones() as i64);
-            let v72: u64 = v49 & 0x38u64;
+            let v72: u64 = 0x38u64 & v49;
             let v73: i64 = (v72.count_ones() as i64);
             let v74: bool = v71 <= v73;
             let v75: i64 = if v74 { 1i64 } else { 0i64 };
@@ -245,9 +245,9 @@ pub fn fault(s: &State, t: &mut State, k: u32, it: &mut [u64; FAM]) -> u32 {
             let v25: bool = !v19;
             let v26: bool = v23 & v25;
             let v33: i64 = if v26 { 1i64 } else { 0i64 };
-            let v34: u64 = v13 & 0x7u64;
+            let v34: u64 = 0x7u64 & v13;
             let v35: i64 = (v34.count_ones() as i64);
-            let v36: u64 = v13 & 0x38u64;
+            let v36: u64 = 0x38u64 & v13;
             let v37: i64 = (v36.count_ones() as i64);
             let v38: bool = v35 <= v37;
             let v39: i64 = if v38 { 1i64 } else { 0i64 };
@@ -266,9 +266,9 @@ pub fn fault(s: &State, t: &mut State, k: u32, it: &mut [u64; FAM]) -> u32 {
             let v61: bool = !v55;
             let v62: bool = v59 & v61;
             let v69: i64 = if v62 { 1i64 } else { 0i64 };
-            let v70: u64 = v49 & 0x7u64;
+            let v70: u64 = 0x7u64 & v49;
             let v71: i64 = (v70.count_ones() as i64);
-            let v72: u64 = v49 & 0x38u64;
+            let v72: u64 = 0x38u64 & v49;
             let v73: i64 = (v72.count_ones() as i64);
             let v74: bool = v71 <= v73;
             let v75: i64 = if v74 { 1i64 } else { 0i64 };
@@ -387,9 +387,9 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v25: bool = !v19;
             let v26: bool = v23 & v25;
             let v33: i64 = if v26 { 1i64 } else { 0i64 };
-            let v34: u64 = v13 & 0x7u64;
+            let v34: u64 = 0x7u64 & v13;
             let v35: i64 = (v34.count_ones() as i64);
-            let v36: u64 = v13 & 0x38u64;
+            let v36: u64 = 0x38u64 & v13;
             let v37: i64 = (v36.count_ones() as i64);
             let v38: bool = v35 <= v37;
             let v39: i64 = if v38 { 1i64 } else { 0i64 };
@@ -408,9 +408,9 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v61: bool = !v55;
             let v62: bool = v59 & v61;
             let v69: i64 = if v62 { 1i64 } else { 0i64 };
-            let v70: u64 = v49 & 0x7u64;
+            let v70: u64 = 0x7u64 & v49;
             let v71: i64 = (v70.count_ones() as i64);
-            let v72: u64 = v49 & 0x38u64;
+            let v72: u64 = 0x38u64 & v49;
             let v73: i64 = (v72.count_ones() as i64);
             let v74: bool = v71 <= v73;
             let v75: i64 = if v74 { 1i64 } else { 0i64 };
@@ -478,6 +478,10 @@ pub const PRUNED_PROPERTY: u32 = 1 << 28;
 /// The code `Sink::pruned` takes for a pruned successor whose sequence the slot cut short at
 /// its capacity, so no check can run on it: an encoding overflow
 pub const PRUNED_TRUNCATED: u32 = 1 << 27;
+
+/// Whether `invariants_hold` fails with one code only: one invariant, whose evaluation
+/// raises no error and gives no value outside the encoding
+pub const INV_ONE_CODE: bool = false;
 
 /// The cfg's INVARIANTs in order: 0 when every one holds, else the 1-based index into
 /// `INVARIANT_NAMES` of the first that fails, with `INV_OVERFLOW` or `INV_EVAL_ERROR` set

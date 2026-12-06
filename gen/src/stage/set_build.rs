@@ -11,7 +11,7 @@
 
 use super::*;
 
-/// The most definitions [`Gen::held`] reads through to tell how TLC holds a set
+/// The most definitions [`Gen::held_as_written`] reads through to tell how TLC holds a set
 const MAX_HELD_DEPTH: u32 = 32;
 
 /// How TLC holds a set, as far as its value or the way it was written tells
@@ -93,7 +93,7 @@ impl SetBuild {
 
 impl<'a> Gen<'a> {
     /// How TLC holds `v`, as its value tells: a set the generator describes rather than lists
-    pub(super) fn held_value(v: &V) -> Held {
+    pub(super) fn value_held(v: &V) -> Held {
         match v {
             V::C(CV::Sym(s)) if matches!(**s, Sym::Interval(..)) => Held::Interval,
             // TLC's Permutations lists its functions into a SetEnumValue, as `SetRep::of` says
@@ -106,8 +106,8 @@ impl<'a> Gen<'a> {
     /// How TLC holds the set `s` evaluates to, `v`: from the value where it is described, and
     /// from how `s` was written otherwise
     pub(super) fn held_of(&self, env: &Env<'a>, s: &'a Ast, v: &V) -> Held {
-        match Self::held_value(v) {
-            Held::Unknown => self.held(env, s, 0),
+        match Self::value_held(v) {
+            Held::Unknown => self.held_as_written(env, s, 0),
             h => h,
         }
     }
@@ -115,7 +115,7 @@ impl<'a> Gen<'a> {
     /// How TLC holds the set `s` evaluates to, as the way it was written alone tells: a filter
     /// over a set held other than [`Held::Lazy`] TLC builds as it evaluates it
     pub(super) fn held_written(&self, env: &Env<'a>, s: &'a Ast) -> Held {
-        self.held(env, s, 0)
+        self.held_as_written(env, s, 0)
     }
 
     /// How TLC builds `a op b` for `\cup`, `\cap` or `\`, whose values are `x` and `y`
@@ -138,7 +138,7 @@ impl<'a> Gen<'a> {
     /// How TLC builds `UNION {x : ...}`: a set map is a set enumeration, so as each image
     /// `x` is held
     pub(super) fn image_union_build(&self, env: &Env<'a>, x: &'a Ast) -> SetBuild {
-        match self.held(env, x, 0) {
+        match self.held_as_written(env, x, 0) {
             Held::Enum => SetBuild::Listed,
             Held::Interval | Held::Lazy => SetBuild::Lazy,
             Held::Reducible | Held::Unknown => SetBuild::Unknown,
@@ -151,7 +151,10 @@ impl<'a> Gen<'a> {
         }
         match s {
             Ast::SetEnum(xs) => {
-                let held: Vec<Held> = xs.iter().map(|x| self.held(env, x, depth + 1)).collect();
+                let held: Vec<Held> = xs
+                    .iter()
+                    .map(|x| self.held_as_written(env, x, depth + 1))
+                    .collect();
                 if held.iter().all(|h| *h == Held::Enum) {
                     SetBuild::Listed
                 } else if held
@@ -172,7 +175,7 @@ impl<'a> Gen<'a> {
                 },
             },
             // UNION of a set TLC holds other than as an enumeration is a UnionValue
-            s => match self.held(env, s, depth + 1) {
+            s => match self.held_as_written(env, s, depth + 1) {
                 Held::Interval | Held::Lazy => SetBuild::Lazy,
                 _ => SetBuild::Unknown,
             },
@@ -180,11 +183,11 @@ impl<'a> Gen<'a> {
     }
 
     /// How TLC holds the set `s` evaluates to, as the way it was written tells
-    fn held(&self, env: &Env<'a>, s: &'a Ast, depth: u32) -> Held {
+    fn held_as_written(&self, env: &Env<'a>, s: &'a Ast, depth: u32) -> Held {
         if depth > MAX_HELD_DEPTH {
             return Held::Unknown;
         }
-        let held = |e: &'a Ast| self.held(env, e, depth + 1);
+        let held = |e: &'a Ast| self.held_as_written(env, e, depth + 1);
         match s {
             Ast::SetEnum(_) | Ast::SetMap(..) => Held::Enum,
             Ast::Bin("..", ..) => Held::Interval,
@@ -222,10 +225,10 @@ impl<'a> Gen<'a> {
                 Held::Lazy
             }
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(body, benv, _)) => self.held(benv, body, depth + 1),
+                Some(Bind::Lazy(body, benv, _)) => self.held_as_written(benv, body, depth + 1),
                 Some(_) => Held::Unknown,
                 None => match self.global_def(env, n) {
-                    Some(body) => self.held(&None, body, depth + 1),
+                    Some(body) => self.held_as_written(&None, body, depth + 1),
                     None => Held::Unknown,
                 },
             },

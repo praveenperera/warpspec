@@ -634,6 +634,7 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
                 symmetry: false,
                 view: false,
                 view_init_error: false,
+                inv_one_code: false,
                 int_bits: 64,
             },
             msl: STEPPER.to_string(),

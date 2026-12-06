@@ -70,15 +70,18 @@ struct TrCount {
 };
 
 /// Writes a state's successors from `at` on, each with its fingerprint, invariant code and
-/// slot, and its failed pruned ones from `pat` on, each with its code, slot and cursor
+/// slot, and its failed pruned ones from `pat` on, each with its code, slot, kept-before
+/// count and cursor
 struct TrEmit {
     device ulong* out;
     device ulong* fp;
     device uint* code;
     device uint* slot;
+    ulong at0;
     ulong at;
     device uint* pcode;
     device uint* pslot;
+    device uint* pafter;
     device ulong* pit;
     ulong pat;
 
@@ -97,6 +100,7 @@ struct TrEmit {
         if (ws_tr_pruned_inv(c)) {
             pcode[pat] = c;
             pslot[pat] = k;
+            pafter[pat] = uint(at - at0);
             for (ulong j = 0; j < N; j++) {
                 pit[pat * N + j] = from[j];
             }
@@ -149,8 +153,9 @@ kernel void ws_tr_emit(
     device const ulong* pfirst [[buffer(6)]],
     device uint* pcode [[buffer(7)]],
     device uint* pslot [[buffer(8)]],
-    device ulong* pit [[buffer(9)]],
-    constant TrArgs& a [[buffer(10)]],
+    device uint* pafter [[buffer(9)]],
+    device ulong* pit [[buffer(10)]],
+    constant TrArgs& a [[buffer(11)]],
     uint tid [[thread_position_in_grid]])
 {
     if (ulong(tid) >= a.n) {
@@ -162,9 +167,11 @@ kernel void ws_tr_emit(
     e.fp = fp;
     e.code = code;
     e.slot = slot;
-    e.at = first[tid];
+    e.at0 = first[tid];
+    e.at = e.at0;
     e.pcode = pcode;
     e.pslot = pslot;
+    e.pafter = pafter;
     e.pit = pit;
     e.pat = pfirst[tid];
     traced_successors(s, e);

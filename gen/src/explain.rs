@@ -8,9 +8,9 @@
 //! instead, so the check (`--tlc-ints`) can report the integer overflow TLC reports, with its
 //! exit code, whichever backend ran the model. Next's branches are tried in the order TLC
 //! evaluates its disjuncts: the first whose guards before its error hold raises it. TLC
-//! computes all of a state's successors before it checks the ACTION_CONSTRAINTs on each, so
-//! those come after every branch. A property `[]P` is checked as TLC checks it, as the
-//! invariant `P`
+//! checks the CONSTRAINT and ACTION_CONSTRAINTs on each successor and fingerprints it as
+//! Next builds it, before the next branch, so those errors come in the same walk. A property
+//! `[]P` is checked as TLC checks it, as the invariant `P`
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -20,15 +20,18 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::alias::{const_bool, model_values, parse_value};
-use crate::cv::{CV, EVAL_ERROR};
-use crate::stage::{Cx, Gen, V};
+use crate::cv::{CV, EVAL_ERROR, EvalErrorKind, last_eval_error_kind};
+use crate::stage::{Cx, Gen, Kind, V};
 use crate::{Args, CfgValues, Front, builtins_config, const_eval, front, new_gen, rt};
 use warpspec_syntax::lower::Ast;
 
 /// What staging found at the state
 enum Found {
-    /// TLC's error there, with its message
-    Error(String),
+    /// TLC's error there, with its message and TLC exception class
+    Error {
+        message: String,
+        kind: EvalErrorKind,
+    },
     /// Nothing fails there
     Nothing,
     /// The staging could not decide, for this reason
@@ -95,10 +98,17 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
     }
     let models = model_values(&g);
     let mut state = BTreeMap::new();
+    // a variable the runner could not print is null: it is left out of the state, so the
+    // staging refuses the check only where it reads it
+    let mut unknown = Vec::new();
     for v in &g.vars {
+        if s[v].is_null() {
+            unknown.push(v.as_str());
+            continue;
+        }
         let text = s[v]
             .as_str()
-            .ok_or(eyre!("{v} is not given as TLA+ text"))?;
+            .ok_or(eyre!("{v} is not given as TLA+ text or null"))?;
         let cv = parse_value(text, &models).map_err(|m| eyre!("{v}: {m}"))?;
         state.insert(v.clone(), V::C(cv));
     }
@@ -109,41 +119,56 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         Site::Next => {
             let next = match (&cfg.spec, &cfg.next) {
                 (Some(spec), _) => g.spec_parts(spec).map_err(|m| eyre!("{m:?}"))?.next,
-                (None, Some(n)) => Some((
-                    &g.defs.get(n.as_str()).ok_or(eyre!("no NEXT {n}"))?.body,
-                    None,
-                )),
+                (None, Some(n)) => Some((&g.cfg_def(n).ok_or(eyre!("no NEXT {n}"))?.body, None)),
                 (None, None) => bail!("the cfg names no NEXT"),
             };
-            let constraints = cfg
-                .action_constraints
-                .iter()
-                .map(|n| {
-                    g.defs
-                        .get(n.as_str())
-                        .map(|d| &d.body)
-                        .ok_or(eyre!("no ACTION_CONSTRAINT {n}"))
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let named = |names: &[String], what: &str| {
+                names
+                    .iter()
+                    .map(|n| g.cfg_def(n).map(|d| &d.body).ok_or(eyre!("no {what} {n}")))
+                    .collect::<Result<Vec<_>>>()
+            };
+            let state_constraints = named(&cfg.constraints, "CONSTRAINT")?;
+            let action_constraints = named(&cfg.action_constraints, "ACTION_CONSTRAINT")?;
             match next {
-                Some(next) => next_error(&g, next, &constraints, state, level),
+                Some(next) => next_error(
+                    &g,
+                    next,
+                    &state_constraints,
+                    &action_constraints,
+                    state,
+                    level,
+                ),
                 // TLC stops on the first state it would explore
-                None => Found::Error(crate::NO_NEXT.into()),
+                None => Found::Error {
+                    message: crate::NO_NEXT.into(),
+                    kind: EvalErrorKind::Core,
+                },
             }
         }
-        Site::Invariant(n) => match g.defs.get(n.as_str()) {
+        // the cfg names the invariant, and a substitution (`Inv <- Alt`) replaces its body
+        // as the model's check does
+        Site::Invariant(n) => match g.cfg_def(&n) {
             Some(d) => invariant_error(&g, always_body(&d.body), state, level),
             None => Found::Refused(format!("{n} is not a definition of the spec")),
         },
     };
-    let (error, refused) = match found {
-        Found::Error(m) => (Some(m), None),
-        Found::Nothing => (None, None),
-        Found::Refused(m) => (None, Some(m)),
+    let (error, kind, refused) = match found {
+        Found::Error { message, kind } => (Some(message), Some(kind.as_str()), None),
+        Found::Nothing => (None, None, None),
+        Found::Refused(m) if unknown.is_empty() => (None, None, Some(m)),
+        Found::Refused(m) => (
+            None,
+            None,
+            Some(format!(
+                "the state's {} could not be printed, which the check may read: {m}",
+                unknown.join(", ")
+            )),
+        ),
     };
     std::fs::write(
         &args.out,
-        serde_json::to_string(&json!({ "error": error, "refused": refused }))?,
+        serde_json::to_string(&json!({ "error": error, "kind": kind, "refused": refused }))?,
     )?;
     Ok(())
 }
@@ -151,9 +176,39 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
 /// A staging error: TLC's error when it is one, else what the staging could not do
 fn from_err(m: String) -> Found {
     match m.strip_prefix(EVAL_ERROR) {
-        Some(m) => Found::Error(m.to_string()),
+        Some(m) => Found::Error {
+            message: m.to_string(),
+            kind: last_eval_error_kind(),
+        },
         None => Found::Refused(m),
     }
+}
+
+/// First failed raising check in `checks`, if any, preserving evaluation order
+fn failed_check(checks: &[(String, Kind)]) -> Option<Found> {
+    let (c, k) = checks
+        .iter()
+        .find(|(c, k)| k.raises() && const_bool(c) != Some(true))?;
+    if const_bool(c).is_none() {
+        return Some(Found::Refused(format!(
+            "a check of the invariant is not constant: {c}"
+        )));
+    }
+    let (message, kind) = match k {
+        Kind::Assert => (
+            "The first argument of Assert evaluated to FALSE".to_string(),
+            EvalErrorKind::Assert,
+        ),
+        Kind::ModuleError => (
+            "a TLC module operator failed".to_string(),
+            EvalErrorKind::Module,
+        ),
+        _ => (
+            "an evaluation error occurred".to_string(),
+            EvalErrorKind::Core,
+        ),
+    };
+    Some(Found::Error { message, kind })
 }
 
 /// The state predicate of a property `[]P`, which TLC checks on each state as the invariant
@@ -165,12 +220,14 @@ fn always_body(body: &Ast) -> &Ast {
     }
 }
 
-/// The first error Next raises from `state`, at `level`, in the order TLC evaluates its
-/// branches, and then the first an ACTION_CONSTRAINT raises on a successor
+/// The first error Next raises from `state`, at `level`, walking its branches in the order
+/// TLC evaluates them, each successor's CONSTRAINT, ACTION_CONSTRAINTs and fingerprint checked
+/// before the next branch, as TLC's worker does
 fn next_error<'a>(
     g: &Gen<'a>,
     (next, next_env): crate::act::Scoped<'a>,
-    constraints: &[&'a Ast],
+    state_constraints: &[&'a Ast],
+    action_constraints: &[&'a Ast],
     state: BTreeMap<String, V>,
     level: i64,
 ) -> Found {
@@ -191,8 +248,10 @@ fn next_error<'a>(
         Ok(b) => b,
         Err(m) => return from_err(m),
     };
-    let mut successors = Vec::new();
-    for b in brs {
+    // TLC hands each successor to its worker as Next builds it, which checks the CONSTRAINT,
+    // the ACTION_CONSTRAINTs and fingerprints it before Next builds the next, so a later
+    // branch's error never comes before an earlier successor's
+    for mut b in brs {
         // the guards the branch evaluated before it ended, all constants over a known state
         let mut held = true;
         for c in b.pre.iter().chain(&b.post) {
@@ -209,7 +268,10 @@ fn next_error<'a>(
             continue;
         }
         if let Some(m) = b.failed {
-            return Found::Error(m);
+            return Found::Error {
+                message: m,
+                kind: EvalErrorKind::Core,
+            };
         }
         if b.checks
             .iter()
@@ -219,34 +281,99 @@ fn next_error<'a>(
                 "Next raises an error whose message the staging does not keep".into(),
             );
         }
-        // A's successor in `A \\cdot B` is not explored, so no ACTION_CONSTRAINT applies
-        if !b.ghost {
-            successors.push(b);
+        // A's successor in `A \cdot B` is not explored, so no constraint applies
+        if b.ghost {
+            continue;
         }
-    }
-    for mut b in successors {
-        // an ACTION_CONSTRAINT's unprimed variables are the source state's, even after a
-        // composition, and its primed ones the successor's
-        b.over = Some(state.clone());
-        b.memo.clear();
-        b.checks.clear();
-        b.failed = None;
-        for &c in constraints {
-            match g.ev(&mut b, &None, c) {
-                Err(m) => return from_err(m),
-                Ok(_) if b.failed.is_some() => return Found::Error(b.failed.take().unwrap()),
-                // TLC evaluates the next only where this one holds
-                Ok(V::C(CV::Bool(true))) => {}
-                Ok(V::C(CV::Bool(false))) => break,
-                Ok(v) => {
-                    return Found::Refused(format!(
-                        "an ACTION_CONSTRAINT is not a constant boolean here: {v:?}"
-                    ));
-                }
-            }
+        if let Some(found) = successor_error(
+            g,
+            &mut b,
+            &state,
+            state_constraints,
+            action_constraints,
+            level,
+        ) {
+            return found;
         }
     }
     Found::Nothing
+}
+
+/// The first error the CONSTRAINT, an ACTION_CONSTRAINT or fingerprinting raises on the
+/// successor branch `b` built from `state`, in that order, or None where none does or a
+/// constraint prunes it first
+fn successor_error<'a>(
+    g: &Gen<'a>,
+    b: &mut Cx,
+    state: &Rc<BTreeMap<String, V>>,
+    state_constraints: &[&'a Ast],
+    action_constraints: &[&'a Ast],
+    level: i64,
+) -> Option<Found> {
+    // the CONSTRAINT reads the successor as a state, so its variables are the successor's
+    let mut cx = Cx {
+        assigns: b.assigns.clone(),
+        primed: true,
+        no_family: true,
+        level: Some(level),
+        when: rt::When::Successor,
+        ..Default::default()
+    };
+    match holds(g, &mut cx, state_constraints, "a CONSTRAINT") {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(found) => return Some(found),
+    }
+    // an ACTION_CONSTRAINT's unprimed variables are the source state's, even after a
+    // composition, and its primed ones the successor's
+    b.over = Some(state.clone());
+    b.memo.clear();
+    b.checks.clear();
+    b.failed = None;
+    match holds(g, b, action_constraints, "an ACTION_CONSTRAINT") {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(found) => return Some(found),
+    }
+    // TLC fingerprints a successor both keep, which evaluates any lazy \cap or \ in it
+    if g.holds_lazy_sets(b) {
+        match g.materialize_assigned(b) {
+            Err(m) => return Some(from_err(m)),
+            Ok(Some(why)) => {
+                return Some(Found::Error {
+                    message: why,
+                    kind: EvalErrorKind::Core,
+                });
+            }
+            Ok(None) => {}
+        }
+    }
+    None
+}
+
+/// Whether the constraints `cs` all hold in `cx`, evaluated in order as TLC does, stopping at
+/// the first that is false; what to report where one raises an error or is not constant
+fn holds<'a>(g: &Gen<'a>, cx: &mut Cx, cs: &[&'a Ast], what: &str) -> Result<bool, Found> {
+    for &c in cs {
+        match g.ev(cx, &None, c) {
+            Err(m) => return Err(from_err(m)),
+            Ok(_) if cx.failed.is_some() => {
+                return Err(Found::Error {
+                    message: cx.failed.take().unwrap(),
+                    kind: EvalErrorKind::Core,
+                });
+            }
+            // TLC evaluates the next only where this one holds
+            Ok(V::C(CV::Bool(true))) => {}
+            Ok(V::C(CV::Bool(false))) => return Ok(false),
+            Ok(v) => {
+                return Err(Found::Refused(format!(
+                    "{what} is not a constant boolean here: {v:?}"
+                )));
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// The error invariant `body` raises on `state`, at `level`
@@ -262,23 +389,20 @@ fn invariant_error<'a>(
         when: rt::When::Successor,
         ..Default::default()
     };
-    if let Err(m) = g.ev(&mut cx, &None, body) {
+    let res = g.ev(&mut cx, &None, body);
+    // a check recorded earlier (such as a false Assert on the left of `/\`) ran before any
+    // later error returned by `g.ev`
+    if let Some(found) = failed_check(&cx.checks) {
+        return found;
+    }
+    if let Err(m) = res {
         return from_err(m);
     }
     if let Some(m) = cx.failed.take() {
-        return Found::Error(m);
+        return Found::Error {
+            message: m,
+            kind: last_eval_error_kind(),
+        };
     }
-    match cx
-        .checks
-        .iter()
-        .find(|(c, k)| k.raises() && const_bool(c) != Some(true))
-    {
-        Some((c, _)) if const_bool(c).is_none() => {
-            Found::Refused(format!("a check of the invariant is not constant: {c}"))
-        }
-        Some(_) => Found::Refused(
-            "the invariant raises an error whose message the staging does not keep".into(),
-        ),
-        None => Found::Nothing,
-    }
+    Found::Nothing
 }

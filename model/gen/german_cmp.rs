@@ -172,8 +172,8 @@ pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     let v5: bool = (0x2u64 >> v3) & 1 != 0;
     m[0] |= (((v2) && (v5)) as u64) << 0;
     // Next i=n1 SendReq(n1) c="ReqE"
-    let v8: bool = (0x6u64 >> v3) & 1 != 0;
-    m[0] |= (((v2) && (v8)) as u64) << 1;
+    let v18: bool = (0x6u64 >> v3) & 1 != 0;
+    m[0] |= (((v2) && (v18)) as u64) << 1;
     // Next i=n1 RecvReq(n1)
     let v29: u64 = (s[0] >> 16) & 0x3;
     let v30: bool = v29 == 0;
@@ -226,8 +226,8 @@ pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     let v150: bool = (0x2u64 >> v149) & 1 != 0;
     m[0] |= (((v147) && (v150)) as u64) << 8;
     // Next i=n2 SendReq(n2) c="ReqE"
-    let v153: bool = (0x6u64 >> v149) & 1 != 0;
-    m[0] |= (((v147) && (v153)) as u64) << 9;
+    let v163: bool = (0x6u64 >> v149) & 1 != 0;
+    m[0] |= (((v147) && (v163)) as u64) << 9;
     // Next i=n2 RecvReq(n2)
     let v178: bool = (0x6u64 >> v146) & 1 != 0;
     m[0] |= (((v30) && (v178)) as u64) << 10;
@@ -471,8 +471,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             (1 << 2) | BUILT
         },
         17 => 'b: {
-            let v293: u64 = (s[0] >> 14) & 0x3;
-            t[0] = (t[0] & !0x3000) | (v293 << 12);
+            let v303: u64 = (s[0] >> 14) & 0x3;
+            t[0] = (t[0] & !0x3000) | (v303 << 12);
             t[0] = (t[0] & !0x30000) | (1u64 << 16);
             t[0] = (t[0] & !0xc0000) | (3u64 << 18);
             (1 << 2) | BUILT
@@ -661,7 +661,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             0
         },
         17 => 'b: {
-            let v293: u64 = (s[0] >> 14) & 0x3;
+            let v303: u64 = (s[0] >> 14) & 0x3;
             0
         },
         18 => 'b: {
@@ -1348,8 +1348,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v293: u64 = (s[0] >> 14) & 0x3;
-            t[0] = (t[0] & !0x3000) | (v293 << 12);
+            let v303: u64 = (s[0] >> 14) & 0x3;
+            t[0] = (t[0] & !0x3000) | (v303 << 12);
             t[0] = (t[0] & !0x30000) | (1u64 << 16);
             t[0] = (t[0] & !0xc0000) | (3u64 << 18);
             (1 << 2) | BUILT
@@ -1491,6 +1491,10 @@ pub const PRUNED_PROPERTY: u32 = 1 << 28;
 /// The code `Sink::pruned` takes for a pruned successor whose sequence the slot cut short at
 /// its capacity, so no check can run on it: an encoding overflow
 pub const PRUNED_TRUNCATED: u32 = 1 << 27;
+
+/// Whether `invariants_hold` fails with one code only: one invariant, whose evaluation
+/// raises no error and gives no value outside the encoding
+pub const INV_ONE_CODE: bool = false;
 
 /// The cfg's INVARIANTs in order: 0 when every one holds, else the 1-based index into
 /// `INVARIANT_NAMES` of the first that fails, with `INV_OVERFLOW` or `INV_EVAL_ERROR` set

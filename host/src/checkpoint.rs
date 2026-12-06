@@ -145,6 +145,13 @@ const NO_VIEW_LINES: [&[u8]; 2] = [b"pub const INIT_ERROR: bool = false;", b"pub
 /// such a model's checkpoints still resume; a model whose order differs hashes its places
 const EMPTY_INIT_AT: &[u8] = b"pub const INIT_AT: &[u32] = &[];";
 
+/// The declarations of whether `invariants_hold` fails with one code only, which the
+/// generator added after checkpoints were first saved. Each follows from the invariants' own
+/// code and only picks how a failure is settled after the search, never the states a run
+/// explores, so `source_hash` leaves them out, with the blank line after them, and a model's
+/// checkpoints from before them still resume
+const INV_ONE_CODE_LINES: [&[u8]; 2] = [b"pub const INV_ONE_CODE: bool = false;", b"pub const INV_ONE_CODE: bool = true;"];
+
 /// The `live` items a model checks nothing with that the generator emitted once it followed
 /// TLC's liveness solutions: an initial-predicate check and an atom fault that both give 0, and
 /// no solutions. `source_hash` leaves each out, with the blank line after it, so that a model
@@ -170,7 +177,7 @@ fn skipped_only_init_at(at: &[u32]) -> Option<String> {
 /// files elsewhere give the same model
 fn source_hash(src: &[u8], init_at: &[u32]) -> u64 {
     let skipped = skipped_only_init_at(init_at);
-    let legacy = |l: &[u8]| l == EMPTY_INIT_AT || skipped.as_deref().is_some_and(|d| l == d.as_bytes());
+    let legacy = |l: &[u8]| l == EMPTY_INIT_AT || INV_ONE_CODE_LINES.contains(&l) || skipped.as_deref().is_some_and(|d| l == d.as_bytes());
     let lines: Vec<&[u8]> = src.split(|&b| b == b'\n').filter(|l| !l.trim_ascii_start().starts_with(b"//") && !NO_VIEW_LINES.contains(l)).collect();
     let mut code: Vec<&[u8]> = Vec::new();
     let mut i = 0;
@@ -1216,6 +1223,25 @@ mod tests {
         // a blank line is code to the hash anywhere but after the empty declaration
         let spaced = src.replace("pub const INIT_PRUNED: &[u32] = &[];\n", "pub const INIT_PRUNED: &[u32] = &[];\n\n");
         assert_ne!(source_hash(spaced.as_bytes(), &[]), source_hash(src.as_bytes(), &[]));
+    }
+
+    /// A model keeps the identity it had before the generator declared whether its
+    /// invariants fail with one code, whichever way it declares it, so a checkpoint an older
+    /// warpspec saved resumes
+    #[test]
+    fn a_model_hashes_as_before_inv_one_code() {
+        let src = include_str!("../../model/gen/trace_diehard.rs");
+        let line = INV_ONE_CODE_LINES.iter().map(|l| std::str::from_utf8(l).expect("utf-8")).find(|l| src.contains(&format!("{l}\n\n"))).expect("an INV_ONE_CODE declaration");
+        let before = src.replace(&format!("{line}\n\n"), "");
+        assert_ne!(before, src);
+        assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+        for l in INV_ONE_CODE_LINES {
+            let set = src.replace(line, std::str::from_utf8(l).expect("utf-8"));
+            assert_eq!(source_hash(set.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+        }
+        // any other change to the line is code to the hash
+        let other = src.replace(line, "pub const INV_ONE_CODE: bool = !false;");
+        assert_ne!(source_hash(other.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
     }
 
     /// A v1 checkpoint saved before `totals.init` existed must recover the seed count from the

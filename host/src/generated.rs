@@ -220,6 +220,12 @@ pub const INCOMPLETE_SITE: u64 = u64::MAX - 3;
 /// table
 pub const COMPOSED_SITE: u64 = u64::MAX - 4;
 
+/// The overflow site a model names for an error TLC raises on a successor it has already
+/// counted as generated: one its CONSTRAINT, an ACTION_CONSTRAINT or fingerprinting it
+/// raises, all of which TLC's worker evaluates after it counts the successor; no entry of the
+/// generator's `site:` table
+pub const GENERATED_SITE: u64 = u64::MAX - 5;
+
 /// The registers a state's expansion starts from, taken before the model's `successors` runs,
 /// which [`overflow_counts`] expands the state again from; none for a model that writes no
 /// register, whose expansion reads the same registers whenever it runs
@@ -233,8 +239,9 @@ impl ExpandFrom {
 }
 
 /// Whether the build that overflowed from `s`, the first in Next's order, is a successor TLC
-/// generates and then rejects, one that leaves a variable unassigned, which counts as
-/// generated where one whose evaluation raised an error does not. It expands `s` again, so a
+/// generates and then rejects, one that leaves a variable unassigned or raises an error in
+/// its CONSTRAINT, an ACTION_CONSTRAINT or fingerprinting, which counts as generated where one
+/// whose evaluation raised an error building it does not. It expands `s` again, so a
 /// sink asks only once the model's `successors` returned, printing nothing, from the
 /// registers `from` the expansion started with: a register the expansion wrote before the
 /// overflow is read again as the expansion read it, so the walk meets the same build. The
@@ -254,7 +261,7 @@ pub(crate) fn overflow_counts<P: Spec>(s: &P::St, from: &ExpandFrom) -> bool {
     if let Some(r) = &after {
         crate::rt::restore(r);
     }
-    matches!(action, Some(OverflowAction::Slot { site: Some(INCOMPLETE_SITE), .. }))
+    matches!(action, Some(OverflowAction::Slot { site: Some(INCOMPLETE_SITE | GENERATED_SITE), .. }))
 }
 
 /// The action of Next that overflowed from a state, as far as the model can name it
@@ -306,6 +313,10 @@ pub struct SpecMeta {
     /// The flags `invariants_hold` sets for an error or an overflow while evaluating one
     pub inv_eval_error: u32,
     pub inv_overflow: u32,
+    /// Whether `invariants_hold` fails with one code only: one invariant, whose evaluation
+    /// raises no error and gives no value outside the encoding. The lowest code a level
+    /// reports is then the first failure TLC meets, wherever no pruned state is checked too
+    pub inv_one_code: bool,
     /// The state variables, as `decode_var` numbers them
     pub var_names: &'static [&'static str],
     /// The TLC action of each slot
@@ -561,6 +572,10 @@ impl<P: Spec, K: GenSink<P::St>> GenSink<P::St> for StepCheck<'_, P, K> {
         }
         self.inner.pruned(code);
     }
+
+    fn ordinal(&mut self, seq: u64) {
+        self.inner.ordinal(seq);
+    }
 }
 
 /// A liveness check as a generated model lists it: the property, the tableau's nodes as
@@ -575,6 +590,9 @@ pub trait GenSink<St> {
     /// A pruned successor failed a check TLC still makes on it, with this failure code, once
     /// for each time it is generated
     fn pruned(&mut self, code: u32);
+    /// The place, among the expanded state's successors kept and pruned in Next's order, of
+    /// the state the next `emit` takes; only a sink that orders failures by it records it
+    fn ordinal(&mut self, _seq: u64) {}
 }
 
 /// A check that failed on a state CONSTRAINT or ACTION_CONSTRAINT prunes, parsed from its
@@ -611,6 +629,14 @@ impl PrunedFail {
         Self::Property { k, error }
     }
 
+    /// The invariant code, or 0 for anything else
+    pub(crate) fn invariant(self) -> u32 {
+        match self {
+            Self::Invariant(c) => c,
+            Self::Property { .. } | Self::Truncated => 0,
+        }
+    }
+
     /// Adds the failure to a safety sink's error bits and lowest invariant code; a PROPERTY
     /// conjunct is the liveness pass's, so the safety search leaves it
     pub(crate) fn fold_safety(self, err: &mut u64, inv: &mut u32) {
@@ -623,6 +649,36 @@ impl PrunedFail {
             Self::Property { .. } => {}
         }
     }
+}
+
+/// The invariant code of the first initial state in Init's order (`init_at`), kept or pruned,
+/// that fails an invariant, a pruned one counting only where `checked` admits its code. Does
+/// each of Init's effects once the states before it are checked, as the search does, so an
+/// invariant that reads a register reads what the search read there; the caller does the
+/// rest of Init's effects ([`crate::rt::start_rest`]) before it explores on
+pub(crate) fn first_init_failure<P: Spec>(checked: impl Fn(u32) -> bool) -> Option<u32> {
+    let mut seen = std::collections::HashSet::with_capacity(P::init().len());
+    for (at, item) in crate::init_order::items::<P>() {
+        crate::init_order::start_through::<P>(at);
+        let code = match item {
+            crate::init_order::Item::Kept(i) => {
+                let s = &P::init()[i];
+                // the search checks only the first state of a fingerprint
+                if !seen.insert(P::fingerprint(s)) {
+                    continue;
+                }
+                P::invariants_hold(s)
+            }
+            crate::init_order::Item::Pruned(j) => {
+                let code = P::meta().init_pruned[j];
+                if checked(code) { code } else { 0 }
+            }
+        };
+        if code != 0 {
+            return Some(code);
+        }
+    }
+    None
 }
 
 /// Why a state failed the invariants, parsed from a nonzero `invariants_hold` code
@@ -675,7 +731,8 @@ impl std::fmt::Display for InvFailure {
 pub enum Cause {
     /// A state Next generates no successor from, while the run checks deadlock
     Deadlock,
-    /// A state failed an invariant: the lowest `invariants_hold` code of the level, parsed
+    /// A state failed an invariant: the level reports its lowest `invariants_hold` code, and
+    /// `traced` replaces it with the code of the first failing state in TLC's order
     Invariant { code: u32, failure: InvFailure },
     /// Computing a successor gave a value outside the state encoding or raised an error
     Overflow,
@@ -704,11 +761,16 @@ impl Cause {
         }
     }
 
-    /// The failure a trace leads to
-    fn target(self) -> trace::Target {
+    /// The failure a trace leads to, narrowed to kept or pruned when the search already
+    /// selected which raised the invariant failure
+    fn target_for(self, raised_on: RaisedOn) -> trace::Target {
         match self {
             Self::Deadlock => trace::Target::Deadlock,
-            Self::Invariant { code, .. } => trace::Target::Invariant(code),
+            Self::Invariant { code, .. } => match raised_on {
+                RaisedOn::Pruned => trace::Target::PrunedInvariant(code),
+                RaisedOn::Kept => trace::Target::KeptInvariant(code),
+                RaisedOn::Initial | RaisedOn::Unknown => trace::Target::Invariant(code),
+            },
             Self::Overflow => trace::Target::Overflow,
         }
     }
@@ -730,9 +792,12 @@ pub struct Stopped {
     /// and counts, or the states a depth-first search counted, which TLC reports for it; a
     /// breadth-first search has no use for these once it stops
     pub summary: Option<Value>,
-    /// Whether an initial state raised the invariant's evaluation error, which TLC reports as
-    /// an error computing the initial states (exit 75) rather than evaluating the invariant
-    pub initial: bool,
+    /// Which state raised the invariant's evaluation error, which decides how TLC reports it
+    pub raised_on: RaisedOn,
+    /// When `raised_on` is `Pruned`, the failing pruned successor's TLA+ variable values and
+    /// 1-based TLC level (`{"tla": ..., "level": ...}`) so `--explain-error` can classify the
+    /// exact TLC error even when no trace is rendered or `--trace-limit` is passed
+    pub pruned_state: Option<Value>,
     /// When Init's ordered walk stopped the run, the initial state (kept or pruned) that failed,
     /// so trace rendering builds its one-state trace directly without re-running the check under
     /// replay registers
@@ -773,10 +838,37 @@ pub struct LevelCut {
     pub init_generated: u64,
 }
 
+/// The state that raised an invariant's evaluation error
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RaisedOn {
+    /// Not yet determined by the search; `traced` settles it independently of `--trace-limit`
+    #[default]
+    Unknown,
+    /// A successor the search keeps, or a failure that is no evaluation error: TLC reports the
+    /// invariant (exit 76)
+    Kept,
+    /// An initial state: TLC reports an error computing the initial states (exit 75)
+    Initial,
+    /// A successor CONSTRAINT or ACTION_CONSTRAINT prunes: TLC reports the invariant, then
+    /// replays the parent state's Next to print the call stack (exit 14 / 255 / 75)
+    Pruned,
+}
+
+impl RaisedOn {
+    /// What a checker error naming the invariant's evaluation error ends with
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Unknown | Self::Kept => "",
+            Self::Initial => INIT_SUFFIX,
+            Self::Pruned => PRUNED_SUFFIX,
+        }
+    }
+}
+
 impl std::fmt::Display for Stopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let inv = match self.cause {
-            Cause::Invariant { failure: failure @ InvFailure::EvalError(_), .. } if self.initial => format!("{failure}{INIT_SUFFIX}"),
+            Cause::Invariant { failure: failure @ InvFailure::EvalError(_), .. } => format!("{failure}{}", self.raised_on.suffix()),
             Cause::Invariant { failure, .. } => failure.to_string(),
             _ => String::new(),
         };
@@ -789,6 +881,10 @@ impl std::error::Error for Stopped {}
 /// What a checker error naming an invariant's evaluation error ends with when an initial
 /// state raised it
 pub const INIT_SUFFIX: &str = " on an initial state";
+
+/// What a checker error naming an invariant's evaluation error ends with when a successor
+/// CONSTRAINT or ACTION_CONSTRAINT prunes raised it
+pub const PRUNED_SUFFIX: &str = " on a pruned successor";
 
 /// Whether an initial state, kept or pruned, fails the invariant with code `code`. The
 /// initial states are checked before any other, so a run that stopped on an invariant one of
@@ -833,7 +929,9 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
     match Cause::of::<P>(err, inv)? {
         Some(cause) => {
             let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
-            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, initial: false, init_item: None, cutoff: None }))
+            // `traced` settles where TLC meets an invariant's failure
+            let raised_on = if matches!(cause, Cause::Invariant { .. }) { RaisedOn::Unknown } else { RaisedOn::Kept };
+            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, raised_on, pruned_state: None, init_item: None, cutoff: None }))
         }
         None => check_err(err),
     }
@@ -1024,8 +1122,9 @@ impl<P: Spec> GenSink<P::St> for OrderSink<'_, P> {
     }
 
     fn overflow(&mut self) {
-        // TLC never generates the successor whose evaluation raised its error; a value past
-        // the layout's limit is the layout's, which a wider one settles
+        // TLC never generates the successor whose evaluation raised its error building it; a
+        // value past the layout's limit is the layout's, which a wider one settles, and one
+        // TLC counted before it failed is given back once the level stops
         if self.stop.is_none() && std::mem::take(&mut self.building) {
             self.generated -= 1;
             self.uncounted = true;
@@ -1185,7 +1284,8 @@ pub(crate) fn check_init_with<P: Spec>(stop: crate::init_order::Stop<crate::init
                 trace: None,
                 fault: None,
                 summary: None,
-                initial: true,
+                raised_on: RaisedOn::Initial,
+                pruned_state: None,
                 init_item: Some(stop.item),
                 cutoff: cutoff.map(Cutoff::Init),
             }))
@@ -1382,6 +1482,13 @@ pub(crate) fn exploring_again<P: Spec, T>(threads: usize, f: impl FnOnce(usize) 
     r
 }
 
+/// Whether a stop on a failed invariant must explore again for the first failure TLC meets:
+/// a level reports the lowest code it saw, which is TLC's first only where the model fails
+/// with one code and no pruned state is checked
+pub(crate) fn settles_first_failure<P: Spec>(checks: trace::PrunedChecks) -> bool {
+    !P::meta().inv_one_code || (checks == trace::PrunedChecks::Checked && P::meta().pruned_checks)
+}
+
 /// `res` with a counterexample trace attached when the run stopped on the spec
 pub(crate) fn traced<P: Spec>(
     res: Result<Value>,
@@ -1397,17 +1504,47 @@ pub(crate) fn traced<P: Spec>(
     // running while its states are explored again
     crate::progress::pause();
     let mut stop = e.downcast::<Stopped>()?;
-    if !stop.initial
-        && let Cause::Invariant { code, failure: InvFailure::EvalError(_) } = stop.cause
-    {
-        stop.initial = fails_initially::<P>(threads, code);
+    // the level reports the lowest invariant code it saw, not where it was raised; TLC
+    // stops at the first state in its order that fails any invariant, which decides the
+    // invariant, how TLC reports it and its exit code
+    // a failure Init's ordered walk found is already TLC's first ([`check_init`])
+    let mut settled_path = None;
+    if stop.init_item.is_none() && matches!(stop.cause, Cause::Invariant { .. }) {
+        let settled = if settles_first_failure::<P>(checks) {
+            // the path to the failure is kept as it is settled, so no third search finds it
+            let limit = (!t.no_trace).then_some(t.trace_limit);
+            exploring_again::<P, _>(threads, |threads| trace::first_inv_event::<P>(checks, threads, limit))?
+        } else {
+            None
+        };
+        match settled {
+            Some(trace::Settled { first, path }) => {
+                let code = first.code();
+                stop.cause = Cause::Invariant { code, failure: InvFailure::parse::<P>(code)? };
+                (stop.raised_on, stop.pruned_state) = match first {
+                    trace::FirstInv::Initial(_) => (RaisedOn::Initial, None),
+                    trace::FirstInv::Kept(_) => (RaisedOn::Kept, None),
+                    trace::FirstInv::Pruned { code, parent, level } => {
+                        (RaisedOn::Pruned, exploring_again::<P, _>(threads, |_| trace::pruned_state_tla::<P>(&parent, code, level)))
+                    }
+                };
+                settled_path = path;
+            }
+            // one failure code, on a kept successor: the search's own is TLC's first; or the
+            // search found a failure the search in TLC's order never meets, as where several
+            // workers keep other states of a VIEW: its own stands
+            None if stop.raised_on == RaisedOn::Unknown => stop.raised_on = RaisedOn::Kept,
+            None => {}
+        }
     }
     let inv = match stop.cause {
         Cause::Invariant { failure, .. } => Some(failure),
         _ => None,
     };
     if !t.no_trace {
-        let found = if let Some(item) = stop.init_item
+        let found = if let Some(path) = settled_path {
+            path
+        } else if let Some(item) = stop.init_item
             && matches!(stop.cause, Cause::Invariant { .. })
         {
             if t.trace_limit == 0 {
@@ -1417,17 +1554,17 @@ pub(crate) fn traced<P: Spec>(
             } else {
                 Ok(match item {
                     crate::init_order::Item::Kept(i) => trace::Path {
-                        target: stop.cause.target(),
+                        target: stop.cause.target_for(stop.raised_on),
                         states: vec![P::init()[i]],
                         slots: Vec::new(),
                         end: Some(0),
                         pruned: None,
                     },
-                    crate::init_order::Item::Pruned(j) => trace::pruned_init(stop.cause.target(), j),
+                    crate::init_order::Item::Pruned(j) => trace::pruned_init(stop.cause.target_for(stop.raised_on), j),
                 })
             }
         } else {
-            exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(stop.cause.target(), checks, threads, t.trace_limit))
+            exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(stop.cause.target_for(stop.raised_on), checks, threads, t.trace_limit))
         };
         match found.and_then(|p| trace::render::<P>(&p, inv, checks)) {
             Ok(r) => stop.trace = Some(r),
@@ -1609,6 +1746,7 @@ macro_rules! models {
                         invariant_names: $name::INVARIANT_NAMES,
                         inv_eval_error: $name::INV_EVAL_ERROR,
                         inv_overflow: $name::INV_OVERFLOW,
+                        inv_one_code: $name::INV_ONE_CODE,
                         var_names: $name::VAR_NAMES,
                         slot_names: $name::SLOT_NAMES,
                         pruned_property: $name::PRUNED_PROPERTY,
@@ -2569,7 +2707,7 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
             })?;
         }
 
-        // this level's states are expanded; free them before the filter allocates the next
+        // this level's states are expanded, so they go before the filter allocates the next
         drop(std::mem::take(&mut cur));
         cur = filter_insert::<P>(&cands, &level, &v, threads, &tot, found, crate::spill::SeedChecks::Check, deadlock)?;
         tot.distinct += cur.iter().map(|c| c.len() as u64).sum::<u64>();

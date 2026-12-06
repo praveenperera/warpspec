@@ -94,14 +94,15 @@ impl Cause {
     /// a failed invariant
     pub fn of(verdict: &Verdict, sites: &[Site], level_overflow: bool) -> Option<Self> {
         match verdict {
-            Verdict::Violated { .. } | Verdict::Error(EvalError::Invariant(_))
+            Verdict::Violated { .. }
+            | Verdict::Error(EvalError::Invariant(_) | EvalError::PrunedInvariant { .. })
                 if level_overflow =>
             {
                 Some(Cause::SameLevel)
             }
             Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { site, .. })) => {
                 Some(match site {
-                    Some(0) => Cause::EvalError,
+                    Some(0 | tla_gpu_host::generated::GENERATED_SITE) => Cause::EvalError,
                     Some(tla_gpu_host::generated::FORK_SITE) => Cause::Fork,
                     Some(tla_gpu_host::generated::TRUNCATED_SITE) => Cause::Site(Site {
                         id: tla_gpu_host::generated::TRUNCATED_SITE,

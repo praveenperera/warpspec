@@ -209,9 +209,9 @@ impl Expand for Tracer {
         // a saturated count stops here, before the emit pass's buffers are sized from it
         let counted = Counted::new(counts.0, counts.1, counts.2, counts.3, counts.4)?;
         let cw = self.cursor_words;
-        // a successor's words, fingerprint, code and slot; a pruned record's code, slot and
-        // cursor
-        let o = counted.offsets((w as u64) * 8 + 16, (cw as u64) * 8 + 8, KIDS_BYTES);
+        // a successor's words, fingerprint, code and slot; a pruned record's code, slot,
+        // kept-before count and cursor
+        let o = counted.offsets((w as u64) * 8 + 16, (cw as u64) * 8 + 12, KIDS_BYTES);
         let mut e = Emitted::default();
         if o.total_kids + o.total_pruned > 0 {
             // a buffer of at least one element each, as the kernel binds them all
@@ -224,6 +224,7 @@ impl Expand for Tracer {
             let slot = self.gpu.buffer(k * 4, "slots")?;
             let pcode = self.gpu.buffer(p * 4, "pruned codes")?;
             let pslot = self.gpu.buffer(p * 4, "pruned slots")?;
+            let pafter = self.gpu.buffer(p * 4, "pruned kept-before counts")?;
             let pit = self.gpu.buffer(p * cw * 8, "pruned cursors")?;
             let args = TrArgs { n: o.done as u64 };
             self.gpu_s += run(
@@ -239,6 +240,7 @@ impl Expand for Tracer {
                     Arg::Buf(&pstarts),
                     Arg::Buf(&pcode),
                     Arg::Buf(&pslot),
+                    Arg::Buf(&pafter),
                     Arg::Buf(&pit),
                     Arg::Bytes(bytes_of(&args)),
                 ],
@@ -256,6 +258,7 @@ impl Expand for Tracer {
                     slots: read(&slot, k),
                     pruned_codes: read(&pcode, p),
                     pruned_slots: read(&pslot, p),
+                    pruned_after: read(&pafter, p),
                     pruned_its: read(&pit, p * cw),
                 };
             }

@@ -675,6 +675,9 @@ pub struct Extras {
     /// states before it are checked (the generated model's `INIT_ERROR`), as the runner then
     /// does too; only a model with `has_view` sets it
     pub init_error: bool,
+    /// Whether `invariants_hold` fails with one code only (the generated model's
+    /// `INV_ONE_CODE`); false for a library, whose every invariant failure is settled
+    pub inv_one_code: bool,
     /// The model's `live_init`, which TLC's replay of Init after an initial state's atom
     /// error needs
     pub live_init: Option<LiveInitFn>,
@@ -908,6 +911,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         invariant_names,
         inv_eval_error: INV_EVAL_ERROR,
         inv_overflow: INV_OVERFLOW,
+        inv_one_code: extras.inv_one_code,
         var_names,
         slot_names,
         // a library without the pruned table reports no pruned state's failure

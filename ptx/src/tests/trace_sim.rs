@@ -103,6 +103,7 @@ fn pruned_checks_fold_into_the_search() {
 struct PrunedRec {
     code: u32,
     slot: u32,
+    after_kids: u32,
     from: Vec<u64>,
 }
 
@@ -210,6 +211,7 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
                 out.pruned.push(PrunedRec {
                     code,
                     slot: k,
+                    after_kids: out.kept.len() as u32,
                     from,
                 });
             }
@@ -253,7 +255,8 @@ fn ptx_traced(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<Traced> {
         mc.mem.buffer(n.div_ceil(2)),
         mc.mem.buffer(n.div_ceil(2)),
     );
-    let (pcode, pslot, pit) = (
+    let (pcode, pslot, pafter, pit) = (
+        mc.mem.buffer(pn.div_ceil(2)),
         mc.mem.buffer(pn.div_ceil(2)),
         mc.mem.buffer(pn.div_ceil(2)),
         mc.mem.buffer(pn * famw),
@@ -261,7 +264,7 @@ fn ptx_traced(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<Traced> {
     sim(mc.launch(
         "ws_tr_emit",
         &[
-            cur, 1, first, out, fps, codes, slots, pfirst, pcode, pslot, pit,
+            cur, 1, first, out, fps, codes, slots, pfirst, pcode, pslot, pafter, pit,
         ],
         1,
     ))?;
@@ -278,9 +281,10 @@ fn ptx_traced(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<Traced> {
             (slots[i], t, fps[i], codes[i])
         })
         .collect();
-    let (pcodes, pslots, pits) = (
+    let (pcodes, pslots, pafters, pits) = (
         u32s(&mc, pcode, pn),
         u32s(&mc, pslot, pn),
+        u32s(&mc, pafter, pn),
         mc.mem.words(pit, pn * famw),
     );
     let pruned = (pat..pn)
@@ -289,6 +293,7 @@ fn ptx_traced(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<Traced> {
             PrunedRec {
                 code: pcodes[i],
                 slot: pslots[i],
+                after_kids: pafters[i],
                 from: pits[i * famw as usize..(i + 1) * famw as usize].to_vec(),
             }
         })
@@ -482,6 +487,61 @@ fn trace_kernels_name_a_cut_before_a_later_error() {
     assert!(got.kept.is_empty(), "{got:?}");
 }
 
+/// lazy_union: Init generates 3 states (2 distinct); from <<0,0>> (word 0), built
+/// {<<1,1>>, <<5,5>>} precedes lazy (5..5) \X (5..5) so slot 0 fails Inv at <<1,1>> and
+/// <<5,5>> repeats in slots 1 and 2; from <<2,2>> (word 66), <<2,2>> repeats in slots 3 and
+/// 4; Inv's lazy-filter ENABLED witness passes on both initial states without evaluating
+/// <<TRUE>>[5]
+#[test]
+fn trace_kernels_preserve_lazy_union_repeats_order_and_filter_witness() {
+    let m = model("lazy_union");
+    assert_eq!(m.meta.init_generated, 3);
+    assert_eq!(m.meta.init, [0, 66]);
+    let it = Interp::new(&m).expect("an interpreter");
+    let p = ptx(&m);
+
+    // <<0,0>> -> slots 0 (<<1,1>>, fails Inv), 1 (<<5,5>>, ok), 2 (<<5,5>>, ok repeat)
+    let got0 = ptx_traced(&p, m.meta.words, 1, &[0]).expect("no trap");
+    assert_eq!(Some(&got0), interp_traced(&m, &it, &[0]).as_ref());
+    assert_eq!((got0.code, got0.generated, got0.over), (0, 3, u32::MAX));
+    let slots0: Vec<(u32, u64, u32)> = got0
+        .kept
+        .iter()
+        .map(|(slot, st, _, code)| (*slot, st[0], *code))
+        .collect();
+    assert_eq!(slots0, [(0, 33, 1), (1, 165, 0), (2, 165, 0)]);
+
+    // <<2,2>> -> slots 3 and 4 both emit <<2,2>> (word 66, ok)
+    let got2 = ptx_traced(&p, m.meta.words, 1, &[66]).expect("no trap");
+    assert_eq!(Some(&got2), interp_traced(&m, &it, &[66]).as_ref());
+    assert_eq!((got2.code, got2.generated, got2.over), (0, 2, u32::MAX));
+    let slots2: Vec<(u32, u64, u32)> = got2
+        .kept
+        .iter()
+        .map(|(slot, st, _, code)| (*slot, st[0], *code))
+        .collect();
+    assert_eq!(slots2, [(3, 66, 0), (4, 66, 0)]);
+}
+
+/// pruned_cup: from x = 0 (word 0), `Left` (slot 0) and `Right` (slot 1) build a union over
+/// a lazy intersection TLC fails to list, which the CONSTRAINT prunes before any fingerprint
+/// forces it, so neither raises its error, and only `Kept` (slot 2) emits x = 2 (word 2)
+#[test]
+fn trace_kernels_prune_a_lazy_union_before_forcing_it() {
+    let m = model("pruned_cup");
+    assert_eq!(m.meta.init, [0]);
+    let it = Interp::new(&m).expect("an interpreter");
+    let got = ptx_traced(&ptx(&m), m.meta.words, 1, &[0]).expect("no trap");
+    assert_eq!(Some(&got), interp_traced(&m, &it, &[0]).as_ref());
+    assert_eq!((got.code, got.generated, got.over), (0, 3, u32::MAX));
+    let slots: Vec<(u32, u64, u32)> = got
+        .kept
+        .iter()
+        .map(|(slot, st, _, code)| (*slot, st[0], *code))
+        .collect();
+    assert_eq!(slots, [(2, 2, 0)]);
+}
+
 /// cdot_sites from each initial state: the composition's first action divides by zero from
 /// x = 0, y = 0, which leaves the generator's composition site, and Part leaves y unassigned
 /// from x = 1, which leaves its incomplete site. The kernels name each site as the slot
@@ -515,6 +575,34 @@ fn trace_kernels_name_a_composition_error_and_an_incomplete_successor() {
     }
     seen.sort_unstable();
     assert_eq!(seen, [(0, 0), (0, 1), (1, 0), (1, 1)]);
+}
+
+/// generated_site from each initial state: A's successor fails to fingerprint its lazy y from
+/// x = 0, B's fails the CONSTRAINT from x = 1 and C's the ACTION_CONSTRAINT from x = 2, each
+/// an error TLC raises once it has counted the successor generated. The kernels name the
+/// generated site as the slot functions do, so the host counts that successor as TLC does
+#[test]
+fn trace_kernels_name_an_error_on_a_generated_successor() {
+    // the host's `generated::GENERATED_SITE`
+    const GENERATED_SITE: u64 = u64::MAX - 5;
+    let m = model("generated_site");
+    let it = Interp::new(&m).expect("an interpreter");
+    let p = ptx(&m);
+    let w = m.meta.words as usize;
+    let mut seen = Vec::new();
+    for s in m.meta.init.chunks_exact(w) {
+        let x = s[0] & 31;
+        let got = ptx_traced(&p, m.meta.words, 1, s).expect("no trap");
+        assert_eq!(Some(&got), interp_traced(&m, &it, s).as_ref(), "x = {x}");
+        assert_eq!(
+            (got.over, got.site),
+            (x as u32, GENERATED_SITE),
+            "x = {x}: {got:?}"
+        );
+        seen.push(x);
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, [0, 1, 2]);
 }
 
 // ---- the simulation kernels

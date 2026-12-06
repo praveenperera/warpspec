@@ -169,8 +169,8 @@ pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     let v5: bool = (0x2u64 >> v3) & 1 != 0;
     m[0] |= (((v2) && (v5)) as u64) << 0;
     // Next i=n1 SendReq(n1) c="ReqE"
-    let v8: bool = (0x6u64 >> v3) & 1 != 0;
-    m[0] |= (((v2) && (v8)) as u64) << 1;
+    let v18: bool = (0x6u64 >> v3) & 1 != 0;
+    m[0] |= (((v2) && (v18)) as u64) << 1;
     // Next i=n1 RecvReq(n1)
     let v29: u64 = (s[0] >> 16) & 0x3;
     let v30: bool = v29 == 0;
@@ -223,8 +223,8 @@ pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     let v154: bool = (0x2u64 >> v153) & 1 != 0;
     m[0] |= (((v151) && (v154)) as u64) << 8;
     // Next i=n2 SendReq(n2) c="ReqE"
-    let v157: bool = (0x6u64 >> v153) & 1 != 0;
-    m[0] |= (((v151) && (v157)) as u64) << 9;
+    let v167: bool = (0x6u64 >> v153) & 1 != 0;
+    m[0] |= (((v151) && (v167)) as u64) << 9;
     // Next i=n2 RecvReq(n2)
     let v182: bool = (0x6u64 >> v150) & 1 != 0;
     m[0] |= (((v30) && (v182)) as u64) << 10;
@@ -1210,6 +1210,10 @@ pub const PRUNED_PROPERTY: u32 = 1 << 28;
 /// The code `Sink::pruned` takes for a pruned successor whose sequence the slot cut short at
 /// its capacity, so no check can run on it: an encoding overflow
 pub const PRUNED_TRUNCATED: u32 = 1 << 27;
+
+/// Whether `invariants_hold` fails with one code only: one invariant, whose evaluation
+/// raises no error and gives no value outside the encoding
+pub const INV_ONE_CODE: bool = false;
 
 /// The cfg's INVARIANTs in order: 0 when every one holds, else the 1-based index into
 /// `INVARIANT_NAMES` of the first that fails, with `INV_OVERFLOW` or `INV_EVAL_ERROR` set

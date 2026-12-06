@@ -255,7 +255,8 @@ impl Report {
                     EvalError::Invariant(n)
                     | EvalError::InvariantReplayed(n)
                     | EvalError::InitInvariant(n)
-                    | EvalError::SimInitInvariant(n) => ("evaluation", Some(n.clone())),
+                    | EvalError::SimInitInvariant(n)
+                    | EvalError::PrunedInvariant { name: n, .. } => ("evaluation", Some(n.clone())),
                     EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => {
                         ("encoding_overflow", Some(n.clone()))
                     }
@@ -764,7 +765,9 @@ fn found_line(f: &Found) -> String {
     let n = f.states;
     let what = match &f.failure {
         Failure::Invariant(name) => format!("Invariant {name} is violated in"),
-        Failure::Evaluation { name, .. } => format!("Evaluating invariant {name} failed in"),
+        Failure::Evaluation { name, .. } | Failure::PrunedEvaluation { name, .. } => {
+            format!("Evaluating invariant {name} failed in")
+        }
         Failure::EncodingOverflow(Some(name)) => {
             format!("Encoding overflow while evaluating invariant {name} in")
         }
@@ -1025,6 +1028,7 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Error(EvalError::Assumption(m)) => format!("Error: {m}."),
         Verdict::Error(EvalError::Invariant(n) | EvalError::InvariantReplayed(n)) => format!("Error: Evaluating invariant {n} failed."),
         Verdict::Error(EvalError::InitInvariant(n) | EvalError::SimInitInvariant(n)) => format!("Error: Evaluating invariant {n} failed on an initial state."),
+        Verdict::Error(EvalError::PrunedInvariant { name: n, .. }) => format!("Error: Evaluating invariant {n} failed on a successor CONSTRAINT or ACTION_CONSTRAINT prunes."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(n))) => format!("Error: Encoding overflow while evaluating invariant {n}."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: None, .. })) => "Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action or the cfg's VIEW failed.".to_string(),
         Verdict::Error(EvalError::InitView) => "Error: Evaluating the cfg's VIEW on an initial state failed.".to_string(),
@@ -1064,7 +1068,7 @@ pub fn describe(v: &Verdict) -> String {
         },
         Verdict::Error(EvalError::NoNextAction) => "Error: No next state actions defined to generate successor states from.".to_string(),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a), .. })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed."),
-        Verdict::Error(EvalError::Int { at: OverflowAt::Invariant { name, initial: false }, error }) => format!("Error: Evaluating invariant {name} failed.\n{}", error.message()),
+        Verdict::Error(EvalError::Int { at: OverflowAt::Invariant { name, initial: false, .. }, error }) => format!("Error: Evaluating invariant {name} failed.\n{}", error.message()),
         Verdict::Error(EvalError::Int { error, .. }) => format!("Error: {}", error.message()),
         Verdict::Error(EvalError::NumberTooBig { numeral, .. }) => format!("Error: TLC can't handle a number this big.\n{numeral}"),
         Verdict::Stopped(s) => format!("{}: {}", serde_json::to_value(s.kind).ok().and_then(|k| k.as_str().map(str::to_string)).unwrap_or_default().replace('_', " "), s.message),
@@ -1109,6 +1113,9 @@ pub fn eval_hint(
             _,
         ) => Some(
             "TLC reports an error evaluating this invariant too, such as a failed Assert or a function applied outside its domain".to_string(),
+        ),
+        (EvalError::PrunedInvariant { .. }, _) => Some(
+            "TLC reports an error evaluating this invariant too, then replays the parent state's Next on the pruned successor as it prints the trace".to_string(),
         ),
         (
             EvalError::LivenessAtom {

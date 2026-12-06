@@ -172,6 +172,10 @@ pub enum EvalError {
     /// while it still computes the initial states (TLC's exit 75), as the one-state trace
     /// to it shows
     InitInvariant(String),
+    /// Evaluating the named invariant raised an error on a successor CONSTRAINT or
+    /// ACTION_CONSTRAINT prunes; `cause` records which TLC exception class TLC's BFS
+    /// call-stack replay catches (`Assert` -> exit 14, `Module` -> exit 255, `Eval` -> exit 75)
+    PrunedInvariant { name: String, cause: PrunedCause },
     /// Evaluating the named invariant raised an error on an initial state during simulation,
     /// where TLC exits 255 after generating all initial states
     SimInitInvariant(String),
@@ -353,6 +357,20 @@ impl IntError {
     }
 }
 
+/// Which TLC exception class an invariant evaluation error on a pruned successor in BFS
+/// raises during TLC's call-stack replay, which sets TLC's exit code
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrunedCause {
+    /// Core `Tool`/`Value` error (`FingerprintException` / `TLCRuntimeException`, exit 75)
+    #[default]
+    Eval,
+    /// False `Assert(FALSE, _)` (`EvalException(2132)`, exit 14)
+    Assert,
+    /// Java module override `EvalException` (such as `\div` by zero, integer overflow,
+    /// `Head(<<>>)`, `Tail(<<>>)`, exit 255)
+    Module,
+}
+
 /// Where TLC's integer overflow happened, which decides its exit code
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverflowAt {
@@ -361,8 +379,14 @@ pub enum OverflowAt {
     /// Computing a successor (TLC's exit 255), with the action the counterexample names
     Next { action: Option<String> },
     /// Evaluating the named invariant: on an initial state TLC is still computing the initial
-    /// states (exit 75), and on any other it reports the invariant (exit 76)
-    Invariant { name: String, initial: bool },
+    /// states (exit 75), on a pruned successor in BFS TLC's call-stack replay catches the
+    /// module `EvalException` (exit 255), and on a kept successor it reports the invariant
+    /// (exit 76)
+    Invariant {
+        name: String,
+        initial: bool,
+        pruned: bool,
+    },
 }
 
 /// Which error an evaluation raised, which TLC gives exit codes apart
@@ -400,6 +424,12 @@ pub enum Failure {
     Evaluation {
         name: String,
         initial: bool,
+    },
+    /// Evaluating the named invariant raised an error first on a successor CONSTRAINT or
+    /// ACTION_CONSTRAINT prunes
+    PrunedEvaluation {
+        name: String,
+        cause: PrunedCause,
     },
     /// A value fell outside the state encoding: while evaluating the named invariant, or
     /// while computing a successor
@@ -441,6 +471,10 @@ impl Failure {
                 name,
                 initial: false,
             } => Verdict::Error(EvalError::Invariant(name.clone())),
+            Self::PrunedEvaluation { name, cause } => Verdict::Error(EvalError::PrunedInvariant {
+                name: name.clone(),
+                cause: *cause,
+            }),
             Self::EncodingOverflow(n) => Verdict::Error(EvalError::EncodingOverflow(match n {
                 Some(n) => OverflowSite::Invariant(n.clone()),
                 None => OverflowSite::Next {
@@ -468,7 +502,10 @@ impl Failure {
     pub fn on_a_state(&self) -> bool {
         matches!(
             self,
-            Self::Invariant(_) | Self::Evaluation { .. } | Self::EncodingOverflow(Some(_))
+            Self::Invariant(_)
+                | Self::Evaluation { .. }
+                | Self::PrunedEvaluation { .. }
+                | Self::EncodingOverflow(Some(_))
         )
     }
 
@@ -486,7 +523,7 @@ impl Failure {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Invariant(_) => "invariant",
-            Self::Evaluation { .. } => "evaluation",
+            Self::Evaluation { .. } | Self::PrunedEvaluation { .. } => "evaluation",
             Self::EncodingOverflow(_) => "encoding_overflow",
             Self::Next {
                 raised: Raised::Assert,
@@ -506,7 +543,9 @@ impl Failure {
     /// The invariant it names, if any
     pub fn name(&self) -> Option<&str> {
         match self {
-            Self::Invariant(n) | Self::Evaluation { name: n, .. } => Some(n),
+            Self::Invariant(n)
+            | Self::Evaluation { name: n, .. }
+            | Self::PrunedEvaluation { name: n, .. } => Some(n),
             Self::EncodingOverflow(n) => n.as_deref(),
             Self::Next { action, .. } | Self::Composed { action } | Self::Incomplete { action } => {
                 action.as_deref()
@@ -520,7 +559,7 @@ impl Failure {
     fn rank(&self) -> u8 {
         match self {
             Self::Invariant(_) => 0,
-            Self::Evaluation { .. } => 1,
+            Self::Evaluation { .. } | Self::PrunedEvaluation { .. } => 1,
             Self::EncodingOverflow(_)
             | Self::Next { .. }
             | Self::Composed { .. }
@@ -545,9 +584,14 @@ pub struct Found {
     pub trace_text: Option<String>,
     /// Why the trace search found no trace
     pub trace_error: Option<String>,
-    /// Where the search first met one: the level it expanded and the place in that level of
-    /// the state it expanded
-    pub first: Option<(u64, u64)>,
+    /// Where the search first met one: the level it expanded, the place in that level of
+    /// the state it expanded, and the order Next emitted it among that state's successors,
+    /// kept or pruned
+    pub first: Option<(u64, u64, u64)>,
+    /// When `failure` is `PrunedEvaluation`, the failing pruned successor's TLA+ state and
+    /// 1-based TLC level (`{"tla": ..., "level": ...}`) for `--explain-error` when no trace
+    /// is available
+    pub pruned_state: Option<Value>,
     /// Where this failure sits against the one TLC's `-continue` stops at, when the runner
     /// replayed the search in one worker's order to find that stop
     pub placed: Option<Placed>,
@@ -588,7 +632,8 @@ impl Found {
     }
 
     /// Whether the search met this failure before `other`: by the level it expanded, then by
-    /// the state it expanded in it; a runner that gives no place leaves a level's failures equal
+    /// the state it expanded in it, then by the order Next emitted the successor failing; a
+    /// runner that gives no place leaves a level's failures equal
     fn met_before(&self, other: &Found) -> std::cmp::Ordering {
         let level = self
             .failure
@@ -612,6 +657,11 @@ impl Violations {
     pub fn new(mut found: Vec<Found>) -> Option<Self> {
         found.sort_by_key(|f| f.failure.rank());
         (!found.is_empty()).then_some(Self(found))
+    }
+
+    /// Mutable access to the failures, for post-search classification passes such as `explain`
+    pub fn all_mut(&mut self) -> &mut [Found] {
+        &mut self.0
     }
 
     /// The failure that sets the exit code
@@ -718,10 +768,6 @@ impl Violations {
 
     pub fn all(&self) -> &[Found] {
         &self.0
-    }
-
-    pub fn all_mut(&mut self) -> &mut [Found] {
-        &mut self.0
     }
 }
 
@@ -862,6 +908,11 @@ impl Verdict {
                     ..
                 },
             ) => 14,
+            Self::Error(EvalError::PrunedInvariant { cause, .. }) => match cause {
+                PrunedCause::Eval => 75,
+                PrunedCause::Assert => 14,
+                PrunedCause::Module => 255,
+            },
             // TLC's exit for an error raised while computing an initial state, a successor or
             // its fingerprint
             Self::Error(
@@ -880,7 +931,12 @@ impl Verdict {
             ) => 75,
             Self::Error(EvalError::Int { at, .. }) => match at {
                 OverflowAt::Init | OverflowAt::Invariant { initial: true, .. } => 75,
-                OverflowAt::Invariant { initial: false, .. } => 76,
+                OverflowAt::Invariant { pruned: true, .. } => 255,
+                OverflowAt::Invariant {
+                    initial: false,
+                    pruned: false,
+                    ..
+                } => 76,
                 // TLC raises it as a general error while it computes a successor
                 OverflowAt::Next { .. } => 255,
             },
@@ -1596,7 +1652,8 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         EvalError::Invariant(n)
         | EvalError::InvariantReplayed(n)
         | EvalError::InitInvariant(n)
-        | EvalError::SimInitInvariant(n) => {
+        | EvalError::SimInitInvariant(n)
+        | EvalError::PrunedInvariant { name: n, .. } => {
             field("kind") == Some("invariant evaluation error") && field("name") == Some(n.as_str())
         }
         EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => {
@@ -1680,7 +1737,8 @@ fn continued(
         trace: None,
         trace_text: None,
         trace_error: None,
-        first: Some((0, u64::MAX)),
+        first: Some((0, u64::MAX, 0)),
+        pruned_state: None,
         placed: None,
     });
     let found = found.map(|f| f.into_iter().chain(init).collect::<Vec<_>>());
@@ -1715,6 +1773,12 @@ fn found_of(v: &Value) -> Option<Found> {
     let name = v.get("name").and_then(Value::as_str).map(str::to_string);
     let failure = match (v.get("kind")?.as_str()?, name) {
         ("invariant", Some(n)) => Failure::Invariant(n),
+        ("evaluation", Some(n)) if v.get("raised_on").and_then(Value::as_str) == Some("pruned") => {
+            Failure::PrunedEvaluation {
+                name: n,
+                cause: PrunedCause::Eval,
+            }
+        }
         ("evaluation", Some(n)) => Failure::Evaluation {
             name: n,
             initial: depth == 1,
@@ -1739,9 +1803,11 @@ fn found_of(v: &Value) -> Option<Found> {
         trace: v.get("trace").filter(|t| t.is_array()).cloned(),
         trace_text: text("text").map(|t| t.trim_end().to_string()),
         trace_error: text("trace_error"),
-        first: v
-            .get("first")
-            .and_then(|f| Some((f.get(0)?.as_u64()?, f.get(1)?.as_u64()?))),
+        first: v.get("first").and_then(|f| {
+            let at = |i: usize| f.get(i).and_then(Value::as_u64);
+            Some((at(0)?, at(1)?, at(2)?))
+        }),
+        pruned_state: v.get("pruned_state").filter(|p| p.is_object()).cloned(),
         placed: Placed::of(v),
     })
 }
@@ -1914,6 +1980,8 @@ enum CheckerError {
     EvalError(String),
     /// An invariant's evaluation error an initial state raised
     InitEvalError(String),
+    /// An invariant's evaluation error a successor CONSTRAINT or ACTION_CONSTRAINT prunes raised
+    PrunedEvalError(String),
     /// A liveness atom's evaluation error, outside an initial predicate on an initial state
     LivenessAtom(String),
     /// A PROPERTY predicate's evaluation error an initial state raised inside Init
@@ -1948,9 +2016,12 @@ fn parse_errors(errs: &str) -> Vec<CheckerError> {
         let e = if let Some(n) = part.strip_prefix("invariant violated: ") {
             CheckerError::Violated(n.to_string())
         } else if let Some(n) = part.strip_prefix("error evaluating invariant ") {
-            match n.strip_suffix(tla_gpu_host::generated::INIT_SUFFIX) {
-                Some(n) => CheckerError::InitEvalError(n.to_string()),
-                None => CheckerError::EvalError(n.to_string()),
+            if let Some(n) = n.strip_suffix(tla_gpu_host::generated::INIT_SUFFIX) {
+                CheckerError::InitEvalError(n.to_string())
+            } else if let Some(n) = n.strip_suffix(tla_gpu_host::generated::PRUNED_SUFFIX) {
+                CheckerError::PrunedEvalError(n.to_string())
+            } else {
+                CheckerError::EvalError(n.to_string())
             }
         } else if let Some(n) = part.strip_prefix("error evaluating liveness atom ") {
             match n.strip_suffix(tla_gpu_host::generated::INIT_SUFFIX) {
@@ -2014,6 +2085,14 @@ fn checker_errors(errs: &str) -> Verdict {
     {
         return Verdict::Error(EvalError::InitInvariant(n.clone()));
     }
+    if let Some(CheckerError::PrunedEvalError(n)) =
+        find(|e| matches!(e, CheckerError::PrunedEvalError(_)))
+    {
+        return Verdict::Error(EvalError::PrunedInvariant {
+            name: n.clone(),
+            cause: PrunedCause::Eval,
+        });
+    }
     if let Some(CheckerError::InitAtomError(n)) =
         find(|e| matches!(e, CheckerError::InitAtomError(_)))
     {
@@ -2065,6 +2144,10 @@ pub fn level_failures(stderr: &str) -> Vec<Verdict> {
             CheckerError::Violated(property) => Some(Verdict::Violated { property }),
             CheckerError::EvalError(n) => Some(Verdict::Error(EvalError::Invariant(n))),
             CheckerError::InitEvalError(n) => Some(Verdict::Error(EvalError::InitInvariant(n))),
+            CheckerError::PrunedEvalError(n) => Some(Verdict::Error(EvalError::PrunedInvariant {
+                name: n,
+                cause: PrunedCause::Eval,
+            })),
             CheckerError::LivenessAtom(n) => Some(Verdict::Error(EvalError::LivenessAtom {
                 atom: n,
                 raised: None,
@@ -2119,6 +2202,7 @@ mod tests {
             trace_text: None,
             trace_error: None,
             first,
+            pruned_state: None,
             placed: None,
         };
         let assert = |first| {
@@ -2142,7 +2226,7 @@ mod tests {
             )
         };
 
-        let placed = Violations::new(vec![eval(Some((2, 1))), assert(Some((2, 0)))]).unwrap();
+        let placed = Violations::new(vec![eval(Some((2, 1, 0))), assert(Some((2, 0, 0)))]).unwrap();
         assert_eq!(placed.unordered(), None);
         let stop = placed.tlc_stop().unwrap();
         assert_eq!(stop.failure.kind(), "assert");
@@ -2364,6 +2448,16 @@ mod tests {
         assert!(
             matches!(checker_errors("error evaluating invariant Inv"), Verdict::Error(EvalError::Invariant(ref n)) if n == "Inv")
         );
+        let pruned = checker_errors("error evaluating invariant Inv on a pruned successor");
+        assert!(
+            matches!(
+                pruned,
+                Verdict::Error(EvalError::PrunedInvariant { ref name, cause: PrunedCause::Eval })
+                    if name == "Inv"
+            ),
+            "{pruned:?}"
+        );
+        assert_eq!(pruned.exit_code(), 75);
         assert!(matches!(checker_errors("deadlock"), Verdict::Deadlock));
         // a spilling level that filled its table and met a deadlock names both
         assert!(matches!(

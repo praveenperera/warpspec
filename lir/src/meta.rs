@@ -37,6 +37,11 @@ pub struct ModelMeta {
     /// states before it are checked, as a host must stop too. Absent when false
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub view_init_error: bool,
+    /// Whether `invariants_hold` fails with one code only: one invariant, whose evaluation
+    /// raises no error and gives no value outside the encoding, so the lowest code a level
+    /// reports is the first failure TLC meets. Absent when false
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inv_one_code: bool,
     /// The widest integer the model's code holds, in bits, which decides whether a compiler
     /// without 128-bit integers can take it; 0 from a generator that predates it, whose
     /// lowerings held nothing wider than the platform's compiler
@@ -584,6 +589,7 @@ impl ModelMeta {
             symmetry: m.symmetry,
             view: m.view,
             view_init_error: m.view_init_error,
+            inv_one_code: m.inv_one_code,
             int_bits: module.widest_int(),
             runtime: m.runtime.then_some(Runtime {
                 one_worker: m.one_worker,
@@ -844,6 +850,7 @@ mod tests {
             symmetry: false,
             view: false,
             view_init_error: false,
+            inv_one_code: false,
             int_bits: 64,
         }
     }

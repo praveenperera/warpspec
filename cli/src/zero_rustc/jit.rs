@@ -594,6 +594,7 @@ fn install_ready(ready: Ready) -> Result<()> {
     // atom's checks told apart, which a model compiled here hands the runner beside it
     let extras = model_abi::Extras {
         init_error,
+        inv_one_code: image_meta.inv_one_code,
         live_init: jit._live.as_ref().and_then(LiveModel::init_entry),
         live_atom_fault: jit._live.as_ref().and_then(LiveModel::atom_fault_entry),
     };

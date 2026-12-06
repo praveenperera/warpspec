@@ -8,13 +8,13 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use warpspec_lir::ir::VisitOp;
-use warpspec_lir::meta::{InvFailure, ModelMeta, Stop as KernelStop};
+use warpspec_lir::meta::{InvFailure, ModelMeta, PrunedFail, Stop as KernelStop};
 use warpspec_trace::search::Error as SearchError;
 use warpspec_trace::{
     End, Expand, Failure, InvKind, Layout, Path as TracePath, PrunedEnd, Rendered, Val,
 };
 
-use crate::outcome::{EvalError, OverflowSite, Verdict};
+use crate::outcome::{EvalError, OverflowSite, PrunedCause, Verdict};
 
 /// How a model's states decode for its counterexample trace on the GPU
 pub enum TraceLayout {
@@ -90,6 +90,7 @@ pub fn failure(meta: &ModelMeta, verdict: &Verdict, stop: &KernelStop) -> Option
         | Verdict::Error(
             EvalError::Invariant(_)
             | EvalError::InitInvariant(_)
+            | EvalError::PrunedInvariant { .. }
             | EvalError::SimInitInvariant(_)
             | EvalError::EncodingOverflow(OverflowSite::Invariant(_)),
         ) => invariant(meta, stop.inv),
@@ -98,6 +99,112 @@ pub fn failure(meta: &ModelMeta, verdict: &Verdict, stop: &KernelStop) -> Option
             Some(Failure::Overflow)
         }
         _ => None,
+    }
+}
+
+/// Whether the GPU traces a search's `verdict` even under `--no-trace`, as only its trace
+/// settles it: an overflow computing a successor, whose action, site and fault pick what a
+/// wider layout moves and TLC's exit code, and a failed invariant TLC may meet another
+/// failure before ([`first_failure_unsettled`])
+pub fn settled_by_trace(meta: &ModelMeta, verdict: &Verdict) -> bool {
+    matches!(
+        verdict,
+        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { .. }))
+    ) || first_failure_unsettled(meta, verdict)
+}
+
+/// Whether the failed invariant `verdict` may not be the first failure TLC meets: the kernels
+/// report a level's lowest invariant code, while TLC stops at the first state in its order
+/// that fails any invariant, kept or pruned, which also decides TLC's exit code for an
+/// evaluation error. The lowest is that first one where the model fails with one code only
+/// and checks no pruned state
+pub fn first_failure_unsettled(meta: &ModelMeta, verdict: &Verdict) -> bool {
+    invariant_failure(verdict) && (!meta.inv_one_code || meta.pruned.codes().is_some())
+}
+
+/// Whether `verdict` is a failed invariant, which a trace settles in TLC's order
+pub fn invariant_failure(verdict: &Verdict) -> bool {
+    matches!(
+        verdict,
+        Verdict::Violated { .. }
+            | Verdict::Error(
+                EvalError::Invariant(_)
+                    | EvalError::InitInvariant(_)
+                    | EvalError::PrunedInvariant { .. }
+                    | EvalError::EncodingOverflow(OverflowSite::Invariant(_))
+            )
+    )
+}
+
+/// The note for a failed invariant whose GPU trace search, which `why` says stopped, could not
+/// settle which failure TLC meets first, so the CPU runner's search in TLC's order does
+pub fn settled_on_cpu(why: &str) -> String {
+    format!(
+        "the GPU trace search could not settle which failed invariant TLC meets first ({why}); the CPU runner settles it"
+    )
+}
+
+/// A counterexample the GPU's trace search found: rendered, where its path ends, and the
+/// failure it ends in, which for an invariant is the first TLC meets
+pub struct Traced {
+    pub rendered: Rendered,
+    pub end: End,
+    pub failure: Failure,
+    /// Whether the path ends at an initial state, kept or pruned
+    pub initial: bool,
+}
+
+impl Traced {
+    /// `verdict` settled by this trace: an overflow in Next named (`name_overflow`), a failed
+    /// invariant replaced by the one TLC meets first where the trace found another, and an
+    /// invariant's evaluation error that a successor CONSTRAINT or ACTION_CONSTRAINT prunes
+    /// raised told apart, as TLC then fails to fingerprint that successor printing the trace
+    pub fn settle(&self, verdict: &mut Verdict) {
+        name_overflow(verdict, &self.rendered);
+        if let Failure::Invariant { kind, name, .. } = &self.failure
+            && invariant_failure(verdict)
+            && !names(verdict, *kind, name)
+        {
+            let name = name.clone();
+            *verdict = match kind {
+                InvKind::Violated => Verdict::Violated { property: name },
+                InvKind::Overflow => {
+                    Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(name)))
+                }
+                InvKind::EvalError if self.initial => {
+                    Verdict::Error(EvalError::InitInvariant(name))
+                }
+                InvKind::EvalError => Verdict::Error(EvalError::Invariant(name)),
+            };
+        }
+        if let (Verdict::Error(EvalError::Invariant(n)), End::Pruned(PrunedEnd::Successor { .. })) =
+            (&*verdict, &self.end)
+        {
+            *verdict = Verdict::Error(EvalError::PrunedInvariant {
+                name: n.clone(),
+                cause: PrunedCause::Eval,
+            });
+        }
+    }
+}
+
+/// Whether the failed invariant `verdict` is invariant `name` failing as `kind` says
+fn names(verdict: &Verdict, kind: InvKind, name: &str) -> bool {
+    match (verdict, kind) {
+        (Verdict::Violated { property }, InvKind::Violated) => property == name,
+        (
+            Verdict::Error(
+                EvalError::Invariant(n)
+                | EvalError::InitInvariant(n)
+                | EvalError::PrunedInvariant { name: n, .. },
+            ),
+            InvKind::EvalError,
+        ) => n == name,
+        (
+            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(n))),
+            InvKind::Overflow,
+        ) => n == name,
+        _ => false,
     }
 }
 
@@ -145,8 +252,6 @@ fn no_trace<E: std::fmt::Display>(e: SearchError<E>, run: &str, view: bool) -> N
         SearchError::Unreached(_) | SearchError::Broken(_) => {
             NoTrace::Gpu(format!("{e}, a bug in the {run}"))
         }
-        // the CPU runner, which replays the level in order, settles it
-        SearchError::Unordered(_) => NoTrace::Gpu(e.to_string()),
         SearchError::Expand(e) => kernels(e),
     }
 }
@@ -180,14 +285,48 @@ pub fn ready(layout: &TraceLayout) -> Result<&Layout, NoTrace> {
 /// pruned state it ends in is decoded with the generated Rust model at `rs`
 pub fn search<X: Expand>(
     x: &mut X,
+    meta: &ModelMeta,
     layout: &Layout,
     failure: &Failure,
     (limit, view): (u64, bool),
     rs: &Path,
-) -> Result<Rendered, NoTrace> {
-    let path = warpspec_trace::reconstruct(x, failure.target(), limit)
-        .map_err(|e| no_trace(e, "GPU trace", view))?;
-    finish(layout, &path, failure, rs)
+) -> Result<Traced, NoTrace> {
+    let (path, failure) = match failure {
+        // the kernels report the level's lowest invariant code, while TLC stops at the first
+        // state in its order that fails any invariant
+        Failure::Invariant { .. } => {
+            let is_invariant = |c: u32| {
+                meta.pruned
+                    .codes()
+                    .is_none_or(|p| matches!(p.parse(c), PrunedFail::Invariant(_)))
+            };
+            let first = warpspec_trace::reconstruct_first_invariant(x, &is_invariant, limit)
+                .map_err(|e| no_trace(e, "GPU trace", view))?;
+            let found = invariant(meta, first.code).ok_or_else(|| {
+                NoTrace::Gpu(format!(
+                    "no invariant has code {:#x}, a bug in the GPU trace",
+                    first.code
+                ))
+            })?;
+            (first.path, found)
+        }
+        _ => (
+            warpspec_trace::reconstruct(x, failure.target(), limit)
+                .map_err(|e| no_trace(e, "GPU trace", view))?,
+            failure.clone(),
+        ),
+    };
+    let initial = match &path.end {
+        End::Pruned(PrunedEnd::Init(_)) => true,
+        End::Last => path.states.len() == 1,
+        End::Pruned(PrunedEnd::Successor { .. }) | End::Overflow(..) => false,
+    };
+    Ok(Traced {
+        rendered: finish(layout, &path, &failure, rs)?,
+        end: path.end,
+        failure,
+        initial,
+    })
 }
 
 /// The counterexample of a random walk through `states` that failed as `failure` says, each
@@ -443,6 +582,33 @@ mod tests {
             cpu_fault(&dir.join("trace_overflow.rs"), &[2]),
             Some(warpspec_trace::FAULT_EVAL)
         );
+    }
+
+    /// The kernels' lowest failed invariant code is TLC's first failure only where the model
+    /// fails one way and checks no pruned state, so only there the GPU skips the settling
+    /// trace; an overflow in Next always needs its trace
+    #[test]
+    fn only_a_one_code_model_skips_the_settling_trace() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../model/gen");
+        let text = std::fs::read_to_string(dir.join("trace_familycut.rs")).expect("read the model");
+        let m = warpspec_lir::lower(&text).expect("lowers");
+        let mut meta = ModelMeta::new("familycut", &m, None);
+        let violated = Verdict::Violated {
+            property: "Inv".into(),
+        };
+        let deadlock = Verdict::Deadlock;
+        meta.inv_one_code = true;
+        meta.pruned = warpspec_lir::meta::Pruned::None;
+        assert!(!settled_by_trace(&meta, &violated));
+        assert!(!settled_by_trace(&meta, &deadlock));
+        meta.pruned = warpspec_lir::meta::Pruned::Skipped;
+        assert!(!settled_by_trace(&meta, &violated));
+        meta.pruned = warpspec_lir::meta::Pruned::Checked(Default::default());
+        assert!(settled_by_trace(&meta, &violated));
+        meta.pruned = warpspec_lir::meta::Pruned::None;
+        meta.inv_one_code = false;
+        assert!(settled_by_trace(&meta, &violated));
+        assert!(!settled_by_trace(&meta, &deadlock));
     }
 
     #[test]

@@ -267,7 +267,7 @@ fn after_check(
     trace: bool,
     verdict: &Verdict,
 ) -> Result<Option<AfterCheck>, Stop> {
-    let needed = (opts.generator.ints == Ints::Tlc && crate::explain::applies(verdict))
+    let needed = crate::explain::applies(verdict, opts.generator.ints == Ints::Tlc)
         || (trace && crate::alias::configured(&inputs.cfg).is_some())
         || !crate::postcondition::configured(&inputs.cfg).is_empty();
     if !needed {

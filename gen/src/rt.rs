@@ -101,18 +101,16 @@ impl Effects {
         self.get().start.push(x);
     }
 
-    /// Drops the effects the model runs, keeping those evaluated while generating
-    pub fn clear_run(&mut self) {
+    /// Keeps only the first `len` runtime effects (those staged before an earlier check)
+    pub fn truncate_run(&mut self, len: usize) {
         if let Some(e) = &mut self.0 {
-            e.run.clear();
+            e.run.truncate(len);
         }
     }
 
-    /// Keeps only the first `n` effects the model runs
-    pub fn truncate_run(&mut self, n: usize) {
-        if let Some(e) = &mut self.0 {
-            e.run.truncate(n);
-        }
+    /// Drops the effects the model runs, keeping those evaluated while generating
+    pub fn clear_run(&mut self) {
+        self.truncate_run(0);
     }
 
     /// Appends the effects `other` staged that these do not hold yet, in `other`'s order, as
