@@ -95,10 +95,6 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    env:
-      # keep the shared CLI test cache outside target/ so Swatinem/rust-cache never strips its
-      # markers and bundled modules into empty directories
-      WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -131,6 +127,11 @@ jobs:
           ln -s tlapm-src/library tools/tlapm-lib
 
       - name: Workspace tests
+        env:
+          # keep the shared CLI test cache outside target/ so Swatinem/rust-cache never strips
+          # its markers and bundled modules into empty directories (the runner context is not
+          # available in job-level env)
+          WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
           cargo test --locked --workspace
@@ -174,8 +175,6 @@ jobs:
   macos:
     runs-on: macos-15
     timeout-minutes: 45
-    env:
-      WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -220,6 +219,7 @@ jobs:
           # without a usable GPU, the Metal crate's unit tests and the CLI suites' tests that
           # need a Metal device, each named for it, are skipped; the rest need no device
           SKIP: ${{ steps.metal.outputs.supported != 'true' && '--skip metal' || '' }}
+          WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
           cargo test --locked -p tla-gpu-gen
@@ -232,6 +232,8 @@ jobs:
 
       - name: Metal tests
         if: steps.metal.outputs.supported == 'true'
+        env:
+          WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
         run: |
           cargo test --locked -p warpspec-metal --test golden --test sim -- --test-threads 2
           cargo test --locked -p warpspec-metal --test lowered every_model_lowers_and_compiles
@@ -240,8 +242,6 @@ jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 45
-    env:
-      WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
     defaults:
       run:
         shell: bash
@@ -260,6 +260,8 @@ jobs:
           shared-key: windows
 
       - name: Generator, unit and CLI tests
+        env:
+          WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
           cargo test --locked -p tla-gpu-gen
