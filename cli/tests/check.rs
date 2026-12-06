@@ -12858,13 +12858,20 @@ fn review_fixtures_exit_as_tlc_does() {
 
 /// TLC searches a set the spec writes in the order it was written, and comparing `Any` with
 /// a value other than a model value stops it: `"a" \in {Any, "a"}` fails the ASSUME (exit
-/// 10) where `"a" \in {"a", Any}` holds (exit 0). The generator does not keep that order, so
-/// it refuses both rather than give either verdict
+/// 10) where `"a" \in {"a", Any}` holds (exit 0), as TLC 2026.11.28 answers. The generator
+/// keeps that order, so it gives each verdict
 #[test]
-fn any_before_a_match_is_refused() {
+fn any_before_a_match_stops_the_assume_as_tlc_does() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     std::fs::write(dir.path().join("Rj.cfg"), "INIT Init\nNEXT Next\n").expect("write Rj.cfg");
-    for set in [r#"{Any, "a"}"#, r#"{"a", Any}"#] {
+    for (set, want, says) in [
+        (
+            r#"{Any, "a"}"#,
+            10,
+            r#"Attempted to compare ANY with the value "a""#,
+        ),
+        (r#"{"a", Any}"#, 0, "No error has been found"),
+    ] {
         std::fs::write(
             dir.path().join("Rj.tla"),
             format!(
@@ -12876,12 +12883,8 @@ fn any_before_a_match_is_refused() {
             .current_dir(dir.path())
             .output()
             .expect("run warpspec");
-        assert_eq!(out.status.code(), Some(1), "{set}: {}", stdout(&out));
-        assert!(
-            stdout(&out).contains("depends on the order"),
-            "{set}: {}",
-            stdout(&out)
-        );
+        assert_eq!(out.status.code(), Some(want), "{set}: {}", stdout(&out));
+        assert!(stdout(&out).contains(says), "{set}: {}", stdout(&out));
     }
 }
 
