@@ -200,9 +200,79 @@ pub enum SetX {
 enum UnionSide<'a> {
     Val(V),
     Written(Vec<CV>),
-    Syntax(&'a Ast),
+    Syntax(&'a Ast, Env<'a>),
     Cup(Box<UnionSide<'a>>, Box<UnionSide<'a>>, bool),
+    /// A union with an operand TLC lists in one arm of a conditional and holds unlisted in
+    /// the other: the union each arm makes, under the conditional's runtime value
+    Arms(V, Box<UnionSide<'a>>, Box<UnionSide<'a>>),
 }
+
+/// How TLC holds the value of a set expression, which decides whether `\cup` merges its
+/// operands or keeps them in a lazy `SetCupValue`, and whether a filter over it is built
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SetHold {
+    /// A set TLC lists, such as an enumeration, an interval, a set map or a merged union
+    Listed,
+    /// A set TLC keeps unlisted and asks about each member, such as `SUBSET`, a set of
+    /// functions, records or tuples, `Seq`, `Nat`, or a union or intersection of such sets
+    Lazy,
+    /// Listed in some arms of a conditional and unlisted in others, so only the arm taken
+    /// at run time decides
+    Arms,
+}
+
+impl SetHold {
+    /// The hold of a conditional whose arms hold `self` and `o`
+    fn either(self, o: SetHold) -> SetHold {
+        if self == o { self } else { SetHold::Arms }
+    }
+
+    /// `a \cup b`: TLC merges two listed sets and keeps any other two in a lazy union
+    fn cup(self, o: SetHold) -> SetHold {
+        match (self, o) {
+            (SetHold::Listed, SetHold::Listed) => SetHold::Listed,
+            (SetHold::Lazy, _) | (_, SetHold::Lazy) => SetHold::Lazy,
+            _ => SetHold::Arms,
+        }
+    }
+
+    /// `a \cap b`: TLC lists the members of a listed operand that the other one holds
+    fn cap(self, o: SetHold) -> SetHold {
+        match (self, o) {
+            (SetHold::Listed, _) | (_, SetHold::Listed) => SetHold::Listed,
+            (SetHold::Lazy, SetHold::Lazy) => SetHold::Lazy,
+            _ => SetHold::Arms,
+        }
+    }
+
+    /// How TLC tests membership in `a \cup b` with `a` held as `self` and `b` as `o`
+    fn cup_test(self, o: SetHold) -> CupTest {
+        match (self, o) {
+            (SetHold::Listed, SetHold::Listed) => CupTest::Merged,
+            (SetHold::Lazy, SetHold::Listed) => CupTest::RightFirst,
+            (_, SetHold::Lazy) => CupTest::LeftFirst,
+            _ => CupTest::ByArm,
+        }
+    }
+}
+
+/// How TLC tests membership in a union, from how it holds each operand
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CupTest {
+    /// Both operands are listed, and TLC merges them into one listed set
+    Merged,
+    /// The left operand first, then the right one where the left one misses
+    LeftFirst,
+    /// A listed right operand before a lazy left one
+    RightFirst,
+    /// Which of these applies depends on the arm of a conditional taken at run time
+    ByArm,
+}
+
+/// Why a membership test in a union whose order depends on the arm of a conditional the
+/// generator cannot split on, such as a CASE, is refused
+const CUP_BY_ARM: &str = "membership in a union of a set TLC lists in some arms of a conditional \
+    and holds unlisted in others, where the arm taken decides the order TLC tests the operands in";
 
 /// The most elements ranging over a described runtime set may enumerate
 const MAX_RANGE: usize = 1 << 16;
@@ -5681,15 +5751,27 @@ impl<'a> Gen<'a> {
         }
         let (a, b) = (unpack_empty_fn_set(a), unpack_empty_fn_set(b));
         let (kept, other) = if keep_b { (&b, &a) } else { (&a, &b) };
-        if let V::Elems(xs) = kept
+        // a member an earlier `\cap` or `\` kept under a condition keeps its form through
+        // this one too, tested only where that condition holds
+        let members = match kept {
+            V::Elems(xs) => Some(
+                xs.iter()
+                    .map(|x| (x.clone(), V::C(CV::Bool(true))))
+                    .collect::<Vec<_>>(),
+            ),
+            V::X(sx) if let SetX::Guarded(ms) = &**sx => Some(ms.clone()),
+            _ => None,
+        };
+        if let Some(members) = members
             && self.empty_member_repr(kept).is_some()
         {
-            let mut ms = Vec::with_capacity(xs.len());
-            for x in xs {
-                let m = self.mem(cx, x, other)?;
-                let g = if op == "\\cap" { m } else { self.not(cx, m)? };
+            let mut ms = Vec::with_capacity(members.len());
+            for (x, held) in members {
+                let m = self.test_reached(cx, &held, |cx| self.mem(cx, &x, other))?;
+                let m = if op == "\\cap" { m } else { self.not(cx, m)? };
+                let g = self.and(cx, held, m)?;
                 if !matches!(g, V::C(CV::Bool(false))) {
-                    ms.push((x.clone(), g));
+                    ms.push((x, g));
                 }
             }
             return Ok(V::X(Box::new(SetX::Guarded(ms))));
@@ -11804,12 +11886,18 @@ impl<'a> Gen<'a> {
                 .into_iter()
                 .map(|x| (x, V::C(CV::Bool(true))))
                 .collect()),
-            V::Set(u, _) => {
+            V::Set(u, ws) => {
+                // each member of the set's own universe is held by its bit, which `mem` would
+                // find by looking the member up in the universe again
                 let mut out = Vec::new();
-                for x in u.list.clone() {
-                    let g = self.mem(cx, &V::C(x.clone()), s)?;
+                for (i, x) in u.list.iter().enumerate() {
+                    let (code, m) = &ws[i / 64];
+                    if m >> (i % 64) & 1 == 0 {
+                        continue;
+                    }
+                    let g = self.bit(cx, code, (i % 64) as u32);
                     if !matches!(g, V::C(CV::Bool(false))) {
-                        out.push((x, g));
+                        out.push((x.clone(), g));
                     }
                 }
                 Ok(out)
@@ -15261,45 +15349,132 @@ impl<'a> Gen<'a> {
         Ok(oks)
     }
 
-    /// `a \in s` read through the syntax of `s` where its value would be a runtime set that
-    /// cannot be built: `SUBSET y` of a runtime `y` is a subset test, and a filter
-    /// `{v \in T : P}`, written out or named by a definition without parameters, is
-    /// `a \in T /\ P(a)`, which is how TLC tests membership in it, P unevaluated when `a`
-    /// is not in T. None when `s` is none of these, or when its value can be built, so a set
-    /// that stages as a value keeps that lowering
-    /// `a \in (s1 \cup s2)` where at least one side is a lazy TLC set (such as `SUBSET`,
+    /// `a \in (s1 \cup s2)`, with the union written in place or named by a definition, a
+    /// LET or an operator call, where at least one side is a lazy TLC set (such as `SUBSET`,
     /// `[D -> R]`, `[a: S]`, `\X`, `Seq`, `Nat`, or a union holding one): TLC builds a lazy
     /// `SetCupValue` instead of merging elements, testing a listed/interval operand before a
     /// lazy one and otherwise left-to-right, stopping at the first match or error. Returns
-    /// `None` when both sides are listed/interval sets (which `set_cup` merges eagerly)
-    fn mem_union(
-        &self,
-        cx: &mut Cx,
-        env: &Env<'a>,
-        a: &'a Ast,
-        s1: &'a Ast,
-        s2: &'a Ast,
-    ) -> R<Option<V>> {
-        if self.listed_by_tlc(env, s1) && self.listed_by_tlc(env, s2) {
+    /// `None` when both sides are listed/interval sets (which `set_cup` merges eagerly) or `s`
+    /// is no union
+    fn mem_union(&self, cx: &mut Cx, env: &Env<'a>, a: &'a Ast, s: &'a Ast) -> R<Option<V>> {
+        let Some((s1, s2, senv)) = self.union_parts(env, s) else {
+            return Ok(None);
+        };
+        let test = self.set_hold(&senv, s1).cup_test(self.set_hold(&senv, s2));
+        if test == CupTest::Merged {
             return Ok(None);
         }
         // TLC evaluates `a`, then `s1`, then `s2` before testing membership
         let x = self.ev(cx, env, a)?;
-        let left = self.eval_union_side(cx, env, s1)?;
-        let right = self.eval_union_side(cx, env, s2)?;
-        let swap = !self.listed_by_tlc(env, s1) && self.listed_by_tlc(env, s2);
-        let side = UnionSide::Cup(Box::new(left), Box::new(right), swap);
-        self.mem_union_side(cx, env, &x, &side).map(Some)
+        let side = self.eval_cup_side(cx, (s1, &senv), (s2, &senv))?;
+        self.mem_union_side(cx, &x, &side).map(Some)
+    }
+
+    /// The operands of the union `s` is, written in place or named by definitions, LETs and
+    /// operator calls, with their scope; None when `s` is no union
+    fn union_parts(&self, env: &Env<'a>, s: &'a Ast) -> Option<(&'a Ast, &'a Ast, Env<'a>)> {
+        const MAX_DEPTH: u32 = 32;
+        let (mut s, mut env) = (s, env.clone());
+        for _ in 0..MAX_DEPTH {
+            if let Ast::Bin("\\cup", l, r) = s {
+                return Some((l, r, env));
+            }
+            (s, env) = self.set_body(&env, s)?;
+        }
+        None
+    }
+
+    /// The conditional `s` is, written in place or named by definitions, LETs and operator
+    /// calls, as its condition, arms and their scope; None when `s` is no IF
+    fn if_parts(&self, env: &Env<'a>, s: &'a Ast) -> Option<(&'a Ast, &'a Ast, &'a Ast, Env<'a>)> {
+        const MAX_DEPTH: u32 = 32;
+        let (mut s, mut env) = (s, env.clone());
+        for _ in 0..MAX_DEPTH {
+            if let Ast::If(c, t, f) = s {
+                return Some((c, t, f, env));
+            }
+            (s, env) = self.set_body(&env, s)?;
+        }
+        None
+    }
+
+    /// The lazy union `l \cup r`, its operands evaluated in source order, as TLC tests
+    /// membership in it: merged where both are listed, a listed operand before a lazy one,
+    /// and split on the conditional whose arm decides which of these applies
+    fn eval_cup_side(
+        &self,
+        cx: &mut Cx,
+        l: (&'a Ast, &Env<'a>),
+        r: (&'a Ast, &Env<'a>),
+    ) -> R<UnionSide<'a>> {
+        let (hl, hr) = (self.set_hold(l.1, l.0), self.set_hold(r.1, r.0));
+        let swap = match hl.cup_test(hr) {
+            CupTest::Merged => {
+                let a = self.ev(cx, l.1, l.0)?;
+                let b = self.ev(cx, r.1, r.0)?;
+                return Ok(UnionSide::Val(self.set_cup(cx, a, b, true)?));
+            }
+            CupTest::LeftFirst => false,
+            CupTest::RightFirst => true,
+            CupTest::ByArm => {
+                let split_left = hl == SetHold::Arms;
+                let (s, senv) = if split_left { l } else { r };
+                let Some((c, t, f, ienv)) = self.if_parts(senv, s) else {
+                    return Err(CUP_BY_ARM.into());
+                };
+                let cv = self.ev(cx, &ienv, c)?;
+                let side = |cx: &mut Cx, arm: &'a Ast| {
+                    if split_left {
+                        self.eval_cup_side(cx, (arm, &ienv), r)
+                    } else {
+                        self.eval_cup_side(cx, l, (arm, &ienv))
+                    }
+                };
+                return match cv {
+                    V::C(CV::Bool(true)) => side(cx, t),
+                    V::C(CV::Bool(false)) => side(cx, f),
+                    _ => {
+                        let ts = self.arm_side(cx, &cv, true, |cx| side(cx, t))?;
+                        let fs = self.arm_side(cx, &cv, false, |cx| side(cx, f))?;
+                        Ok(UnionSide::Arms(cv, Box::new(ts), Box::new(fs)))
+                    }
+                };
+            }
+        };
+        let el = self.eval_union_side(cx, l.1, l.0)?;
+        let er = self.eval_union_side(cx, r.1, r.0)?;
+        Ok(UnionSide::Cup(Box::new(el), Box::new(er), swap))
+    }
+
+    /// The union side `f` makes in the arm of runtime condition `c` that `taken` names: an
+    /// arm whose evaluation fails is TLC's error wherever it is taken, and holds nothing
+    fn arm_side(
+        &self,
+        cx: &mut Cx,
+        c: &V,
+        taken: bool,
+        f: impl FnOnce(&mut Cx) -> R<UnionSide<'a>>,
+    ) -> R<UnionSide<'a>> {
+        let cs = bv(c)?;
+        match Self::under(cx, &cs, taken, f) {
+            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                let ok = if taken {
+                    self.not(cx, c.clone())?
+                } else {
+                    c.clone()
+                };
+                self.check(cx, bv(&ok)?, Kind::Error);
+                Ok(UnionSide::Val(V::C(CV::Set(vec![]))))
+            }
+            r => r,
+        }
     }
 
     fn eval_union_side(&self, cx: &mut Cx, env: &Env<'a>, s: &'a Ast) -> R<UnionSide<'a>> {
-        if let Ast::Bin("\\cup", l, r) = s
-            && (!self.listed_by_tlc(env, l) || !self.listed_by_tlc(env, r))
+        if let Some((l, r, senv)) = self.union_parts(env, s)
+            && self.set_hold(&senv, l).cup_test(self.set_hold(&senv, r)) != CupTest::Merged
         {
-            let el = self.eval_union_side(cx, env, l)?;
-            let er = self.eval_union_side(cx, env, r)?;
-            let swap = !self.listed_by_tlc(env, l) && self.listed_by_tlc(env, r);
-            return Ok(UnionSide::Cup(Box::new(el), Box::new(er), swap));
+            return self.eval_cup_side(cx, (l, &senv), (r, &senv));
         }
         if let Ast::SetEnum(items) = s {
             let mut vs = Vec::with_capacity(items.len());
@@ -15324,17 +15499,17 @@ impl<'a> Gen<'a> {
             let mut probe = cx.clone();
             if self.ev(&mut probe, env, s).is_err() {
                 self.ev_set_parts(cx, env, s)?;
-                return Ok(UnionSide::Syntax(s));
+                return Ok(UnionSide::Syntax(s, env.clone()));
             }
         }
         Ok(UnionSide::Val(self.ev(cx, env, s)?))
     }
 
-    fn mem_union_side(&self, cx: &mut Cx, env: &Env<'a>, x: &V, side: &UnionSide<'a>) -> R<V> {
+    fn mem_union_side(&self, cx: &mut Cx, x: &V, side: &UnionSide<'a>) -> R<V> {
         match side {
             UnionSide::Val(v) => self.mem(cx, x, v),
             UnionSide::Written(ys) => self.mem_in_order(cx, x, ys),
-            UnionSide::Syntax(s) => match self.mem_through(cx, env, x, s)? {
+            UnionSide::Syntax(s, env) => match self.mem_through(cx, env, x, s)? {
                 Some(r) => Ok(r),
                 None => {
                     let v = self.ev(cx, env, s)?;
@@ -15343,14 +15518,19 @@ impl<'a> Gen<'a> {
             },
             UnionSide::Cup(l, r, swap) => {
                 let (first, second) = if *swap { (r, l) } else { (l, r) };
-                let m1 = self.mem_union_side(cx, env, x, first)?;
+                let m1 = self.mem_union_side(cx, x, first)?;
                 if matches!(m1, V::C(CV::Bool(true))) {
                     return Ok(m1);
                 }
                 let miss = self.not(cx, m1.clone())?;
-                let m2 =
-                    self.test_reached(cx, &miss, |cx| self.mem_union_side(cx, env, x, second))?;
+                let m2 = self.test_reached(cx, &miss, |cx| self.mem_union_side(cx, x, second))?;
                 self.or(cx, m1, m2)
+            }
+            UnionSide::Arms(c, t, f) => {
+                let mt = self.test_reached(cx, c, |cx| self.mem_union_side(cx, x, t))?;
+                let nc = self.not(cx, c.clone())?;
+                let mf = self.test_reached(cx, &nc, |cx| self.mem_union_side(cx, x, f))?;
+                self.select(cx, c, mt, mf)
             }
         }
     }
@@ -15533,6 +15713,12 @@ impl<'a> Gen<'a> {
         Ok((self.domain_vals_of(cx, &s, search)?, written))
     }
 
+    /// `a \in s` read through the syntax of `s` where its value would be a runtime set that
+    /// cannot be built: `SUBSET y` of a runtime `y` is a subset test, and a filter
+    /// `{v \in T : P}`, written out or named by a definition without parameters, is
+    /// `a \in T /\ P(a)`, which is how TLC tests membership in it, P unevaluated when `a`
+    /// is not in T. None when `s` is none of these, or when its value can be built, so a set
+    /// that stages as a value keeps that lowering
     fn mem_syntax(&self, cx: &mut Cx, env: &Env<'a>, a: &'a Ast, s: &'a Ast) -> R<Option<V>> {
         if !self.set_syntax(env, s) {
             return Ok(None);
@@ -15606,54 +15792,80 @@ impl<'a> Gen<'a> {
     /// Whether TLC builds a filter over `t` when it evaluates it: when `t` is a set it lists,
     /// such as an enumeration, an interval or what `\cup` or a set map gives. Over `SUBSET`, a
     /// set of functions, records or tuples, `Seq` or `Nat`, TLC keeps the predicate and tests
-    /// it on the elements a membership asks about
+    /// it on the elements a membership asks about. A conditional with arms of both kinds
+    /// counts as listed here; a membership test in a union refuses it instead
     fn listed_by_tlc(&self, env: &Env<'a>, t: &'a Ast) -> bool {
-        self.listed_by_tlc_at(env, t, 0)
+        self.set_hold(env, t) != SetHold::Lazy
     }
 
-    /// `listed_by_tlc` through at most a bounded depth of names and operator calls, which it
-    /// follows to the set they stand for, so `Pass(SUBSET S)` with `Pass(s) == s` is the lazy
-    /// `SUBSET S`
-    fn listed_by_tlc_at(&self, env: &Env<'a>, t: &'a Ast, depth: u32) -> bool {
+    /// How TLC holds the value of set expression `t`, through at most a bounded depth of
+    /// names, LETs, conditionals and operator calls, which it follows to the set they stand
+    /// for, so `Pass(SUBSET S)` with `Pass(s) == s` is the lazy `SUBSET S`
+    fn set_hold(&self, env: &Env<'a>, t: &'a Ast) -> SetHold {
+        self.set_hold_at(env, t, 0)
+    }
+
+    fn set_hold_at(&self, env: &Env<'a>, t: &'a Ast, depth: u32) -> SetHold {
         const MAX_DEPTH: u32 = 32;
         if depth > MAX_DEPTH {
-            return true;
+            return SetHold::Listed;
         }
+        let d = depth + 1;
         match t {
             Ast::Prefix("SUBSET", _)
             | Ast::FuncSet(..)
             | Ast::RecordSet(_)
             | Ast::Product(_)
-            | Ast::Bin("\\X", ..) => false,
-            Ast::Apply(n, _) if n.strip_prefix(STANDARD).unwrap_or(n) == "Seq" => false,
+            | Ast::Bin("\\X", ..) => SetHold::Lazy,
+            Ast::Apply(n, _) if n.strip_prefix(STANDARD).unwrap_or(n) == "Seq" => SetHold::Lazy,
             Ast::Ident(n)
                 if matches!(
                     n.strip_prefix(STANDARD).unwrap_or(n),
                     "Nat" | "Int" | "Real" | "STRING"
                 ) =>
             {
-                false
+                SetHold::Lazy
             }
-            Ast::SetFilter(b, _) => self.listed_by_tlc_at(env, &b.set, depth + 1),
-            Ast::Bin("\\cup", a, b) => {
-                self.listed_by_tlc_at(env, a, depth + 1) && self.listed_by_tlc_at(env, b, depth + 1)
-            }
-            Ast::Ident(n) => match self.nullary_body(env, n) {
-                Some((body, e)) => self.listed_by_tlc_at(&e, body, depth + 1),
-                None => true,
+            Ast::SetFilter(b, _) => self.set_hold_at(env, &b.set, d),
+            Ast::Bin("\\cup", a, b) => self.set_hold_at(env, a, d).cup(self.set_hold_at(env, b, d)),
+            Ast::Bin("\\cap", a, b) => self.set_hold_at(env, a, d).cap(self.set_hold_at(env, b, d)),
+            // TLC lists what a listed set keeps of its members, and keeps any other unlisted
+            Ast::Bin("\\", a, _) => self.set_hold_at(env, a, d),
+            Ast::If(c, a, b) => match &**c {
+                Ast::Bool(true) => self.set_hold_at(env, a, d),
+                Ast::Bool(false) => self.set_hold_at(env, b, d),
+                _ => self
+                    .set_hold_at(env, a, d)
+                    .either(self.set_hold_at(env, b, d)),
             },
+            Ast::Case(arms, other) => arms
+                .iter()
+                .map(|(_, x)| x)
+                .chain(other.as_deref())
+                .map(|x| self.set_hold_at(env, x, d))
+                .reduce(SetHold::either)
+                .unwrap_or(SetHold::Listed),
+            _ => match self.set_body(env, t) {
+                Some((body, e)) => self.set_hold_at(&e, body, d),
+                None => SetHold::Listed,
+            },
+        }
+    }
+
+    /// The expression set expression `t` stands for and its scope, one step through a name
+    /// of no arguments, a call of an operator that does not recurse, or a LET; None for any
+    /// other expression
+    fn set_body(&self, env: &Env<'a>, t: &'a Ast) -> Option<(&'a Ast, Env<'a>)> {
+        match t {
+            Ast::Ident(n) => self.nullary_body(env, n),
             Ast::Apply(n, args) => {
-                if let Some(Bind::Op(_, _, body, _)) = self.op_named(env, n)
-                    && self.is_recursive(n, body)
-                {
-                    return true;
+                if self.is_recursive_name(env, n) {
+                    return None;
                 }
-                match self.user_call(env, n, args) {
-                    Ok(Some((body, e))) => self.listed_by_tlc_at(&e, body, depth + 1),
-                    _ => true,
-                }
+                self.user_call(env, n, args).ok().flatten()
             }
-            _ => true,
+            Ast::Let(defs, body) => Some((&**body, self.bind_let(env, defs))),
+            _ => None,
         }
     }
 
@@ -15984,8 +16196,7 @@ impl<'a> Gen<'a> {
             return Ok(self.ti(cx, format!("({xs}) {sym} ({ys})"), hi));
         }
         if matches!(op, "\\in" | "\\notin")
-            && let Ast::Bin("\\cup", s1, s2) = b
-            && let Some(r) = self.mem_union(cx, env, a, s1, s2)?
+            && let Some(r) = self.mem_union(cx, env, a, b)?
         {
             return if op == "\\in" { Ok(r) } else { self.not(cx, r) };
         }

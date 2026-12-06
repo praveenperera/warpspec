@@ -453,6 +453,88 @@ fn a_union_through_an_operator_or_name_stays_lazy() {
     }
 }
 
+/// A union keeps a lazy operand lazy where the operand is a conditional whose arms are
+/// lazy, a LET or an operator call, and where the union itself is named or returned by an
+/// operator, so `TRUE` is found in `{TRUE}` without comparing it with a powerset's members.
+/// A conditional with a lazy arm and a listed one is lazy only where the lazy arm is taken.
+/// Each passes with 2 distinct and 3 generated states, while a listed `{1, 2}` arm is
+/// searched for `3` after the lazy arm stops TLC on `x = 0` (exit 75, trace `x = 0`). Each
+/// confirmed with TLC 2026.11.28
+#[test]
+fn a_union_through_a_conditional_let_or_name_stays_lazy() {
+    let ok = Verdict::Ok(2, 3);
+    for (what, extra, inv, want) in [
+        (
+            "union_if",
+            "",
+            r"(x = x) /\ (TRUE \in ((IF x = 0 THEN SUBSET {2} ELSE SUBSET {3}) \cup {TRUE}))",
+            ok,
+        ),
+        (
+            "union_apply_if",
+            r"S(c) == IF c THEN SUBSET {2} ELSE SUBSET {3}",
+            r"TRUE \in (S(x = 0) \cup {TRUE})",
+            ok,
+        ),
+        (
+            "union_if_constant",
+            "",
+            r"(x = x) /\ (TRUE \in ((IF TRUE THEN SUBSET {2} ELSE SUBSET {3}) \cup {TRUE}))",
+            ok,
+        ),
+        (
+            "union_let",
+            "",
+            r"(x = x) /\ (TRUE \in ((LET S == SUBSET {2} IN S) \cup {TRUE}))",
+            ok,
+        ),
+        (
+            "union_alias_result",
+            r"S == (SUBSET {2}) \cup {TRUE}",
+            r"(x = x) /\ (TRUE \in S)",
+            ok,
+        ),
+        (
+            "union_param_result",
+            r"F(A) == (SUBSET {A}) \cup {TRUE}",
+            r"(x = x) /\ (TRUE \in F(2))",
+            ok,
+        ),
+        (
+            "union_nested_alias_result",
+            r"S == (SUBSET {2}) \cup {TRUE}",
+            r"(x = x) /\ (TRUE \in (S \cup (SUBSET {3})))",
+            ok,
+        ),
+        (
+            "union_cap",
+            "",
+            r"(x = x) /\ (TRUE \in (((SUBSET {2}) \cap (SUBSET {3})) \cup {TRUE}))",
+            ok,
+        ),
+        (
+            "union_if_either",
+            "",
+            r"TRUE \in ((IF x = 0 THEN SUBSET {2} ELSE {TRUE}) \cup {TRUE})",
+            ok,
+        ),
+        (
+            "union_if_either_named",
+            r"S(c) == IF c THEN SUBSET {2} ELSE {TRUE}",
+            r"TRUE \in (LET T == S(x = 0) IN T \cup {TRUE})",
+            ok,
+        ),
+        (
+            "union_if_either_miss",
+            "",
+            r"3 \notin ((IF x = 0 THEN SUBSET {2} ELSE {1, 2}) \cup {4})",
+            Verdict::ErrorTrace(75, "x", &["0"]),
+        ),
+    ] {
+        assert_verdict(what, &r20_model(extra, inv), R20_CFG, &[], want);
+    }
+}
+
 /// A set of many tuples or records of one flat shape is searched without testing each
 /// member for a comparison TLC cannot make, while a value of another shape still stops TLC
 /// (exit 75, trace `x = 0`). The 4,096-pair set passes with 2 distinct and 3 generated

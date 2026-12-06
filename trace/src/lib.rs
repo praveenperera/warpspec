@@ -40,4 +40,7 @@ pub use value::Val;
 ///   lists kept states first, so a search reports a later state's failure before an earlier
 ///   pruned one's; `--emitted-init`, which keeps every state Init emits for simulation; and
 ///   the typed tableau error a PROPERTY's startup check reports (`TableauError`)
-pub const GENERATOR_CONTRACT: u32 = 3;
+/// - 4: exit 77 for PROPERTYs TLC refuses as a tautology, exit 255 for a PROPERTY whose
+///   tableau TLC fails to build, and the cfg predicates the generator checks, such as a cfg
+///   name written in a body, which a generator of contract 3 passes where TLC fails it
+pub const GENERATOR_CONTRACT: u32 = 4;

@@ -164,7 +164,8 @@ fn empty_function_domain_provenance_matches_tlc() {
 /// `\cap` and `\` keep the form of the empty function the set they keep members of holds:
 /// `[{} -> {0}]`'s and `[i \in {} |-> 0]`'s have a listed domain (exit 0, 2 distinct, 3
 /// generated), while `[1..0 -> {0}]`'s and `<<>>` have an interval one whose `toRcd()` stops
-/// TLC (exit 75, trace `x = 0`). Each confirmed with TLC 2026.11.28
+/// TLC (exit 75, trace `x = 0`). A second `\cap` or `\` keeps the form the first one kept.
+/// Each confirmed with TLC 2026.11.28
 #[test]
 fn intersection_and_difference_keep_the_empty_function_form() {
     let model = |set: &str| {
@@ -201,6 +202,26 @@ fn intersection_and_difference_keep_the_empty_function_form() {
         (
             "cap_keeps_the_listed_right_members",
             r"[{} -> {0}] \cap {<<>>}",
+            Verdict::ErrorTrace(75, "x", &["0"]),
+        ),
+        (
+            "cap_twice_keeps_the_listed_form",
+            r"([{} -> {0}] \cap {[i \in {} |-> 0]}) \cap {[i \in {} |-> 0]}",
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "diff_twice_keeps_the_listed_form",
+            r"({[i \in {} |-> 0]} \ {<<1>>}) \ {<<1>>}",
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "cap_after_diff_keeps_the_listed_form",
+            r"(([{} -> {0}] \cap {[i \in {} |-> 0]}) \ {<<1>>}) \cap {[i \in {} |-> 0]}",
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "diff_twice_keeps_the_interval_form",
+            r"([1..0 -> {0}] \ {<<1>>}) \ {<<1>>}",
             Verdict::ErrorTrace(75, "x", &["0"]),
         ),
     ] {

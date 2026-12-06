@@ -10302,9 +10302,9 @@ fn a_generator_of_another_contract_is_refused() {
             "echo '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2".to_string(),
             "names no generator contract".to_string(),
         ),
-        // a generator of the contract before Init's order (`init_at`) and the startup
-        // tableau errors would let a search report a later initial state's failure before an
-        // earlier pruned one's, and misread a PROPERTY's startup failure
+        // a generator of the contract before the startup exits and cfg predicates this
+        // warpspec reads would report success on a cfg name written in a body, where TLC
+        // finds the invariant violated
         (
             "earlier",
             format!(
