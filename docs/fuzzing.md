@@ -60,6 +60,8 @@ The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, beca
 | an invariant whose evaluation failed | 76, or 75 on an initial state | `fail` (spec_eval) |
 | another error evaluating a `[][A]_v` property | 255 | `fail` |
 | `view_evaluation`: the cfg's VIEW failed to evaluate on an initial state | 75 | `fail` |
+| `property_evaluation`: a PROPERTY's initial predicate, or a temporal state predicate as TLC computes Init again after another raised, failed to evaluate on an initial state | 75 | `fail` |
+| `temporal_evaluation`: a temporal PROPERTY's state predicate failed to evaluate on an initial state, and TLC's second pass over Init raised nothing | 255 | `fail` |
 | `init_evaluation`: computing the initial states, or a constant-level INVARIANT or PROPERTY, raised an error TLC raises too | 75 | `fail` |
 | a spec SANY rejects, or a cfg TLC rejects (`error.kind` `spec` or `config`) | 150 or 151 | `fail` |
 | `encoding_overflow`: a successor value outside the state encoding, or a generation stop on an initial value outside the encoding (`initial value N does not fit …`) | 5 | `crash`: never compared |

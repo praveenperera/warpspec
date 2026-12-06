@@ -282,7 +282,7 @@ Next == Fan \\/ Stay
         assert!(
             stderr.contains("checker error:")
                 && stderr.contains("memory budget")
-                && stderr.contains("Print or PrintT on one worker")
+                && stderr.contains("Print or PrintT as it searches on one worker")
                 && stderr.contains("so the search stops here"),
             "SpillWrong {b}: {stderr}"
         );
@@ -579,7 +579,7 @@ fn explicit_compact_and_spill_refuse_a_printing_model_on_one_worker() {
                     .as_str()
                     .unwrap_or_else(|| panic!("an error: {v}"));
                 assert!(
-                    msg.contains("Print or PrintT on one worker")
+                    msg.contains("Print or PrintT as it searches on one worker")
                         && msg.contains("which --compact and --spill check out of TLC's order"),
                     "{name} {b} {extra:?}: {v}"
                 );

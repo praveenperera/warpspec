@@ -20,9 +20,8 @@ use serde_json::Value;
 use crate::Totals;
 use crate::checkpoint::{Kind, Loaded, Out, Session, Stage};
 use crate::generated::{Spec, check, init_error, mask_deadlock};
-use crate::trace::PrunedChecks;
 use tier::{Checkpoints, Handover, Put, Resume, Save, Shape};
-pub(crate) use tier::{Config, Counts, Engine, Expanded, Faults, MIN_PIECE, Misses, SpillTotals, Store, as_bytes, as_bytes_mut, decode, first_failure, par_sort};
+pub(crate) use tier::{Config, Counts, Engine, Expanded, Faults, MIN_PIECE, Misses, Overflowed, SpillTotals, Store, as_bytes, as_bytes_mut, decode, first_failure, par_sort};
 
 /// `--spill` and `--spill-ram`, as the command line gives them
 #[derive(clap::Args, Clone, Debug, Default)]
@@ -78,10 +77,11 @@ pub(crate) fn fingerprints<P: Spec>(words: &[u64], threads: usize) -> Vec<u64> {
 }
 
 /// Runs the shared level loop on `eng` for the model `P`, as `tier::search` describes,
-/// reporting deadlocks when `deadlock`; the engines find them as the cfg says. `pruned` when
-/// the engine checks the states CONSTRAINT prunes, so Init's pruned states join them
+/// reporting deadlocks when `deadlock`; the engines find them as the cfg says. `gate` says how
+/// Init's walk runs before the seed: with Init's effects, or muted, checking Init's pruned
+/// states when the engine checks the states CONSTRAINT prunes
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usize, levels: bool, ck: Option<&mut Session>, deadlock: bool, pruned: bool) -> Result<(Totals, Value, bool)> {
+pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usize, levels: bool, ck: Option<&mut Session>, deadlock: bool, gate: crate::init_order::Gate) -> Result<(Totals, Value, bool)> {
     let init: Vec<u64> = P::init().iter().flat_map(|x| x.as_ref().iter().copied()).collect();
     // the first level the tier checks is Init's, after which TLC stops where a later branch
     // of Init raises its error, or evaluating the VIEW of the next initial state fails
@@ -95,7 +95,7 @@ pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usi
     };
     // the tier checks a level's states in no fixed order, so Init's walk stops the run at the
     // first of Init's failures in TLC's order first, pruned ones too when the engine checks them
-    crate::init_order::stop_first::<P>(if pruned { PrunedChecks::Checked } else { PrunedChecks::Unchecked })?;
+    crate::init_order::stop_first::<P>(gate)?;
     let init_faults = Faults { err: 0, inv: 0 };
     let shape = Shape { w: P::W, init: &init, init_generated: P::meta().init_generated, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults, orbits: orbits::<P>() };
     let (t, report, paused) = tier::search(eng, &shape, cfg, threads, levels, ck.map(|c| c as &mut dyn Checkpoints))?;

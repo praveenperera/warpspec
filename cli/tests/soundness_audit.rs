@@ -38,6 +38,9 @@ mod continue_invariants;
 #[path = "soundness_audit/init_order.rs"]
 mod init_order;
 
+#[path = "soundness_audit/full_table.rs"]
+mod full_table;
+
 #[path = "soundness_audit/view_liveness.rs"]
 mod view_liveness;
 

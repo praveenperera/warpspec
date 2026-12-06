@@ -93,13 +93,7 @@ impl PropertyError {
     /// an initial state, TLC having counted `cutoff` when it stopped
     pub fn at<P: Spec>(code: u32, cutoff: Cutoff) -> Self {
         let atom = code.checked_sub(1).and_then(|a| P::meta().live.atom_names.get(a as usize)).copied().unwrap_or("?");
-        Self { atom, cutoff, init_temporal: None }
-    }
-
-    /// [`PropertyError::at`] raised during TLC's second Init pass after temporal atom
-    /// `init_temporal` raised on an initial state
-    pub fn after_temporal<P: Spec>(code: u32, cutoff: Cutoff, init_temporal: &'static str) -> Self {
-        Self { init_temporal: Some(init_temporal), ..Self::at::<P>(code, cutoff) }
+        Self { atom, cutoff }
     }
 }
 
@@ -129,8 +123,6 @@ pub struct PropertyError {
     pub atom: &'static str,
     /// What TLC had counted when it stopped
     pub cutoff: Cutoff,
-    /// Preceding temporal state atom error when this error occurred during TLC's Init replay
-    pub init_temporal: Option<&'static str>,
 }
 
 impl std::fmt::Display for PropertyError {
@@ -357,10 +349,26 @@ pub fn check_init_props<T>(init_props: &[(T, u32)], bits: &[u64], err: u32) -> I
     InitPropCheck::Holds
 }
 
+/// How a search that does not check Init's states in TLC's order (the compact set, the spill
+/// tier, the GPU) walks them in that order before it seeds its own set
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    /// Init's effects wait for the walk, which does each once the states before it are
+    /// checked and the rest once all of them pass ([`check`]), checking pruned states too
+    Effects,
+    /// Init's effects are done, before the search or before the checkpoint it resumes: the
+    /// walk does none ([`first_failure`]), and checks pruned states when the search does
+    Muted(PrunedChecks),
+}
+
 /// Stops a search that does not check Init's states in TLC's order at the first failure
-/// there ([`first_failure`]), before it seeds its own set
-pub fn stop_first<P: Spec>(checks: PrunedChecks) -> Result<()> {
-    match first_failure::<P>(checks, Candidates::Distinct) {
+/// there, before it seeds its own set, walking them as `gate` says
+pub fn stop_first<P: Spec>(gate: Gate) -> Result<()> {
+    let stop = match gate {
+        Gate::Effects => check::<P>(),
+        Gate::Muted(checks) => first_failure::<P>(checks, Candidates::Distinct),
+    };
+    match stop {
         Some(stop) => crate::generated::check_init::<P>(stop),
         None => Ok(()),
     }

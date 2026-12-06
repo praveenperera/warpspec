@@ -1435,15 +1435,6 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             report::describe(verdict),
         )),
         v => {
-            if let Some(atom) = &draft.init_temporal_atom {
-                out.push(Msg::new(
-                    CODE_GENERAL,
-                    Class::Error,
-                    format!(
-                        "Evaluating the temporal property's state predicate {atom} failed on an initial state."
-                    ),
-                ));
-            }
             failure(
                 out,
                 v,
@@ -1927,6 +1918,7 @@ fn failure(
                 | EvalError::Init(_)
                 | EvalError::InitInvariant(_)
                 | EvalError::SimInitInvariant(_)
+                | EvalError::InitAtom(_)
                 | EvalError::InitView
                 | EvalError::InitTemporal { .. } => {
                     let text = report::describe(v);

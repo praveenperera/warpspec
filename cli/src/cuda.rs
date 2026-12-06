@@ -683,6 +683,7 @@ fn search(
                 EvalError::Invariant(_)
                     | EvalError::InitInvariant(_)
                     | EvalError::SimInitInvariant(_)
+                    | EvalError::InitAtom(_)
                     | EvalError::EncodingOverflow(_),
             )
     );

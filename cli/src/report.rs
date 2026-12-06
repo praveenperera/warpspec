@@ -123,8 +123,6 @@ pub struct Draft {
     pub stopped_dfid: Option<Stats>,
     /// Where a breadth-first search was when a failure stopped it, which TLC reports
     pub stopped_bfs: Option<StoppedBfs>,
-    /// Preceding temporal state atom error when a replay error stopped the run inside Init
-    pub init_temporal_atom: Option<String>,
     /// What `--coverage` and `--dump-dot` reported
     pub diagnostics: Diagnostics,
     /// The cfg's ALIAS, which the traces are printed through
@@ -180,7 +178,6 @@ impl Draft {
             continue_search: false,
             stopped_dfid: None,
             stopped_bfs: None,
-            init_temporal_atom: None,
             diagnostics: Diagnostics::default(),
             alias: None,
             trace_dumps: Vec::new(),
@@ -252,6 +249,7 @@ impl Report {
                     } => ("action_property_evaluation", None),
                     EvalError::Init(_) => ("init_evaluation", None),
                     EvalError::InitView => ("view_evaluation", None),
+                    EvalError::InitAtom(_) => ("property_evaluation", None),
                     EvalError::InitTemporal { atom, .. } => {
                         ("temporal_evaluation", Some(atom.clone()))
                     }
@@ -282,6 +280,7 @@ impl Report {
                     EvalError::ActionProperty { property, .. } => {
                         error["property"] = json!(property)
                     }
+                    EvalError::InitAtom(atom) => error["property"] = json!(atom),
                     _ => {}
                 }
                 // the false check TLC reported with its state beside the atom's error
@@ -961,6 +960,7 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(n))) => format!("Error: Encoding overflow while evaluating invariant {n}."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: None, .. })) => "Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action or the cfg's VIEW failed.".to_string(),
         Verdict::Error(EvalError::InitView) => "Error: Evaluating the cfg's VIEW on an initial state failed.".to_string(),
+        Verdict::Error(EvalError::InitAtom(atom)) => format!("Error: Evaluating the property's predicate {atom} failed on an initial state."),
         Verdict::Error(EvalError::InitTemporal { atom, reported }) => {
             let then = match reported {
                 Some(InitReported::Invariant(n)) => format!("; checking Init again, invariant {n} is violated by an initial state"),
@@ -1027,6 +1027,9 @@ pub fn eval_hint(
         ),
         (EvalError::InitView, _) => Some(
             "TLC stops with this error too, such as a function the view applies outside its domain".to_string(),
+        ),
+        (EvalError::InitAtom(_), _) => Some(
+            "TLC stops with this error too as it computes the initial states, such as a division by zero or a function applied outside its domain".to_string(),
         ),
         (EvalError::InitTemporal { .. }, _) => Some(
             "TLC raises this error too as it adds the initial state to its liveness graph, such as a division by zero or a function applied outside its domain".to_string(),

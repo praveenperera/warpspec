@@ -134,6 +134,10 @@ pub enum EvalError {
     /// Evaluating the named invariant raised an error on an initial state during simulation,
     /// where TLC exits 255 after generating all initial states
     SimInitInvariant(String),
+    /// Evaluating a PROPERTY's predicate, the named atom, raised an error on an initial state
+    /// where it stops TLC inside Init (TLC's exit 75): a property's initial predicate, or a
+    /// temporal state predicate as TLC computes Init again after another one raised
+    InitAtom(String),
     /// A value fell outside the state encoding, or, where no CPU trace tells them apart, an
     /// action's evaluation failed
     EncodingOverflow(OverflowSite),
@@ -590,6 +594,7 @@ impl Verdict {
                 }
                 | EvalError::Init(_)
                 | EvalError::InitInvariant(_)
+                | EvalError::InitAtom(_)
                 | EvalError::InitView,
             ) => 75,
             Self::Error(EvalError::Int { at, .. }) => match at {
@@ -844,8 +849,6 @@ pub struct RunnerOutcome {
     pub stopped_dfid: Option<Stats>,
     /// Where a breadth-first search was when a failure stopped it
     pub stopped_bfs: Option<StoppedBfs>,
-    /// Preceding temporal state atom error when a replay error stopped the run inside Init
-    pub init_temporal_atom: Option<String>,
     /// What Print and PrintT printed as the search ran, one line each
     pub prints: Vec<String>,
 }
@@ -937,7 +940,6 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             simulation,
             stopped_dfid: None,
             stopped_bfs: None,
-            init_temporal_atom: None,
             prints,
         };
     }
@@ -1058,7 +1060,6 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             simulation,
             stopped_dfid: None,
             stopped_bfs,
-            init_temporal_atom: None,
             prints,
         };
     }
@@ -1113,11 +1114,6 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         .as_ref()
         .and_then(|v| v.get("stopped_bfs"))
         .and_then(StoppedBfs::of);
-    let init_temporal_atom = raw
-        .as_ref()
-        .and_then(|v| v.get("init_temporal_atom"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
     RunnerOutcome {
         verdict,
         raw,
@@ -1128,7 +1124,6 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         simulation,
         stopped_dfid,
         stopped_bfs,
-        init_temporal_atom,
         prints,
     }
 }
@@ -1192,6 +1187,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         EvalError::Assumption(_)
         | EvalError::Init(_)
         | EvalError::InitView
+        | EvalError::InitAtom(_)
         | EvalError::InitTemporal { .. }
         | EvalError::Int { .. }
         | EvalError::NumberTooBig { .. } => false,
@@ -1216,7 +1212,6 @@ fn continued(
         simulation: None,
         stopped_dfid: None,
         stopped_bfs: None,
-        init_temporal_atom: None,
         prints,
     };
     let Some(stats) = stats else {
@@ -1264,7 +1259,6 @@ fn continued(
         simulation: None,
         stopped_dfid: None,
         stopped_bfs: None,
-        init_temporal_atom: None,
         prints,
     }
 }
@@ -1465,6 +1459,8 @@ enum CheckerError {
     EvalError(String),
     /// An invariant's evaluation error an initial state raised
     InitEvalError(String),
+    /// A PROPERTY predicate's evaluation error an initial state raised inside Init
+    InitAtomError(String),
     Overflow(OverflowSite),
     InitView,
     Deadlock,
@@ -1500,7 +1496,7 @@ fn parse_errors(errs: &str) -> Vec<CheckerError> {
             }
         } else if let Some(n) = part.strip_prefix("error evaluating liveness atom ") {
             match n.strip_suffix(tla_gpu_host::generated::INIT_SUFFIX) {
-                Some(n) => CheckerError::InitEvalError(n.to_string()),
+                Some(n) => CheckerError::InitAtomError(n.to_string()),
                 None => CheckerError::EvalError(n.to_string()),
             }
         } else if let Some(n) = part.strip_prefix("encoding overflow in invariant ") {
@@ -1560,6 +1556,11 @@ fn checker_errors(errs: &str) -> Verdict {
     {
         return Verdict::Error(EvalError::InitInvariant(n.clone()));
     }
+    if let Some(CheckerError::InitAtomError(n)) =
+        find(|e| matches!(e, CheckerError::InitAtomError(_)))
+    {
+        return Verdict::Error(EvalError::InitAtom(n.clone()));
+    }
     // the initial states hold no deeper error, and the run stops once they are checked
     if find(|e| matches!(e, CheckerError::InitView)).is_some() {
         return Verdict::Error(EvalError::InitView);
@@ -1597,6 +1598,7 @@ pub fn level_failures(stderr: &str) -> Vec<Verdict> {
             CheckerError::Violated(property) => Some(Verdict::Violated { property }),
             CheckerError::EvalError(n) => Some(Verdict::Error(EvalError::Invariant(n))),
             CheckerError::InitEvalError(n) => Some(Verdict::Error(EvalError::InitInvariant(n))),
+            CheckerError::InitAtomError(n) => Some(Verdict::Error(EvalError::InitAtom(n))),
             CheckerError::Overflow(n) => Some(Verdict::Error(EvalError::EncodingOverflow(n))),
             CheckerError::InitView => Some(Verdict::Error(EvalError::InitView)),
             CheckerError::Deadlock => Some(Verdict::Deadlock),
@@ -1677,7 +1679,7 @@ mod tests {
             distinct: 2,
         }));
         assert!(
-            matches!(&init, Verdict::Error(EvalError::InitInvariant(n)) if n == "P: initial predicate"),
+            matches!(&init, Verdict::Error(EvalError::InitAtom(n)) if n == "P: initial predicate"),
             "{init:?}"
         );
         assert_eq!(init.exit_code(), 75);

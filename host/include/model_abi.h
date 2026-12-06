@@ -173,7 +173,8 @@ typedef struct {
     /* required: replays what Init printed and set; called once, before the search */
     void (*start)(void *ctx);
     bool one_worker; /* the search must run on one worker, as the model writes registers */
-    /* version 12: the model prints with Print or PrintT, so one worker checks in TLC's order */
+    /* version 12: the model prints with Print or PrintT as it searches, so one worker checks
+       in TLC's order; Init's prints alone, which start records, leave it false */
     bool prints;
 } ws_model_runtime;
 

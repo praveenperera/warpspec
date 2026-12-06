@@ -666,7 +666,6 @@ fn run_into(
         if verdict.stats().is_none() {
             report.stopped_bfs = parsed.stopped_bfs;
         }
-        report.init_temporal_atom = parsed.init_temporal_atom;
         return Ok(verdict);
     }
     report.timings.run_s = output.seconds;
@@ -691,7 +690,6 @@ fn run_into(
     }
     report.stopped_dfid = parsed.stopped_dfid;
     report.stopped_bfs = parsed.stopped_bfs;
-    report.init_temporal_atom = parsed.init_temporal_atom;
     report.diagnostics = Diagnostics::parse(report.runner.as_ref());
     if let Some(c) = report.diagnostics.coverage.as_mut() {
         c.list_untaken(&ready.actions);

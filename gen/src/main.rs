@@ -2740,9 +2740,10 @@ fn init_values(brs: &[Cx]) -> HashMap<&str, Vec<&CV>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InitStream {
     /// Each distinct state once, for the exhaustive searches: TLC fingerprints a kept state, so
-    /// the VIEW is evaluated on it and Init stops where that raises. States that share a view
-    /// are all listed, as TLC's second pass over Init after a temporal atom's error checks each,
-    /// and the search keeps the first of each view as it admits them
+    /// the VIEW is evaluated on it and Init stops where that raises. A model with temporal
+    /// PROPERTIES lists every state that shares a view, as TLC's second pass over Init after a
+    /// temporal atom's error checks each, and the search keeps the first of each view as it
+    /// admits them; any other lists only that first state, so a run never holds the others
     Search,
     /// Each distinct state once with no VIEW evaluated (`--all-init`), as a conformance check
     /// fingerprints none
@@ -3305,6 +3306,9 @@ fn compile_staged(
     let lay = g.layout.as_ref().unwrap();
     // the packed views of the initial states listed so far
     let mut init_views: HashSet<Vec<u64>> = HashSet::new();
+    // whether Init lists the states that share an earlier state's view: only TLC's second pass
+    // over Init, after a temporal atom raises on an initial state, checks them
+    let view_copies = !live.state.is_empty();
     let mut init_error = None;
     let init_reads = g.rt.reads() > reads_before_init;
     let sets_before_checks = g.rt.sets();
@@ -3512,7 +3516,11 @@ fn compile_staged(
                         let mut vw = vec![0u64; vc.words];
                         g.pack_const(&vc.lay, &v, &mut vw)
                             .map_err(|m| eyre!("VIEW {n} of an initial state: {m}"))?;
-                        init_views.insert(vw);
+                        // TLC checks nothing more of a state whose view it has seen; its
+                        // emission is counted and its effects keep their place
+                        if !init_views.insert(vw) && !view_copies {
+                            continue;
+                        }
                     }
                     // TLC stops here, once the initial states before this one are checked
                     Err(m) if m.starts_with(cv::EVAL_ERROR) => {
@@ -6728,9 +6736,10 @@ mod tests {
     type CfgCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
 
     /// TLC fingerprints a state by its VIEW: the view is hashed in `fingerprint` from words of
-    /// its own, so the state keeps the words it has without a VIEW, Init lists every state and
-    /// the search keeps the first with each view, and an error evaluating the view stops the
-    /// run where TLC stops
+    /// its own, so the state keeps the words it has without a VIEW, Init lists the first state
+    /// with each view (every state, for a model with temporal PROPERTIES, whose search keeps
+    /// the first with each view), and an error evaluating the view stops the run where TLC
+    /// stops
     #[test]
     fn view_fingerprints_the_view_without_state_words() {
         let main = "EXTENDS Naturals, Sequences\nVARIABLES x, tag, hist\nInit == x \\in 0..2 /\\ tag \\in {\"a\", \"b\"} /\\ hist = <<>>\nNext == x < 3 /\\ x' = x + 1 /\\ UNCHANGED tag /\\ hist' = Append(hist, x)\nW == [i \\in 0..2 |-> i * 10]\nPlain == x\nPicky == W[x]\nPair == <<x, {x, 3 - x}, [k |-> tag]>>";
@@ -6759,10 +6768,11 @@ mod tests {
                 r.notes.iter().any(|n| n.contains("exploration order")),
                 "{v}"
             );
-            // six initial states, three views, all listed for TLC's second pass over Init
+            // six initial states, three views: with no temporal PROPERTY, Init lists the first
+            // state of each view alone, and counts all six as generated
             assert_eq!((base.init.len(), base.init_generated), (6, 6));
-            assert_eq!(m.init.len(), 6, "{v}");
             let kept = if v == "Pair" { 6 } else { 3 };
+            assert_eq!(m.init.len(), kept, "{v}");
             assert_eq!(
                 (
                     m.init_views,
@@ -6785,8 +6795,18 @@ mod tests {
         let (m, _) =
             compile_model("view-init", &[("Main", &init_fail)], &cfg("VIEW Picky\n")).unwrap();
         assert_eq!(m.init_error, Some(crate::InitStop::View));
-        // the set is enumerated in value order, so x = 0, 1 and 2 come before x = 3, each with
-        // both tags
+        // the set is enumerated in value order, so x = 0, 1 and 2 come before x = 3, the first
+        // tag of each listed for its view
+        assert_eq!((m.init.len(), m.init_views), (3, 3));
+        // a temporal PROPERTY lists both tags of each, for TLC's second pass over Init after a
+        // temporal atom's error, at the places Init generated them
+        let live = format!("{init_fail}\nLive == <>(x = 2)");
+        let (m, _) = compile_model(
+            "view-init-live",
+            &[("Main", &live)],
+            &cfg("VIEW Picky\nPROPERTY Live\n"),
+        )
+        .unwrap();
         assert_eq!((m.init.len(), m.init_views), (6, 3));
         // and in TLC's value order, which takes strings by when TLC interned each, so a VIEW
         // every state shares keeps the first written, whatever its text
@@ -6804,9 +6824,26 @@ mod tests {
         // is 0 and "zz_kept" 1
         assert_eq!(all.init, [[1], [0]], "x = \"zz_kept\" comes first");
         assert_eq!(m.init_generated, 2);
-        // both listed in that order, so the search keeps x = "zz_kept" for the one view
-        assert_eq!(m.init, [[1], [0]], "x = \"zz_kept\" comes first");
-        assert_eq!(m.init_views, 1);
+        // the first listed for the one view, at its place in Init's order
+        assert_eq!(m.init, [[1]], "the VIEW keeps x = \"zz_kept\"");
+        assert_eq!((m.init_at.as_slice(), m.init_views), (&[0][..], 1));
+        // a view shared by a later state leaves that state's place counted
+        let later = strings
+            .replace(
+                "{\"zz_kept\", \"aa_dropped\"}",
+                "{\"zz_kept\", \"aa_dropped\", \"mm_new\"}",
+            )
+            .replace("V == 0", "V == x = \"mm_new\"");
+        let (m, _) = compile_model(
+            "view-init-places",
+            &[("Main", &later)],
+            &format!("{cfg_strings}VIEW V\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            (m.init.len(), m.init_at.as_slice(), m.init_generated),
+            (2, &[0, 2][..], 3)
+        );
     }
 
     /// The view TLC evaluates is the cfg's substitute for it, and one that fails, or that TLC

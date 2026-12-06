@@ -663,7 +663,7 @@ fn rt_items(o: &mut String, r: &crate::rt::RtModel) {
     .unwrap();
     writeln!(
         o,
-        "/// Whether the model prints with Print or PrintT, so one worker checks in TLC's order\npub const RT_PRINTS: bool = {};\n",
+        "/// Whether the model prints with Print or PrintT as it searches, so one worker checks in\n/// TLC's order; Init's prints alone are `rt_start`'s\npub const RT_PRINTS: bool = {};\n",
         r.prints
     )
     .unwrap();

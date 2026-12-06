@@ -143,7 +143,10 @@ pub struct Runtime {
     calls: RefCell<Vec<String>>,
     /// Whether the model writes a register as it runs, which needs one worker
     writes: Cell<bool>,
-    /// Whether the model prints with Print or PrintT, which fixes one-worker check order
+    /// Whether the model prints with Print or PrintT as it searches, in Next, a CONSTRAINT,
+    /// an invariant or a property, which fixes one-worker check order; a print the generator
+    /// does, in Init or an ASSUME, is one of the start's effects, which every search does in
+    /// Init's order
     prints: Cell<bool>,
     /// The last effect number given out; 0 names no effect
     fx: Cell<u64>,
@@ -232,7 +235,7 @@ impl Runtime {
         self.writes.get()
     }
 
-    /// Whether the model prints with Print or PrintT
+    /// Whether the model prints with Print or PrintT as it searches
     pub fn prints(&self) -> bool {
         self.prints.get()
     }
@@ -331,7 +334,8 @@ pub struct RtModel {
     pub start: Vec<(u32, Start)>,
     /// The search must run on one worker, as registers written as it runs are shared
     pub one_worker: bool,
-    /// The model prints with Print or PrintT, so one worker checks in TLC's order
+    /// The model prints with Print or PrintT as it searches, so one worker checks in TLC's
+    /// order; Init's prints alone are `start`'s
     pub prints: bool,
     /// The operators the model runs
     pub ops: Vec<RtOp>,
@@ -574,7 +578,6 @@ impl<'a> Gen<'a> {
     fn print(&self, cx: &mut Cx, op: &str, vals: &[V]) -> R<()> {
         self.volatile();
         self.rt.note(op);
-        self.rt.prints.set(true);
         if !cx.when.runs() {
             let mut parts = Vec::new();
             for v in vals {
@@ -592,6 +595,9 @@ impl<'a> Gen<'a> {
             }
             return Ok(());
         }
+        // a print the search runs, whose place among the successors' checks is TLC's only
+        // while one worker checks each as Next generates it
+        self.rt.prints.set(true);
         let Some(on) = self.effect_guard(cx)? else {
             return Ok(());
         };

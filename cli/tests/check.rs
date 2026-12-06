@@ -188,6 +188,19 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
     assert!(spilled > 0, "no budget spilled");
 }
 
+/// 80,000 initial states share one VIEW and no temporal PROPERTY reads them again, so the
+/// model lists one initial state, as before Init's order was kept: the run fits a 128 KiB
+/// budget and counts each generated state, as TLC does (80,001 generated, 1 distinct)
+#[test]
+fn initial_states_sharing_a_view_cost_one_state_without_temporal_properties() {
+    let (ok, v) = runner_bfs(
+        "cli/tests/specs/ViewPressure.tla",
+        &["--threads", "1", "--auto-ram", "128K"],
+    );
+    assert!(ok, "{v}");
+    assert_eq!(runner_counts(&v), (1, 80_001, 1), "{v}");
+}
+
 #[test]
 fn a_register_writing_model_grows_its_table_mid_level_only_within_the_budget() {
     // one state's 1,024 successors overflow a 16-slot table many times over in one expansion,
@@ -1010,22 +1023,23 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
         }
     }
 
-    // a full table still checks the successors it has no slot for, as the spill search checks
-    // them in a fresh table, so every mode names the invariant the level fails earliest in the
-    // cfg, as a table with room does. TLC, which stops at the first failing state, names
-    // EarlierSeen at 0 -> 2 (docs/architecture.md, counterexample traces)
+    // a full table still checks the successors it has no slot for, but on one worker every
+    // state it took comes before them in Next's order, so a failure among those wins, as TLC
+    // stops at the first failing state: every mode names EarlierSeen at 0 -> 2, where a table
+    // with room names Preferred at 1 -> 7, the invariant earliest in the cfg (TLC 2026.12.01:
+    // EarlierSeen at 0 -> 2)
     let (spec, cfg) = (
         "cli/tests/specs/LaterKept.tla",
         "cli/tests/specs/LaterKept.cfg",
     );
     let small = ["--slots", "4", "--threads", "1"];
     for (mode, name, trace) in [
-        (&[][..], "Preferred", ["1", "7"]),
-        (&["--compact", "4096"][..], "Preferred", ["1", "7"]),
+        (&[][..], "EarlierSeen", ["0", "2"]),
+        (&["--compact", "4096"][..], "EarlierSeen", ["0", "2"]),
         (
             &["--compact", "4096", "--spill", spill][..],
-            "Preferred",
-            ["1", "7"],
+            "EarlierSeen",
+            ["0", "2"],
         ),
     ] {
         let args = [&["check", spec, cfg, "--cpu", "--json"][..], &small, mode].concat();
@@ -10368,6 +10382,45 @@ fn copy_checkpoint(from: &Path, to: &Path) {
         } else {
             std::fs::copy(e.path(), dst).expect("copy checkpoint file");
         }
+    }
+}
+
+/// A checkpoint saved by master (6c8d40c5) before Init's order was recorded (`INIT_AT`) and
+/// before the manifest counted the initial states resumes here to TLC's counts, under each CPU
+/// backend: the generated model gained only an empty `INIT_AT`, which its identity leaves out
+#[test]
+fn a_checkpoint_master_saved_resumes() {
+    let dir = fresh_dir("checkpoint-master");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let saved = repo().join("cli/tests/specs/master-checkpoint/RecoverLine");
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(saved.join("manifest.json")).expect("manifest"))
+            .expect("manifest json");
+    assert_eq!(manifest["identity"]["source_hash"], "c48517939f1742c6");
+    assert!(manifest["totals"].get("init").is_none(), "{manifest}");
+    for backend in ["jit", "rustc"] {
+        let copy = dir.join(backend);
+        copy_checkpoint(&saved, &copy);
+        let out = run(&[
+            "check",
+            "cli/tests/specs/RecoverLine.tla",
+            "cli/tests/specs/RecoverLine.cfg",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--slots",
+            "128",
+            "--recover",
+            copy.to_str().expect("utf-8 path"),
+            "--json",
+        ]);
+        let v = json(&out);
+        // TLC: 22 states generated, 21 distinct, depth 21
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (21, 22, 21), "{backend}: {v}");
+        assert_eq!(v["checkpoint"]["recovered_depth"], 5, "{backend}: {v}");
     }
 }
 

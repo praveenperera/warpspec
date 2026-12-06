@@ -139,10 +139,24 @@ fn canonical(v: &Value) -> String {
 /// changed every model's code, so no older model's checkpoint resumes past it either way
 const NO_VIEW_LINES: [&[u8]; 2] = [b"pub const INIT_ERROR: bool = false;", b"pub const VIEW: bool = false;"];
 
+/// The declaration of a model whose initial states and effects come in the order `INIT`
+/// lists them, which every model had before the generator recorded Init's order (`INIT_AT`).
+/// `source_hash` leaves it out, with the blank line the generator writes after it, so that
+/// such a model's checkpoints still resume; a model whose order differs hashes its places
+const EMPTY_INIT_AT: &[u8] = b"pub const INIT_AT: &[u32] = &[];";
+
 /// The hash of a generated model's code: its lines without comments, since the header names
 /// the spec and cfg by path, and the same files elsewhere give the same model
 fn source_hash(src: &[u8]) -> u64 {
-    let code: Vec<&[u8]> = src.split(|&b| b == b'\n').filter(|l| !l.trim_ascii_start().starts_with(b"//") && !NO_VIEW_LINES.contains(l)).collect();
+    let mut code: Vec<&[u8]> = Vec::new();
+    let mut lines = src.split(|&b| b == b'\n').filter(|l| !l.trim_ascii_start().starts_with(b"//") && !NO_VIEW_LINES.contains(l)).peekable();
+    while let Some(l) = lines.next() {
+        if l == EMPTY_INIT_AT {
+            lines.next_if(|l| l.is_empty());
+            continue;
+        }
+        code.push(l);
+    }
     fnv(&code.join(&b'\n'))
 }
 
@@ -1096,6 +1110,23 @@ mod tests {
         }
         let raised = src.replace("pub const INIT_EVAL_ERROR: &str = \"\";", "pub const INIT_EVAL_ERROR: &str = \"boom\";");
         assert_ne!(source_hash(raised.as_bytes()), source_hash(src.as_bytes()), "INIT_EVAL_ERROR");
+    }
+
+    /// A model whose initial states come in `INIT`'s order keeps the identity it had before
+    /// the generator recorded Init's order, so a checkpoint an older warpspec saved resumes,
+    /// while a model whose order differs hashes its places
+    #[test]
+    fn a_model_in_inits_order_hashes_as_before_init_at() {
+        let src = include_str!("../../model/gen/trace_diehard.rs");
+        let at = src.find("/// The place in Init's order").expect("INIT_AT's doc comment");
+        let end = src[at..].find("pub const INIT_AT: &[u32] = &[];\n\n").expect("an empty INIT_AT") + at;
+        let before = format!("{}{}", &src[..at], &src[end + "pub const INIT_AT: &[u32] = &[];\n\n".len()..]);
+        assert_eq!(source_hash(src.as_bytes()), source_hash(before.as_bytes()));
+        let placed = src.replace("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 0];");
+        assert_ne!(source_hash(placed.as_bytes()), source_hash(src.as_bytes()));
+        // a blank line is code to the hash anywhere but after the empty declaration
+        let spaced = src.replace("pub const INIT_PRUNED: &[u32] = &[];\n", "pub const INIT_PRUNED: &[u32] = &[];\n\n");
+        assert_ne!(source_hash(spaced.as_bytes()), source_hash(src.as_bytes()));
     }
 
     /// A v1 checkpoint saved before `totals.init` existed must recover the seed count from the

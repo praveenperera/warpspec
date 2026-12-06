@@ -110,6 +110,66 @@ fn an_initial_violation_stops_init_prints() {
     }
 }
 
+/// A model that prints only in Init runs the compact set and the spill tier on one worker, as
+/// nothing it prints follows a successor's checks, and they do Init's prints in TLC's order:
+/// TLC (2026.12.01, `-workers 1`) prints `"init"` once, with 2 generated, 1 distinct and depth
+/// 1 for InitOnly, and for InitStopPrint prints x = 0, 1 and 2 and stops on Inv at x = 2
+/// (exit 12). A model whose invariant prints is still refused there
+#[test]
+fn init_only_prints_run_compact_and_spill_in_init_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill).to_string();
+    let modes: [&[&str]; 2] = [
+        &["--compact", "1024"],
+        &["--compact", "1024", "--spill", &spill, "--spill-ram", "0"],
+    ];
+    let only = "---- MODULE InitOnly ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0 /\\ PrintT(\"init\")
+Next == UNCHANGED x
+====
+";
+    let stop = printing("InitStopPrint", 3, "Small == x # 1\nInv == x # 2\n");
+    let stop_cfg = "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let inv = printing("InitInvPrint", 1, "Inv == PrintT(<<\"inv\", x>>)\n");
+    let inv_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        for mode in modes {
+            let _ = std::fs::remove_dir_all(&spill);
+            let (code, v) = check(
+                dir.path(),
+                "InitOnly",
+                only,
+                "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+                b,
+                mode,
+            );
+            assert_eq!(code, Some(0), "{b} {mode:?}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{b} {mode:?}: {v}");
+            assert_eq!(prints(&v), ["\"init\""], "{b} {mode:?}: {v}");
+
+            let _ = std::fs::remove_dir_all(&spill);
+            let (code, v) = check(dir.path(), "InitStopPrint", &stop, stop_cfg, b, mode);
+            assert_eq!(code, Some(12), "{b} {mode:?}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{b} {mode:?}: {v}");
+            assert_eq!(xs(&v), vec![2], "{b} {mode:?}: {v}");
+            assert_eq!(prints(&v), init_prints(&[0, 1, 2]), "{b} {mode:?}: {v}");
+
+            let _ = std::fs::remove_dir_all(&spill);
+            let (code, v) = check(dir.path(), "InitInvPrint", &inv, inv_cfg, b, mode);
+            assert_eq!(code, Some(1), "{b} {mode:?}: {v}");
+            let why = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                why.contains("prints with Print or PrintT as it searches"),
+                "{b} {mode:?}: {v}"
+            );
+            assert!(prints(&v).is_empty(), "{b} {mode:?}: {v}");
+        }
+    }
+}
+
 /// TLC checks each initial state's invariants before Init generates the next, so Init's
 /// prints and the invariant's interleave; 4 generated, 2 distinct, depth 1
 #[test]
@@ -288,11 +348,15 @@ Prop == Bad /\\ []<>(x # 1)
                 let (code, v) = check(dir.path(), name, &tla, cfg, b, extra);
                 assert_eq!(code, Some(75), "{name} {b} {extra:?}: {v}");
                 assert_eq!(
-                    v["error"]["kind"], "evaluation",
+                    v["error"]["kind"], "property_evaluation",
                     "{name} {b} {extra:?}: {v}"
                 );
                 assert_eq!(
-                    v["error"]["invariant"], "Prop: initial predicate",
+                    v["error"]["property"], "Prop: initial predicate",
+                    "{name} {b} {extra:?}: {v}"
+                );
+                assert!(
+                    v["error"]["invariant"].is_null(),
                     "{name} {b} {extra:?}: {v}"
                 );
                 assert!(v["violation"].is_null(), "{name} {b} {extra:?}: {v}");
@@ -318,8 +382,8 @@ Prop == Bad /\\ []<>(x # 1)
             assert_eq!(out.status.code(), Some(75), "{name} {b} tlc:\n{text}");
             assert!(
                 text.contains(
-                    "Evaluating invariant Prop: initial predicate failed on an initial state"
-                ),
+                    "Error: Evaluating the property's predicate Prop: initial predicate failed on an initial state."
+                ) && !text.contains("invariant"),
                 "{name} {b} tlc:\n{text}"
             );
             assert!(
@@ -1109,7 +1173,11 @@ Q == <>(IF x = 0 THEN (1 \\div x) = 1 ELSE TRUE)
 
         let (code, v) = check(dir.path(), "TemporalAndInitError", both, both_cfg, b, &[]);
         assert_eq!(code, Some(75), "both {b}: {v}");
-        assert_eq!(v["error"]["kind"], "evaluation", "both {b}: {v}");
+        assert_eq!(v["error"]["kind"], "property_evaluation", "both {b}: {v}");
+        assert_eq!(
+            v["error"]["property"], "P: initial predicate",
+            "both {b}: {v}"
+        );
         assert_eq!(v["runner"]["stopped_bfs"], stopped(2), "both {b}: {v}");
 
         let (spec, conf) = write_spec(dir.path(), "SameStateLive", same, same_cfg);
@@ -1131,6 +1199,12 @@ Q == <>(IF x = 0 THEN (1 \\div x) = 1 ELSE TRUE)
         assert_eq!(code, Some(75), "both tlc {b}:\n{text}");
         assert!(
             text.contains("2 states generated, 2 distinct states found, 2 states left on queue."),
+            "both tlc {b}:\n{text}"
+        );
+        // TLC prints one error block, at P's failure as it computes Init again
+        assert_eq!(text.matches("Error:").count(), 1, "both tlc {b}:\n{text}");
+        assert!(
+            text.contains("Error: Evaluating the property's predicate P: initial predicate failed on an initial state."),
             "both tlc {b}:\n{text}"
         );
     }
@@ -1450,12 +1524,12 @@ V == IF x = 1 THEN Assert(FALSE, \"view\") ELSE x
     );
 }
 
-/// Bonus (r7): when an initial temporal atom error triggers TLC's second Init pass and that
-/// replay hits a pruned invariant evaluation error (`ReplayPruneError`), `warpspec tlc`
-/// preserves the preceding temporal atom error message before the invariant error, exiting 75
-/// with `2 generated, 1 distinct, 1 queued`
+/// Bonus (r7, r10): when an initial temporal atom error triggers TLC's second Init pass and
+/// that replay hits a pruned invariant evaluation error (`ReplayPruneError`), TLC 2026.12.01
+/// prints one error block, whose positions are the invariant's, and exits 75 with
+/// `2 generated, 1 distinct, 1 queued`; `warpspec tlc` reports the invariant's error alone
 #[test]
-fn replay_pruned_invariant_error_preserves_preceding_temporal_error() {
+fn replay_pruned_invariant_error_reports_the_replay_alone() {
     let dir = tempfile::tempdir().expect("temp dir");
     let tla = "---- MODULE ReplayPruneError ----
 EXTENDS Integers, TLC
@@ -1473,16 +1547,64 @@ Live == <> (1 \\div x = 1)
     for b in BACKENDS {
         let (code, text) = tlc(&spec, &conf, b, &[]);
         assert_eq!(code, Some(75), "tlc {b}:\n{text}");
-        let temp = text.find(
-            "Error: Evaluating the temporal property's state predicate Live: state predicate 0 failed on an initial state.",
-        );
-        let inv = text.find("Error: Evaluating invariant I failed on an initial state.");
         assert!(
-            temp.is_some() && inv.is_some() && temp < inv,
+            text.contains("Error: Evaluating invariant I failed on an initial state."),
+            "tlc {b}:\n{text}"
+        );
+        assert!(!text.contains("temporal property"), "tlc {b}:\n{text}");
+        assert_eq!(
+            text.matches("Error: Evaluating").count(),
+            1,
             "tlc {b}:\n{text}"
         );
         assert!(
             text.contains("2 states generated, 1 distinct states found, 1 states left on queue."),
+            "tlc {b}:\n{text}"
+        );
+    }
+}
+
+/// P2 (r10): temporal predicate P raises on `x = 0`, and as TLC computes Init again Q raises
+/// on `x = 1` (`ReplayTwice`). TLC 2026.12.01 prints one error block at Q's failure and exits
+/// 75 with `2 generated, 2 distinct, 2 queued`; `warpspec` reports Q alone, as a PROPERTY's
+/// predicate rather than an invariant
+#[test]
+fn init_replay_error_reports_the_second_atom_alone() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE ReplayTwice ----
+EXTENDS Integers
+VARIABLE x
+Init == x \\in 0..3
+Next == UNCHANGED x
+P == <>(IF x = 0 THEN 1 \\div x = 1 ELSE TRUE)
+Q == <>(IF x = 1 THEN 1 \\div (x - 1) = 1 ELSE TRUE)
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTIES P Q\n";
+    let stopped =
+        serde_json::json!({"depth": 1, "generated": 2, "distinct": 2, "queue": 2, "init": null});
+    let (spec, conf) = write_spec(dir.path(), "ReplayTwice", tla, cfg);
+    for b in BACKENDS {
+        let (code, v) = check(dir.path(), "ReplayTwice", tla, cfg, b, &[]);
+        assert_eq!(code, Some(75), "{b}: {v}");
+        assert_eq!(v["error"]["kind"], "property_evaluation", "{b}: {v}");
+        assert_eq!(v["error"]["property"], "Q: state predicate 1", "{b}: {v}");
+        assert!(v["error"]["invariant"].is_null(), "{b}: {v}");
+        assert!(v["violation"].is_null(), "{b}: {v}");
+        assert_eq!(v["runner"]["stopped_bfs"], stopped, "{b}: {v}");
+
+        let (code, text) = tlc(&spec, &conf, b, &[]);
+        assert_eq!(code, Some(75), "tlc {b}:\n{text}");
+        assert_eq!(text.matches("Error:").count(), 1, "tlc {b}:\n{text}");
+        assert!(
+            text.contains(
+                "Error: Evaluating the property's predicate Q: state predicate 1 failed on an initial state."
+            ),
+            "tlc {b}:\n{text}"
+        );
+        assert!(!text.contains("invariant"), "tlc {b}:\n{text}");
+        assert!(
+            text.contains("2 states generated, 2 distinct states found, 2 states left on queue."),
             "tlc {b}:\n{text}"
         );
     }
@@ -1493,7 +1615,8 @@ Live == <> (1 \\div x = 1)
 /// Init's second branch prints `"late-init"` and fails an Assert. TLC 2026.11.28 BFS stops at
 /// the division (exit 75, `1 generated, 0 distinct, 0 queued`) and prints nothing, while
 /// `-dfid 3` computes all of Init first, prints `"late-init"` and reports the Assert (exit 75).
-/// A `--compact` run, which would check Init out of TLC's order, is refused before it prints
+/// A `--compact` run checks Init in TLC's order too, so it stops at the division, printing
+/// nothing
 #[test]
 fn dfid_computes_init_past_a_pruned_invariant_error() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1535,8 +1658,11 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
         }
 
         let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, &["--compact", "64"]);
-        assert_eq!(code, Some(1), "compact {b}: {v}");
+        assert_eq!(code, Some(75), "compact {b}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "compact {b}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "compact {b}: {v}");
         assert_eq!(prints(&v), Vec::<String>::new(), "compact {b}: {v}");
+        assert_eq!(v["runner"]["stopped_bfs"], stopped, "compact {b}: {v}");
     }
 }
 
@@ -1764,7 +1890,11 @@ Inv == x # 1
             let (code, v) = run_case("InitPropError", err_tla, err_cfg, extra);
             assert_eq!(code, Some(75), "err {backend} {extra:?}: {v}");
             assert_eq!(
-                v["error"]["kind"], "evaluation",
+                v["error"]["kind"], "property_evaluation",
+                "err {backend} {extra:?}: {v}"
+            );
+            assert_eq!(
+                v["error"]["property"], "P: initial predicate",
                 "err {backend} {extra:?}: {v}"
             );
             assert_eq!(

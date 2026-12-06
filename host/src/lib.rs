@@ -935,26 +935,15 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                 {
                     o.insert("stopped_bfs".into(), at);
                 }
-                if let (Some(o), Some(atom)) = (out.as_object_mut(), stop.init_temporal) {
-                    o.insert("init_temporal_atom".into(), json!(atom));
-                }
                 if out.as_object().is_some_and(|o| !o.is_empty()) {
                     println!("{out}");
                 }
             } else if let Some(p) = e.downcast_ref::<init_order::PropertyError>() {
                 // TLC's totals after an error in a PROPERTY's initial predicate inside Init
-                let mut out = json!({"stopped_bfs": p.cutoff.stopped_bfs()});
-                if let Some(atom) = p.init_temporal {
-                    out["init_temporal_atom"] = json!(atom);
-                }
-                println!("{out}");
+                println!("{}", json!({"stopped_bfs": p.cutoff.stopped_bfs()}));
             } else if let Some(err) = e.downcast_ref::<generated::InitError>() {
                 // TLC's totals after a later Init branch or VIEW error inside Init
-                let mut out = json!({"stopped_bfs": err.cutoff.stopped_bfs()});
-                if let Some(atom) = err.init_temporal {
-                    out["init_temporal_atom"] = json!(atom);
-                }
-                println!("{out}");
+                println!("{}", json!({"stopped_bfs": err.cutoff.stopped_bfs()}));
             } else if let Some(d) = e.downcast_ref::<explore::Diagnosed>() {
                 // what --dump-dot and --coverage measured before another error stopped the run
                 println!("{}", d.diagnostics);

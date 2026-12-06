@@ -26,7 +26,7 @@ use crate::{Model, ModelMeta, Stop};
 #[allow(dead_code)]
 mod tier;
 
-use tier::{Config, Counts, Engine, Expanded, Faults, Misses, Shape, decode};
+use tier::{Config, Counts, Engine, Expanded, Faults, Misses, Overflowed, Shape, decode};
 
 /// The device side of the tier: the hot tier (the compact set), the level table, and the
 /// chunk, candidate and miss buffers
@@ -159,9 +159,14 @@ impl Engine for Cuda<'_> {
                 // kept go to the tier as misses, whose failed invariants outrank the overflow
                 self.misses(n_cand.min(self.cands), out)?;
             }
-            return Ok(Expanded::Overflow(Faults {
-                err: st[3] & (ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT),
-                inv: inv_code(st[4]),
+            // the kernels keep no order among a state's successors, so every error is one
+            // found before the overflow
+            return Ok(Expanded::Overflow(Overflowed {
+                before: Faults {
+                    err: st[3] & (ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT),
+                    inv: inv_code(st[4]),
+                },
+                after: Faults::default(),
             }));
         }
 
@@ -175,6 +180,7 @@ impl Engine for Cuda<'_> {
                 inv: inv_code(st[4]),
             },
             reached: Faults::default(),
+            late: Faults::default(),
         };
         self.misses(n_cand, out)?;
 

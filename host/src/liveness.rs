@@ -564,10 +564,14 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
             let name = live.atom_names.get(atom.fail as usize - 1).copied().unwrap_or("?");
             let mut status = json!({"status": "init_atom_error", "atom": name, "stopped_bfs": cutoff.stopped_bfs()});
             let mut rendered = None;
+            // TLC prints the atom's error once, then computes Init again with every check
+            // forced: a false check there it reports with its state, and an error raised there
+            // stops it alone, as TLC's one error block points at the replay's failure and
+            // counts what the replay counted
             match replay {
                 // every state passed, so TLC stops at a later branch of Init that raises, as it
                 // computes Init the second time, or else exits for the atom's error
-                None => crate::generated::init_error_after_temporal::<P>(name)?,
+                None => init_error::<P>()?,
                 Some(r) => {
                     let named = match r.fail {
                         LiveFail::Check(Live::Safety(f)) => false_invariant::<P>(f)?,
@@ -589,10 +593,10 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
                         }
                         // an error the second pass raised, TLC's error computing Init (exit 75)
                         (LiveFail::Check(Live::Safety(f)), None) => {
-                            return check_init_with::<P>(Stop { at: r.at, item: r.item, fail: f }, Some(cutoff), Some(name)).map(|()| None);
+                            return check_init_with::<P>(Stop { at: r.at, item: r.item, fail: f }, Some(cutoff)).map(|()| None);
                         }
                         (LiveFail::Check(Live::Error(code)) | LiveFail::Temporal(code), _) => {
-                            return Err(crate::init_order::PropertyError::after_temporal::<P>(code, cutoff, name).into());
+                            return Err(crate::init_order::PropertyError::at::<P>(code, cutoff).into());
                         }
                     }
                 }
