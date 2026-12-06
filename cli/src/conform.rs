@@ -339,6 +339,7 @@ fn check_options(opts: &ConformOptions) -> CheckOptions {
         no_deadlock: true,
         no_trace: false,
         trace_limit: None,
+        max_set_size: None,
         continue_search: false,
         cache_dir: opts.cache_dir.clone(),
         cache_max: opts.cache_max,

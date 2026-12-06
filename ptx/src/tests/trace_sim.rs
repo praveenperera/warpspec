@@ -589,7 +589,18 @@ fn interp_walk(
         let (mut code, mut kept, mut pick) = (0, 0u64, None);
         let mut ovf = false;
         let mut stop_gen = 0u64;
+        // a branch of `m` copies records its `m` pruned events at one `at_gen`, so each one
+        // after the failing one moves the stop back to an earlier copy
+        let mut tail: Option<u64> = None;
         for &ev in &rec.events {
+            let at = match ev {
+                RecEvent::Overflow { at_gen }
+                | RecEvent::Pruned { at_gen, .. }
+                | RecEvent::Emit { at_gen, .. } => at_gen,
+            };
+            if tail.is_some_and(|g| g != at || !matches!(ev, RecEvent::Pruned { .. })) {
+                tail = None;
+            }
             match ev {
                 RecEvent::Overflow { at_gen } => {
                     if !ovf && code == 0 {
@@ -598,13 +609,17 @@ fn interp_walk(
                     }
                 }
                 RecEvent::Pruned { code: c, at_gen } => {
-                    if !ovf && code == 0 {
+                    if tail.is_some() {
+                        stop_gen -= 1;
+                    } else if !ovf && code == 0 {
                         if trunc != 0 && c == trunc {
                             ovf = true;
                             stop_gen = at_gen;
+                            tail = Some(at_gen);
                         } else if c & prop == 0 && c != 0 {
                             code = c;
                             stop_gen = at_gen;
+                            tail = Some(at_gen);
                         }
                     }
                 }
@@ -802,6 +817,7 @@ fn simulation_matches_the_interpreter() {
         ("trace_twoinv", 50, 30, 2),
         ("trace_missionaries", 40, 30, 1),
         ("pruned_family", 40, 10, 4),
+        ("sim_pruned_copies", 4, 2, 1),
         ("ewd998_n3", 20, 40, 1),
     ] {
         let m = model(name);
@@ -825,7 +841,7 @@ fn simulation_matches_the_interpreter() {
             assert_eq!((u64::from(e.err), e.code), (ERR_INVARIANT, 1));
         }
     }
-    assert_eq!(runs, 16);
+    assert_eq!(runs, 18);
 
     let m = model("trace_diehard");
     let p = sim_ptx(&m);
@@ -841,6 +857,28 @@ fn simulation_matches_the_interpreter() {
         .map(|s| scalar(&interp_call(&it, "invariants_hold", s, None).expect("a code")))
         .collect();
     assert_eq!(mc.mem.words(codes, n), want);
+}
+
+/// A branch of several copies the CONSTRAINT prunes stops on its first copy, as TLC's
+/// simulator does: SimPrunedCopies generates `x = 1` eight times from Init, each pruned and
+/// failing Inv, and TLC -simulate counts 2 states generated, Init's and the first copy
+/// (tlc2 -simulate -depth 2 -seed 1)
+#[test]
+fn simulation_stops_on_a_pruned_branch_s_first_copy() {
+    let m = model("sim_pruned_copies");
+    let p = sim_ptx(&m);
+    let it = Interp::new(&m).expect("an interpreter");
+    for run in [
+        ptx_run(&m, &p, 1, 2, 1, true, 1),
+        interp_run(&m, &it, 1, 2, 1, true),
+    ] {
+        let (id, e) = want_failure(&run);
+        assert_eq!(
+            (id, u64::from(e.err), e.code, e.steps),
+            (0, ERR_INVARIANT, 1, 0)
+        );
+        assert_eq!(e.generated + m.meta.init_generated, 2);
+    }
 }
 
 fn want_failure(r: &Run) -> (u64, Ended) {

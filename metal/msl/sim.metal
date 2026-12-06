@@ -88,12 +88,16 @@ struct SimSink {
     uint stop_gen;
     uint code;
     bool ovf;
+    // set while the pruned calls since the failing one are the rest of its branch's copies
+    bool tail;
 
     void generated() {
         gen += 1;
+        tail = false;
     }
 
     void overflow() {
+        tail = false;
         if (!ovf && code == 0) {
             ovf = true;
             stop_gen = gen;
@@ -101,20 +105,27 @@ struct SimSink {
     }
 
     // TLC's simulator checks the successors the CONSTRAINT prunes too, in generation order; a
-    // sequence cut short there holds no value to check, which stops the walk as an overflow
+    // sequence cut short there holds no value to check, which stops the walk as an overflow.
+    // A branch of `m` copies calls generated() `m` times before its `m` pruned() calls, so
+    // each pruned() after the failing one moves the stop back to an earlier copy
     void pruned(uint c) {
-        if (!ovf && code == 0) {
+        if (tail) {
+            stop_gen -= 1;
+        } else if (!ovf && code == 0) {
             if (PRUNED_TRUNCATED != 0u && c == PRUNED_TRUNCATED) {
                 ovf = true;
                 stop_gen = gen;
+                tail = true;
             } else if ((c & PRUNED_PROPERTY) == 0u && c != 0) {
                 code = c;
                 stop_gen = gen;
+                tail = true;
             }
         }
     }
 
     void emit(thread const State& t) {
+        tail = false;
         if (!ovf && code == 0) {
             uint c = invariants_hold(t);
             if (c != 0) {
@@ -138,6 +149,7 @@ inline uint ws_sim_step(thread State& s, thread Walk& w, bool deadlock) {
     k.stop_gen = 0;
     k.code = 0;
     k.ovf = false;
+    k.tail = false;
     uint n = successors(s, k);
     w.rng = k.rng;
     uint code = k.code;

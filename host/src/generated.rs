@@ -337,6 +337,10 @@ pub enum TraceRebuild {
     /// `overflow_next` after a pruning fault, or pruned successors across multiple actions
     /// could pass TLC's trace-rebuild cap)
     Unknown,
+    /// Whether TLC recovers an earlier state of the trace by its fingerprint is unknown: under
+    /// VIEW or SYMMETRY it fingerprints a pruned successor the search never did, or Next
+    /// generates more successors there than TLC's `StateVec` cap
+    RecoverUnknown,
 }
 
 impl TraceRebuild {
@@ -346,6 +350,7 @@ impl TraceRebuild {
             Self::Raised(r) => r.name(),
             Self::TooManyNextStates => "too_many_next_states",
             Self::Unknown => "unknown",
+            Self::RecoverUnknown => "recover_unknown",
         }
     }
 }
@@ -892,7 +897,14 @@ pub struct TraceArgs {
     /// The most states the trace search may keep
     #[arg(long, default_value_t = 1 << 26)]
     pub trace_limit: u64,
+    /// TLC's `-maxSetSize`, the most successors one action may generate as TLC rebuilds a
+    /// trace step (its `StateVec` cap)
+    #[arg(long, default_value_t = TLC_MAX_SET_SIZE, value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_set_size: u64,
 }
+
+/// TLC's default `-maxSetSize`
+pub const TLC_MAX_SET_SIZE: u64 = 1_000_000;
 
 /// Whether the model writes TLC's registers as it runs, which ties each check to the order
 /// TLC makes it in
@@ -981,6 +993,13 @@ pub(crate) fn traced<P: Spec>(
     };
     if !t.no_trace {
         let found = exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(stop.cause.target(), checks, threads, t.trace_limit));
+        // TLC recovers the states before the last step by fingerprint, before it prints any
+        // of them or meets the last step
+        if let Ok(p) = &found
+            && !p.fingerprint_steps().iter().all(|r| r.clean(t.max_set_size))
+        {
+            stop.rebuild = Some(TraceRebuild::RecoverUnknown);
+        }
         match found.and_then(|p| trace::render::<P>(&p, inv, checks)) {
             Ok(r) => stop.trace = Some(r),
             Err(e) => eprintln!("no counterexample trace: {e}"),

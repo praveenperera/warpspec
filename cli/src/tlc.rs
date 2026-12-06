@@ -97,9 +97,10 @@ Options:
   -dfid N             depth-first iterative deepening to behaviors of at most N states
   -simulate [num=N]   walk N random behaviors [default: 10000, where TLC's is unbounded]
   -depth N            with -simulate, the most steps a behavior takes [default: 100]
-  -seed N             with -simulate, the seed of every random choice; a search
-                      reports it as the config record's seed, and without -seed
-                      refuses to read it, as TLC picks one at random
+  -seed N             with -simulate, TLC's seed: a walk that reaches a random choice
+                      is refused, as TLC draws its own; a search reports it as the
+                      config record's seed, and without -seed refuses to read it, as
+                      TLC picks one at random
   -fp N               which of TLC's 131 fingerprint polynomials the config record's
                       fingerprint reports; warpspec fingerprints states its own way, and
                       without -fp refuses to read it, as TLC picks one at random
@@ -126,7 +127,9 @@ Options:
                       added to the spec's EXTENDS, before the cfg's _POSSIBLE predicates and
                       POSTCONDITIONs; may be given more than once
   -userFile FILE      write what Print and PrintT print to FILE instead of stdout
-  -cleanup, -terse, -gzip, -fpbits N, -fpmem X, -maxSetSize N, -noGenerateSpecTE,
+  -maxSetSize N       the most successors one action may generate as TLC recovers a
+                      counterexample's earlier states [default: 1000000]
+  -cleanup, -terse, -gzip, -fpbits N, -fpmem X, -noGenerateSpecTE,
   -teSpecOutDir DIR, -lncheck WHEN, -aril N
                       accepted and ignored with a warning: they tune TLC itself
   -generateSpecTE, -debugger
@@ -186,14 +189,6 @@ const IGNORED: &[(&str, Takes, &str)] = &[
         "-fpmem",
         Takes::Fraction,
         "warpspec sizes its fingerprint table itself",
-    ),
-    (
-        "-maxSetSize",
-        Takes::Integer {
-            min: 1,
-            max: i32::MAX as i64,
-        },
-        "warpspec has no limit on the sets it enumerates",
     ),
     (
         "-teSpecOutDir",
@@ -259,6 +254,10 @@ pub struct Invocation {
     /// `TLCGet("config").fingerprint` reports TLC's polynomial N; without it TLC picks one at
     /// random, so reading it is refused
     pub fp: Option<FpIndex>,
+    /// `-maxSetSize N`: the most successors one action may generate as TLC rebuilds a step of
+    /// a counterexample, past which it stops printing it (its `StateVec` cap); warpspec still
+    /// sets no limit on the sets it enumerates, as at TLC's default
+    pub max_set_size: Option<u64>,
     /// The last `-userFile FILE`, where what Print and PrintT print goes instead of the
     /// standard output; reading the command line created, and so truncated, each one given,
     /// as TLC does, before it reads the options after it
@@ -353,6 +352,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         postconditions: Vec::new(),
         seed: None,
         fp: None,
+        max_set_size: None,
         user_file: None,
         ignored: Vec::new(),
         lib_first: Vec::new(),
@@ -397,7 +397,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 let n: i64 = v
                     .parse()
                     .map_err(|_| bad("-seed", &v, "expected an integer".into()))?;
-                seed = Some(n as u64);
+                seed = Some(n);
             }
             "-fp" => {
                 let v = value("-fp")?;
@@ -408,6 +408,21 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                         format!("expected an integer from 0 to {}", FpIndex::MAX),
                     )
                 })?);
+            }
+            "-maxSetSize" => {
+                let v = value("-maxSetSize")?;
+                inv.max_set_size = Some(
+                    v.parse::<u64>()
+                        .ok()
+                        .filter(|n| (1..=i32::MAX as u64).contains(n))
+                        .ok_or_else(|| {
+                            bad(
+                                "-maxSetSize",
+                                &v,
+                                format!("expected an integer from 1 to {}", i32::MAX),
+                            )
+                        })?,
+                );
             }
             "-checkpoint" => {
                 let v = value("-checkpoint")?;
@@ -569,7 +584,10 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 traces,
                 workers,
                 depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
-                seed.unwrap_or_else(check::random_seed),
+                seed.map_or_else(
+                    || runner::SimSeed::Own(check::random_seed()),
+                    runner::SimSeed::Tlc,
+                ),
             )
             .map_err(|why| {
                 bad(
@@ -586,7 +604,8 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 .push(("-depth".into(), "it applies only to -simulate"));
         }
     }
-    inv.seed = seed;
+    // TLCGet("config").seed reads the long's bits back as TLC's
+    inv.seed = seed.map(|n| n as u64);
     // TLC writes no counterexample file under either
     if (inv.continue_search || inv.dfid.is_some()) && !inv.trace_output.no_dumps() {
         inv.trace_output.clear_dumps();
@@ -843,6 +862,7 @@ impl Invocation {
             no_deadlock: self.no_deadlock,
             no_trace: false,
             trace_limit: None,
+            max_set_size: self.max_set_size,
             continue_search: self.continue_search,
             // TLC's own integers and sequences need no layout, so an overflow of the inferred
             // one widens it as `warpspec check` does
@@ -858,6 +878,7 @@ impl Invocation {
                 dump: self.dump.clone(),
                 coverage: self.coverage,
                 possible_log: None,
+                dump_stage: None,
             },
             trace_output: self.trace_output.clone(),
             symmetry_liveness: Some(SymmetryRequest::tlc(
@@ -2514,7 +2535,7 @@ mod tests {
             .expect("a simulation");
         assert_eq!(
             (sim.traces, sim.depth, sim.seed, sim.num),
-            (7, 9, -3i64 as u64, Some(7))
+            (7, 9, runner::SimSeed::Tlc(-3), Some(7))
         );
         // each of TLC's workers walks num behaviors
         let sim = parsed(&["-workers", "3", "-simulate", "num=2", "S"]).expect("parses");
@@ -2656,8 +2677,6 @@ mod tests {
         let accepted = [
             ("-fpbits", "0"),
             ("-fpbits", "30"),
-            ("-maxSetSize", "1"),
-            ("-maxSetSize", "2147483647"),
             ("-aril", "-1"),
             ("-aril", "2147483648"),
             ("-fpmem", "0"),
@@ -2666,6 +2685,12 @@ mod tests {
         for (flag, v) in accepted {
             let inv = parsed(&[flag, v, "S"]).unwrap_or_else(|e| panic!("{flag} {v}: {e}"));
             assert_eq!(inv.ignored[0].0, flag);
+        }
+        // -maxSetSize caps the trace's rebuild
+        for v in ["1", "2147483647"] {
+            let inv = parsed(&["-maxSetSize", v, "S"]).unwrap_or_else(|e| panic!("{v}: {e}"));
+            assert_eq!(inv.max_set_size.map(|n| n.to_string()).as_deref(), Some(v));
+            assert!(inv.ignored.is_empty(), "{:?}", inv.ignored);
         }
         // -fp is parsed, for the config record's fingerprint, which TLC picks at random
         // without it

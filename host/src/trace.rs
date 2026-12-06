@@ -293,12 +293,93 @@ pub struct Path<St> {
     pub end: Option<usize>,
     /// The pruned state that fails, after `states`, when no kept state does
     pub pruned: Option<PrunedEnd>,
+    /// How TLC recovers `states[i + 1]` from `states[i]` by its fingerprint, for each step
+    pub recover: Vec<Recover>,
+}
+
+/// What TLC meets recovering a trace state from the one before it by fingerprint
+/// (`Tool.getState(fp, s)`): it generates the successors of each action in turn, without
+/// CONSTRAINT or ACTION_CONSTRAINT, and fingerprints each until one matches
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Recover {
+    /// Successors Next generated from the step's source, every action's, kept and pruned
+    pub generated: u64,
+    /// Whether TLC surely finds the step's state as the search did: no successor failed to
+    /// build, and under VIEW or SYMMETRY no pruned successor, whose fingerprint the search
+    /// never took, comes before the one that matches, where TLC may fail evaluating its VIEW
+    /// or recover that pruned state instead
+    pub sure: bool,
+}
+
+impl Recover {
+    /// Whether TLC surely recovers the step under its `StateVec` cap of `cap` successors an
+    /// action, which the step stays under when Next as a whole does
+    pub fn clean(self, cap: u64) -> bool {
+        self.sure && self.generated <= cap
+    }
+}
+
+/// How TLC recovers `to` from `from` by its fingerprint, which the sink reads from Next in
+/// the order TLC generates the successors
+fn recover<P: Spec>(from: &P::St, to: &P::St) -> Recover {
+    struct Step<P: Spec> {
+        want: u64,
+        generated: u64,
+        kept_before: u64,
+        matched: bool,
+        pruned_before: bool,
+        failed: bool,
+        _model: std::marker::PhantomData<P>,
+    }
+    impl<P: Spec> GenSink<P::St> for Step<P> {
+        const PLACED: bool = true;
+
+        fn generated(&mut self) {
+            self.generated += 1;
+        }
+
+        fn emit(&mut self, t: &P::St) {
+            if self.matched {
+                return;
+            }
+            if P::fingerprint(t) == self.want {
+                self.matched = true;
+                // every successor before this one that Next did not emit was pruned
+                self.pruned_before = self.generated - 1 > self.kept_before;
+            } else {
+                self.kept_before += 1;
+            }
+        }
+
+        fn overflow(&mut self) {
+            // TLC generates the whole action, so a failure after the match fails it too
+            self.failed = true;
+        }
+
+        fn pruned(&mut self, _: u32) {}
+    }
+    let mut step = Step::<P> { want: P::fingerprint(to), generated: 0, kept_before: 0, matched: false, pruned_before: false, failed: false, _model: std::marker::PhantomData };
+    P::successors(from, false, &mut step);
+    let fingerprints_pruned = P::meta().view || P::meta().symmetry;
+    Recover { generated: step.generated, sure: step.matched && !step.failed && !(fingerprints_pruned && step.pruned_before) }
 }
 
 impl<St> Path<St> {
     /// The states the trace shows, the pruned one it ends in included
     pub(crate) fn len(&self) -> usize {
         self.states.len() + usize::from(self.pruned.is_some())
+    }
+
+    /// The steps TLC's breadth-first search recovers by fingerprint as it prints the trace
+    /// (`TLCTrace.printTrace`): each to the state whose expansion stopped it. The step to a
+    /// failing successor after it TLC finds by the successor itself
+    pub(crate) fn fingerprint_steps(&self) -> &[Recover] {
+        match (&self.pruned, self.target) {
+            (Some(_), _) | (None, Target::Deadlock | Target::Overflow) => &self.recover,
+            (None, Target::Invariant(_) | Target::Property(..)) => {
+                &self.recover[..self.recover.len().saturating_sub(1)]
+            }
+        }
     }
 }
 
@@ -870,6 +951,7 @@ pub fn path_through_regs<P: Spec>(target: Target, states: Vec<P::St>, regs: &[BT
 fn path_through_with<P: Spec>(target: Target, states: Vec<P::St>, end: Option<usize>, writes: bool, mut before: impl FnMut(usize)) -> Result<Path<P::St>> {
     crate::progress::pause();
     let mut slots = Vec::with_capacity(states.len().saturating_sub(1));
+    let mut recovers = Vec::with_capacity(states.len().saturating_sub(1));
     // naming a step's slot evaluates Next again, which prints nothing a second time; with the
     // registers put back for each step, a slot reads what a sibling before it wrote, as in the
     // search
@@ -881,6 +963,9 @@ fn path_through_with<P: Spec>(target: Target, states: Vec<P::St>, end: Option<us
         crate::rt::expand_begin();
         let k = slot_between::<P>(&w[0], &w[1]).ok_or_else(|| eyre!("no slot builds trace state {} from state {}", j + 2, j + 1))?;
         slots.push(k);
+        before(j);
+        crate::rt::expand_begin();
+        recovers.push(recover::<P>(&w[0], &w[1]));
         Ok::<(), color_eyre::Report>(())
     });
     // the last state is expanded again to name an action that fails from it, under the
@@ -891,7 +976,7 @@ fn path_through_with<P: Spec>(target: Target, states: Vec<P::St>, end: Option<us
     crate::rt::mute(was);
     named?;
 
-    Ok(Path { target, states, slots, end, pruned: None })
+    Ok(Path { target, states, slots, end, pruned: None, recover: recovers })
 }
 
 /// `path` extended past its last state to the first pruned successor that fails with `code`
@@ -924,6 +1009,7 @@ pub fn pruned_init<St>(target: Target, j: usize) -> Path<St> {
         slots: Vec::new(),
         end: None,
         pruned: Some(PrunedEnd::Init(j)),
+        recover: Vec::new(),
     }
 }
 

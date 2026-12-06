@@ -62,6 +62,10 @@
 - Under a `VIEW`, a liveness check stops with an error when any fair accepting component, not only the one it reports, has a step whose concrete replay TLC can fail on, or when multiple incomparable fair accepting components make TLC's counterexample depend on its fingerprint order.
 - `Init`, and an action's `x' \in S` over a set of records, functions, tuples or subsets, take strings in TLC's order too. `Init == x \in {"zz", "aa"}` under a `VIEW` every state shares kept `"aa"` and could pass a property TLC finds violated on `"zz"`; without a `VIEW` the first trace could differ from TLC's.
 - Under a `VIEW`, a liveness check also stops with an error when some shortest stem into the reported component, which TLC may replay in place of the reported one depending on its fingerprint order, reaches a concrete state with no step to the stem's next view, where TLC fails with "Failed to recover the next state from its fingerprint".
+- `warpspec tlc -simulate -seed N` refuses a walk that reaches a draw (exit 1) instead of answering for a behavior TLC's simulator, which draws from Java's generator, never walks; without `-seed` the walk is warpspec's own. A negative seed prints as TLC prints it.
+- A simulation stops a step's effects at the first successor that fails, so a later successor's `Print` no longer appears, and a failure on a `CONSTRAINT`-pruned branch of several copies counts the generated states up to its first copy on Metal and NVIDIA GPUs too.
+- With `_POSSIBLE`, an error evaluating a predicate on an initial state leaves `-dump`'s file empty (and the DOT file with only its frame), as TLC's is, instead of the whole state graph.
+- `warpspec tlc -maxSetSize N` sets the limit TLC's trace recovery checks instead of being ignored, and a counterexample whose earlier states TLC would recover by fingerprinting a successor the `CONSTRAINT` pruned, under a `VIEW` or `SYMMETRY`, is refused before the trace prints, a `-dumpTrace` file is written or a `POSTCONDITION` runs.
 
 ## [0.2.1] - 2026-12-03
 

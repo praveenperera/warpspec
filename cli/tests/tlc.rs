@@ -756,7 +756,9 @@ fn continue_reports_violations_before_an_init_error() {
 /// A simulated step that writes a register and then fails replays its fault from the
 /// registers the step read, and each step of its trace from the registers the walk read there,
 /// with a trace and without one; TLC's simulator reports the same Assert, under its exit code
-/// for any error there, 255
+/// for any error there, 255, whatever its seed, as every step has one successor. `warpspec
+/// tlc` walks without `-seed`, which it refuses where Next's two slots meet effects, as it
+/// cannot tell TLC's actions apart within them
 #[test]
 fn simulation_replays_a_fault_from_the_registers_before_its_step() {
     for spec in [
@@ -765,6 +767,8 @@ fn simulation_replays_a_fault_from_the_registers_before_its_step() {
     ] {
         let args = ["-simulate", "num=5", "-depth", "5", "-seed", "1", spec];
         let out = tlc(&args);
+        assert_eq!(out.status.code(), Some(1), "{spec}: {}", stdout(&out));
+        let out = tlc(&["-simulate", "num=5", "-depth", "5", spec]);
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(255), "{spec}: {text}");
         assert!(
@@ -5021,13 +5025,23 @@ const WALK_READS: [WalkRead; 2] = [
     },
 ];
 
-/// Each of [`WALK_READS`] stops on both CPU backends rather than answer from warpspec's walks
+/// Each of [`WALK_READS`] stops on both CPU backends rather than answer from warpspec's walks:
+/// under TLC's `-seed` at the walk's first draw, and on warpspec's own walk at the read
 #[test]
 fn a_simulation_s_walk_counts_are_not_tlcs() {
     for c in &WALK_READS {
         for backend in BACKENDS {
             let work = workdir(c.files);
             let args = [&["-workers", "1"][..], c.args].concat();
+            let out = tlc_on(backend, work.path(), &args);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(1), "{backend} {args:?}: {text}");
+            assert!(
+                text.contains("warpspec does not reproduce the draws of TLC's simulator for -seed"),
+                "{backend} {args:?}: {text}"
+            );
+            let seed = args.iter().position(|&a| a == "-seed").expect("a -seed");
+            let args = [&args[..seed], &args[seed + 2..]].concat();
             let out = tlc_on(backend, work.path(), &args);
             let text = stdout(&out);
             assert_eq!(out.status.code(), Some(1), "{backend} {args:?}: {text}");

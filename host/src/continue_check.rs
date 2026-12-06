@@ -362,7 +362,7 @@ mod tests {
     use crate::generated::{continue_all, trace_deadlock, trace_pruned, trace_pruned_init, trace_twoinv};
 
     fn args(no_trace: bool) -> TraceArgs {
-        TraceArgs { trace: !no_trace, no_trace, trace_limit: 1 << 20 }
+        TraceArgs { trace: !no_trace, no_trace, trace_limit: 1 << 20, max_set_size: crate::generated::TLC_MAX_SET_SIZE }
     }
 
     /// (kind, name, states, depth, the trace's last `x` or `pc`) of each failure

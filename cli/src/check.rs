@@ -191,6 +191,9 @@ pub struct CheckOptions {
     pub auto_widen: bool,
     pub no_trace: bool,
     pub trace_limit: Option<u64>,
+    /// TLC's `-maxSetSize`: the cap on one action's successors as TLC rebuilds a trace step;
+    /// TLC's default without one
+    pub max_set_size: Option<u64>,
     /// `--continue`: search on past every failure and report them all
     pub continue_search: bool,
     pub cache_dir: Option<PathBuf>,
@@ -347,6 +350,11 @@ pub fn run(mut opts: CheckOptions) -> Report {
     };
     if let Some(s) = &possible {
         opts.diagnostics.possible_log = Some(s.path().join("witness.jsonl"));
+        // a _POSSIBLE predicate replayed after the search may stop TLC before it wrote any
+        // state, or partway, so the dump waits in the scratch space until that is known
+        if opts.diagnostics.dump.is_some() {
+            opts.diagnostics.dump_stage = Some(s.path().join("dump"));
+        }
     }
     let hide_trace = opts.no_trace;
     if opts.no_trace
@@ -494,11 +502,62 @@ pub fn run(mut opts: CheckOptions) -> Report {
                 format!("not checked again with a wider layout: {why}"),
             );
         }
+        if let (Some(stage), Some(dump)) = (&opts.diagnostics.dump_stage, &opts.diagnostics.dump)
+            && let Err(e) = settle_dump(stage, dump, &mut draft)
+        {
+            verdict = Verdict::Stopped(Stop::new(StopKind::Runner, e));
+        }
         drop(possible);
         draft.auto_widen = Some((log, widen::Room::of(&opts.generator)));
         draft.timings.total_s = start.elapsed().as_secs_f64();
         return Report { draft, verdict };
     }
+}
+
+/// Moves the state dump the runner wrote to `stage` to its own path, as TLC wrote it: whole
+/// when no `_POSSIBLE` predicate stopped TLC first, with no state when one stopped it on an
+/// initial state, and not at all when one stopped it where what TLC had written is not known,
+/// a check that stops with no verdict
+fn settle_dump(stage: &Path, dump: &runner::StateDump, draft: &mut Draft) -> Result<(), String> {
+    let d = &mut draft.diagnostics;
+    let fail = |e: std::io::Error| format!("writing {}: {e}", dump.path.display());
+    match draft.possible_stop {
+        None => {
+            // the scratch space may be on another file system than the dump
+            if stage.exists() {
+                std::fs::copy(stage, &dump.path).map_err(fail)?;
+            }
+            if let Some(s) = &mut d.dump_states {
+                s.path.clone_from(&dump.path);
+            }
+            if let Some(s) = &mut d.dump_dot {
+                s.path.clone_from(&dump.path);
+            }
+        }
+        Some(crate::postcondition::PossibleStop::Init) => {
+            let format = match dump.format {
+                runner::DumpFormat::Dot { labels, colorize } => {
+                    tla_gpu_host::dump::Format::Dot { labels, colorize }
+                }
+                runner::DumpFormat::States => tla_gpu_host::dump::Format::States,
+            };
+            tla_gpu_host::dump::empty(&dump.path, format).map_err(|e| format!("{e:#}"))?;
+            if let Some(s) = &mut d.dump_states {
+                s.path.clone_from(&dump.path);
+                s.states = 0;
+            }
+            if let Some(s) = &mut d.dump_dot {
+                s.path.clone_from(&dump.path);
+                (s.nodes, s.edges) = (0, 0);
+            }
+        }
+        Some(crate::postcondition::PossibleStop::Unknown) => {
+            d.dump_states = None;
+            d.dump_dot = None;
+        }
+    }
+    let _ = std::fs::remove_file(stage);
+    Ok(())
 }
 
 /// The stop for a simulation whose behavior failed on an error its CONSTRAINT or
@@ -559,13 +618,19 @@ fn unsettled_level(opts: &CheckOptions, draft: &mut Draft, verdict: &mut Verdict
 /// totals at it, or cannot tell whether TLC fails rebuilding its counterexample's last step,
 /// before trace formatting, trace dumps, or postconditions run on a verdict TLC does not make
 fn resolve_unknown_stop(draft: &mut Draft, verdict: &mut Verdict) {
-    let unknown_rebuild = draft
+    let unknown = draft
         .rebuild
         .as_ref()
-        .is_some_and(|r| r.kind == crate::outcome::TraceRebuild::Unknown);
-    let why = match &draft.stopped_bfs {
-        Some(StopTotals::Unknown(why)) => Some(why.clone()),
-        _ if unknown_rebuild => Some(
+        .map(|r| r.kind)
+        .filter(|k| k.unknown());
+    let unknown_rebuild = unknown.is_some();
+    let why = match (&draft.stopped_bfs, unknown) {
+        (Some(StopTotals::Unknown(why)), _) => Some(why.clone()),
+        (_, Some(crate::outcome::TraceRebuild::RecoverUnknown)) => Some(
+            "whether TLC recovers the counterexample's earlier states by fingerprint is not known: under VIEW or SYMMETRY it fingerprints successors the CONSTRAINT pruned, which the search never did, or an action there generates more successors than its -maxSetSize"
+                .to_string(),
+        ),
+        (_, Some(_)) => Some(
             "whether TLC fails rebuilding the counterexample's last step is not known".to_string(),
         ),
         _ => None,
@@ -994,7 +1059,7 @@ pub(crate) fn prepare(
     let flags = GenFlags {
         seed: match (opts.seed, opts.simulate) {
             (Some(s), _) => RunSeed::Given(s),
-            (None, Some(sim)) => RunSeed::Picked(sim.seed),
+            (None, Some(sim)) => RunSeed::Picked(sim.seed.bits()),
             (None, None) => RunSeed::Random,
         },
         simulate: opts.simulate.map(|s| SimulateMode {
@@ -1179,7 +1244,7 @@ pub(crate) fn prepare(
                 .expect("a GPU check's generation, run or recorded, holds its blockers");
             // a simulation checks the PROPERTIES on each behavior, on the CPU
             let blockers = match opts.simulate {
-                Some(_) => crate::gpu_sim::for_simulation(blockers),
+                Some(sim) => crate::gpu_sim::for_simulation(blockers, sim.seed),
                 None => blockers,
             };
             if blockers.is_empty() {
@@ -2177,6 +2242,7 @@ pub fn run_plan(opts: &CheckOptions, gpu: bool) -> RunPlan {
             checkpoint: opts.checkpoint.clone(),
             gpu,
             trace_limit: opts.trace_limit,
+            max_set_size: opts.max_set_size,
             continue_search: opts.continue_search,
             diagnostics: opts.diagnostics.clone(),
             symmetry_liveness: SymmetryLiveness::default(),

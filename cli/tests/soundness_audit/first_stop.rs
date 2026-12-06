@@ -987,8 +987,12 @@ C == IF x = 1 THEN Assert(FALSE, \"constraint fails\") ELSE TRUE
             "order check {b}: {v}"
         );
 
+        // TLC's answer holds for any seed, as the first successor fails; under -seed warpspec
+        // refuses the step's two slots, which it cannot tell from two of TLC's actions
         let (code, text) =
             crate::support::tlc(d, b, &["-simulate", "num=1", "-seed", "1", "ReviewOrder"]);
+        assert_eq!(code, Some(1), "order tlc seeded {b}: {text}");
+        let (code, text) = crate::support::tlc(d, b, &["-simulate", "num=1", "ReviewOrder"]);
         assert_eq!(code, Some(13), "order tlc {b}: {text}");
         assert!(
             text.contains("Action property Prop is violated.")
@@ -1025,19 +1029,19 @@ C == IF x = 1 THEN Assert(FALSE, \"constraint fails\") ELSE TRUE
         );
         assert_eq!(v["trace"][0]["vars"]["x"], 0, "assert check {b}: {v}");
 
-        let (code, text) = crate::support::tlc(
-            d,
-            b,
-            &[
-                "-simulate",
-                "num=1",
-                "-seed",
-                "1",
-                "-config",
-                "SimAssert.cfg",
-                "ReviewOrder",
-            ],
-        );
+        let seeded = [
+            "-simulate",
+            "num=1",
+            "-seed",
+            "1",
+            "-config",
+            "SimAssert.cfg",
+            "ReviewOrder",
+        ];
+        let (code, text) = crate::support::tlc(d, b, &seeded);
+        assert_eq!(code, Some(1), "assert tlc seeded {b}: {text}");
+        let unseeded = [&seeded[..2], &seeded[4..]].concat();
+        let (code, text) = crate::support::tlc(d, b, &unseeded);
         assert_eq!(code, Some(255), "assert tlc {b}: {text}");
         assert!(
             text.contains("TLC threw an unexpected exception.")

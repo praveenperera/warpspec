@@ -52,3 +52,15 @@ mod successor_order;
 
 #[path = "soundness_audit/primed_split.rs"]
 mod primed_split;
+
+#[path = "soundness_audit/tlc_seed.rs"]
+mod tlc_seed;
+
+#[path = "soundness_audit/sim_effects.rs"]
+mod sim_effects;
+
+#[path = "soundness_audit/possible_dump.rs"]
+mod possible_dump;
+
+#[path = "soundness_audit/trace_rebuild.rs"]
+mod trace_rebuild;

@@ -2181,7 +2181,7 @@ mod tests {
             liveness_engine: Default::default(),
             symmetry_liveness: Default::default(),
             live_caps: Default::default(),
-            trace: TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20 },
+            trace: TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, max_set_size: crate::generated::TLC_MAX_SET_SIZE },
         }
     }
 
@@ -2227,7 +2227,7 @@ mod tests {
         let t = args(None, true).trace;
         // --continue and --dfid run the same model through their own drivers
         // a fixed seed walks the same behaviors on one worker, so both runs see the same states
-        let sim = crate::simulate::SimArgs { num_traces: 200, depth: 20, seed: Some(11), replay: None };
+        let sim = crate::simulate::SimArgs { num_traces: 200, depth: 20, seed: Some(11), replay: None, refuse_draws: false };
         let safety = GenArgs { skip_liveness: true, ..args(None, true) };
         let others = (!bfs_only).then(|| {
             (
@@ -2652,12 +2652,12 @@ mod tests {
             3
         }
 
-        let vars = [StrRef::from_str("x")];
-        let slots = [StrRef::from_str("Next"), StrRef::from_str("Next"), StrRef::from_str("Next")];
-        let invs = [StrRef::from_str("Inv")];
+        let vars = [str_ref("x")];
+        let slots = [str_ref("Next"), str_ref("Next"), str_ref("Next")];
+        let invs = [str_ref("Inv")];
         let meta = ModelAbiMeta {
             words: 1,
-            name: StrRef::from_str("Rebuild"),
+            name: str_ref("Rebuild"),
             check_deadlock: true,
             has_symmetry: false,
             has_view: false,
@@ -2691,7 +2691,7 @@ mod tests {
                 intern: std::ptr::null(),
                 overflow_fault: Some(overflow_fault),
                 action_fault: None,
-                init_error: StrRef::from_str(""),
+                init_error: str_ref(""),
                 successors_batch: None,
                 overflow_site: None,
                 live_tableau: None,

@@ -54,6 +54,11 @@ pub struct SimArgs {
     /// counterexample of a behavior the GPU found failing
     #[arg(long, value_name = "N", requires = "seed")]
     pub replay: Option<u64>,
+    /// Stop with an error at the first choice whose outcome depends on a random draw, for a
+    /// seed TLC's simulator draws from in its own way (`warpspec tlc -seed`): a walk with no
+    /// such choice is the one TLC walks from any seed
+    #[arg(long)]
+    pub refuse_draws: bool,
 }
 
 /// A seed for a run that names none: 53 bits, so a JSON reader that holds numbers as doubles
@@ -129,12 +134,58 @@ struct Expansion<St> {
     /// successor as Next generates it, as TLC checks them, with their codes in `codes`
     check: Option<fn(&St) -> u32>,
     codes: Vec<u32>,
+    /// For a model that calls the checker's runtime, how the walk judges a successor as Next
+    /// emits it, so its effects stop at the first that fails, as TLC's simulator stops there
+    halt: Option<Halt<St>>,
+}
+
+/// What a sink needs to judge each successor of `cur` as Next emits it: the state it expands
+/// and whether the walk checks the PROPERTIES' `[][A]_v` conjuncts
+struct Halt<St> {
+    cur: Option<St>,
+    props: bool,
+    bits: Vec<u64>,
+    /// Whether a `[][A]_v` conjunct fails or raises an error on the kept step `cur -> t`
+    action_fails: fn(&St, &St, &mut Vec<u64>) -> bool,
+    /// Whether a pruned successor's failure code stops the walk, PROPERTY conjuncts only when
+    /// the walk checks them
+    pruned_fails: fn(u32, bool) -> bool,
+}
+
+/// [`Halt::action_fails`] for model `P`
+fn action_fails<P: Spec>(cur: &P::St, t: &P::St, bits: &mut Vec<u64>) -> bool {
+    kept_action_fault::<P>(cur, t, bits).is_some()
+}
+
+/// [`Halt::pruned_fails`] for model `P`, as the walk's event loop classifies the code
+fn pruned_fails<P: Spec>(code: u32, props: bool) -> bool {
+    match PrunedFail::parse::<P>(code) {
+        PrunedFail::Invariant(_) | PrunedFail::Truncated => true,
+        PrunedFail::Property { .. } => props,
+    }
 }
 
 impl<St: Copy> Expansion<St> {
-    fn new<P: Spec<St = St>>() -> Self {
+    fn new<P: Spec<St = St>>(props: bool) -> Self {
         let check = P::meta().runtime.map(|_| P::invariants_hold as fn(&St) -> u32);
-        Self { kept: Vec::new(), generated: 0, events: Vec::new(), check, codes: Vec::new() }
+        let halt = P::meta().runtime.map(|_| Halt { cur: None, props, bits: Vec::new(), action_fails: action_fails::<P>, pruned_fails: pruned_fails::<P> });
+        Self { kept: Vec::new(), generated: 0, events: Vec::new(), check, codes: Vec::new(), halt }
+    }
+
+    /// Readies the sink for the successors of `cur`
+    fn expand(&mut self, cur: &St) {
+        self.clear();
+        if let Some(h) = &mut self.halt {
+            h.cur = Some(*cur);
+        }
+    }
+
+    /// Stops the effects of the rest of the expansion at a successor that fails, as TLC's
+    /// simulator throws at the first and evaluates nothing after it
+    fn halt(&self) {
+        if self.halt.is_some() && !crate::rt::halted() {
+            crate::rt::halt();
+        }
     }
 
     fn clear(&mut self) {
@@ -156,7 +207,16 @@ impl<St: Copy> GenSink<St> for Expansion<St> {
 
     fn emit(&mut self, s: &St) {
         if let Some(check) = self.check {
-            self.codes.push(check(s));
+            let c = check(s);
+            self.codes.push(c);
+            let fails = c != 0
+                || self.halt.as_mut().is_some_and(|h| match (h.props, h.cur) {
+                    (true, Some(cur)) => (h.action_fails)(&cur, s, &mut h.bits),
+                    _ => false,
+                });
+            if fails {
+                self.halt();
+            }
         }
         let idx = self.kept.len();
         self.kept.push(*s);
@@ -164,10 +224,16 @@ impl<St: Copy> GenSink<St> for Expansion<St> {
     }
 
     fn overflow(&mut self) {
+        self.halt();
         self.events.push(Event::Overflow { at_gen: self.generated });
     }
 
     fn pruned(&mut self, code: u32) {
+        if let Some(h) = &self.halt
+            && (h.pruned_fails)(code, h.props)
+        {
+            self.halt();
+        }
         self.events.push(Event::Pruned { code, at_gen: self.generated });
     }
 }
@@ -199,6 +265,40 @@ enum Fault<St> {
     /// Evaluating a PROPERTY's atom raised an error, which stops the run as it stops the
     /// liveness pass
     Atom(Report),
+    /// Under `--refuse-draws`, a choice whose outcome depends on how TLC's simulator draws
+    Draw(Draw),
+}
+
+/// A choice of the walk whose outcome depends on TLC's random draws, which this walk does not
+/// reproduce
+#[derive(Clone, Copy, Debug)]
+enum Draw {
+    /// TLC picks one of these many initial states
+    Init(usize),
+    /// From the state at this level, Next generated these many successors, or raised errors,
+    /// which TLC tries action by action in an order it draws, picking one it keeps at random
+    Successors { level: u64, events: u64 },
+    /// From the state at this level, Next's actions printed or set a register, which TLC does
+    /// only for the actions it tries before one yields a successor, in an order it draws
+    Effects { level: u64 },
+}
+
+impl Draw {
+    /// The error the run stops with
+    fn error(self) -> Report {
+        let why = match self {
+            Self::Init(n) => format!("the behavior starts at one of {n} initial states, which TLC picks with its own random draws"),
+            Self::Successors { level, events } => format!(
+                "the state at level {level} has {events} successors or errors, among which TLC picks with its own random draws, action by action"
+            ),
+            Self::Effects { level } => format!(
+                "Next's actions print or set registers from the state at level {level}, and which of them TLC evaluates depends on its own random draws"
+            ),
+        };
+        color_eyre::eyre::eyre!(
+            "warpspec does not reproduce the draws of TLC's simulator for -seed: {why}; run without -seed for warpspec's own random walk"
+        )
+    }
 }
 
 /// A behavior that stopped the run: what failed it, its states up to the failing one, and
@@ -265,6 +365,8 @@ struct Plan<'a> {
     seed: u64,
     traces: u64,
     depth: u64,
+    /// `--refuse-draws`: stop at the first choice whose outcome depends on TLC's draws
+    refuse_draws: bool,
 }
 
 /// Whether bit `atom` of `bits` is set
@@ -317,6 +419,10 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
     let writes = crate::generated::writes_registers::<P>();
     let mut regs = Vec::new();
     path.clear();
+    let failed = |fault, states, regs| Walk::Failed(Failure { trace_id: id, fault, states, end: End::Kept, regs });
+    if plan.refuse_draws && init.len() > 1 {
+        return failed(Fault::Draw(Draw::Init(init.len())), Vec::new(), Vec::new());
+    }
     path.push(init[rng.below(init.len() as u64) as usize]);
     for _ in 0..plan.depth {
         if stop.load(Ordering::Relaxed) < block {
@@ -324,13 +430,33 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
         }
 
         let cur = *path.last().expect("a behavior starts with its initial state");
-        ex.clear();
+        ex.expand(&cur);
         // TLC's level of `cur`, which Init's states start at 1
         crate::rt::set_thread_level(Some(path.len() as u64));
         if writes {
             regs.push(crate::rt::snapshot());
         }
+        let effects = crate::rt::effects();
         let n = P::successors(&cur, plan.inline, ex);
+        // TLC draws which action to try first and stops at the first with a successor. Slots
+        // split Next at least as finely as TLC's actions, and their names do not tell apart
+        // two of Next's own disjuncts, so with more than one slot a lone successor or error is
+        // the only one TLC can reach whatever its draws, and anything more, or effects, may
+        // be met in another order or not at all.
+        // A build that fails, its guard included, is generated before its error, so
+        // `generated` counts every successor and error once
+        let level = path.len() as u64;
+        let one_action = P::meta().slot_names.len() <= 1;
+        if plan.refuse_draws && !one_action {
+            let draw = match ex.generated {
+                events @ 2.. => Some(Draw::Successors { level, events }),
+                _ if crate::rt::effects() != effects => Some(Draw::Effects { level }),
+                _ => None,
+            };
+            if let Some(d) = draw {
+                return failed(Fault::Draw(d), std::mem::take(path), std::mem::take(&mut regs));
+            }
+        }
 
         // TLC's simulator checks each successor's invariants and then `[][A]_v` action
         // properties in generation order, kept and pruned interleaved, stopping at the very
@@ -455,6 +581,11 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
         if ex.kept.is_empty() {
             break;
         }
+        // one action's successors are checked in the order it generates them, as TLC checks
+        // them, so only the pick among them, once every one passed, is TLC's own draw
+        if plan.refuse_draws && one_action && ex.generated >= 2 {
+            return failed(Fault::Draw(Draw::Successors { level, events: ex.generated }), std::mem::take(path), std::mem::take(&mut regs));
+        }
 
         path.push(ex.kept[rng.pick(ex.kept.len())]);
     }
@@ -498,7 +629,7 @@ fn run_walks<P: Spec>(plan: Plan<'_>, threads: NonZeroUsize) -> (Tally, Option<F
                 sc.spawn(|| {
                     let mut mine = Vec::new();
                     let mut path = Vec::with_capacity(plan.depth.min(1 << 16) as usize + 1);
-                    let mut ex = Expansion::new::<P>();
+                    let mut ex = Expansion::new::<P>(plan.props);
                     loop {
                         let b = next.fetch_add(1, Ordering::Relaxed);
                         if b >= blocks || b > stop.load(Ordering::Relaxed) {
@@ -553,7 +684,7 @@ fn replay<P: Spec>(plan: Plan<'_>, id: u64) -> Result<(Tally, Option<Failure<P::
     }
     let mut tally = Tally::default();
     let mut path = Vec::new();
-    let mut ex = Expansion::new::<P>();
+    let mut ex = Expansion::new::<P>(plan.props);
     Ok(match walk::<P>(plan, id, 0, &AtomicU64::new(u64::MAX), &mut tally, &mut path, &mut ex) {
         Walk::Done { steps } => {
             tally.done(steps);
@@ -575,7 +706,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
     let props = live.on && !args.skip_liveness;
     // the bound is read once, as every behavior's product is small and checked many times
     let spill = if props && !live.checks.is_empty() { Some(liveness::LiveSpill::auto(None)?) } else { None };
-    let plan = Plan { inline: args.inline, deadlock: args.deadlock::<P>(), props, live: spill.as_ref(), seed: sim.seed.unwrap_or_else(random_seed), traces: sim.num_traces, depth: sim.depth };
+    let plan = Plan { inline: args.inline, deadlock: args.deadlock::<P>(), props, live: spill.as_ref(), seed: sim.seed.unwrap_or_else(random_seed), traces: sim.num_traces, depth: sim.depth, refuse_draws: sim.refuse_draws };
     let traced = !args.trace.no_trace;
     let start = Instant::now();
     // the live counts start from Init's states, as the summary's do
@@ -666,6 +797,7 @@ fn finish<P: Spec>(f: Failure<P::St>, traced: bool, mut summary: Value) -> Resul
     match f.fault {
         Fault::Safety { err, code } => Err(stopped::<P>(err, code, f.states, f.end, &f.regs, traced, summary)),
         Fault::Atom(e) => Err(e),
+        Fault::Draw(d) => Err(d.error()),
         Fault::Property(kind, k) => {
             let property = match kind {
                 PropertyKind::Initial => live.init[k].0,
@@ -801,11 +933,29 @@ mod tests {
 
     /// `simulate`, under `--no-deadlock` when `no_deadlock`
     fn simulate_with(model: &str, threads: usize, sim: SimArgs, no_deadlock: bool) -> std::result::Result<Value, (Cause, Option<Value>, Value)> {
-        let args = GenArgs { model: Some(model.into()), lib: None, inline: false, skip_liveness: true, no_deadlock, installed: false, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20 } };
+        let args = GenArgs { model: Some(model.into()), lib: None, inline: false, skip_liveness: true, no_deadlock, installed: false, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
         crate::generated::with_spec::<crate::generated::Models, _>(&args, crate::generated::Simulate { args: &args, threads, sim: &sim }).and_then(|r| r).map_err(|e| {
             let s = e.downcast::<Stopped>().expect("a stopped run");
             (s.cause, s.trace.map(|t| t.json), s.summary.expect("a summary"))
         })
+    }
+
+    /// The error a run under `--refuse-draws` stops with, which is no [`Stopped`]
+    fn refused(model: &str, sim: SimArgs) -> String {
+        let args = GenArgs { model: Some(model.into()), lib: None, inline: false, skip_liveness: true, no_deadlock: false, installed: false, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
+        let e = crate::generated::with_spec::<crate::generated::Models, _>(&args, crate::generated::Simulate { args: &args, threads: 2, sim: &sim }).and_then(|r| r).expect_err("a draw is refused");
+        assert!(e.downcast_ref::<Stopped>().is_none(), "{e:#}");
+        format!("{e:#}")
+    }
+
+    #[test]
+    fn a_walk_that_draws_is_refused_under_refuse_draws() {
+        // the jugs' first state has six successors, among which TLC's simulator draws its own
+        let e = refused("trace_diehard", SimArgs { num_traces: 50, depth: 30, seed: Some(7), replay: None, refuse_draws: true });
+        assert!(e.contains("does not reproduce the draws of TLC's simulator") && e.contains("the state at level 1 has"), "{e}");
+        // without it the same walks run, the jugs to their violation
+        let (cause, _, _) = simulate("trace_diehard", 2, SimArgs { num_traces: 2000, depth: 30, seed: Some(7), replay: None, refuse_draws: false }).expect_err("the jugs reach 4 gallons");
+        assert!(matches!(cause, Cause::Invariant { .. }), "{cause:?}");
     }
 
     /// A summary's counts, without the timings that differ from run to run
@@ -817,7 +967,7 @@ mod tests {
 
     #[test]
     fn violation_is_the_same_on_any_thread_count() {
-        let sim = SimArgs { num_traces: 2000, depth: 30, seed: Some(7), replay: None };
+        let sim = SimArgs { num_traces: 2000, depth: 30, seed: Some(7), replay: None, refuse_draws: false };
         let one = simulate("trace_diehard", 1, sim).expect_err("the jugs reach 4 gallons");
         let many = simulate("trace_diehard", 6, sim).expect_err("the jugs reach 4 gallons");
         assert!(matches!(one.0, Cause::Invariant { .. }), "{:?}", one.0);
@@ -839,7 +989,7 @@ mod tests {
         // a behavior that passes walks alone to its end, and one past the run is refused
         let passing = simulate("trace_diehard", 1, SimArgs { replay: Some(0), ..sim });
         assert!(id == 0 || passing.is_ok_and(|v| v["simulation"]["traces_completed"] == 1));
-        let args = GenArgs { model: Some("trace_diehard".into()), lib: None, inline: false, skip_liveness: true, no_deadlock: false, installed: false, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20 } };
+        let args = GenArgs { model: Some("trace_diehard".into()), lib: None, inline: false, skip_liveness: true, no_deadlock: false, installed: false, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
         let past = crate::generated::with_spec::<crate::generated::Models, _>(&args, crate::generated::Simulate { args: &args, threads: 1, sim: &SimArgs { replay: Some(2000), ..sim } }).and_then(|r| r);
         assert!(past.is_err_and(|e| e.to_string().contains("--replay 2000")));
     }
@@ -848,12 +998,12 @@ mod tests {
     /// (metal/tests/sim.rs, lir/tests/cuda_host.rs), so CPU and GPU walk the same behaviors
     #[test]
     fn seeded_counts_are_fixed() {
-        let sim = SimArgs { num_traces: 2000, depth: 30, seed: Some(7), replay: None };
+        let sim = SimArgs { num_traces: 2000, depth: 30, seed: Some(7), replay: None, refuse_draws: false };
         let (_, trace, summary) = simulate("trace_diehard", 3, sim).expect_err("the jugs reach 4 gallons");
         let s = &summary["simulation"];
         assert_eq!((s["failing_trace"].as_u64(), s["states_generated"].as_u64()), (Some(141), Some(25537)), "{summary}");
         assert_eq!(trace.expect("a trace")["trace"].as_array().map(Vec::len), Some(27));
-        let sim = SimArgs { num_traces: 500, depth: 100, seed: Some(1), replay: None };
+        let sim = SimArgs { num_traces: 500, depth: 100, seed: Some(1), replay: None, refuse_draws: false };
         let v = simulate("ewd998_n3", 4, sim).expect("EWD998's invariants hold");
         let s = &v["simulation"];
         assert_eq!((s["states_generated"].as_u64(), s["max_depth_reached"].as_u64(), s["mean_depth"].as_f64()), (Some(146148), Some(100), Some(47.096)), "{v}");
@@ -861,20 +1011,20 @@ mod tests {
 
     #[test]
     fn deadlock_stops_with_its_path() {
-        let (err, trace, summary) = simulate("trace_deadlock", 3, SimArgs { num_traces: 50, depth: 100, seed: Some(1), replay: None }).expect_err("a deadlock");
+        let (err, trace, summary) = simulate("trace_deadlock", 3, SimArgs { num_traces: 50, depth: 100, seed: Some(1), replay: None, refuse_draws: false }).expect_err("a deadlock");
         assert_eq!(err, Cause::Deadlock);
         let trace = trace.expect("a trace");
         assert_eq!(trace["violation"]["kind"], "deadlock");
         assert!(summary["simulation"]["failing_trace"].is_u64(), "{summary}");
 
         // without the deadlock check every behavior ends at the deadlocked state
-        let v = simulate_with("trace_deadlock", 3, SimArgs { num_traces: 50, depth: 100, seed: Some(1), replay: None }, true).expect("no deadlock reported");
+        let v = simulate_with("trace_deadlock", 3, SimArgs { num_traces: 50, depth: 100, seed: Some(1), replay: None, refuse_draws: false }, true).expect("no deadlock reported");
         assert_eq!(v["simulation"]["traces_completed"], 50, "{v}");
     }
 
     #[test]
     fn overflow_stops_with_its_path_and_action() {
-        let (cause, trace, _) = simulate("trace_overflow", 2, SimArgs { num_traces: 50, depth: 100, seed: Some(3), replay: None }).expect_err("Div divides by zero at x = 2");
+        let (cause, trace, _) = simulate("trace_overflow", 2, SimArgs { num_traces: 50, depth: 100, seed: Some(3), replay: None, refuse_draws: false }).expect_err("Div divides by zero at x = 2");
         assert_eq!(cause, Cause::Overflow);
         let trace = trace.expect("a trace");
         assert_eq!(trace["violation"], json!({"kind": "evaluation error", "name": "Div", "site": 0}));
@@ -889,7 +1039,7 @@ mod tests {
     fn pruned_states_fail_as_under_tlc() {
         // TLC -simulate on TracePruned stops on Inv at a successor x > 3 the CONSTRAINT prunes,
         // the only states where r.b is "hi"
-        let (err, trace, _) = simulate("trace_pruned", 2, SimArgs { num_traces: 50, depth: 10, seed: Some(7), replay: None }).expect_err("a pruned state fails Inv");
+        let (err, trace, _) = simulate("trace_pruned", 2, SimArgs { num_traces: 50, depth: 10, seed: Some(7), replay: None, refuse_draws: false }).expect_err("a pruned state fails Inv");
         assert!(matches!(err, Cause::Invariant { .. }), "{err:?}");
         let trace = trace.expect("a trace");
         assert_eq!(trace["violation"]["name"], "Inv", "{trace}");
@@ -899,7 +1049,7 @@ mod tests {
         assert!(last["vars"]["x"].as_u64().expect("x") > 3, "{trace}");
 
         // and on PrunedStartInv at the pruned initial state x = 3, whatever the seed
-        let (err, trace, _) = simulate("trace_pruned_init", 1, SimArgs { num_traces: 5, depth: 5, seed: Some(1), replay: None }).expect_err("Init fails Low");
+        let (err, trace, _) = simulate("trace_pruned_init", 1, SimArgs { num_traces: 5, depth: 5, seed: Some(1), replay: None, refuse_draws: false }).expect_err("Init fails Low");
         assert!(matches!(err, Cause::Invariant { .. }), "{err:?}");
         let trace = trace.expect("a trace");
         assert_eq!(trace["violation"]["name"], "Low");
@@ -909,7 +1059,7 @@ mod tests {
 
     #[test]
     fn safe_model_walks_every_trace() {
-        let sim = SimArgs { num_traces: 300, depth: 40, seed: Some(11), replay: None };
+        let sim = SimArgs { num_traces: 300, depth: 40, seed: Some(11), replay: None, refuse_draws: false };
         let v = simulate("voting", 4, sim).expect("Voting's invariant holds");
         let s = &v["simulation"];
         assert_eq!(s["traces_completed"], 300);

@@ -326,6 +326,15 @@ pub enum TraceRebuild {
     TooManyNextStates,
     /// Whether TLC can rebuild the trace's last step cleanly is not known
     Unknown,
+    /// Whether TLC recovers an earlier state of the trace by its fingerprint is not known
+    RecoverUnknown,
+}
+
+impl TraceRebuild {
+    /// Whether warpspec cannot tell what TLC meets, so the check stops with no verdict
+    pub fn unknown(self) -> bool {
+        matches!(self, Self::Unknown | Self::RecoverUnknown)
+    }
 }
 
 impl TraceRebuild {
@@ -334,6 +343,7 @@ impl TraceRebuild {
         match name {
             "too_many_next_states" => Some(Self::TooManyNextStates),
             "unknown" => Some(Self::Unknown),
+            "recover_unknown" => Some(Self::RecoverUnknown),
             other => Raised::parse(other).map(Self::Raised),
         }
     }

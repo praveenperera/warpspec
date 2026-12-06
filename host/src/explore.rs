@@ -474,14 +474,12 @@ enum Failure<St> {
     Raised,
 }
 
-/// TLC's `StateVec` growth cap (`TLCGlobals.setBound`), past which `Tool.getState` throws
-/// `Too many possible next states for the last state in the trace.` rebuilding a trace step
-const TLC_TRACE_REBUILD_CAP: u64 = 1_000_000;
-
 /// What TLC meets after its stop as it prints the trace to it: it rebuilds the trace's last
 /// step from the state before it action by action, so it meets a failure of a later
 /// successor of that state again when that is in the stop's own action, or hits `StateVec`'s
-/// cap when an action reached rebuilding that step generates more than `1_000_000` copies
+/// cap (`TLCGlobals.setBound`, TLC's `-maxSetSize`) when an action reached rebuilding that
+/// step generates more copies, and throws `Too many possible next states for the last state
+/// in the trace.`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rebuild {
     /// Nothing: TLC prints the whole trace
@@ -493,20 +491,19 @@ enum Rebuild {
     /// A later successor in the stop's own action raised this error TLC raises too: TLC keeps
     /// its verdict, prints the states up to the step's source, then fails with it
     Raised(Raised),
-    /// An action reached rebuilding the step generates more than `TLC_TRACE_REBUILD_CAP`
-    /// copies: TLC keeps its verdict, prints the states before that step, throws
+    /// An action reached rebuilding the step generates more than `-maxSetSize` copies: TLC keeps its verdict, prints the states before that step, throws
     /// `Too many possible next states`, and skips postconditions and `-dumpTrace`
     TooManyNextStates,
     /// Whether TLC can rebuild the trace's last step cleanly is unknown (e.g., an ABI model
     /// omitted `overflow_next` after a pruning fault, or pruned copies across multiple actions
-    /// could pass `TLC_TRACE_REBUILD_CAP`)
+    /// could pass `-maxSetSize`)
     Unknown,
 }
 
-/// Whether TLC hits its `StateVec` cap (`1_000_000` copies in one action) rebuilding the step
-/// from `e` to `stop_slot`
-fn rebuild_cap<St: Copy>(names: &[&str], succs: &[Succ<St>], e: &Expanded, stop_slot: Option<u32>) -> Rebuild {
-    if e.gen_all <= TLC_TRACE_REBUILD_CAP {
+/// Whether TLC hits its `StateVec` cap (`cap` copies in one action, `-maxSetSize`) rebuilding
+/// the step from `e` to `stop_slot`
+fn rebuild_cap<St: Copy>(names: &[&str], succs: &[Succ<St>], e: &Expanded, stop_slot: Option<u32>, cap: u64) -> Rebuild {
+    if e.gen_all <= cap {
         return Rebuild::Clean;
     }
     let reached = |slot: u32| match stop_slot {
@@ -526,19 +523,19 @@ fn rebuild_cap<St: Copy>(names: &[&str], succs: &[Succ<St>], e: &Expanded, stop_
         }
     }
     let max_kept = by_action.iter().map(|(_, c)| *c).max().unwrap_or(0);
-    if max_kept > TLC_TRACE_REBUILD_CAP {
+    if max_kept > cap {
         return Rebuild::TooManyNextStates;
     }
     // `Tool.getNextStates(action, s)` runs without constraints, so pruned copies also enter
     // `StateVec`
     let non_failed = e.gen_all.saturating_sub(e.failed);
-    if non_failed > TLC_TRACE_REBUILD_CAP {
+    if non_failed > cap {
         let single_action = names.first().is_some_and(|first| names.iter().all(|n| n == first));
         if single_action {
             return Rebuild::TooManyNextStates;
         }
         let pruned = non_failed.saturating_sub(e.gen_in);
-        if max_kept.saturating_add(pruned) > TLC_TRACE_REBUILD_CAP {
+        if max_kept.saturating_add(pruned) > cap {
             return Rebuild::Unknown;
         }
     }
@@ -906,6 +903,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
         threads,
         bound,
         BATCH_BYTES,
+        args.trace.max_set_size,
         cov.as_mut(),
         &mut dump,
     );
@@ -982,13 +980,16 @@ fn action_verdict<P: Spec>(
 }
 
 /// The search, stopping where `bound` says, in batches of about `budget` bytes, reporting a
-/// state with no successor when `deadlock`; fails only when the runner does
+/// state with no successor when `deadlock`, and TLC's `StateVec` cap where its trace rebuild
+/// passes `max_set_size`; fails only when the runner does
+#[allow(clippy::too_many_arguments)]
 fn search<P: Spec>(
     inline: bool,
     deadlock: bool,
     threads: usize,
     bound: Bound,
     budget: usize,
+    max_set_size: u64,
     mut cov: Option<&mut Coverage>,
     dump: &mut Dump<P::St>,
 ) -> Result<Ended<P::St>> {
@@ -1269,14 +1270,14 @@ fn search<P: Spec>(
                         }
                     }
                     // TLC's trace reconstruction collects every successor of each action up to
-                    // the stop's action into a `StateVec` capped at 1,000,000 copies
+                    // the stop's action into a `StateVec` capped at `-maxSetSize` copies
                     if here
-                        && e.gen_all > TLC_TRACE_REBUILD_CAP
+                        && e.gen_all > max_set_size
                         && let FirstStop::Placed(stop) = &mut dump.first
                         && stop.rebuild == Rebuild::Clean
                         && matches!(stop.failure, Failure::Invariant(_) | Failure::Action { .. })
                     {
-                        let cap = rebuild_cap(P::meta().slot_names, &chunk.succ[e.first..e.first + e.len], e, stop_slot);
+                        let cap = rebuild_cap(P::meta().slot_names, &chunk.succ[e.first..e.first + e.len], e, stop_slot, max_set_size);
                         if cap != Rebuild::Clean {
                             match stop.failure {
                                 Failure::Invariant(_) => stop.rebuild = cap,
@@ -1349,6 +1350,7 @@ mod tests {
                 trace: false,
                 no_trace: true,
                 trace_limit: 1 << 20,
+                max_set_size: crate::generated::TLC_MAX_SET_SIZE,
             },
         };
         let (spill, ck, auto) = (SpillArgs::default(), CheckpointArgs::default(), AutoArgs::default());
@@ -1578,7 +1580,7 @@ mod tests {
             first: FirstStop::Clear,
         };
         let Ended::Done(out) =
-            search::<P>(false, P::meta().check_deadlock, 4, Bound::default(), 1, Some(&mut cov), &mut dump).unwrap()
+            search::<P>(false, P::meta().check_deadlock, 4, Bound::default(), 1, crate::generated::TLC_MAX_SET_SIZE, Some(&mut cov), &mut dump).unwrap()
         else {
             panic!("ewd998big_n2 has no violation");
         };

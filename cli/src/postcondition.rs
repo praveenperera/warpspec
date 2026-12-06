@@ -304,6 +304,17 @@ impl Configured {
     }
 }
 
+/// Where a `_POSSIBLE` predicate replayed after the search stopped TLC before the check's own
+/// answer
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PossibleStop {
+    /// On an initial state, which TLC evaluates it on before it writes any state to `-dump`
+    Init,
+    /// In its search, or where warpspec cannot tell, so what TLC had written by then is not
+    /// known
+    Unknown,
+}
+
 /// Which search-time `_POSSIBLE` evaluations TLC made before a check stopped
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WitnessScope {
@@ -620,6 +631,7 @@ fn clear_later_result(dumps: &mut Vec<Rendered>, draft: &mut Draft) {
 /// stops at the first initial state (`depth 1, 1 generated, 0 distinct, 0 queued`)
 fn fail_at_init(e: EvalError, dumps: &mut Vec<Rendered>, draft: &mut Draft, verdict: &mut Verdict) {
     *verdict = Verdict::Error(e);
+    draft.possible_stop = Some(PossibleStop::Init);
     clear_later_result(dumps, draft);
     if draft.mode == Mode::Exhaustive {
         draft.stopped_bfs = Some(crate::outcome::StopTotals::Exact(
@@ -641,6 +653,7 @@ fn stop_before(why: String, dumps: &mut Vec<Rendered>, draft: &mut Draft, verdic
         Stop::new(StopKind::Generation, why)
             .with_hint("remove the _POSSIBLE entry from the cfg to check the model without it"),
     );
+    draft.possible_stop = Some(PossibleStop::Unknown);
     clear_later_result(dumps, draft);
 }
 

@@ -953,6 +953,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         dump,
         coverage: args.coverage,
         possible_log: None,
+        dump_stage: None,
     };
     let mut trace_output = trace_dump::TraceOutput::default();
     trace_output.diff = args.diff_trace;
@@ -979,7 +980,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
                 args.num_traces.unwrap_or(runner::Simulate::DEFAULT_TRACES),
                 generator::TlcWorkers::of(args.threads),
                 args.depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
-                args.seed.unwrap_or_else(check::random_seed),
+                runner::SimSeed::Own(args.seed.unwrap_or_else(check::random_seed)),
             )
         }),
         replay: args.replay,
@@ -1018,6 +1019,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         auto_widen: !args.no_auto_widen,
         no_trace: args.no_trace,
         trace_limit: args.trace_limit,
+        max_set_size: None,
         continue_search: args.continue_search,
         cache_dir: args.cache_dir,
         cache_max: args.cache_max,
@@ -1240,7 +1242,7 @@ mod tests {
             runner::Simulate {
                 traces: 10_000,
                 depth: 100,
-                seed: 5,
+                seed: runner::SimSeed::Own(5),
                 num: Some(2_500),
             }
         );
@@ -1256,7 +1258,7 @@ mod tests {
             .simulate
             .expect("a simulation");
         assert_eq!((random.traces, random.depth), (16, 7));
-        assert!(random.seed < 1 << 53);
+        assert!(random.seed.bits() < 1 << 53);
         for flag in [
             &["--compact", "64"][..],
             &["--slots", "64"],

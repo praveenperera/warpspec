@@ -30,7 +30,7 @@ pub mod conform;
 mod continue_check;
 mod coverage;
 mod dfid;
-mod dump;
+pub mod dump;
 mod explore;
 mod fair;
 pub mod generated;

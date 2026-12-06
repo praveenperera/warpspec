@@ -21,7 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering};
 
 /// What a driver reads about a model that runs TLC's runtime operators
 #[derive(Clone, Copy, Debug)]
@@ -32,6 +32,12 @@ pub struct RuntimeMeta {
     pub start: fn(),
 }
 
+/// How many prints and register writes have happened, so a driver can tell whether a state's
+/// expansion did any
+pub fn effects() -> u64 {
+    EFFECTS.load(Ordering::Relaxed)
+}
+
 /// The level of the states the search expands, for every thread without its own
 static LEVEL: AtomicI64 = AtomicI64::new(0);
 /// Which effects are muted while the drivers explore again, a `Mute` as a byte
@@ -40,6 +46,8 @@ static MUTED: AtomicU8 = AtomicU8::new(Mute::Off as u8);
 static REGS: Mutex<BTreeMap<i64, i64>> = Mutex::new(BTreeMap::new());
 /// The registers as the search started, once Init had set them
 static START: Mutex<BTreeMap<i64, i64>> = Mutex::new(BTreeMap::new());
+/// Prints and register writes done so far, which a walk compares around a state's expansion
+static EFFECTS: AtomicU64 = AtomicU64::new(0);
 
 /// Which effects happen while the drivers explore states again
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +228,7 @@ pub fn reg_get(fx: u64, i: i64) -> i64 {
 /// `TLCSet(i, v)` where `on`
 pub fn reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64 {
     if on && muted() != Mute::All && fresh(fx) {
+        EFFECTS.fetch_add(1, Ordering::Relaxed);
         regs().insert(i, v);
     }
     0
@@ -229,6 +238,9 @@ pub fn reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64 {
 pub fn pr_begin(on: bool, fx: u64) -> u64 {
     // checked last, as `fresh` records the effect done
     let on = on && muted() == Mute::Off && fresh(fx);
+    if on {
+        EFFECTS.fetch_add(1, Ordering::Relaxed);
+    }
     PRINT.with(|p| {
         let mut p = p.borrow_mut();
         p.on = on;

@@ -145,6 +145,8 @@ struct SimSink {
     stop_gen: Reg,
     code: Reg,
     ovf: Reg,
+    /// Set while the pruned calls since the failing one are the rest of its branch's copies
+    tail: Reg,
     pruned: PrunedCodes,
 }
 
@@ -161,9 +163,11 @@ impl SimSink {
 impl Sink for SimSink {
     fn generated(&self, b: &mut Body) {
         update(b, Op2::Add, It::U32, self.generated, 1);
+        mov(b, self.tail, 0);
     }
 
     fn overflow(&self, b: &mut Body) {
+        mov(b, self.tail, 0);
         let clear = self.clear(b);
         let sg = b.selp(It::U32, self.generated, self.stop_gen, clear);
         mov(b, self.stop_gen, sg);
@@ -172,6 +176,7 @@ impl Sink for SimSink {
     }
 
     fn emit(&self, b: &mut Body, state: Vec<Reg>) {
+        mov(b, self.tail, 0);
         let clear = self.clear(b);
         let c = b
             .call(INVARIANTS_FN, Some(Class::B32), state.clone())
@@ -198,8 +203,15 @@ impl Sink for SimSink {
         b.place(done);
     }
 
+    // a branch of `m` copies calls generated() `m` times before its `m` pruned() calls, so each
+    // pruned() after the failing one moves the stop back to an earlier copy
     fn pruned(&self, b: &mut Body, code: Reg) {
-        let clear = self.clear(b);
+        let earlier = b.op2(Op2::Sub, It::U32, self.stop_gen, 1);
+        let back = b.selp(It::U32, earlier, self.stop_gen, self.tail);
+        mov(b, self.stop_gen, back);
+        let open = self.clear(b);
+        let head = b.pnot(self.tail);
+        let clear = b.plogic(PLogic::And, open, head);
         let (truncated, inv) = self.pruned.classify(b, code);
         let take_ovf = b.plogic(PLogic::And, clear, truncated);
         let ovf = b.plogic(PLogic::Or, self.ovf, take_ovf);
@@ -210,6 +222,8 @@ impl Sink for SimSink {
         let hit = b.plogic(PLogic::Or, take_ovf, take_inv);
         let sg = b.selp(It::U32, self.generated, self.stop_gen, hit);
         mov(b, self.stop_gen, sg);
+        let tail = b.plogic(PLogic::Or, self.tail, hit);
+        mov(b, self.tail, tail);
     }
 }
 
@@ -237,6 +251,7 @@ fn step_fn(k: &Kernels, data: &mut DataSet) -> R<Function> {
         stop_gen: b.imm(Class::B32, 0),
         code: b.imm(Class::B32, 0),
         ovf: b.imm(Class::Pred, 0),
+        tail: b.imm(Class::Pred, 0),
         pruned: k.pruned,
     };
     let state = Val::Agg(s.iter().map(|&x| Val::S(x)).collect());

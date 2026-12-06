@@ -147,6 +147,10 @@ impl Rebuild {
                 "tlc2.tool.EvalException",
                 "Whether TLC fails rebuilding the trace's last step is not known.",
             ),
+            crate::outcome::TraceRebuild::RecoverUnknown => (
+                "tlc2.tool.EvalException",
+                "Whether TLC recovers the trace's earlier states by fingerprint is not known.",
+            ),
         };
         Self {
             kind,
@@ -211,6 +215,9 @@ pub struct Draft {
     pub trace_dumps: Vec<crate::trace_dump::Written>,
     /// What the cfg's POSTCONDITIONs came to, when TLC evaluates them after this check
     pub postcondition: Option<PostconditionReport>,
+    /// Where a `_POSSIBLE` predicate replayed after the search stopped TLC before the check's
+    /// own answer, which decides what TLC wrote to `-dump`
+    pub possible_stop: Option<crate::postcondition::PossibleStop>,
     /// How the liveness pass decides the temporal PROPERTIES of a cfg with a SYMMETRY, for a
     /// check that has both
     pub symmetry_liveness: Option<SymmetryRun>,
@@ -265,6 +272,7 @@ impl Draft {
             alias: None,
             trace_dumps: Vec::new(),
             postcondition: None,
+            possible_stop: None,
             symmetry_liveness: None,
             overflow_sites: Vec::new(),
             level_overflow: false,

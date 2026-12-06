@@ -88,10 +88,16 @@ struct WsSimSink {
     ws_u32 stop_gen;
     ws_u32 code;
     bool ovf;
+    // set while the pruned calls since the failing one are the rest of its branch's copies
+    bool tail;
 
-    WS_FN void generated() { gen += 1; }
+    WS_FN void generated() {
+        gen += 1;
+        tail = false;
+    }
 
     WS_FN void overflow() {
+        tail = false;
         if (!ovf && code == 0) {
             ovf = true;
             stop_gen = gen;
@@ -99,20 +105,27 @@ struct WsSimSink {
     }
 
     // TLC's simulator checks the successors the CONSTRAINT prunes too, in generation order; a
-    // sequence cut short there holds no value to check, which stops the walk as an overflow
+    // sequence cut short there holds no value to check, which stops the walk as an overflow.
+    // A branch of `m` copies calls generated() `m` times before its `m` pruned() calls, so
+    // each pruned() after the failing one moves the stop back to an earlier copy
     WS_FN void pruned(ws_u32 c) {
-        if (!ovf && code == 0) {
+        if (tail) {
+            stop_gen -= 1;
+        } else if (!ovf && code == 0) {
             if (PRUNED_TRUNCATED != 0u && c == PRUNED_TRUNCATED) {
                 ovf = true;
                 stop_gen = gen;
+                tail = true;
             } else if ((c & PRUNED_PROPERTY) == 0u && c != 0) {
                 code = c;
                 stop_gen = gen;
+                tail = true;
             }
         }
     }
 
     WS_FN void emit(const State& t) {
+        tail = false;
         if (!ovf && code == 0) {
             ws_u32 c = invariants_hold(t);
             if (c != 0) {
@@ -136,6 +149,7 @@ WS_FN ws_u32 ws_sim_step(State& s, WsWalk& w, bool deadlock) {
     k.stop_gen = 0;
     k.code = 0;
     k.ovf = false;
+    k.tail = false;
     ws_u32 n = successors(s, k);
     w.rng = k.rng;
     ws_u32 code = k.code;
