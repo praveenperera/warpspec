@@ -12,7 +12,8 @@ parts and the shards are decided here alone:
 A suite is split test by test: its tests, as `--list` names them, are sorted and the Kth
 shard takes every Nth from the Kth, so each test runs in exactly one shard and a new test or
 module joins one by itself. Each shard then checks that libtest ran exactly the tests it was
-given, so a filter that matched more or fewer fails the job. A new suite under cli/tests runs
+given, so a filter that matched more or fewer fails the job, and refuses libtest arguments
+that could change which tests run (filters, `--skip`, `--exact`, `--ignored`). A new suite under cli/tests runs
 in `cli` unless it is added to SHARDED
 
   ci_tests.py matrix                      the matrix ci.yml runs, as `matrix=<json>`
@@ -35,6 +36,11 @@ SHARDED = {"check": 2, "soundness_audit": 3}
 # xtask's suites that run TLC, which needs java and tla2tools.jar (fuzztla-nightly.yml runs
 # fuzz_diff.rs)
 XTASK_NEEDS_TLC = {"trace_validate", "fuzz_diff"}
+
+# libtest options a shard may pass on, none of which changes which tests run; a filter,
+# `--skip`, `--exact` or `--ignored` could swap a shard's tests for others of the same count
+SHARD_FLAGS = {"--nocapture", "--show-output", "-q", "--quiet", "--report-time", "--shuffle"}
+SHARD_OPTIONS = {"--test-threads", "--color", "--format", "--shuffle-seed", "-Z"}
 
 SUMMARY = re.compile(
     r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; "
@@ -120,8 +126,24 @@ def parse_shard(suite, shard):
     return k, n
 
 
+def check_shard_args(extra):
+    """Refuses a libtest argument that could change which tests a shard runs"""
+    i = 0
+    while i < len(extra):
+        arg = extra[i]
+        name = arg.split("=", 1)[0]
+        if arg in SHARD_FLAGS or (name in SHARD_OPTIONS and "=" in arg):
+            i += 1
+        elif arg in SHARD_OPTIONS and i + 1 < len(extra):
+            i += 2
+        else:
+            fail(f"a shard runs only its own tests, so it takes none of {arg!r}; libtest options "
+                 f"it accepts: {', '.join(sorted(SHARD_FLAGS | SHARD_OPTIONS))}")
+
+
 def run_shard(suite, shard, extra):
     k, n = parse_shard(suite, shard)
+    check_shard_args(extra)
     names = listed(suite)
     mine = shards(names, n)[k - 1]
     print(f"{suite} shard {k}/{n}: {len(mine)} of {len(names)} tests", file=sys.stderr, flush=True)
