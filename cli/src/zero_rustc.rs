@@ -123,7 +123,7 @@ impl ModelFiles {
     pub fn cached(model_dir: &Path, lowered: &str) -> Self {
         let dir = model_dir
             .join("zero")
-            .join(&lowered[..lowered.len().min(20)]);
+            .join(crate::cache::lowered_dir_key(lowered));
         Self {
             rust: model_dir.join("model.rs"),
             lir: dir.join("model.lir"),
@@ -136,13 +136,29 @@ impl ModelFiles {
         description.with_extension("lir")
     }
 
-    /// Whether the CPU lowering is here and is the one hashed as `lowered`: a description
-    /// and IR replaced or mixed with another lowering's (another model's `model.lir` beside
-    /// this description, say) never stand in for it
-    pub fn holds(&self, lowered: &str) -> bool {
-        self.description.is_file()
-            && crate::generator::lowering_hash(&self.description, &self.lir)
-                .is_ok_and(|h| h == lowered)
+    /// Whether the CPU lowering in the root-anchored cache directory `dir` is held as regular
+    /// files (never following symlinks) and hashes to `lowered`
+    pub fn holds_in(dir: &warpspec_cachefile::CacheDir, lowered: &str) -> bool {
+        use std::io::Read;
+        let Ok(mut desc_file) = dir.open_regular("model.json") else {
+            return false;
+        };
+        let mut desc = Vec::new();
+        if desc_file.read_to_end(&mut desc).is_err() {
+            return false;
+        }
+        let lir = match dir.open_regular("model.lir") {
+            Ok(mut f) => {
+                let mut buf = Vec::new();
+                if f.read_to_end(&mut buf).is_err() {
+                    return false;
+                }
+                Some(buf)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return false,
+        };
+        crate::generator::lowering_hash_bytes(&desc, lir.as_deref()) == lowered
     }
 
     /// The directory of the lowering

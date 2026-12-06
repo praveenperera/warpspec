@@ -62,9 +62,8 @@ fn main() {
     let device_s = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let src = model.source();
-    let lib = gpu
-        .compile_cached(&src, archive.map(Path::new))
-        .expect("compile");
+    let cache = archive.map(warpspec_metal::CacheDir::root);
+    let lib = gpu.compile_cached(&src, cache.as_ref()).expect("compile");
     let library_s = t.elapsed().as_secs_f64();
     for k in KERNEL_NAMES {
         gpu.kernel(&lib, k).expect("pipeline");
