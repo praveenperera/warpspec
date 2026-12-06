@@ -194,3 +194,28 @@ fn failed_invariant_in_a_full_table_outranks_it() {
         assert!((2..=6).contains(&xs[1]), "{name}: {t}");
     }
 }
+
+/// A model whose VIEW fails on an initial state (`INIT_ERROR`, specs/regress/ViewEvalError.tla)
+/// stops once Init's states before it are checked, as TLC exits 75 with its totals there; an
+/// invariant one of those states violates is reported first, with its trace
+#[test]
+fn an_initial_states_failing_view_stops_after_inits_level() {
+    for threads in ["1", "4"] {
+        let mode = ["--threads".to_string(), threads.to_string()];
+        let (ok, stdout, stderr) = run("view_init_error", &mode, &[]);
+        assert!(!ok, "{threads} threads");
+        assert_eq!(error(&stderr).as_deref(), Some(tla_gpu_host::generated::INIT_VIEW_ERROR), "{threads} threads: {stderr}");
+        // no trace, and TLC's totals inside Init (2026.12.05, -workers 1): 2 states generated,
+        // 1 distinct, 1 left on the queue, depth 1
+        let t = trace(&stdout);
+        assert_eq!(t.get("trace"), None, "{threads} threads: {t}");
+        assert_eq!(t["stopped_bfs"], serde_json::json!({"depth": 1, "distinct": 1, "generated": 2, "init": null, "queue": 1}), "{threads} threads: {t}");
+
+        let (ok, stdout, stderr) = run("view_init_inv", &mode, &[]);
+        assert!(!ok, "{threads} threads");
+        assert_eq!(error(&stderr).as_deref(), Some("invariant violated: Inv"), "{threads} threads: {stderr}");
+        let t = trace(&stdout);
+        assert_eq!(t["violation"]["name"], "Inv", "{threads} threads: {t}");
+        assert_eq!(t["trace"].as_array().map(|s| s.iter().map(|s| s["vars"]["x"].clone()).collect::<Vec<_>>()), Some(vec![Value::from(1)]), "{threads} threads: {t}");
+    }
+}

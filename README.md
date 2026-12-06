@@ -111,7 +111,7 @@ Of the 191 exhaustive-search models in [tlaplus/Examples](https://github.com/tla
 
 - Each variable needs a finite type, from a `TypeOK`-style invariant or inferred from `Init` and `Next`. A value outside it stops the run instead of being checked wrongly.
 - Unsupported constructs stop at generation with the construct named.
-- The GPU runs breadth-first search and `--simulate`. `--continue`, `--dfid`, `--checkpoint`, `--coverage`, `VIEW` and TLC's runtime operators run on the CPU, and some liveness models fall back to it.
+- The GPU runs breadth-first search and `--simulate`. `--continue`, `--dfid`, `--checkpoint`, `--coverage`, liveness under a `VIEW` and TLC's runtime operators run on the CPU, and some liveness models fall back to it.
 - TLC's state counters while states are explored, such as `TLCGet("distinct")`, are refused.
 
 More in [docs/](docs): [cli.md](docs/cli.md), [architecture.md](docs/architecture.md), [benchmarks.md](docs/benchmarks.md), [syntax.md](docs/syntax.md), [pcal.md](docs/pcal.md), [conform.md](docs/conform.md) and [github-action.md](docs/github-action.md).

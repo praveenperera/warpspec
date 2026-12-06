@@ -288,8 +288,10 @@ pub fn compile_direct(
 /// search or the simulator loads it. A model that checks the states its CONSTRAINT prunes is
 /// lowered with those checks ([`warpspec_ptx::lower_model`]), which both programs make. The
 /// PTX goes into `cache`, a directory, under a hash of what decides it: the program, the Rust,
-/// the arch, the state's width and the emitter's sources ([`warpspec_ptx::SOURCES`]), so a
-/// second check of the same model reads it back without lowering or emitting again. Lowering
+/// the arch, the emitter's sources ([`warpspec_ptx::SOURCES`]) and what the metadata must
+/// agree with the IR on (the state's width, the VIEW and `INIT_ERROR`), so a second check of
+/// the same model and metadata reads it back without lowering or emitting again, and metadata
+/// that disagrees with the Rust misses the cache and is refused. Lowering
 /// and emitting recurse as deeply as the model's expressions nest, so a large model needs a
 /// thread with a large stack
 pub fn compile_direct_program(
@@ -301,7 +303,10 @@ pub fn compile_direct_program(
 ) -> Result<Kernels, CompileError> {
     let start = Instant::now();
     let target = target(arch)?;
-    let words = model.meta.words.to_string();
+    let agreed = format!(
+        "words={} view={} init_error={}",
+        model.meta.words, model.meta.view, model.meta.view_init_error
+    );
     let which = match program {
         Program::Search => "search",
         Program::Simulate => "simulate",
@@ -313,7 +318,7 @@ pub fn compile_direct_program(
             warpspec_ptx::SOURCES,
             which,
             arch,
-            &words,
+            &agreed,
             rs,
         ] {
             h.update((part.len() as u64).to_le_bytes());
@@ -343,15 +348,7 @@ pub fn compile_direct_program(
         return Ok(kernels(ptx, true, false));
     }
     let lir = warpspec_ptx::lower_model(rs).map_err(CompileError::Direct)?;
-    if lir.meta.words != model.meta.words as u64 {
-        return Err(CompileError::Direct(Blocker::construct(
-            warpspec_ptx::BACKEND,
-            format!(
-                "the IR has {} words per state and the metadata {}",
-                lir.meta.words, model.meta.words
-            ),
-        )));
-    }
+    agrees(&lir.meta, &model.meta).map_err(CompileError::Direct)?;
     let ptx = match program {
         Program::Search => warpspec_ptx::emit(&lir, target),
         Program::Simulate => warpspec_ptx::emit_simulation(&lir, target),
@@ -360,6 +357,31 @@ pub fn compile_direct_program(
     // a cache that cannot be written costs nothing: the PTX is in hand
     let cache_written = cache.is_some_and(|dir| write_cached(dir, &key, None, Some(&ptx)).is_ok());
     Ok(kernels(ptx, false, cache_written))
+}
+
+/// Whether the IR lowered from the Rust model agrees with the metadata the host runs it by:
+/// the state's width, and the VIEW and `INIT_ERROR`, since the host stops after Init by the
+/// metadata's
+fn agrees(
+    ir: &warpspec_lir::ir::Meta,
+    meta: &warpspec_lir::meta::ModelMeta,
+) -> Result<(), Blocker> {
+    if ir.words != meta.words as u64 {
+        return Err(Blocker::construct(
+            warpspec_ptx::BACKEND,
+            format!(
+                "the IR has {} words per state and the metadata {}",
+                ir.words, meta.words
+            ),
+        ));
+    }
+    if (ir.view, ir.view_init_error) != (meta.view, meta.view_init_error) {
+        return Err(Blocker::construct(
+            warpspec_ptx::BACKEND,
+            "the IR's VIEW and its metadata's disagree",
+        ));
+    }
+    Ok(())
 }
 
 /// The direct PTX emitter's target for `arch`, or the blocker of an arch older than it
@@ -723,6 +745,47 @@ mod tests {
             assert!(!k.cache_written(), "{foreign:?} replaced");
             assert_eq!(k.ptx.as_deref(), Some(whole.as_str()));
             assert_eq!(std::fs::read_to_string(&path).expect("kept"), foreign);
+        }
+    }
+
+    /// A VIEW model whose view fails on an initial state
+    fn view_model() -> (Model, &'static str) {
+        let rs = include_str!("../../ptx/fixtures/view_init_error.rs");
+        let low = warpspec_lir::lower_model(rs, "view_init_error", warpspec_lir::Dialect::Cuda)
+            .expect("the CUDA lowering takes a VIEW");
+        assert!(low.meta.view && low.meta.view_init_error);
+        let model = Model {
+            meta: low.meta,
+            cu: low.code,
+        };
+        (model, rs)
+    }
+
+    /// Metadata that disagrees with the Rust on the VIEW is refused, even once the PTX of the
+    /// agreeing pair is cached
+    #[test]
+    fn a_cached_ptx_never_runs_by_metadata_of_another_view() {
+        let (model, rs) = view_model();
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let cache = CacheDir::root(dir.path());
+        let first = compile_direct(&model, rs, "sm_89", Some(&cache)).expect("PTX");
+        assert!(!first.cached);
+        assert!(
+            compile_direct(&model, rs, "sm_89", Some(&cache))
+                .expect("PTX")
+                .cached
+        );
+        for (view, init_error) in [(true, false), (false, false)] {
+            let mut other = model.clone();
+            other.meta.view = view;
+            other.meta.view_init_error = init_error;
+            match compile_direct(&other, rs, "sm_89", Some(&cache)) {
+                Err(CompileError::Direct(b)) => {
+                    assert!(b.reason.contains("VIEW"), "{b:?}")
+                }
+                Ok(k) => panic!("view {view} init_error {init_error}: cached {}", k.cached),
+                Err(e) => panic!("{e:?}"),
+            }
         }
     }
 

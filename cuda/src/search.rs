@@ -29,6 +29,7 @@ use crate::compile::Kernels;
 use crate::cset;
 use crate::driver::{Arg, Buffer, Device, Driver, DriverError, Function, Image};
 use crate::{Model, Stop};
+use warpspec_lir::meta::{InitCutoff, ViewMode};
 
 /// Threads a block
 const BLOCK: u32 = 256;
@@ -68,6 +69,10 @@ pub struct Options {
     /// Report a state with no successor as a deadlock: the cfg's CHECK_DEADLOCK, unless
     /// `--no-deadlock` turns it off
     pub deadlock: bool,
+    /// Whether `--frontier` left the frontier free, so the search starts it no larger than
+    /// two frontiers of the model's states fit in the device's memory beside the table
+    /// (`ModelMeta::default_frontier`)
+    pub fit_frontier: bool,
     /// Buckets of the compact visited set
     pub compact: Option<u64>,
     /// The spill tier behind the compact set
@@ -610,6 +615,12 @@ pub(crate) fn resolve_init_stop(gpu: &Gpu, m: &crate::ModelMeta, stop: Stop) -> 
 /// Searches the model `kernels` were compiled from with them, on CUDA device `opts.device`
 pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
     let model = kernels.model();
+    if opts.compact.is_some() || opts.spill.is_some() {
+        model
+            .meta
+            .refuse_under_view(ViewMode::Compact)
+            .map_err(|why| SearchError::Stopped(why.into()))?;
+    }
     if let Some(nb) = opts.compact
         && !(cset::MIN_NB..=1 << 32).contains(&nb)
     {
@@ -637,15 +648,30 @@ pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
     let t_setup = Instant::now();
     let gpu = Gpu::open(kernels, opts)?;
     let device = gpu.dev.name().to_string();
-    match (opts.compact, &opts.spill) {
-        (None, None) => plain(model, &gpu, opts, t_setup, device),
-        (Some(nb), None) => compact(model, &gpu, opts, nb, t_setup, device),
-        (Some(nb), Some(cfg)) => crate::spill::run(model, gpu, opts, nb, cfg, t_setup, device),
+    // the table and the frontiers share the device; half of what the table leaves goes to the
+    // frontiers, the rest to the kernels' other buffers
+    let budget = (gpu.dev.total_mem() as u64).saturating_sub(opts.slots.saturating_mul(8)) / 2;
+    let frontier = if opts.fit_frontier {
+        opts.frontier.min(model.meta.default_frontier(budget))
+    } else {
+        opts.frontier
+    };
+    let mut searched = match (opts.compact, &opts.spill) {
+        (None, None) => plain(model, &gpu, opts, frontier, t_setup, device),
+        (Some(nb), None) => compact(model, &gpu, opts, frontier, nb, t_setup, device),
+        (Some(nb), Some(cfg)) => {
+            crate::spill::run(model, gpu, opts, frontier, (nb, cfg), t_setup, device)
+        }
         (None, Some(_)) => Err(SearchError::Stopped(
             "--spill keeps the hot tier of the visited set in the compact set; it needs --compact"
                 .into(),
         )),
+    }?;
+    // the plain search reports the frontier it grew to; the others keep the one they started
+    if searched.extra.get("frontier").is_none() {
+        searched.extra["frontier"] = json!(frontier);
     }
+    Ok(searched)
 }
 
 /// Most slots a table holds: the slot of a key is `((fp >> 32) * slots) >> 32`
@@ -924,6 +950,7 @@ fn plain(
     model: &Model,
     gpu: &Gpu,
     opts: &Options,
+    frontier: u64,
     t_setup: Instant,
     device: String,
 ) -> R<Searched> {
@@ -932,7 +959,10 @@ fn plain(
     if n_init > opts.max_frontier {
         return Err(SearchError::Stopped("frontier smaller than Init".into()));
     }
-    let per_batch = if opts.levels {
+    // under a VIEW whose evaluation fails on an initial state, TLC checks Init and stops, so
+    // the seed runs as a batch of its own
+    let init_only = m.view_init_error;
+    let per_batch = if opts.levels || init_only {
         1
     } else {
         u64::from(opts.batch.max(1))
@@ -940,7 +970,7 @@ fn plain(
     let mut p = Plain::new(
         gpu,
         (opts.slots, opts.max_slots),
-        (opts.frontier.max(n_init), opts.max_frontier),
+        (frontier.max(n_init), opts.max_frontier),
         m,
     )?;
     gpu.dev.synchronize()?;
@@ -990,6 +1020,32 @@ fn plain(
                 distinct,
                 c[CTL_N],
             );
+        }
+        // the seed's batch stops the search unless Init failed an invariant, or filled the
+        // table and seeds again into a larger one first
+        if init_only {
+            let st = p.stats.download_prefix(5)?;
+            if st[3] == 0 {
+                let mut r = stopped_at(
+                    gpu,
+                    m,
+                    init_distinct,
+                    &c,
+                    &st,
+                    device,
+                    setup_s,
+                    start,
+                    per_level,
+                    &p,
+                    growth,
+                )?;
+                // the seed's batch counted Init's states, where TLC stops
+                r.stop = Some(Stop::init_view(InitCutoff {
+                    generated: m.init_generated,
+                    distinct: r.totals.distinct,
+                }));
+                return Ok(r);
+            }
         }
         if c[CTL_STOPPED] == 0 {
             continue;
@@ -1137,12 +1193,13 @@ fn compact(
     model: &Model,
     gpu: &Gpu,
     opts: &Options,
+    frontier: u64,
     nb: u64,
     t_setup: Instant,
     device: String,
 ) -> R<Searched> {
     let (w, m) = (model.meta.words, &model.meta);
-    let (slots, frontier) = (opts.slots, opts.frontier);
+    let slots = opts.slots;
     // the runner sizes the candidate buffer as the frontier unless told otherwise
     let cands = frontier;
     let g = cset::Geo::new(nb);

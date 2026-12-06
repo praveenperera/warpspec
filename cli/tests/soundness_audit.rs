@@ -115,3 +115,15 @@ mod primed_split;
 
 #[path = "soundness_audit/record_order.rs"]
 mod record_order;
+
+#[path = "soundness_audit/table_growth_order.rs"]
+mod table_growth_order;
+
+#[path = "soundness_audit/effect_order.rs"]
+mod effect_order;
+
+#[path = "soundness_audit/init_tlc_order.rs"]
+mod init_tlc_order;
+
+#[path = "soundness_audit/stop_totals.rs"]
+mod stop_totals;

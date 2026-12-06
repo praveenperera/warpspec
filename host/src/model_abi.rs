@@ -38,9 +38,11 @@
 //! runner checks Init's states and does its effects in TLC's order; an older table loads with
 //! its kept states first and every effect before them
 //!
-//! A state is `words` 64-bit words. The drivers keep states in fixed-size arrays, so a model of
-//! `words` words runs as `DynamicSpec<W>` for the smallest width in `WIDTHS` that holds it, with
-//! the words past `words` zero; the model's callbacks see and write only its own `words`
+//! A state is `words` 64-bit words, 1 to `MAX_WORDS`. The drivers keep states in fixed-size
+//! arrays, so a model of `words` words runs as `DynamicSpec<W>` for the smallest width in
+//! `WIDTHS` that holds it, with the words past `words` zero; the model's callbacks see and write
+//! only its own `words`. Every width up to 16 has a driver of its own, and past it the widths
+//! step by at most half, so a wide model's states carry at most a third of padding
 //!
 //! Every callback may be called from many threads at once with the same `ctx`, and must not
 //! keep a pointer the runner passes it past the call. Within one call, the model calls the
@@ -81,10 +83,11 @@ pub const ABI_VERSION: u32 = 12;
 pub const MIN_ABI_VERSION: u32 = 1;
 /// The symbol a model library exports
 pub const ENTRY_SYMBOL: &str = "warpspec_model_vtable";
-/// The state widths, in words, the drivers are compiled for
-pub const WIDTHS: &[usize] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 32, 48, 64];
-/// The widest state a model may have
-pub const MAX_WORDS: usize = 64;
+/// The state widths, in words, the drivers are compiled for; `with_dynamic!` has an arm for each
+pub const WIDTHS: &[usize] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 32, 48, 64, 80, 96, 128, 192, 256, 384, 512];
+/// The widest state a model may have: 4 KiB, past which a frontier of a million states alone
+/// takes 4 GiB
+pub const MAX_WORDS: usize = 512;
 
 /// `successors` event: a successor Next generated that the CONSTRAINT keeps; `state` points at it
 pub const SUCC_KEPT: u32 = 0;
@@ -606,7 +609,7 @@ pub fn load(path: &Path) -> Result<()> {
         unsafe { entry() }
     };
     // SAFETY: the library stays mapped while `install` reads the table, and then for good
-    unsafe { install(vt, Some(lib), code) }.wrap_err_with(|| format!("model library {}", path.display()))
+    unsafe { install_with(vt, Some(lib), code, Extra::default()) }.wrap_err_with(|| format!("model library {}", path.display()))
 }
 
 /// Checks the table at `vt` and installs its model, identified by `code`, in place of any
@@ -618,7 +621,26 @@ pub fn load(path: &Path) -> Result<()> {
 /// follow the ABI, valid for as long as the process runs or `lib` is mapped
 pub unsafe fn install(vt: *const ModelVTable, lib: Option<libloading::Library>, code: ModelCode) -> Result<()> {
     // SAFETY: the caller's contract
-    let loaded = unsafe { parse(vt, lib, code)? };
+    unsafe { install_with(vt, lib, code, Extra::default()) }
+}
+
+/// What the runner knows of a model lowered from a generated model, beyond what the table
+/// says: the generator's description of the lowering tells it
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Extra {
+    /// Whether TLC stops with an error evaluating the VIEW of an initial state once Init's
+    /// states before it are checked (the generated model's `INIT_ERROR`), as the runner then
+    /// does too; only a model with `has_view` sets it
+    pub init_error: bool,
+}
+
+/// `install`, for a model with `extra` besides its table
+///
+/// # Safety
+/// As `install`
+pub unsafe fn install_with(vt: *const ModelVTable, lib: Option<libloading::Library>, code: ModelCode, extra: Extra) -> Result<()> {
+    // SAFETY: the caller's contract
+    let loaded = unsafe { parse(vt, lib, code, extra)? };
     CURRENT.store(Box::into_raw(Box::new(loaded)), Ordering::Release);
     Ok(())
 }
@@ -674,7 +696,7 @@ fn intern(s: &str) -> &'static str {
 
 /// # Safety
 /// As `install`
-unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: ModelCode) -> Result<Loaded> {
+unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: ModelCode, extra: Extra) -> Result<Loaded> {
     let version = vt.cast::<u32>();
     ensure!(!version.is_null() && version.is_aligned(), "{ENTRY_SYMBOL} returned an invalid table pointer");
     // SAFETY: every version's table starts with its version, so these 4 bytes are the table's
@@ -708,6 +730,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
     // SAFETY: the caller's contract
     let m = unsafe { *vt.meta };
     ensure!((1..=MAX_WORDS).contains(&m.words), "a state of {} words; the runner takes 1 to {MAX_WORDS}", m.words);
+    ensure!(m.has_view || !extra.init_error, "an error evaluating the VIEW of an initial state, for a model without a VIEW");
     let required = |name: &str| eyre!("the table has no {name} callback");
     let init_fn: InitFn = vt.init.ok_or_else(|| required("init"))?;
     let successors = vt.successors.ok_or_else(|| required("successors"))?;
@@ -828,9 +851,8 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         check_deadlock: m.check_deadlock,
         symmetry: m.has_symmetry,
         init_generated: m.init_generated,
-        // the generator leaves a VIEW model off the model library, so only a branch of Init
-        // that raises stops it
-        init_error: InitStop::of(false, init_error),
+        // a library built some other way reports no VIEW stop, as the table cannot say so
+        init_error: InitStop::of(extra.init_error, init_error),
         view: m.has_view,
         invariant_names,
         inv_eval_error: INV_EVAL_ERROR,
@@ -1635,11 +1657,19 @@ impl<const W: usize> Spec for DynamicSpec<W> {
     }
 }
 
-/// Runs `$body` with `$p` bound to `DynamicSpec` at the installed model's width; the arms
-/// list `WIDTHS`
+/// Runs `$body` with `$p` bound to `DynamicSpec` at the installed model's width
 macro_rules! with_dynamic {
     ($p:ident, $body:expr) => {
-        match $crate::model_abi::installed_width() {
+        $crate::model_abi::with_width!($crate::model_abi::installed_width(), $p, $body)
+    };
+}
+pub(crate) use with_dynamic;
+
+/// Runs `$body` with `$p` bound to `DynamicSpec` at width `$w`, one of `WIDTHS`; the arms list
+/// `WIDTHS`
+macro_rules! with_width {
+    ($w:expr, $p:ident, $body:expr) => {
+        match $w {
             1 => { type $p = $crate::model_abi::DynamicSpec<1>; $body }
             2 => { type $p = $crate::model_abi::DynamicSpec<2>; $body }
             3 => { type $p = $crate::model_abi::DynamicSpec<3>; $body }
@@ -1661,11 +1691,18 @@ macro_rules! with_dynamic {
             32 => { type $p = $crate::model_abi::DynamicSpec<32>; $body }
             48 => { type $p = $crate::model_abi::DynamicSpec<48>; $body }
             64 => { type $p = $crate::model_abi::DynamicSpec<64>; $body }
-            w => unreachable!("no driver for width {w}; WIDTHS and with_dynamic! disagree"),
+            80 => { type $p = $crate::model_abi::DynamicSpec<80>; $body }
+            96 => { type $p = $crate::model_abi::DynamicSpec<96>; $body }
+            128 => { type $p = $crate::model_abi::DynamicSpec<128>; $body }
+            192 => { type $p = $crate::model_abi::DynamicSpec<192>; $body }
+            256 => { type $p = $crate::model_abi::DynamicSpec<256>; $body }
+            384 => { type $p = $crate::model_abi::DynamicSpec<384>; $body }
+            512 => { type $p = $crate::model_abi::DynamicSpec<512>; $body }
+            w => unreachable!("no driver for width {w}; WIDTHS and with_width! disagree"),
         }
     };
 }
-pub(crate) use with_dynamic;
+pub(crate) use with_width;
 
 // the tests export compiled-in generated models through the ABI, which a sweep build leaves out
 #[cfg(all(test, not(feature = "sweep")))]
@@ -2164,7 +2201,7 @@ mod tests {
         let safety = GenArgs { skip_liveness: true, ..args(None, true) };
         let others = (!bfs_only).then(|| {
             (
-                outcome(crate::continue_check::run::<P>(false, 4, 1 << 23, t, P::meta().check_deadlock)),
+                outcome(crate::continue_check::run::<P>(false, 4, &generated::Sizing::Fixed(1 << 23), t, P::meta().check_deadlock)),
                 outcome(crate::dfid::run::<P>(false, 6, true, P::meta().check_deadlock)),
                 outcome(crate::simulate::run::<P>(&safety, 1, &sim)),
             )
@@ -2184,7 +2221,7 @@ mod tests {
             let got = outcome(generated::cpu_run::<generated::Models>(&args(None, true), 4, 1 << 23, compact, &spill, &CheckpointArgs::default()));
             assert_eq!(got, want, "{name} through the ABI (own fingerprint: {own_fp}, batch: {batch})");
             if let Some((want_continue, want_dfid, want_sim)) = &others {
-                let got = outcome(with_dynamic!(D, crate::continue_check::run::<D>(false, 4, 1 << 23, t, D::meta().check_deadlock)));
+                let got = outcome(with_dynamic!(D, crate::continue_check::run::<D>(false, 4, &generated::Sizing::Fixed(1 << 23), t, D::meta().check_deadlock)));
                 assert_eq!(&got, want_continue, "{name} --continue through the ABI (own fingerprint: {own_fp}, batch: {batch})");
                 let got = outcome(with_dynamic!(D, crate::dfid::run::<D>(false, 6, true, D::meta().check_deadlock)));
                 assert_eq!(&got, want_dfid, "{name} --dfid through the ABI (own fingerprint: {own_fp}, batch: {batch})");
@@ -2192,17 +2229,37 @@ mod tests {
                 assert_eq!(&got, want_sim, "{name} --simulate through the ABI (own fingerprint: {own_fp}, batch: {batch})");
             }
             if wide {
-                // a width past the model's own pads its states with zero words
+                // a width past the model's own pads its states with zero words, up to the
+                // widest driver
                 let t = args(None, true).trace;
                 let none = CheckpointArgs::default();
-                let got = outcome(generated::traced::<DynamicSpec<9>>(generated::cpu_bfs_of::<DynamicSpec<9>>(false, 4, &generated::Sizing::Fixed(1 << 16), &none, DynamicSpec::<9>::meta().check_deadlock, generated::Props::Off), t, trace::PrunedChecks::Checked, 4));
                 let want = outcome(generated::traced::<P>(generated::cpu_bfs_of::<P>(false, 4, &generated::Sizing::Fixed(1 << 16), &none, P::meta().check_deadlock, generated::Props::Off), t, trace::PrunedChecks::Checked, 4));
-                assert_eq!(got, want, "{name} padded to 9 words");
+                for w in [9, MAX_WORDS] {
+                    let got = outcome(with_width!(w, D, generated::traced::<D>(generated::cpu_bfs_of::<D>(false, 4, &generated::Sizing::Fixed(1 << 16), &none, D::meta().check_deadlock, generated::Props::Off), t, trace::PrunedChecks::Checked, 4)));
+                    assert_eq!(got, want, "{name} padded to {w} words");
+                }
             }
         }
         assert!(!want.starts_with("error"), "{name}: {want}");
         assert!(!REENTERED.load(Ordering::Relaxed), "{name}: the runner called the model from inside its emit callback");
         assert!(!MISCOUNTED.load(Ordering::Relaxed), "{name}: a successor count differed from the events");
+    }
+
+    /// Every width has its driver, the widths rise, and the widest takes `MAX_WORDS`
+    #[test]
+    fn every_width_has_a_driver() {
+        assert!(WIDTHS.windows(2).all(|p| p[0] < p[1]), "{WIDTHS:?}");
+        assert_eq!(WIDTHS.last(), Some(&MAX_WORDS));
+        for &w in WIDTHS {
+            assert_eq!(with_width!(w, D, D::W), w);
+            assert_eq!(width_for(w), Some(w));
+        }
+        // past 16 words a state carries at most a third of padding
+        for p in WIDTHS.windows(2).filter(|p| p[0] >= 16) {
+            assert!(3 * (p[1] - p[0] - 1) <= p[1], "{} to {}", p[0], p[1]);
+        }
+        assert_eq!(width_for(65), Some(80));
+        assert_eq!(width_for(MAX_WORDS + 1), None);
     }
 
     #[test]
@@ -2370,7 +2427,7 @@ mod tests {
         let err = unsafe { install((short as *const u64).cast(), None, ModelCode::Library(0)) }.unwrap_err();
         assert!(format!("{err:#}").contains(&format!("ABI version {}", ABI_VERSION + 1)), "{err:#}");
         refuse(&|_, m| m.words = 0, "a state of 0 words");
-        refuse(&|_, m| m.words = MAX_WORDS + 1, "a state of 65 words");
+        refuse(&|_, m| m.words = MAX_WORDS + 1, &format!("a state of {} words", MAX_WORDS + 1));
         refuse(&|v, _| v.successors = None, "no successors callback");
         refuse(&|v, _| v.init = Some(null_init), "init emitted a null state");
         refuse(&|v, _| v.init = Some(misaligned_init), "init emitted a misaligned state");
@@ -2391,7 +2448,7 @@ mod tests {
                 (*vt).intern = if version < 7 { std::ptr::dangling() } else { table(Some(noop_export), Some(noop_install)) };
             }
             // parsed, not installed, so no other test's model is replaced
-            let loaded = unsafe { parse(vt, None, ModelCode::Library(0)) }.expect("a table");
+            let loaded = unsafe { parse(vt, None, ModelCode::Library(0), Extra::default()) }.expect("a table");
             (loaded.intern.is_some(), loaded.meta.intern.is_some())
         };
         assert_eq!(interned(6), (false, false));
@@ -2405,10 +2462,10 @@ mod tests {
             (*vt).abi_version = 11;
             (*vt).init_at = U32Slice { ptr: std::ptr::dangling(), len: 99 };
         }
-        let loaded = unsafe { parse(vt, None, ModelCode::Library(0)) }.expect("v11 ignores init_at");
+        let loaded = unsafe { parse(vt, None, ModelCode::Library(0), Extra::default()) }.expect("v11 ignores init_at");
         assert_eq!(loaded.meta.init_replay, InitReplay::AllBeforeFirstCheck);
         let vt = Bridge::<P>::vtable(true);
-        let loaded = unsafe { parse(vt, None, ModelCode::Library(0)) }.expect("a v12 table");
+        let loaded = unsafe { parse(vt, None, ModelCode::Library(0), Extra::default()) }.expect("a v12 table");
         assert!(matches!(loaded.meta.init_replay, InitReplay::Indexed(_)));
         let many: &'static [u32] = Vec::leak(vec![0u32; 99]);
         refuse(&|v, _| v.init_at = U32Slice { ptr: many.as_ptr(), len: many.len() }, "init_at holds 99 places");
@@ -2426,7 +2483,7 @@ mod tests {
                 (*vt).invariant_failed = None;
                 (*vt).successors_batch = None;
             }
-            let loaded = unsafe { parse(vt, None, ModelCode::Library(0)) }.expect("a runtime table");
+            let loaded = unsafe { parse(vt, None, ModelCode::Library(0), Extra::default()) }.expect("a runtime table");
             let r = loaded.meta.runtime.expect("runtime meta");
             (r.one_worker, r.prints)
         };
@@ -2439,7 +2496,7 @@ mod tests {
         let vt = Bridge::<generated::live_weak::Params>::vtable(true).cast_mut();
         unsafe { (*(*vt).meta.cast_mut()).has_symmetry = true };
         // parsed, not installed, so no other test's model is replaced
-        let loaded = unsafe { parse(vt, None, ModelCode::Library(0)) }.expect("a symmetric liveness model");
+        let loaded = unsafe { parse(vt, None, ModelCode::Library(0), Extra::default()) }.expect("a symmetric liveness model");
         assert!(loaded.meta.symmetry && !loaded.meta.live.checks.is_empty());
     }
 

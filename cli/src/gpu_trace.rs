@@ -135,17 +135,27 @@ impl NoTrace {
 }
 
 /// The trace search's failure `e` as the reason there is no trace; `run` names what ran,
-/// for a bug's note
-fn no_trace<E: std::fmt::Display>(e: SearchError<E>, run: &str) -> NoTrace {
+/// for a bug's note, and `view` whether the model fingerprints its states by the cfg's VIEW
+fn no_trace<E: std::fmt::Display>(e: SearchError<E>, run: &str, view: bool) -> NoTrace {
     match e {
         SearchError::Limit(_) => NoTrace::Final(format!(
             "no counterexample trace: {e}; rerun with a higher --trace-limit, which bounds the states the trace search keeps"
         )),
+        SearchError::Unreached(_) if view => NoTrace::Final(unreached_under_view()),
         SearchError::Unreached(_) | SearchError::Broken(_) => {
             NoTrace::Gpu(format!("{e}, a bug in the {run}"))
         }
         SearchError::Expand(e) => kernels(e),
     }
+}
+
+/// Why a trace search under the cfg's VIEW may not reach the failure the search stopped on:
+/// it keeps the first state of each view in Next's order, where the search kept whichever
+/// thread's insert won, so it may keep another state for a view, as two runs of TLC with
+/// several workers may. The search's failure is still a real behavior's, so it stands, and
+/// the CPU runner, in Next's order too, would not reach it either
+pub fn unreached_under_view() -> String {
+    "no counterexample trace: the trace search, in Next's order, kept another state for one of the cfg's views than the GPU search did, as two runs of TLC with several workers can, and did not reach the failure; the violation stands, and --cpu checks in Next's order".to_string()
 }
 
 /// The trace kernels' failure `e`
@@ -163,17 +173,18 @@ pub fn ready(layout: &TraceLayout) -> Result<&Layout, NoTrace> {
     }
 }
 
-/// The shortest counterexample to `failure` a search reported, found with `x` and decoded
-/// with `layout`; a pruned state it ends in is decoded with the generated Rust model at `rs`
+/// The shortest counterexample to `failure` a search reported, found with `x` within `limit`
+/// states and decoded with `layout`, `view` when the model fingerprints by the cfg's VIEW; a
+/// pruned state it ends in is decoded with the generated Rust model at `rs`
 pub fn search<X: Expand>(
     x: &mut X,
     layout: &Layout,
     failure: &Failure,
-    limit: u64,
+    (limit, view): (u64, bool),
     rs: &Path,
 ) -> Result<Rendered, NoTrace> {
     let path = warpspec_trace::reconstruct(x, failure.target(), limit)
-        .map_err(|e| no_trace(e, "GPU trace"))?;
+        .map_err(|e| no_trace(e, "GPU trace", view))?;
     finish(layout, &path, failure, rs)
 }
 
@@ -189,7 +200,7 @@ pub fn walk<X: Expand>(
     rs: &Path,
 ) -> Result<Rendered, NoTrace> {
     let path = warpspec_trace::label(x, states, failure.target())
-        .map_err(|e| no_trace(e, "GPU simulation"))?;
+        .map_err(|e| no_trace(e, "GPU simulation", false))?;
     finish(layout, &path, failure, rs)
 }
 
@@ -391,6 +402,27 @@ fn val_of(ops: &[VisitOp]) -> Option<Val> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Under a VIEW, a trace search that keeps another state for a view and so never reaches
+    /// the failure leaves the violation standing with a note, as the CPU, in Next's order
+    /// too, would not reach it either; without one it is a bug the CPU runner may trace past
+    #[test]
+    fn an_unreached_failure_under_a_view_keeps_the_violation() {
+        let e = || SearchError::<String>::Unreached(17);
+        assert_eq!(
+            no_trace(e(), "GPU trace", true),
+            NoTrace::Final(unreached_under_view())
+        );
+        let NoTrace::Gpu(why) = no_trace(e(), "GPU trace", false) else {
+            panic!("a bug the CPU runner traces")
+        };
+        assert!(why.ends_with(", a bug in the GPU trace"), "{why}");
+        // the view changes nothing for a trace limit, which the CPU runner would meet too
+        assert!(matches!(
+            no_trace(SearchError::<String>::Limit(5), "GPU trace", true),
+            NoTrace::Final(n) if n.contains("--trace-limit")
+        ));
+    }
 
     /// FamilyCut's first copy of Next cuts s short at its CONSTRAINT cap and its second
     /// divides by zero: the fault the CPU finds for a GPU trace is the cut's, which TLC never

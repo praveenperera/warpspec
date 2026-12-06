@@ -177,3 +177,35 @@ fn forced_spills_stop_where_the_plain_search_stops() {
         assert!(model.meta.stop_message(&b).contains(want), "{name}");
     }
 }
+
+/// The compact search, spilling or not, and the simulator refuse a model with a VIEW
+/// themselves, in the CPU runner's words, whoever calls them
+#[test]
+fn a_view_model_is_refused_by_the_compact_search_and_the_simulator() {
+    let src = include_str!("fixtures/view_init_grow.rs");
+    let low = warpspec_lir::lower_model(src, "view_init_grow", warpspec_lir::Dialect::Msl)
+        .expect("lowers");
+    let model = Model {
+        meta: low.meta,
+        msl: low.code,
+        defines: Vec::new(),
+        pipeline_cache: None,
+    };
+    let dir = std::env::temp_dir();
+    for spill in [None, Some((dir, 0))] {
+        let err = compact::run(&model, &opts(1 << 14, 1 << 16, spill)).expect_err("refused");
+        assert!(
+            err.to_string()
+                .starts_with("--compact under the cfg's VIEW is not supported"),
+            "{err}"
+        );
+    }
+    let err = warpspec_metal::sim::Simulator::new(&model)
+        .err()
+        .expect("refused");
+    assert!(
+        err.to_string()
+            .starts_with("--simulate under the cfg's VIEW is not supported"),
+        "{err}"
+    );
+}

@@ -10,6 +10,7 @@ use std::path::Path;
 
 use serde::Serialize;
 use warpspec_lir::gpu::{Blocker, Kind};
+use warpspec_lir::meta::ViewMode;
 
 use crate::backend::BackendChoice;
 use crate::check::CheckOptions;
@@ -250,6 +251,25 @@ pub fn read(path: &Path) -> Result<Vec<Blocker>, Stop> {
     let text = std::fs::read_to_string(path).map_err(|e| bad(e.to_string()))?;
     let file: File = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
     Ok(file.blockers)
+}
+
+/// The stop for a GPU mode a VIEW breaks, worded as the CPU runner refuses it, so the CPU is
+/// no way out: `--compact` and `--spill` check the invariants of states whose view the
+/// compact set already holds, and the generated Init keeps one state per view, so a
+/// simulation could not start from every initial state
+pub fn view_mode(opts: &CheckOptions, meta: &warpspec_lir::meta::ModelMeta) -> Option<Stop> {
+    let (mode, hint) = if opts.simulate.is_some() {
+        (
+            ViewMode::Simulate,
+            "drop --simulate, or drop the VIEW to simulate",
+        )
+    } else if opts.compact.is_some() {
+        (ViewMode::Compact, "drop --compact and --spill")
+    } else {
+        return None;
+    };
+    let why = meta.refuse_under_view(mode).err()?;
+    Some(Stop::new(StopKind::Usage, why).with_hint(hint))
 }
 
 #[cfg(test)]
