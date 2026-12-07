@@ -12932,7 +12932,7 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
         p,
         serde_json::json!([
             format!(
-                "[action |-> {{<<<<1, [x |-> 0]>>, {next}, <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, {next}, <<1, [x |-> 0]>>>>}}, state |-> {{<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}}]"
+                "[state |-> {{<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}}, action |-> {{<<<<1, [x |-> 0]>>, {next}, <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, {next}, <<1, [x |-> 0]>>>>}}]"
             ),
             "<<[x |-> 0], [x |-> 1]>>",
         ]),
@@ -12942,7 +12942,7 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
     assert_eq!(code, Some(13), "{v}");
     assert_eq!(
         p[0],
-        "[action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 0, beginLine |-> 0, endColumn |-> 0, endLine |-> 0, module |-> \"--TLA+ BUILTINS--\"], name |-> \"UnnamedAction\"], <<1, [x |-> 0]>>>>}, state |-> {<<1, [x |-> 0]>>}]",
+        "[state |-> {<<1, [x |-> 0]>>}, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 0, beginLine |-> 0, endColumn |-> 0, endLine |-> 0, module |-> \"--TLA+ BUILTINS--\"], name |-> \"UnnamedAction\"], <<1, [x |-> 0]>>>>}]",
         "{v}"
     );
 
