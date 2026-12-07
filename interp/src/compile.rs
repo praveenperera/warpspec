@@ -219,10 +219,12 @@ impl<'a> Compiler<'a> {
         Box::new(self.expr(a))
     }
 
-    /// The global operator a name means, past the cfg's replacements, or the refusal of a
-    /// name two loaded modules define differently; every use of a global name, an operator
-    /// argument's too, resolves through here
-    fn global_op(&self, name: &str) -> Result<Option<OpId>, Expr> {
+    /// The name a global name means past the cfg's replacements, or the refusal of a name
+    /// two loaded modules define differently; every use of a global name, an operator
+    /// argument's too, resolves through here before it is dispatched, so a replaced standard
+    /// or Java operator is never computed under its own name, as TLC's replacement takes the
+    /// place of both
+    fn target(&self, name: &str) -> Result<String, Expr> {
         let mut n = name;
         for _ in 0..16 {
             // a name two loaded modules define differently, as a LOCAL definition may, is
@@ -235,7 +237,12 @@ impl<'a> Compiler<'a> {
                 None => break,
             }
         }
-        Ok(self.g.ops.get(n).copied())
+        Ok(n.to_string())
+    }
+
+    /// The global operator a name means, past the cfg's replacements
+    fn global_op(&self, name: &str) -> Result<Option<OpId>, Expr> {
+        Ok(self.g.ops.get(&self.target(name)?).copied())
     }
 
     /// The refusal of a standard operator named through an instance, `S!Seq`, that the cfg
@@ -272,11 +279,12 @@ impl<'a> Compiler<'a> {
         if let Some(v) = self.g.consts.get(name) {
             return Expr::Lit(v.clone());
         }
-        let global = match self.global_op(name) {
-            Ok(g) => g,
+        let target = match self.target(name) {
+            Ok(t) => t,
             Err(refused) => return refused,
         };
-        if let Some((bi, arities)) = self.g.natives.get(name)
+        let global = self.g.ops.get(&target).copied();
+        if let Some((bi, arities)) = self.g.natives.get(&target)
             && arities.is_empty()
         {
             return Expr::Builtin(*bi, Vec::new());
@@ -297,12 +305,7 @@ impl<'a> Compiler<'a> {
         if let Some(why) = self.replaced_qualified(name) {
             return why;
         }
-        if let Some((bi, 0)) = builtin(unqualified(name)) {
-            return Expr::Builtin(bi, Vec::new());
-        }
-        if let Some(r) = self.g.replace.get(name)
-            && let Some((bi, 0)) = builtin(r)
-        {
+        if let Some((bi, 0)) = builtin(unqualified(&target)) {
             return Expr::Builtin(bi, Vec::new());
         }
         unsupported(format!(
@@ -329,12 +332,17 @@ impl<'a> Compiler<'a> {
                 if let Some(why) = self.replaced_qualified(n) {
                     return why;
                 }
-                if let Some((bi, k)) = builtin(unqualified(n)) {
-                    // a built-in operator passed by name: a LAMBDA applying it
+                let target = match self.target(n) {
+                    Ok(t) => t,
+                    Err(refused) => return refused,
+                };
+                if let Some((_, k)) = builtin(unqualified(&target)) {
+                    // a built-in operator passed by name: a LAMBDA applying the name, which
+                    // resolves through the cfg's replacements as any application does
                     let ps: Vec<String> = (0..k).map(|i| format!("$p{i}")).collect();
                     let args = ps.iter().map(|p| Ast::Ident(p.clone())).collect();
-                    let _ = bi;
-                    return self.lambda(&ps, &Ast::Apply(unqualified(n).to_string(), args));
+                    let applied = if target == *n { unqualified(n) } else { n };
+                    return self.lambda(&ps, &Ast::Apply(applied.to_string(), args));
                 }
                 unsupported(format!("the operator argument {n}"))
             }
@@ -364,16 +372,17 @@ impl<'a> Compiler<'a> {
             };
             return Expr::CallLocal(slot, args);
         }
-        let global = match self.global_op(name) {
-            Ok(g) => g,
+        let target = match self.target(name) {
+            Ok(t) => t,
             Err(refused) => return refused,
         };
+        let global = self.g.ops.get(&target).copied();
         if self.g.consts.contains_key(name) {
             return unsupported(format!(
                 "the operator constant {name}, which the cfg gives a value"
             ));
         }
-        if let Some((bi, arities)) = self.g.natives.get(name)
+        if let Some((bi, arities)) = self.g.natives.get(&target)
             && arities.len() == args.len()
         {
             let args = args
@@ -401,14 +410,7 @@ impl<'a> Compiler<'a> {
         if let Some(why) = self.replaced_qualified(name) {
             return why;
         }
-        let base = unqualified(name);
-        if let Some((bi, k)) = builtin(base)
-            && k == args.len()
-        {
-            return Expr::Builtin(bi, self.all(args));
-        }
-        if let Some(r) = self.g.replace.get(name)
-            && let Some((bi, k)) = builtin(r)
+        if let Some((bi, k)) = builtin(unqualified(&target))
             && k == args.len()
         {
             return Expr::Builtin(bi, self.all(args));

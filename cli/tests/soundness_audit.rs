@@ -280,3 +280,6 @@ mod enabled_overflow;
 
 #[path = "soundness_audit/connected_components.rs"]
 mod connected_components;
+
+#[path = "soundness_audit/standard_replacement.rs"]
+mod standard_replacement;
