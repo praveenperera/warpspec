@@ -2545,7 +2545,9 @@ impl<'a> Loader<'a> {
                     // deadlock or an error there comes first; it is not the invariant `[]P`
                     Ast::Temporal("[]", _) => out.push(Part::Live(whole, a)),
                     Ast::BoxAction(..) => out.push(Part::Action(inner, x)),
-                    _ if self.primeless(&xs[0]) => {
+                    // TLC checks `[]P` as an invariant wherever P is of state level, an
+                    // ENABLED in it too (`Spec.getLevel` below 2)
+                    _ if self.state_level(&xs[0]) => {
                         // TLC names a violated []P by P when P is a bare name, one step only,
                         // be it a definition, variable, constant or TRUE and FALSE, and
                         // otherwise by the definition holding the `[]`
@@ -2626,28 +2628,45 @@ impl<'a> Loader<'a> {
     /// Whether `a` holds no prime, action or temporal operator, through the definitions it
     /// names or applies; the compiled predicate's level is checked again after
     fn primeless(&self, a: &Ast) -> bool {
-        self.primeless_in(a, &mut HashSet::new(), 0)
+        self.primeless_in(a, false, &mut HashSet::new(), 0)
     }
 
-    /// [`Self::primeless`], where a definition in `seen` was or is being checked already
-    fn primeless_in<'b>(&'b self, a: &'b Ast, seen: &mut HashSet<&'b str>, depth: u32) -> bool {
+    /// Whether `a` is of state level at most: [`Self::primeless`], save that an ENABLED,
+    /// whose action it closes over the next state, is of state level as SANY gives it
+    fn state_level(&self, a: &Ast) -> bool {
+        self.primeless_in(a, true, &mut HashSet::new(), 0)
+    }
+
+    /// [`Self::primeless`], or [`Self::state_level`] where `enabled`, where a definition in
+    /// `seen` was or is being checked already
+    fn primeless_in<'b>(
+        &'b self,
+        a: &'b Ast,
+        enabled: bool,
+        seen: &mut HashSet<&'b str>,
+        depth: u32,
+    ) -> bool {
         if depth > 256 {
             return false;
         }
         let def = |n: &'b str, seen: &mut HashSet<&'b str>| match self.def_named(n) {
-            Some((_, d)) if seen.insert(n) => self.primeless_in(&d.body, seen, depth + 1),
+            Some((_, d)) if seen.insert(n) => self.primeless_in(&d.body, enabled, seen, depth + 1),
             _ => true,
         };
         match a {
+            Ast::Temporal("ENABLED", _) if enabled => true,
             Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal(..) => false,
             Ast::Ident(n) if !self.vars.contains_key(n) => def(n, seen),
             // `Check(0)` with `Check(k) == [](x # k)` is as temporal as its body
             Ast::Apply(n, args) => {
-                def(n, seen) && args.iter().all(|c| self.primeless_in(c, seen, depth + 1))
+                def(n, seen)
+                    && args
+                        .iter()
+                        .all(|c| self.primeless_in(c, enabled, seen, depth + 1))
             }
             _ => lower::children(a)
                 .into_iter()
-                .all(|c| self.primeless_in(c, seen, depth + 1)),
+                .all(|c| self.primeless_in(c, enabled, seen, depth + 1)),
         }
     }
 }

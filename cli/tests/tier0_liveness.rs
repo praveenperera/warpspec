@@ -96,6 +96,10 @@ const CASES: &[Case] = &[
     ),
     // ENABLED <<Step>>_x takes Step's successor with y unassigned, as TLC does
     case("Partial", "PartialFair", 0, (3, 3, 3), None),
+    // a PROPERTY's []P with an ENABLED in P is the invariant TLC checks as it searches
+    // (TLC 2026.12.07: "Invariant CanStep is violated")
+    case("EnabledBox", "EnabledBoxViolated", 12, (3, 3, 3), None),
+    case("EnabledBox", "EnabledBoxHolds", 0, (4, 5, 4), None),
 ];
 
 fn paths(module: &str, cfg: &str) -> (String, String) {
