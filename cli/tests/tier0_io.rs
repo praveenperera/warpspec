@@ -256,7 +256,7 @@ const FIXTURES: &[(&str, &str, i32, Interp)] = &[
         "cli/tests/specs/review",
         "JavaParity",
         0,
-        Interp::Refuses("scoped to a module"),
+        Interp::Refuses("Any, which TLC computes from the clock or randomness"),
     ),
     (
         "cli/tests/specs/review",

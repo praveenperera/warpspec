@@ -1084,6 +1084,16 @@ impl<'a> Loader<'a> {
             .collect();
         for c in &cfg.constants {
             let n = c.name().name.as_str();
+            // a value scoped to a module reaches every copy, as `scoped_defs` finds them
+            if matches!(
+                c,
+                Constant::Value {
+                    module: Some(_),
+                    ..
+                }
+            ) {
+                continue;
+            }
             if let Some(why) = self.shared.get(n).filter(|_| !declared.contains(n)) {
                 return Err(unsupported(format!(
                     "the cfg's entry for {why}, which TLC gives to some of its declarations alone"
@@ -1099,6 +1109,35 @@ impl<'a> Loader<'a> {
                 } => {
                     let v = self.cfg_value(value)?;
                     self.consts.insert(name.name.clone(), v);
+                }
+                // TLC gives the value to module M's definition X, which every INSTANCE copy of
+                // it reads too, whatever the copy substitutes
+                Constant::Value {
+                    name,
+                    module: Some(m),
+                    value,
+                } if !declared.contains(name.name.as_str()) => {
+                    let targets = self.scoped_defs(&m.name, &name.name);
+                    // TLC still gives each definition reading X the level of X's own body, as
+                    // it does not for an unscoped value, which the interpreter tells apart
+                    // only for a body of constant level, where the two agree
+                    if targets.iter().any(|t| {
+                        let body = &self.defs[self.index[t] as usize].body;
+                        self.above_constant(body, &mut HashSet::new())
+                    }) {
+                        return Err(unsupported(format!(
+                            "the cfg entry for {name}, scoped to the module {m}, whose definition is above constant level, which TLC still checks it at"
+                        )));
+                    }
+                    if targets.is_empty() {
+                        return Err(unsupported(format!(
+                            "the cfg entry for {name}, scoped to the module {m}, which defines no {name} of no arguments that the interpreter loads alone"
+                        )));
+                    }
+                    let v = self.cfg_value(value)?;
+                    for t in targets {
+                        self.consts.insert(t, v.clone());
+                    }
                 }
                 Constant::Replace {
                     name,
@@ -1266,6 +1305,27 @@ impl<'a> Loader<'a> {
             return Some(m.constant_arity.get(n).copied().unwrap_or(0));
         }
         crate::compile::builtin(n).map(|(_, k)| k)
+    }
+
+    /// The names of module `m`'s definition `x` and of each INSTANCE copy of it, or none when
+    /// one of them takes arguments or shares its name with another definition
+    fn scoped_defs(&self, m: &str, x: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (n, &id) in &self.index {
+            let (om, on) = &self.origins[id as usize];
+            if om != m || on != x {
+                continue;
+            }
+            if !self.defs[id as usize].params.is_empty()
+                || self.hidden.contains(n)
+                || self.ambiguous.contains_key(n)
+            {
+                return Vec::new();
+            }
+            out.push(n.clone());
+        }
+        out.sort();
+        out
     }
 
     /// The definition the cfg names `n`, which is never another module's LOCAL one

@@ -334,6 +334,23 @@ fn a_replaced_standard_operator_a_library_module_reads_is_declined() {
     assert_eq!(counts(&v), (3, 4, 3));
 }
 
+/// A cfg value scoped to a module, `X = [M] 5`, reaches M's X and every INSTANCE copy of it
+/// whatever the copy substitutes, as TLC gives it (2026.12.07: both cfgs pass, 2 distinct and
+/// 3 generated states, where each invariant fails on the other's values)
+#[test]
+fn a_module_scoped_cfg_value_reaches_every_copy_of_the_definition() {
+    let s = format!("{DIR}/Scoped/Scoped.tla");
+    for cfg in ["Scoped", "Unscoped"] {
+        let c = format!("{DIR}/Scoped/{cfg}.cfg");
+        let out = tier0(&["check", &s, &c, "--cpu-backend", "interp", "--json"])
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{cfg}: {v}");
+        assert_eq!(counts(&v), (2, 3, 2), "{cfg}");
+    }
+}
+
 /// TLC 2026.11.28 computes a constant INVARIANT at startup and refuses the cfg where the value
 /// is not TRUE, a value that is no Boolean too ("The invariant of Two is equal to 2", exit 151),
 /// before it computes a state
