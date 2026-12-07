@@ -866,15 +866,11 @@ fn trace_states(r: &Report) -> Vec<String> {
 
 #[test]
 fn a_successor_error_traces_the_successor_tlc_traces() {
-    // TLC exits 255 for `\div` by 0 in a CONSTRAINT, and 75 for most other errors there,
-    // by the Java class of the exception, which the interpreter does not tell apart
-    match run("ConstraintError") {
-        Err(Stop::Unsupported(m)) => assert!(m.contains("CONSTRAINT"), "{m}"),
-        other => panic!("expected ConstraintError refused, got {other:?}"),
-    }
-    // a CONSTRAINT that is no Boolean on x = 1 (TLC: exit 75), a false Assert in one
-    // (exit 14), each tracing 0 -> 1
+    // `\div` by 0 in a CONSTRAINT on x = 1 (TLC 2026.11.28: exit 255, standard-module
+    // EvalException), a CONSTRAINT that is no Boolean on x = 1 (exit 75), a false Assert in
+    // one (exit 14), each tracing 0 -> 1
     for (name, cause, last) in [
+        ("ConstraintError", NextCause::ConstraintModule, "x=1"),
         ("ConstraintFlag", NextCause::ConstraintNotBoolean, "x=1"),
         ("ConstraintAssert", NextCause::ConstraintAssert, "x=1 y=0"),
     ] {

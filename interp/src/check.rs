@@ -251,6 +251,15 @@ pub enum NextCause {
     /// A false Assert evaluating a CONSTRAINT or ACTION_CONSTRAINT on a successor (exit 14),
     /// traced up to that successor
     ConstraintAssert,
+    /// An error evaluating a CONSTRAINT or ACTION_CONSTRAINT on a successor that TLC raises as
+    /// a `RuntimeException` (exit 75), traced up to that successor
+    ConstraintEval,
+    /// A standard-module `EvalException` evaluating a CONSTRAINT or ACTION_CONSTRAINT on a
+    /// successor (exit 255), traced up to that successor
+    ConstraintModule,
+    /// [`NextCause::ConstraintModule`] for a result outside TLC's 32-bit integers, which only
+    /// `--tlc-ints` reports with TLC's exit code
+    ConstraintOverflow,
 }
 
 impl NextCause {
@@ -261,12 +270,28 @@ impl NextCause {
 
     /// Whether a standard-module `EvalException` raised it, which TLC exits 255 for
     pub fn module(self) -> bool {
-        matches!(self, Self::Module | Self::Overflow)
+        matches!(
+            self,
+            Self::Module | Self::Overflow | Self::ConstraintModule | Self::ConstraintOverflow
+        )
     }
 
     /// Whether leaving TLC's 32-bit integers raised it
     pub fn overflow(self) -> bool {
-        matches!(self, Self::Overflow)
+        matches!(self, Self::Overflow | Self::ConstraintOverflow)
+    }
+
+    /// Whether a CONSTRAINT or ACTION_CONSTRAINT raised it on a successor, which TLC traces
+    /// up to that successor where the compiled runners cannot
+    pub fn constraint(self) -> bool {
+        matches!(
+            self,
+            Self::ConstraintNotBoolean
+                | Self::ConstraintAssert
+                | Self::ConstraintEval
+                | Self::ConstraintModule
+                | Self::ConstraintOverflow
+        )
     }
 }
 
@@ -1383,10 +1408,10 @@ impl<'m, 'p> Search<'m, 'p> {
         next_level: &mut Vec<u32>,
     ) -> R<Option<Failure>> {
         let t: Rc<[Value]> = Rc::from(t);
-        // TLC traces the successor a constraint failed to evaluate on; its exit code for an
-        // error other than a false Assert or a value that is not a Boolean follows the Java
-        // class of the exception (255 for `\div` by 0, 75 for a value outside a domain), which
-        // the interpreter does not tell apart
+        // TLC traces the successor a constraint failed to evaluate on, and exits by the Java
+        // class of the exception as it does in Next: 255 for a standard module's
+        // `EvalException` (`\div` by 0, `Head(<<>>)`), 75 for another error (an index outside
+        // a tuple)
         let broken = |message: String, cause| {
             Ok(Some(Failure::Next(Broken {
                 from: i,
@@ -1401,14 +1426,11 @@ impl<'m, 'p> Search<'m, 'p> {
             Ok(InModel::Pruned) => false,
             Ok(InModel::NotBoolean(why)) => return broken(why, NextCause::ConstraintNotBoolean),
             Err(Fault::Assert(why)) => return broken(why, NextCause::ConstraintAssert),
-            Err(
-                Fault::Eval(why) | Fault::Sourced(why) | Fault::Module(why) | Fault::Overflow(why),
-            ) => {
-                return Err(Fault::unsupported(format!(
-                    "an error evaluating a CONSTRAINT or ACTION_CONSTRAINT on a successor, \
-                     whose exit code TLC takes from the kind of error: {why}"
-                )));
+            Err(Fault::Eval(why) | Fault::Sourced(why)) => {
+                return broken(why, NextCause::ConstraintEval);
             }
+            Err(Fault::Module(why)) => return broken(why, NextCause::ConstraintModule),
+            Err(Fault::Overflow(why)) => return broken(why, NextCause::ConstraintOverflow),
             Err(u) => return Err(u),
         };
         if kept {

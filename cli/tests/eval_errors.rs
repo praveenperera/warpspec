@@ -126,7 +126,8 @@ fn an_assert_is_one_wherever_tlc_evaluates_it() {
 /// The runner reports an error a CONSTRAINT or ACTION_CONSTRAINT raises as Next's, with the
 /// trace up to the state before, where TLC traces the successor it evaluated, and it cannot tell
 /// that error from Next's own: a compiled check of a model whose constraint may raise stops on
-/// either, and the default backend checks it on tier 0, which gives TLC's exit 14 and trace
+/// either, and the default backend's tier 0 gives TLC's exit 14 and trace: on a cold check
+/// directly, for an error a constraint raised, and as the fallback for Next's own
 #[test]
 fn an_error_a_constraint_may_raise_is_tier_0s() {
     let tlc = |f: &str| format!("cli/tests/specs/tlc/{f}");
@@ -172,7 +173,12 @@ fn an_error_a_constraint_may_raise_is_tier_0s() {
         let v = json(&out);
         assert_eq!(out.status.code(), Some(14), "{args:?}: {v}");
         assert_eq!(v["error"]["kind"], "assert", "{args:?}: {v}");
-        assert_eq!(v["tier0"]["outcome"], "fallback", "{args:?}: {v}");
+        let how = if spec.contains("NextAssert") {
+            "fallback"
+        } else {
+            "checked"
+        };
+        assert_eq!(v["tier0"]["outcome"], how, "{args:?}: {v}");
         assert_eq!(xs(&v), trace, "{args:?}: {v}");
     }
 }

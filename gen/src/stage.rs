@@ -8723,6 +8723,28 @@ impl<'a> Gen<'a> {
                 return Ok(V::C(CV::Sym(Box::new(Sym::Diff(x.clone(), y.clone())))));
             }
             let (x0, y0) = (x, y);
+            // TLC lists one side of `\cap` or `\` and tests its members against the other,
+            // which it never lists, so a side it cannot list (`Int \cap S`) is only tested
+            if op != "\\cup" && (x0.elems().is_err() || y0.elems().is_err()) {
+                let (listed, other) = match op {
+                    "\\cap" => match cap_enumerated_side(
+                        x0.tlc_enumerable_class(),
+                        y0.tlc_enumerable_class(),
+                    )? {
+                        CapSide::Left => (x0, y0),
+                        CapSide::Right => (y0, x0),
+                    },
+                    _ => (x0, y0),
+                };
+                let mut kept = Vec::new();
+                for e in listed.elems()? {
+                    if e.member(other, &self.order)? == (op == "\\cap") {
+                        kept.push(e);
+                    }
+                }
+                let walked = kept.len();
+                return Ok(V::C(self.built(op, build, CV::set(kept), walked, None)?));
+            }
             let (x, y) = (x.elems()?, y.elems()?);
             // TLC compares elements across nonempty sides of \cup, \cap and \ where it lists
             // the result. Where it keeps it lazy it compares nothing until it normalizes it,

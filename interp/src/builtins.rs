@@ -76,6 +76,16 @@ fn listing<T>(r: R<T>, reducible: bool, what: &str) -> R<T> {
     })
 }
 
+/// Whether TLC's class for `v` implements `Enumerable`: every set but `Nat`, `Int`,
+/// `STRING` and `Seq(S)`, which TLC holds as user values
+fn tlc_enumerable(v: &Value) -> bool {
+    match v {
+        Value::Set(_) => true,
+        Value::Lazy(l) => !matches!(**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)),
+        _ => false,
+    }
+}
+
 /// SubSeq's first argument: a string's UTF-16 units, or a sequence's members
 enum Chars {
     Str(Vec<u16>),
@@ -142,10 +152,8 @@ impl<'p> Machine<'p> {
                 Effects::Label => {
                     return Err(Fault::eval("a trace label's argument with an effect"));
                 }
-                Effects::Deferred => {
-                    return Err(Fault::unsupported(format!(
-                        "{bi:?} in the entries of a function built in full, which TLC evaluates only at the entries it applies"
-                    )));
+                Effects::Deferred(at) => {
+                    return Err(Fault::unsupported(format!("{bi:?} in {}", at.site())));
                 }
             }
         }
@@ -289,23 +297,22 @@ impl<'p> Machine<'p> {
                 // TLC dispatches \cap on the first Reducible operand, then on the first
                 // enumerable set, so `0 \cap {}` iterates `{}` and returns `{}` without
                 // rejecting `0`
-                let unlisted = |v: &Value| matches!(v, Value::Lazy(l) if is_unlisted(l));
                 // an unsorted set enumeration is a SetEnumValue, Reducible like any other
                 let red = |v: &Value| is_reducible(v) || value::unsorted_enum(v).is_some();
                 // a Reducible operand lists the intersection into a ValueVec, which
                 // -maxSetSize bounds; without one TLC keeps a lazy SetCapValue
                 let reducible = red(&a) || red(&b);
                 let origin = (!reducible).then(|| Origin::Cap(a.clone(), b.clone()));
+                // SetCapValue's enumerator lists the left operand where TLC's class for it is
+                // Enumerable and the right one otherwise, even where listing it fails
                 let (small, other) = if red(&a) {
                     (a, b)
                 } else if red(&b) {
                     (b, a)
-                } else if a.is_set() && !unlisted(&a) {
+                } else if tlc_enumerable(&a) || !tlc_enumerable(&b) {
                     (a, b)
-                } else if b.is_set() && !unlisted(&b) {
-                    (b, a)
                 } else {
-                    (a, b)
+                    (b, a)
                 };
                 let budget = self.budget();
                 // SetEnumValue.cap walks an unsorted enumeration in the order written and
@@ -664,7 +671,7 @@ impl<'p> Machine<'p> {
                 let xs = seq_of(&ev(0)?, "SortSeq")?;
                 let lt = self.closure_of(&args[1], env)?;
                 let budget = self.budget();
-                let mut v = budget.to_vec(&xs)?;
+                let mut v = budget.vec_of(&xs)?;
                 // an insertion sort: stable, and asks the order only of neighbours
                 for i in 1..v.len() {
                     let mut j = i;

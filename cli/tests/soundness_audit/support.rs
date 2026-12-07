@@ -654,11 +654,29 @@ pub fn stop_totals(v: &Value) -> &Value {
     }
 }
 
+/// Whether `v`, a run on `backend`, is the default check stopping with no verdict where tier
+/// 0 declined the spec: tier 0 lists a lazy `\cap` or `\` as it builds it, before a
+/// CONSTRAINT prunes the state or a later conjunct drops the successor, where TLC lists it
+/// only when it fingerprints a state it keeps. It cannot rule out TLC's error and the check
+/// stops, as a check may rather than answer unlike TLC
+pub fn tier0_stops(backend: &str, code: Option<i32>, v: &Value) -> bool {
+    backend == AUTO_COLD
+        && code == Some(1)
+        && v["result"] == "stopped"
+        && v["tier0"]["outcome"] == "declined"
+}
+
+/// Whether tier 0 gives the answer of a run on `backend` with arguments `mode`: the default
+/// check runs it first, on an exact search only
+pub fn tier0_answers(backend: &str, mode: &[String]) -> bool {
+    backend == AUTO_COLD && !mode.iter().any(|a| a == "--compact")
+}
+
 /// TLC's (distinct, generated, depth) where a check stopped: the final stats where the report
-/// has them, else the totals where the search stopped (`runner.stopped_bfs`)
+/// has them, else the totals where the search stopped ([`stop_totals`])
 pub fn stopped_counts(v: &Value) -> (u64, u64, u64) {
     let s = if v["stats"].is_null() {
-        &v["runner"]["stopped_bfs"]
+        stop_totals(v)
     } else {
         &v["stats"]
     };

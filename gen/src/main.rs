@@ -5733,12 +5733,14 @@ fn compile_staged(
                 );
             }
         }
+        // the checks of fingerprinting come after the ACTION_CONSTRAINT's, and an error there
+        // TLC traces on the successor it kept, as the model does
         if let Some(at) = &ac_from
             && raises(
                 constraint
                     .iter()
                     .flat_map(|c| &c.checks)
-                    .chain(&b.checks[*at..]),
+                    .chain(&b.checks[*at..fp_from.unwrap_or(b.checks.len())]),
             )
         {
             g.constraint_raises.set(true);

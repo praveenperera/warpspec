@@ -785,8 +785,10 @@ fn run(
     };
     // TLC's exit for an error is the compiled pipeline's to report on a cold check, which
     // has it, except for a standard-module exception computing a successor (TLC's exit 255),
-    // which no compiled runner tells from another error, and an invariant's error on a
-    // successor, so the interpreter reports them
+    // which no compiled runner tells from another error, an error a CONSTRAINT or
+    // ACTION_CONSTRAINT raises on a successor, which no compiled runner traces up to that
+    // successor as TLC does, and an invariant's error on a successor, so the interpreter
+    // reports them
     let handed = match &r.verdict {
         warpspec_interp::Verdict::Passed
         | warpspec_interp::Verdict::Violated { .. }
@@ -799,6 +801,9 @@ fn run(
             cause: warpspec_interp::NextCause::Incomplete,
             ..
         } => false,
+        warpspec_interp::Verdict::NextError { cause, .. } if cause.constraint() => {
+            cause.overflow() && opts.generator.ints != Ints::Tlc
+        }
         warpspec_interp::Verdict::NextError { cause, .. } => {
             !cause.module() || (cause.overflow() && opts.generator.ints != Ints::Tlc)
         }

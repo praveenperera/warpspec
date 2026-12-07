@@ -162,11 +162,11 @@ const CASES: &[Want] = &[
         tlc: 11,
     },
     // `x' \in` walks the filter, and the state x = <<1, 1>> stops TLC on its comparison with
-    // x = 0's
+    // x = 0's; the compiled tier walks the unbuilt union as TLC does and stops there too
     Want {
         spec: "LazyMixedCupFilterAssign",
         max_set_size: "1000000",
-        exits: [75, 75, 1, 1],
+        exits: [75, 75, 75, 75],
         has: &[
             "x = <<1, 1>>",
             "6 states generated, 5 distinct states found, 3 states left on queue.",

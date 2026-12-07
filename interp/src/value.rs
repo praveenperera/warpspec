@@ -174,7 +174,7 @@ impl<'a> Budget<'a> {
 
     /// A copy of `xs` as a vector to build a value from, admitted as [`Budget::vec`] admits
     /// one
-    pub fn to_vec<T: Clone>(&self, xs: &[T]) -> R<Vec<T>> {
+    pub fn vec_of<T: Clone>(&self, xs: &[T]) -> R<Vec<T>> {
         let mut v = self.vec(xs.len())?;
         v.extend_from_slice(xs);
         Ok(v)
@@ -638,7 +638,7 @@ impl Value {
     /// lists the set
     pub(crate) fn enumeration(xs: Vec<Value>, budget: Budget<'_>) -> R<Value> {
         let written = match xs.len() > 1 {
-            true => Some(budget.to_vec(&xs)?),
+            true => Some(budget.vec_of(&xs)?),
             false => None,
         };
         match Self::set_unsized(xs, budget, false) {
@@ -832,7 +832,7 @@ impl Value {
             Value::Rec(fs) => {
                 budget.collect(fs.iter().map(|(a, v)| (Value::Str(a.clone()), v.clone())))?
             }
-            Value::Fun(kv, _) => budget.to_vec(kv)?,
+            Value::Fun(kv, _) => budget.vec_of(kv)?,
             _ => return Ok(None),
         }))
     }
@@ -2296,6 +2296,7 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
         // TLC holds an unsorted set enumeration inside a value as it is, sorting it only
         // where it lists it
         Lazy::Held(..) | Lazy::Unreduced(_, _, Origin::Enum) => return Ok(()),
+        Lazy::Unreduced(_, Walk::Elements, Origin::Union(_)) => return Err(union_walk_refused(v)),
         _ => {}
     }
     let listed = materialize(l, budget).map_err(|f| match f {
@@ -2311,9 +2312,32 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
     let Value::Set(xs) = listed else {
         unreachable!("a lazy set lists to a set")
     };
+    // TLC walks a union it holds side by side, as written and with repeats, where the
+    // interpreter walks what it keeps sorted: the two must be one walk
+    if let Lazy::Cup(a, b) = &**l {
+        let (ma, mb) = (a.members_for_enum(budget)?, b.members_for_enum(budget)?);
+        let as_written = ma.iter().chain(mb.iter());
+        if ma.len() + mb.len() != xs.len() || as_written.zip(xs.iter()).any(|(p, q)| p != q) {
+            return Err(Fault::unsupported(format!(
+                "the union {} kept inside a value or state, which TLC walks as written and with \
+                 repeats, not sorted",
+                v
+            )));
+        }
+    }
     let held = v.clone();
     *v = Value::Lazy(Rc::new(Lazy::Held(xs, held)));
     Ok(())
+}
+
+/// The refusal of walking or keeping `v`, a lazy `UNION` whose walk has repeats or is out of
+/// order: TLC walks a `UnionValue` member by member until it converts it in place to its
+/// sorted listing, after which a walk follows the listing, and the interpreter does not
+/// track when TLC converts it
+pub(crate) fn union_walk_refused(v: &Value) -> Fault {
+    Fault::unsupported(format!(
+        "walking {v}, which TLC walks with repeats or out of order until it converts it in place to its sorted listing"
+    ))
 }
 
 /// The members of `v` in the order written where `v` is a set enumeration whose members do
@@ -2514,7 +2538,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         }
         return match walk {
             Walk::Sorted => Ok(Value::Set(xs.clone())),
-            Walk::Elements => Value::set_unsized(budget.to_vec(xs)?, budget, false),
+            Walk::Elements => Value::set_unsized(budget.vec_of(xs)?, budget, false),
         };
     }
     if let Lazy::Cup(a, b) = l {
@@ -2922,7 +2946,7 @@ fn unreduced_member(
                 match walk {
                     Walk::Sorted => member(x, &Value::Set(xs.clone()), budget),
                     Walk::Elements => {
-                        let listed = Value::set_unsized(budget.to_vec(xs)?, budget, false)?;
+                        let listed = Value::set_unsized(budget.vec_of(xs)?, budget, false)?;
                         member(x, &listed, budget)
                     }
                 }

@@ -287,6 +287,10 @@ pub(crate) struct Machine<'p> {
     pub(crate) memory: Gate,
     /// Whether a builtin with an effect or a varying value may run where it is evaluated
     pub effects: Cell<Effects>,
+    /// The unbuilt unions with a member on both sides that constant definitions computed,
+    /// by definition: TLC shares one such value and builds it in place on the first
+    /// operation that needs it built, such as `Cardinality`, after which it walks no repeat
+    shared_cups: RefCell<Vec<(Rc<Lazy>, String)>>,
 }
 
 /// Whether a builtin with an effect or a varying value (`Print`, `PrintT`, `TLCSet`,
@@ -297,10 +301,35 @@ pub enum Effects {
     Run,
     /// A trace label's arguments, which TLC never evaluates, so the label goes without them
     Label,
+    /// Evaluation TLC defers that the interpreter does in full, so the effect would run at
+    /// another time or for values TLC never evaluates
+    Deferred(Deferral),
+}
+
+/// What TLC evaluates later than the interpreter does
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deferral {
     /// The entries of a function built in full, which TLC builds lazily and evaluates only at
-    /// the entries it applies, or once it must list them, so the effect would run at another
-    /// time or for entries TLC never evaluates
-    Deferred,
+    /// the entries it applies, or once it must list them
+    FunctionEntries,
+    /// The predicate of a filter TLC keeps lazy (`{x \in S : P}` over a set it does not
+    /// list), which TLC tests only on the members a later walk or membership test reaches,
+    /// in that walk's order
+    FilterPredicate,
+}
+
+impl Deferral {
+    /// Where the effect stands, for the refusal
+    pub fn site(self) -> &'static str {
+        match self {
+            Deferral::FunctionEntries => {
+                "the entries of a function built in full, which TLC evaluates only at the entries it applies"
+            }
+            Deferral::FilterPredicate => {
+                "the predicate of a filter TLC keeps lazy, which TLC tests only on the members a later use reaches"
+            }
+        }
+    }
 }
 
 /// How many evaluation steps pass between looks at the clock
@@ -348,6 +377,7 @@ impl<'p> Machine<'p> {
             stack_budget: stack_budget(stack),
             memory: Gate::new(memory),
             effects: Cell::new(Effects::Run),
+            shared_cups: RefCell::default(),
         }
     }
 
@@ -586,17 +616,15 @@ impl<'p> Machine<'p> {
                     r => r?,
                 };
                 let mut out = Vec::new();
-                for i in 0..members.len() {
-                    budget.tick()?;
-                    let x = members.get(i);
-                    let env2 = push(env, bind_slots(b, &x)?);
-                    if lazily(self.bool(body, &env2, cx), "{x \\in S : P}'s P")? {
-                        budget.push(&mut out, x)?;
-                        if reducible {
-                            budget.check_set_size(out.len() as u64)?;
-                        }
-                    }
+                // an outer label or build keeps its own, stricter mode
+                let was = self.effects.get();
+                if !reducible && was == Effects::Run {
+                    self.effects
+                        .set(Effects::Deferred(Deferral::FilterPredicate));
                 }
+                let walked = self.filter_members((b, body), &members, reducible, env, cx, &mut out);
+                self.effects.set(was);
+                walked?;
                 if reducible {
                     return members.subset(out, budget);
                 }
@@ -630,7 +658,8 @@ impl<'p> Machine<'p> {
                     // an outer label or build keeps its own, stricter mode
                     let was = self.effects.get();
                     if was == Effects::Run {
-                        self.effects.set(Effects::Deferred);
+                        self.effects
+                            .set(Effects::Deferred(Deferral::FunctionEntries));
                     }
                     let v = self.eval(body, env, cx);
                     self.effects.set(was);
@@ -1111,6 +1140,13 @@ impl<'p> Machine<'p> {
                     return Ok(v.clone());
                 }
                 let v = self.eval(&op.body, &None, &Ctx::CONSTANT)?;
+                if let Value::Lazy(l) = &v
+                    && self.shared_repeat(&v)?
+                {
+                    self.shared_cups
+                        .borrow_mut()
+                        .push((l.clone(), op.name.clone()));
+                }
                 *op.memo.borrow_mut() = Some(v.clone());
                 return Ok(v);
             }
@@ -1130,6 +1166,66 @@ impl<'p> Machine<'p> {
             .collect::<R<Vec<_>>>()?;
         let fenv = push(&None, slots);
         self.eval(&op.body, &fenv, cx)
+    }
+
+    /// Whether both sides of the unbuilt union `v` hold a member, which TLC's `SetCupValue`
+    /// walks twice until it builds the union in place; not where `v` is no unbuilt union or a
+    /// side cannot be walked, which fails where TLC walks it too
+    fn shared_repeat(&self, v: &Value) -> R<bool> {
+        let Value::Lazy(l) = v else {
+            return Ok(false);
+        };
+        let Lazy::Cup(a, b) = &**l else {
+            return Ok(false);
+        };
+        if value::is_unlisted(l) {
+            return Ok(false);
+        }
+        let budget = self.budget();
+        let Ok(mb) = Members::of(b, budget) else {
+            return Ok(false);
+        };
+        for i in 0..mb.len() {
+            budget.tick()?;
+            // values TLC cannot compare are never one member met twice
+            if value::member(&mb.get(i), a, budget).unwrap_or(false) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Refuses walking `set` in TLC's `elements()` order where the walk reaches a union a
+    /// constant definition shares with a repeat ([`Machine::shared_cups`]): TLC meets the
+    /// repeat only until some operation built the shared value in place, which the
+    /// interpreter does not track
+    pub(crate) fn walk_shared(&self, set: &Value) -> R<()> {
+        if self.shared_cups.borrow().is_empty() {
+            return Ok(());
+        }
+        let Value::Lazy(l) = set else {
+            return Ok(());
+        };
+        if let Some((_, name)) = self
+            .shared_cups
+            .borrow()
+            .iter()
+            .find(|(c, _)| Rc::ptr_eq(c, l))
+        {
+            return Err(Fault::unsupported(format!(
+                "walking the constant definition {name}, an unbuilt union with a member on both \
+                 sides, which TLC walks with the repeat only until an operation such as \
+                 Cardinality builds it in place"
+            )));
+        }
+        match &**l {
+            Lazy::Cup(a, b) => {
+                self.walk_shared(a)?;
+                self.walk_shared(b)
+            }
+            Lazy::Product(ss) => ss.iter().try_for_each(|s| self.walk_shared(s)),
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn call_closure(
@@ -1207,6 +1303,32 @@ impl<'p> Machine<'p> {
     /// The sets of each bound, evaluated in the scope around the binder
     pub(crate) fn bind_sets(&self, binds: &'p [Bind], env: &Env<'p>, cx: &Ctx) -> R<Vec<Value>> {
         binds.iter().map(|b| self.eval(&b.set, env, cx)).collect()
+    }
+
+    /// The members of `members` that pass the filter `{b : body}`, onto `out`, under
+    /// -maxSetSize where TLC lists the filter (`reducible`)
+    fn filter_members(
+        &self,
+        (b, body): (&'p Bind, &'p Expr),
+        members: &Members,
+        reducible: bool,
+        env: &Env<'p>,
+        cx: &Ctx,
+        out: &mut Vec<Value>,
+    ) -> R<()> {
+        let budget = self.budget();
+        for i in 0..members.len() {
+            budget.tick()?;
+            let x = members.get(i);
+            let env2 = push(env, bind_slots(b, &x)?);
+            if lazily(self.bool(body, &env2, cx), "{x \\in S : P}'s P")? {
+                budget.push(out, x)?;
+                if reducible {
+                    budget.check_set_size(out.len() as u64)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Calls `f` with the environment of each binding of `binds` to members of `sets` until it
@@ -1500,8 +1622,24 @@ impl Members {
                     let mb = Self::of(b, budget)?;
                     return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
                 }
+                // `SetOfTuplesValue`'s enumerator walks each factor's `elements()`, so a
+                // factor's repeats repeat its tuples; a factor that fails to walk fails the
+                // listing below as it fails TLC's
+                Lazy::Product(ss) => {
+                    if let Ok(ms) = ss
+                        .iter()
+                        .map(|s| Self::of(s, budget))
+                        .collect::<R<Vec<_>>>()
+                        && !ms.iter().all(Self::sorted)
+                    {
+                        return Ok(Self::Walk(Self::tuples(&ms, budget)?));
+                    }
+                }
                 // TLC sorts an unsorted set enumeration to walk it
                 Lazy::Unreduced(_, _, value::Origin::Enum) => {}
+                Lazy::Unreduced(_, value::Walk::Elements, value::Origin::Union(_)) => {
+                    return Err(value::union_walk_refused(set));
+                }
                 Lazy::Unreduced(xs, value::Walk::Elements, _) => {
                     return Ok(Self::Walk(xs.clone()));
                 }
@@ -1546,6 +1684,35 @@ impl Members {
             self.sorted(),
             origin,
         ))
+    }
+
+    /// The tuples of `factors` in the order TLC's `SetOfTuplesValue` enumerator walks them,
+    /// the last factor fastest
+    fn tuples(factors: &[Self], budget: value::Budget<'_>) -> R<Items<Value>> {
+        let mut out = Vec::new();
+        if factors.iter().any(|m| m.len() == 0) {
+            return budget.items(out);
+        }
+        let mut idx = vec![0usize; factors.len()];
+        loop {
+            budget.tick()?;
+            let tuple = Value::tuple(
+                budget.items_from(idx.len(), idx.iter().zip(factors).map(|(&i, m)| m.get(i)))?,
+            );
+            budget.push(&mut out, tuple)?;
+            let mut j = factors.len();
+            loop {
+                if j == 0 {
+                    return budget.items(out);
+                }
+                j -= 1;
+                idx[j] += 1;
+                if idx[j] < factors[j].len() {
+                    break;
+                }
+                idx[j] = 0;
+            }
+        }
     }
 
     /// Whether the members are in TLC's order without repeats
@@ -1628,7 +1795,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
     Ok(match f {
         Value::Seq(xs, dom) => {
             let i = k.as_int()? as usize - 1;
-            let mut v = budget.to_vec(xs)?;
+            let mut v = budget.vec_of(xs)?;
             v[i] = new;
             Value::Seq(budget.items(v)?, *dom)
         }
@@ -1636,14 +1803,14 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
             let Value::Str(a) = k else {
                 unreachable!("a record's key is a string")
             };
-            let mut v = budget.to_vec(fs)?;
+            let mut v = budget.vec_of(fs)?;
             if let Some(slot) = v.iter_mut().find(|(n, _)| n == a) {
                 slot.1 = new;
             }
             Value::Rec(budget.items(v)?)
         }
         Value::Fun(kv, dom) => {
-            let mut v = budget.to_vec(kv)?;
+            let mut v = budget.vec_of(kv)?;
             for slot in v.iter_mut() {
                 if value::eq(&slot.0, k, budget)? {
                     slot.1 = new;
