@@ -406,8 +406,8 @@ Prop == Bad /\\ []<>(x # 1)
     }
 }
 
-/// P1-1: Init sets a TLC register that the invariant reads; the initial invariant violation
-/// must keep its counterexample trace `[x = 0]` instead of failing trace replay
+/// Init sets a TLC register that the invariant reads; the initial invariant violation must keep
+/// its counterexample trace `[x = 0]` instead of failing trace replay
 #[test]
 fn initial_invariant_failure_keeps_trace_when_init_sets_register() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -428,11 +428,10 @@ Inv == TLCGet(0) = 0
     }
 }
 
-/// P1-2: initial-state PROPERTY predicates evaluate in cfg order before ordinary temporal
-/// atoms: an earlier false initial predicate beats a later erroring initial predicate
-/// (`PropOrder`, TLC exit 13, naming the conjunct A; confirmed with TLC 2026.11.28), and an
-/// erroring temporal atom never falsely trips a true initial predicate (`UnseenAtomError`, TLC
-/// evaluation error)
+/// Initial-state PROPERTY predicates evaluate in cfg order before ordinary temporal atoms: an
+/// earlier false initial predicate beats a later erroring initial predicate (`PropOrder`, TLC exit
+/// 13, naming the conjunct A; confirmed with TLC 2026.11.28), and an erroring temporal atom never
+/// falsely trips a true initial predicate (`UnseenAtomError`, TLC evaluation error)
 #[test]
 fn initial_property_checks_follow_cfg_order_before_temporal_atoms() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -492,8 +491,8 @@ Q == (x = 0) /\\ []<>(x = 0)
     }
 }
 
-/// P1-3: both pruned (`PropPruned`) and kept (`PropCounts`) initial property violations return
-/// the 1-state counterexample `[x = 0]`, in JSON and in `warpspec tlc`
+/// Both pruned (`PropPruned`) and kept (`PropCounts`) initial property violations return the
+/// 1-state counterexample `[x = 0]`, in JSON and in `warpspec tlc`
 #[test]
 fn pruned_and_kept_initial_property_violations_include_traces() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -557,8 +556,8 @@ P == (x # 0) /\\ []<>(x = 2)
     }
 }
 
-/// P1-4: duplicate Init disjuncts count every emission in Init's generated count and cutoff
-/// position, matching TLC on `DuplicateFatal` (`--continue`), `PrunedDuplicateSuccess`, and
+/// Duplicate Init disjuncts count every emission in Init's generated count and cutoff position,
+/// matching TLC on `DuplicateFatal` (`--continue`), `PrunedDuplicateSuccess`, and
 /// `PrunedDuplicate` (`--continue`)
 #[test]
 fn duplicate_initial_emissions_preserve_tlc_counts_and_cutoffs() {
@@ -761,8 +760,8 @@ Prop == (p \\in {a, b}) /\\ []<>(p \\in {a, b})
     }
 }
 
-/// P0-1 (r5): simulation runs initial-state invariant checks with effects enabled, so register
-/// writes (`SimRegisters`) and prints (`SimPrint`) happen as in TLC rather than being muted
+/// Simulation runs initial-state invariant checks with effects enabled, so register writes
+/// (`SimRegisters`) and prints (`SimPrint`) happen as in TLC rather than being muted
 #[test]
 fn simulation_runs_initial_invariant_effects() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -819,10 +818,10 @@ Inv == PrintT(<<\"inv\", x>>)
     }
 }
 
-/// P0-2 (r5): when a fixed table (`--slots 2`) fills before checking an ordered successor
-/// (`x = 2`), the expansion stops immediately with a capacity error instead of running later
-/// effects (`"three"`) and letting a later pruned invariant violation (`B` on `x = 3`) replace
-/// TLC's exit 76 evaluation error on `x = 2` (`A`)
+/// When a fixed table (`--slots 2`) fills before checking an ordered successor (`x = 2`), the
+/// expansion stops immediately with a capacity error instead of running later effects (`"three"`)
+/// and letting a later pruned invariant violation (`B` on `x = 3`) replace TLC's exit 76
+/// evaluation error on `x = 2` (`A`)
 #[test]
 fn full_fixed_table_stops_before_later_pruned_violation() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -858,9 +857,9 @@ B == x # 3
     }
 }
 
-/// P0-3 (r5): when Init has multiple states and a later state's CONSTRAINT reads a register
-/// written by an earlier initial state's invariant, generation refuses the dependency rather
-/// than evaluating CONSTRAINT before the invariant write and keeping a state TLC prunes
+/// When Init has multiple states and a later state's CONSTRAINT reads a register written by an
+/// earlier initial state's invariant, generation refuses the dependency rather than evaluating
+/// CONSTRAINT before the invariant write and keeping a state TLC prunes
 #[test]
 fn initial_constraint_reading_register_written_by_invariant_is_refused() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -901,11 +900,11 @@ Safe == x # 2
     }
 }
 
-/// P0-5 (r5), P1-2 (r6): a temporal state atom's error on an earlier initial state (`x = 0`)
-/// is not hidden by a later initial state's (`x = 1`) invariant violation
-/// (`TemporalBeforeSafety`): TLC prints the error, checks Init again, reports `Inv` on `x = 1`
-/// and exits 255 with 2 generated, 2 distinct and 2 queued. A pruned `x = 0` is skipped, and an
-/// earlier invariant violation without a temporal error still reports the invariant
+/// A temporal state atom's error on an earlier initial state (`x = 0`) is not hidden by a later
+/// initial state's (`x = 1`) invariant violation (`TemporalBeforeSafety`): TLC prints the error,
+/// checks Init again, reports `Inv` on `x = 1` and exits 255 with 2 generated, 2 distinct and 2
+/// queued. A pruned `x = 0` is skipped, and an earlier invariant violation without a temporal
+/// error still reports the invariant
 #[test]
 fn initial_temporal_atom_error_beats_later_initial_invariant_violation() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -991,8 +990,8 @@ P == <>(IF x = 1 THEN 1 \\div (x - 1) = 1 ELSE TRUE)
     }
 }
 
-/// P2-7 (r5): `warpspec tlc` prints both generated and distinct initial counts on Init's
-/// completion line (`EC.TLC_INIT_GENERATED2` = 2191) when CONSTRAINT prunes initial states
+/// `warpspec tlc` prints both generated and distinct initial counts on Init's completion line
+/// (`EC.TLC_INIT_GENERATED2` = 2191) when CONSTRAINT prunes initial states
 #[test]
 fn tlc_adapter_reports_initial_generated_count_when_constraint_prunes() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1096,10 +1095,10 @@ const SIM_ONE: [&str; 7] = [
     "1",
 ];
 
-/// P0-1 (r6): simulation samples Init's states with their multiplicity, as TLC's simulator
-/// does, so `x = 0`, emitted twice by `SimDuplicate`'s Init, runs Inv twice: the first run
-/// passes (`<<"inv", 0>>`), the second sees the register it wrote (`<<"inv", 1>>`) and fails.
-/// TLC (2026.11.28, `-simulate num=1 -depth 1`) exits 12 with the trace `x = 0`
+/// Simulation samples Init's states with their multiplicity, as TLC's simulator does, so `x = 0`,
+/// emitted twice by `SimDuplicate`'s Init, runs Inv twice: the first run passes (`<<"inv", 0>>`),
+/// the second sees the register it wrote (`<<"inv", 1>>`) and fails. TLC (2026.11.28, `-simulate
+/// num=1 -depth 1`) exits 12 with the trace `x = 0`
 #[test]
 fn simulation_keeps_duplicate_initial_states() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1129,9 +1128,9 @@ Inv == IF x = 0 THEN
     }
 }
 
-/// P1-1 (r6): simulation checks every initial state's invariants before any initial
-/// property, as TLC's simulator does, so `SimChecks` fails invariant I on `x = 1` rather than
-/// property P on `x = 0`. TLC (2026.11.28) exits 12 on I with the trace `x = 1`
+/// Simulation checks every initial state's invariants before any initial property, as TLC's
+/// simulator does, so `SimChecks` fails invariant I on `x = 1` rather than property P on `x = 0`.
+/// TLC (2026.11.28) exits 12 on I with the trace `x = 1`
 #[test]
 fn simulation_checks_initial_invariants_before_properties() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1153,11 +1152,11 @@ P == (x # 0) /\\ []<>(x = 1)
     }
 }
 
-/// P1-2 (r6): a temporal atom's error on an initial state does not end the Init walk. TLC
-/// prints it and checks Init again with every check forced, so in `SameStateLive` the error
-/// on `x = 0` is followed by Static's violation on that state (exit 255, 1 generated, 1
-/// distinct), and in `TemporalAndInitError` the replay's error in P on `x = 1` sets the exit
-/// to 75 (2 generated, 2 distinct). Confirmed with TLC 2026.11.28
+/// A temporal atom's error on an initial state does not end the Init walk. TLC prints it and
+/// checks Init again with every check forced, so in `SameStateLive` the error on `x = 0` is
+/// followed by Static's violation on that state (exit 255, 1 generated, 1 distinct), and in
+/// `TemporalAndInitError` the replay's error in P on `x = 1` sets the exit to 75 (2 generated, 2
+/// distinct). Confirmed with TLC 2026.11.28
 #[test]
 fn an_initial_temporal_atom_error_replays_init() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1230,8 +1229,8 @@ Q == <>(IF x = 0 THEN (1 \\div x) = 1 ELSE TRUE)
     }
 }
 
-/// P1-4 (r6): under SYMMETRY, the default liveness check of the unreduced graph traces the
-/// initial state that violates P (`p = a`), as TLC does (exit 13)
+/// Under SYMMETRY, the default liveness check of the unreduced graph traces the initial state that
+/// violates P (`p = a`), as TLC does (exit 13)
 #[test]
 fn symmetry_liveness_traces_initial_property_violation() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1263,7 +1262,7 @@ P == (p = b) /\\ []<>(p = b)
     }
 }
 
-/// P2-1 (r6): under `--continue`, a fixed table that fills during Init stops the run: Init
+/// Under `--continue`, a fixed table that fills during Init stops the run: Init
 /// prints the state that did not fit (`<<"init", 4>>`), but no invariant runs on it and Init
 /// generates no later state
 #[test]
@@ -1291,7 +1290,7 @@ Inv == PrintT(<<\"inv\", x>>) /\\ x \\in 0..10
     }
 }
 
-/// P1-1 (r7): `--emitted-init` keeps the full simulation Init stream even when a pruned initial
+/// `--emitted-init` keeps the full simulation Init stream even when a pruned initial
 /// state raises an invariant or PROPERTY evaluation error, so simulation matches TLC's check
 /// order and prints: `SimPrunedPropError` exits 12 on invariant `I` at `x = 2` (3 generated),
 /// and `SimPrunedFatal` exits 255 printing `0, 1, 2`, 3 generated, error on `I` at `x = 0`
@@ -1376,9 +1375,9 @@ I == (1 \\div x) > 0
     }
 }
 
-/// P1-3 (r7): exact CPU Init with a fixed table (`--slots 4`) admits each kept state in the
-/// same ordered walk that runs Init's prints and checks, stopping on capacity at `x = 4`
-/// (prints `0..4`, exit 1) instead of reaching `I` at `x = 6` or printing `5..8`
+/// Exact CPU Init with a fixed table (`--slots 4`) admits each kept state in the same ordered walk
+/// that runs Init's prints and checks, stopping on capacity at `x = 4` (prints `0..4`, exit 1)
+/// instead of reaching `I` at `x = 6` or printing `5..8`
 #[test]
 fn fixed_table_in_plain_init_stops_before_later_prints_and_checks() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1421,9 +1420,9 @@ Next == UNCHANGED x
     }
 }
 
-/// P2-1 (r7): under SYMMETRY, the Init summary reports the deduplicated distinct seed count
-/// (`stats.init = 1` and `2 states generated, with 1 of them distinct` in `warpspec tlc`),
-/// matching TLC 2026.11.28 across exact, fixed, compact, and compact-spill on both CPU backends
+/// Under SYMMETRY, the Init summary reports the deduplicated distinct seed count (`stats.init = 1`
+/// and `2 states generated, with 1 of them distinct` in `warpspec tlc`), matching TLC 2026.11.28
+/// across exact, fixed, compact, and compact-spill on both CPU backends
 #[test]
 fn symmetry_init_summary_counts_distinct_orbits() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1466,9 +1465,9 @@ Perm == Permutations({a, b})
     }
 }
 
-/// P2-2 (r7): an Init branch error or VIEW error after pruned initial states preserves the
-/// generated count (exit 75, `1 generated, 0 distinct, 0 queued` for `PrunedBeforeInitError`
-/// and `2 generated, 0 distinct, 0 queued` for `PrunedBeforeViewError`), matching TLC 2026.11.28
+/// An Init branch error or VIEW error after pruned initial states preserves the generated count
+/// (exit 75, `1 generated, 0 distinct, 0 queued` for `PrunedBeforeInitError` and `2 generated, 0
+/// distinct, 0 queued` for `PrunedBeforeViewError`), matching TLC 2026.11.28
 #[test]
 fn init_branch_and_view_errors_after_pruned_states_keep_generated_count() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1584,10 +1583,10 @@ Live == <> (1 \\div x = 1)
     }
 }
 
-/// P2 (r10): temporal predicate P raises on `x = 0`, and as TLC computes Init again Q raises
-/// on `x = 1` (`ReplayTwice`). TLC 2026.12.01 prints one error block at Q's failure and exits
-/// 75 with `2 generated, 2 distinct, 2 queued`; `warpspec` reports Q alone, as a PROPERTY's
-/// predicate rather than an invariant
+/// Temporal predicate P raises on `x = 0`, and as TLC computes Init again Q raises on `x = 1`
+/// (`ReplayTwice`). TLC 2026.12.01 prints one error block at Q's failure and exits 75 with `2
+/// generated, 2 distinct, 2 queued`; `warpspec` reports Q alone, as a PROPERTY's predicate rather
+/// than an invariant
 #[test]
 fn init_replay_error_reports_the_second_atom_alone() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1630,13 +1629,12 @@ Q == <>(IF x = 1 THEN 1 \\div (x - 1) = 1 ELSE TRUE)
     }
 }
 
-/// P1-3 (r8): the BFS stop at a pruned initial state whose invariant raises is the search's,
-/// not Init's. In `DfidCut` the CONSTRAINT prunes `x = 0`, where Inv divides by zero, and
-/// Init's second branch prints `"late-init"` and fails an Assert. TLC 2026.11.28 BFS stops at
-/// the division (exit 75, `1 generated, 0 distinct, 0 queued`) and prints nothing, while
-/// `-dfid 3` computes all of Init first, prints `"late-init"` and reports the Assert (exit 75).
-/// A `--compact` run checks Init in TLC's order too, so it stops at the division, printing
-/// nothing
+/// The BFS stop at a pruned initial state whose invariant raises is the search's, not Init's. In
+/// `DfidCut` the CONSTRAINT prunes `x = 0`, where Inv divides by zero, and Init's second branch
+/// prints `"late-init"` and fails an Assert. TLC 2026.11.28 BFS stops at the division (exit 75,
+/// `1 generated, 0 distinct, 0 queued`) and prints nothing, while `-dfid 3` computes all of Init
+/// first, prints `"late-init"` and reports the Assert (exit 75). A `--compact` run checks Init in
+/// TLC's order too, so it stops at the division, printing nothing
 #[test]
 fn dfid_computes_init_past_a_pruned_invariant_error() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1686,11 +1684,10 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
     }
 }
 
-/// P1-3 (r8): a conformance check matches a log against every state Init allows, past a
-/// pruned initial state whose invariant raises. In `ConformCut` the CONSTRAINT prunes
-/// `x = 0`, where Inv divides by zero, so TLC 2026.11.28 BFS stops there (exit 75,
-/// `1 generated, 0 distinct, 0 queued`), but the log `{"x":1}` starts in Init's `x = 1` and
-/// conforms, with or without `--no-invariants`
+/// A conformance check matches a log against every state Init allows, past a pruned initial state
+/// whose invariant raises. In `ConformCut` the CONSTRAINT prunes `x = 0`, where Inv divides by
+/// zero, so TLC 2026.11.28 BFS stops there (exit 75, `1 generated, 0 distinct, 0 queued`), but the
+/// log `{"x":1}` starts in Init's `x = 1` and conforms, with or without `--no-invariants`
 #[test]
 fn conform_keeps_init_past_a_pruned_invariant_error() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1733,11 +1730,11 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
     }
 }
 
-/// P1-2 (r8): TLC's second pass over Init after a temporal atom's error checks every initial
-/// state, those sharing a VIEW with an earlier one too. In `ViewReplay` `x = 0` and `x = 1`
-/// share the view `x \div 2`; P divides by zero on `x = 0`, and Inv fails on `x = 1`. TLC
-/// 2026.11.28 reports both errors, traces `x = 1`, and stops with `2 generated, 1 distinct,
-/// 1 queued` (exit 255), in memory and with the liveness graph on disk. The JIT runs no VIEW
+/// TLC's second pass over Init after a temporal atom's error checks every initial state, those
+/// sharing a VIEW with an earlier one too. In `ViewReplay` `x = 0` and `x = 1` share the view `x
+/// \div 2`; P divides by zero on `x = 0`, and Inv fails on `x = 1`. TLC 2026.11.28 reports both
+/// errors, traces `x = 1`, and stops with `2 generated, 1 distinct, 1 queued` (exit 255), in
+/// memory and with the liveness graph on disk. The JIT runs no VIEW
 #[test]
 fn init_replay_checks_states_that_share_a_view() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1780,11 +1777,10 @@ P == <> (IF x = 0 THEN 1 \\div x = 0 ELSE x = 0)
     );
 }
 
-/// P0 (r9): a fixed table (`--slots`) must dispatch initial-state PROPERTY checks just like a
-/// growing table, covering kept violations (`FixedInitProp`), pruned violations
-/// (`FixedPrunedProp`), predicate evaluation errors (`InitPropError`), `--no-trace`, tiny
-/// tables that fill during Init, and ordered safety/property precedence across auto, JIT, and
-/// rustc
+/// A fixed table (`--slots`) must dispatch initial-state PROPERTY checks just like a growing
+/// table, covering kept violations (`FixedInitProp`), pruned violations (`FixedPrunedProp`),
+/// predicate evaluation errors (`InitPropError`), `--no-trace`, tiny tables that fill during Init,
+/// and ordered safety/property precedence across auto, JIT, and rustc
 #[test]
 fn fixed_table_checks_initial_state_properties() {
     let dir = tempfile::tempdir().expect("temp dir");

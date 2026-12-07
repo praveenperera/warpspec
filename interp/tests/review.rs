@@ -1391,7 +1391,7 @@ fn a_failure_closes_with_tlcs_totals_at_the_failure() {
 
 #[test]
 fn mixed_kind_unions_empty_set_ops_max_set_size_and_successor_faults_match_tlc() {
-    // P0-1: TLC dispatches \cup on the Reducible operand (`{"hello"}` before `Nat`), so
+    // TLC dispatches \cup on the Reducible operand (`{"hello"}` before `Nat`), so
     // `0 \in (Nat \cup {"hello"})` and `(Nat \cup {"hello"}) \cap {0} = {0}` raise TLC's
     // comparison error (exit 75), while `"hello" \in (Nat \cup {"hello"})` and
     // `0 \in (Nat \cup STRING)` pass (2 generated, 1 distinct)
@@ -1401,7 +1401,7 @@ fn mixed_kind_unions_empty_set_ops_max_set_size_and_successor_faults_match_tlc()
     assert_eq!(passed("UnionBlocksHi"), (1, 2, 1));
     assert_eq!(passed("UnionBlocksNatStr"), (1, 2, 1));
 
-    // P1-2: TLC visits the empty operand before checking whether the other operand is a set
+    // TLC visits the empty operand before checking whether the other operand is a set
     for name in [
         "SetCompareSub",
         "SetCompareIvSub",
@@ -1411,7 +1411,7 @@ fn mixed_kind_unions_empty_set_ops_max_set_size_and_successor_faults_match_tlc()
         assert_eq!(passed(name), (1, 2, 1), "{name}");
     }
 
-    // P1-3: TLC's ValueVec starts at capacity 10 and checks -maxSetSize only on growth past
+    // TLC's ValueVec starts at capacity 10 and checks -maxSetSize only on growth past
     // its capacity, so -maxSetSize 2 allows up to 10 elements and rejects 11
     let cap2 = Options {
         max_set_size: 2,
@@ -1454,7 +1454,7 @@ fn mixed_kind_unions_empty_set_ops_max_set_size_and_successor_faults_match_tlc()
         r.verdict
     );
 
-    // P1-4: \div by 0 in Next and in VIEW on a successor raise TLC's module EvalException
+    // \div by 0 in Next and in VIEW on a successor raise TLC's module EvalException
     // (exit 255), tracing State 1 (`x = 0`), with 1 and 2 generated states respectively
     for (name, generated) in [("DivNext", 1), ("DivInView", 2)] {
         let r = run(name).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
@@ -1473,7 +1473,7 @@ fn mixed_kind_unions_empty_set_ops_max_set_size_and_successor_faults_match_tlc()
         assert_eq!(totals(&r), (Some((1, 1)), generated, 1, 0, 1), "{name}");
     }
 
-    // P1-5: TLC's Worker.addElement counts an incomplete successor in generated (2, 1, 0)
+    // TLC's Worker.addElement counts an incomplete successor in generated (2, 1, 0)
     // without inserting it into distinct states or the queue
     let r = run("IncompleteNext").expect("IncompleteNext checks");
     assert!(

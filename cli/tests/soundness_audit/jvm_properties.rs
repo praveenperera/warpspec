@@ -407,10 +407,10 @@ fn warpspec_java_reads_system_properties_as_the_jvm_does() {
     }
 }
 
-/// P1-4: passing `-Djava.version=warpspec-sentinel` (or any other JVM-owned property via CLI
-/// or JVM env vars) must never spoof `TLCGet("-Djava.version")` and produce a false invariant
-/// violation; it stops cleanly with exit 1, while unused `-Djava.version=...`, custom user
-/// properties, and mixed-case `-Dtlc2.tool.impl.Tool.cdot=TrUe` continue to match TLC
+/// Passing `-Djava.version=warpspec-sentinel` (or any other JVM-owned property via CLI or JVM env
+/// vars) must never spoof `TLCGet("-Djava.version")` and produce a false invariant violation; it
+/// stops cleanly with exit 1, while unused `-Djava.version=...`, custom user properties, and
+/// mixed-case `-Dtlc2.tool.impl.Tool.cdot=TrUe` continue to match TLC
 #[test]
 fn warpspec_java_refuses_jvm_owned_properties_even_with_cli_override() {
     let dir = tempfile::tempdir().expect("a temp dir");

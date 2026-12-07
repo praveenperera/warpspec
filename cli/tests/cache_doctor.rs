@@ -1010,9 +1010,9 @@ fn doctor_fails_with_invalid_cache_cap_env() {
     }
 }
 
-/// Regression for PR #149 r6 P1-4 (`doctor-v1-file`): when `<cache>/v1` exists as a regular file
-/// or symlink (or `<cache>/v1/cache.lock` is not a regular file), `warpspec doctor` must report
-/// `ok: false`, `cache.ok: false` and exit 1, matching `warpspec check`
+/// When `<cache>/v1` exists as a regular file or symlink (or `<cache>/v1/cache.lock` is not a
+/// regular file), `warpspec doctor` must report `ok: false`, `cache.ok: false` and exit 1,
+/// matching `warpspec check`
 #[test]
 fn doctor_fails_when_v1_layout_is_file_symlink_or_non_regular_lock() {
     let t = tempfile::tempdir().unwrap();
@@ -1079,9 +1079,9 @@ fn doctor_fails_when_v1_layout_is_file_symlink_or_non_regular_lock() {
     }
 }
 
-/// Regression for PR #149 r7 P1 (`doctor-symlinked-area`): an area directory of the layout that
-/// is a symlink, or a file, or a lock a check takes that is a directory, stops `warpspec check`,
-/// so `doctor` fails too, with `ok` and `cache.ok` false and exit 1, and leaves it in place
+/// An area directory of the layout that is a symlink, or a file, or a lock a check takes that is a
+/// directory, stops `warpspec check`, so `doctor` fails too, with `ok` and `cache.ok` false and
+/// exit 1, and leaves it in place
 #[cfg(unix)]
 #[test]
 fn doctor_fails_when_a_layout_area_or_lock_is_not_what_a_check_uses() {
@@ -1150,9 +1150,9 @@ fn doctor_fails_when_a_layout_area_or_lock_is_not_what_a_check_uses() {
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
 
-/// Regression for PR #149 r7 P0 (`clean-before-layout`): `cache clean` in a cache directory with
-/// no layout reads and deletes nothing in `v1/` or `nvrtc/`, and never creates the layout,
-/// unless it is asked to remove `nvrtc/`, which it removes only under the layout's lock
+/// `cache clean` in a cache directory with no layout reads and deletes nothing in `v1/` or `nvrtc/`,
+/// and never creates the layout, unless it is asked to remove `nvrtc/`, which it removes only
+/// under the layout's lock
 #[test]
 fn clean_without_a_layout_touches_neither_v1_nor_nvrtc_unlocked() {
     let t = tempfile::tempdir().unwrap();
@@ -1205,11 +1205,10 @@ fn doctor_cache(cache: &Path) -> (Option<i32>, Value) {
     (o.status.code(), v)
 }
 
-/// Regression for PR #149 r9 P2 (`doctor-bundled`): every check refuses an active
-/// `bundled/<hash>/` holding a file it did not write or an edited module, and keeps it, so
-/// doctor reports that cache as failed, by the same read-only rule, and changes nothing. A tree
-/// of unmodified modules that is not finished is one the next check installs, which doctor
-/// accepts
+/// Every check refuses an active `bundled/<hash>/` holding a file it did not write or an edited
+/// module, and keeps it, so doctor reports that cache as failed, by the same read-only rule, and
+/// changes nothing. A tree of unmodified modules that is not finished is one the next check
+/// installs, which doctor accepts
 #[test]
 fn doctor_fails_a_cache_whose_bundled_tree_every_check_refuses() {
     let t = tempfile::tempdir().unwrap();
@@ -1278,9 +1277,9 @@ fn doctor_fails_a_cache_whose_bundled_tree_every_check_refuses() {
     );
 }
 
-/// Regression for PR #149 r10 P0/P1: whenever `doctor` refuses an embedded tree (same-length
-/// in-place edit in `bundled/<hash>/`, or an extra `.rs` file in `runtime/<hash>/`), `cache
-/// status` reports it as `other` (never managed `runtime`) and `cache clean` preserves it
+/// Whenever `doctor` refuses an embedded tree (same-length in-place edit in `bundled/<hash>/`, or
+/// an extra `.rs` file in `runtime/<hash>/`), `cache status` reports it as `other` (never managed
+/// `runtime`) and `cache clean` preserves it
 #[test]
 fn doctor_and_cache_maintenance_agree_on_edited_bundled_and_extra_runtime_files() {
     let t = tempfile::tempdir().unwrap();
@@ -1321,9 +1320,9 @@ fn doctor_and_cache_maintenance_agree_on_edited_bundled_and_extra_runtime_files(
     );
 }
 
-/// Regression for PR #149 r11 P2 (`repro-doctor`): an area directory of the layout that exists
-/// but cannot be written, such as a `v1/tmp/` made read-only, fails `doctor` as it fails every
-/// check that writes there, and once it is writable again `doctor` passes and the check runs
+/// An area directory of the layout that exists but cannot be written, such as a `v1/tmp/` made
+/// read-only, fails `doctor` as it fails every check that writes there, and once it is writable
+/// again `doctor` passes and the check runs
 #[cfg(unix)]
 #[test]
 fn doctor_fails_when_an_existing_layout_area_is_read_only() {
@@ -1370,9 +1369,9 @@ fn doctor_fails_when_an_existing_layout_area_is_read_only() {
     ok(&check_counter(t.path(), &d));
 }
 
-/// Regression for PR #149 r12 P2: unreadable `v1/` or `v1/models/` (`chmod 000`) must return
-/// exit 1 with an error from `cache prune` (both live and `--dry-run`), `cache clean --models`
-/// and `cache status`, never exit 0 reporting zero remaining entries/bytes while data survives
+/// Unreadable `v1/` or `v1/models/` (`chmod 000`) must return exit 1 with an error from `cache
+/// prune` (both live and `--dry-run`), `cache clean --models` and `cache status`, never exit 0
+/// reporting zero remaining entries/bytes while data survives
 #[cfg(unix)]
 #[test]
 fn unreadable_layout_and_area_fail_prune_and_clean() {
