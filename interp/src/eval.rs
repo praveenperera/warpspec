@@ -286,6 +286,9 @@ pub(crate) struct Machine<'p> {
     /// The step of TLC's startup being computed ([`crate::load::Startup`]), where a
     /// definition may make a new string, or `None` outside startup
     pub(crate) startup_at: Cell<Option<u32>>,
+    /// Whether evaluation read a variable where it has no state since this was last cleared,
+    /// which tells a formula that short-circuits before reading one from one that reads one
+    pub read_stateless: Cell<bool>,
 }
 
 /// Whether a builtin with an effect or a varying value (`Print`, `PrintT`, `TLCSet`,
@@ -311,6 +314,9 @@ pub enum Deferral {
     /// list), which TLC tests only on the members a later walk or membership test reaches,
     /// in that walk's order
     FilterPredicate,
+    /// A liveness atom or a constant part of a temporal formula, which TLC evaluates as it
+    /// builds the behavior graph and its tableau, at times the interpreter does not follow
+    Liveness,
 }
 
 impl Deferral {
@@ -322,6 +328,9 @@ impl Deferral {
             }
             Deferral::FilterPredicate => {
                 "the predicate of a filter TLC keeps lazy, which TLC tests only on the members a later use reaches"
+            }
+            Deferral::Liveness => {
+                "a liveness atom or temporal formula, which TLC evaluates as it builds the behavior graph"
             }
         }
     }
@@ -374,6 +383,7 @@ impl<'p> Machine<'p> {
             effects: Cell::new(Effects::Run),
             shared_cups: RefCell::default(),
             startup_at: Cell::new(None),
+            read_stateless: Cell::new(false),
         }
     }
 
@@ -435,10 +445,13 @@ impl<'p> Machine<'p> {
                     name()
                 ))
             }),
-            St::None => Err(Fault::eval(format!(
-                "In evaluation, the identifier {} is either undefined or not an operator",
-                name()
-            ))),
+            St::None => {
+                self.read_stateless.set(true);
+                Err(Fault::eval(format!(
+                    "In evaluation, the identifier {} is either undefined or not an operator",
+                    name()
+                )))
+            }
         }
     }
 

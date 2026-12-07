@@ -3,12 +3,13 @@
 # `warpspec-intern` value arena, the `warpspec-lir` IR the Metal and CUDA backends lower models
 # through, the `warpspec-metal` and `warpspec-cuda` backends, the `warpspec-trace`
 # counterexample decoder, the `warpspec-cranelift` CPU JIT, the `warpspec-ptx` direct PTX
-# emitter and the `warpspec-pcal` PlusCal translator. host/ stays standalone because
-# `tla-gpu check` builds it against each generated model, and kernels/ needs cuda-oxide's
-# pinned nightly toolchain
+# emitter, the `warpspec-pcal` PlusCal translator, the `warpspec-interp` tier-0 interpreter
+# and the `warpspec-tableau` liveness tableaux the interpreter builds as the generator does. host/
+# stays standalone because `tla-gpu check` builds it against each generated model, and
+# kernels/ needs cuda-oxide's pinned nightly toolchain
 [workspace]
 resolver = "3"
-members = ["cachefile", "cli", "cranelift", "cuda", "gen", "gen/modules", "intern", "interp", "lir", "metal", "pcal", "ptx", "syntax", "trace"]
+members = ["cachefile", "cli", "cranelift", "cuda", "gen", "gen/modules", "intern", "interp", "lir", "metal", "pcal", "ptx", "syntax", "tableau", "trace"]
 exclude = ["host", "kernels"]
 
 [workspace.package]

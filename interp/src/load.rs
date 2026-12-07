@@ -6,7 +6,9 @@
 //! [`Fault::Unsupported`] rather than guessed: a spec SANY rejects, a cfg it cannot read or
 //! that names what the spec does not define, a parameterized or unexpandable INSTANCE that is
 //! used, two definitions of one name that mean different things, scoped and point overrides,
-//! temporal PROPERTIES, and the operators TLC computes in Java
+//! and the operators TLC computes in Java. A PROPERTY's temporal conjuncts and the
+//! SPECIFICATION's fairness are kept as written for the liveness pass (`live.rs`), which
+//! refuses what it does not check as TLC does
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -94,6 +96,11 @@ pub struct Program {
     /// Each `[][A]_v` of a PROPERTY as `[A]_v`, which TLC checks on every step it generates,
     /// with the PROPERTY's name
     pub(crate) action_props: Vec<(String, Expr)>,
+    /// Each conjunct of a PROPERTY that only the liveness pass decides, in the cfg's order
+    pub(crate) temporal: Vec<TemporalPart>,
+    /// The SPECIFICATION's fairness conjuncts, which the liveness pass reads; none for INIT and
+    /// NEXT
+    pub(crate) fairness: Vec<Expr>,
     pub(crate) constraints: Vec<Expr>,
     /// The CONSTRAINTs' conjuncts, in the order TLC asks them
     pub(crate) conjuncts: Vec<crate::early::Conjunct>,
@@ -268,6 +275,16 @@ fn spec_bind<'b>(up: SpecScope<'b>, bound: SpecBound<'b>) -> SpecScope<'b> {
     Some(Rc::new(SpecFrame { bound, up }))
 }
 
+/// A conjunct of a PROPERTY beyond `[]P`, `[][A]_v` and state predicates
+pub(crate) struct TemporalPart {
+    /// The PROPERTY's name, which a violation reports
+    pub(crate) property: String,
+    /// Whether it is the PROPERTY's whole formula, through definitions without parameters,
+    /// rather than one of the conjuncts a conjunction holds
+    pub(crate) whole: bool,
+    pub(crate) expr: Expr,
+}
+
 /// An INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT that TLC checks at startup as it
 /// reads the cfg (`SpecProcessor.processConfig`)
 pub(crate) struct ConstantCheck {
@@ -328,12 +345,14 @@ enum Part<'a> {
     Init(&'a str, &'a Ast),
     /// `[A]_v` of a `[][A]_v`, which TLC checks on every step it generates
     Action(&'a str, &'a Ast),
-    /// A temporal conjunct beyond these, which only a liveness check decides
-    Live,
+    /// A temporal conjunct beyond these, which only a liveness check decides, and whether it
+    /// is the PROPERTY's whole formula
+    Live(bool, &'a Ast),
     /// A conjunct under a quantifier, an operator's application, a LET or another form the
     /// split does not see through, which may hold a `[]P` TLC checks as an invariant even
-    /// with liveness skipped
-    Opaque,
+    /// with liveness skipped; with liveness on, the liveness pass reads it, and refuses a
+    /// `[]P`, `[][A]_v` or state predicate it finds inside, and whether it is the whole formula
+    Opaque(bool, &'a Ast),
 }
 
 /// TLC's default `-maxSetSize` limit (`TLCGlobals.setBound`) on constructed sets
@@ -390,6 +409,9 @@ pub enum AfterAssigned {
 
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it
 type L<T> = Result<T, Stop>;
+
+/// A SPECIFICATION's initial predicates, next-state action and fairness conjuncts
+type SpecParts<'b> = (Vec<&'b Ast>, &'b Ast, Vec<&'b Ast>);
 
 fn unsupported(why: impl Into<String>) -> Stop {
     Stop::Unsupported(why.into())
@@ -820,9 +842,10 @@ fn load_module(
     Ok(())
 }
 
-/// Whether instance `inst` of the modules `group` evaluates an ENABLED that TLC takes over
-/// the instantiated module's own variables, which a substitution making two of them one, or
-/// one an expression, primes apart (`specs/regress/EnabledLetScope.tla`); the interpreter
+/// Whether instance `inst` of the modules `group` evaluates an ENABLED, stated or implied by
+/// a `WF` or `SF`, that TLC takes over the instantiated module's own variables, which a
+/// substitution making two of them one, or one an expression, primes apart
+/// (`specs/regress/EnabledLetScope.tla`, `specs/regress/FairScope.tla`); the interpreter
 /// does not model that, so it refuses such an instance's uses
 fn primes_apart(inst: &lower::Instance, group: &[Module]) -> bool {
     let vars: HashSet<&String> = group.iter().flat_map(|g| &g.variables).collect();
@@ -848,7 +871,8 @@ fn primes_apart(inst: &lower::Instance, group: &[Module]) -> bool {
 }
 
 fn has_enabled(a: &Ast) -> bool {
-    matches!(a, Ast::Temporal("ENABLED", _)) || lower::children(a).into_iter().any(has_enabled)
+    matches!(a, Ast::Temporal("ENABLED" | "WF" | "SF", _))
+        || lower::children(a).into_iter().any(has_enabled)
 }
 
 /// The definition a cfg substitution (`C <- D`) makes for the declared constant `C`: a copy
@@ -1510,6 +1534,7 @@ impl<'a> Loader<'a> {
             }
         };
         let mut spec_checks = Vec::new();
+        let mut fairness = Vec::new();
         let (init, next) = match (&cfg.specification, &cfg.init, &cfg.next) {
             (Some(s), _, _) => {
                 let (_, d) = self
@@ -1523,7 +1548,8 @@ impl<'a> Loader<'a> {
                             "the SPECIFICATION {s} named in the cfg, which the spec does not define"
                         ))
                     })?;
-                let (conjuncts, next) = self.spec_parts(&d.body)?;
+                let (conjuncts, next, fair) = self.spec_parts(&d.body)?;
+                fairness = fair.into_iter().map(top).collect();
                 let mut inits = Vec::new();
                 for a in conjuncts {
                     let c = self.spec_conjunct(a, &ops)?;
@@ -1688,6 +1714,7 @@ impl<'a> Loader<'a> {
         let mut notes = Vec::new();
         let mut unchecked = Vec::new();
         let (mut init_props, mut action_props) = (Vec::new(), Vec::new());
+        let mut temporal = Vec::new();
         for n in &cfg.properties {
             if let Some(check) = valued_check(CheckKind::Property, n) {
                 constant_checks.extend(check);
@@ -1717,8 +1744,8 @@ impl<'a> Loader<'a> {
                 ))
             };
             let mut parts = Vec::new();
-            self.safety_parts(n.as_str(), &d.body, &mut parts, 0)?;
-            if parts.iter().any(|p| matches!(p, Part::Opaque)) {
+            self.safety_parts(n.as_str(), &d.body, true, &mut parts, 0)?;
+            if opts.skip_liveness && parts.iter().any(|p| matches!(p, Part::Opaque(..))) {
                 return Err(unsupported(format!(
                     "the PROPERTY {n}, which conjoins a temporal formula under a quantifier, \
                      an operator's arguments or a LET, whose invariants TLC checks scoped as \
@@ -1747,16 +1774,23 @@ impl<'a> Loader<'a> {
                 if parts.is_empty() {
                     continue;
                 }
-            } else if parts.iter().any(|p| matches!(p, Part::Live)) {
-                return Err(liveness());
             }
             let (mut always, mut inits, mut actions) = (Vec::new(), Vec::new(), Vec::new());
+            let mut temporal_here = 0;
             for part in parts {
                 let (name, e, most, out) = match part {
                     Part::Always(name, p) => (name, top(p), 1, &mut always),
                     Part::Init(name, p) => (name, top(p), 1, &mut inits),
                     Part::Action(name, a) => (name, top(a), 2, &mut actions),
-                    Part::Live | Part::Opaque => return Err(liveness()),
+                    Part::Live(whole, a) | Part::Opaque(whole, a) => {
+                        temporal.push(TemporalPart {
+                            property: n.name.clone(),
+                            whole,
+                            expr: top(a),
+                        });
+                        temporal_here += 1;
+                        continue;
+                    }
                 };
                 if level(&e) > most {
                     return Err(liveness());
@@ -1772,6 +1806,9 @@ impl<'a> Loader<'a> {
             }
             if !actions.is_empty() {
                 how.push("[][A]_v checked on every step");
+            }
+            if temporal_here > 0 {
+                how.push("temporal formula checked over the state graph");
             }
             notes.push(format!("PROPERTY {n}: {}", how.join(", ")));
             invariants.extend(always);
@@ -1909,6 +1946,8 @@ impl<'a> Loader<'a> {
             constant_checks,
             init_props,
             action_props,
+            temporal,
+            fairness,
             constraints,
             conjuncts,
             action_constraints,
@@ -1924,34 +1963,34 @@ impl<'a> Loader<'a> {
         })
     }
 
-    /// The initial predicates and the next-state action of a SPECIFICATION
-    /// `Init /\ [][Next]_v /\ fairness`, through definitions without parameters; fairness is
-    /// left out, as only liveness reads it
-    fn spec_parts<'b>(&'b self, body: &'b Ast) -> L<(Vec<&'b Ast>, &'b Ast)> {
-        let mut inits = Vec::new();
-        let mut next = None;
-        self.walk_spec(body, &mut inits, &mut next, 0)?;
+    /// The initial predicates, the next-state action and the fairness conjuncts of a
+    /// SPECIFICATION `Init /\ [][Next]_v /\ fairness`, through definitions without parameters
+    fn spec_parts<'b>(&'b self, body: &'b Ast) -> L<SpecParts<'b>> {
+        let mut parts = (Vec::new(), None, Vec::new());
+        self.walk_spec(body, &mut parts, 0)?;
+        let (inits, next, fair) = parts;
         let next = next.ok_or_else(|| unsupported("a SPECIFICATION with no [][Next]_vars"))?;
-        Ok((inits, next))
+        Ok((inits, next, fair))
     }
 
     fn walk_spec<'b>(
         &'b self,
         a: &'b Ast,
-        inits: &mut Vec<&'b Ast>,
-        next: &mut Option<&'b Ast>,
+        parts: &mut (Vec<&'b Ast>, Option<&'b Ast>, Vec<&'b Ast>),
         depth: u32,
     ) -> L<()> {
         if depth > UNFOLD_DEPTH {
             return Err(cyclic("SPECIFICATION"));
         }
         if self.fairness(a, 0) {
+            parts.2.push(a);
             return Ok(());
         }
+        let (inits, next, _) = parts;
         match a {
             Ast::And(xs) => xs
                 .iter()
-                .try_for_each(|x| self.walk_spec(x, inits, next, depth + 1)),
+                .try_for_each(|x| self.walk_spec(x, parts, depth + 1)),
             Ast::Temporal("[]", xs) => match xs.as_slice() {
                 [Ast::BoxAction(n, _)] => {
                     if next.is_some() {
@@ -1973,7 +2012,7 @@ impl<'a> Loader<'a> {
                     .is_some_and(|d| self.has_temporal(&d.body, 0)) =>
             {
                 let d = self.spec_def(n).expect("checked just above");
-                self.walk_spec(&d.body, inits, next, depth + 1)
+                self.walk_spec(&d.body, parts, depth + 1)
             }
             _ => {
                 inits.push(a);
@@ -2263,11 +2302,13 @@ impl<'a> Loader<'a> {
     /// The conjuncts of `a`, through definitions without parameters, as TLC checks them: `[]P`
     /// and state predicates P, free of temporal operators and primes, `[][A]_v`, [`Part::Live`]
     /// for each other temporal conjunct, which only a liveness check decides, and
-    /// [`Part::Opaque`] for a form the split does not see through
+    /// [`Part::Opaque`] for a form the split does not see through; `whole` when no conjunction
+    /// holds `a`
     fn safety_parts<'b>(
         &'b self,
         name: &'b str,
         a: &'b Ast,
+        whole: bool,
         out: &mut Vec<Part<'b>>,
         depth: u32,
     ) -> L<()> {
@@ -2277,14 +2318,14 @@ impl<'a> Loader<'a> {
         match a {
             Ast::And(xs) => xs
                 .iter()
-                .try_for_each(|x| self.safety_parts(name, x, out, depth + 1))?,
+                .try_for_each(|x| self.safety_parts(name, x, false, out, depth + 1))?,
             Ast::Temporal("[]", xs) if xs.len() == 1 => {
                 // the name of the definition `[]` is applied to, through any others
                 let (inner, x) = self.unfold_named(name, &xs[0]);
                 match x {
                     // TLC checks `[][]P` through its tableau as it expands each state, so a
                     // deadlock or an error there comes first; it is not the invariant `[]P`
-                    Ast::Temporal("[]", _) => out.push(Part::Live),
+                    Ast::Temporal("[]", _) => out.push(Part::Live(whole, a)),
                     Ast::BoxAction(..) => out.push(Part::Action(inner, x)),
                     _ if self.primeless(&xs[0]) => {
                         // TLC names a violated []P by P when P is a bare name, one step only,
@@ -2298,20 +2339,55 @@ impl<'a> Loader<'a> {
                         };
                         out.push(Part::Always(by, &xs[0]));
                     }
-                    _ => out.push(Part::Live),
+                    _ => out.push(Part::Live(whole, a)),
                 }
             }
             Ast::Ident(_) if !std::ptr::eq(self.unfold(a), a) => {
                 let (inner, x) = self.unfold_named(name, a);
-                self.safety_parts(inner, x, out, depth + 1)?
+                self.safety_parts(inner, x, whole, out, depth + 1)?
             }
-            Ast::Temporal(..) | Ast::BoxAction(..) => out.push(Part::Live),
+            Ast::Temporal(..) | Ast::BoxAction(..) => out.push(Part::Live(whole, a)),
+            // TLC splits a conjunction an applied operator holds into conjuncts, through its
+            // arguments, and stops on one it holds as FALSE ("The spec is trivially false"),
+            // which checking the application as one predicate would not
+            Ast::Apply(..) if self.applies_a_conjunction(a, 0) => out.push(Part::Opaque(whole, a)),
             _ if self.primeless(a) => out.push(Part::Init(name, a)),
             // TLC expands `\A k \in S: [](x # k)`, `Check(0)` and `LET P == .. IN []P`
             // into the invariants they hold, scoped as written, which the split does not
-            _ => out.push(Part::Opaque),
+            _ => out.push(Part::Opaque(whole, a)),
         }
         Ok(())
+    }
+
+    /// Whether the application `a` stands for a conjunction or a LET TLC may split: its
+    /// operator's body is one, or is a parameter whose argument is one, through the
+    /// definitions and applications it names
+    fn applies_a_conjunction(&self, a: &Ast, depth: u32) -> bool {
+        if depth > UNFOLD_DEPTH {
+            return true;
+        }
+        match a {
+            Ast::And(_) | Ast::Let(..) => true,
+            Ast::Ident(n) if !self.vars.contains_key(n) => match self.def_named(n) {
+                Some((_, d)) if d.params.is_empty() => {
+                    self.applies_a_conjunction(&d.body, depth + 1)
+                }
+                _ => false,
+            },
+            Ast::Apply(n, args) => match self.def_named(n) {
+                Some((_, d)) => match &d.body {
+                    Ast::Ident(p) => match d.params.iter().position(|q| q == p) {
+                        Some(i) => args
+                            .get(i)
+                            .is_some_and(|x| self.applies_a_conjunction(x, depth + 1)),
+                        None => self.applies_a_conjunction(&d.body, depth + 1),
+                    },
+                    body => self.applies_a_conjunction(body, depth + 1),
+                },
+                None => false,
+            },
+            _ => false,
+        }
     }
 
     /// [`Self::unfold`], with the name of the last definition it unfolded, else `name`
@@ -2481,7 +2557,7 @@ fn ops_reaching(ops: &[OpDef], leaf: impl Fn(&Bi) -> bool + Copy) -> Vec<bool> {
 
 /// Each operator's level, as SANY computes it with its parameters taken as constants: 0 for
 /// a constant, 1 for a state function, 2 for an action, 3 for a temporal formula
-fn op_levels(ops: &[OpDef]) -> Vec<u8> {
+pub(crate) fn op_levels(ops: &[OpDef]) -> Vec<u8> {
     let mut levels = vec![0u8; ops.len()];
     // levels only rise, and at most three times per operator
     loop {

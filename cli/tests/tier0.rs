@@ -217,14 +217,17 @@ fn a_search_past_the_limit_is_promoted_to_the_compiled_model() {
 
 #[test]
 fn forcing_the_interpreter_stops_on_what_it_does_not_evaluate() {
-    let s = spec("Eventually");
-    // auto leaves the liveness property to the compiled model
-    let v = json(&cold("Eventually", &[]));
+    // a liveness property under SYMMETRY, which auto leaves to the compiled model
+    let s = "cli/tests/specs/tier0_liveness/SymLive.tla";
+    let out = tier0(&["check", s, "--cpu", "--no-cache", "--json"])
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
     assert_eq!(outcome(&v), "declined", "{v}");
     assert_eq!(v["result"], "ok", "{v}");
-    assert_eq!(counts(&v), (3, 3, 3));
+    assert_eq!(counts(&v), (3, 4, 3));
 
-    let out = tier0(&["check", &s, "--cpu-backend", "interp", "--json"])
+    let out = tier0(&["check", s, "--cpu-backend", "interp", "--json"])
         .output()
         .expect("run warpspec");
     let v = json(&out);

@@ -16,6 +16,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::ir::Expr;
 use crate::list::List;
+use crate::live::{self, Plan, Recorder};
 use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant, StartupKind};
 use crate::value::{self, Atom, Budget, Items, Lazy, Value};
 
@@ -125,6 +126,23 @@ pub enum Verdict {
     Assumption {
         message: String,
     },
+    /// A temporal PROPERTY fails on the behavior the lasso shows
+    LivenessViolated {
+        property: String,
+        lasso: Lasso,
+    },
+}
+
+/// A liveness counterexample: a behavior that runs through `stem` states into a cycle of
+/// `cycle` states it repeats forever, as TLC prints it and as the runner's JSON
+/// (`{"stem", "cycle", "back_to"}`)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lasso {
+    pub stem: u64,
+    /// At least 1: a cycle of one state stutters there
+    pub cycle: u64,
+    pub text: String,
+    pub json: Json,
 }
 
 /// Where evaluating an invariant raised an error, which decides TLC's exit code and totals
@@ -522,6 +540,12 @@ impl Pool {
     }
 }
 
+/// Where [`Search::admit`] put a state: kept as the state with this id, or seen before as it
+enum Admitted {
+    New(u32),
+    Seen(u32),
+}
+
 /// The kept states, told apart by their keys: a table of their ids, by key hash
 #[derive(Default)]
 struct Seen {
@@ -566,6 +590,8 @@ struct Search<'m, 'p> {
     /// Every initial state Init gives, counted past an error checking one where TLC's totals
     /// may count them, none until counted or where Init could not be computed to the end
     all_initial: Option<u64>,
+    /// The state graph the liveness checks search, recorded when the program has any
+    live: Option<Recorder<'p>>,
 }
 
 /// The id of the node at `index` of the search's nodes, refused past what a `u32` numbers
@@ -745,6 +771,9 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
     };
     constant_checks(m, prog, CheckKind::Constraint)?;
     constant_checks(m, prog, CheckKind::ActionConstraint)?;
+    // TLC builds the tableau, where it finds a tautology or a failing constant part, before
+    // it checks the ASSUMEs
+    let live = Plan::new(m).map_err(stop)?.map(Recorder::new);
     for (at, e) in &prog.assumes {
         let message = match m.eval(e, &None, &Ctx::CONSTANT) {
             Ok(Value::Bool(true)) => continue,
@@ -787,17 +816,26 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         past_slots: false,
         since_measured: 0,
         all_initial: None,
+        live,
     };
     let r = s.search();
-    s.stats.seconds = start.elapsed().as_secs_f64();
     if s.full {
         return Err(Stop::TableFull);
     }
     // `run` reports a stop short of the memory the search may hold
     if let Some(why) = s.limit.take() {
+        s.stats.seconds = start.elapsed().as_secs_f64();
         return Err(Stop::Limit(why));
     }
-    let (verdict, trace) = r.map_err(stop)?;
+    let (mut verdict, trace) = r.map_err(stop)?;
+    // the temporal properties are checked once the search found every state, and nothing
+    // else, as TLC checks them
+    if let (Verdict::Passed, Some(g)) = (&verdict, &s.live)
+        && let Some((property, lasso)) = live::check(m, g).map_err(stop)?
+    {
+        verdict = Verdict::LivenessViolated { property, lasso };
+    }
+    s.stats.seconds = start.elapsed().as_secs_f64();
     Ok((verdict, s.stats, trace))
 }
 
@@ -1076,7 +1114,7 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// Keeps state `t` at TLC level `level`, keyed by `derived` ([`Self::derived_key`]),
     /// reached from `parent` by the action `action` gives, unless a state with its key is
-    /// kept already; its id when it is new. [`Self::room`] has made room for it
+    /// kept already. [`Self::room`] has made room for it
     fn admit(
         &mut self,
         t: State<'_>,
@@ -1084,7 +1122,7 @@ impl<'m, 'p> Search<'m, 'p> {
         parent: Option<u32>,
         action: impl FnOnce() -> Option<Label>,
         level: u64,
-    ) -> R<Option<u32>> {
+    ) -> R<Admitted> {
         let hash = match &derived {
             Some((k, _)) => k.hash64(),
             None => t.hash64(),
@@ -1096,8 +1134,8 @@ impl<'m, 'p> Search<'m, 'p> {
                 .table
                 .find(hash, |&j| t.same_as(&nodes[j as usize].state)),
         };
-        if found.is_some() {
-            return Ok(None);
+        if let Some(&j) = found {
+            return Ok(Admitted::Seen(j));
         }
         let state = match &derived {
             Some((_, Some(built))) => self.pool.state(State::Built(built)),
@@ -1115,7 +1153,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let Search { nodes, seen, .. } = self;
         let Seen { table, keys } = seen;
         table.insert_unique(hash, id, |&j| Seen::hash_of(keys, nodes, j));
-        Ok(Some(id))
+        Ok(Admitted::New(id))
     }
 
     /// The first invariant `t`, a state at TLC level `level`, fails, as a code, with why when
@@ -1583,6 +1621,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 if count == 0 && self.prog.check_deadlock {
                     return self.failed(Failure::Deadlock(i));
                 }
+                if let Some(g) = &mut self.live {
+                    g.expanded(self.m, i)?;
+                }
                 self.within_limits()?;
             }
             self.end_of_level()?;
@@ -1605,10 +1646,14 @@ impl<'m, 'p> Search<'m, 'p> {
         let at = match kept {
             Some(derived) => {
                 self.room(Some(level))?;
-                let Some(id) = self.admit(State::Built(&t), derived, None, || None, 1)? else {
+                let admitted = self.admit(State::Built(&t), derived, None, || None, 1)?;
+                let Admitted::New(id) = admitted else {
                     return Ok(Initial::Checked(None));
                 };
                 level.push(id);
+                if let Some(g) = &mut self.live {
+                    g.state(self.m, id, &self.nodes[id as usize].state, true)?;
+                }
                 At::Kept(id)
             }
             None => At::Pruned {
@@ -1681,19 +1726,28 @@ impl<'m, 'p> Search<'m, 'p> {
         let went = if kept {
             self.room(Some(next_level))?;
             let derived = self.derived_key(State::Held(t), depth)?;
-            match self.admit(
+            let admitted = self.admit(
                 State::Held(t),
                 derived,
                 Some(i),
                 || Some(act.label()),
                 depth,
-            )? {
-                Some(id) => {
+            )?;
+            let (went, to) = match admitted {
+                Admitted::New(id) => {
                     next_level.push(id);
-                    Went::Kept(id)
+                    if let Some(g) = &mut self.live {
+                        g.state(self.m, id, &self.nodes[id as usize].state, false)?;
+                    }
+                    (Went::Kept(id), id)
                 }
-                None => Went::Seen,
+                Admitted::Seen(j) => (Went::Seen, j),
+            };
+            // the liveness graph's edge, the step Next took to a state it keeps
+            if let Some(g) = &mut self.live {
+                g.edge(i, to, act.label());
             }
+            went
         } else {
             Went::Pruned
         };
@@ -1839,14 +1893,14 @@ impl<'m, 'p> Search<'m, 'p> {
             let derived = self
                 .derived_key(State::Built(&t), depth + 1)
                 .map_err(placed)?;
-            self.admit(
+            let admitted = self.admit(
                 State::Built(&t),
                 derived,
                 Some(i),
                 || Some(label),
                 depth + 1,
-            )?
-            .is_some()
+            )?;
+            matches!(admitted, Admitted::New(_))
         };
         if unseen {
             match self.invariants(St::Full(&t), depth + 1).map_err(placed)? {
@@ -2217,34 +2271,14 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 text.push_str(&format!("State {}: <{action}>\n", i + 1));
             }
-            let mut vars = Map::new();
-            let mut tla = Map::new();
-            let many = self.prog.vars.len() > 1;
-            for (k, (var, v)) in self.prog.vars.iter().zip(s.iter()).enumerate() {
-                if k > 0 {
-                    text.push('\n');
-                }
-                if many {
-                    text.push_str("/\\ ");
-                }
-                // TLC shows a variable Next left unassigned as null
-                let mut shown = String::new();
-                match v {
-                    Some(v) => v.write_tla(&mut shown),
-                    None => shown.push_str("null"),
-                }
-                text.push_str(var);
-                text.push_str(" = ");
-                text.push_str(&shown);
-                vars.insert(var.clone(), v.map_or(Json::Null, |v| v.to_json()));
-                tla.insert(var.clone(), Json::String(shown));
-            }
+            let (shown, vars, tla) = show_state(self.prog, s.iter().copied());
+            text.push_str(&shown);
             text.push_str("\n\n");
             let mut step = json!({
                 "action": action,
                 "state": i + 1,
-                "tla": Json::Object(tla),
-                "vars": Json::Object(vars),
+                "tla": tla,
+                "vars": vars,
             });
             // the dumps read an action's context from the arguments it was applied to
             if let Some(call) = label.and_then(Label::call) {
@@ -2264,6 +2298,38 @@ impl<'m, 'p> Search<'m, 'p> {
             json,
         }
     }
+}
+
+/// State `s` as TLC prints it in a trace, `/\ x = 1` a line for each variable when there
+/// are several, and as the runner's JSON: each variable's value, and its TLA+ text
+pub(crate) fn show_state<'v>(
+    prog: &Program,
+    s: impl IntoIterator<Item = Option<&'v Value>>,
+) -> (String, Json, Json) {
+    let mut text = String::new();
+    let mut vars = Map::new();
+    let mut tla = Map::new();
+    let many = prog.vars.len() > 1;
+    for (k, (var, v)) in prog.vars.iter().zip(s).enumerate() {
+        if k > 0 {
+            text.push('\n');
+        }
+        if many {
+            text.push_str("/\\ ");
+        }
+        // TLC shows a variable Next left unassigned as null
+        let mut shown = String::new();
+        match v {
+            Some(v) => v.write_tla(&mut shown),
+            None => shown.push_str("null"),
+        }
+        text.push_str(var);
+        text.push_str(" = ");
+        text.push_str(&shown);
+        vars.insert(var.clone(), v.map_or(Json::Null, |v| v.to_json()));
+        tla.insert(var.clone(), Json::String(shown));
+    }
+    (text, Json::Object(vars), Json::Object(tla))
 }
 
 #[derive(Clone, Copy)]

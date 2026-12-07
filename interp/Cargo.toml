@@ -8,6 +8,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# temporal formulas and their tableaux, built as the generator builds them
+warpspec-tableau = { path = "../tableau" }
 # the front end: SANY's checks, the lowered expression tree and TLC's cfg
 warpspec-syntax = { workspace = true }
 # the modules TLC builds in, as the generator bundles them

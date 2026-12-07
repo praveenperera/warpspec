@@ -257,10 +257,13 @@ fn a_fairness_witness_over_an_interned_set_compares_the_subscript() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{spec_name} {b} {extra:?}: {v}");
-                assert!(
-                    v["notes"].to_string().contains("S: held as handles"),
-                    "{at}"
-                );
+                // the compiled models hold S as handles; tier 0 holds values
+                if b != AUTO_COLD {
+                    assert!(
+                        v["notes"].to_string().contains("S: held as handles"),
+                        "{at}"
+                    );
+                }
                 assert_eq!(out.status.code(), Some(code), "{at}");
                 assert_eq!((counts(&v).0, counts(&v).1), (6, 9), "{at}");
                 if code == 13 {

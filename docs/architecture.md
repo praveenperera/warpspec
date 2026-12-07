@@ -1038,6 +1038,7 @@ On the GPU, every sanitizer gate of `cargo xtask verify gpu-suite` (the `check`,
 | `model/cset.rs` | The compact visited set |
 | `model/fair.rs` | The coloring liveness pass's steps, run as kernels and on CPU threads |
 | `model/spill.rs` | The spill tier, shared by `host/` and `cuda/` |
+| `tableau/` | `warpspec-tableau`, the temporal formulas in negation normal form and their tableaux the interpreter's liveness check builds, the generator's own (`gen/src/liveness.rs`) item for item |
 | `interp/` | `warpspec-interp`, the tier-0 interpreter that checks a cold CPU check in process and takes the specs the generator refuses ([Tier 0](#tier-0-the-interpreter)) |
 | `cli/` | `warpspec`, the one-command CLI: generate, compile into a cached runner, run and report |
 | `host/` | The CPU and GPU (`--features gpu`) BFS drivers, the CPU depth-first iterative deepening driver, the trace conformance driver, and the model ABI that runs a model library on the CPU drivers (`--features dynamic`), as the `tla_gpu_host` library, and the binary that lists its models and runs one; prints one JSON object per run |

@@ -1,0 +1,10 @@
+[package]
+name = "warpspec-tableau"
+description = "Temporal formulas in negation normal form and their GPVW tableaux for warpspec's tier-0 interpreter, as its generator builds them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]

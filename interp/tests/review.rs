@@ -81,8 +81,9 @@ fn a_boxed_property_is_named_as_tlc_names_it() {
 
 #[test]
 fn skipping_liveness_keeps_the_boxed_conjuncts_of_a_mixed_property() {
-    // with liveness on the interpreter leaves `[]Safe /\ <>(x = 1)` to the compiled tier
-    assert!(matches!(run("MixedProp"), Err(Stop::Unsupported(_))));
+    // with liveness on, `[]Safe` fails before the temporal conjunct's verdict, as TLC
+    // reports it (exit 12)
+    assert_eq!(violated(run("MixedProp")), "Safe");
     let opts = Options {
         skip_liveness: true,
         ..Options::default()
@@ -1830,12 +1831,14 @@ fn a_union_tlc_keeps_unbuilt_is_assigned_operand_by_operand() {
     // and so does ENABLED's search for a witness, which meets <<3, 3>> first
     let (v, d, g, _) = lazy_cup("LazyCupWitness");
     assert_eq!((v, d, g), (Verdict::Passed, 4, 17));
-    // a union a LET or a kept definition names, which TLC may have built in place, or with
-    // a variable, which may hold a set TLC keeps unbuilt, is refused
-    for config in ["LazyCupLet", "LazyCupKept", "LazyCupVar"] {
-        match run_with("LazyCup", config, &Options::default()) {
-            Err(Stop::Unsupported(why)) => assert!(why.contains("union"), "{why}"),
-            other => panic!("{config}: expected a refusal, got {other:?}"),
-        }
+    // a union a LET or a kept definition names, and one with a variable, as TLC 2026.11.28
+    // walks them
+    for (config, d, g) in [
+        ("LazyCupLet", 3, 10),
+        ("LazyCupKept", 3, 10),
+        ("LazyCupVar", 3, 7),
+    ] {
+        let (v, dd, gg, _) = lazy_cup(config);
+        assert_eq!((v, dd, gg), (Verdict::Passed, d, g), "{config}");
     }
 }

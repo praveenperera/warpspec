@@ -32,8 +32,8 @@ use crate::check::{CheckOptions, Inputs};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::generator::{self, AfterCheck, GenFlags, Ints, Lowering};
 use crate::outcome::{
-    BfsTotals, CheckStage, EvalError, InitTotals, Raised, SearchStats, Stats, Stop, StopKind,
-    StopTotals, Verdict,
+    BfsTotals, CheckStage, EvalError, InitTotals, Lasso, Raised, SearchStats, Stats, Stop,
+    StopKind, StopTotals, Verdict,
 };
 use crate::report::Draft;
 use crate::runtime;
@@ -673,7 +673,7 @@ fn adopt(report: &mut Draft, tried: Draft) {
     report.device = None;
     report.prints = tried.prints;
     report.trace = tried.trace;
-    report.lasso_trace = None;
+    report.lasso_trace = tried.lasso_trace;
     report.trace_text = tried.trace_text;
     report.stopped_bfs = tried.stopped_bfs;
     report.timings.run_s = tried.timings.run_s;
@@ -806,7 +806,8 @@ fn run(
         warpspec_interp::Verdict::Passed
         | warpspec_interp::Verdict::Violated { .. }
         | warpspec_interp::Verdict::PropertyViolated { .. }
-        | warpspec_interp::Verdict::Deadlock => false,
+        | warpspec_interp::Verdict::Deadlock
+        | warpspec_interp::Verdict::LivenessViolated { .. } => false,
         // without --tlc-ints the compiled pipeline reports an overflow as another error
         // the compiled runners trace an incomplete successor only up to the state it came
         // from, where TLC and the interpreter trace the successor too
@@ -899,6 +900,14 @@ fn run(
         }
         _ => {}
     }
+    // the compiled pipeline's liveness pass renders its lasso from the graph it checked, with
+    // no trace search, so --trace-limit leaves it be
+    if let warpspec_interp::Verdict::LivenessViolated { lasso, .. } = &r.verdict
+        && !opts.no_trace
+    {
+        report.lasso_trace = Some(lasso.json.clone());
+        report.trace_text = Some(lasso.text.clone());
+    }
     if let warpspec_interp::Verdict::InvariantError { message, .. }
     | warpspec_interp::Verdict::NextError { message, .. } = &r.verdict
     {
@@ -906,7 +915,13 @@ fn run(
     }
     report.stopped_bfs = stopped(&r.verdict, &r.stats).map(StopTotals::Tier0);
     let v = verdict(r.verdict, &r.stats, opts.generator.ints);
-    *after = after_check(opts, generator, inputs, report.trace.is_some(), &v)?;
+    *after = after_check(
+        opts,
+        generator,
+        inputs,
+        report.trace.is_some() || report.lasso_trace.is_some(),
+        &v,
+    )?;
     // the trace's heading is the verdict's, which the JSON and the exit code read too
     if let (Verdict::Error(EvalError::Next { .. }), Some(t)) = (&v, &mut report.trace_text) {
         let rest = t.split_once('\n').map(|(_, r)| r).unwrap_or_default();
@@ -979,6 +994,14 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats, ints: Ints) 
             Verdict::Error(EvalError::Init(message.trim_end_matches('.').to_string()))
         }
         V::Assumption { message } => Verdict::Error(EvalError::Assumption(message)),
+        V::LivenessViolated { property, lasso } => Verdict::LivenessViolated {
+            property,
+            lasso: Some(Lasso {
+                stem: lasso.stem,
+                cycle: lasso.cycle,
+            }),
+            stats: Some(Box::new(stats(s))),
+        },
     }
 }
 
@@ -1000,7 +1023,8 @@ fn stopped(v: &warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Option<B
         })
     };
     let at_init = match v {
-        V::Passed | V::Assumption { .. } => return None,
+        // a temporal property's violation carries its stats, as a pass does
+        V::Passed | V::Assumption { .. } | V::LivenessViolated { .. } => return None,
         // TLC prints no totals for a violation on an initial state
         V::Violated { .. } | V::PropertyViolated { .. } if s.init.is_none() => return None,
         V::InitError {
