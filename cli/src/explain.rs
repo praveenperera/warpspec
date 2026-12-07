@@ -38,12 +38,14 @@ pub fn applies(verdict: &Verdict, tlc_ints: bool) -> bool {
 /// under `tlc_ints`, or when it is an invariant's error on a pruned successor
 fn site(verdict: &Verdict, tlc_ints: bool) -> Option<Site> {
     Some(match verdict {
-        Verdict::Error(
-            EvalError::EncodingOverflow(OverflowSite::Next { action, .. })
-            | EvalError::Composed { action },
-        ) if tlc_ints => Site::Next {
-            action: action.clone(),
-        },
+        Verdict::EncodingLimit(OverflowSite::Next { action, .. })
+        | Verdict::Error(EvalError::Composed { action })
+            if tlc_ints =>
+        {
+            Site::Next {
+                action: action.clone(),
+            }
+        }
         // TLC's integer overflow is raised by the Naturals and Integers operators, which a model
         // may flag as a standard module's error
         Verdict::Error(EvalError::Next {

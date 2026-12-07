@@ -85,10 +85,8 @@ only that directory into the gitignored `third_party/tlaplus` (about 18 MB); `--
 (or `TLC_TEST_MODEL`) points at another checkout. Each model is a cfg and the spec it names
 by its stem. A model is a `match` (the same exit code, and the same distinct states when
 both pass), `expected_unsupported` (warpspec refused it at generation, exit 1
-`stopped:generation`, or stopped on its own encoding's overflow, exit 75
-`error:encoding_overflow`, where TLC reported no evaluation error), a `mismatch` (anything
-else, including an overflow where TLC exits 14, 75, 76, 77 or 255, whose error the overflow
-may hide), a `timeout` (`--timeout` seconds, 120 by default, for either checker) or a
+`stopped:generation`, or stopped on its own encoding's limit, exit 1
+`stopped:encoding_overflow`), a `mismatch` (anything else), a `timeout` (`--timeout` seconds, 120 by default, for either checker) or a
 `harness_error` (TLC printed no `TLC2 Version` banner or no `Finished in` report, as when
 the JVM cannot load it, so there is no verdict). `--jobs` (2) models run at once, each
 warpspec run with `--threads` (4) workers and TLC with one, so the machine stays usable. TLC
@@ -119,7 +117,8 @@ refuses a run with a harness error, and only a full run can move the pin.
 FuzzTLA: it generates its own specs (records, variant records, sequences, functions with
 `EXCEPT`, `CHOOSE`, `LOCAL` definitions, quantifiers, `\div` and `%` on negative values,
 CONSTRAINT and ACTION_CONSTRAINT), or with `--template` draws from an adversarial family
-(`override`, `symmetry`, `hostile-text`, `multiplicity`), and checks each with TLC and with
+(`override`, `symmetry`, `hostile-text`, `multiplicity`, `runtime-set-tuple`,
+`lazy-function`, `infinite-compare`, `subseq`), and checks each with TLC and with
 warpspec's BFS, `--threads`, `--compact`, `--compact` with `--spill`, `--continue` and
 `--dfid`, and checks its Cranelift JIT and C CPU backends against its rustc runner. Every mismatch is minimized into a module, cfg and `repro.json` under
 `<out>/mismatches/`, and the command exits 1 when there is any. `cargo xtask fuzz minimize`

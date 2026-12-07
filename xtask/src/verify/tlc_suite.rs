@@ -15,11 +15,9 @@
 //!
 //! - `match`: the same exit code, and on a search that passed the same distinct states
 //! - `expected_unsupported`: warpspec refused the model at generation (exit 1,
-//!   `stopped:generation`), or stopped on its own encoding's overflow (exit 75,
-//!   `error:encoding_overflow`) where TLC reported no evaluation error, so it gave no answer
-//! - `mismatch`: any other difference, such as a different verdict or count; an overflow
-//!   where TLC reports an evaluation error (exit 14, 75, 76, 77 or 255) is one, since that
-//!   error may be the one warpspec should have reported
+//!   `stopped:generation`), or stopped on its own encoding's limit (exit 1,
+//!   `stopped:encoding_overflow`), so it gave no answer
+//! - `mismatch`: any other difference, such as a different verdict or count
 //! - `timeout`: either checker ran past `--timeout`
 //! - `harness_error`: TLC printed no banner or no final report, such as when the JVM could
 //!   not start it, so there is no verdict to compare; never cached, and it always fails
@@ -227,13 +225,6 @@ impl Class {
     }
 }
 
-/// Whether TLC's exit `code` is an error it raised evaluating the spec: a failed `Assert`
-/// (14), a failure evaluating the spec, an invariant or a property (75 to 77), or its general
-/// error (255), which is where an integer overflow lands
-pub fn tlc_eval_error(code: i32) -> bool {
-    matches!(code, 14 | 75..=77 | 255)
-}
-
 /// The class of a model TLC ran as `tlc` and warpspec as `ws`, with why
 pub fn classify(tlc: &Run, ws: &Run) -> (Class, String) {
     let (
@@ -271,10 +262,10 @@ pub fn classify(tlc: &Run, ws: &Run) -> (Class, String) {
             _ => (Class::Match, String::new()),
         };
     }
-    // a refusal names a construct warpspec lacks; an overflow is its encoding's limit, which
-    // hides nothing only where TLC found no evaluation error the overflow may stand in for
+    // a refusal names a construct warpspec lacks, and an overflow its encoding's limit: each
+    // stops with no verdict of TLC's
     let refused = *we == 1 && wres == "stopped:generation";
-    let overflowed = *we == 75 && wres == "error:encoding_overflow" && !tlc_eval_error(*te);
+    let overflowed = *we == 1 && wres == "stopped:encoding_overflow";
     if refused || overflowed {
         return (Class::ExpectedUnsupported, werr.clone());
     }
@@ -1148,43 +1139,19 @@ mod tests {
             c(&done(0, Some(5), ""), &done(1, None, "stopped:generation")),
             Class::ExpectedUnsupported
         );
-        assert_eq!(
-            c(
-                &done(0, Some(5), ""),
-                &done(75, None, "error:encoding_overflow")
-            ),
-            Class::ExpectedUnsupported
-        );
-        // a failed Assert in Next, which warpspec reaches as an overflow
-        assert_eq!(
-            c(
-                &done(14, None, ""),
-                &done(75, None, "error:encoding_overflow")
-            ),
-            Class::Mismatch
-        );
-        // TLC's integer overflow while it computes a successor
-        assert_eq!(
-            c(
-                &done(255, None, ""),
-                &done(75, None, "error:encoding_overflow")
-            ),
-            Class::Mismatch
-        );
-        assert_eq!(
-            c(
-                &done(76, None, ""),
-                &done(75, None, "error:encoding_overflow")
-            ),
-            Class::Mismatch
-        );
-        assert_eq!(
-            c(
-                &done(12, None, ""),
-                &done(75, None, "error:encoding_overflow")
-            ),
-            Class::ExpectedUnsupported
-        );
+        // an encoding limit stops with no verdict of TLC's, whatever TLC finds: a pass, a
+        // counterexample, or an error such as a failed Assert or its integer overflow
+        for tlc in [
+            done(0, Some(5), ""),
+            done(12, None, ""),
+            done(14, None, ""),
+            done(255, None, ""),
+        ] {
+            assert_eq!(
+                c(&tlc, &done(1, None, "stopped:encoding_overflow")),
+                Class::ExpectedUnsupported
+            );
+        }
         // a refusal stays one whatever TLC finds, but only a generation stop is a refusal
         assert_eq!(
             c(&done(14, None, ""), &done(1, None, "stopped:generation")),

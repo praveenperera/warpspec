@@ -133,7 +133,8 @@ cargo xtask fuzz diff --seed 7 --only 123 --keep-work --out /tmp/diff-7-123
 # only the zero-rustc CPU backend against the rustc runner
 cargo xtask fuzz diff --count 500 --checks jit --out /tmp/diff-backends
 
-# 100 specs from one adversarial family (override, symmetry, hostile-text, multiplicity)
+# 100 specs from one adversarial family (override, symmetry, hostile-text, multiplicity,
+# runtime-set-tuple, lazy-function, infinite-compare, subseq)
 cargo xtask fuzz diff --template symmetry --count 100 --seed 7 --out /tmp/diff-sym
 ```
 
@@ -152,11 +153,11 @@ Each spec has one to three variables, one to three actions (some under `\E p \in
 - nondeterministic `Init` (`x \in lo..hi`) and updates (`x' \in e..e+1`, `b' \in BOOLEAN`)
 - a `Bounds` CONSTRAINT, sometimes a second CONSTRAINT and an ACTION_CONSTRAINT, and `CHECK_DEADLOCK TRUE` in a quarter of specs
 
-The generator steers clear of evaluation errors, since TLC reports those as failures that warpspec reports as encoding stops, which are never compared. It avoids a zero divisor, an index outside a sequence or domain, a `CHOOSE` with no witness, and a field of the other variant. Every expression renders fully parenthesized, so TLA+ precedence never decides what a generated spec means. In most specs `TypeOK` widens each variable's range by 12 past `Bounds`. warpspec infers its encoding from `TypeOK`, and TLC checks invariants on a successor before the CONSTRAINT prunes it, so the wider `TypeOK` leaves room for the values an action computes past `Bounds`. In the rest `TypeOK` is tight and fails there itself.
+The generator steers clear of evaluation errors, which the `lazy-function`, `infinite-compare` and `subseq` templates aim at instead. It avoids a zero divisor, an index outside a sequence or domain, a `CHOOSE` with no witness, and a field of the other variant. Every expression renders fully parenthesized, so TLA+ precedence never decides what a generated spec means. In most specs `TypeOK` widens each variable's range by 12 past `Bounds`. warpspec infers its encoding from `TypeOK`, and TLC checks invariants on a successor before the CONSTRAINT prunes it, so the wider `TypeOK` leaves room for the values an action computes past `Bounds`. In the rest `TypeOK` is tight and fails there itself.
 
 ### Adversarial templates
 
-`--template` swaps the generator for one of four hand-shaped families (`xtask/src/fuzz/templates.rs`), each aimed at a bug class in AGENTS.md. They render straight to text, since they use syntax the typed generator never draws, and their mismatches shrink as text (see [Minimization](#minimization)).
+`--template` swaps the generator for one of eight hand-shaped families (`xtask/src/fuzz/templates.rs`), each aimed at a bug class in AGENTS.md. They render straight to text, since they use syntax the typed generator never draws, and their mismatches shrink as text (see [Minimization](#minimization)).
 
 | Template | What it draws |
 |---|---|
@@ -164,6 +165,10 @@ The generator steers clear of evaluation errors, since TLC reports those as fail
 | `symmetry` | `SYMMETRY Permutations(Procs)` over two or three model values, with asymmetric invariants, a hand-off action and an optional CONSTRAINT. Half the specs list the model values out of their text order (`zb, ya`), so the orbit member TLC keeps depends on TLC's own order of them; those specs carry the `unordered_names` feature. The `dfid` check is skipped: TLC's `-dfid` takes successors in a random order, so which orbit member it keeps, and an asymmetric invariant's verdict, changes between TLC's own runs |
 | `hostile-text` | variables, operators, parameters and record fields named after Rust, CUDA and MSL keywords or generated helpers (`fn`, `self`, `match`, `kernel`, `sp_build_9_9`), and strings and comments holding quotes, backslashes, comment and raw-string syntax, `\t` and `\n` escapes and non-ASCII text, all of which reach generated code through `gen/src/text.rs` |
 | `multiplicity` | primeless `\E`, `\/`, `\A`, `IF` and `CASE` forks that make TLC generate one successor many times, most past 16 copies, beside nested and multi-path `EXCEPT`s, self-loops and duplicated primed branches |
+| `runtime-set-tuple` | tuples of runtime sets of booleans or integers lengthened by `Append` and `\o`, shortened by `Tail` and updated by `EXCEPT`, so `Init`'s tuple fixes no length, checked against `Seq(SUBSET S)` and length, cardinality and image invariants |
+| `lazy-function` | `[t \in S \|-> body]` whose body fails, held in a tuple, a record, `DOMAIN` or an operator argument that TLC never forces, or applied only where it is safe, beside a record `.a` read and a late `IF` that do force it, in actions and invariants |
+| `infinite-compare` | runtime sets of integers or sequences compared with `Nat`, `Int` or `Seq(Nat)` by `=`, `#`, `\in` and `\notin` an enumerated set holding the infinite set first or last, which TLC fails on unless it decides first, sometimes under a guard, a `TypeOK` or in `Next` |
+| `subseq` | `SubSeq(q, m, n)` with bounds drawn from the state (`0`, `Len(q) + 1`, `x`), which TLC's Sequences module fails on outside the sequence, in `Init`, actions and invariants |
 
 `--template random`, the default, is the typed generator above. Each template's spec `i` comes from the seed and `i` alone, like the random generator's.
 
@@ -188,7 +193,7 @@ Each check comes out in one of four ways:
 | `agree` | Everything compared matched |
 | `mismatch` | A candidate bug. Every warpspec fault (a crash, a build failure, a report its exit status contradicts) is a mismatch. That includes a fault of the rustc run that `jit`, `threads` and `compact` compare against, so a campaign of only those checks still reports it. So is a stop on an initial value outside the encoding warpspec inferred where TLC gave a verdict, because Init produced that value and the inference is wrong |
 | `deviation` | A difference [architecture.md](architecture.md#errors-and-refusals) documents, shown to be that one. `deadlock_first`: warpspec reports a deadlock at depth d over a failed invariant at depth d + 1 found in the same level. It stands only when TLC, run without the INVARIANTs, finds a deadlock at depth d too, which also shows that the cfg checks for deadlock |
-| unanswered | A side had no answer: a refusal, an encoding stop on a successor, a timeout, a spec TLC rejects, or a model the zero-rustc backend cannot lower. Not compared |
+| unanswered | A side had no answer: a refusal, an encoding stop on a successor, a timeout, a spec TLC rejects, a TLC exit 255 the JVM itself raised (a `java.lang.` failure; a standard module's error, also 255, compares as an evaluation error), or a model the zero-rustc backend cannot lower. Not compared |
 
 When TLC and warpspec name different invariants violated at the same depth, the name stands if TLC's `-continue` run finds warpspec's invariant violated at that depth too, as [architecture.md](architecture.md#errors-and-refusals) allows. TLC prints depth 1 for a search with no distinct state where warpspec prints 0, so the depth is not compared there.
 

@@ -75,7 +75,7 @@ fn an_overflow_no_layout_holds_beside_a_violation_stops_the_check() {
             args.extend_from_slice(mode);
             let out = run(&args);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(75), "{at}: {v}");
+            assert_eq!(out.status.code(), Some(1), "{at}: {v}");
             assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
             assert_eq!(v["error"]["cause"]["kind"], "same_level", "{at}: {v}");
             assert_eq!(v["violation"], Value::Null, "{at}: {v}");
@@ -353,7 +353,7 @@ fn the_default_backend_reaches_tlcs_violation_past_the_overflow() {
     let base = ["check", arg(&tla), arg(&cfg), "--cpu", "--json"];
     // the JIT's run caches the model, so the last check is warm
     let jit = run(&[&base[..], &["--cpu-backend", "jit"]].concat());
-    assert_eq!(jit.status.code(), Some(75), "{}", json(&jit));
+    assert_eq!(jit.status.code(), Some(1), "{}", json(&jit));
     let promote = [("WARPSPEC_TIER0_MAX_STATES", "0")];
     let runs = [
         DefaultRun {

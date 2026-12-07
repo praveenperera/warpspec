@@ -1542,7 +1542,7 @@ fn bound_constant<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> bool {
             Ast::Bin(op, ..) if *op == crate::act::CDOT => return false,
             Ast::Ident(n) | Ast::Apply(n, _) => {
                 let constant = match lookup(env, n) {
-                    Some(Bind::Val(_) | Bind::AtBranches(_)) => true,
+                    Some(Bind::Val(_) | Bind::At(_)) => true,
                     // an operator reached again within itself adds nothing
                     Some(Bind::Lazy(b, e, _) | Bind::Op(_, _, b, e)) => {
                         let (b, e) = (*b, e.clone());
@@ -1681,7 +1681,7 @@ impl<'a> Live<'a> {
                             let key = Entered::Body(b as *const Ast as usize);
                             l = l.max(nested(w, key, b, &e).unwrap_or(l));
                         }
-                        Some(Bind::Val(_) | Bind::AtBranches(_)) => {}
+                        Some(Bind::Val(_) | Bind::At(_)) => {}
                         None if g.vars.contains(n) => {}
                         None => {
                             let name = g.subst.get(n.as_str()).map(|s| s.as_str()).unwrap_or(n);

@@ -2,7 +2,7 @@
 //! generate it that many times, and `build` packs the count above its 2-bit outcome. A count
 //! past 2^30 - 1 once wrapped there to 0 copies, dropping the transition so a violated
 //! invariant passed with exit 0; it now emits one copy, enough to check it, and stops the run
-//! as an encoding overflow (exit 75) when the invariants hold. Also TLC's `i32::MIN \div -1`,
+//! as an encoding overflow (exit 1) when the invariants hold. Also TLC's `i32::MIN \div -1`,
 //! and Init's copies: once Init has assigned every variable TLC reads the rest of it as one
 //! Boolean, where a disjunction once counted as two initial states toward `_Counts`
 
@@ -90,8 +90,8 @@ fn a_wide_fork_whose_invariants_hold_stops_as_an_overflow() {
         // as TLC does and passes, for minutes; the widest packed fork below checks counting
         for backend in BACKENDS.into_iter().filter(|b| *b != AUTO_COLD) {
             let (code, v) = check(&tla, &cfg, backend);
-            assert_eq!(code, Some(75), "{name} {backend}: {v}");
-            assert_eq!(v["result"], "error", "{name} {backend}: {v}");
+            assert_eq!(code, Some(1), "{name} {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");
             assert_eq!(
                 v["error"]["kind"], "encoding_overflow",
                 "{name} {backend}: {v}"
