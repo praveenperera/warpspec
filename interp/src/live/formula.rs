@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use warpspec_tableau::{Tableau, Tf, tableau};
+use warpspec_tableau::{Tableau, Tf, tableau_with};
 
 use crate::error::{Fault, R};
 use crate::eval::{
@@ -181,8 +181,13 @@ impl<'m, 'p> Build<'m, 'p> {
             used_sp.insert(f.step);
         }
         let mut checks = Vec::new();
+        // the expansion grows with the formula's disjuncts, so it gives up at the run's
+        // deadline as evaluation does, which the check reads as its limit
+        let budget = self.m.budget();
+        let mut tick = || budget.tick().map_err(|f| f.message().to_string());
         for (name, f) in checks_tf {
-            let t = tableau(&f).map_err(|m| refuse(format!("PROPERTY {name}: {m}")))?;
+            let t =
+                tableau_with(&f, &mut tick).map_err(|m| refuse(format!("PROPERTY {name}: {m}")))?;
             checks.push((name, t));
         }
         Ok(Some(Plan {

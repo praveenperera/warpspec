@@ -329,3 +329,19 @@ fn a_fairness_subscript_the_action_leaves_unassigned_is_declined() {
     assert_eq!(outcome(&v), "declined", "{v}");
     assert_eq!(v["error"]["kind"], "liveness_evaluation", "{v}");
 }
+
+/// The tableau of a wide disjunction of `<>[]` takes seconds to expand, which a cold check's
+/// tier 0 gives up on at its deadline as it gives up on evaluation: it promotes the spec well
+/// within a second, and the compiled pipeline gives TLC's pass (1 distinct of 2 generated,
+/// depth 1)
+#[test]
+fn a_cold_check_stops_building_a_wide_tableau_at_its_deadline() {
+    let out = check("WideTableau", "WideTableau", &["--json"]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(outcome(&v), "promoted", "{v}");
+    assert_eq!(v["tier0"]["reason"], "longer than 25 ms", "{v}");
+    let spent = v["tier0"]["seconds"].as_f64().expect("tier 0's time");
+    assert!(spent < 1.0, "tier 0 spent {spent} s: {v}");
+    assert_eq!(counts(&v), (1, 2, 1), "{v}");
+}

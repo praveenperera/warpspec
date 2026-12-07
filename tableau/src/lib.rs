@@ -202,6 +202,12 @@ const MAX_NODES: usize = 4096;
 /// The tableau of `f`, by the expansion of Gerth, Peled, Vardi and Wolper with `<>x` read as
 /// `TRUE U x` and `[]x` as `FALSE R x`
 pub fn tableau(f: &Tf) -> R<Tableau> {
+    tableau_with(f, &mut || Ok(()))
+}
+
+/// [`tableau`], calling `tick` at each step of the expansion and of the search for an equal
+/// node, which a caller with a deadline stops the build through by returning its error
+pub fn tableau_with(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Tableau> {
     #[derive(Clone)]
     struct P {
         incoming: BTreeSet<usize>,
@@ -218,9 +224,18 @@ pub fn tableau(f: &Tf) -> R<Tableau> {
         next: BTreeSet::new(),
     }];
     while let Some(mut q) = stack.pop() {
+        tick()?;
         let Some(eta) = q.new.pop_first() else {
-            if let Some(r) = done.iter_mut().find(|r| r.old == q.old && r.next == q.next) {
-                r.incoming.extend(q.incoming);
+            let mut same = None;
+            for (i, r) in done.iter().enumerate() {
+                tick()?;
+                if r.old == q.old && r.next == q.next {
+                    same = Some(i);
+                    break;
+                }
+            }
+            if let Some(i) = same {
+                done[i].incoming.extend(q.incoming);
             } else {
                 if done.len() >= MAX_NODES {
                     return Err(format!(
