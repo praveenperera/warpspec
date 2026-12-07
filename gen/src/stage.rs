@@ -1383,7 +1383,11 @@ fn unordered_kind(op: &str) -> Kind {
 /// The kind of a raised check on a value TLC cannot fingerprint, which stops the run where
 /// TLC fails storing it in a state
 fn unfingerprintable() -> Kind {
-    overflow(Why::Value, "fingerprint", "a value TLC can fingerprint")
+    overflow(
+        Why::Fingerprint,
+        "fingerprint",
+        "a value TLC can fingerprint",
+    )
 }
 
 /// What `Gen::write_lay` writes a value into, which decides whether TLC fingerprints it
@@ -3068,13 +3072,17 @@ pub enum Why {
     /// invariant, TypeOK or CONSTRAINT bounds its length
     SeqLen,
     /// A value no wider layout holds: one outside a finite universe, record shape or
-    /// function domain, or an error TLC raises too
+    /// function domain, or one TLC may hold in a form or meet in an order warpspec does not
+    /// know. warpspec's own limit, which TLC does not have
     Value,
     /// A sequence past the widest one the generator packs (`MAX_SEQ_BITS`), whatever the flags
     Limit,
     /// A sequence an Append cut short at the capacity a CONSTRAINT's cap gives it, read where
     /// TLC reads the longer value; `--seq-cap-room` gives it room for that element
     Cut,
+    /// A state TLC cannot fingerprint, TLC's own error where it fingerprints a successor the
+    /// constraints keep, which is where the encoding's checks are placed
+    Fingerprint,
 }
 
 impl Why {
@@ -3087,6 +3095,7 @@ impl Why {
             Why::Value => SiteKind::Value,
             Why::Limit => SiteKind::Limit,
             Why::Cut => SiteKind::Cut,
+            Why::Fingerprint => SiteKind::Fingerprint,
         }
     }
 }
@@ -3376,7 +3385,18 @@ impl Gen<'_> {
         }
         let Some(g) = graph(v) else { return };
         if !g.iter().map(|(k, _)| k).eq(keys.iter()) {
-            if let Some(c) = shape(self, v) {
+            // a tuple of another length whose members have no one constant shape: the empty
+            // tuple stands for the lengths it may take, as for a sequence held at runtime
+            let tuple = |ks: &mut dyn Iterator<Item = &CV>| {
+                ks.enumerate().all(|(i, k)| *k == CV::Int(i as i64 + 1))
+            };
+            let c = shape(self, v).or_else(|| {
+                (matches!(t, Ty::Fun(_))
+                    && tuple(&mut keys.iter())
+                    && tuple(&mut g.iter().map(|(k, _)| k)))
+                .then(|| CV::Tup(vec![]))
+            });
+            if let Some(c) = c {
                 WIDEN.with(|w| w.borrow_mut().push((shape_tag(path), c)));
             }
             return;
@@ -3427,6 +3447,12 @@ fn shape(g: &Gen, v: &V) -> Option<CV> {
                 .collect::<Option<_>>()?,
         ),
         V::Map { keys, .. } if keys.is_empty() => CV::Tup(vec![]),
+        // a runtime set by every member it may hold, so the type inferred from it holds them
+        V::Set(u, _) => CV::set(u.list.clone()),
+        V::Elems(xs) => CV::set(xs.iter().map(|x| shape(g, x)).collect::<Option<_>>()?),
+        V::X(sx) if let SetX::Tagged { set, .. } = &**sx => shape(g, set)?,
+        // a runtime sequence by the empty one, which stands for the lengths it may take
+        V::Seq(..) => CV::Tup(vec![]),
         v => return g.const_cv(v),
     })
 }
@@ -3822,6 +3848,39 @@ fn top(v: &V) -> Option<Top> {
         V::Set(..) | V::Elems(_) | V::X(_) | V::Sparse(..) => Top::Set,
         V::H(_) => return None,
     })
+}
+
+/// The members of a tuple or record literal `f` and the index of the one `f[args]` selects,
+/// where `args` is a numeral inside the tuple or a string naming one of the record's fields.
+/// TLC builds the tuple or record before it selects, evaluating every member but leaving a
+/// function constructor's body to where the function is applied, compared or fingerprinted
+/// (`FcnLambdaValue`), so the members not selected are evaluated only for the errors they
+/// raise (see `ev_unforced`). Record field access `r.a` is not one: TLC's `RecordValue`
+/// select forces every field there
+pub(crate) fn picked<'a>(f: &'a Ast, args: &'a [Ast]) -> Option<(usize, Vec<&'a Ast>)> {
+    match (f, args) {
+        (Ast::Tuple(xs), [Ast::Num(n)]) if (1..=xs.len() as i64).contains(n) => {
+            Some((*n as usize - 1, xs.iter().collect()))
+        }
+        (Ast::Record(fs), [Ast::Str(k)]) => {
+            let at = fs.iter().position(|(n, _)| n == k)?;
+            Some((at, fs.iter().map(|(_, x)| x).collect()))
+        }
+        _ => None,
+    }
+}
+
+/// Whether TLC stops comparing `a` with `b` because one is a set TLC implements in Java
+/// (`Nat`, `Int`, `STRING`, `Seq(S)`) and the other a finite set held as a value of TLC's
+/// own, whatever either holds, even `{}`: TLC compares those sets with none but their own kind
+fn java_set_clash(a: &V, b: &V) -> bool {
+    let java = |v: &V| matches!(v, V::C(CV::Sym(s)) if crate::cv::java_set(s).is_some());
+    let finite = |v: &V| match v {
+        V::Set(..) | V::Elems(_) | V::Sparse(..) => true,
+        V::X(x) => matches!(**x, SetX::Tagged { .. }),
+        _ => false,
+    };
+    (java(a) && finite(b)) || (java(b) && finite(a))
 }
 
 /// The kind of the value `e` evaluates to where its syntax alone tells: a numeral, a string,
@@ -5590,6 +5649,24 @@ impl<'a> Gen<'a> {
         Ok(acc)
     }
 
+    /// Whether `v` is a set literal of constant members TLC cannot sort, such as
+    /// `{Nat, {}}`: TLC normalizes a set it compares with another, so comparing it stops TLC
+    /// whatever the other set holds
+    fn literal_sort_stops(&self, v: &V) -> bool {
+        let V::Elems(xs) = v else { return false };
+        let Some(cs) = xs
+            .iter()
+            .map(|x| match x {
+                V::C(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect::<Option<Vec<CV>>>()
+        else {
+            return false;
+        };
+        sort_stops(&cs, &self.order)
+    }
+
     /// TLA+'s `a = b` as TLC evaluates it, as whether TLC stops on it and otherwise its value,
     /// so an aggregate can tell a member that differs from one TLC stops on
     fn tri(&self, cx: &mut Cx, a: &V, b: &V) -> R<Tri> {
@@ -5606,6 +5683,9 @@ impl<'a> Gen<'a> {
                 Clash::Error => Tri::stop(),
                 Clash::Unequal => Tri::val(no()),
             });
+        }
+        if java_set_clash(a, b) || [a, b].iter().any(|v| self.literal_sort_stops(v)) {
+            return Ok(Tri::stop());
         }
         // a map raises TLC's errors where it is compared, which `tri` is staged under
         if matches!(a, Map { .. }) || matches!(b, Map { .. }) {
@@ -5995,6 +6075,17 @@ impl<'a> Gen<'a> {
             }
         };
         let (Some((xs, wa)), Some((ys, wb))) = (side(&a), side(&b)) else {
+            // a constant set that is not listed, such as Nat, stops TLC against any set but
+            // one of its own kind, which `tri` settles before it reaches here: comparing one
+            // with another set is not decided here rather than taken to never stop
+            if let Some(c) = [&a, &b].into_iter().find_map(|v| match v {
+                V::C(c) if c.elems().is_err() => Some(c),
+                _ => None,
+            }) {
+                return Err(format!(
+                    "comparing the set {c} with a set whose members TLC may fail to compare"
+                ));
+            }
             return Ok(V::C(CV::Bool(false)));
         };
         let may = |w: &Words, i: usize| {
@@ -7208,9 +7299,24 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// An integer view of `v`; an enum that is not an integer fails the run, as TLC's
-    /// arithmetic on a non-integer does
+    /// An integer view of `v` for an operator of TLC's standard modules: an enum's value that
+    /// is no integer is the module's error, as TLC's arithmetic on a non-integer is
     fn int_of(&self, cx: &mut Cx, v: V) -> R<V> {
+        self.int_in(cx, v, || Kind::Error(Raise::Module))
+    }
+
+    /// `int_of` for a value an integer leaf of the state stores, where an enum's value that
+    /// is no integer is one the encoding cannot hold rather than an error of TLC's
+    fn int_stored(&self, cx: &mut Cx, v: V) -> R<V> {
+        self.int_in(cx, v, || {
+            overflow(Why::Value, "enum", "a value of its universe")
+        })
+    }
+
+    /// `v` as an integer, an enum's value checked to be one of its integers, the check of
+    /// kind `not_int` failing where it is not: a standard module's operator raises its error
+    /// on an argument that is no integer
+    fn int_in(&self, cx: &mut Cx, v: V, not_int: impl FnOnce() -> Kind) -> R<V> {
         if let V::H(h) = &v {
             return Ok(self.h_int(cx, h));
         }
@@ -7251,8 +7357,7 @@ impl<'a> Gen<'a> {
             .map(|(i, _)| format!("{c} == {i}"))
             .collect::<Vec<_>>()
             .join(" || ");
-        let k = overflow(Why::Value, "enum", "a value of its universe");
-        self.check(cx, ok, k);
+        self.check(cx, ok, not_int());
         let mut e = format!("{lo}i64");
         for (i, k) in ints.iter().rev() {
             e = format!("if {c} == {i} {{ {k}i64 }} else {{ {e} }}");
@@ -11617,7 +11722,7 @@ impl<'a> Gen<'a> {
                     kind(lo_e, format!("at least {lo}")),
                     kind(hi_e, format!("at most {hi}")),
                 );
-                let v = &self.int_of(cx, v.clone())?;
+                let v = &self.int_stored(cx, v.clone())?;
                 if matches!(v, V::C(CV::Int(_)) | V::I(_)) {
                     reach(self.irange(v), lo, hi, lo_e, hi_e);
                 }
@@ -19144,8 +19249,8 @@ impl<'a> Gen<'a> {
         let bad = self.not(cx, inside)?;
         let bad = self.and(cx, nonempty.clone(), bad)?;
         let ok = self.not(cx, bad)?;
-        let k = overflow(Why::Value, "SubSeq", "indices inside the sequence");
-        self.check(cx, bv(&ok)?, k);
+        // TLC's Sequences module raises a SubSeq outside the sequence as its own error
+        self.check(cx, bv(&ok)?, Kind::Error(Raise::Module));
         let (mi, ni) = (iv(m)?, iv(n)?);
         let k = self.t(
             cx,
@@ -19872,6 +19977,12 @@ impl<'a> Gen<'a> {
     /// deep recursion
     fn ev_prefix(&self, cx: &mut Cx, env: &Env<'a>, op: &str, x: &'a Ast) -> R<V> {
         use V::C;
+        if op == "DOMAIN"
+            && let Some(d) = self.picked_domain(cx, env, x, |cx, s| self.ev(cx, env, s))?
+        {
+            cx.lazy_dom = None;
+            return Ok(d);
+        }
         let v = self.ev(cx, env, x)?;
         // a domain holds the function's keys, never the function itself
         let keys: Option<OriginTree> = (op == "DOMAIN").then(|| {
@@ -21105,6 +21216,9 @@ impl<'a> Gen<'a> {
             more.extend_from_slice(then);
             return self.apply_except_val(cx, ExceptVal::Branches(bs.clone()), &more);
         }
+        if let Some((at, elems)) = picked(f, args) {
+            return self.apply_picked(cx, fenv, at, &elems, then);
+        }
         let Some((lenv, lazy, hops, global_ids)) = self.lazy_fn(cx, fenv, f, 0)? else {
             let fv = self.ev(cx, fenv, f)?;
             let fv_orig = std::mem::take(&mut cx.fn_origins);
@@ -21140,6 +21254,112 @@ impl<'a> Gen<'a> {
         };
         self.depth.set(d);
         r
+    }
+
+    /// `elems[at]`, member `at` of a tuple or record literal TLC builds in `env` (see
+    /// `picked`), then the applications `then` of it: every member is evaluated in order, but
+    /// the function constructors not selected only for the errors they raise, and the one
+    /// selected is applied without being built where `then` applies it
+    fn apply_picked(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        at: usize,
+        elems: &[&'a Ast],
+        then: Then<'_, 'a>,
+    ) -> R<V> {
+        let lazy = !then.is_empty() && self.lazy_fn(cx, env, elems[at], 0)?.is_some();
+        let mut got = None;
+        for (i, x) in elems.iter().enumerate() {
+            if i == at && !lazy {
+                let v = self.ev(cx, env, x)?;
+                got = Some((v, cx.lazy_dom.take(), std::mem::take(&mut cx.fn_origins)));
+            } else {
+                self.ev_unforced(cx, env, x)?;
+            }
+        }
+        match (got, then) {
+            (Some((v, dom, orig)), _) => {
+                cx.lazy_dom = dom;
+                let (out, orig) = self.apply_rest_with_orig(cx, v, then, orig)?;
+                cx.fn_origins = orig;
+                Ok(out)
+            }
+            (None, [(aenv, args), rest @ ..]) => {
+                self.apply_then(cx, aenv, env, elems[at], args, rest)
+            }
+            (None, []) => unreachable!("a member applied lazily has an application"),
+        }
+    }
+
+    /// Evaluates `x` for the errors TLC raises building it alone: a function constructor's
+    /// domains but not its body, which TLC evaluates only where the function is applied,
+    /// compared or fingerprinted, also inside a tuple or record literal; any other
+    /// expression in full
+    pub(crate) fn ev_unforced(&self, cx: &mut Cx, env: &Env<'a>, x: &'a Ast) -> R<()> {
+        match x {
+            Ast::FuncCons(bounds, _) => {
+                for b in bounds {
+                    self.ev(cx, env, &b.set)?;
+                }
+            }
+            Ast::Tuple(xs) => {
+                for x in xs {
+                    self.ev_unforced(cx, env, x)?;
+                }
+            }
+            Ast::Record(fs) => {
+                for (_, x) in fs {
+                    self.ev_unforced(cx, env, x)?;
+                }
+            }
+            _ => {
+                self.ev(cx, env, x)?;
+            }
+        }
+        cx.lazy_dom = None;
+        cx.fn_origins = OriginTree::default();
+        Ok(())
+    }
+
+    /// `DOMAIN f` where `f` selects a function constructor of one bound name from a tuple or
+    /// record literal (see `picked`): the members evaluated in order, those not selected for
+    /// their errors and the one selected by `dom` of its domain, which TLC's `FcnLambdaValue`
+    /// returns without evaluating the body. None for any other `f`
+    fn picked_domain<T>(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        f: &'a Ast,
+        dom: impl FnOnce(&mut Cx, &'a Ast) -> R<T>,
+    ) -> R<Option<T>> {
+        let Ast::App(g, args) = f else {
+            return Ok(None);
+        };
+        let Some((at, elems)) = picked(g, args) else {
+            return Ok(None);
+        };
+        let Ast::FuncCons(bounds, _) = elems[at] else {
+            return Ok(None);
+        };
+        let [b] = bounds.as_slice() else {
+            return Ok(None);
+        };
+        if b.tuple || b.names.len() != 1 {
+            return Ok(None);
+        }
+        let mut dom = Some(dom);
+        let mut out = None;
+        for (i, x) in elems.iter().enumerate() {
+            match (i == at, dom.take()) {
+                (true, Some(d)) => out = Some(d(cx, &b.set)?),
+                (_, d) => {
+                    dom = d;
+                    self.ev_unforced(cx, env, x)?;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The applications `then` of `v`, each of a built function
@@ -21723,6 +21943,14 @@ impl<'a> Gen<'a> {
             Ast::App(g, args) if self.lazy_fn(cx, env, g, hops)?.is_some() => {
                 found(LazyFn::App(g, args))
             }
+            // a tuple or record literal's member that is itself such a function, which
+            // `apply_picked` selects without building the others
+            Ast::App(g, args)
+                if let Some((at, elems)) = picked(g, args)
+                    && self.lazy_fn(cx, env, elems[at], hops)?.is_some() =>
+            {
+                found(LazyFn::App(g, args))
+            }
             Ast::Except(g, ups)
                 if ups
                     .iter()
@@ -21957,6 +22185,11 @@ impl<'a> Gen<'a> {
                 Ok((cup, intv))
             }
             Ast::Prefix("DOMAIN", f) => {
+                if let Some(d) = self.picked_domain(cx, env, f, |cx, s| {
+                    self.ev_set_with_intv(cx, env, s, depth + 1)
+                })? {
+                    return Ok(d);
+                }
                 // `TupleValue.getDomain()` is always `IntervalValue(1, len)`; `FcnRcdValue`
                 // returns `this.intv` when non-null; `RecordValue` and `FcnRcdValue(domain)`
                 // return `SetEnumValue`

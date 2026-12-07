@@ -254,7 +254,8 @@ fn membership_tlc_can_compare_raises_nothing() {
 
 /// Listed literals preserve TLC's written order (`1 \in {1, "a"}` matches first and passes;
 /// `"a" \notin {1, M}` compares `"a"` with `1` and stops with TLC's evaluation error); a
-/// variable whose function origin is unknown stops conservatively (exit 76)
+/// variable whose function origin is unknown stops on warpspec's own limit (exit 1), where TLC
+/// exits 76
 #[test]
 fn membership_tlc_decides_by_its_order_stops_the_run() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -276,8 +277,12 @@ fn membership_tlc_decides_by_its_order_stops_the_run() {
             r"[v EXCEPT ![M] = 2] = v",
             b,
         );
-        assert_eq!(code, Some(76), "ExcVariable {b}: {v}");
-        assert_eq!(v["result"], "error", "ExcVariable {b}: {v}");
+        assert_eq!(code, Some(1), "ExcVariable {b}: {v}");
+        assert_eq!(v["result"], "stopped", "ExcVariable {b}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "encoding_overflow",
+            "ExcVariable {b}: {v}"
+        );
     }
 }
 

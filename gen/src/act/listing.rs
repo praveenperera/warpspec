@@ -1332,6 +1332,21 @@ impl<'a> Gen<'a> {
                     "a set TLC may hold unbuilt or lazy, named by {n}, whose uses share it: TLC enumerates an unbuilt union with repeats until a use compares or counts it, and sorted, each member once, after"
                 ))
             }
+            // a member of a tuple or record literal TLC builds before it selects one, each
+            // other member evaluated for its errors alone
+            Ast::App(f, args) if let Some((at, elems)) = crate::stage::picked(f, args) => {
+                let mut b = br;
+                for x in &elems[..at] {
+                    self.ev_unforced(&mut b, env, x)?;
+                }
+                let mut out = self.held(b, env, elems[at], view_deps)?;
+                for (cx, _) in &mut out {
+                    for x in &elems[at + 1..] {
+                        self.ev_unforced(cx, env, x)?;
+                    }
+                }
+                Ok(out)
+            }
             _ => Err(
                 "cannot prove TLC's enumeration order and duplicate multiplicity for this set expression"
                     .into(),

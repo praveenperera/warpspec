@@ -494,7 +494,10 @@ fn an_empty_merge_is_a_function() {
             assert_eq!(v["trace"][0]["tla"]["r"], "Null", "{b}: {v}");
             continue;
         }
-        assert_eq!(code, Some(76), "{b}: {v}");
+        // the compiled check cannot tell TLC's error from its own limit, so it stops (exit 1)
+        // rather than answer with a code TLC does not give
+        assert_eq!(code, Some(1), "{b}: {v}");
+        assert_eq!(v["result"], "stopped", "{b}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{b}: {v}");
     }
 }

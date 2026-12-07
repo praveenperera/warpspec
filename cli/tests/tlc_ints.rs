@@ -302,7 +302,7 @@ fn without_the_flag_the_encoding_overflows_first() {
         "--no-auto-widen",
     ]);
     let v = json(&out);
-    assert_eq!(out.status.code(), Some(75), "{v}");
+    assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
 }
 

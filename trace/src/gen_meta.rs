@@ -164,6 +164,10 @@ pub enum SiteKind {
     /// A sequence cut short in a successor the CONSTRAINT prunes, at the capacity the
     /// CONSTRAINT's cap gives it, which `--seq-cap-room` widens by the one element TLC reads
     Cut,
+    /// A state TLC cannot fingerprint, such as one holding `{1, TRUE}`: TLC's own error,
+    /// which it raises fingerprinting a successor its constraints keep, so the check is
+    /// placed as the encoding's are but reported as TLC reports it
+    Fingerprint,
 }
 
 /// One overflow site of a generated model

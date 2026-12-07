@@ -262,9 +262,8 @@ fn same_failure(gpu: &Verdict, cpu: &Verdict) -> bool {
     let next = |v: &Verdict| {
         matches!(
             v,
-            Verdict::Error(
-                EvalError::EncodingOverflow(OverflowSite::Next { .. }) | EvalError::Next { .. }
-            )
+            Verdict::EncodingLimit(OverflowSite::Next { .. })
+                | Verdict::Error(EvalError::Next { .. })
         )
     };
     match (gpu, cpu) {
@@ -831,9 +830,9 @@ fn search(
                     | EvalError::InitInvariant(_)
                     | EvalError::PrunedInvariant { .. }
                     | EvalError::SimInitInvariant(_)
-                    | EvalError::InitAtom(_)
-                    | EvalError::EncodingOverflow(_),
+                    | EvalError::InitAtom(_),
             )
+            | Verdict::EncodingLimit(_)
     );
     // a verdict the CPU runner does not settle takes the overflow beside the invariant its
     // level failed from the search's own stop, so the check widens past it as it does after
@@ -1660,10 +1659,10 @@ mod tests {
 
     #[test]
     fn a_rerun_that_stops_first_keeps_the_gpu_verdict() {
-        let overflow = Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+        let overflow = Verdict::EncodingLimit(OverflowSite::Next {
             action: None,
             site: None,
-        }));
+        });
         let gpu = Found {
             gpu: Gpu::Cuda,
             level: vec![overflow.clone()],
@@ -1686,14 +1685,14 @@ mod tests {
         assert!(
             matches!(
                 v,
-                Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+                Verdict::EncodingLimit(OverflowSite::Next {
                     action: None,
                     site: None
-                }))
+                })
             ),
             "{v:?}"
         );
-        assert_eq!(v.exit_code(crate::report::Mode::Exhaustive), 75);
+        assert_eq!(v.exit_code(crate::report::Mode::Exhaustive), 1);
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
             notes[0]
@@ -1706,11 +1705,11 @@ mod tests {
     #[test]
     fn metal_s_failure_stands_through_the_cpu_rerun() {
         // Metal hands an overflow in Next to the CPU for the trace --tlc-ints reads; a rerun
-        // that stops first never turns the failure into a stop (exit 1)
-        let overflow = Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+        // that stops first never replaces the overflow with its own stop
+        let overflow = Verdict::EncodingLimit(OverflowSite::Next {
             action: None,
             site: None,
-        }));
+        });
         let gpu = Found {
             gpu: Gpu::Metal,
             level: vec![overflow.clone()],
@@ -1724,7 +1723,8 @@ mod tests {
         let Settled {
             verdict: v, notes, ..
         } = gpu.settle(&cpu).expect("Metal's verdict stands");
-        assert_eq!(v.exit_code(crate::report::Mode::Exhaustive), 75, "{v:?}");
+        assert!(matches!(v, Verdict::EncodingLimit(_)), "{v:?}");
+        assert_eq!(v.exit_code(crate::report::Mode::Exhaustive), 1, "{v:?}");
         assert!(
             notes[0].starts_with("the Metal search found the violation"),
             "{notes:?}"
@@ -1750,10 +1750,10 @@ mod tests {
     #[test]
     fn an_overflow_in_next_takes_the_action_the_cpu_trace_names() {
         let overflow = |action: Option<&str>| {
-            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+            Verdict::EncodingLimit(OverflowSite::Next {
                 action: action.map(String::from),
                 site: None,
-            }))
+            })
         };
         let gpu = Found {
             gpu: Gpu::Cuda,

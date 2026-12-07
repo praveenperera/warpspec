@@ -25,8 +25,8 @@ use crate::cpu_backend::{self, CpuBackendChoice};
 use crate::generator::{FpIndex, GenFlags, Ints, JvmProperties, TlcWorkers};
 use crate::java::ModulePath;
 use crate::outcome::{
-    self, BfsTotals, EvalError, Found, InitReported, InitTotals, IntError, OverflowAt,
-    OverflowSite, Raised, Stop, StopKind, StopTotals, TemporalFailure, Verdict,
+    self, BfsTotals, EvalError, Found, InitReported, InitTotals, IntError, OverflowAt, Raised,
+    Stop, StopKind, StopTotals, TemporalFailure, Verdict,
 };
 use crate::progress;
 use crate::report::{self, Draft, Mode, Report, ViewError};
@@ -2325,12 +2325,6 @@ fn failure(
                     failure: TemporalFailure::Eval(m),
                     ..
                 } => error(CODE_GENERAL, format!("{EVAL_EXCEPTION}: {m}")),
-                EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => error(
-                    2111,
-                    format!(
-                        "Evaluating invariant {n} failed: a value fell outside the state encoding."
-                    ),
-                ),
                 EvalError::Int {
                     at: OverflowAt::Next { .. },
                     error: int,
@@ -2459,9 +2453,6 @@ fn failure(
                 // TLC raises these while it computes a state as a general error
                 EvalError::LivenessAtom { .. }
                 | EvalError::Composed { .. }
-                | EvalError::EncodingOverflow(
-                    OverflowSite::Next { .. } | OverflowSite::LivenessAtom(_),
-                )
                 | EvalError::Next { .. }
                 | EvalError::Init(_)
                 | EvalError::InitPossible { .. }
@@ -2475,7 +2466,7 @@ fn failure(
                     error(CODE_GENERAL, text)
                 }
             };
-            if let Some(h) = report::eval_hint(e, cause, notes) {
+            if let Some(h) = report::eval_hint(e) {
                 msg.text.push_str(&format!("\nhint: {h}"));
             }
             out.push(msg);
@@ -2488,6 +2479,24 @@ fn failure(
                     EvalError::InitIncomplete(_) | EvalError::InitInvariant(_)
                 )
             {
+                out.push(behavior());
+            }
+        }
+        // warpspec's own limit, which TLC has no message or code for: its general error,
+        // with the behavior that led to it
+        Verdict::EncodingLimit(_) => {
+            let mut text = format!("{}\n{}", report::describe(v), report::LIMIT_NOTE);
+            if let Some(c) = cause.filter(|c| **c != crate::widen::Cause::Unknown) {
+                text.push_str(&format!(
+                    "\nThe successor stopped the run because {}.",
+                    c.describe()
+                ));
+            }
+            if let Some(h) = report::limit_hint(cause, notes) {
+                text.push_str(&format!("\nhint: {h}"));
+            }
+            out.push(error(CODE_GENERAL, text));
+            if !steps.is_empty() {
                 out.push(behavior());
             }
         }

@@ -1244,7 +1244,26 @@ impl Ty {
                     .collect();
                 val.fit_init(slack, &format!("{path}[_]"), &refs(&sub), notes);
             }
-            Ty::Bool | Ty::Enum(_) | Ty::Set(_) | Ty::Sparse { .. } | Ty::Dyn => {}
+            // an invariant's set of values, or of members, that leaves out an initial value:
+            // the universe takes it in so the initial state is encoded and its violation checked
+            Ty::Enum(u) => {
+                let out: Vec<CV> = vals
+                    .iter()
+                    .filter(|v| !u.idx.contains_key(**v))
+                    .map(|v| (*v).clone())
+                    .collect();
+                widen_univ(u, out, path, "value", notes);
+            }
+            Ty::Set(u) => {
+                let out: Vec<CV> = vals
+                    .iter()
+                    .filter_map(|v| v.elems().ok())
+                    .flatten()
+                    .filter(|x| !u.idx.contains_key(x))
+                    .collect();
+                widen_univ(u, out, path, "member", notes);
+            }
+            Ty::Bool | Ty::Sparse { .. } | Ty::Dyn => {}
         }
     }
 
@@ -2044,6 +2063,22 @@ fn tlc_side(far: i64, from: i64) -> i64 {
 }
 
 /// Each of `xs`, borrowed
+/// Takes the initial `out` values (or set members, as `what` says) outside the declared
+/// universe `u` into it, so an initial state outside an invariant's set is encoded and the
+/// violation TLC reports is checked. An inferred universe holds Init's values already
+fn widen_univ(u: &mut Rc<Univ>, out: Vec<CV>, path: &str, what: &str, notes: &mut Vec<String>) {
+    let Some(first) = out.first() else { return };
+    if u.tag.is_some() {
+        return;
+    }
+    notes.push(format!(
+        "{path}: an initial {what} {first} is outside the invariant's set; encoded with it so the violation is checked"
+    ));
+    let mut list = u.list.clone();
+    list.extend(out);
+    *u = Rc::new(Univ::new(list));
+}
+
 fn refs(xs: &[CV]) -> Vec<&CV> {
     xs.iter().collect()
 }

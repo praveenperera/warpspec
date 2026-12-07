@@ -87,7 +87,7 @@ fn a_violation_past_the_compiled_encoding_is_tlcs() {
     .output()
     .expect("run warpspec");
     let v = json(&out);
-    assert_eq!(out.status.code(), Some(75), "{v}");
+    assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
 
     // cold, the interpreter finds TLC's violation; promoted at once, the compiled check
@@ -124,7 +124,7 @@ fn an_overflow_past_every_widening_falls_back_to_tlcs_verdict() {
     // promoted at once, the compiled check widens --seq-words to 16, the most it gives, and
     // still overflows, so tier 0 checks it; with tier 0 off the overflow stands
     let s = spec("PastWidest");
-    for (tier0_on, code, how) in [(true, 12, "fallback"), (false, 75, "none")] {
+    for (tier0_on, code, how) in [(true, 12, "fallback"), (false, 1, "none")] {
         let mut cmd = tier0(&["check", &s, "--cpu", "--no-cache", "--json"]);
         cmd.env("WARPSPEC_TIER0_MAX_STATES", "1");
         if !tier0_on {
