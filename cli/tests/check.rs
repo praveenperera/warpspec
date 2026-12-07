@@ -13434,3 +13434,130 @@ fn check_simulate_seed_refuses_fixed_seed_random_element() {
         );
     }
 }
+
+/// The JSON report and exit code of checking `tla` (module `name`) with `cfg` on `backend`
+/// with one worker, written to `dir`
+fn check_text(dir: &Path, name: &str, tla: &str, cfg: &str, backend: &str) -> (Option<i32>, Value) {
+    let spec = dir.join(format!("{name}.tla"));
+    let conf = dir.join(format!("{name}.cfg"));
+    std::fs::write(&spec, tla).expect("write the spec");
+    std::fs::write(&conf, cfg).expect("write the config");
+    let out = run(&[
+        "check",
+        spec.to_str().expect("a UTF-8 path"),
+        conf.to_str().expect("a UTF-8 path"),
+        "--cpu",
+        "--cpu-backend",
+        backend,
+        "--threads",
+        "1",
+        "--json",
+    ]);
+    (out.status.code(), json(&out))
+}
+
+/// UndirectedGraphs' ConnectedComponents, whose definition ranges over the infinite
+/// `Seq(S)`, is computed as TLC's override computes it, on a graph a state holds and on a
+/// constant one. TLC 2026.12.01 with CommunityModules: `Split` and `Const` hold over all 64
+/// edge sets of 4 nodes (193 generated, depth 7, with CHECK_DEADLOCK FALSE), and `Apart`
+/// fails first on the star `{{1, 2}, {1, 3}, {1, 4}}` (exit 12)
+#[test]
+fn connected_components_matches_tlcs_override() {
+    let tla = "---- MODULE Cc ----
+EXTENDS Naturals, FiniteSets, UndirectedGraphs
+Nodes == 1..4
+Edges == {{a, b} : a \\in Nodes, b \\in Nodes} \\ {{n} : n \\in Nodes}
+Fixed == [node |-> Nodes, edge |-> {{1, 2}, {3}}]
+VARIABLES es, cc
+Init == es = {} /\\ cc = ConnectedComponents([node |-> Nodes, edge |-> {}])
+Next == \\E e \\in Edges \\ es :
+          /\\ es' = es \\cup {e}
+          /\\ cc' = ConnectedComponents([node |-> Nodes, edge |-> es'])
+Split == Cardinality(cc) >= 2 \\/ Cardinality(es) >= 3
+Apart == ~IsStronglyConnected([node |-> Nodes, edge |-> es])
+Const == ConnectedComponents(Fixed) = {{1, 2}, {3}, {4}}
+====
+";
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    for backend in ["jit", "rustc"] {
+        let (code, v) = check_text(
+            dir.path(),
+            "Cc",
+            tla,
+            "INIT Init\nNEXT Next\nINVARIANT Split Const\nCHECK_DEADLOCK FALSE\n",
+            backend,
+        );
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (64, 193, 7), "{backend}: {v}");
+
+        let (code, v) = check_text(
+            dir.path(),
+            "Cc",
+            tla,
+            "INIT Init\nNEXT Next\nINVARIANT Apart\n",
+            backend,
+        );
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Apart", "{backend}: {v}");
+        let trace: Vec<&str> = v["trace"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{backend}: no trace: {v}"))
+            .iter()
+            .map(|s| s["tla"]["es"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            trace,
+            [
+                "{}",
+                "{{1, 2}}",
+                "{{1, 2}, {1, 3}}",
+                "{{1, 2}, {1, 3}, {1, 4}}"
+            ],
+            "{backend}: {v}"
+        );
+    }
+}
+
+/// An IF between two sequences of records whose joined type needs more words than either
+/// arm's carrier, as KeyValueStore's MCKVsnap builds: each arm is recast to the joined type.
+/// TLC 2026.12.01: `Inv` fails at depth 13 on x = 0 after 13 generated and 13 distinct states
+#[test]
+fn an_if_between_sequences_joins_into_a_wider_carrier() {
+    let tla = "---- MODULE IfJoin ----
+EXTENDS Naturals, Sequences
+VARIABLES x, a, b
+Init == x = 0 /\\ a = <<>> /\\ b = <<>>
+Next == /\\ x' = (x + 1) % 4
+        /\\ a' = IF Len(a) < 12 THEN Append(a, [op |-> \"r\", v |-> x]) ELSE a
+        /\\ b' = IF Len(b) < 3 THEN Append(b, [op |-> IF x = 1 THEN \"w\" ELSE \"r\", v |-> x]) ELSE b
+Pick == IF x = 0 THEN a ELSE b
+Inv == Len(Pick) = 0 \\/ Pick[Len(Pick)].v # 3 \\/ Len(Pick) # 12
+====
+";
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    for backend in ["jit", "rustc"] {
+        let (code, v) = check_text(
+            dir.path(),
+            "IfJoin",
+            tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            backend,
+        );
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        let xs: Vec<&str> = v["trace"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{backend}: no trace: {v}"))
+            .iter()
+            .map(|s| s["tla"]["x"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(xs.len(), 13, "{backend}: {v}");
+        assert_eq!(xs.last(), Some(&"0"), "{backend}: {v}");
+        let s = &v["runner"]["stopped_bfs"];
+        assert_eq!(
+            (s["distinct"].as_u64(), s["generated"].as_u64()),
+            (Some(13), Some(13)),
+            "{backend}: {v}"
+        );
+    }
+}

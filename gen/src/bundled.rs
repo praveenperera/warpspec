@@ -121,13 +121,15 @@ enum Binding {
 
 /// Operators TLC overrides in Java that the evaluator implements itself as TLC does, by module:
 /// Graphs' AreConnectedIn (directed reachability; the definition ranges over the infinite
-/// Seq(G.node)), Bitwise's `^^`, `&` and `|` (the machine operations
+/// Seq(G.node)), UndirectedGraphs' ConnectedComponents (whose definition ranges over the
+/// infinite Seq(S)), Bitwise's `^^`, `&` and `|` (the machine operations
 /// of the helpers Xor, And and Or, where the definitions recurse on the bits), Bitwise's
 /// shiftR and Not (32-bit logical shift and complement, which differ from the definitions
 /// for a negative argument), SequencesExt's LongestCommonPrefix, and DyadicRationals'
 /// Reduce (a gcd, where the definition's GCD takes Max of an empty set for a zero numerator)
 const NATIVE: &[(&str, &str, Binding)] = &[
     ("Graphs", "AreConnectedIn", Binding::Operator),
+    ("UndirectedGraphs", "ConnectedComponents", Binding::Operator),
     ("Bitwise", "^^", Binding::Helper),
     ("Bitwise", "&", Binding::Helper),
     ("Bitwise", "|", Binding::Helper),

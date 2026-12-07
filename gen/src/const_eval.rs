@@ -3493,6 +3493,80 @@ pub fn refused_recursion(msg: &str) -> Option<String> {
         .then(|| name.to_string())
 }
 
+/// The endpoints of edge `e` as TLC's UndirectedGraphs override reads them: a set of two
+/// nodes, or of one for a self-loop; any other value adds no edge. A set TLC may not list
+/// whole is refused, as is an endpoint TLC would compare with nodes of another kind, which
+/// raises an error in TLC that the generator does not reproduce
+pub fn undirected_ends(e: &CV, nodes: &[CV]) -> R<Option<(CV, CV)>> {
+    let ends = match e {
+        CV::Set(xs) if xs.len() == 1 => (xs[0].clone(), xs[0].clone()),
+        CV::Set(xs) if xs.len() == 2 => (xs[0].clone(), xs[1].clone()),
+        CV::Sym(_) => {
+            return Err(format!(
+                "UndirectedGraphs!ConnectedComponents of an edge {e}, which TLC lists as it reads it"
+            ));
+        }
+        _ => return Ok(None),
+    };
+    let kind = std::mem::discriminant;
+    if [&ends.0, &ends.1]
+        .iter()
+        .any(|x| nodes.iter().any(|n| kind(n) != kind(x)))
+    {
+        return Err(format!(
+            "UndirectedGraphs!ConnectedComponents with an edge {e} TLC compares with nodes of another kind"
+        ));
+    }
+    Ok(Some(ends))
+}
+
+/// `UndirectedGraphs!ConnectedComponents(g)` on a constant graph, as TLC's Java override
+/// computes it, where the definition ranges over the infinite `Seq(S)`: the nodes joined by
+/// the edges whose endpoints are both nodes, as a set of sets. A graph TLC would stop on, as
+/// one that is no record or whose node or edge field is no set it can list, is refused
+pub fn connected_components(g: &CV) -> R<CV> {
+    let fields = g.graph().ok_or_else(|| {
+        format!("UndirectedGraphs!ConnectedComponents of {g}, which is no record")
+    })?;
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(k, _)| *k == CV::Str(name.into()))
+            .map(|(_, v)| v.elems())
+            .ok_or_else(|| {
+                format!("UndirectedGraphs!ConnectedComponents of {g}, which has no {name} field")
+            })?
+    };
+    let nodes = field("node")?;
+    let edges = field("edge")?;
+    let at = |x: &CV| nodes.iter().position(|n| n == x);
+    // each node's representative, joined along every edge between nodes
+    let mut rep: Vec<usize> = (0..nodes.len()).collect();
+    fn find(rep: &mut [usize], i: usize) -> usize {
+        let mut r = i;
+        while rep[r] != r {
+            r = rep[r];
+        }
+        rep[i] = r;
+        r
+    }
+    for e in &edges {
+        let Some((a, b)) = undirected_ends(e, &nodes)? else {
+            continue;
+        };
+        if let (Some(i), Some(j)) = (at(&a), at(&b)) {
+            let (ri, rj) = (find(&mut rep, i), find(&mut rep, j));
+            rep[rj] = ri;
+        }
+    }
+    let mut comps: BTreeMap<usize, Vec<CV>> = BTreeMap::new();
+    for (i, n) in nodes.iter().enumerate() {
+        let r = find(&mut rep, i);
+        comps.entry(r).or_default().push(n.clone());
+    }
+    Ok(CV::listed(comps.into_values().map(CV::listed).collect()))
+}
+
 /// `Permutations(s)`: every bijection on a constant finite set, listed for at most
 /// `LISTED_PERMUTATIONS` elements and held as `Permutations(s)` past that, so membership and
 /// `Cardinality` need no listing
