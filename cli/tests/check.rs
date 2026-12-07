@@ -7913,6 +7913,29 @@ fn interned_values_keep_a_model_on_the_cpu() {
     assert_eq!(b["location"]["line"], 15, "{v}");
 }
 
+/// Starts `cmd` with SIGINT, SIGQUIT, SIGHUP and SIGTERM at their defaults and with no core
+/// dump: a shell without job control, such as a background task's, starts commands with some
+/// of them ignored, which warpspec keeps, so a signal a test sends would never arrive, and
+/// SIGQUIT's default dumps core, which the test has no use for
+#[cfg(unix)]
+fn default_signals(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: signal and setrlimit are plain system calls, safe between fork and exec
+    unsafe {
+        cmd.pre_exec(|| {
+            for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTERM] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            libc::setrlimit(libc::RLIMIT_CORE, &none);
+            Ok(())
+        });
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_signal_to_warpspec_pauses_the_check() {
@@ -7932,6 +7955,7 @@ fn a_signal_to_warpspec_pauses_the_check() {
             "--checkpoint-interval",
             "0",
         ]);
+        default_signals(&mut cmd);
         let child = cmd
             .env_remove("TLAGPU_PAUSE_AT_DEPTH")
             .stdout(std::process::Stdio::piped())
@@ -9989,7 +10013,7 @@ impl Drop for KillOnPanic {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_checkpointing_spill_killed_by_a_signal_leaves_no_spill_directory() {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::os::unix::process::ExitStatusExt;
     use std::process::Stdio;
 
     // a checkpointing runner pauses on SIGINT and SIGTERM, but SIGHUP and SIGQUIT kill it,
@@ -10016,18 +10040,7 @@ fn a_checkpointing_spill_killed_by_a_signal_leaves_no_spill_directory() {
             "--checkpoint",
             ck.to_str().expect("utf-8"),
         ]);
-        // SIGQUIT's default also dumps core, which the test has no use for
-        // SAFETY: setrlimit is a plain system call, safe between fork and exec
-        unsafe {
-            cmd.pre_exec(|| {
-                let none = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                libc::setrlimit(libc::RLIMIT_CORE, &none);
-                Ok(())
-            });
-        }
+        default_signals(&mut cmd);
         let mut child = cmd
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).expect("create the log"))
@@ -10071,7 +10084,7 @@ fn a_checkpointing_spill_killed_by_a_signal_leaves_no_spill_directory() {
 #[cfg(unix)]
 #[test]
 fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::os::unix::process::ExitStatusExt;
     use std::process::Stdio;
 
     let log = target().join("inproc_spill_signal.log");
@@ -10092,20 +10105,7 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
             "0",
         ]);
         cmd.env_remove("WARPSPEC_ISOLATE_RUNNER");
-        // a shell without job control starts background commands with SIGINT ignored, which
-        // warpspec keeps, so it starts from the default; SIGQUIT's default also dumps core
-        // SAFETY: signal and setrlimit are plain system calls, safe between fork and exec
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::signal(libc::SIGINT, libc::SIG_DFL);
-                let none = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                libc::setrlimit(libc::RLIMIT_CORE, &none);
-                Ok(())
-            });
-        }
+        default_signals(&mut cmd);
         let mut child = cmd
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).expect("create the log"))
@@ -10147,7 +10147,7 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
 #[cfg(target_os = "linux")]
 #[test]
 fn killing_warpspec_kills_its_runner() {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::os::unix::process::ExitStatusExt;
     use std::process::Stdio;
 
     // SIGKILL runs no handler in warpspec: the runner's parent-death signal ends it. A check
@@ -10162,21 +10162,7 @@ fn killing_warpspec_kills_its_runner() {
             "2",
         ]);
         cmd.env("WARPSPEC_ISOLATE_RUNNER", "1");
-        // a shell without job control starts background commands with SIGINT ignored,
-        // which warpspec keeps, so warpspec starts from the default. SIGQUIT's default
-        // also dumps core, which the test has no use for
-        // SAFETY: signal and setrlimit are plain system calls, safe between fork and exec
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::signal(libc::SIGINT, libc::SIG_DFL);
-                let none = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                libc::setrlimit(libc::RLIMIT_CORE, &none);
-                Ok(())
-            });
-        }
+        default_signals(&mut cmd);
         let mut child = cmd
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).expect("create the log"))
