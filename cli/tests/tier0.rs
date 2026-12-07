@@ -49,6 +49,11 @@ const PASSING: &[(&str, (u64, u64, u64))] = &[
     ("Messages", (4, 13, 2)),
     // SYMMETRY over a union of Permutations sets, which TLC closes into a group
     ("SymUnion", (4, 7, 3)),
+    // the cfg's `Seq <- Short` and `Nat <- Small`, which bound the sequences
+    ("StandardReplace", (13, 22, 3)),
+    // membership in a filter of a function set, whose P divides by zero on members TLC never
+    // tests (TLC 2026.12.07)
+    ("LazyFilter", (2, 3, 2)),
 ];
 
 #[test]
@@ -304,6 +309,29 @@ fn a_cfg_the_interpreter_does_not_model_is_unsupported_not_a_cfg_error() {
         assert_eq!(out.status.code(), Some(tlc), "{cfg} cold: {v}");
         assert_eq!(outcome(&v), "declined", "{cfg} cold: {v}");
     }
+}
+
+/// A cfg replacing a standard operator that a library module's definition reads (`Nat`, which
+/// Bags' IsABag and SubBag read) is refused: TLC computes such operators in Java, past the
+/// replacement, where the interpreter may evaluate the definition. A cold check gives the
+/// compiled pipeline's answer, TLC's 3 distinct and 4 generated states (2026.12.07)
+#[test]
+fn a_replaced_standard_operator_a_library_module_reads_is_declined() {
+    let s = spec("StandardReplaceBags");
+    let out = tier0(&["check", &s, "--cpu-backend", "interp", "--json"])
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let msg = v["error"]["message"].as_str().expect("a message");
+    assert!(
+        msg.contains("the cfg replaces the standard operator Nat, which Bags!"),
+        "{msg}"
+    );
+    let v = json(&cold("StandardReplaceBags", &[]));
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(outcome(&v), "declined", "{v}");
+    assert_eq!(counts(&v), (3, 4, 3));
 }
 
 /// TLC 2026.11.28 computes a constant INVARIANT at startup and refuses the cfg where the value

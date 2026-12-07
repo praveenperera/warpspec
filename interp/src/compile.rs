@@ -232,6 +232,18 @@ impl<'a> Compiler<'a> {
         Ok(self.g.ops.get(n).copied())
     }
 
+    /// The refusal of a standard operator named through an instance, `S!Seq`, that the cfg
+    /// replaces: TLC replaces the one definition every module reads, which the qualified
+    /// name does not resolve to here
+    fn replaced_qualified(&self, name: &str) -> Option<Expr> {
+        let base = unqualified(name);
+        (base != name && self.g.replace.contains_key(base)).then(|| {
+            unsupported(format!(
+                "{name}, a standard operator the cfg replaces, named through an instance"
+            ))
+        })
+    }
+
     /// The refusal of a name qualified by an instance that was not expanded
     fn skipped_instance(&self, name: &str) -> Option<Expr> {
         let (inst, _) = name.split_once('!')?;
@@ -276,6 +288,9 @@ impl<'a> Compiler<'a> {
         if let Some(why) = self.skipped_instance(name) {
             return why;
         }
+        if let Some(why) = self.replaced_qualified(name) {
+            return why;
+        }
         if let Some((bi, 0)) = builtin(unqualified(name)) {
             return Expr::Builtin(bi, Vec::new());
         }
@@ -304,6 +319,9 @@ impl<'a> Compiler<'a> {
                     Ok(Some(id)) => return Expr::OpRef(id),
                     Ok(None) => {}
                     Err(refused) => return refused,
+                }
+                if let Some(why) = self.replaced_qualified(n) {
+                    return why;
                 }
                 if let Some((bi, k)) = builtin(unqualified(n)) {
                     // a built-in operator passed by name: a LAMBDA applying it
@@ -372,6 +390,9 @@ impl<'a> Compiler<'a> {
             return unsupported("a decimal number");
         }
         if let Some(why) = self.skipped_instance(name) {
+            return why;
+        }
+        if let Some(why) = self.replaced_qualified(name) {
             return why;
         }
         let base = unqualified(name);

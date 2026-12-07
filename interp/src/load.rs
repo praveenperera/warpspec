@@ -574,7 +574,32 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
         )));
     }
     let fresh = unkept_modules(&sources);
-    let mut loader = Loader::new(&cfg, &out, skipped, &locals, hidden, interner)?;
+    let standard = StandardScope {
+        // the standard operators SANY has in scope in some loaded module, which TLC's cfg
+        // may replace and does not find otherwise
+        ops: checked
+            .spec()
+            .into_iter()
+            .flat_map(|s| s.modules().collect::<Vec<_>>())
+            .flat_map(|m| {
+                m.definitions()
+                    .map(|d| d.name().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|n| is_standard_op(n))
+            .collect(),
+        library: checked
+            .sources()
+            .iter()
+            .map(|f| f.name.to_string())
+            .filter(|n| {
+                !STANDARD.contains(&n.as_str())
+                    && !PROOF.contains(&n.as_str())
+                    && bundled::source(n).is_some()
+            })
+            .collect(),
+    };
+    let mut loader = Loader::new(&cfg, &out, skipped, &locals, hidden, standard, interner)?;
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.finish(&cfg, opts, &fresh)
 }
@@ -929,7 +954,18 @@ struct Loader<'a> {
     /// Whether a standard module the interpreter skips is loaded, whose definitions a cfg
     /// name the spec does not define may be
     proof: bool,
+    standard: StandardScope,
     interner: Interner,
+}
+
+/// What a cfg replacement of a standard operator, `Seq <- LimitedSeq`, may reach
+struct StandardScope {
+    /// The standard operators some loaded module has in scope
+    ops: HashSet<String>,
+    /// The loaded library modules beyond the standard ones: TLC computes some of their
+    /// operators in Java, past a replacement of a standard operator their definitions read,
+    /// where the interpreter may evaluate the definition
+    library: HashSet<String>,
 }
 
 impl<'a> Loader<'a> {
@@ -939,6 +975,7 @@ impl<'a> Loader<'a> {
         skipped: HashSet<String>,
         locals: &HashSet<String>,
         hidden: HashSet<String>,
+        standard: StandardScope,
         interner: Interner,
     ) -> L<Self> {
         let mut l = Loader {
@@ -957,6 +994,7 @@ impl<'a> Loader<'a> {
             hidden,
             shared: HashMap::new(),
             proof: false,
+            standard,
             interner,
         };
         for (mi, m) in modules.iter().enumerate() {
@@ -1161,12 +1199,25 @@ impl<'a> Loader<'a> {
         // come as `v = v`), but not a replacement of one
         for n in self.replace.keys() {
             let declared = self.modules.iter().any(|m| m.constants.contains(n));
-            // TLC replaces a standard module's operator, `+` or `Len`, which the interpreter
-            // evaluates natively
+            // TLC points a standard operator, `Seq` or `Nat`, at the replacement everywhere
+            // the spec names it, as each use resolves through `replace` before the built-in
+            // one. An operator symbol may also be one the interpreter reads by its syntax,
+            // and one out of scope is TLC's own error, which tier 0 does not reproduce
             if !declared && !self.index.contains_key(n) && (is_symbol(n) || is_standard_op(n)) {
-                return Err(unsupported(format!(
-                    "the cfg replaces the standard operator {n}"
-                )));
+                if is_symbol(n) || !self.standard.ops.contains(n) {
+                    return Err(unsupported(format!(
+                        "the cfg replaces the standard operator {n}"
+                    )));
+                }
+                if let Some((m, d)) = self.defs.iter().zip(&self.origins).find_map(|(d, (m, _))| {
+                    (self.standard.library.contains(m) && mentions(&d.body, n)).then_some((m, d))
+                }) {
+                    return Err(unsupported(format!(
+                        "the cfg replaces the standard operator {n}, which {m}!{} reads, an operator TLC may compute in Java without the replacement",
+                        d.name
+                    )));
+                }
+                continue;
             }
             if !declared && !self.index.contains_key(n) {
                 return Err(config(format!(
@@ -2551,6 +2602,14 @@ fn literal(n: &str) -> Option<R<Value>> {
             Value::Bool(true),
         ])))),
         _ => None,
+    }
+}
+
+/// Whether `a` names `n` anywhere, applied or not
+fn mentions(a: &Ast, n: &str) -> bool {
+    match a {
+        Ast::Ident(x) | Ast::Apply(x, _) if x == n => true,
+        _ => lower::children(a).into_iter().any(|c| mentions(c, n)),
     }
 }
 
