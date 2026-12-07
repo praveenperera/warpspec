@@ -4,7 +4,7 @@
 //! invariant code, so a later successor violating an earlier invariant hid an earlier
 //! successor raising an error in a later one, with another exit code and trace
 
-use crate::support::{BACKENDS, check, modes, stopped_counts, write_spec};
+use crate::support::{BACKENDS, arg, check, modes, stopped_counts, tlc, write_spec};
 
 /// `Next == first \/ second`, where `x' = 1` raises an Assert in `Second` and `x' = 2`
 /// violates `First`, with `extra` definitions and `cfg` lines
@@ -227,6 +227,76 @@ fn a_successor_whose_view_was_seen_neither_fails_nor_stops_its_level() {
                         assert!(v["trace"].is_null(), "{what}");
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Two invariants failing in one run, `InvA` first in the cfg: TLC reports whichever the
+/// first failing state fails, here `InvB`, as a single worker searches, never the cfg's
+/// first. TLC 2026.12.01: `MultiInvSucc` stops on `x = 7` after 2 generated and 2 distinct
+/// states, and `MultiInvInit` on the initial state `x = 3`, both exit 12
+#[test]
+fn the_first_failing_state_names_the_invariant_not_the_cfg_order() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT InvA\nINVARIANT InvB\n";
+    // (name, spec, the trace's x values, TLC's stopped counts when it prints them)
+    let cases = [
+        (
+            "MultiInvSucc",
+            "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nA == x = 0 /\\ x' = 7\nB == x = 0 /\\ x' = 9\nNext == A \\/ B \\/ (x > 0 /\\ UNCHANGED x)\nInvA == x # 9\nInvB == x # 7",
+            &["0", "7"][..],
+            Some((2, 2, 2)),
+        ),
+        (
+            "MultiInvInit",
+            "EXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..2000\nNext == UNCHANGED x\nInvA == x # 1999\nInvB == x # 3",
+            &["3"][..],
+            None,
+        ),
+    ];
+    for (name, body, xs, counts) in cases {
+        let tla = format!("---- MODULE {name} ----\n{body}\n====\n");
+        let (p, c) = write_spec(dir.path(), name, &tla, cfg);
+        for b in BACKENDS {
+            let at = format!("{name} on {b}");
+            let (code, v) = check(&p, &c, b, &["--threads".to_string(), "1".to_string()]);
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "InvB", "{at}: {v}");
+            let trace: Vec<&str> = v["trace"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{at}: no trace: {v}"))
+                .iter()
+                .map(|s| s["tla"]["x"].as_str().unwrap_or_default())
+                .collect();
+            assert_eq!(trace, xs, "{at}: {v}");
+            if let Some(want) = counts {
+                assert_eq!(stopped_counts(&v), want, "{at}: {v}");
+            }
+
+            let (code, out) = tlc(dir.path(), b, &["-config", arg(&c), arg(&p)]);
+            assert_eq!(code, Some(12), "{at} under warpspec tlc: {out}");
+            let head = match counts {
+                Some(_) => "Error: Invariant InvB is violated.",
+                None => "Error: Invariant InvB is violated by the initial state:",
+            };
+            assert!(
+                out.lines().any(|l| l == head),
+                "{at} under warpspec tlc: {out}"
+            );
+            let last = format!("x = {}", xs[xs.len() - 1]);
+            assert!(
+                out.lines().any(|l| l == last),
+                "{at} under warpspec tlc: {out}"
+            );
+            if let Some((d, g, _)) = counts {
+                let line = format!(
+                    "{g} states generated, {d} distinct states found, 0 states left on queue."
+                );
+                assert!(
+                    out.lines().any(|l| l == line),
+                    "{at} under warpspec tlc: {out}"
+                );
             }
         }
     }
