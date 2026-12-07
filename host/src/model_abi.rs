@@ -2578,7 +2578,7 @@ mod tests {
         assert_eq!(named.json["trace"], want.json["trace"]);
         assert_eq!(named.text, want.text);
         // a version 9 table ends before `overflow_site`, so the action and its fault are named
-        // with no site
+        // with no site, and its codes cannot flag a standard module's error
         let vt = Bridge::<P>::vtable(true).cast_mut();
         unsafe {
             (*vt).abi_version = 9;
@@ -2586,7 +2586,7 @@ mod tests {
             install(vt, None, P::meta().code).unwrap();
         }
         let old = run(&args(None, true));
-        assert_eq!(old.json["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module"}));
+        assert_eq!(old.json["violation"], json!({"kind": "evaluation error", "name": "Div"}));
         assert_eq!(old.text, want.text);
         let unnamed = |edit: &dyn Fn(&mut ModelVTable)| {
             let vt = Bridge::<P>::vtable(true).cast_mut();
@@ -2783,6 +2783,21 @@ mod tests {
             assert_eq!(loaded_old.meta.live.solutions.len(), 1);
             assert_eq!(loaded_old.meta.live.tableau.is_some(), old >= 11);
         }
+
+        // version 14's table ends before `init_constraint_error`, so a stray string there is
+        // never read and Init stops on no CONSTRAINT error; version 15 reads it
+        let constraint_stop = |version: u32| {
+            let vt = Bridge::<P>::vtable(true).cast_mut();
+            unsafe {
+                (*vt).abi_version = version;
+                (*vt).init_constraint_error = str_ref("Error: the CONSTRAINT raised");
+            }
+            let loaded = unsafe { parse(vt, None, ModelCode::Library(0), Extras::default()) }.expect("a table");
+            loaded.meta.init_error
+        };
+        assert_eq!(constraint_stop(14), None);
+        assert_eq!(constraint_stop(15), Some(InitStop::Constraint("Error: the CONSTRAINT raised")));
+        refuse(&|v, _| v.init_constraint_error = StrRef { ptr: b"\xff".as_ptr(), len: 1 }, "init_constraint_error is not UTF-8");
     }
 
     unsafe extern "C" fn noop_export(_: *mut c_void, _: WriteBytes, _: *mut c_void) -> u32 {
@@ -3011,6 +3026,7 @@ mod tests {
                 live_solutions: std::ptr::null(),
                 decode_overflow_var: Some(decode_overflow),
                 overflow_next: with_next.then_some(overflow_next),
+                init_constraint_error: str_ref(""),
             };
             unsafe { install(&vt, None, ModelCode::Library(0)) }.unwrap();
             let diag = crate::explore::DiagArgs { coverage: true, ..Default::default() };

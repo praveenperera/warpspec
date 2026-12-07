@@ -1,6 +1,6 @@
 ---- MODULE EvalError ----
-\* Dividing by 2 - x fails at x = 2, an evaluation error TLC reports with exit
-\* status 75
+\* Dividing by 2 - x fails at x = 2, an evaluation error in the Integers module that
+\* TLC's command line reports with exit status 255
 EXTENDS Integers
 VARIABLE x
 Init == x = 0

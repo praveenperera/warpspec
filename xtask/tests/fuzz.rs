@@ -110,14 +110,16 @@ fn adapter_gives_tlc_verdicts() {
     );
     assert_eq!(liveness.exit_code(), 13);
 
-    // TLC fails evaluating Next (FuzzTLA's in-process run exits 75), and warpspec tells the
-    // failed action apart from a value outside its encoding, so FuzzTLA compares it
+    // TLC fails evaluating Next on Integers' division by zero, a standard module's error,
+    // which tools/tla2tools.jar's breadth-first search exits on with its generic 255, and
+    // warpspec tells the failed action apart from a value outside its encoding, so FuzzTLA
+    // compares it
     let eval = check("specs", "EvalError");
     assert!(
-        matches!(&eval, Outcome::EvalError { exit: 75, message } if message == "Error: Evaluating Next failed computing a successor."),
+        matches!(&eval, Outcome::EvalError { exit: 255, message } if message == "Error: Evaluating Next failed computing a successor."),
         "{eval:?}"
     );
-    assert_eq!(eval.exit_code(), 75);
+    assert_eq!(eval.exit_code(), 255);
 
     // TLC exits 76: an invariant whose evaluation fails is TLC's failure
     let inv = check("specs", "InvError");

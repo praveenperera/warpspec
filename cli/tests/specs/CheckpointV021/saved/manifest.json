@@ -5,7 +5,7 @@
   "data": "ckpt-0",
   "mode": "plain",
   "identity": {
-    "source_hash": "56f2326ac0301756",
+    "source_hash": "515e1e0335bdb578",
     "state_words": 17,
     "invariants": [],
     "check_deadlock": false,
@@ -13,6 +13,7 @@
     "little_endian": true
   },
   "totals": {
+    "init": 1,
     "generated_all": 28,
     "generated_in_model": 28,
     "distinct": 17,
@@ -33,6 +34,6 @@
     "sum": "a0133ea0735ebe47",
     "states": 7
   },
-  "milliseconds": 156,
-  "checksum": "82657ebbaa88b266"
+  "milliseconds": 1,
+  "checksum": "ba672eb46b35f743"
 }

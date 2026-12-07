@@ -11430,13 +11430,13 @@ fn a_generator_of_another_contract_is_refused() {
             "echo '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2".to_string(),
             "names no generator contract".to_string(),
         ),
-        // a generator of the contract before the startup exits and cfg predicates this
-        // warpspec reads would report success on a cfg name written in a body, where TLC
-        // finds the invariant violated
+        // a generator of the contract before this one, which records it with --meta-out as
+        // this one does, is refused whether its run looks complete or failed: its model may
+        // answer differently from TLC where this contract changed
         (
             "earlier",
             format!(
-                "echo 'contract: {}' >&2\necho '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2",
+                "out=\"$3\"\nwhile [ \"$1\" != --meta-out ]; do shift; done\necho '{{\"contract\":{}}}' > \"$2\"\necho '// a model' > \"$out\"\necho \"$out: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2",
                 warpspec_trace::GENERATOR_CONTRACT - 1
             ),
             format!(
@@ -11447,13 +11447,23 @@ fn a_generator_of_another_contract_is_refused() {
         (
             "previous",
             format!(
-                "echo 'contract: {}' >&2\necho '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2",
+                "while [ \"$1\" != --meta-out ]; do shift; done\necho '{{\"contract\":{}}}' > \"$2\"\nexit 1",
                 warpspec_trace::GENERATOR_CONTRACT - 1
             ),
             format!(
                 "writes generator contract {}",
                 warpspec_trace::GENERATOR_CONTRACT - 1
             ),
+        ),
+        // one that names the previous contract only on stderr, as generators before
+        // --meta-out did, names none this warpspec reads
+        (
+            "stderr-earlier",
+            format!(
+                "echo 'contract: {}' >&2\necho '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2",
+                warpspec_trace::GENERATOR_CONTRACT - 1
+            ),
+            "names no generator contract".to_string(),
         ),
         (
             "later",
@@ -11654,9 +11664,9 @@ fn checkpoints_resume_under_every_cpu_backend() {
     }
 }
 
-/// A checkpoint the previous generator saved (origin/master at 4e77151c, before the `fault`
-/// code's flags of ABI version 12) resumes under this one, whose model differs from it only in
-/// those flags, to the uninterrupted run's counts on every CPU backend
+/// A checkpoint the previous generator saved (origin/master at 3b56af78, generator contract 7,
+/// before the standard-module flag of the `fault` code) resumes under this one, whose model
+/// differs from it only in that flag, to the uninterrupted run's counts on every CPU backend
 #[test]
 fn a_checkpoint_from_before_the_fault_flags_resumes() {
     let dir = fresh_dir("checkpoint-v021");
@@ -12245,7 +12255,13 @@ mod runtime_builtins {
         for (spec, why) in [
             (
                 "RuntimeInitInvRegister",
-                "an invariant the generator cannot evaluate on an initial state",
+                "an invariant reads a register that Init or the checks of its states write, and Init has several states",
+            ),
+            // TLC fails Inv on x = 0 (exit 12) before Init's next state writes register 1;
+            // the run checks the invariants after all of Init's writes, so it refuses
+            (
+                "RuntimeInitExists",
+                "an invariant reads a register that Init or the checks of its states write, and Init has several states",
             ),
             ("RuntimeInitConRegister", "Init reads a register"),
             ("RuntimeInitPruned", "Init reads a register"),
@@ -12269,29 +12285,12 @@ mod runtime_builtins {
             assert_eq!(out.status.code(), Some(1), "{spec}: {v}");
             let msg = v["error"]["message"].as_str().expect("message");
             assert!(msg.contains(why), "{spec}: {v}");
-            if spec == "RuntimeInitInvRegister" {
+            if spec.starts_with("RuntimeInit") && why.starts_with("an invariant") {
                 assert!(
                     v["error"]["hint"].is_null(),
                     "invariant-only model should not get a --skip-liveness hint: {v}"
                 );
             }
-        }
-
-        // RuntimeInitExists settles Inv on x = 0 before Init's next state writes register 1,
-        // matching TLC's exit 12 on x = 0 on both CPU backends
-        for backend in BACKENDS {
-            let out = run(&[
-                "check",
-                "cli/tests/specs/RuntimeInitExists.tla",
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--json",
-            ]);
-            let v = json(&out);
-            assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
-            assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
-            assert_eq!(steps(&v), [("Initial predicate", 0)], "{backend}: {v}");
         }
     }
 
@@ -13401,7 +13400,8 @@ fn any_before_a_match_stops_the_assume_as_tlc_does() {
         (
             r#"{Any, "a"}"#,
             10,
-            r#"Attempted to compare ANY with the value "a""#,
+            // the value on its own line, as TLC prints it
+            "Attempted to compare ANY with the value\n\"a\"",
         ),
         (r#"{"a", Any}"#, 0, "No error has been found"),
     ] {
