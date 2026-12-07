@@ -17570,11 +17570,37 @@ impl<'a> Gen<'a> {
         Ok(None)
     }
 
+    /// The graph `g` as `op`, one of TLC's graph overrides, reads it with `toRcd`: a function
+    /// whose keys are all strings is the record of them, and one that may have a key that is
+    /// no string, which TLC stops on, is refused, where selecting its node and edge fields
+    /// alone would answer. A constant function whose keys are all strings is a `CV::Rec`, so a
+    /// constant `CV::Fun` holds such a key
+    fn graph_record(op: &str, g: &V) -> R<V> {
+        let refused =
+            || format!("{op} of a graph that may be a function with a key that is no string");
+        match g {
+            V::Fun(kv) => kv
+                .iter()
+                .map(|(k, v)| match k {
+                    CV::Str(f) => Ok((f.clone(), v.clone())),
+                    _ => Err(refused()),
+                })
+                .collect::<R<_>>()
+                .map(V::Rec),
+            V::E(u, _) if u.list.iter().any(|c| matches!(c, CV::Fun(_))) => Err(refused()),
+            V::Map { keys, .. } if keys.list.iter().any(|k| !matches!(k, CV::Str(_))) => {
+                Err(refused())
+            }
+            _ => Ok(g.clone()),
+        }
+    }
+
     /// AreConnectedIn(m, n, G): a path of G's edges from m to n through nodes of G, as TLC's
     /// Graphs override computes it; edges that are no pair of nodes add no arc
     fn are_connected(&self, cx: &mut Cx, m: &V, n: &V, g: &V) -> R<V> {
         /// The most nodes the reachability below is unrolled over
         const MAX_NODES: usize = 64;
+        let g = &Self::graph_record("AreConnectedIn", g)?;
         let node = self.field(cx, g, "node")?;
         let edge = self.field(cx, g, "edge")?;
         let nodes = self.domain_of(cx, &node)?;
@@ -17636,6 +17662,7 @@ impl<'a> Gen<'a> {
         if let Some(c) = self.const_cv(g) {
             return crate::const_eval::connected_components(&c).map(V::C);
         }
+        let g = &Self::graph_record("UndirectedGraphs!ConnectedComponents", g)?;
         let node = self.field(cx, g, "node")?;
         let nodes = crate::const_eval::UndirectedNodes::new(
             self.const_cv(&node)

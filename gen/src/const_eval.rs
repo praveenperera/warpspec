@@ -3502,7 +3502,9 @@ enum ScalarKind {
     Int,
     Bool,
     Str,
-    Model,
+    /// Model values of one type (`model_type`), None for untyped ones. TLC stops comparing
+    /// model values of two types, and an untyped one beside a typed one is refused with them
+    Model(Option<char>),
 }
 
 impl ScalarKind {
@@ -3512,7 +3514,7 @@ impl ScalarKind {
             CV::Int(_) => ScalarKind::Int,
             CV::Bool(_) => ScalarKind::Bool,
             CV::Str(_) => ScalarKind::Str,
-            CV::Model(_) => ScalarKind::Model,
+            CV::Model(m) => ScalarKind::Model(crate::cv::model_type(m)),
             _ => return None,
         })
     }
@@ -3619,15 +3621,19 @@ impl UndirectedNodes {
 /// computes it, where the definition ranges over the infinite `Seq(S)`: the nodes joined by
 /// the edges whose endpoints are both nodes, as a set of sets. A graph TLC would stop on, as
 /// one that is no record or whose node or edge field is no set it can list, is refused, as is
-/// one whose nodes and endpoints are not all scalars of one kind (`UndirectedNodes`)
+/// one whose nodes and endpoints are not all scalars of one kind (`UndirectedNodes`). TLC reads
+/// the graph with `toRcd`, which stops on a function with any key that is no string, and a
+/// function whose keys are all strings is a `CV::Rec`, so any other value is refused
 pub fn connected_components(g: &CV) -> R<CV> {
-    let fields = g.graph().ok_or_else(|| {
-        format!("UndirectedGraphs!ConnectedComponents of {g}, which is no record")
-    })?;
+    let CV::Rec(fields) = g else {
+        return Err(format!(
+            "UndirectedGraphs!ConnectedComponents of {g}, which is no record"
+        ));
+    };
     let field = |name: &str| {
         fields
             .iter()
-            .find(|(k, _)| *k == CV::Str(name.into()))
+            .find(|(k, _)| k == name)
             .map(|(_, v)| v.elems())
             .ok_or_else(|| {
                 format!("UndirectedGraphs!ConnectedComponents of {g}, which has no {name} field")
@@ -4500,6 +4506,26 @@ mod tests {
         refused(graph(ints(&[1, 2]), vec![set(&[1, 2]), CV::Int(3)]));
         // a compound node with no edges at all
         refused(graph(vec![rec(CV::Int(1))], vec![]));
+        // model values of one type join; of two types, or typed beside untyped, are refused
+        let m = |x: &str| CV::Model(x.into());
+        assert_eq!(
+            connected_components(&graph(
+                vec![m("A_a"), m("A_b")],
+                vec![CV::set(vec![m("A_a"), m("A_b")])]
+            ))
+            .unwrap(),
+            CV::set(vec![CV::set(vec![m("A_a"), m("A_b")])])
+        );
+        refused(graph(vec![m("A_a"), m("B_a")], vec![]));
+        refused(graph(vec![m("A_a")], vec![CV::set(vec![m("B_a")])]));
+        refused(graph(vec![m("A_a")], vec![m("B_a")]));
+        refused(graph(vec![m("m1"), m("A_a")], vec![]));
+        // a graph function with a key that is no string, which TLC's `toRcd` stops on
+        refused(CV::fun(vec![
+            (s("node"), set(&[1, 2])),
+            (s("edge"), CV::set(vec![])),
+            (m("m1"), CV::set(vec![])),
+        ]));
     }
 
     #[test]

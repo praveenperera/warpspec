@@ -5,8 +5,11 @@
 //! of these stops TLC, and warpspec gives its components. A record, function, tuple or set as a
 //! node or endpoint, or scalars of two kinds, are refused (exit 1): whether TLC stops on them
 //! depends on its intern order, the direction of each comparison and how it normalizes nested
-//! values, which warpspec once modelled and answered wrongly both ways. Every verdict was
-//! checked against TLC 2026.11.28 with CommunityModules
+//! values, which warpspec once modelled and answered wrongly both ways. Model values of two
+//! types (`A_a` beside `B_a`), or a typed one beside an untyped one, are scalars of two kinds.
+//! TLC reads the graph with `toRcd`, which stops on a function with a key that is no string,
+//! so such a graph is refused too. Every verdict was checked against TLC 2026.11.28 with
+//! CommunityModules
 
 use crate::support::{BACKENDS, Verdict, assert_verdict, assert_verdicts, check_modes};
 
@@ -204,4 +207,84 @@ fn compound_or_mixed_edges_states_hold_are_refused() {
     ] {
         assert_refused(inv, &dynamic("", next, inv), DYNAMIC_CFG);
     }
+}
+
+/// The module `M` checking `Inv == inv` while `x` flips between 0 and 1, with the model values
+/// `A_a` and `A_b` of type `A`, `B_a` of type `B` and the untyped `m1`
+fn typed(inv: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Naturals, UndirectedGraphs\nCONSTANTS A_a, A_b, B_a, m1\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nInv == {inv}\n====\n"
+    )
+}
+
+const TYPED_CFG: &str =
+    "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANTS A_a = A_a A_b = A_b B_a = B_a m1 = m1\n";
+
+/// Model values of two types among the nodes, the endpoints, the edges themselves or the
+/// edges a state may hold are refused, where TLC stops comparing them (exit 75, or 76 on the
+/// state holding the edge) or, for a scalar edge or an untyped value beside a typed one,
+/// answers; model values of one type give TLC's components (exit 0, 2 distinct, 3 generated)
+#[test]
+fn model_values_of_two_types_are_refused() {
+    for inv in [
+        "ConnectedComponents([node |-> {A_a, B_a}, edge |-> {}]) # {}",
+        "ConnectedComponents([node |-> {A_a}, edge |-> {{B_a}}]) # {}",
+        "ConnectedComponents([node |-> {A_a}, edge |-> {B_a}]) # {}",
+        "ConnectedComponents([node |-> {A_a, A_b}, edge |-> IF x = 0 THEN {} ELSE {{B_a}}]) # {}",
+        "ConnectedComponents([node |-> {m1, A_a}, edge |-> {}]) # {}",
+    ] {
+        assert_refused(inv, &typed(inv), TYPED_CFG);
+    }
+    for inv in [
+        "ConnectedComponents([node |-> {A_a, A_b}, edge |-> {{A_a, A_b}, {A_b}}]) = {{A_a, A_b}}",
+        "ConnectedComponents([node |-> {A_a, A_b}, edge |-> IF x = 0 THEN {} ELSE {{A_a, A_b}}]) # {}",
+    ] {
+        assert_verdict(inv, &typed(inv), TYPED_CFG, &[], Verdict::Ok(2, 3));
+    }
+}
+
+/// TLC reads the graph with `toRcd`, which stops on a function with a key that is no string
+/// (exit 75), so a graph function with a model value among its keys is refused, whether its
+/// edges are constant or depend on the state; extra string keys are a record TLC reads
+/// (exit 0, 2 distinct, 3 generated)
+#[test]
+fn graph_functions_with_keys_that_are_no_strings_are_refused() {
+    for inv in [
+        "ConnectedComponents([k \\in {\"node\", \"edge\", m1} |-> IF k = \"node\" THEN {1, 2} ELSE {}]) # {}",
+        "ConnectedComponents([k \\in {\"node\", \"edge\", m1} |-> IF k = \"node\" THEN {1, 2} ELSE IF x = 0 THEN {} ELSE {{1, 2}}]) # {}",
+    ] {
+        assert_refused(inv, &typed(inv), TYPED_CFG);
+    }
+    for inv in [
+        "ConnectedComponents([k \\in {\"node\", \"edge\", \"extra\"} |-> IF k = \"node\" THEN {1, 2} ELSE {}]) = {{1}, {2}}",
+        "ConnectedComponents([k \\in {\"node\", \"edge\", \"extra\"} |-> IF k = \"node\" THEN {1, 2} ELSE IF x = 0 THEN {} ELSE {{1, 2}}]) # {}",
+    ] {
+        assert_verdict(inv, &typed(inv), TYPED_CFG, &[], Verdict::Ok(2, 3));
+    }
+}
+
+/// Graphs' `AreConnectedIn` reads its graph with the same `toRcd` (exit 75 on a model value
+/// among the keys), so such a graph function stops or is refused, never answering, while a
+/// graph function a state picks the edges of, with an extra string key, answers as TLC does
+/// (exit 0, 2 distinct, 3 generated)
+#[test]
+fn are_connected_in_reads_graph_functions_as_tlc_does() {
+    let module = |inv: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Naturals, Graphs\nCONSTANTS m1\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nInv == {inv}\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANTS m1 = m1\n";
+    for inv in [
+        "AreConnectedIn(1, 2, [k \\in {\"node\", \"edge\", m1} |-> IF k = \"node\" THEN {1, 2} ELSE {}]) \\/ TRUE",
+        "AreConnectedIn(1, 2, [k \\in {\"node\", \"edge\", m1} |-> IF k = \"node\" THEN {1, 2} ELSE IF x = 0 THEN {} ELSE {<<1, 2>>}]) \\/ TRUE",
+    ] {
+        for b in BACKENDS {
+            for (at, (code, v)) in check_modes(&module(inv), cfg, &[], b) {
+                assert!(matches!(code, Some(1 | 75)), "{inv} on {at}: {v}");
+            }
+        }
+    }
+    let inv = "AreConnectedIn(1, 2, [k \\in {\"node\", \"edge\", \"extra\"} |-> IF k = \"node\" THEN {1, 2} ELSE IF x = 0 THEN {} ELSE {<<1, 2>>}]) = (x = 1)";
+    assert_verdict(inv, &module(inv), cfg, &[], Verdict::Ok(2, 3));
 }
