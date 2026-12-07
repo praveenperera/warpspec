@@ -14685,57 +14685,59 @@ impl<'a> Gen<'a> {
     /// (`HeldFields::Function`). Any other form, such as a LET name or an
     /// operator's parameter, whose value TLC may have normalized meanwhile, is not known
     pub(crate) fn how_held(&self, env: &Env<'a>, e: &'a Ast) -> HeldFields {
-        self.held_in(env, e, &[], 0)
+        self.held_in(HeldScope::Env(env), e, 0)
     }
 
-    fn held_in(
-        &self,
-        env: &Env<'a>,
-        e: &'a Ast,
-        params: &[HeldParam<'a>],
-        depth: usize,
-    ) -> HeldFields {
+    fn held_in(&self, scope: HeldScope<'_, 'a>, e: &'a Ast, depth: usize) -> HeldFields {
         // a definition that names itself is not a constructor TLC evaluates
         if depth > 64 {
             return HeldFields::Unknown;
         }
-        let param = |n: &str| params.iter().find(|p| p.name == n);
-        let bound = |n: &str| lookup_frame(env, n).is_some() || param(n).is_some();
         match e {
             Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) => HeldFields::Normalized,
             Ast::Record(fs) => HeldFields::Record(
                 fs.iter()
-                    .map(|(n, x)| (n.clone(), self.held_in(env, x, params, depth + 1)))
+                    .map(|(n, x)| (n.clone(), self.held_in(scope, x, depth + 1)))
                     .collect(),
             ),
             Ast::Tuple(xs) => HeldFields::Tuple(
                 xs.iter()
-                    .map(|x| self.held_in(env, x, params, depth + 1))
+                    .map(|x| self.held_in(scope, x, depth + 1))
                     .collect(),
             ),
-            Ast::Ident(n) if !bound(n) => self.held_name(n),
-            Ast::Ident(n) if param(n).is_some_and(|p| p.function) => HeldFields::Function,
+            Ast::Ident(n) => match scope.name(n) {
+                HeldName::Global => self.held_name(n),
+                // a parameter is what TLC passed it, which only a function stays known as
+                HeldName::Param { function: true } => HeldFields::Function,
+                HeldName::Param { function: false } => HeldFields::Unknown,
+                HeldName::Local(_) if self.built_as_function(scope, e, depth) => {
+                    HeldFields::Function
+                }
+                HeldName::Local(_) => HeldFields::Unknown,
+            },
             // the operator's body, its parameters read from values TLC holds lazily, which
             // may be normalized meanwhile but stay functions if built as one
-            Ast::Apply(n, args) if !bound(n) => match self.defs.get(n.as_str()) {
-                Some(d) if !d.params.is_empty() && d.params.len() == args.len() => {
-                    let inner: Vec<HeldParam<'a>> = d
-                        .params
-                        .iter()
-                        .zip(args)
-                        .map(|(name, a)| HeldParam {
-                            name,
-                            function: matches!(
-                                self.held_in(env, a, params, depth + 1),
-                                HeldFields::Function
-                            ),
-                        })
-                        .collect();
-                    self.held_in(&None, &d.body, &inner, depth + 1)
+            Ast::Apply(n, args) if matches!(scope.name(n), HeldName::Global) => {
+                match self.defs.get(n.as_str()) {
+                    Some(d) if !d.params.is_empty() && d.params.len() == args.len() => {
+                        let inner: Vec<HeldParam<'a>> = d
+                            .params
+                            .iter()
+                            .zip(args)
+                            .map(|(name, a)| HeldParam {
+                                name,
+                                function: matches!(
+                                    self.held_in(scope, a, depth + 1),
+                                    HeldFields::Function
+                                ),
+                            })
+                            .collect();
+                        self.held_in(HeldScope::Body(&inner), &d.body, depth + 1)
+                    }
+                    _ => HeldFields::Unknown,
                 }
-                _ => HeldFields::Unknown,
-            },
-            _ if self.built_as_function(env, e, depth) => HeldFields::Function,
+            }
+            _ if self.built_as_function(scope, e, depth) => HeldFields::Function,
             _ => HeldFields::Unknown,
         }
     }
@@ -14765,20 +14767,35 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Whether TLC holds the value of `e` as a function (`FcnRcdValue`) rather than as the
-    /// tuple or record it may equal: a function constructor, `:>` or `@@`, or an EXCEPT of
-    /// one, also through operators of no arguments. Any other form answers false
-    fn built_as_function(&self, env: &Env<'a>, e: &'a Ast, depth: usize) -> bool {
+    /// Whether TLC holds the value of `e`, read in `scope`, as a function (`FcnRcdValue`)
+    /// rather than as the tuple or record it may equal: a function constructor, `:>` or
+    /// `@@`, an EXCEPT of one, an IF whose value is one either way or by a literal
+    /// condition, also through operators of no arguments and parameters TLC passed one.
+    /// Any other form answers false
+    fn built_as_function(&self, scope: HeldScope<'_, 'a>, e: &'a Ast, depth: usize) -> bool {
         // a definition that names itself is not a constructor TLC evaluates
         if depth > 64 {
             return false;
         }
+        let built = |x: &'a Ast| self.built_as_function(scope, x, depth + 1);
         match e {
             Ast::FuncCons(..) | Ast::Bin(":>" | "@@", ..) => true,
-            Ast::Except(base, _) => self.built_as_function(env, base, depth + 1),
-            Ast::Ident(n) => self
-                .nullary_body(env, n)
-                .is_some_and(|(body, scope)| self.built_as_function(&scope, body, depth + 1)),
+            Ast::Except(base, _) => built(base),
+            Ast::If(c, t, f) => match c.as_ref() {
+                Ast::Bool(true) => built(t),
+                Ast::Bool(false) => built(f),
+                _ => built(t) && built(f),
+            },
+            // a bound name never reads a module-level definition it shadows
+            Ast::Ident(n) => match scope.name(n) {
+                HeldName::Param { function } => function,
+                HeldName::Local(f) => Self::frame_body(f).is_some_and(|(body, env)| {
+                    self.built_as_function(HeldScope::Env(&env), body, depth + 1)
+                }),
+                HeldName::Global => self.global_body(n).is_some_and(|body| {
+                    self.built_as_function(HeldScope::Env(&None), body, depth + 1)
+                }),
+            },
             _ => false,
         }
     }
@@ -14802,19 +14819,31 @@ impl<'a> Gen<'a> {
     /// The body and scope of the operator of no arguments `n` names, a LET definition, a
     /// module's or one a cfg substitution gives; None for any other name
     fn nullary_body(&self, env: &Env<'a>, n: &str) -> Option<(&'a Ast, Env<'a>)> {
-        if let Some(f) = lookup_frame(env, n) {
-            return match &f.b {
-                Bind::Lazy(a, e) => Some((*a, e.clone())),
-                Bind::Op([], _, body, e) => Some((*body, e.clone())),
-                _ => None,
-            };
+        match lookup_frame(env, n) {
+            Some(f) => Self::frame_body(f),
+            None => self.global_body(n).map(|body| (body, None)),
         }
+    }
+
+    /// The body and scope of the operator of no arguments frame `f` binds, a LET
+    /// definition; None for any other binding
+    fn frame_body(f: &Frame<'a>) -> Option<(&'a Ast, Env<'a>)> {
+        match &f.b {
+            Bind::Lazy(a, e) => Some((*a, e.clone())),
+            Bind::Op([], _, body, e) => Some((*body, e.clone())),
+            _ => None,
+        }
+    }
+
+    /// The body of the module's operator of no arguments `n` names, or one a cfg
+    /// substitution gives; None for any other name
+    fn global_body(&self, n: &str) -> Option<&'a Ast> {
         let n = self.resolve_subst(n)?;
         if self.vars.iter().any(|v| v == n) || self.consts.contains_key(n) {
             return None;
         }
         let d = self.defs.get(n).copied()?;
-        d.params.is_empty().then_some((&d.body, None))
+        d.params.is_empty().then_some(&d.body)
     }
 
     /// For a function LET defines, recursive or not: its bound variable, body, scope, and
@@ -15464,7 +15493,7 @@ impl<'a> Gen<'a> {
                 // tuple or record, though they are equal values
                 let fcns: Vec<bool> = params
                     .iter()
-                    .map(|p| self.built_as_function(env, p, 0))
+                    .map(|p| self.built_as_function(HeldScope::Env(env), p, 0))
                     .collect();
                 // and how it holds the records in each, which a writer lists as held: TLC
                 // passes the Java the values of the call's arguments, which the operator's
@@ -23877,4 +23906,37 @@ pub fn instance_scopes(
 struct HeldParam<'a> {
     name: &'a str,
     function: bool,
+}
+
+/// Where `Gen::held_in` reads an expression: where it is evaluated, or in the body of a
+/// module-level operator, which sees only its parameters and the module's names
+#[derive(Clone, Copy)]
+enum HeldScope<'s, 'a> {
+    Env(&'s Env<'a>),
+    Body(&'s [HeldParam<'a>]),
+}
+
+/// What a name means in a `HeldScope`
+enum HeldName<'s, 'a> {
+    /// A parameter of the operator whose body is read, and whether TLC passes it a function
+    Param { function: bool },
+    /// A LET definition or other binding in scope
+    Local(&'s Frame<'a>),
+    /// A module-level name, or one the cfg gives
+    Global,
+}
+
+impl<'s, 'a> HeldScope<'s, 'a> {
+    /// What `n` means here: a parameter or local binding shadows the module's name
+    fn name(self, n: &str) -> HeldName<'s, 'a> {
+        match self {
+            HeldScope::Env(env) => lookup_frame(env, n).map_or(HeldName::Global, HeldName::Local),
+            HeldScope::Body(ps) => ps
+                .iter()
+                .find(|p| p.name == n)
+                .map_or(HeldName::Global, |p| HeldName::Param {
+                    function: p.function,
+                }),
+        }
+    }
 }

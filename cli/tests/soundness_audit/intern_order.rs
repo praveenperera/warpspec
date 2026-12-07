@@ -672,3 +672,91 @@ fn svg_records_held_either_way_stop_the_check() {
         });
     }
 }
+
+/// An operator's parameter, and a LET name, shadow a module-level function of the same name
+/// defined later, so a record passed in, out of TLC's order, is held either way, not as the
+/// function the later `a` builds: reading `a` there as that function took the attributes as
+/// normalized and passed what TLC finds violated. TLC 2026.11.28 prints each as built
+/// (`<g alpha='1' zeta='2'></g>`), so `Inv` is violated (exit 12), except where a literal
+/// IF passes the function itself, which `toRcd` normalizes: there `Inv` holds
+#[test]
+fn bound_names_shadow_later_module_functions() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let attrs = "[alpha |-> \"1\", zeta |-> \"2\"]";
+    let combined = "(\"alpha\" :> \"1\") @@ (\"zeta\" :> \"2\")";
+    let spec = |name: &str, before: &str, init: &str| {
+        format!(
+            "---- MODULE {name} ----
+EXTENDS TLC, SVG, Naturals
+Seed == [zeta |-> 0, alpha |-> 0]
+{before}
+a == {combined}
+VARIABLE x
+Init == x = {init}
+Next == UNCHANGED x
+Inv == x = \"<g zeta='2' alpha='1'></g>\"
+====
+"
+        )
+    };
+    let build = format!("Build(a) == {}", svg_elem("g", "a", "<<>>"));
+    let refused = [
+        (
+            "LaterGlobalShadowFalsePass",
+            build.clone(),
+            format!("SVGElemToString(Build({attrs}))"),
+        ),
+        (
+            "SvgIfFalseShadow",
+            build.clone(),
+            format!("SVGElemToString(Build(IF FALSE THEN {combined} ELSE {attrs}))"),
+        ),
+        (
+            "SvgWrapShadow",
+            format!("{build}\nWrap(a) == Build(a)"),
+            format!("SVGElemToString(Wrap({attrs}))"),
+        ),
+        (
+            "SvgExceptShadow",
+            format!(
+                "Build(a) == {}",
+                svg_elem("g", "[a EXCEPT !.alpha = \"1\"]", "<<>>")
+            ),
+            format!("SVGElemToString(Build({attrs}))"),
+        ),
+        (
+            "SvgLetShadow",
+            format!(
+                "Draw == LET a == {attrs} IN SVGElemToString({})",
+                svg_elem("g", "a", "<<>>")
+            ),
+            "Draw".to_string(),
+        ),
+    ];
+    for (name, before, init) in &refused {
+        let tla = spec(name, before, init);
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            assert_eq!(code, Some(1), "{name} {at}: {v}");
+            assert_eq!(v["result"], "stopped", "{name} {at}: {v}");
+            assert_eq!(v["error"]["kind"], "generation", "{name} {at}: {v}");
+            let msg = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                msg.contains("SVGElemToString")
+                    && msg.contains("[\"alpha\", \"zeta\"]")
+                    && msg.contains("cannot tell which TLC prints"),
+                "{name} {at}: {v}"
+            );
+        });
+    }
+    let name = "SvgIfTrueShadow";
+    let tla = spec(
+        name,
+        &build,
+        &format!("SVGElemToString(Build(IF TRUE THEN {combined} ELSE {attrs}))"),
+    );
+    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(0), "{name} {at}: {v}");
+        assert_eq!(counts(v), (1, 2, 1), "{name} {at}: {v}");
+    });
+}
