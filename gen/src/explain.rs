@@ -63,6 +63,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         tables,
         java_methods,
         skipped_defs,
+        name_order: _name_order,
         ..
     } = front(args)?;
     let builtins = std::rc::Rc::new(const_eval::Builtins::new(

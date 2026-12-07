@@ -267,7 +267,7 @@ impl<'a> Scopes<'a> {
             let valued = cfg.constants.iter().any(|(c, _)| c == y);
             if !rhs.standard && !valued && rhs.arity != lhs.arity {
                 return Err(format!(
-                    "the cfg substitutes {y} for {x}, which take different numbers of arguments, and TLC refuses that (\"substitutes for {x} with {y} of different number of arguments\")"
+                    "The configuration file substitutes for {x} with {y} of different number of arguments."
                 ));
             }
         }

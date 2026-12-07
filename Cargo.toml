@@ -8,7 +8,7 @@
 # pinned nightly toolchain
 [workspace]
 resolver = "3"
-members = ["cachefile", "cli", "cranelift", "cuda", "gen", "gen/modules", "intern", "lir", "metal", "pcal", "ptx", "syntax", "trace"]
+members = ["cachefile", "cli", "cranelift", "cuda", "gen", "gen/modules", "intern", "interp", "lir", "metal", "pcal", "ptx", "syntax", "trace"]
 exclude = ["host", "kernels"]
 
 [workspace.package]

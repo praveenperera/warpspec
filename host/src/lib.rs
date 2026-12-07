@@ -37,7 +37,7 @@ pub mod generated;
 pub mod init_order;
 mod lamport;
 mod liveness;
-mod memory;
+pub mod memory;
 pub mod progress;
 pub mod rt;
 mod simulate;

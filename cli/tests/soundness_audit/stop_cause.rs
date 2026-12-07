@@ -73,7 +73,7 @@ fn xs(v: &Value) -> Vec<i64> {
 
 /// The (generated, distinct, queue, depth) totals the stopped search reported
 fn totals(v: &Value) -> [Value; 4] {
-    let stop = &v["runner"]["stopped_bfs"];
+    let stop = crate::support::stop_totals(v);
     ["generated", "distinct", "queue", "depth"].map(|k| stop[k].clone())
 }
 

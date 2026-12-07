@@ -444,10 +444,10 @@ fn an_earlier_source_states_atom_error_stops_before_a_later_invariant_in_the_sam
                     .is_some_and(|m| m.contains("P: ") && !m.contains("Inv")),
                 "{at}"
             );
-            assert_eq!(v["runner"]["stopped_bfs"]["generated"], 4, "{at}");
-            assert_eq!(v["runner"]["stopped_bfs"]["distinct"], 4, "{at}");
-            assert_eq!(v["runner"]["stopped_bfs"]["queue"], 2, "{at}");
-            assert_eq!(v["runner"]["stopped_bfs"]["depth"], 3, "{at}");
+            assert_eq!(crate::support::stop_totals(&v)["generated"], 4, "{at}");
+            assert_eq!(crate::support::stop_totals(&v)["distinct"], 4, "{at}");
+            assert_eq!(crate::support::stop_totals(&v)["queue"], 2, "{at}");
+            assert_eq!(crate::support::stop_totals(&v)["depth"], 3, "{at}");
         }
     }
 }
@@ -729,9 +729,9 @@ fn a_skipped_tableau_predicate_does_not_mask_an_invariant_or_pass() {
                     .is_some_and(|m| m.contains("Short3: state predicate 1")),
                 "{at}"
             );
-            assert_eq!(v["runner"]["stopped_bfs"]["generated"], 2, "{at}");
-            assert_eq!(v["runner"]["stopped_bfs"]["distinct"], 2, "{at}");
-            assert_eq!(v["runner"]["stopped_bfs"]["queue"], 1, "{at}");
+            assert_eq!(crate::support::stop_totals(&v)["generated"], 2, "{at}");
+            assert_eq!(crate::support::stop_totals(&v)["distinct"], 2, "{at}");
+            assert_eq!(crate::support::stop_totals(&v)["queue"], 1, "{at}");
             // Short4: violated (exit 13, 3 generated, 2 distinct)
             let (code, v) = check(
                 dir.path(),
@@ -806,9 +806,13 @@ fn liveness_atom_errors_keep_each_solutions_checks_together() {
                 );
                 // unordered runs record exact stopped_bfs counts from replay_level
                 if next != "NextLevel" {
-                    assert_eq!(v["runner"]["stopped_bfs"]["generated"], generated, "{at}");
-                    assert_eq!(v["runner"]["stopped_bfs"]["distinct"], dist, "{at}");
-                    assert_eq!(v["runner"]["stopped_bfs"]["queue"], queue, "{at}");
+                    assert_eq!(
+                        crate::support::stop_totals(&v)["generated"],
+                        generated,
+                        "{at}"
+                    );
+                    assert_eq!(crate::support::stop_totals(&v)["distinct"], dist, "{at}");
+                    assert_eq!(crate::support::stop_totals(&v)["queue"], queue, "{at}");
                 }
             }
         }
@@ -915,7 +919,7 @@ Bound == x # 3
                 let at = format!("{} {b} {extra:?}: {v}", c.name);
                 assert_eq!(code, Some(12), "{at}");
                 assert_eq!(v["violation"]["property"], "Inv", "{at}");
-                let s = &v["runner"]["stopped_bfs"];
+                let s = crate::support::stop_totals(&v);
                 let got_totals = (
                     s["generated"].as_u64().expect("generated"),
                     s["distinct"].as_u64().expect("distinct"),

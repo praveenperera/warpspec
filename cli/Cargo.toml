@@ -51,6 +51,8 @@ warpspec-syntax = { path = "../syntax" }
 # the built-in CommunityModules, TLC and TLAPS modules `warpspec sany` resolves, as the
 # generator does
 warpspec-modules = { path = "../gen/modules" }
+# tier 0: cold and refused specs checked in process by the interpreter (src/interp.rs)
+warpspec-interp = { path = "../interp" }
 warpspec-trace = { path = "../trace" }
 warpspec-intern = { path = "../intern" }
 # `warpspec pcal`: the PlusCal translator

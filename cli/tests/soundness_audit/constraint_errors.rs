@@ -163,8 +163,9 @@ fn initial_states_report_first_violation_in_init_order_before_later_constraint_e
 /// which gives the exit code of the highest-ranked failure it met (docs/architecture.md,
 /// "Continuing past violations"); TLC's own `-continue`, which `warpspec tlc -continue`
 /// follows, reports that violation and then stops on the CONSTRAINT error, exiting 75 after 2
-/// states generated and 1 distinct. LateCut stops on the CONSTRAINT error (exit 75) after Init's and the CONSTRAINT's
-/// prints in Init's order, in every mode here. TLC's `-dfid` and `-simulate` compute all of
+/// states generated and 1 distinct. LateCut stops on the CONSTRAINT error (exit 75) after
+/// Init's and the CONSTRAINT's prints in Init's order, in each breadth-first mode here (exact,
+/// `--compact`, `--spill` and `--continue`). TLC's `-dfid` and `-simulate` compute all of
 /// Init first: TLC 2026.11 stops on LateError's Init Assert (exit 75 and 255) and prints
 /// LateCut's third Init line before the CONSTRAINT's, which the model leaves out, so those
 /// modes refuse

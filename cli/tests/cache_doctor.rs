@@ -706,6 +706,8 @@ fn a_running_check_keeps_its_cache() {
         .arg(&cache_dir)
         .arg(&spec)
         .env("WARPSPEC_GEN", &gen_wrapper)
+        // tier 0 would check the spec in process without the generator
+        .env("WARPSPEC_TIER0", "off")
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();

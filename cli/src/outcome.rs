@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use crate::report::Mode;
+use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tla_gpu_host::generated::{COMPOSED_SITE, INCOMPLETE_SITE};
@@ -47,6 +48,42 @@ pub struct Stats {
     pub dfid: Option<DepthBound>,
 }
 
+/// What Init gave: the distinct initial states, and every state it generated, repeats and
+/// the ones a CONSTRAINT pruned included, which TLC's summary tells apart when they differ
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InitTotals {
+    pub distinct: u64,
+    pub generated: u64,
+}
+
+impl InitTotals {
+    /// `n` distinct initial states, as a search that counts no repeat apart reports them,
+    /// which TLC's summary words as all distinct
+    pub fn counted_once(n: u64) -> Self {
+        Self {
+            distinct: n,
+            generated: n,
+        }
+    }
+
+    fn write<M: SerializeMap>(&self, m: &mut M) -> Result<(), M::Error> {
+        m.serialize_entry("init", &self.distinct)?;
+        if self.generated != self.distinct {
+            m.serialize_entry("init_generated", &self.generated)?;
+        }
+        Ok(())
+    }
+}
+
+/// `init`, and `init_generated` only where it differs
+impl Serialize for InitTotals {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(None)?;
+        self.write(&mut m)?;
+        m.end()
+    }
+}
+
 /// The bound of a depth-first iterative deepening search
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct DepthBound {
@@ -62,10 +99,9 @@ pub struct DepthBound {
 /// A search's measurements beyond TLC's totals
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct SearchStats {
-    pub init: u64,
-    /// States Init generated before deduplication and CONSTRAINT pruning
-    #[serde(skip_serializing)]
-    pub init_generated: u64,
+    /// The states Init gave, reported as `init` and `init_generated`
+    #[serde(flatten)]
+    pub init: InitTotals,
     pub widest_level: u64,
     /// Search time, without setup or compilation
     pub seconds: f64,
@@ -163,6 +199,10 @@ pub enum EvalError {
     Assumption(String),
     /// Evaluating the named invariant raised an error, such as a failed Assert
     Invariant(String),
+    /// Evaluating the named invariant raised an error on a successor, and TLC's replay of the
+    /// step it came from, which TLC runs to place that error, raised another error of TLC's
+    /// own evaluating an invariant on a successor TLC had not seen (TLC's exit 75)
+    InvariantReplayed(String),
     /// Evaluating the named invariant raised an error on an initial state, which TLC raises
     /// while it still computes the initial states (TLC's exit 75), as the one-state trace
     /// to it shows
@@ -222,6 +262,10 @@ pub enum EvalError {
     /// Computing the initial states raised an error TLC raises there too, such as
     /// `Tail(<<>>)` or a false Assert in Init, before any initial state (TLC's exit 75)
     Init(String),
+    /// An initial state Init left with a variable unassigned, which TLC reports with
+    /// EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_INITIAL (2102), the partial state (`null`
+    /// where unassigned), no closing totals, and exit 255
+    InitIncomplete(String),
     /// Evaluating the cfg's `_POSSIBLE` predicate on an initial state failed with `message`,
     /// which TLC raises while it still computes the initial states, before its invariants
     /// and anything its search would find (TLC's exit 75)
@@ -357,6 +401,11 @@ impl EvalError {
                 PrunedCause::Module => 255,
             },
             Self::Init(_) | Self::InitInvariant(_) | Self::InitView => initial,
+            // TLC's replay of the step it raised the error on raises one of its own computing
+            // a successor
+            Self::InvariantReplayed(_) => 75,
+            // TLC's EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_INITIAL
+            Self::InitIncomplete(_) => 255,
             // no error of TLC's: the encoding keeps TLC's exit for computing a successor
             Self::EncodingOverflow(OverflowSite::Next { .. })
             | Self::Incomplete { .. }
@@ -376,6 +425,7 @@ impl EvalError {
             },
             Self::NumberTooBig { .. }
             | Self::Composed { .. }
+            | Self::EncodingOverflow(OverflowSite::LivenessAtom(_))
             | Self::Temporal { .. }
             | Self::InitTemporal { .. }
             | Self::SimInitInvariant(_) => 255,
@@ -394,8 +444,11 @@ impl EvalError {
             | Self::LivenessAtom { .. }
             | Self::NoNextAction
             | Self::Invariant(_)
+            | Self::InvariantReplayed(_)
             | Self::PrunedInvariant { .. }
-            | Self::EncodingOverflow(OverflowSite::Next { .. }) => PossibleBefore::Search,
+            | Self::EncodingOverflow(OverflowSite::Next { .. } | OverflowSite::LivenessAtom(_)) => {
+                PossibleBefore::Search
+            }
             Self::Int { at, .. } => match at {
                 OverflowAt::Next { .. } | OverflowAt::Invariant { initial: false, .. } => {
                     PossibleBefore::Search
@@ -409,7 +462,8 @@ impl EvalError {
             | Self::InitAtom(_)
             | Self::InitTemporal { .. }
             | Self::InitView
-            | Self::Init(_) => PossibleBefore::InitialStates,
+            | Self::Init(_)
+            | Self::InitIncomplete(_) => PossibleBefore::InitialStates,
             // TLC refuses these before it computes a state
             Self::Assumption(_)
             | Self::EncodingOverflow(OverflowSite::Invariant(_))
@@ -510,7 +564,7 @@ pub enum OverflowAt {
 /// Which error an evaluation raised, which TLC gives exit codes apart
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Raised {
-    /// An Assert whose first argument is FALSE
+    /// An Assert whose first argument is FALSE (TLC exit 14)
     Assert,
     /// An error TLC's core evaluator raises, such as a function applied outside its domain
     Error,
@@ -572,6 +626,10 @@ impl TraceRebuild {
 pub enum OverflowSite {
     /// Evaluating the named invariant (TLC's exit 76)
     Invariant(String),
+    /// Evaluating the named atom of a temporal PROPERTY or fairness condition as the liveness
+    /// checks met it on a state or step, which TLC would report as its general error (exit
+    /// 255) had it raised one there
+    LivenessAtom(String),
     /// Computing a successor (TLC's exit 75), with the action that overflowed and the
     /// overflow site its failed check left when the counterexample trace names them: 0 for
     /// an error TLC raises too, else an entry of the generator's site table, from 1
@@ -777,7 +835,7 @@ pub enum Placed {
     /// A false invariant TLC met before it stopped, which it reports
     Before,
     /// The failure TLC stops at, with its totals there
-    Stop(StoppedBfs),
+    Stop(BfsTotals),
     /// A failure TLC never reaches, as it stops first
     After,
 }
@@ -787,10 +845,7 @@ impl Placed {
     fn of(v: &Value) -> Option<Self> {
         match v.get("tlc_cutoff")?.as_str()? {
             "before" => Some(Self::Before),
-            "stop" => v
-                .get("stopped_bfs")
-                .and_then(StoppedBfs::of)
-                .map(Self::Stop),
+            "stop" => v.get("stopped_bfs").and_then(BfsTotals::of).map(Self::Stop),
             "after" => Some(Self::After),
             _ => None,
         }
@@ -906,7 +961,7 @@ impl Violations {
     /// stops at; None where it stops at none, as it searches every state then, or stops inside
     /// Init, where the search's own totals stand. An error when the runner gave none for the
     /// stop, as a search that spilled to disk, or that a fork too wide to count stops, does not
-    pub fn tlc_totals(&self) -> Result<Option<StoppedBfs>, String> {
+    pub fn tlc_totals(&self) -> Result<Option<BfsTotals>, String> {
         let Some(stop) = self.tlc_stop() else {
             return Ok(None);
         };
@@ -1153,6 +1208,13 @@ impl From<Stop> for Verdict {
     }
 }
 
+/// For the paths that box a verdict, as it is large and failure is their rare case
+impl From<Stop> for Box<Verdict> {
+    fn from(s: Stop) -> Self {
+        Box::new(Verdict::Stopped(s))
+    }
+}
+
 /// Removes ANSI escape sequences, which color-eyre writes even into a pipe
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -1325,11 +1387,16 @@ pub struct RunnerOutcome {
     pub trace_rebuild: Option<TraceRebuild>,
 }
 
-/// TLC's totals where a failure stopped a breadth-first search, as the runner gives them
+/// TLC's totals where a failure stopped a breadth-first search, typed by who counted them,
+/// so the JSON report keeps tier 0's apart from a compiled search's
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StopTotals {
-    /// One-worker TLC's, counted where it stops
-    Exact(StoppedBfs),
+    /// Tier 0's, counted at the failure as TLC counts them: the failing successor generated
+    /// and distinct but not queued, the rest of the level queued
+    Tier0(BfsTotals),
+    /// The compiled runner's: one-worker TLC's where it placed the stop, or, for a GPU search
+    /// that traces its own stop, the counts as the failing level started
+    Compiled(BfsTotals),
     /// warpspec cannot give them, for this reason; never the counts the failing level started
     /// from, which are not TLC's
     Unknown(String),
@@ -1342,47 +1409,75 @@ impl StopTotals {
             Some(why) => Some(Self::Unknown(why.to_string())),
             None => v
                 .get("stopped_bfs")
-                .and_then(StoppedBfs::of)
-                .map(Self::Exact),
+                .and_then(BfsTotals::of)
+                .map(Self::Compiled),
         }
     }
 
-    /// The totals, when warpspec knows them
-    pub fn exact(&self) -> Option<StoppedBfs> {
+    /// The totals, when warpspec knows them, whichever tier counted them
+    pub fn exact(&self) -> Option<BfsTotals> {
         match self {
-            Self::Exact(at) => Some(*at),
+            Self::Tier0(t) | Self::Compiled(t) => Some(*t),
             Self::Unknown(_) => None,
+        }
+    }
+
+    /// Tier 0's totals at the failure, when these are they
+    pub fn tier0(&self) -> Option<BfsTotals> {
+        match self {
+            Self::Tier0(t) => Some(*t),
+            Self::Compiled(_) | Self::Unknown(_) => None,
+        }
+    }
+
+    /// A compiled search's totals, when these are they
+    pub fn compiled(&self) -> Option<BfsTotals> {
+        match self {
+            Self::Compiled(t) => Some(*t),
+            Self::Tier0(_) | Self::Unknown(_) => None,
         }
     }
 }
 
-/// A breadth-first search's counts where a failure stopped it, as one-worker TLC reports
-/// them after the failure
+/// A breadth-first search's counts at one point
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StoppedBfs {
-    /// The level being expanded
+pub struct BfsTotals {
+    /// The depth TLC reports
     pub depth: u64,
     pub generated: u64,
     pub distinct: u64,
     /// States left to expand
     pub queue: u64,
-    /// Distinct initial states, once level 1 started
-    pub init: Option<u64>,
-    /// Generated initial states (including pruned/duplicate ones), once level 1 started
-    pub init_generated: Option<u64>,
+    /// What Init gave, once it was done
+    pub init: Option<InitTotals>,
 }
 
-impl StoppedBfs {
+/// The totals, with `init` null while Init was not done
+impl Serialize for BfsTotals {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(None)?;
+        m.serialize_entry("depth", &self.depth)?;
+        m.serialize_entry("generated", &self.generated)?;
+        m.serialize_entry("distinct", &self.distinct)?;
+        m.serialize_entry("queue", &self.queue)?;
+        match &self.init {
+            Some(i) => i.write(&mut m)?,
+            None => m.serialize_entry("init", &None::<u64>)?,
+        }
+        m.end()
+    }
+}
+
+impl BfsTotals {
     /// TLC's totals after an error inside Init, at depth 1 with the distinct states on the
     /// queue and no count of initial states, as Init never finished
     pub fn of_init_cutoff(c: warpspec_lir::meta::InitCutoff) -> Self {
-        Self {
+        BfsTotals {
             depth: 1,
             generated: c.generated,
             distinct: c.distinct,
             queue: c.distinct,
             init: None,
-            init_generated: None,
         }
     }
 
@@ -1395,7 +1490,9 @@ impl StoppedBfs {
     ) -> Option<Self> {
         meta.init_totals(stop).map(Self::of_init_cutoff)
     }
+}
 
+impl BfsTotals {
     /// The runner's `stopped_bfs` object
     fn of(v: &Value) -> Option<Self> {
         let u = |k: &str| v.get(k).and_then(Value::as_u64);
@@ -1404,8 +1501,10 @@ impl StoppedBfs {
             generated: u("generated")?,
             distinct: u("distinct")?,
             queue: u("queue")?,
-            init: u("init"),
-            init_generated: u("init_generated"),
+            init: u("init").map(|distinct| InitTotals {
+                distinct,
+                generated: u("init_generated").unwrap_or(distinct),
+            }),
         })
     }
 }
@@ -1567,13 +1666,12 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             _ if v.get("stopped_bfs").is_some() || v.get("stopped_bfs_unknown").is_some() => {
                 StopTotals::of(v)
             }
-            (Verdict::Error(_), Some(s)) => Some(StopTotals::Exact(StoppedBfs {
+            (Verdict::Error(_), Some(s)) => Some(StopTotals::Compiled(BfsTotals {
                 depth: s.depth.max(steps),
                 generated: s.generated,
                 distinct: s.distinct,
                 queue: 0,
                 init: Some(s.search.init),
-                init_generated,
             })),
             _ => None,
         };
@@ -1716,6 +1814,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
     let field = |k: &str| violation.and_then(|v| v.get(k)).and_then(Value::as_str);
     match e {
         EvalError::Invariant(n)
+        | EvalError::InvariantReplayed(n)
         | EvalError::InitInvariant(n)
         | EvalError::SimInitInvariant(n)
         | EvalError::PrunedInvariant { name: n, .. } => {
@@ -1728,6 +1827,8 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         EvalError::EncodingOverflow(OverflowSite::Next { .. }) | EvalError::Incomplete { .. } => {
             field("kind") == Some("encoding overflow")
         }
+        // the liveness checks stop on it with no behavior
+        EvalError::EncodingOverflow(OverflowSite::LivenessAtom(_)) => false,
         EvalError::Composed { .. } => field("kind") == Some("evaluation error"),
         EvalError::Next { raised, .. } => {
             field("kind")
@@ -1745,6 +1846,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         } => field("kind") == Some("liveness atom error") && field("name") == Some(atom.as_str()),
         EvalError::Assumption(_)
         | EvalError::Init(_)
+        | EvalError::InitIncomplete(_)
         | EvalError::InitPossible { .. }
         | EvalError::InitView
         | EvalError::NoNextAction
@@ -1934,8 +2036,10 @@ fn stats_of(v: &Value) -> Option<Stats> {
             d => d,
         },
         search: SearchStats {
-            init,
-            init_generated: u("init_generated").unwrap_or(init),
+            init: InitTotals {
+                distinct: init,
+                generated: u("init_generated").unwrap_or(init),
+            },
             widest_level: u("widest_level").unwrap_or(0),
             seconds: f("seconds")?,
             distinct_per_s: f("distinct_per_s").unwrap_or(0.0),
@@ -2051,6 +2155,10 @@ impl Diagnostics {
 
 /// What to do when a GPU level outgrows its frontier buffers, or under --compact its candidate
 /// buffer, which --frontier also sizes
+/// The hint of a fixed fingerprint table that filled, the compiled checker's or tier 0's
+pub const TABLE_FULL_HINT: &str =
+    "raise --slots or use --compact; on the CPU, leave out --slots to let the table grow";
+
 const FRONTIER_HINT: &str = "a GPU frontier or candidate buffer filled: raise --frontier (states per buffer; under --compact it sizes the candidate buffer too), or rerun on the CPU with --cpu in place of --gpu and without --frontier";
 
 /// One error the drivers report in a `checker error:` list
@@ -2108,6 +2216,8 @@ fn parse_errors(errs: &str) -> Vec<CheckerError> {
                 Some(n) => CheckerError::InitAtomError(n.to_string()),
                 None => CheckerError::LivenessAtom(n.to_string()),
             }
+        } else if let Some(n) = part.strip_prefix(tla_gpu_host::generated::ATOM_OVERFLOW_PREFIX) {
+            CheckerError::Overflow(OverflowSite::LivenessAtom(n.to_string()))
         } else if let Some(n) = part.strip_prefix("encoding overflow in invariant ") {
             CheckerError::Overflow(OverflowSite::Invariant(n.to_string()))
         } else if part == tla_gpu_host::generated::INIT_VIEW_ERROR {
@@ -2201,7 +2311,7 @@ fn checker_errors(errs: &str) -> Verdict {
         let hint = if what == "frontier full" {
             FRONTIER_HINT
         } else {
-            "raise --slots or use --compact; on the CPU, leave out --slots to let the table grow"
+            TABLE_FULL_HINT
         };
         return Stop::new(StopKind::Capacity, what.clone())
             .with_hint(hint)

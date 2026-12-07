@@ -1,0 +1,310 @@
+//! The resolved expression tree the interpreter evaluates: names bound to local slots, state
+//! variables, operators or built-in operators once, when the spec loads
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::value::{Atom, Value};
+
+/// A global operator's index in [`crate::load::Program::ops`]
+pub type OpId = u32;
+
+/// A local name: the frame `depth` frames out from the innermost, and the slot in it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slot {
+    pub depth: u32,
+    pub idx: u32,
+}
+
+/// The built-in operators of the standard modules, evaluated natively
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Bi {
+    // Naturals, Integers
+    Plus,
+    Minus,
+    Times,
+    Div,
+    Mod,
+    Pow,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    Range,
+    Neg,
+    Nat,
+    IntSet,
+    Real,
+    // sets
+    Union,
+    Intersect,
+    SetMinus,
+    Subseteq,
+    Subset,
+    BigUnion,
+    Domain,
+    Boolean,
+    Strings,
+    // Sequences
+    Seq,
+    Len,
+    Concat,
+    Append,
+    Head,
+    Tail,
+    SubSeq,
+    SelectSeq,
+    // FiniteSets
+    IsFiniteSet,
+    Cardinality,
+    // TLC
+    Print,
+    PrintT,
+    Assert,
+    JavaTime,
+    TlcGet,
+    TlcSet,
+    ColonGt,
+    AtAt,
+    Permutations,
+    SortSeq,
+    RandomElement,
+    Any,
+    ToString,
+    TlcEval,
+    // the CommunityModules operators taking an operator argument that TLC overrides in Java,
+    // evaluated as the Java method loops: every argument first, then the operator on each
+    // element in the method's order, stopping where the method stops
+    FoldSet,
+    FoldFunction,
+    FoldSeq,
+    FoldFunctionOnSet,
+    FoldLeft,
+    FoldRight,
+    FoldLeftDomain,
+    FoldRightDomain,
+    Quantify,
+    SelectInSeq,
+    SelectInSubSeq,
+    SelectLastInSeq,
+    SelectLastInSubSeq,
+    RemoveFirstMatch,
+}
+
+/// A bound of `\E`, `\A`, `CHOOSE`, a set or function constructor: one name, or a tuple of
+/// `n` names, over `set`
+#[derive(Debug)]
+pub struct Bind {
+    pub n: u32,
+    pub tuple: bool,
+    pub set: Expr,
+}
+
+/// The definitions of one LET, which share a frame: definition `i` is slot `i`
+#[derive(Debug)]
+pub struct LetGroup {
+    pub defs: Vec<LetDef>,
+}
+
+/// One LET definition
+#[derive(Debug)]
+pub struct LetDef {
+    pub name: String,
+    /// The arity of each parameter: 0 for a value, n for an operator of n arguments
+    pub params: Vec<u32>,
+    pub body: Expr,
+    /// Whether a zero-argument definition's value may be kept once computed: it reads no
+    /// primed variable, so it means one thing wherever its frame is
+    pub memo: bool,
+}
+
+/// `LAMBDA x, y : e`, or an operator symbol passed as an argument
+#[derive(Debug)]
+pub struct Lambda {
+    pub params: u32,
+    pub body: Expr,
+}
+
+/// One selector of an EXCEPT path
+#[derive(Debug)]
+pub enum PathEl {
+    Idx(Vec<Expr>),
+    Field(Atom),
+}
+
+/// A global operator: a definition of the spec or of a module it loads, or a cfg override
+#[derive(Debug)]
+pub struct OpDef {
+    pub name: String,
+    /// The arity of each parameter, 0 for a value
+    pub params: Vec<u32>,
+    pub body: Expr,
+    /// Whether the body reads no variable, primed or not, at any depth
+    pub constant: bool,
+    /// Whether its value is kept once computed: a constant one reaching no `TLCGet` or
+    /// `TLCSet`
+    pub kept: bool,
+    /// The kept value of a constant zero-argument definition
+    pub memo: RefCell<Option<Value>>,
+}
+
+/// The temporal forms, which only a PROPERTY or SPECIFICATION holds
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Temporal {
+    Always,
+    Eventually,
+    LeadsTo,
+    Wf,
+    Sf,
+    /// `\EE`
+    Eexists,
+    /// `\AA`
+    Aforall,
+}
+
+/// A resolved expression
+#[derive(Debug)]
+pub enum Expr {
+    Lit(Value),
+    /// A construct the interpreter does not evaluate, with why
+    Unsupported(Rc<str>),
+    Local(Slot),
+    /// An unprimed state variable
+    Var(u32),
+    /// `x'` for a state variable `x`
+    Primed(u32),
+    /// `e'` for any other `e`: `e` evaluated in the next state
+    Prime(Box<Expr>),
+    /// A global operator applied
+    Call(OpId, Vec<Expr>),
+    /// A LET operator, an operator parameter or a LAMBDA applied
+    CallLocal(Slot, Vec<Expr>),
+    /// A LAMBDA passed as an argument
+    Lambda(Rc<Lambda>),
+    /// A global operator passed as an argument
+    OpRef(OpId),
+    Builtin(Bi, Vec<Expr>),
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
+    Not(Box<Expr>),
+    Implies(Box<Expr>, Box<Expr>),
+    Equiv(Box<Expr>, Box<Expr>),
+    Eq(Box<Expr>, Box<Expr>),
+    Neq(Box<Expr>, Box<Expr>),
+    In(Box<Expr>, Box<Expr>),
+    NotIn(Box<Expr>, Box<Expr>),
+    If(Box<Expr>, Box<Expr>, Box<Expr>),
+    Case(Vec<(Expr, Expr)>, Option<Box<Expr>>),
+    Let(Rc<LetGroup>, Box<Expr>),
+    /// `\A` (true) or `\E` (false); each bound opens one frame, outermost first
+    Quant(bool, Vec<Bind>, Box<Expr>),
+    Choose(Box<Bind>, Box<Expr>),
+    SetEnum(Vec<Expr>),
+    SetFilter(Box<Bind>, Box<Expr>),
+    SetMap(Box<Expr>, Vec<Bind>),
+    FuncCons(Vec<Bind>, Box<Expr>),
+    FuncSet(Box<Expr>, Box<Expr>),
+    Record(Vec<(Atom, Expr)>),
+    RecordSet(Vec<(Atom, Expr)>),
+    /// `[f EXCEPT !path = e, ...]`: each `e` is in a frame of one slot, `@`
+    Except(Box<Expr>, Vec<(Vec<PathEl>, Expr)>),
+    App(Box<Expr>, Vec<Expr>),
+    Field(Box<Expr>, Atom),
+    Tuple(Vec<Expr>),
+    Product(Vec<Expr>),
+    Unchanged(Box<Expr>),
+    /// `[A]_v`
+    SquareAct(Box<Expr>, Box<Expr>),
+    /// `<<A>>_v`
+    AngleAct(Box<Expr>, Box<Expr>),
+    Enabled(Box<Expr>),
+    Temporal(Temporal, Vec<Expr>),
+}
+
+impl Expr {
+    /// Calls `f` on each direct subexpression
+    pub fn each_child(&self, f: &mut dyn FnMut(&Expr)) {
+        let bind = |b: &Bind, f: &mut dyn FnMut(&Expr)| f(&b.set);
+        match self {
+            Expr::Lit(_)
+            | Expr::Unsupported(_)
+            | Expr::Local(_)
+            | Expr::Var(_)
+            | Expr::Primed(_)
+            | Expr::OpRef(_) => {}
+            Expr::Lambda(l) => f(&l.body),
+            Expr::Prime(x)
+            | Expr::Not(x)
+            | Expr::Field(x, _)
+            | Expr::Unchanged(x)
+            | Expr::Enabled(x) => f(x),
+            Expr::Call(_, xs)
+            | Expr::CallLocal(_, xs)
+            | Expr::Builtin(_, xs)
+            | Expr::And(xs)
+            | Expr::Or(xs)
+            | Expr::SetEnum(xs)
+            | Expr::Tuple(xs)
+            | Expr::Product(xs)
+            | Expr::Temporal(_, xs) => xs.iter().for_each(f),
+            Expr::Implies(a, b)
+            | Expr::Equiv(a, b)
+            | Expr::Eq(a, b)
+            | Expr::Neq(a, b)
+            | Expr::In(a, b)
+            | Expr::NotIn(a, b)
+            | Expr::FuncSet(a, b)
+            | Expr::SquareAct(a, b)
+            | Expr::AngleAct(a, b) => {
+                f(a);
+                f(b);
+            }
+            Expr::If(c, a, b) => {
+                f(c);
+                f(a);
+                f(b);
+            }
+            Expr::Case(arms, other) => {
+                for (p, e) in arms {
+                    f(p);
+                    f(e);
+                }
+                if let Some(o) = other {
+                    f(o);
+                }
+            }
+            Expr::Let(g, body) => {
+                for d in &g.defs {
+                    f(&d.body);
+                }
+                f(body);
+            }
+            Expr::Quant(_, bs, body) | Expr::FuncCons(bs, body) | Expr::SetMap(body, bs) => {
+                for b in bs {
+                    bind(b, f);
+                }
+                f(body);
+            }
+            Expr::Choose(b, body) | Expr::SetFilter(b, body) => {
+                bind(b, f);
+                f(body);
+            }
+            Expr::Record(fs) | Expr::RecordSet(fs) => fs.iter().for_each(|(_, e)| f(e)),
+            Expr::Except(g, ups) => {
+                f(g);
+                for (path, e) in ups {
+                    for el in path {
+                        if let PathEl::Idx(ix) = el {
+                            ix.iter().for_each(&mut *f);
+                        }
+                    }
+                    f(e);
+                }
+            }
+            Expr::App(g, args) => {
+                f(g);
+                args.iter().for_each(f);
+            }
+        }
+    }
+}

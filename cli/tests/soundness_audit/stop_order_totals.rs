@@ -7,7 +7,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::harness::{cache_dir, generator, json, run, stdout};
+use crate::harness::{cache_dir, cpu_backend, generator, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// A makes x = 1, which fails InvA, before B makes x = 2, which fails InvB, checked first,
@@ -34,7 +34,7 @@ fn tlc(dir: &Path, backend: &str) -> (Option<i32>, String) {
         .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
-        .env("WARPSPEC_CPU_BACKEND", backend)
+        .env("WARPSPEC_CPU_BACKEND", cpu_backend(backend))
         .current_dir(dir)
         .output()
         .expect("run warpspec tlc");
@@ -90,7 +90,7 @@ fn a_violation_reports_the_counts_where_the_search_stopped() {
                 .collect();
             assert_eq!(xs, [0, 1], "{at}: {v}");
             assert_eq!(v["trace"][1]["action"], "A", "{at}: {v}");
-            let stop = &v["runner"]["stopped_bfs"];
+            let stop = crate::support::stop_totals(&v);
             let totals: Vec<Value> = ["generated", "distinct", "queue", "depth"]
                 .iter()
                 .map(|k| stop[*k].clone())
@@ -190,7 +190,7 @@ Inv == x # 1\n\
                 let v = json(&out);
                 assert_eq!(out.status.code(), Some(12), "{at}: {v}");
                 assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
-                let stop = &v["runner"]["stopped_bfs"];
+                let stop = crate::support::stop_totals(&v);
                 let totals: Vec<Value> = ["generated", "distinct", "queue", "depth"]
                     .iter()
                     .map(|k| stop[*k].clone())
@@ -205,7 +205,7 @@ Inv == x # 1\n\
                 .env("WARPSPEC_GEN", generator())
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
-                .env("WARPSPEC_CPU_BACKEND", b)
+                .env("WARPSPEC_CPU_BACKEND", cpu_backend(b))
                 .current_dir(dir.path())
                 .output()
                 .expect("run warpspec tlc");
@@ -321,7 +321,7 @@ fn the_first_failure_in_tlc_order_names_the_verdict_with_or_without_a_trace() {
                         assert_eq!(xs, [0, 1], "{at}: {v}");
                     }
                     if let Some(want) = totals {
-                        let stop = &v["runner"]["stopped_bfs"];
+                        let stop = crate::support::stop_totals(&v);
                         let got: Vec<Value> = ["generated", "distinct", "queue", "depth"]
                             .iter()
                             .map(|k| stop[*k].clone())
@@ -424,7 +424,7 @@ Next == D1 \\/ D2 \\/ First \\/ Second\n\
                         .collect();
                     assert_eq!(xs, [0, 1, 2], "{at}: {v}");
                 }
-                let stop = &v["runner"]["stopped_bfs"];
+                let stop = crate::support::stop_totals(&v);
                 let got: Vec<Value> = ["generated", "distinct", "queue", "depth"]
                     .iter()
                     .map(|k| stop[*k].clone())
@@ -466,7 +466,7 @@ Next == D1 \\/ D2 \\/ First \\/ Second\n\
                             .collect();
                         assert_eq!(xs, [0, 1, 2], "{at}: {v}");
                     }
-                    let stop = &v["runner"]["stopped_bfs"];
+                    let stop = crate::support::stop_totals(&v);
                     let got: Vec<Value> = ["generated", "distinct", "queue", "depth"]
                         .iter()
                         .map(|k| stop[*k].clone())
@@ -543,7 +543,7 @@ Next == Prune \\/ Bad\n\
                         .collect();
                     assert_eq!(xs, [0, 2], "{at}: {v}");
                 }
-                let stop = &v["runner"]["stopped_bfs"];
+                let stop = crate::support::stop_totals(&v);
                 let got: Vec<Value> = ["generated", "distinct", "queue", "depth"]
                     .iter()
                     .map(|k| stop[*k].clone())
@@ -607,7 +607,7 @@ Next == Early \\/ Bad\n\
                 let out = run(&args);
                 let v = json(&out);
                 assert_eq!(out.status.code(), Some(14), "{at}: {v}");
-                let stop = &v["runner"]["stopped_bfs"];
+                let stop = crate::support::stop_totals(&v);
                 let got: Vec<Value> = ["generated", "distinct", "queue", "depth"]
                     .iter()
                     .map(|k| stop[*k].clone())
@@ -622,7 +622,7 @@ Next == Early \\/ Bad\n\
             .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
-            .env("WARPSPEC_CPU_BACKEND", b)
+            .env("WARPSPEC_CPU_BACKEND", cpu_backend(b))
             .current_dir(dir.path())
             .output()
             .expect("run warpspec tlc");

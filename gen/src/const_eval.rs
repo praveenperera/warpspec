@@ -52,6 +52,8 @@ pub struct Config {
     pub models: BTreeSet<String>,
     /// Whether this run may write files and start processes
     pub effects: Effects,
+    /// TLC's `-maxSetSize` bound on the sets it builds or lists (`TLCGlobals.setBound`)
+    pub max_set_size: u64,
     /// How TLC runs the spec, which `TLCGet("config")` reports to every evaluation alike: at
     /// startup, as the model is generated, and after the run
     pub mode: RunMode,
@@ -148,6 +150,7 @@ impl Default for Config {
             env: Vec::new(),
             models: BTreeSet::new(),
             effects: Effects::Perform,
+            max_set_size: crate::cv::DEFAULT_MAX_SET_SIZE,
             mode: RunMode::Bfs,
             jvm: JvmProperties::default(),
         }
@@ -692,6 +695,10 @@ pub struct Builtins {
     made_models: RefCell<BTreeSet<String>>,
     /// The records TLC's Java built, each with its fields in the order the Java lists them
     java_records: RefCell<Vec<(CV, Vec<String>)>>,
+    /// The field names, sorted by their text, of each record the spec or the Java built
+    /// with its fields out of TLC's order of names, which TLC holds in that order until it
+    /// normalizes the record (`HeldFields`); only grows, a probe's included
+    unsorted: RefCell<BTreeSet<Vec<String>>>,
     /// The order TLC prints the members of sets, records and functions in
     order: TlcOrder,
     /// How many times each frame has read `JavaTime`, which keys each read in a record
@@ -784,16 +791,197 @@ impl Builtins {
         self.config.jvm.cdot_disabled()
     }
 
-    /// `v` as TLC's `ToString` and `PrintT` write it, in TLC's order
-    pub fn tlc_string(&self, v: &CV) -> String {
-        let java = self.java_records.borrow();
-        to_tlc_string_in(
-            v,
-            Some(&Printer {
-                order: &self.order,
-                java: &java,
+    /// TLC's `-maxSetSize`
+    pub fn max_set_size(&self) -> u64 {
+        self.config.max_set_size
+    }
+
+    /// The most members TLC's `ValueVec` holds before it checks `-maxSetSize`: it starts at
+    /// capacity 10 and checks the bound only when it grows, so it holds
+    /// `max(10, max_set_size)` members before failing with `(>max_set_size)`
+    pub fn value_vec_bound(&self) -> u64 {
+        self.config.max_set_size.max(10)
+    }
+
+    /// Refuses `op` (`TLCEval` or `ToString`) on `v` when it lists a set of more members than
+    /// TLC's `ValueVec` bound: TLC fails listing such a set it holds described, as it holds
+    /// `S \X T` or `[S -> T]`, and lists none it holds as members, as it holds `{1, 2}`,
+    /// which the generator's constant values do not tell apart. `nested` says whether `op`
+    /// lists the sets inside `v` too, as `ToString` does writing them
+    pub fn within_listing_bound(&self, v: &CV, op: &str, nested: bool) -> R<()> {
+        let bound = u128::from(self.value_vec_bound());
+        let refuse = |n: Option<u128>| {
+            let n = n.map_or_else(|| "too many".to_string(), |n| n.to_string());
+            Err(format!(
+                "{op} of a set of {n} members, past -maxSetSize {}, which TLC lists or not \
+                 depending on how it built the set",
+                self.max_set_size()
+            ))
+        };
+        match v {
+            CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => Ok(()),
+            CV::Set(xs) => {
+                if xs.len() as u128 > bound {
+                    return refuse(Some(xs.len() as u128));
+                }
+                if nested {
+                    xs.iter()
+                        .try_for_each(|x| self.within_listing_bound(x, op, nested))?;
+                }
+                Ok(())
+            }
+            CV::Tup(xs) if nested => xs
+                .iter()
+                .try_for_each(|x| self.within_listing_bound(x, op, nested)),
+            CV::Rec(fs) if nested => fs
+                .iter()
+                .try_for_each(|(_, x)| self.within_listing_bound(x, op, nested)),
+            CV::Fun(kv) if nested => kv.iter().try_for_each(|(k, x)| {
+                self.within_listing_bound(k, op, nested)?;
+                self.within_listing_bound(x, op, nested)
             }),
-        )
+            CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => Ok(()),
+            CV::Sym(sym) => match &**sym {
+                // TLC never lists these, and lists an interval or `SUBSET S` with no
+                // `ValueVec` (`IntervalValue` and `SubsetValue` size their lists exactly)
+                Sym::Nat | Sym::Int | Sym::Str | Sym::Any | Sym::Interval(..) => Ok(()),
+                Sym::Seq(e) | Sym::Subset(e) if nested => self.within_listing_bound(e, op, nested),
+                Sym::Seq(_) | Sym::Subset(_) => Ok(()),
+                Sym::Product(_)
+                | Sym::FuncSet(..)
+                | Sym::RecSet(_)
+                | Sym::Cup(_)
+                | Sym::Diff(..)
+                | Sym::Unlisted(_)
+                | Sym::Perms(_) => match v.count() {
+                    Some(n) if n <= bound => Ok(()),
+                    // an infinite set is TLC's error however TLC built it, which `op`
+                    // raises itself
+                    None if !v.finite()? => Ok(()),
+                    n => refuse(n),
+                },
+            },
+        }
+    }
+
+    /// `v`, held as `held`, as TLC's `ToString` writes it, in TLC's order: TLC lists a set
+    /// it holds described before it writes it, failing where counting or listing the set
+    /// fails (`ToString(Nat \cup {0})`), where [`Builtins::held_string`] writes it as an
+    /// expression. A set past `-maxSetSize`, which TLC may fail to list, is refused
+    pub fn tlc_string_strict(&self, v: &CV, held: &HeldFields) -> R<String> {
+        self.within_listing_bound(v, "ToString", true)?;
+        check_strict_string(v)?;
+        self.held_string(v, held)
+    }
+
+    /// `v` as `Print`, `PrintT`, `CSVWrite` and `CSVWriteRecord` write it, which
+    /// deep-normalize it first (`Print` a copy of it), so every record lists its fields in
+    /// TLC's order of their names
+    pub fn normalized_string(&self, v: &CV) -> String {
+        // a value held normalized has no record whose order is unknown
+        self.printer(|p| to_tlc_string_in(v, Some(p), HeldFields::NORMALIZED))
+            .0
+    }
+
+    /// `v`, held as `held`, as TLC's `ToString` writes it, which does not normalize it: in
+    /// TLC's order, but each record not normalized in the order it was built
+    pub fn held_string(&self, v: &CV, held: &HeldFields) -> R<String> {
+        self.printed(|p| to_tlc_string_in(v, Some(p), held))
+    }
+
+    /// `f` with the order TLC prints values in (`Printer`), and the fields of a record it
+    /// printed whose order TLC may hold either way, if any
+    fn printer<T>(&self, f: impl FnOnce(&Printer) -> T) -> (T, Option<Vec<String>>) {
+        let java = self.java_records.borrow();
+        let unsorted = self.unsorted.borrow();
+        let p = Printer {
+            order: &self.order,
+            java: &java,
+            unsorted: &unsorted,
+            unknown: RefCell::new(None),
+        };
+        let out = f(&p);
+        (out, p.unknown.into_inner())
+    }
+
+    /// `f` with the order TLC prints values in (`Printer`), or why that order is not known
+    fn printed<T>(&self, f: impl FnOnce(&Printer) -> T) -> R<T> {
+        match self.printer(f) {
+            (_, Some(names)) => Err(format!(
+                "a value holding a record with the fields {names:?}, which TLC may hold in the order it was built or sorted by name, as the spec builds one with those fields out of TLC's order of names: the generator cannot tell which TLC prints"
+            )),
+            (out, None) => Ok(out),
+        }
+    }
+
+    /// Notes a record built with its fields in the order `names`, which TLC holds in that
+    /// order until it normalizes it (`HeldFields`), where that is not TLC's order of names
+    pub fn note_built(&self, names: &[&str]) {
+        let sorted = names
+            .windows(2)
+            .all(|w| crate::cv::name_cmp(w[0], w[1]) == std::cmp::Ordering::Less);
+        if !sorted {
+            self.note_unsorted(names.iter().copied());
+        }
+    }
+
+    /// Notes the function `f @@ g` with keys `both`, `f`'s keys `f` and then `g`'s new ones,
+    /// each `f` and `g` in TLC's order of names, as TLC holds it unnormalized
+    /// (`TLC.CombineFcn`), where that order or the order TLC holds `f` or `g` in, as one
+    /// such function itself, may not be TLC's order of names
+    pub fn note_combined(&self, f: &[String], g: &[String], both: &[String]) {
+        let key = |ns: &[String]| {
+            let mut k = ns.to_vec();
+            k.sort();
+            k
+        };
+        let unsorted = self.unsorted.borrow();
+        let held_unsorted = unsorted.contains(&key(f)) || unsorted.contains(&key(g));
+        drop(unsorted);
+        let names: Vec<&str> = both.iter().map(String::as_str).collect();
+        if held_unsorted {
+            self.note_unsorted(names);
+        } else {
+            self.note_built(&names);
+        }
+    }
+
+    /// Notes a record TLC may hold with its fields `names` in some order other than its
+    /// order of names
+    pub fn note_unsorted<'n>(&self, names: impl IntoIterator<Item = &'n str>) {
+        let mut key: Vec<String> = names.into_iter().map(String::from).collect();
+        if key.len() < 2 {
+            return;
+        }
+        key.sort();
+        self.unsorted.borrow_mut().insert(key);
+    }
+
+    /// Notes each record in `v` with two or more fields, which a Java built in an order
+    /// the generator does not keep
+    fn note_unsorted_in(&self, v: &CV) {
+        match v {
+            CV::Rec(fs) => {
+                self.note_unsorted(fs.iter().map(|(n, _)| n.as_str()));
+                fs.iter().for_each(|(_, x)| self.note_unsorted_in(x));
+            }
+            CV::Tup(xs) | CV::Set(xs) => xs.iter().for_each(|x| self.note_unsorted_in(x)),
+            CV::Fun(kv) => kv.iter().for_each(|(k, x)| {
+                self.note_unsorted_in(k);
+                self.note_unsorted_in(x);
+            }),
+            _ => {}
+        }
+    }
+
+    /// The string the Json module's `write` makes of `v`, held as `held`, in the order TLC
+    /// lists values, interned as TLC interns each string value it makes (see `ToString`)
+    fn json(&self, v: &CV, held: &HeldFields, write: JsonWriter) -> R<CV> {
+        let s = self.printed(|p| write(v, Some(p), held))??.0;
+        if let Some(at) = self.made_at() {
+            self.order.intern(&s, at)?;
+        }
+        Ok(CV::Str(s))
     }
 
     /// Starts a frame of `kind` evaluating `name`; every `enter` is matched by a `leave`.
@@ -933,6 +1121,16 @@ impl Builtins {
     /// when TLC interns it
     pub fn evaluates_once(&self) -> bool {
         self.in_frame() || self.startup.get()
+    }
+
+    /// When TLC makes, and interns, a string the current evaluation makes, if it is one TLC
+    /// performs once (`evaluates_once`)
+    pub fn made_at(&self) -> Option<crate::cv::MadeAt> {
+        use crate::cv::MadeAt;
+        self.evaluates_once().then(|| match self.in_post() {
+            true => MadeAt::AfterSearch,
+            false => MadeAt::Startup,
+        })
     }
 
     /// Whether a POSTCONDITION encloses the current evaluation
@@ -1290,7 +1488,7 @@ impl Builtins {
         let written = self.write_file(path, text.as_bytes(), false, mkdirs, OP);
         if written.is_ok() {
             let line = CV::Str(format!("CounterExample written: {shown}"));
-            self.print(self.tlc_string(&line), OP);
+            self.print(self.normalized_string(&line), OP);
         }
         self.leave(true, &name)?;
         written.map(Ok)
@@ -1330,16 +1528,20 @@ impl Builtins {
         Ok((self.view(&p) == FileWas::Dir).then_some(Unwritable::DirAtPath))
     }
 
-    /// `PrintT(v)`, TRUE
+    /// `PrintT(v)`, TRUE, printing `v` as TLC's deep-normalized copy of it
     pub fn print_t(&self, v: &CV) -> CV {
-        self.print(self.tlc_string(v), "PrintT");
+        self.print(self.normalized_string(v), "PrintT");
         CV::Bool(true)
     }
 
-    /// `Print(out, v)`, which is `v`
+    /// `Print(out, v)`, which is `v`, printing each as TLC's deep-normalized copy of it
     pub fn print2(&self, out: &CV, v: &CV) -> CV {
         self.print(
-            format!("{}  {}", self.tlc_string(out), self.tlc_string(v)),
+            format!(
+                "{}  {}",
+                self.normalized_string(out),
+                self.normalized_string(v)
+            ),
             "Print",
         );
         v.clone()
@@ -1368,20 +1570,23 @@ impl Builtins {
 
     /// A TLC module operator `op` applied to constant `args`, or `None` when `op` is not one
     /// this evaluates (or takes other arguments)
-    pub fn tlc(&self, op: &str, args: &[CV]) -> Option<R<CV>> {
-        self.tlc_op(op, args).map(|r| r.map_err(|m| self.fail(m)))
+    pub fn tlc(&self, op: &str, args: &[CV], held: &[HeldFields]) -> Option<R<CV>> {
+        self.tlc_op(op, args, held)
+            .map(|r| r.map_err(|m| self.fail(m)))
     }
 
-    fn tlc_op(&self, op: &str, args: &[CV]) -> Option<R<CV>> {
+    fn tlc_op(&self, op: &str, args: &[CV], held: &[HeldFields]) -> Option<R<CV>> {
+        let held = |i: usize| held.get(i).unwrap_or(HeldFields::UNKNOWN);
         Some(match (op, args) {
-            ("ToString", [v]) => {
-                let s = self.tlc_string(v);
-                if self.evaluates_once() {
-                    self.order.intern(&s);
+            ("ToString", [v]) => self.tlc_string_strict(v, held(0)).and_then(|s| {
+                if let Some(at) = self.made_at() {
+                    self.order.intern(&s, at)?;
                 }
                 Ok(CV::Str(s))
-            }
-            ("TLCEval", [v]) => Ok(v.clone()),
+            }),
+            ("TLCEval", [v]) => self
+                .within_listing_bound(v, "TLCEval", false)
+                .map(|()| v.clone()),
             ("Permutations", [s]) => permutations(s),
             ("RandomElement", [s]) => self.random_element(s),
             ("TLCGet", [k]) => self.tlc_get(k),
@@ -1507,6 +1712,11 @@ impl Builtins {
                     }
                     Ok(CV::fun(domain.into_iter().zip(xs).collect()))
                 }
+                Sym::Interval(lo, hi) if hi >= lo => {
+                    let span = (*hi as i128 - *lo as i128 + 1) as u64;
+                    Ok(CV::Int(*lo + self.below(span) as i64))
+                }
+                Sym::Interval(..) => Err(eval_error("RandomElement of the empty set".into())),
                 _ => Err(eval_error(format!("RandomElement of the infinite set {s}"))),
             },
             _ => Err(eval_error(format!("RandomElement of a non-set {s}"))),
@@ -1901,12 +2111,13 @@ impl Builtins {
     /// `Module!Op`, applied to constant `args`, where `fcns` tells which of them TLC holds as functions
     /// rather than as the tuples or records they equal; `None` when the generator does not
     /// compute it
-    pub fn java(&self, op: &str, args: &[CV], fcns: &[bool]) -> Option<R<CV>> {
-        self.java_op(op, args, fcns)
+    pub fn java(&self, op: &str, args: &[CV], fcns: &[bool], held: &[HeldFields]) -> Option<R<CV>> {
+        self.java_op(op, args, fcns, held)
             .map(|r| r.map_err(|m| self.fail(m)))
     }
 
-    fn java_op(&self, op: &str, args: &[CV], fcns: &[bool]) -> Option<R<CV>> {
+    fn java_op(&self, op: &str, args: &[CV], fcns: &[bool], held: &[HeldFields]) -> Option<R<CV>> {
+        let held = |i: usize| held.get(i).unwrap_or(HeldFields::UNKNOWN);
         if let Some(r) = self.java_classes(op, args, fcns) {
             return Some(r);
         }
@@ -1934,13 +2145,14 @@ impl Builtins {
                 .map(|i| CV::Int(i as i64))
                 .map_err(|_| eval_error(format!("atoi of \"{s}\""))),
             ("IOUtils!atoi", [v]) => Err(eval_error(format!("atoi of a non-string {v}"))),
-            ("Json!ToJson", [v]) => json_node(v).map(|j| CV::Str(j.0)),
-            ("Json!ToJsonArray", [v]) => json_array(v).map(|j| CV::Str(j.0)),
-            ("Json!ToJsonObject", [v]) => json_object(v).map(|j| CV::Str(j.0)),
-            ("Json!JsonSerialize", [CV::Str(p), v]) => self.json_serialize(p, v),
-            ("Json!ndJsonSerialize", [CV::Str(p), v]) => self.nd_json_serialize(p, v),
+            ("Json!ToJson", [v]) => self.json(v, held(0), json_node),
+            ("Json!ToJsonArray", [v]) => self.json(v, held(0), json_array),
+            ("Json!ToJsonObject", [v]) => self.json(v, held(0), json_object),
+            ("Json!JsonSerialize", [CV::Str(p), v]) => self.json_serialize(p, v, held(1)),
+            ("Json!ndJsonSerialize", [CV::Str(p), v]) => self.nd_json_serialize(p, v, held(1)),
             ("Json!JsonDeserialize", [CV::Str(p)]) => self.json_deserialize(p),
             ("Json!ndJsonDeserialize", [CV::Str(p)]) => self.nd_json_deserialize(p),
+            // the CSV writers deep-normalize their argument, so how it is held does not matter
             ("CSV!CSVWrite", [CV::Str(t), v, CV::Str(p)]) => self.csv_write(t, v, p),
             ("CSV!CSVWriteRecord", [r, CV::Str(d), CV::Bool(h), CV::Str(p)]) => {
                 self.csv_write_record(r, d, *h, p)
@@ -1981,7 +2193,7 @@ impl Builtins {
                 Err(eval_error(format!("TLCModelValue of a non-string {v}")))
             }
             ("TLCExt!TLCGetOrDefault", [k, d]) => self.tlc_get_or_default(k, d),
-            ("SVG!SVGElemToString", [e]) => self.svg_elem(e).map(CV::Str),
+            ("SVG!SVGElemToString", [e]) => self.svg_elem(e, held(0)).map(CV::Str),
             ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => ring_node([cx, cy, r, n, m]),
             ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k),
             ("Statistics!ChiSquare", [e, a, CV::Str(alpha)]) => {
@@ -2349,7 +2561,7 @@ impl Builtins {
             "FromCBOR",
             &|m| self.has_model(m),
             &self.order,
-            self.evaluates_once(),
+            self.made_at(),
         )
     }
 
@@ -2390,30 +2602,30 @@ impl Builtins {
             &op,
             &|m| self.has_model(m),
             &self.order,
-            self.evaluates_once(),
+            self.made_at(),
         )
     }
 
-    fn json_serialize(&self, path: &str, v: &CV) -> R<CV> {
+    fn json_serialize(&self, path: &str, v: &CV, held: &HeldFields) -> R<CV> {
         if !matches!(v, CV::Tup(_) | CV::Rec(_)) {
             return Err(eval_error(format!(
                 "JsonSerialize of {v}, which is not a sequence or record"
             )));
         }
-        let text = json_node(v)?.0;
+        let text = self.printed(|p| json_node(v, Some(p), held))??.0;
         self.write_file(path, text.as_bytes(), false, true, "JsonSerialize")?;
         Ok(CV::Bool(true))
     }
 
-    fn nd_json_serialize(&self, path: &str, v: &CV) -> R<CV> {
+    fn nd_json_serialize(&self, path: &str, v: &CV, held: &HeldFields) -> R<CV> {
         let CV::Tup(xs) = v else {
             return Err(eval_error(format!(
                 "ndJsonSerialize of {v}, which is not a sequence"
             )));
         };
         let mut text = String::new();
-        for x in xs {
-            text.push_str(&json_node(x)?.0);
+        for (i, x) in xs.iter().enumerate() {
+            text.push_str(&self.printed(|p| json_node(x, Some(p), held.elem(i)))??.0);
             text.push('\n');
         }
         self.write_file(path, text.as_bytes(), false, true, "ndJsonSerialize")?;
@@ -2424,7 +2636,10 @@ impl Builtins {
         let text = self.read_file(path, "JsonDeserialize")?;
         let j: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| eval_error(format!("JsonDeserialize: {path}: {e}")))?;
-        from_json(&j)
+        let v = from_json(&j)?;
+        // the Java builds each record with its fields in the file's order
+        self.note_unsorted_in(&v);
+        Ok(v)
     }
 
     fn nd_json_deserialize(&self, path: &str) -> R<CV> {
@@ -2441,33 +2656,34 @@ impl Builtins {
             })?;
             out.push(from_json(&j)?);
         }
-        Ok(CV::Tup(out))
+        let v = CV::Tup(out);
+        self.note_unsorted_in(&v);
+        Ok(v)
     }
 
+    /// CSVWrite: `template` formatted with the values of `v`, each as TLC prints it, appended
+    /// as a line. TLC deep-normalizes `v` first (`CSV.write`), so every record in it, also
+    /// one built right there, lists its fields in TLC's order of names
     fn csv_write(&self, template: &str, v: &CV, path: &str) -> R<CV> {
         let CV::Tup(xs) = v else {
             return Err(eval_error(format!(
                 "CSVWrite of {v}, which is not a sequence"
             )));
         };
-        let params: Vec<String> = xs.iter().map(|x| self.tlc_string(x)).collect();
+        let params: Vec<String> = xs.iter().map(|x| self.normalized_string(x)).collect();
         let mut line = java_format(template, &params)?;
         line.push_str(if cfg!(windows) { "\r\n" } else { "\n" });
         self.write_file(path, line.as_bytes(), true, false, "CSVWrite")?;
         Ok(CV::Bool(true))
     }
+
     /// CSVWriteRecord: the record's field names (when `headers` holds) and then its values,
-    /// each as TLC prints it, joined by `delim`, appended as lines
+    /// each as TLC prints it, joined by `delim`, appended as lines. TLC deep-normalizes the
+    /// record first (`CSV.writeRecord`), so its fields and every record in its values are in
+    /// TLC's order of names, which `record_fields` keeps
     fn csv_write_record(&self, r: &CV, delim: &str, headers: bool, path: &str) -> R<CV> {
         let fields = record_fields(r)
             .ok_or_else(|| eval_error(format!("CSVWriteRecord of {r}, which is not a record")))?;
-        // TLC writes the fields in its order of their names, which is when it first saw them
-        let java = self.java_records.borrow();
-        let printer = Printer {
-            order: &self.order,
-            java: &java,
-        };
-        let fields = record_in_order(r, &fields, Some(&printer));
         let nl = if cfg!(windows) { "\r\n" } else { "\n" };
         let mut text = String::new();
         if headers {
@@ -2475,7 +2691,10 @@ impl Builtins {
             text.push_str(&names.join(delim));
             text.push_str(nl);
         }
-        let vals: Vec<String> = fields.iter().map(|(_, v)| self.tlc_string(v)).collect();
+        let vals: Vec<String> = fields
+            .iter()
+            .map(|(_, v)| self.normalized_string(v))
+            .collect();
         text.push_str(&vals.join(delim));
         text.push_str(nl);
         self.write_file(path, text.as_bytes(), true, false, "CSVWriteRecord")?;
@@ -2589,10 +2808,10 @@ impl Builtins {
                 .into_iter()
                 // TLC passes a string as it is and any other value as it prints it
                 .map(|(k, v)| match v {
-                    CV::Str(s) => (k, s),
-                    v => (k, self.tlc_string(&v)),
+                    CV::Str(s) => Ok((k, s)),
+                    v => Ok((k, self.held_string(&v, HeldFields::UNKNOWN)?)),
                 })
-                .collect(),
+                .collect::<R<_>>()?,
         };
         if argv.is_empty() {
             return Err(eval_error(format!("{op} of an empty command")));
@@ -3018,9 +3237,10 @@ impl Builtins {
 }
 
 impl Builtins {
-    /// SVG's SVGElemToString: the element's tag with its attributes in TLC's order of their
-    /// names, its inner text with `<<` and `>>` escaped, then its children
-    fn svg_elem(&self, e: &CV) -> R<String> {
+    /// SVG's SVGElemToString of element `e`, held as `held`: the element's tag with its
+    /// attributes, its inner text with `<<` and `>>` escaped, then its children, the
+    /// attributes and a record of children in the order TLC holds them (`held_order`)
+    fn svg_elem(&self, e: &CV, held: &HeldFields) -> R<String> {
         let bad = |m: String| eval_error(format!("SVGElemToString: {m}"));
         let CV::Rec(_) = e else {
             return Err(bad(format!("an SVG element must be a record, not {e}")));
@@ -3031,12 +3251,12 @@ impl Builtins {
             Err(_) => Err(bad(format!("{e} has no field {f}"))),
         };
         let name = string("name")?;
-        let attrs = e
+        let attrs_v = e
             .field("attrs")
             .map_err(|_| bad(format!("{e} has no field attrs")))?;
-        let attrs = record_fields(&attrs)
-            .ok_or_else(|| bad(format!("the attributes {attrs} are not a record")))?;
-        let attrs = self.in_tlc_order(&attrs, "SVGElemToString")?;
+        let attrs = record_fields(&attrs_v)
+            .ok_or_else(|| bad(format!("the attributes {attrs_v} are not a record")))?;
+        let attrs = self.held_order(&attrs_v, &attrs, held.field("attrs"), SvgRead::Attrs)?;
         let mut out = format!("<{name}");
         for (n, v) in attrs {
             let CV::Str(v) = v else {
@@ -3053,27 +3273,58 @@ impl Builtins {
         let children = e
             .field("children")
             .map_err(|_| bad(format!("{e} has no field children")))?;
-        let children: Vec<CV> = match &children {
-            CV::Tup(xs) => xs.clone(),
+        let kids = held.field("children");
+        let children: Vec<(CV, &HeldFields)> = match &children {
+            CV::Tup(xs) => xs
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (x.clone(), kids.elem(i)))
+                .collect(),
             CV::Rec(fs) => self
-                .in_tlc_order(fs, "SVGElemToString")?
+                .held_order(&children, fs, kids, SvgRead::Children)?
                 .into_iter()
-                .map(|(_, v)| v)
+                .map(|(n, v)| (v, kids.field(&n)))
                 .collect(),
             CV::Fun(kv) => self
                 .order
                 .sort_graph(kv.clone())
                 .ok_or("SVGElemToString of children on keys TLC orders by when it first saw them")?
                 .into_iter()
-                .map(|(_, v)| v)
+                .map(|(_, v)| (v, kids.member()))
                 .collect(),
             v => return Err(bad(format!("the children {v} are not a tuple or function"))),
         };
-        for c in &children {
-            out.push_str(&self.svg_elem(c)?);
+        for (c, h) in &children {
+            out.push_str(&self.svg_elem(c, h)?);
         }
         let _ = write!(out, "</{name}>");
         Ok(out)
+    }
+
+    /// Record `v`'s fields `fs`, held as `held`, in the order `SVGElemToString` lists them,
+    /// read as `read`: in TLC's order of names, which it needs to know, for a value held
+    /// normalized and for a function whose attributes the Java's `toRcd` normalizes; else
+    /// as TLC prints the record (`Printer::fields`), which is as built for a record built
+    /// right there, and stops as not known for any other record the spec builds out of
+    /// TLC's order, which TLC may hold as built or normalized
+    fn held_order(
+        &self,
+        v: &CV,
+        fs: &[(String, CV)],
+        held: &HeldFields,
+        read: SvgRead,
+    ) -> R<Vec<(String, CV)>> {
+        let fs = self.in_tlc_order(fs, "SVGElemToString")?;
+        match (held, read) {
+            (HeldFields::Normalized, _) | (HeldFields::Function, SvgRead::Attrs) => Ok(fs),
+            (
+                HeldFields::Record(_) | HeldFields::Tuple(_) | HeldFields::Unknown,
+                SvgRead::Attrs | SvgRead::Children,
+            )
+            | (HeldFields::Function, SvgRead::Children) => self
+                .printed(|p| record_in_order(v, &fs, Some(p), held))
+                .map_err(|e| format!("SVGElemToString of {e}")),
+        }
     }
 
     /// A record's fields in TLC's order, which an operator that lists them in that order
@@ -3081,6 +3332,16 @@ impl Builtins {
     fn in_tlc_order(&self, fs: &[(String, CV)], op: &str) -> R<Vec<(String, CV)>> {
         in_tlc_order(fs, &self.order, op)
     }
+}
+
+/// How `SVGElemToString` reads a record-like part of an element, which decides whether a
+/// function's order is normalized
+#[derive(Clone, Copy, Debug)]
+enum SvgRead {
+    /// The attributes, which `toRcd` makes a record of, normalizing a function first
+    Attrs,
+    /// The children, a function among which `toFcnRcd` passes on as TLC holds it
+    Children,
 }
 
 /// SVG's NodeOfRingNetwork(cx, cy, r, n, m): node `n` of `m` spaced evenly on the circle
@@ -3651,6 +3912,178 @@ pub fn refused_recursion(msg: &str) -> Option<String> {
         .then(|| name.to_string())
 }
 
+/// The one kind of scalar a graph's nodes and edge endpoints all are. TLC's `compareTo` orders
+/// two scalars of one kind totally and without error, and normalizing them changes nothing, so
+/// its UndirectedGraphs override reads such a graph without error and finds an endpoint among
+/// the nodes by equality alone
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScalarKind {
+    Int,
+    Bool,
+    Str,
+    /// Model values of one type (`model_type`), None for untyped ones. TLC stops comparing
+    /// model values of two types, and an untyped one beside a typed one is refused with them
+    Model(Option<char>),
+}
+
+impl ScalarKind {
+    /// The kind of `v`, None where it is no scalar
+    fn of(v: &CV) -> Option<Self> {
+        Some(match v {
+            CV::Int(_) => ScalarKind::Int,
+            CV::Bool(_) => ScalarKind::Bool,
+            CV::Str(_) => ScalarKind::Str,
+            CV::Model(m) => ScalarKind::Model(crate::cv::model_type(m)),
+            _ => return None,
+        })
+    }
+}
+
+/// The kind every scalar of one graph shares, fixed by the first one read. A record, function,
+/// tuple or set as a node or endpoint, or scalars of two kinds, are refused: whether TLC stops
+/// comparing them depends on its intern order, the direction of each comparison and how it
+/// normalizes the values inside, which the generator does not model
+#[derive(Default)]
+struct GraphScalars(Option<ScalarKind>);
+
+impl GraphScalars {
+    /// Reads `v`, a node or an endpoint of the graph `what` names
+    fn read(&mut self, v: &CV, what: impl Fn() -> String) -> R<()> {
+        let Some(kind) = ScalarKind::of(v) else {
+            return Err(format!(
+                "UndirectedGraphs!ConnectedComponents of {}, whose {v} is no integer, Boolean, string or model value",
+                what()
+            ));
+        };
+        match self.0 {
+            Some(k) if k != kind => Err(format!(
+                "UndirectedGraphs!ConnectedComponents of {}, whose {v} is another kind of value than its other nodes and endpoints",
+                what()
+            )),
+            _ => {
+                self.0 = Some(kind);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The nodes of a graph TLC's UndirectedGraphs override reads, all scalars of one kind
+pub struct UndirectedNodes {
+    /// The nodes, in the generator's order
+    pub list: Vec<CV>,
+    /// The kind the nodes share, None for no nodes
+    kind: GraphScalars,
+}
+
+/// What TLC's UndirectedGraphs override makes of one element of a graph's edge set
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UndirectedEdge {
+    /// No edge: no set of one or two elements, or one with an endpoint that is no node
+    Skipped,
+    /// An edge between the nodes at these positions of `UndirectedNodes::list`, the same one
+    /// twice for a self-loop
+    Joins(usize, usize),
+}
+
+impl UndirectedNodes {
+    /// The nodes `nodes`, refused unless all are scalars of one kind
+    pub fn new(nodes: Vec<CV>) -> R<Self> {
+        let mut kind = GraphScalars::default();
+        for n in &nodes {
+            kind.read(n, || format!("the nodes {}", CV::Set(nodes.clone())))?;
+        }
+        Ok(UndirectedNodes { list: nodes, kind })
+    }
+
+    /// What each of `edges` adds, as TLC's override reads it: a set of two nodes, or of one
+    /// for a self-loop; any other value adds no edge. TLC sorts the edges together and each
+    /// edge, so the generator answers only where every edge is a set of scalars of the nodes'
+    /// kind or every edge is such a scalar, which no sort and no lookup stops on, and refuses
+    /// any other edges, whatever a state may hold of them
+    pub fn edges(&self, edges: &[CV]) -> R<Vec<UndirectedEdge>> {
+        let what = || format!("the edges {}", CV::Set(edges.to_vec()));
+        let mut kind = GraphScalars(self.kind.0);
+        let sets = edges.iter().filter(|e| matches!(e, CV::Set(_))).count();
+        if sets != 0 && sets != edges.len() {
+            return Err(format!(
+                "UndirectedGraphs!ConnectedComponents of {}, which mix sets and other values",
+                what()
+            ));
+        }
+        let position = |x: &CV| self.list.iter().position(|n| n == x);
+        edges
+            .iter()
+            .map(|e| {
+                let CV::Set(xs) = e else {
+                    kind.read(e, what)?;
+                    return Ok(UndirectedEdge::Skipped);
+                };
+                for x in xs {
+                    kind.read(x, what)?;
+                }
+                let joins = |a: &CV, b: &CV| match (position(a), position(b)) {
+                    (Some(i), Some(j)) => UndirectedEdge::Joins(i, j),
+                    _ => UndirectedEdge::Skipped,
+                };
+                Ok(match xs.as_slice() {
+                    [a] => joins(a, a),
+                    [a, b] => joins(a, b),
+                    _ => UndirectedEdge::Skipped,
+                })
+            })
+            .collect()
+    }
+}
+
+/// `UndirectedGraphs!ConnectedComponents(g)` on a constant graph, as TLC's Java override
+/// computes it, where the definition ranges over the infinite `Seq(S)`: the nodes joined by
+/// the edges whose endpoints are both nodes, as a set of sets. A graph TLC would stop on, as
+/// one that is no record or whose node or edge field is no set it can list, is refused, as is
+/// one whose nodes and endpoints are not all scalars of one kind (`UndirectedNodes`). TLC reads
+/// the graph with `toRcd`, which stops on a function with any key that is no string, and a
+/// function whose keys are all strings is a `CV::Rec`, so any other value is refused
+pub fn connected_components(g: &CV) -> R<CV> {
+    let CV::Rec(fields) = g else {
+        return Err(format!(
+            "UndirectedGraphs!ConnectedComponents of {g}, which is no record"
+        ));
+    };
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.elems())
+            .ok_or_else(|| {
+                format!("UndirectedGraphs!ConnectedComponents of {g}, which has no {name} field")
+            })?
+    };
+    let nodes = UndirectedNodes::new(field("node")?)?;
+    let edges = nodes.edges(&field("edge")?)?;
+    // each node's representative, joined along every edge between nodes
+    let mut rep: Vec<usize> = (0..nodes.list.len()).collect();
+    fn find(rep: &mut [usize], i: usize) -> usize {
+        let mut r = i;
+        while rep[r] != r {
+            r = rep[r];
+        }
+        rep[i] = r;
+        r
+    }
+    for e in edges {
+        if let UndirectedEdge::Joins(i, j) = e {
+            let (ri, rj) = (find(&mut rep, i), find(&mut rep, j));
+            rep[rj] = ri;
+        }
+    }
+    let mut comps: BTreeMap<usize, Vec<CV>> = BTreeMap::new();
+    for (i, n) in nodes.list.iter().enumerate() {
+        let r = find(&mut rep, i);
+        comps.entry(r).or_default().push(n.clone());
+    }
+    Ok(CV::listed(comps.into_values().map(CV::listed).collect()))
+}
+
 /// `Permutations(s)`: every bijection on a constant finite set, listed for at most
 /// `LISTED_PERMUTATIONS` elements and held as `Permutations(s)` past that, so membership and
 /// `Cardinality` need no listing
@@ -3715,39 +4148,266 @@ pub fn sort_seq(xs: Vec<CV>, mut less: impl FnMut(&CV, &CV) -> R<bool>) -> R<CV>
     Ok(CV::Tup(out))
 }
 
-/// `v` as TLC's `ToString` and `PrintT` write it
-pub fn to_tlc_string(v: &CV) -> String {
-    to_tlc_string_in(v, None)
+/// TLC's `enumBound`: TLC lists a set of functions, records or tuples it writes when it has
+/// fewer members than this, and writes it as an expression otherwise
+const TLC_ENUM_BOUND: u64 = 2000;
+
+/// TLC lists `SUBSET S` it writes when `S` has fewer members than this, and writes it as
+/// `SUBSET S` otherwise
+const TLC_LISTED_SUBSET_BASE: usize = 7;
+
+/// Raises the errors TLC's `ToString` raises writing `v`, and refuses a set TLC would write as
+/// an expression, which [`write_tlc`] lists: TLC lists a set it holds described only when it
+/// is small, and fails where counting or listing it fails
+fn check_strict_string(v: &CV) -> R<()> {
+    let members = |v: &CV| v.elems()?.iter().try_for_each(check_strict_string);
+    let as_written = || {
+        Err(
+            "ToString of a large set of functions, records, tuples or subsets, which TLC writes as an expression the generator does not reproduce"
+                .to_string(),
+        )
+    };
+    let sym = match v {
+        CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => return Ok(()),
+        // the generator lists SUBSET S for a small S, which TLC writes as SUBSET S from 7
+        // members on
+        CV::Set(_)
+            if v.powerset_base()
+                .is_some_and(|b| b.len() >= TLC_LISTED_SUBSET_BASE) =>
+        {
+            return as_written();
+        }
+        CV::Tup(xs) | CV::Set(xs) => return xs.iter().try_for_each(check_strict_string),
+        CV::Rec(fs) => return fs.iter().try_for_each(|(_, x)| check_strict_string(x)),
+        CV::Fun(kv) => {
+            return kv.iter().try_for_each(|(k, x)| {
+                check_strict_string(k)?;
+                check_strict_string(x)
+            });
+        }
+        CV::Sym(sym) => sym,
+    };
+    let product_len = |parts: &mut dyn Iterator<Item = &CV>| -> R<u64> {
+        let mut n = 1u64;
+        for s in parts {
+            let k = s.tlc_size()?;
+            if k == 0 {
+                return Ok(0);
+            }
+            if n <= i32::MAX as u64 {
+                n *= k;
+            }
+        }
+        Ok(n)
+    };
+    match &**sym {
+        // TLC's AnySet.toString writes "ANY" without enumerating, like Nat, Int and STRING
+        Sym::Nat | Sym::Int | Sym::Str | Sym::Any | Sym::Interval(..) => Ok(()),
+        Sym::Seq(e) => check_strict_string(e),
+        // TLC lists a union or difference to write it, which fails on an infinite side
+        Sym::Cup(xs) => {
+            for x in xs {
+                if !x.finite()? {
+                    return Err(eval_error(format!(
+                        "Attempted to enumerate {v}, which TLC cannot list, to compute ToString"
+                    )));
+                }
+            }
+            members(v)
+        }
+        Sym::Diff(..) => Err(eval_error(format!(
+            "Attempted to enumerate {v}, which TLC cannot list, to compute ToString"
+        ))),
+        Sym::Perms(_) => members(v),
+        // TLC lists a lazy set to write it, which fails past -maxSetSize
+        Sym::Unlisted(_) => Err(format!(
+            "ToString of {v}, which TLC lists past -maxSetSize to write"
+        )),
+        Sym::Subset(b) => {
+            if b.tlc_size()? < TLC_LISTED_SUBSET_BASE as u64 {
+                members(v)
+            } else {
+                as_written()
+            }
+        }
+        Sym::FuncSet(d, c) => {
+            // TLC's count, which stops multiplying past 32 bits rather than failing
+            let n = if d.tlc_is_empty()? {
+                1
+            } else {
+                let (dn, cn) = (d.tlc_size()?, c.tlc_size()?);
+                if cn <= 1 {
+                    cn
+                } else {
+                    let mut n = 1u64;
+                    for _ in 0..dn {
+                        if n > i32::MAX as u64 {
+                            break;
+                        }
+                        n *= cn;
+                    }
+                    n
+                }
+            };
+            if n < TLC_ENUM_BOUND {
+                members(v)
+            } else {
+                as_written()
+            }
+        }
+        Sym::RecSet(fs) => {
+            if product_len(&mut fs.iter().map(|(_, s)| s))? < TLC_ENUM_BOUND {
+                members(v)
+            } else {
+                as_written()
+            }
+        }
+        Sym::Product(ss) => {
+            if product_len(&mut ss.iter())? < TLC_ENUM_BOUND {
+                members(v)
+            } else {
+                as_written()
+            }
+        }
+    }
 }
 
-/// `v` as TLC writes it, with sets, records and functions in TLC's order `ord` where it is
-/// known: TLC normalizes a value before it prints it, and orders strings, field names and
-/// model values by when it first saw them
-pub fn to_tlc_string_in(v: &CV, ord: Option<&Printer>) -> String {
+/// `v` as TLC prints it normalized: a `CV` lists its names in TLC's order, so only a value
+/// TLC holds unnormalized (`to_tlc_string_in` with a `Printer`) prints otherwise
+pub fn to_tlc_string(v: &CV) -> String {
+    to_tlc_string_in(v, None, HeldFields::NORMALIZED)
+}
+
+/// `v`, held as `held`, as TLC writes it, with sets, records and functions in TLC's order
+/// `ord` where it is known: TLC normalizes a set before it prints it, and orders strings,
+/// field names and model values by when it first saw them, but prints a record it has not
+/// normalized in the order it was built (`HeldFields`)
+pub fn to_tlc_string_in(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> String {
     let mut s = String::new();
-    write_tlc(&mut s, v, ord);
+    write_tlc(&mut s, v, ord, held);
     s
 }
 
-/// How TLC orders what it prints: the model's order of names, and the records its Java
-/// built, which keep the Java's order of their fields
-pub struct Printer<'a> {
-    pub order: &'a TlcOrder,
-    /// Each record TLC's Java built, with its fields as the Java lists them
-    pub java: &'a [(CV, Vec<String>)],
+/// How TLC holds the records in a value it prints or writes without normalizing it
+/// (`ToString`, `IOEnvExec`'s variables and the Json writers, but not the CSV writers, which
+/// deep-normalize their argument): TLC builds a record with its fields in the
+/// order its constructor writes them and keeps that order until it normalizes the record,
+/// as comparing, fingerprinting or deep-normalizing it does (`RecordValue.normalize`),
+/// which sorts them by when TLC interned each name. A `CV` keeps only the normalized order,
+/// so the caller tells how TLC holds the value from where it comes from
+#[derive(Clone, Debug, PartialEq)]
+pub enum HeldFields {
+    /// Every record in it normalized, as in a constant definition TLC computed at startup
+    /// (`SpecProcessor.evalConstantDefn`) and in what `Print` deep-normalizes
+    Normalized,
+    /// A record a constructor builds right there, its fields as written, each held as given
+    Record(Vec<(String, HeldFields)>),
+    /// A tuple built right there, each element held as given
+    Tuple(Vec<HeldFields>),
+    /// A function TLC holds as one (`FcnRcdValue` or `FcnLambdaValue`), as a function
+    /// constructor, `:>`, `@@` or an EXCEPT of one builds it: its `toRcd` normalizes it,
+    /// but it is not known whether TLC holds the function itself normalized
+    Function,
+    /// Not known, so a record some constructor builds with its fields out of TLC's order
+    /// may be held either way
+    Unknown,
 }
 
-fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>) {
-    let list = |o: &mut String, xs: &[CV], open: &str, close: &str| {
-        o.push_str(open);
-        for (i, x) in xs.iter().enumerate() {
-            if i > 0 {
-                o.push_str(", ");
+impl HeldFields {
+    pub const NORMALIZED: &'static HeldFields = &HeldFields::Normalized;
+    pub const UNKNOWN: &'static HeldFields = &HeldFields::Unknown;
+
+    /// How field `name` of a record held as this is held
+    fn field(&self, name: &str) -> &HeldFields {
+        match self {
+            HeldFields::Normalized => HeldFields::NORMALIZED,
+            HeldFields::Record(fs) => fs
+                .iter()
+                .find(|(n, _)| n == name)
+                .map_or(HeldFields::UNKNOWN, |(_, h)| h),
+            HeldFields::Tuple(_) | HeldFields::Function | HeldFields::Unknown => {
+                HeldFields::UNKNOWN
             }
-            write_tlc(o, x, ord);
         }
-        o.push_str(close);
-    };
+    }
+
+    /// How element `i` (0-based) of a tuple held as this is held
+    pub fn elem(&self, i: usize) -> &HeldFields {
+        match self {
+            HeldFields::Normalized => HeldFields::NORMALIZED,
+            HeldFields::Tuple(xs) => xs.get(i).unwrap_or(HeldFields::UNKNOWN),
+            HeldFields::Record(_) | HeldFields::Function | HeldFields::Unknown => {
+                HeldFields::UNKNOWN
+            }
+        }
+    }
+
+    /// How a member of a set, or a key or value of a function, held as this is held: a set
+    /// TLC normalizes compares its members, normalizing some but not all of their records
+    fn member(&self) -> &HeldFields {
+        match self {
+            HeldFields::Normalized => HeldFields::NORMALIZED,
+            HeldFields::Record(_)
+            | HeldFields::Tuple(_)
+            | HeldFields::Function
+            | HeldFields::Unknown => HeldFields::UNKNOWN,
+        }
+    }
+}
+
+/// How TLC orders what it prints: the model's order of names, the records its Java built,
+/// which keep the Java's order of their fields, and the records built out of that order
+pub struct Printer<'a> {
+    order: &'a TlcOrder,
+    /// Each record TLC's Java built, with its fields as the Java lists them
+    java: &'a [(CV, Vec<String>)],
+    /// The field names of each record built out of TLC's order (`Builtins::note_built`)
+    unsorted: &'a BTreeSet<Vec<String>>,
+    /// The fields of the first record printed whose order TLC may hold either way
+    unknown: RefCell<Option<Vec<String>>>,
+}
+
+impl Printer<'_> {
+    /// Record `v`'s fields `fs`, held as `held`, in the order TLC prints them: as built for
+    /// a record built right there, as the Java listed them for one the Java built, else in
+    /// TLC's order of names, which `fs` keeps. A record no constructor builds out of that
+    /// order is held in it either way; any other record not known normalized is noted as
+    /// one whose order is not known
+    fn fields(&self, v: &CV, fs: &[(String, CV)], held: &HeldFields) -> Vec<(String, CV)> {
+        match held {
+            HeldFields::Normalized => return fs.to_vec(),
+            HeldFields::Record(written)
+                if written.len() == fs.len()
+                    && written.iter().all(|(n, _)| fs.iter().any(|(f, _)| f == n)) =>
+            {
+                return written
+                    .iter()
+                    .filter_map(|(n, _)| fs.iter().find(|(f, _)| f == n).cloned())
+                    .collect();
+            }
+            // a function `toFcnRcd` passes on as held, as `ToString` and the Json writers
+            // read it, is held in an order not known, as any other value
+            HeldFields::Record(_)
+            | HeldFields::Tuple(_)
+            | HeldFields::Function
+            | HeldFields::Unknown => {}
+        }
+        if let Some((_, java)) = self.java.iter().find(|(x, _)| x == v) {
+            return java
+                .iter()
+                .filter_map(|n| fs.iter().find(|(f, _)| f == n).cloned())
+                .collect();
+        }
+        let mut names: Vec<String> = fs.iter().map(|(n, _)| n.clone()).collect();
+        names.sort();
+        if self.unsorted.contains(&names) {
+            self.unknown.borrow_mut().get_or_insert(names);
+        }
+        fs.to_vec()
+    }
+}
+
+fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) {
     match v {
         CV::Bool(b) => o.push_str(if *b { "TRUE" } else { "FALSE" }),
         CV::Int(i) => {
@@ -3769,38 +4429,56 @@ fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>) {
             o.push('"');
         }
         CV::Model(m) => o.push_str(m),
-        CV::Tup(xs) => list(o, xs, "<<", ">>"),
-        CV::Set(xs) => match ord.and_then(|t| t.order.sort(xs)) {
-            Some(sorted) => list(o, &sorted, "{", "}"),
-            None => list(o, xs, "{", "}"),
-        },
+        CV::Tup(xs) => {
+            o.push_str("<<");
+            for (i, x) in xs.iter().enumerate() {
+                if i > 0 {
+                    o.push_str(", ");
+                }
+                write_tlc(o, x, ord, held.elem(i));
+            }
+            o.push_str(">>");
+        }
+        CV::Set(xs) => {
+            let member = held.member();
+            let sorted = ord.and_then(|t| t.order.sort(xs));
+            o.push('{');
+            for (i, x) in sorted.as_deref().unwrap_or(xs).iter().enumerate() {
+                if i > 0 {
+                    o.push_str(", ");
+                }
+                write_tlc(o, x, ord, member);
+            }
+            o.push('}');
+        }
         // TLC prints a function from strings as a record only when every string is a name
         CV::Rec(fs) if !fs.iter().all(|(n, _)| is_field_name(n)) => {
-            let fs = record_in_order(v, fs, ord);
+            let fs = record_in_order(v, fs, ord, held);
             o.push('(');
             for (i, (n, x)) in fs.iter().enumerate() {
                 if i > 0 {
                     o.push_str(" @@ ");
                 }
-                write_tlc(o, &CV::Str(n.clone()), ord);
+                write_tlc(o, &CV::Str(n.clone()), ord, HeldFields::NORMALIZED);
                 o.push_str(" :> ");
-                write_tlc(o, x, ord);
+                write_tlc(o, x, ord, held.field(n));
             }
             o.push(')');
         }
         CV::Rec(fs) => {
-            let fs = record_in_order(v, fs, ord);
+            let fs = record_in_order(v, fs, ord, held);
             o.push('[');
             for (i, (n, x)) in fs.iter().enumerate() {
                 if i > 0 {
                     o.push_str(", ");
                 }
                 let _ = write!(o, "{n} |-> ");
-                write_tlc(o, x, ord);
+                write_tlc(o, x, ord, held.field(n));
             }
             o.push(']');
         }
         CV::Fun(kv) => {
+            let member = held.member();
             let kv = ord
                 .and_then(|t| t.order.sort_graph(kv.clone()))
                 .unwrap_or_else(|| kv.clone());
@@ -3809,19 +4487,16 @@ fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>) {
                 if i > 0 {
                     o.push_str(" @@ ");
                 }
-                write_tlc(o, k, ord);
+                write_tlc(o, k, ord, member);
                 o.push_str(" :> ");
-                write_tlc(o, x, ord);
+                write_tlc(o, x, ord, member);
             }
             o.push(')');
         }
         // TLC lists a finite set it holds described, such as [S -> T], when it prints it
         CV::Sym(s) => match v.elems() {
-            Ok(xs) => match ord.and_then(|t| t.order.sort(&xs)) {
-                Some(sorted) => list(o, &sorted, "{", "}"),
-                None => list(o, &xs, "{", "}"),
-            },
-            Err(_) => write_sym(o, s, ord),
+            Ok(xs) => write_tlc(o, &CV::Set(xs), ord, held),
+            Err(_) => write_sym(o, s, ord, held.member()),
         },
     }
 }
@@ -3833,21 +4508,16 @@ fn is_field_name(s: &str) -> bool {
         && s.chars().any(|c| c.is_ascii_alphabetic())
 }
 
-/// Record `v`'s fields `fs` in the order TLC prints them: as its Java listed them for a
-/// record the Java built, else in TLC's order of names where it is known, else as held (by
-/// name). A record the spec builds equal to one the Java built prints as the Java's does
-fn record_in_order(v: &CV, fs: &[(String, CV)], ord: Option<&Printer>) -> Vec<(String, CV)> {
-    if let Some((_, java)) = ord.and_then(|p| p.java.iter().find(|(x, _)| x == v)) {
-        return java
-            .iter()
-            .filter_map(|n| fs.iter().find(|(f, _)| f == n).cloned())
-            .collect();
-    }
-    // a name the table lacks may be one TLC's Java interned itself, which may come before
-    // the spec's names rather than after them
-    let names: Vec<CV> = fs.iter().map(|(n, _)| CV::Str(n.clone())).collect();
-    match ord.and_then(|t| t.order.members(&names.iter().collect::<Vec<_>>())) {
-        Some(ix) => ix.into_iter().map(|i| fs[i].clone()).collect(),
+/// Record `v`'s fields `fs`, held as `held`, in the order TLC prints them (`Printer::fields`),
+/// or as held (by name) without a `Printer`
+fn record_in_order(
+    v: &CV,
+    fs: &[(String, CV)],
+    ord: Option<&Printer>,
+    held: &HeldFields,
+) -> Vec<(String, CV)> {
+    match ord {
+        Some(p) => p.fields(v, fs, held),
         None => fs.to_vec(),
     }
 }
@@ -3864,13 +4534,14 @@ fn in_tlc_order(fs: &[(String, CV)], ord: &TlcOrder, op: &str) -> R<Vec<(String,
     Ok(ix.into_iter().map(|i| fs[i].clone()).collect())
 }
 
-fn write_sym(o: &mut String, s: &Sym, ord: Option<&Printer>) {
+/// A described set as TLC prints it, each value in it held as `held`
+fn write_sym(o: &mut String, s: &Sym, ord: Option<&Printer>, held: &HeldFields) {
     let join = |o: &mut String, xs: &[CV], sep: &str| {
         for (i, x) in xs.iter().enumerate() {
             if i > 0 {
                 o.push_str(sep);
             }
-            write_tlc(o, x, ord);
+            write_tlc(o, x, ord, held);
         }
     };
     match s {
@@ -3880,19 +4551,19 @@ fn write_sym(o: &mut String, s: &Sym, ord: Option<&Printer>) {
         Sym::Str => o.push_str("STRING"),
         Sym::Seq(e) => {
             o.push_str("Seq(");
-            write_tlc(o, e, ord);
+            write_tlc(o, e, ord, held);
             o.push(')');
         }
         Sym::FuncSet(d, c) => {
             o.push('[');
-            write_tlc(o, d, ord);
+            write_tlc(o, d, ord, held);
             o.push_str(" -> ");
-            write_tlc(o, c, ord);
+            write_tlc(o, c, ord, held);
             o.push(']');
         }
         Sym::Subset(b) => {
             o.push_str("SUBSET ");
-            write_tlc(o, b, ord);
+            write_tlc(o, b, ord, held);
         }
         Sym::RecSet(fs) => {
             o.push('[');
@@ -3901,27 +4572,35 @@ fn write_sym(o: &mut String, s: &Sym, ord: Option<&Printer>) {
                     o.push_str(", ");
                 }
                 let _ = write!(o, "{n} : ");
-                write_tlc(o, x, ord);
+                write_tlc(o, x, ord, held);
             }
             o.push(']');
         }
         Sym::Product(xs) => join(o, xs, " \\X "),
         Sym::Cup(xs) => join(o, xs, " \\cup "),
+        Sym::Unlisted(x) => write_tlc(o, x, ord, held),
         Sym::Diff(a, b) => {
-            write_tlc(o, a, ord);
+            write_tlc(o, a, ord, held);
             o.push_str(" \\ ");
-            write_tlc(o, b, ord);
+            write_tlc(o, b, ord, held);
         }
         Sym::Perms(b) => {
             o.push_str("Permutations(");
-            write_tlc(o, b, ord);
+            write_tlc(o, b, ord, held);
             o.push(')');
+        }
+        Sym::Interval(lo, hi) if hi < lo => o.push_str("{}"),
+        Sym::Interval(lo, hi) => {
+            let _ = write!(o, "{lo}..{hi}");
         }
     }
 }
 
 /// JSON text, as Gson writes it compactly
 pub struct Json(pub String);
+
+/// One of the Json module's writers (`json_node`, `json_array`, `json_object`)
+type JsonWriter = fn(&CV, Option<&Printer>, &HeldFields) -> R<Json>;
 
 fn json_string(o: &mut String, s: &str) {
     o.push('"');
@@ -3947,91 +4626,119 @@ fn json_string(o: &mut String, s: &str) {
     o.push('"');
 }
 
-/// `v` as the Json module's `getNode` converts it: records and functions as objects (a
-/// function on 1..n as an array), sequences and sets as arrays, model values as strings
-fn json_node(v: &CV) -> R<Json> {
+/// `v`, held as `held`, as the Json module's `getNode` converts it: records and functions as
+/// objects (a function on 1..n as an array), sequences and sets as arrays, model values as
+/// strings, each set, record and function in the order TLC lists it (`Printer`)
+fn json_node(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<Json> {
     let mut o = String::new();
-    write_json(&mut o, v)?;
+    write_json(&mut o, v, ord, held)?;
     Ok(Json(o))
 }
 
-fn write_json(o: &mut String, v: &CV) -> R<()> {
+/// The members of set `v` in the order TLC lists them, where it is known
+fn json_members(v: &CV, ord: Option<&Printer>) -> R<Vec<CV>> {
+    let xs = v.elems()?;
+    Ok(ord.and_then(|p| p.order.sort(&xs)).unwrap_or(xs))
+}
+
+fn write_json(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<()> {
     match v {
         CV::Bool(b) => o.push_str(if *b { "true" } else { "false" }),
         CV::Int(i) => {
             let _ = write!(o, "{i}");
         }
         CV::Str(s) | CV::Model(s) => json_string(o, s),
-        CV::Tup(xs) => write_json_array(o, xs)?,
-        CV::Set(_) | CV::Sym(_) => write_json_array(o, &v.elems()?)?,
-        CV::Rec(_) | CV::Fun(_) => write_json_object(o, v)?,
+        CV::Tup(xs) => write_json_array(o, xs, ord, held, true)?,
+        CV::Set(_) | CV::Sym(_) => write_json_array(o, &json_members(v, ord)?, ord, held, false)?,
+        CV::Rec(_) | CV::Fun(_) => write_json_object(o, v, ord, held)?,
     }
     Ok(())
 }
 
-fn write_json_array(o: &mut String, xs: &[CV]) -> R<()> {
+/// The values `xs` as a JSON array: a tuple's elements (`tuple`) or a set's members, of a
+/// value held as `held`
+fn write_json_array(
+    o: &mut String,
+    xs: &[CV],
+    ord: Option<&Printer>,
+    held: &HeldFields,
+    tuple: bool,
+) -> R<()> {
     o.push('[');
     for (i, x) in xs.iter().enumerate() {
         if i > 0 {
             o.push(',');
         }
-        write_json(o, x)?;
+        let h = if tuple { held.elem(i) } else { held.member() };
+        write_json(o, x, ord, h)?;
     }
     o.push(']');
     Ok(())
 }
 
-/// A record or function as a JSON object: a key that is not a string is written as TLC
-/// prints it, and a tuple's keys are its 0-based positions, as `getObjectNode` writes them
-fn write_json_object(o: &mut String, v: &CV) -> R<()> {
-    let pairs: Vec<(String, CV)> = match v {
-        CV::Rec(fs) => fs.clone(),
+/// A record or function, held as `held`, as a JSON object: a key that is not a string is
+/// written as TLC prints it, and a tuple's keys are its 0-based positions, as
+/// `getObjectNode` writes them. A record's fields come in the order TLC holds them
+/// (`record_in_order`)
+fn write_json_object(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<()> {
+    let pairs: Vec<(String, CV, &HeldFields)> = match v {
+        CV::Rec(fs) => record_in_order(v, fs, ord, held)
+            .into_iter()
+            .map(|(n, x)| {
+                let h = held.field(&n);
+                (n, x, h)
+            })
+            .collect(),
         CV::Tup(xs) => xs
             .iter()
             .enumerate()
-            .map(|(i, x)| (i.to_string(), x.clone()))
+            .map(|(i, x)| (i.to_string(), x.clone(), held.elem(i)))
             .collect(),
-        CV::Fun(kv) => kv
-            .iter()
+        CV::Fun(kv) => ord
+            .and_then(|p| p.order.sort_graph(kv.clone()))
+            .unwrap_or_else(|| kv.clone())
+            .into_iter()
             .map(|(k, x)| {
                 let key = match k {
-                    CV::Str(s) => s.clone(),
-                    k => to_tlc_string(k),
+                    CV::Str(s) => s,
+                    k => to_tlc_string_in(&k, ord, held.member()),
                 };
-                (key, x.clone())
+                (key, x, held.member())
             })
             .collect(),
         _ => return Err(eval_error(format!("{v} as a JSON object"))),
     };
     o.push('{');
-    for (i, (k, x)) in pairs.iter().enumerate() {
+    for (i, (k, x, h)) in pairs.iter().enumerate() {
         if i > 0 {
             o.push(',');
         }
         json_string(o, k);
         o.push(':');
-        write_json(o, x)?;
+        write_json(o, x, ord, h)?;
     }
     o.push('}');
     Ok(())
 }
 
-fn json_array(v: &CV) -> R<Json> {
+fn json_array(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<Json> {
     let mut o = String::new();
     match v {
-        CV::Tup(xs) => write_json_array(&mut o, xs)?,
-        CV::Set(_) | CV::Sym(_) => write_json_array(&mut o, &v.elems()?)?,
+        CV::Tup(xs) => write_json_array(&mut o, xs, ord, held, true)?,
+        CV::Set(_) | CV::Sym(_) => {
+            write_json_array(&mut o, &json_members(v, ord)?, ord, held, false)?
+        }
         // a function that is not a sequence is an object, as `getArrayNode` falls back to;
         // a record it cannot convert
-        CV::Fun(_) => write_json_object(&mut o, v)?,
+        CV::Fun(_) => write_json_object(&mut o, v, ord, held)?,
         _ => return Err(eval_error(format!("ToJsonArray of {v}"))),
     }
     Ok(Json(o))
 }
 
-fn json_object(v: &CV) -> R<Json> {
+fn json_object(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<Json> {
     let mut o = String::new();
-    write_json_object(&mut o, v)?;
+    write_json_object(&mut o, v, ord, held)?;
     Ok(Json(o))
 }
 
@@ -4408,6 +5115,112 @@ mod tests {
         );
     }
 
+    /// ConnectedComponents answers for a graph of scalars of one kind as TLC's override does,
+    /// and refuses, never raising TLC's error, a graph with a record, function, tuple or set as
+    /// a node or endpoint, or with scalars of two kinds
+    #[test]
+    fn connected_components_answers_only_one_scalar_kind() {
+        let graph = |node: Vec<CV>, edge: Vec<CV>| {
+            CV::rec(vec![
+                ("node".into(), CV::set(node)),
+                ("edge".into(), CV::set(edge)),
+            ])
+        };
+        let ints = |xs: &[i64]| xs.iter().map(|&i| CV::Int(i)).collect::<Vec<_>>();
+        let set = |xs: &[i64]| CV::set(ints(xs));
+        // a pair joins, a self-loop and sets of no or three elements add nothing, nor does an
+        // endpoint outside the nodes
+        let g = graph(
+            ints(&[1, 2, 3, 4]),
+            vec![
+                set(&[1, 2]),
+                set(&[3]),
+                set(&[]),
+                set(&[2, 3, 4]),
+                set(&[4, 5]),
+            ],
+        );
+        assert_eq!(
+            connected_components(&g).unwrap(),
+            CV::set(vec![set(&[1, 2]), set(&[3]), set(&[4])])
+        );
+        // edges that are no sets add nothing
+        let g = graph(ints(&[1, 2]), ints(&[1]));
+        assert_eq!(
+            connected_components(&g).unwrap(),
+            CV::set(vec![set(&[1]), set(&[2])])
+        );
+        // strings and model values join as integers do
+        let g = graph(
+            vec![CV::Model("m1".into()), CV::Model("m2".into())],
+            vec![CV::set(vec![
+                CV::Model("m1".into()),
+                CV::Model("m2".into()),
+            ])],
+        );
+        assert_eq!(
+            connected_components(&g).unwrap(),
+            CV::set(vec![CV::set(vec![
+                CV::Model("m1".into()),
+                CV::Model("m2".into())
+            ])])
+        );
+        let refused = |g: CV| {
+            let err = connected_components(&g).unwrap_err();
+            assert!(!err.starts_with(EVAL_ERROR), "{err}");
+        };
+        let rec = |a: CV| CV::rec(vec![("a".into(), a)]);
+        // a record node beside a tuple endpoint of another size
+        refused(graph(
+            vec![rec(CV::Int(1))],
+            vec![CV::set(vec![CV::Tup(ints(&[1, 2]))])],
+        ));
+        // a function node beside a function endpoint
+        refused(graph(
+            vec![CV::fun(vec![
+                (CV::Int(2), CV::Int(2)),
+                (CV::Int(4), CV::Int(4)),
+            ])],
+            vec![CV::set(vec![CV::fun(vec![
+                (CV::Int(1), CV::Int(1)),
+                (CV::Model("m1".into()), CV::Int(1)),
+            ])])],
+        ));
+        // a set node, equal to its endpoint, TLC cannot normalize
+        let mixed = CV::set(vec![CV::Int(1), s("x")]);
+        refused(graph(vec![mixed.clone()], vec![CV::set(vec![mixed])]));
+        // scalars of two kinds, among the nodes, the endpoints, or the edges themselves
+        refused(graph(vec![CV::Int(1), s("x")], vec![]));
+        refused(graph(
+            ints(&[1, 2]),
+            vec![CV::set(vec![CV::Model("m1".into())])],
+        ));
+        refused(graph(vec![], vec![set(&[1]), CV::set(vec![s("x")])]));
+        refused(graph(ints(&[1, 2]), vec![set(&[1, 2]), CV::Int(3)]));
+        // a compound node with no edges at all
+        refused(graph(vec![rec(CV::Int(1))], vec![]));
+        // model values of one type join; of two types, or typed beside untyped, are refused
+        let m = |x: &str| CV::Model(x.into());
+        assert_eq!(
+            connected_components(&graph(
+                vec![m("A_a"), m("A_b")],
+                vec![CV::set(vec![m("A_a"), m("A_b")])]
+            ))
+            .unwrap(),
+            CV::set(vec![CV::set(vec![m("A_a"), m("A_b")])])
+        );
+        refused(graph(vec![m("A_a"), m("B_a")], vec![]));
+        refused(graph(vec![m("A_a")], vec![CV::set(vec![m("B_a")])]));
+        refused(graph(vec![m("A_a")], vec![m("B_a")]));
+        refused(graph(vec![m("m1"), m("A_a")], vec![]));
+        // a graph function with a key that is no string, which TLC's `toRcd` stops on
+        refused(CV::fun(vec![
+            (s("node"), set(&[1, 2])),
+            (s("edge"), CV::set(vec![])),
+            (m("m1"), CV::set(vec![])),
+        ]));
+    }
+
     #[test]
     fn sort_seq_is_tlc_insertion_sort() {
         let xs = vec![CV::Int(3), CV::Int(1), CV::Int(2), CV::Int(1)];
@@ -4445,7 +5258,7 @@ mod tests {
                 (1..=40).map(CV::Int).collect(),
             ))));
             let v = b
-                .tlc("RandomElement", std::slice::from_ref(&set))
+                .tlc("RandomElement", std::slice::from_ref(&set), &[])
                 .unwrap()
                 .unwrap();
             assert!(v.member(&set, &crate::stage::TlcOrder::default()).unwrap());
@@ -4465,20 +5278,24 @@ mod tests {
         );
         b.enter(FrameKind::Assume, "ASSUME");
         let err = b
-            .tlc("RandomElement", &[CV::set(vec![CV::Int(1), CV::Int(2)])])
+            .tlc(
+                "RandomElement",
+                &[CV::set(vec![CV::Int(1), CV::Int(2)])],
+                &[],
+            )
             .unwrap()
             .unwrap_err();
         assert!(err.contains("RandomElement under -seed 7"), "{err}");
 
         let b = Builtins::default();
         let err = b
-            .tlc("RandomElement", &[CV::set(vec![CV::Int(1)])])
+            .tlc("RandomElement", &[CV::set(vec![CV::Int(1)])], &[])
             .unwrap()
             .unwrap_err();
         assert!(err.contains("for each state"), "{err}");
         // a draw in a frame whose value turns out to depend on the state is refused
         b.enter(FrameKind::Def, "D");
-        b.tlc("RandomElement", &[CV::set(vec![CV::Int(1)])])
+        b.tlc("RandomElement", &[CV::set(vec![CV::Int(1)])], &[])
             .unwrap()
             .unwrap();
         let err = b.leave(false, "Pick").err().unwrap();
@@ -4495,11 +5312,11 @@ mod tests {
         b.enter(FrameKind::Assume, "ASSUME");
         b.print_t(&s("hi"));
         assert_eq!(
-            b.tlc("TLCSet", &[CV::Int(1), CV::Int(5)]).unwrap(),
+            b.tlc("TLCSet", &[CV::Int(1), CV::Int(5)], &[]).unwrap(),
             Ok(CV::Bool(true))
         );
-        assert_eq!(b.tlc("TLCGet", &[CV::Int(1)]).unwrap(), Ok(CV::Int(5)));
-        assert_eq!(b.tlc("TLCGet", &[s("level")]).unwrap(), Ok(CV::Int(0)));
+        assert_eq!(b.tlc("TLCGet", &[CV::Int(1)], &[]).unwrap(), Ok(CV::Int(5)));
+        assert_eq!(b.tlc("TLCGet", &[s("level")], &[]).unwrap(), Ok(CV::Int(0)));
         b.leave(true, "ASSUME 1").unwrap();
         assert_eq!(b.take_io().printed, vec!["\"hi\"".to_string()]);
 
@@ -4512,14 +5329,14 @@ mod tests {
 
         // TLCGet("level") outside an ASSUME is refused, and inside a definition evaluated
         // from an ASSUME it keeps the definition from being memoized
-        let err = b.tlc("TLCGet", &[s("level")]).unwrap().unwrap_err();
+        let err = b.tlc("TLCGet", &[s("level")], &[]).unwrap().unwrap_err();
         assert_eq!(
             refused_call(&format!("CONSTRAINT 1: {err}")).as_deref(),
             Some("TLCGet(\"level\")")
         );
         b.enter(FrameKind::Assume, "ASSUME");
         b.enter(FrameKind::Def, "D");
-        b.tlc("TLCGet", &[s("level")]).unwrap().unwrap();
+        b.tlc("TLCGet", &[s("level")], &[]).unwrap().unwrap();
         assert!(!b.leave(true, "Lvl").unwrap().memoize);
         b.leave(true, "ASSUME 2").unwrap();
     }
@@ -4532,7 +5349,7 @@ mod tests {
             ("t".into(), CV::Tup(vec![s("a\nb"), CV::Bool(false)])),
             ("f".into(), CV::fun(vec![(CV::Int(2), CV::Int(0))])),
         ]);
-        let j = json_node(&v).unwrap().0;
+        let j = json_node(&v, None, HeldFields::NORMALIZED).unwrap().0;
         assert_eq!(j, r#"{"f":{"2":0},"n":3,"s":[1,2],"t":["a\nb",false]}"#);
         let back = from_json(&serde_json::from_str(&j).unwrap()).unwrap();
         // sets come back as sequences and functions as records, as in TLC
@@ -4584,6 +5401,75 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    /// TLCEval and ToString refuse a set past -maxSetSize, which TLC fails to list where it
+    /// holds it described, and walk an interval, which TLC lists with no `ValueVec`
+    #[test]
+    fn tlc_eval_and_to_string_refuse_sets_past_the_configured_bound() {
+        let b = Builtins::new(
+            Config {
+                max_set_size: 11,
+                ..Config::default()
+            },
+            TlcOrder::default(),
+        );
+        let ints = |n: i64| CV::set((1..=n).map(CV::Int).collect());
+        let product = CV::Sym(Box::new(Sym::Product(vec![ints(4), ints(4)])));
+        let interval = CV::Sym(Box::new(Sym::Interval(1, 12)));
+        for v in [ints(11), interval.clone(), CV::Tup(vec![ints(12)])] {
+            assert_eq!(
+                b.tlc("TLCEval", std::slice::from_ref(&v), &[]),
+                Some(Ok(v.clone()))
+            );
+        }
+        for v in [ints(12), product.clone()] {
+            let Some(Err(e)) = b.tlc("TLCEval", std::slice::from_ref(&v), &[]) else {
+                panic!("TLCEval({v}) is refused");
+            };
+            assert!(!e.starts_with(EVAL_ERROR), "{e}");
+            assert!(e.contains("past -maxSetSize 11"), "{e}");
+        }
+        // ToString writes the sets inside a value too
+        assert_eq!(
+            b.tlc("ToString", &[interval], &[]),
+            Some(Ok(CV::Str("1..12".into())))
+        );
+        let Some(Err(e)) = b.tlc("ToString", &[CV::Tup(vec![ints(12)])], &[]) else {
+            panic!("ToString(<<1..12 listed>>) is refused");
+        };
+        assert!(!e.starts_with(EVAL_ERROR), "{e}");
+        // the default bound lists them
+        let b = Builtins::new(Config::default(), TlcOrder::default());
+        assert_eq!(b.tlc("TLCEval", &[ints(12)], &[]), Some(Ok(ints(12))));
+    }
+
+    /// An interval past -maxSetSize is walked by `\subseteq` as TLC walks it, and listing it
+    /// is a refusal, never TLC's evaluation error
+    #[test]
+    fn an_interval_past_the_bound_is_walked_and_never_a_false_error() {
+        let iv = |lo, hi| CV::Sym(Box::new(Sym::Interval(lo, hi)));
+        let nat = CV::Sym(Box::new(Sym::Nat));
+        let strings = CV::Sym(Box::new(Sym::Str));
+        assert_eq!(iv(1, 1_000_001).subseteq(&nat), Ok(true));
+        assert_eq!(iv(-1, 12).subseteq(&nat), Ok(false));
+        assert_eq!(iv(1, 12).subseteq(&iv(0, 12)), Ok(true));
+        assert_eq!(iv(1, 12).subseteq(&iv(2, 12)), Ok(false));
+        let cup = CV::cup(nat.clone(), strings.clone()).unwrap();
+        assert_eq!(iv(0, 2_147_483_647).subseteq(&cup), Ok(true));
+        // walked member by member where the first operand does not hold them all
+        let listed = CV::set((0..=20).map(CV::Int).collect());
+        assert_eq!(iv(1, 12).subseteq(&listed), Ok(true));
+        assert_eq!(iv(1, 22).subseteq(&listed), Ok(false));
+        // STRING first raises TLC's error testing an integer against it
+        let first_str = CV::Sym(Box::new(Sym::Cup(vec![strings, nat])));
+        assert!(
+            iv(0, 12)
+                .subseteq(&first_str)
+                .is_err_and(|e| e.starts_with(EVAL_ERROR))
+        );
+        let listing = iv(1, 12).elems().unwrap_err();
+        assert!(!listing.starts_with(EVAL_ERROR), "{listing}");
     }
 
     #[test]

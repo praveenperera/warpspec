@@ -269,12 +269,10 @@ impl Oracle {
         cmd.arg(format!("-DTLA-Library={}", library.join(":")))
             .args(["-XX:+UseParallelGC", "-Xmx1g", "-cp", &classpath.join(":")])
             .args([
-                "tlc2.TLC",
-                "-workers",
-                "1",
-                "-nowarning",
-                "-cleanup",
-                "-noTE",
+                "tlc2.TLC", "-workers", "1",
+                // warnings stay on: -nowarning also switches TLC's successor walk once
+                // every variable is assigned, away from the default warpspec matches
+                "-cleanup", "-noTE",
             ])
             .arg("-metadir")
             .arg(dir.join("meta"))

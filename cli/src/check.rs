@@ -17,8 +17,8 @@ use crate::generator::{
 };
 use crate::nvrtc_install;
 use crate::outcome::{
-    CheckStage, Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, StopTotals,
-    StoppedBfs, Verdict, parse_runner,
+    BfsTotals, CheckStage, Diagnostics, EvalError, Failure, InitTotals, OverflowSite, Stop,
+    StopKind, StopTotals, Verdict, parse_runner,
 };
 use crate::report::{CacheInfo, Draft, Mode, Report, Simulation};
 use crate::runner::{self, BuildError, BuildPlan, Exe, RunPlan, Search, Simulate};
@@ -361,14 +361,16 @@ fn no_next_action(draft: &mut Draft, verdict: &mut Verdict) {
     // a --continue search runs to its end and names no level it stopped in, and Next
     // generates nothing here, so its totals are Init's, where TLC stops as level 1 starts
     if let Verdict::Violations { stats, .. } = &*verdict {
-        let init_generated = draft.init_generated;
-        draft.stopped_bfs = Some(StopTotals::Exact(StoppedBfs {
+        let generated = draft.init_generated.unwrap_or(stats.generated);
+        draft.stopped_bfs = Some(StopTotals::Compiled(BfsTotals {
             depth: 1,
-            generated: init_generated.unwrap_or(stats.generated),
+            generated,
             distinct: stats.distinct,
             queue: stats.distinct,
-            init: Some(stats.distinct),
-            init_generated,
+            init: Some(InitTotals {
+                distinct: stats.distinct,
+                generated,
+            }),
         }));
     }
     *verdict = Verdict::Error(EvalError::NoNextAction);
@@ -378,8 +380,11 @@ fn no_next_action(draft: &mut Draft, verdict: &mut Verdict) {
 }
 
 /// Runs a whole check; every failure ends up as the report's verdict. A check that stops on
-/// an encoding overflow computing a successor runs again from scratch with a wider layout
-/// while one holds the value (`widen`), and the report is the last run's
+/// an encoding overflow computing a successor or evaluating an invariant or liveness atom runs
+/// again from scratch with a wider layout while one holds the value (`widen`), and the
+/// report is the last run's. Tier 0's cold check runs once, before the first compiled run,
+/// and its fallback takes only what the last compiled run left: a refusal, or an overflow
+/// no wider layout settled
 pub fn run(mut opts: CheckOptions) -> Report {
     let start = Instant::now();
     // TLC's integer overflow is told from the failing state, and a POSTCONDITION reads the
@@ -438,19 +443,32 @@ pub fn run(mut opts: CheckOptions) -> Report {
     {
         opts.no_trace = false;
     }
+    // the flags a cold check's tier 0 ran beside, under which `interp::warm` looks for the
+    // generation, before widening changes them
+    let warm_flags = opts.generator.clone();
     let mut log = widen::Log::default();
     let mut narrow: Option<Narrow> = None;
+    let mut cold = Cold::Pending;
     // every layout the check tries runs the generator its first run pinned
     let mut generator = generator::CheckGenerator::default();
     loop {
         let mut draft = Draft::new(Some(&opts.spec));
         draft.mode = mode;
         let mut after = None;
-        let mut verdict = run_into(&opts, &mut generator, &mut draft, &mut after)
-            .unwrap_or_else(Verdict::Stopped);
-        no_next_action(&mut draft, &mut verdict);
+        let (mut verdict, compiled) =
+            match run_into(&opts, &mut generator, &mut draft, &mut after, &mut cold) {
+                Ran::Settled(v) => (v, false),
+                Ran::Compiled(v) => (v, true),
+            };
+        // tier 0 declines a SPECIFICATION with no [][Next]_v, so only a compiled verdict
+        // reads the model's own stop there
+        if compiled {
+            no_next_action(&mut draft, &mut verdict);
+        }
         let unbuilt = match &verdict {
-            Verdict::Stopped(s) if s.kind == StopKind::Generation => Some(s.message.clone()),
+            Verdict::Stopped(s) if compiled && s.kind == StopKind::Generation => {
+                Some(s.message.clone())
+            }
             _ => None,
         };
         if let (Some(n), Some(why)) = (narrow.take(), unbuilt) {
@@ -474,7 +492,7 @@ pub fn run(mut opts: CheckOptions) -> Report {
             (draft, verdict, after) = (n.draft, n.verdict, n.after);
             log.cause = n.cause;
             log.refused = Some(format!("the wider layout does not generate: {first}"));
-        } else {
+        } else if compiled {
             log.cause = widen::Cause::of(&verdict, &draft.overflow_sites, draft.level_overflow);
             if let Some(cause) = log.cause.clone() {
                 match next_room(&opts, &draft, &verdict, &log, &cause) {
@@ -482,7 +500,7 @@ pub fn run(mut opts: CheckOptions) -> Report {
                         let (&to, rest) = choices.split_first().expect("a wider room");
                         let step = widen::Step {
                             cause,
-                            action: overflow_action(&verdict),
+                            met: widen::Met::of(&verdict),
                             from: widen::Room::of(&opts.generator),
                             to,
                         };
@@ -508,10 +526,36 @@ pub fn run(mut opts: CheckOptions) -> Report {
         // no wider run settled whether the successor that overflowed beside the failed
         // invariant fails one TLC checks first, so neither that invariant nor its trace is
         // surely TLC's, and the check stops on the overflow, whatever kept it from widening
-        let unsettled = log.cause == Some(widen::Cause::SameLevel);
-        if unsettled {
-            unsettled_level(&opts, &mut draft, &mut verdict);
+        let failed = match log.cause {
+            Some(widen::Cause::SameLevel) => Some(unsettled_level(&mut draft, &mut verdict)),
+            _ => None,
+        };
+        // tier 0 answers what no compiled run settled, with no limit, and the overflow stands
+        // only where it refuses the spec too
+        if compiled {
+            verdict =
+                crate::interp::fallback(&opts, &mut generator, &mut draft, &mut after, verdict);
+            verdict = match crate::interp::agree(&mut draft, &mut after, verdict) {
+                crate::interp::Agreement::Agrees(v) => v,
+                crate::interp::Agreement::Disputed(v) => {
+                    crate::interp::dispute_warm(&opts, &warm_flags);
+                    v
+                }
+            };
         }
+        let unsettled = match failed {
+            Some(failed) if matches!(verdict, Verdict::Error(EvalError::EncodingOverflow(_))) => {
+                note_to(
+                    &mut draft,
+                    &opts,
+                    format!(
+                        "{failed} failed in a level where a successor left the encoding or raised an error, which TLC may meet before {failed}, so the check stops on the overflow"
+                    ),
+                );
+                true
+            }
+            _ => false,
+        };
         // an invariant that fails to evaluate on an initial state stops TLC as it computes
         // them, which the `_POSSIBLE` replay orders against them
         initial_invariant_error(&mut draft, &mut verdict);
@@ -538,16 +582,7 @@ pub fn run(mut opts: CheckOptions) -> Report {
         {
             // what the passes before the stop rewrote is no longer TLC's answer, so the check
             // reports no trace, rebuild error, totals, or dumps beside the stop
-            draft.trace = None;
-            draft.lasso_trace = None;
-            draft.trace_text = None;
-            draft.trace_bare_end = false;
-            draft.rebuild = None;
-            draft.view_error = None;
-            draft.alias = None;
-            draft.postcondition = None;
-            draft.stopped_bfs = None;
-            draft.trace_dumps.clear();
+            draft.clear_verdict_outputs();
             pending = Some(Vec::new());
             verdict = Verdict::Stopped(stop);
         }
@@ -559,9 +594,7 @@ pub fn run(mut opts: CheckOptions) -> Report {
             note_to(&mut draft, &opts, n);
         }
         if hide_trace {
-            draft.trace = None;
-            draft.lasso_trace = None;
-            draft.trace_text = None;
+            draft.clear_trace();
         }
         // a trace the check hides is dumped nowhere either, nor one TLC failed printing or a
         // refused stop, before the postconditions that write -dumpTrace's files
@@ -668,8 +701,9 @@ fn simulated_constraint_error(
 }
 
 /// Turns an invariant verdict whose level also overflowed computing a successor into that
-/// overflow, dropping the invariant's trace, which a wider layout's search might not take
-fn unsettled_level(opts: &CheckOptions, draft: &mut Draft, verdict: &mut Verdict) {
+/// overflow, dropping the invariant's trace, which a wider layout's search might not take,
+/// and gives the failed invariant's name
+fn unsettled_level(draft: &mut Draft, verdict: &mut Verdict) -> String {
     let failed = match &*verdict {
         Verdict::Violated { property } => property.clone(),
         Verdict::Error(EvalError::Invariant(n) | EvalError::PrunedInvariant { name: n, .. }) => {
@@ -681,16 +715,8 @@ fn unsettled_level(opts: &CheckOptions, draft: &mut Draft, verdict: &mut Verdict
         action: None,
         site: None,
     }));
-    draft.trace = None;
-    draft.lasso_trace = None;
-    draft.trace_text = None;
-    note_to(
-        draft,
-        opts,
-        format!(
-            "{failed} failed in a level where a successor left the encoding or raised an error, which TLC may meet before {failed}, so the check stops on the overflow"
-        ),
-    );
+    draft.clear_trace();
+    failed
 }
 
 /// Refuses a breadth-first stop when warpspec cannot match TLC's stop, cannot give TLC's
@@ -787,7 +813,7 @@ fn after_search(
         _ => None,
     };
     let tlc_ints = opts.generator.ints == Ints::Tlc;
-    if !ctx.unsettled && (tlc_ints || crate::explain::needs_pruned(verdict)) {
+    if !ctx.unsettled && crate::explain::applies(verdict, tlc_ints) {
         crate::explain::apply(check, draft, verdict, tlc_ints)?;
     }
     resolve_unknown_stop(draft, verdict);
@@ -878,16 +904,6 @@ struct Narrow {
     rest: Vec<widen::Room>,
 }
 
-/// The action an overflow in Next names, when its trace names one
-fn overflow_action(verdict: &Verdict) -> Option<String> {
-    match verdict {
-        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action, .. })) => {
-            action.clone()
-        }
-        _ => None,
-    }
-}
-
 /// The rooms the next run of the check may get for an overflow at `cause`, in the order
 /// they are tried; `Err(None)` when auto-widening is off, else `Err` says why no wider layout
 /// is tried
@@ -950,10 +966,57 @@ fn next_room(
         .map_err(Some)
 }
 
+/// Where tier 0's cold check stands across the runs of one check
+enum Cold {
+    /// The first run has not started
+    Pending,
+    /// The first run handed the spec to the compiled pipeline, leaving this record of why,
+    /// which every later run's report keeps
+    HandedOn(Option<crate::interp::Tier0>),
+}
+
+/// What answered one run of a check
+enum Ran {
+    /// Tier 0's cold check, or an option refused before either tier ran: final, never
+    /// widened or handed to the fallback
+    Settled(Verdict),
+    /// The compiled pipeline, whose overflow may widen and whose refusal or unsettled
+    /// overflow goes to tier 0's fallback
+    Compiled(Verdict),
+}
+
 /// Runs the check into `report` with the check's `generator`, setting `after` once the
 /// generator and the inputs that evaluate the finished check's traces and POSTCONDITIONs are
-/// known
+/// known; a cold check, or `--cpu-backend interp`, runs the tier-0 interpreter on the first
+/// run only
 fn run_into(
+    opts: &CheckOptions,
+    generator: &mut generator::CheckGenerator,
+    report: &mut Draft,
+    after: &mut Option<AfterCheck>,
+    cold: &mut Cold,
+) -> Ran {
+    // the options are refused alike whichever tier checks the spec
+    if let Err(s) = check_options(opts) {
+        return Ran::Settled(Verdict::Stopped(s));
+    }
+    match cold {
+        Cold::Pending => {
+            let first = crate::interp::before(opts, generator, report, after);
+            *cold = Cold::HandedOn(report.tier0.clone());
+            match first {
+                Ok(Some(v)) => return Ran::Settled(v),
+                Err(s) => return Ran::Settled(Verdict::Stopped(s)),
+                Ok(None) => {}
+            }
+        }
+        Cold::HandedOn(t) => report.tier0 = t.clone(),
+    }
+    Ran::Compiled(run_compiled(opts, generator, report, after).unwrap_or_else(Verdict::Stopped))
+}
+
+/// [`run_into`] through the generator and a compiled runner
+fn run_compiled(
     opts: &CheckOptions,
     generator: &mut generator::CheckGenerator,
     report: &mut Draft,
@@ -1136,6 +1199,24 @@ pub(crate) enum Prep {
     Done(Verdict),
 }
 
+/// Refuses the options no check can honor, before either tier reads the spec: a `--lib`
+/// that is no directory, diagnostics that conflict, or two dumps to one file
+fn check_options(opts: &CheckOptions) -> Result<(), Stop> {
+    if let Some(dir) = opts.generator.libs.iter().find(|d| !d.is_dir()) {
+        return Err(Stop::new(
+            StopKind::Usage,
+            format!("--lib {} is not a directory", dir.display()),
+        ));
+    }
+    diagnostics_conflict(opts)?;
+    spill_conflict(opts)?;
+    let state_dump = opts.diagnostics.dump.as_ref().map(|d| d.path.as_path());
+    if let Some(why) = opts.trace_output.collision(state_dump) {
+        return Err(Stop::new(StopKind::Usage, why).with_hint("give each dump a file of its own"));
+    }
+    Ok(())
+}
+
 /// Resolves the inputs, generates the model with the check's `generator` and builds (or
 /// finds) what runs it, recording what it learns in `report`; `after` as for `run_into`
 pub(crate) fn prepare(
@@ -1149,9 +1230,7 @@ pub(crate) fn prepare(
     let inputs = Inputs::resolve(&opts.spec, opts.cfg.as_deref())?;
     report.spec = Some(inputs.spec.clone());
     report.cfg = Some(inputs.cfg.clone());
-    if let Some(dir) = opts.generator.libs.iter().find(|d| !d.is_dir()) {
-        return Err(usage(format!("--lib {} is not a directory", dir.display())));
-    }
+    check_options(opts)?;
     // one generator for the whole check: its generation and every evaluation after the search
     let generator = generator.get()?;
     // --no-cache keeps nothing it builds, and so never trims what earlier checks cached
@@ -1189,11 +1268,6 @@ pub(crate) fn prepare(
     });
 
     report.continue_search = opts.continue_search;
-    diagnostics_conflict(opts)?;
-    let state_dump = opts.diagnostics.dump.as_ref().map(|d| d.path.as_path());
-    if let Some(why) = opts.trace_output.collision(state_dump) {
-        return Err(Stop::new(StopKind::Usage, why).with_hint("give each dump a file of its own"));
-    }
     let plan = GenPlan {
         generator,
         inputs: inputs.clone(),
@@ -1231,6 +1305,7 @@ pub(crate) fn prepare(
         ),
         progress: opts.progress,
         simulate: opts.simulate.is_some(),
+        no_compiler: choice == BackendChoice::Auto && opts.cpu_backend.wants_lowering(),
         device: opts.device(),
     };
     let backend = match Backend::resolve(choice, setup) {
@@ -1407,7 +1482,7 @@ pub(crate) fn prepare(
     // cuda-oxide's refusal of the kernels is the GPU's limit, so the CPU runner builds instead
     let mut backend = backend;
     // why a CPU check builds the rustc runner, for the error when there is no cargo
-    let mut why_rustc = match opts.cpu_backend {
+    let why_rustc = match opts.cpu_backend {
         CpuBackendChoice::Rustc => {
             format!(
                 "--cpu-backend rustc or {}=rustc asks for it",
@@ -1446,30 +1521,27 @@ pub(crate) fn prepare(
         }
 
         // a CUDA violation's trace, from the search's rerun or a simulation's replay, comes
-        // from the zero-rustc runner like any CPU check's, so it needs no cargo either
+        // from the zero-rustc runner like any CPU check's, so it needs no cargo either; only
+        // --cpu-backend rustc builds the rustc runner for the CPU
         if matches!(backend, Backend::Cpu) && opts.cpu_backend.wants_lowering() {
             let stage = if zero {
-                zero_rustc_stage(opts, report, &generated, &files.cpu, &model_dir, &cache)
+                zero_rustc_stage(opts, &generated, &files.cpu, &model_dir, &cache)
             } else {
                 // a GPU check handed the model to the CPU, so its generation lowered it for
                 // the GPU only: lower it for the zero-rustc backend now
                 let dir = files.scratch.path().join("zero");
                 let zfiles = zero_rustc::ModelFiles::in_dir(&dir);
                 match lower_for_cpu(&plan, &zfiles, &generated) {
-                    Ok(g) => zero_rustc_stage(opts, report, &g, &zfiles, &model_dir, &cache),
-                    Err(why) => zero_unavailable(opts, report, why),
+                    Ok(g) => zero_rustc_stage(opts, &g, &zfiles, &model_dir, &cache),
+                    Err(why) => Err(zero_unavailable(opts, why)),
                 }
             };
-            let stage = match stage {
-                Ok(s) => s,
+            match stage {
+                Ok(p) => break (p, key, model_dir),
                 Err(stop) => {
                     return without_trace(opts, report, cuda_found.as_ref(), stop, "")
                         .map(Prep::Done);
                 }
-            };
-            match stage {
-                ZeroStage::Run(p) => break (p, key, model_dir),
-                ZeroStage::Rustc(why) => why_rustc = why,
             }
         }
 
@@ -1935,13 +2007,6 @@ struct Prepared {
     cpu: Option<CpuBackend>,
 }
 
-/// Where a CPU check that lowered its model for the zero-rustc backend goes
-enum ZeroStage {
-    Run(Prepared),
-    /// To the rustc runner, for this reason
-    Rustc(String),
-}
-
 /// The error for a rustc runner that cannot be built for want of cargo, saying why the
 /// zero-rustc backend did not run the model
 fn no_cargo(why: &str) -> Stop {
@@ -1999,39 +2064,32 @@ fn lower_for_cpu(
     Ok(g)
 }
 
-/// A CPU check the zero-rustc backend cannot take for reason `why`: an explicit
-/// `--cpu-backend jit` stops, `auto` goes to the rustc runner with a note
-fn zero_unavailable(
-    opts: &CheckOptions,
-    report: &mut Draft,
-    why: String,
-) -> Result<ZeroStage, Stop> {
-    match opts.cpu_backend {
-        CpuBackendChoice::Jit => Err(Stop::new(StopKind::Build, why)
-            .with_hint("--cpu-backend rustc checks it with the rustc runner")),
-        _ => {
-            note_to(
-                report,
-                opts,
-                format!("{why}; checking it with the rustc runner"),
-            );
-            Ok(ZeroStage::Rustc(why))
-        }
-    }
+/// A CPU check the zero-rustc backend cannot take for reason `why`. An explicit
+/// `--cpu-backend jit` stops with a build error; `auto` never compiles with rustc, so it
+/// stops with a refusal, which hands the spec to the tier-0 interpreter
+fn zero_unavailable(opts: &CheckOptions, why: String) -> Stop {
+    let kind = match opts.cpu_backend {
+        CpuBackendChoice::Jit => StopKind::Build,
+        _ => StopKind::Generation,
+    };
+    Stop::new(kind, why).with_hint(RUSTC_OPT_IN)
 }
+
+/// How to check a model the zero-rustc backend cannot run, which only an explicit choice of
+/// the rustc runner compiles
+const RUSTC_OPT_IN: &str = "--cpu-backend rustc (or WARPSPEC_CPU_BACKEND=rustc) checks it with the rustc runner, which needs a Rust toolchain";
 
 /// The zero-rustc runner for a CPU check whose model the generator lowered for the CPU: the
 /// code Cranelift compiles, or the code cache holds, run by the host drivers in this process
-/// (or a child). A model it cannot run goes to the rustc runner under `auto`, and stops the
-/// check under an explicit `--cpu-backend jit`
+/// (or a child). A model it cannot run stops the check, under `auto` with a refusal the
+/// tier-0 interpreter takes up, and under an explicit `--cpu-backend jit` with the reason
 fn zero_rustc_stage(
     opts: &CheckOptions,
-    report: &mut Draft,
     generated: &Generated,
     lowered: &zero_rustc::ModelFiles,
     model_dir: &Path,
     cache: &Cache,
-) -> Result<ZeroStage, Stop> {
+) -> Result<Prepared, Stop> {
     let explicit = opts.cpu_backend == CpuBackendChoice::Jit;
     let flag = if explicit {
         "--cpu-backend jit"
@@ -2055,31 +2113,24 @@ fn zero_rustc_stage(
             "the zero-rustc CPU backend cannot lower this model: {}",
             reasons.join("; ")
         );
-        if explicit {
-            return Err(
-                Stop::new(StopKind::Usage, format!("{flag}: {why}")).with_hint(format!(
-                    "{}; or drop {flag} to check it with the rustc runner",
-                    hints.join("; "),
-                )),
-            );
+        let kind = if explicit {
+            StopKind::Usage
+        } else {
+            StopKind::Generation
+        };
+        // a blocker's own hint may already name the rustc runner
+        if !hints.iter().any(|h| h.contains("--cpu-backend rustc")) {
+            hints.push(RUSTC_OPT_IN);
         }
-        note_to(
-            report,
-            opts,
-            format!(
-                "{why}; checking it with the rustc runner (--cpu-backend rustc skips this note)"
-            ),
-        );
-        return Ok(ZeroStage::Rustc(format!("{why} ({})", hints.join("; "))));
+        return Err(Stop::new(kind, format!("{flag}: {why}")).with_hint(hints.join("; ")));
     }
 
     let build = |what: String| Stop::new(StopKind::Build, what);
     let Some(hash) = generated.lowered.as_deref() else {
-        return zero_unavailable(
+        return Err(zero_unavailable(
             opts,
-            report,
             "the generator reported no blockers but wrote no CPU lowering".to_string(),
-        );
+        ));
     };
     let files = zero_rustc::ModelFiles::cached(model_dir, hash);
     let lowering_cache = cache.dir_for(files.lowering_dir());
@@ -2109,25 +2160,14 @@ fn zero_rustc_stage(
             .map_err(|e| build(format!("copy {}: {e}", files.description.display())))?;
         cache.note_write();
     }
-    let warpspec = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) if !explicit => {
-            let why = format!("warpspec cannot find its own executable to run the model in: {e}");
-            note_to(
-                report,
-                opts,
-                format!("{why}; checking it with the rustc runner"),
-            );
-            return Ok(ZeroStage::Rustc(why));
-        }
-        Err(e) => return Err(build(format!("find the warpspec executable: {e}"))),
-    };
+    let warpspec =
+        std::env::current_exe().map_err(|e| build(format!("find the warpspec executable: {e}")))?;
 
     // --no-cache compiles the model afresh and keeps nothing; Cache::locate_with already
     // parsed the cache budget once at startup
     let code = (!opts.no_cache).then(|| cache.code_cache());
     match zero_rustc::jit::prepare(&files.rust, &files.description, code.as_ref()) {
-        Ok((cached, seconds)) => Ok(ZeroStage::Run(Prepared {
+        Ok((cached, seconds)) => Ok(Prepared {
             exe: Exe::Zero {
                 warpspec,
                 model: runner::ZeroModel {
@@ -2139,20 +2179,11 @@ fn zero_rustc_stage(
             cached,
             build_seconds: seconds,
             cpu: Some(CpuBackend::Jit),
-        })),
-        Err(e) if explicit => Err(
-            build(format!("Cranelift could not compile the model: {e:#}"))
-                .with_hint("--cpu-backend rustc compiles it with rustc"),
-        ),
-        Err(e) => {
-            let why = format!("Cranelift could not compile the model: {e:#}");
-            note_to(
-                report,
-                opts,
-                format!("{why}; checking it with the rustc runner"),
-            );
-            Ok(ZeroStage::Rustc(why))
-        }
+        }),
+        Err(e) => Err(zero_unavailable(
+            opts,
+            format!("Cranelift could not compile the model: {e:#}"),
+        )),
     }
 }
 
@@ -2220,6 +2251,28 @@ fn diagnostics_conflict(opts: &CheckOptions) -> Result<(), Stop> {
     }
 }
 
+/// Refuses `--spill` without `--compact` where it has no liveness graph to spill, before
+/// either tier runs
+fn spill_conflict(opts: &CheckOptions) -> Result<(), Stop> {
+    let usage = |m: &str, hint: &str| Err(Stop::new(StopKind::Usage, m).with_hint(hint));
+    if opts.diagnostics.any() || opts.spill.is_none() || opts.compact.is_some() {
+        return Ok(());
+    }
+    if opts.generator.skip_liveness || opts.continue_search {
+        return usage(
+            "--spill without --compact spills the liveness pass's state graph, which --skip-liveness and --continue leave out",
+            "add --compact to spill the safety search's visited set",
+        );
+    }
+    if opts.backend == BackendChoice::Gpu {
+        return usage(
+            "--spill without --compact spills the liveness pass's state graph, which the CPU pass keeps",
+            "drop --gpu, or add --compact to spill the GPU search's visited set",
+        );
+    }
+    Ok(())
+}
+
 /// The backend `opts` may run on: `--continue`, `--dump-dot` and `--coverage` search on the
 /// CPU alone, as the GPU searches neither continue past a failure nor label transitions, and
 /// so does one worker under the cfg's VIEW (`ViewOrder::Queue`), whose order they do not keep
@@ -2230,18 +2283,7 @@ fn backend_choice(opts: &CheckOptions, report: &mut Draft) -> Result<BackendChoi
     }
     // --spill without --compact spills the CPU liveness pass's graph
     if opts.spill.is_some() && opts.compact.is_none() {
-        if opts.generator.skip_liveness || opts.continue_search {
-            return usage(
-                "--spill without --compact spills the liveness pass's state graph, which --skip-liveness and --continue leave out",
-                "add --compact to spill the safety search's visited set",
-            );
-        }
-        if opts.backend == BackendChoice::Gpu {
-            return usage(
-                "--spill without --compact spills the liveness pass's state graph, which the CPU pass keeps",
-                "drop --gpu, or add --compact to spill the GPU search's visited set",
-            );
-        }
+        spill_conflict(opts)?;
         return Ok(BackendChoice::Cpu);
     }
     if opts.view_order == ViewOrder::Queue {
@@ -2475,7 +2517,7 @@ pub fn gen_only(
     out: &Path,
     flags: &GenFlags,
     cache_dir: Option<&Path>,
-) -> Result<(), Verdict> {
+) -> Result<(), Box<Verdict>> {
     let inputs = Inputs::resolve(spec, Some(cfg))?;
     let generator = generator::Generator::pin()?;
     let cache =
@@ -2504,7 +2546,7 @@ pub fn gen_only(
     for line in prints {
         eprintln!("{line}");
     }
-    let g = g.map_err(|f| *f.verdict)?;
+    let g = g.map_err(|f| f.verdict)?;
     eprintln!(
         "{}: {}",
         out.display(),

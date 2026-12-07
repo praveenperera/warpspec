@@ -27,9 +27,60 @@ enum Site {
     Invariant { name: String, pruned: bool },
 }
 
+/// Whether `verdict` is an error [`apply`] needs the generator for: one TLC's integer overflow
+/// may be behind under `tlc_ints`, or an invariant's error on a pruned successor, whose
+/// exception class decides TLC's exit code, so a check that ends otherwise never needs it
+pub fn applies(verdict: &Verdict, tlc_ints: bool) -> bool {
+    needs_pruned(verdict) || site(verdict, tlc_ints).is_some()
+}
+
+/// Where the error `verdict` reports was raised, when TLC's integer overflow may be behind it
+/// under `tlc_ints`, or when it is an invariant's error on a pruned successor
+fn site(verdict: &Verdict, tlc_ints: bool) -> Option<Site> {
+    Some(match verdict {
+        Verdict::Error(
+            EvalError::EncodingOverflow(OverflowSite::Next { action, .. })
+            | EvalError::Composed { action },
+        ) if tlc_ints => Site::Next {
+            action: action.clone(),
+        },
+        // TLC's integer overflow is raised by the Naturals and Integers operators, which a model
+        // may flag as a standard module's error
+        Verdict::Error(EvalError::Next {
+            action,
+            raised: Raised::Error | Raised::Module,
+            stage,
+        }) if tlc_ints => match stage {
+            CheckStage::Next => Site::Next {
+                action: action.clone(),
+            },
+            CheckStage::Constraint => Site::Constraint {
+                action: action.clone(),
+            },
+            CheckStage::ActionConstraint => Site::ActionConstraint {
+                action: action.clone(),
+            },
+        },
+        Verdict::Error(
+            EvalError::Invariant(n)
+            | EvalError::InvariantReplayed(n)
+            | EvalError::InitInvariant(n)
+            | EvalError::SimInitInvariant(n),
+        ) if tlc_ints => Site::Invariant {
+            name: n.clone(),
+            pruned: false,
+        },
+        Verdict::Error(EvalError::PrunedInvariant { name, .. }) => Site::Invariant {
+            name: name.clone(),
+            pruned: true,
+        },
+        _ => return None,
+    })
+}
+
 /// Whether `verdict` holds a pruned-successor invariant evaluation error whose exact TLC
 /// exception class (`Assert` / `Module` / `Eval`) must be classified even without `--tlc-ints`
-pub fn needs_pruned(verdict: &Verdict) -> bool {
+fn needs_pruned(verdict: &Verdict) -> bool {
     match verdict {
         Verdict::Error(EvalError::PrunedInvariant { .. }) => true,
         Verdict::Violations { found, .. } => found
@@ -120,46 +171,16 @@ pub fn apply(
         }
         return Ok(());
     }
-    let site = match &*verdict {
-        Verdict::Error(
-            EvalError::EncodingOverflow(OverflowSite::Next { action, .. })
-            | EvalError::Composed { action },
-        ) if tlc_ints => Site::Next {
-            action: action.clone(),
-        },
-        // TLC's integer overflow is raised by the Naturals and Integers operators, which a model
-        // may flag as a standard module's error
-        Verdict::Error(EvalError::Next {
-            action,
-            raised: Raised::Error | Raised::Module,
-            stage,
-        }) if tlc_ints => match stage {
-            // a simulation's trace ends at the source state, as TLC's simulator's does, so the
-            // replay runs from it through Next and the constraints
-            _ if draft.mode == Mode::Simulate => Site::Next {
-                action: action.clone(),
-            },
-            CheckStage::Next => Site::Next {
-                action: action.clone(),
-            },
-            CheckStage::Constraint => Site::Constraint {
-                action: action.clone(),
-            },
-            CheckStage::ActionConstraint => Site::ActionConstraint {
-                action: action.clone(),
-            },
-        },
-        Verdict::Error(
-            EvalError::Invariant(n) | EvalError::InitInvariant(n) | EvalError::SimInitInvariant(n),
-        ) if tlc_ints => Site::Invariant {
-            name: n.clone(),
-            pruned: false,
-        },
-        Verdict::Error(EvalError::PrunedInvariant { name, .. }) => Site::Invariant {
-            name: name.clone(),
-            pruned: true,
-        },
-        _ => return Ok(()),
+    let site = match site(verdict, tlc_ints) {
+        None => return Ok(()),
+        // a simulation's trace ends at the source state, as TLC's simulator's does, so the
+        // replay runs from it through Next and the constraints
+        Some(Site::Constraint { action } | Site::ActionConstraint { action })
+            if draft.mode == Mode::Simulate =>
+        {
+            Site::Next { action }
+        }
+        Some(site) => site,
     };
     let pruned_state = draft
         .runner

@@ -107,14 +107,10 @@ const CASES: &[Case] = &[
             message: "The second argument of ^ should be a natural number, but instead it is:\n-1",
         }),
     ),
-    // in the second action of a composition, an ACTION_CONSTRAINT and a branch the level picks
+    // in the second action of a composition and a branch the level picks (in an
+    // ACTION_CONSTRAINT, see `an_overflow_in_an_action_constraint_is_tlcs_error`)
     case(
         "Cdot",
-        255,
-        overflow("2147483647+1", "Overflow when computing 2147483647+1"),
-    ),
-    case(
-        "Constr",
         255,
         overflow("2147483647+1", "Overflow when computing 2147483647+1"),
     ),
@@ -257,7 +253,7 @@ fn check_reports_tlcs_errors_on_the_rustc_runner() {
 #[test]
 fn no_trace_keeps_the_verdict() {
     // the failing state tells TLC's error, so leaving the trace out changes nothing else
-    for name in ["Add", "InvLater", "Constr"] {
+    for name in ["Add", "InvLater"] {
         let c = CASES.iter().find(|c| c.cfg == name).unwrap();
         let out = check(c, "jit", &["--no-trace"]);
         assert_check(c, "jit --no-trace", &out);
@@ -366,6 +362,61 @@ fn a_narrower_room_keeps_the_helpers_its_wide_sequences_call() {
             "{backend}: {v}"
         );
     }
+}
+
+/// TLC overflows in the ACTION_CONSTRAINT `x' + 1 > 0` on the successor x = 2147483647 and
+/// traces it as Stay's error (exit 255, 2 states, the second pruned): the compiled backends,
+/// tier 0 and `warpspec tlc` answer the same
+#[test]
+fn an_overflow_in_an_action_constraint_is_tlcs_error() {
+    let constr = Case {
+        spec: "Overflow",
+        cfg: "Constr",
+        exit: 255,
+        error: overflow("2147483647+1", "Overflow when computing 2147483647+1"),
+    };
+    for backend in ["jit", "rustc", "auto"] {
+        for extra in [&[][..], &["--no-trace"]] {
+            let out = check(&constr, backend, extra);
+            assert_check(&constr, backend, &out);
+            let v = json(&out);
+            let at = format!("{backend} {extra:?}: {v}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(v["error"]["action"], "Stay", "{at}");
+            assert_eq!(
+                v["error"]["message"], "Error: Overflow when computing 2147483647+1",
+                "{at}"
+            );
+            if extra.is_empty() {
+                let trace = v["trace"].as_array().expect("a trace");
+                assert_eq!(trace.len(), 2, "{at}");
+                assert_eq!(trace[0]["action"], "Initial predicate", "{at}");
+                assert_eq!(trace[0]["tla"]["x"], "2147483647", "{at}");
+                assert!(trace[0]["pruned"].is_null(), "{at}");
+                assert_eq!(trace[1]["action"], "Stay", "{at}");
+                assert_eq!(trace[1]["tla"]["x"], "2147483647", "{at}");
+                assert_eq!(trace[1]["pruned"], true, "{at}");
+            } else {
+                assert!(v["trace"].is_null(), "{at}");
+            }
+        }
+    }
+    let out = warpspec_tlc(&constr, false);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(255), "{text}");
+    assert!(
+        text.contains(
+            "Error: Overflow when computing 2147483647+1\n\
+             Error: The behavior up to this point is:\n\
+             State 1: <Initial predicate>\nx = 2147483647\n\n\
+             State 2: <Stay>\nx = 2147483647\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("2 states generated, 1 distinct states found"),
+        "{text}"
+    );
 }
 
 /// `warpspec tlc` on case `c`, with `-tool` when `tool`

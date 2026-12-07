@@ -8,7 +8,7 @@
 //! overflowing the generator's stack and growing its memory a thousandfold
 
 use crate::harness::counts;
-use crate::support::{BACKENDS, check, modes, stopped_counts, write_spec};
+use crate::support::{BACKENDS, check, modes, stopped_counts, tier0_stops, write_spec};
 
 /// A spec over `x` and `y` with the definitions `defs`
 fn spec(name: &str, defs: &str) -> String {
@@ -124,6 +124,9 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
+                if tier0_stops(backend, code, &v) {
+                    continue;
+                }
                 match want {
                     Want::Passes(distinct, generated) => {
                         assert_eq!(code, Some(0), "{what}");
@@ -193,6 +196,9 @@ fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
             for (i, mode) in runs.iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
+                if tier0_stops(backend, code, &v) {
+                    continue;
+                }
                 match passes {
                     Some(want) => {
                         assert_eq!(code, Some(0), "{what}");
@@ -293,6 +299,9 @@ fn incomplete_init_with_lazy_set_does_not_bypass_unassigned_check() {
         for (i, mode) in modes(dir.path(), "CompletePrunedInit").iter().enumerate() {
             let (code, v) = check(&ok_tla, &ok_cfg, backend, mode);
             let what = format!("CompletePrunedInit mode {i} {backend}: {v}");
+            if tier0_stops(backend, code, &v) {
+                continue;
+            }
             assert_eq!(code, Some(0), "{what}");
             assert_eq!(counts(&v), (1, 3, 1), "{what}");
         }
@@ -327,6 +336,9 @@ fn nested_lazy_cap_and_diff_never_force_unvisited_operands() {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
+                if tier0_stops(backend, code, &v) {
+                    continue;
+                }
                 assert_eq!(code, Some(0), "{what}");
                 assert_eq!(counts(&v), (2, 2, 2), "{what}");
             }
@@ -363,6 +375,9 @@ fn nested_lazy_cap_and_diff_never_force_unvisited_operands() {
         for (i, mode) in dn_modes.iter().enumerate() {
             let (code, v) = check(&dn_tla, &dn_cfg, backend, mode);
             let what = format!("DelayedNested mode {i} {backend}: {v}");
+            if tier0_stops(backend, code, &v) {
+                continue;
+            }
             assert_eq!(code, Some(0), "{what}");
             assert_eq!(counts(&v), (129, 129, 129), "{what}");
         }
@@ -416,6 +431,9 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         for (i, mode) in modes(dir.path(), "RuntimeConstraint").iter().enumerate() {
             let (code, v) = check(&pruned_tla, &pruned_cfg, backend, mode);
             let what = format!("RuntimeConstraint mode {i} {backend}: {v}");
+            if tier0_stops(backend, code, &v) {
+                continue;
+            }
             assert_eq!(code, Some(0), "{what}");
             assert_eq!(counts(&v), (1, 2, 1), "{what}");
         }
@@ -425,6 +443,9 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         {
             let (code, v) = check(&kept_tla, &kept_cfg, backend, mode);
             let what = format!("RuntimeConstraintKept mode {i} {backend}: {v}");
+            if tier0_stops(backend, code, &v) {
+                continue;
+            }
             assert_eq!(code, Some(75), "{what}");
             assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
         }
@@ -507,6 +528,9 @@ fn a_union_keeps_a_lazy_operand_until_its_fingerprint() {
             for (i, mode) in modes(dir.path(), &name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
+                if tier0_stops(backend, code, &v) {
+                    continue;
+                }
                 assert_eq!(code, Some(0), "{what}");
                 assert_eq!(counts(&v), (1, 2, 1), "{what}");
             }
@@ -538,6 +562,9 @@ fn a_union_keeps_a_lazy_operand_until_its_fingerprint() {
             for (i, mode) in modes(dir.path(), &name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
+                if tier0_stops(backend, code, &v) {
+                    continue;
+                }
                 assert_eq!(code, Some(0), "{what}");
                 // TLC reports depth 1 with no distinct state, and warpspec 0 on master too
                 let (distinct, generated, _) = counts(&v);
@@ -565,6 +592,9 @@ fn a_union_keeps_a_lazy_operand_until_its_fingerprint() {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
+                if tier0_stops(backend, code, &v) {
+                    continue;
+                }
                 match want {
                     Some(c) => {
                         assert_eq!(code, Some(0), "{what}");
@@ -595,8 +625,7 @@ fn an_error_past_building_a_successor_counts_it_and_comes_in_tlcs_order() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let built = "Init == x = 0 /\\ y = 0\nNext == x' = x + 1 /\\ y' = 0";
     // (name, spec body, cfg lines, extra flags, TLC's (distinct, generated, depth), its trace's
-    // x where warpspec prints TLC's: after an error in a constraint TLC also prints the
-    // successor that raised it, which warpspec's trace leaves out)
+    // x: after an error in a constraint TLC also prints the successor that raised it)
     let cases = [
         (
             "FingerprintCount",
@@ -622,7 +651,7 @@ fn an_error_past_building_a_successor_counts_it_and_comes_in_tlcs_order() {
             "CONSTRAINT Keep",
             &[][..],
             (2, 3, 2),
-            None,
+            Some(&["0", "1", "2"][..]),
         ),
         (
             "ActionError",
@@ -630,7 +659,7 @@ fn an_error_past_building_a_successor_counts_it_and_comes_in_tlcs_order() {
             "ACTION_CONSTRAINT Keep",
             &[][..],
             (2, 3, 2),
-            None,
+            Some(&["0", "1", "2"][..]),
         ),
         (
             "BuildError",

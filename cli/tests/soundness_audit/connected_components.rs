@@ -1,0 +1,290 @@
+//! UndirectedGraphs' `ConnectedComponents` as TLC's Java override reads a graph: it sorts the
+//! nodes and the edges, sorts each edge as it counts its endpoints, and looks the endpoints of
+//! an edge of one or two elements up among the sorted nodes by `compareTo`. Where every node
+//! and endpoint is a scalar of one kind (all integers, Booleans, strings or model values), none
+//! of these stops TLC, and warpspec gives its components. A record, function, tuple or set as a
+//! node or endpoint, or scalars of two kinds, are refused (exit 1): whether TLC stops on them
+//! depends on its intern order, the direction of each comparison and how it normalizes nested
+//! values, which warpspec once modelled and answered wrongly both ways. Model values of two
+//! types (`A_a` beside `B_a`), or a typed one beside an untyped one, are scalars of two kinds.
+//! TLC reads the graph with `toRcd`, which stops on a function with a key that is no string,
+//! so such a graph is refused too. Every verdict was checked against TLC 2026.11.28 with
+//! CommunityModules
+
+use crate::support::{BACKENDS, Verdict, assert_verdict, assert_verdicts, check_modes};
+
+/// The module `M` checking `Inv == inv` on one state, with the model values `m1` and `m2`
+fn constant(inv: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Naturals, UndirectedGraphs\nCONSTANTS m1, m2\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {inv}\n====\n"
+    )
+}
+
+const CONSTANT_CFG: &str =
+    "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2\n";
+
+/// The module `M` whose edge set `es` starts empty and takes steps `next`, checking `Inv`,
+/// with `defs` defined beside it and the model values `m1`, `m2` and `m3`
+fn dynamic(defs: &str, next: &str, inv: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Naturals, FiniteSets, TLC, UndirectedGraphs\nCONSTANTS m1, m2, m3\nVARIABLE es\n{defs}\nInit == es = {{}}\nNext == {next}\nInv == {inv}\n====\n"
+    )
+}
+
+const DYNAMIC_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2 m3 = m3\n";
+
+/// Asserts checking module `M` with `tla` and `cfg` stops generation (exit 1, a `generation`
+/// error) on every backend and storage mode
+fn assert_refused(what: &str, tla: &str, cfg: &str) {
+    for b in BACKENDS {
+        for (at, (code, v)) in check_modes(tla, cfg, &[], b) {
+            assert_eq!(code, Some(1), "{what} on {at}: {v}");
+            assert_eq!(v["error"]["kind"], "generation", "{what} on {at}: {v}");
+        }
+    }
+}
+
+/// Constant graphs of one scalar kind TLC reads without error: a pair, a self-loop, sets of
+/// no or three elements and values that are no set (no edge), and endpoints outside the
+/// nodes, over integers, strings, Booleans and model values (exit 0, 1 distinct, 2 generated)
+#[test]
+fn one_kind_constant_graphs_give_tlcs_components() {
+    let inv = [
+        "ConnectedComponents([node |-> {1, 2}, edge |-> {{1}}]) = {{1}, {2}}",
+        "ConnectedComponents([node |-> {1, 2}, edge |-> {{1, 2}}]) = {{1, 2}}",
+        "ConnectedComponents([node |-> {1, 2, 3}, edge |-> {{1, 2, 3}}]) = {{1}, {2}, {3}}",
+        "ConnectedComponents([node |-> {1, 2}, edge |-> {{}}]) = {{1}, {2}}",
+        "ConnectedComponents([node |-> {1, 2}, edge |-> {1}]) = {{1}, {2}}",
+        "ConnectedComponents([node |-> {1, 2}, edge |-> {{1, 3}}]) = {{1}, {2}}",
+        "ConnectedComponents([node |-> {1, 2}, edge |-> {}]) = {{1}, {2}}",
+        "ConnectedComponents([node |-> {}, edge |-> {}]) = {}",
+        "ConnectedComponents([node |-> {\"a\", \"b\", \"c\"}, edge |-> {{\"a\", \"b\"}, {\"c\"}, {\"a\", \"b\", \"c\"}, {\"b\", \"d\"}}]) = {{\"a\", \"b\"}, {\"c\"}}",
+        "ConnectedComponents([node |-> {TRUE, FALSE}, edge |-> {{TRUE, FALSE}}]) = {{TRUE, FALSE}}",
+        "ConnectedComponents([node |-> {m1, m2}, edge |-> {{m1}, {}}]) = {{m1}, {m2}}",
+    ]
+    .join(" /\\ ");
+    assert_verdict(
+        "one-kind constant graphs",
+        &constant(&inv),
+        CONSTANT_CFG,
+        &[],
+        Verdict::Ok(1, 2),
+    );
+}
+
+/// Graphs of one scalar kind a state holds, with self-loops and sets of no or three elements,
+/// under SYMMETRY, CONSTRAINT and VIEW, give TLC's counts, and a violation stops where TLC's
+/// does
+#[test]
+fn one_kind_graphs_states_hold_give_tlcs_counts() {
+    let edges = "Edges == {{a, b} : a \\in Nodes, b \\in Nodes} \\ {{n} : n \\in Nodes}";
+    let grow = "\\E e \\in Edges \\ es : es' = es \\cup {e}";
+    assert_verdict(
+        "integer self-loops and sets of no or three elements",
+        &dynamic(
+            "",
+            "\\E e \\in {{1}, {1, 2, 3}, {}, {2, 3}} : e \\notin es /\\ es' = es \\cup {e}",
+            "ConnectedComponents([node |-> {1, 2, 3}, edge |-> es]) # {}",
+        ),
+        DYNAMIC_CFG,
+        &[],
+        Verdict::Ok(16, 33),
+    );
+    assert_verdict(
+        "model-value graphs under SYMMETRY",
+        &dynamic(
+            "Nodes == {m1, m2, m3}\nEdges == {{a, b} : a \\in Nodes, b \\in Nodes}\nSym == Permutations(Nodes)",
+            grow,
+            "Cardinality(ConnectedComponents([node |-> Nodes, edge |-> es])) >= 1",
+        ),
+        &format!("{DYNAMIC_CFG}SYMMETRY Sym\n"),
+        &[],
+        Verdict::Ok(20, 61),
+    );
+    assert_verdict(
+        "Boolean graphs under a CONSTRAINT",
+        &dynamic(
+            "Bound == Cardinality(es) <= 1",
+            "\\E e \\in {{TRUE}, {FALSE}, {TRUE, FALSE}} \\ es : es' = es \\cup {e}",
+            "ConnectedComponents([node |-> {TRUE, FALSE}, edge |-> es]) # {}",
+        ),
+        &format!("{DYNAMIC_CFG}CONSTRAINT Bound\n"),
+        &[],
+        Verdict::Ok(4, 10),
+    );
+    assert_verdicts(
+        "string graphs under a VIEW of their components",
+        &dynamic(
+            &format!(
+                "Nodes == {{\"a\", \"b\", \"c\"}}\n{edges}\nV == Cardinality(ConnectedComponents([node |-> Nodes, edge |-> es]))"
+            ),
+            grow,
+            "V >= 1",
+        ),
+        &format!("{DYNAMIC_CFG}VIEW V\n"),
+        &[],
+        Verdict::Ok(3, 7),
+        Verdict::Refused,
+    );
+    assert_verdict(
+        "string graphs that become connected",
+        &dynamic(
+            &format!("Nodes == {{\"a\", \"b\", \"c\"}}\n{edges}"),
+            grow,
+            "Cardinality(ConnectedComponents([node |-> Nodes, edge |-> es])) >= 2",
+        ),
+        &DYNAMIC_CFG.replace("CHECK_DEADLOCK FALSE\n", ""),
+        &[],
+        Verdict::Violated(12, "Inv"),
+    );
+}
+
+/// A record, function, tuple or set as a node or endpoint is refused, whether TLC compares it
+/// without error (a tuple endpoint beside a record node of another size, a function on an
+/// integer and an untyped model value beside one on integers), stops on it (fields TLC
+/// compares in its intern order), or stops normalizing it (a set or a function domain of an
+/// integer and a string, equal to the node)
+#[test]
+fn compound_nodes_and_endpoints_are_refused() {
+    for inv in [
+        "ConnectedComponents([node |-> {[a |-> 1]}, edge |-> {{<<1, 2>>}}]) = {{[a |-> 1]}}",
+        "ConnectedComponents([node |-> {[k \\in {2, 4} |-> k]}, edge |-> {{[k \\in {1, m1} |-> 1]}}]) = {{[k \\in {2, 4} |-> k]}}",
+        "ConnectedComponents([node |-> {{1, \"x\"}}, edge |-> {{{1, \"x\"}}}]) = {{{1, \"x\"}}}",
+        "ConnectedComponents([node |-> {[k \\in {1, \"x\"} |-> 0]}, edge |-> {{[k \\in {1, \"x\"} |-> 0]}}]) = {{[k \\in {1, \"x\"} |-> 0]}}",
+        "ConnectedComponents([node |-> {[z |-> 1, a |-> 1]}, edge |-> {{[z |-> \"x\", a |-> 2]}}]) = {{[z |-> 1, a |-> 1]}}",
+        "ConnectedComponents([node |-> {[a |-> 1], [a |-> 2]}, edge |-> {{[a |-> \"x\"], [a |-> \"y\"]}}]) = {{[a |-> 1]}, {[a |-> 2]}}",
+        "ConnectedComponents([node |-> {<<1>>, <<2>>}, edge |-> {{<<1>>, <<2>>}}]) = {{<<1>>, <<2>>}}",
+        "ConnectedComponents([node |-> {1, 2}, edge |-> {<<1, 2>>}]) = {{1}, {2}}",
+        "ConnectedComponents([node |-> {1, 2}, edge |-> {{{1}}}]) = {{1}, {2}}",
+        "ConnectedComponents([node |-> {[a |-> 1]}, edge |-> {}]) = {{[a |-> 1]}}",
+    ] {
+        assert_refused(inv, &constant(inv), CONSTANT_CFG);
+    }
+}
+
+/// Scalars of two kinds among the nodes, the endpoints, or the edges themselves are refused,
+/// whether TLC compares them (an untyped model value beside an integer) or stops (a string
+/// beside an integer)
+#[test]
+fn scalars_of_two_kinds_are_refused() {
+    for inv in [
+        "ConnectedComponents([node |-> {1, 2}, edge |-> {{m1, m2}}]) = {{1}, {2}}",
+        "ConnectedComponents([node |-> {m1, m2}, edge |-> {{m1, 1}}]) = {{m1}, {m2}}",
+        "ConnectedComponents([node |-> {1, 2}, edge |-> {{\"a\", \"b\"}}]) = {{1}, {2}}",
+        "ConnectedComponents([node |-> {1, \"x\"}, edge |-> {}]) = {{1}, {\"x\"}}",
+        "ConnectedComponents([node |-> {1, 2}, edge |-> {{1, \"x\", TRUE}}]) = {{1}, {2}}",
+        "ConnectedComponents([node |-> {1, 2}, edge |-> {{1, 2}, 3}]) = {{1, 2}}",
+    ] {
+        assert_refused(inv, &constant(inv), CONSTANT_CFG);
+    }
+}
+
+/// Edges a state may hold that are compound or of another kind than the nodes are refused,
+/// whatever state holds them
+#[test]
+fn compound_or_mixed_edges_states_hold_are_refused() {
+    for (next, inv) in [
+        (
+            "es' = {{<<1, 2>>}}",
+            "ConnectedComponents([node |-> {[a |-> 1]}, edge |-> es]) = {{[a |-> 1]}}",
+        ),
+        (
+            "es' = {{[z |-> \"x\", a |-> 2]}}",
+            "ConnectedComponents([node |-> {[z |-> 1, a |-> 1]}, edge |-> es]) = {{[z |-> 1, a |-> 1]}}",
+        ),
+        (
+            "\\E e \\in {{1, 2}, {[a |-> 1]}} : e \\notin es /\\ es' = es \\cup {e}",
+            "ConnectedComponents([node |-> {1, 2}, edge |-> es]) # {}",
+        ),
+        (
+            "\\E e \\in {{1, 2}, {m1}} : e \\notin es /\\ es' = es \\cup {e}",
+            "ConnectedComponents([node |-> {1, 2}, edge |-> es]) # {}",
+        ),
+        (
+            "\\E e \\in {{1, 2}} : e \\notin es /\\ es' = es \\cup {e}",
+            "ConnectedComponents([node |-> {1, 2}, edge |-> es \\cup {3}]) # {}",
+        ),
+    ] {
+        assert_refused(inv, &dynamic("", next, inv), DYNAMIC_CFG);
+    }
+}
+
+/// The module `M` checking `Inv == inv` while `x` flips between 0 and 1, with the model values
+/// `A_a` and `A_b` of type `A`, `B_a` of type `B` and the untyped `m1`
+fn typed(inv: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Naturals, UndirectedGraphs\nCONSTANTS A_a, A_b, B_a, m1\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nInv == {inv}\n====\n"
+    )
+}
+
+const TYPED_CFG: &str =
+    "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANTS A_a = A_a A_b = A_b B_a = B_a m1 = m1\n";
+
+/// Model values of two types among the nodes, the endpoints, the edges themselves or the
+/// edges a state may hold are refused, where TLC stops comparing them (exit 75, or 76 on the
+/// state holding the edge) or, for a scalar edge or an untyped value beside a typed one,
+/// answers; model values of one type give TLC's components (exit 0, 2 distinct, 3 generated)
+#[test]
+fn model_values_of_two_types_are_refused() {
+    for inv in [
+        "ConnectedComponents([node |-> {A_a, B_a}, edge |-> {}]) # {}",
+        "ConnectedComponents([node |-> {A_a}, edge |-> {{B_a}}]) # {}",
+        "ConnectedComponents([node |-> {A_a}, edge |-> {B_a}]) # {}",
+        "ConnectedComponents([node |-> {A_a, A_b}, edge |-> IF x = 0 THEN {} ELSE {{B_a}}]) # {}",
+        "ConnectedComponents([node |-> {m1, A_a}, edge |-> {}]) # {}",
+    ] {
+        assert_refused(inv, &typed(inv), TYPED_CFG);
+    }
+    for inv in [
+        "ConnectedComponents([node |-> {A_a, A_b}, edge |-> {{A_a, A_b}, {A_b}}]) = {{A_a, A_b}}",
+        "ConnectedComponents([node |-> {A_a, A_b}, edge |-> IF x = 0 THEN {} ELSE {{A_a, A_b}}]) # {}",
+    ] {
+        assert_verdict(inv, &typed(inv), TYPED_CFG, &[], Verdict::Ok(2, 3));
+    }
+}
+
+/// TLC reads the graph with `toRcd`, which stops on a function with a key that is no string
+/// (exit 75), so a graph function with a model value among its keys is refused, whether its
+/// edges are constant or depend on the state; extra string keys are a record TLC reads
+/// (exit 0, 2 distinct, 3 generated)
+#[test]
+fn graph_functions_with_keys_that_are_no_strings_are_refused() {
+    for inv in [
+        "ConnectedComponents([k \\in {\"node\", \"edge\", m1} |-> IF k = \"node\" THEN {1, 2} ELSE {}]) # {}",
+        "ConnectedComponents([k \\in {\"node\", \"edge\", m1} |-> IF k = \"node\" THEN {1, 2} ELSE IF x = 0 THEN {} ELSE {{1, 2}}]) # {}",
+    ] {
+        assert_refused(inv, &typed(inv), TYPED_CFG);
+    }
+    for inv in [
+        "ConnectedComponents([k \\in {\"node\", \"edge\", \"extra\"} |-> IF k = \"node\" THEN {1, 2} ELSE {}]) = {{1}, {2}}",
+        "ConnectedComponents([k \\in {\"node\", \"edge\", \"extra\"} |-> IF k = \"node\" THEN {1, 2} ELSE IF x = 0 THEN {} ELSE {{1, 2}}]) # {}",
+    ] {
+        assert_verdict(inv, &typed(inv), TYPED_CFG, &[], Verdict::Ok(2, 3));
+    }
+}
+
+/// Graphs' `AreConnectedIn` reads its graph with the same `toRcd` (exit 75 on a model value
+/// among the keys), so such a graph function stops or is refused, never answering, while a
+/// graph function a state picks the edges of, with an extra string key, answers as TLC does
+/// (exit 0, 2 distinct, 3 generated)
+#[test]
+fn are_connected_in_reads_graph_functions_as_tlc_does() {
+    let module = |inv: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Naturals, Graphs\nCONSTANTS m1\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nInv == {inv}\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANTS m1 = m1\n";
+    for inv in [
+        "AreConnectedIn(1, 2, [k \\in {\"node\", \"edge\", m1} |-> IF k = \"node\" THEN {1, 2} ELSE {}]) \\/ TRUE",
+        "AreConnectedIn(1, 2, [k \\in {\"node\", \"edge\", m1} |-> IF k = \"node\" THEN {1, 2} ELSE IF x = 0 THEN {} ELSE {<<1, 2>>}]) \\/ TRUE",
+    ] {
+        for b in BACKENDS {
+            for (at, (code, v)) in check_modes(&module(inv), cfg, &[], b) {
+                assert!(matches!(code, Some(1 | 75)), "{inv} on {at}: {v}");
+            }
+        }
+    }
+    let inv = "AreConnectedIn(1, 2, [k \\in {\"node\", \"edge\", \"extra\"} |-> IF k = \"node\" THEN {1, 2} ELSE IF x = 0 THEN {} ELSE {<<1, 2>>}]) = (x = 1)";
+    assert_verdict(inv, &module(inv), cfg, &[], Verdict::Ok(2, 3));
+}

@@ -7,6 +7,7 @@
 //! Every step TLC recovers by fingerprint is now checked, and a recovery whose outcome is
 //! not known is refused
 
+use crate::harness::AUTO_COLD;
 use crate::support::{BACKENDS, tlc, write_spec};
 
 /// TLC (2026.11.28) exits 12 with 4 generated and 3 distinct, prints x = 0, then raises V's
@@ -104,5 +105,105 @@ fn max_set_size_bounds_the_trace_s_recovery() {
             "{b}: {text}"
         );
         assert!(d.join(&json).exists(), "{b}: {text}");
+    }
+}
+
+/// TraceMaxSet with no POSTCONDITION, which tier 0 checks: TLC 2026.11.28 with
+/// `-maxSetSize 4` exits 12 with 2 generated and 2 distinct, prints x = 0, then raises "Too
+/// many possible next states for the last state in the trace."
+const MAX_SET_PLAIN: &str = "---- MODULE TraceMaxSetPlain ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == /\\ x = 0
+        /\\ x' \\in 1..8
+Inv == x = 0
+====
+";
+
+/// TLC rebuilds the last step from the whole of the violating successor's action, so the
+/// later `x' = 2` raises its division by zero there: TLC exits 12 with 2 generated and 2
+/// distinct, prints x = 0, then raises an `EvalException`
+const SAME_ACTION: &str = "---- MODULE TraceSameAction ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == /\\ x = 0
+        /\\ x' \\in {1, 2}
+        /\\ (x' = 2 => 10 \\div 0 = 0)
+Inv == x # 1
+====
+";
+
+/// TLC splits the `\E` over a constant set into an action for each `i`, and rebuilding the
+/// last step stops at the violating successor's action, before `i = 2` divides by zero: TLC
+/// exits 12 and prints both states
+const OTHER_ACTION: &str = "---- MODULE TraceOtherAction ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == \\E i \\in {1, 2} : x = 0 /\\ x' = 10 \\div (2 - i)
+Inv == x # 10
+====
+";
+
+/// Tier 0 found its traces without the steps TLC takes recovering them, so it printed a
+/// whole trace where TLC fails rebuilding its last step. It now refuses those, the default
+/// check handing them to the compiled tiers, and still answers a trace whose recovery stops
+/// before the error, as TLC's does
+#[test]
+fn tier_0_refuses_a_trace_tlc_fails_to_rebuild() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    write_spec(d, "TraceMaxSetPlain", MAX_SET_PLAIN, cfg);
+    write_spec(d, "TraceSameAction", SAME_ACTION, cfg);
+    write_spec(d, "TraceOtherAction", OTHER_ACTION, cfg);
+    let cases: [(&str, &[&str], &str); 2] = [
+        (
+            "TraceMaxSetPlain",
+            &["-maxSetSize", "4"],
+            "Too many possible next states for the last state in the trace.",
+        ),
+        (
+            "TraceSameAction",
+            &[],
+            "The exception was a tlc2.tool.EvalException",
+        ),
+    ];
+    for (spec, flags, error) in cases {
+        for b in BACKENDS {
+            let mut args = flags.to_vec();
+            args.push(spec);
+            let (code, text) = tlc(d, b, &args);
+            assert_eq!(code, Some(12), "{spec} {b}: {text}");
+            assert!(
+                text.contains("State 1: <Initial predicate>")
+                    && text.contains(error)
+                    && text.contains("2 states generated, 2 distinct states found")
+                    && !text.contains("State 2:"),
+                "{spec} {b}: {text}"
+            );
+        }
+        let mut args = flags.to_vec();
+        args.push(spec);
+        let (code, text) = tlc(d, "interp", &args);
+        assert_eq!(code, Some(1), "{spec} interp: {text}");
+        assert!(
+            text.contains("where TLC recovers the counterexample's states from their fingerprints")
+                && !text.contains("State 1:"),
+            "{spec} interp: {text}"
+        );
+    }
+    for b in [AUTO_COLD, "interp"] {
+        let (code, text) = tlc(d, b, &["TraceOtherAction"]);
+        assert_eq!(code, Some(12), "{b}: {text}");
+        assert!(
+            text.contains("State 2: <Next>")
+                && text.contains("x = 10")
+                && text.contains("2 states generated, 2 distinct states found")
+                && !text.contains("exception"),
+            "{b}: {text}"
+        );
     }
 }

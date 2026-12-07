@@ -690,7 +690,9 @@ fn verify_alternate_with_tlc(
                 "-cp".as_ref(),
                 cp.as_os_str(),
             ])
-            .args(["tlc2.TLC", "-workers", "1", "-nowarning", "-cleanup"])
+            // warnings stay on: -nowarning also switches TLC's successor walk once every
+            // variable is assigned, away from the default warpspec matches
+            .args(["tlc2.TLC", "-workers", "1", "-cleanup"])
             .arg("-metadir")
             .arg(&meta)
             .arg("-config")

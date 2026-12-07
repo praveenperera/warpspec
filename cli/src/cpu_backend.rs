@@ -1,16 +1,21 @@
-//! Which compiler turns a model into the code a CPU check runs: Cranelift in-process, or
-//! rustc. `--cpu-backend` picks one, else `WARPSPEC_CPU_BACKEND`, else `auto`
+//! What runs a CPU check: the tier-0 interpreter in process, or the model compiled by
+//! Cranelift in process or by rustc. `--cpu-backend` picks one, else
+//! `WARPSPEC_CPU_BACKEND`, else `auto`
 
 use std::fmt;
 
 /// The CPU backend a check asks for
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum CpuBackendChoice {
-    /// Cranelift when the model lowers to warpspec-lir, else rustc
+    /// The interpreter first on a cold check, up to its limits, then Cranelift, with the
+    /// interpreter again for a model Cranelift cannot run; never cargo or rustc
     Auto,
     /// Cranelift only: refuses a model it cannot compile
     #[value(alias = "cranelift")]
     Jit,
+    /// The tier-0 interpreter only, with no state or time limit: refuses a spec it does not
+    /// evaluate, and stops short of the memory it may hold
+    Interp,
     /// The rustc runner, as every check ran before the zero-rustc backend
     Rustc,
 }
@@ -31,9 +36,10 @@ impl CpuBackendChoice {
             Some(v) => match v.as_str() {
                 "auto" => Ok(Self::Auto),
                 "jit" | "cranelift" => Ok(Self::Jit),
+                "interp" | "interpreter" | "tier0" => Ok(Self::Interp),
                 "rustc" | "rust" => Ok(Self::Rustc),
                 _ => Err(format!(
-                    "{ENV}={v} names no CPU backend; use auto, jit or rustc"
+                    "{ENV}={v} names no CPU backend; use auto, jit, interp or rustc"
                 )),
             },
         }
@@ -49,6 +55,8 @@ impl CpuBackendChoice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpuBackend {
     Jit,
+    /// The tier-0 interpreter, in process
+    Interp,
     Rustc,
 }
 
@@ -57,6 +65,7 @@ impl CpuBackend {
     pub fn name(self) -> &'static str {
         match self {
             Self::Jit => "jit",
+            Self::Interp => "interp",
             Self::Rustc => "rustc",
         }
     }
@@ -66,6 +75,7 @@ impl fmt::Display for CpuBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Jit => "Cranelift JIT",
+            Self::Interp => "tier-0 interpreter",
             Self::Rustc => "rustc runner",
         })
     }
@@ -82,7 +92,9 @@ mod tests {
         assert_eq!(C::resolve(None, Some(" JIT ")), Ok(C::Jit));
         // the C model library backend is gone, so its name is refused rather than ignored
         let e = C::resolve(None, Some("c")).unwrap_err();
-        assert!(e.contains("use auto, jit or rustc"), "{e}");
+        assert!(e.contains("use auto, jit, interp or rustc"), "{e}");
+        assert_eq!(C::resolve(None, Some("Interp")), Ok(C::Interp));
+        assert_eq!(C::resolve(None, Some("tier0")), Ok(C::Interp));
         assert_eq!(C::resolve(None, Some("")), Ok(C::Auto));
         assert_eq!(C::resolve(None, None), Ok(C::Auto));
         let e = C::resolve(None, Some("llvm")).unwrap_err();

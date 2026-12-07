@@ -3,7 +3,7 @@
 //! beside it. In the layout, `runtime/<hash>/` holds the embedded host sources, written when a runner
 //! is first built with rustc, `bundled/<hash>/` the generator's bundled modules, `models/<key>/`
 //! one generated model and its compiled runner, `inputs/<key>.json` what the generator wrote
-//! for one set of inputs, `digests/` the SHA-256 of the generator executable the input keys
+//! for one set of inputs and whether tier 0 disputed it, `digests/` the SHA-256 of the generator executable the input keys
 //! cover, and `targets/<hash>/` the cargo build directory every runner built from runtime
 //! `<hash>` shares, where the host library compiles once and a new model recompiles only the
 //! runner binary. `code/` holds the native code Cranelift compiled for each model
@@ -479,6 +479,12 @@ impl Cache {
     /// Uses [`parse_inputs_record`], the single parser [`FileFormat::Inputs`] also checks, so a
     /// foreign JSON file at that path is neither treated as a hit nor replaced
     pub fn recorded(&self, key: &str) -> Option<(Generated, CacheHit)> {
+        let (record, hit) = self.inputs_record(key)?;
+        Some((record.generated, hit))
+    }
+
+    /// The record of the generator inputs `key`, read without side effects
+    fn inputs_record(&self, key: &str) -> Option<(InputsRecord, CacheHit)> {
         let rel = Path::new(INPUTS).join(format!("{key}.json"));
         let mut file = warpspec_cachefile::open_regular_under(&self.root, &rel).ok()?;
         let text = read_small(&mut file, MAX_INPUTS_BYTES)?;
@@ -492,15 +498,38 @@ impl Cache {
         ))
     }
 
+    /// Whether [`Self::dispute`] marked the record of the generator inputs `key`
+    pub fn disputed(&self, key: &str) -> bool {
+        self.inputs_record(key).is_some_and(|(r, _)| r.disputed)
+    }
+
+    /// Marks the record of the generator inputs `key` disputed: a cold check's compiled
+    /// verdict on them disagreed with tier 0, so a later default check runs tier 0 again rather
+    /// than trust the compiled model as warm. The mark lives in the record, so evicting one
+    /// evicts the other, and [`Self::record`] keeps it
+    pub fn dispute(&self, key: &str) -> Result<()> {
+        match self.inputs_record(key) {
+            Some((r, _)) if !r.disputed => self.write_inputs(key, &r.generated, true),
+            // with no record a later check is cold, and runs tier 0 again anyway
+            _ => Ok(()),
+        }
+    }
+
     /// Records `generated` as what the generator wrote for the inputs `key` inside a versioned
     /// warpspec envelope (`warpspec-inputs-v1`), keeping a foreign file at that name
-    /// ([`FileFormat::Inputs`]) and failing instead
+    /// ([`FileFormat::Inputs`]) and failing instead. A dispute already recorded for `key` is
+    /// kept, as a run on an explicit backend settles nothing tier 0 disputed
     pub fn record(&self, key: &str, generated: &Generated) -> Result<()> {
+        let disputed = self.disputed(key);
+        self.write_inputs(key, generated, disputed)
+    }
+
+    fn write_inputs(&self, key: &str, generated: &Generated, disputed: bool) -> Result<()> {
         let name = format!("{key}.json");
         let rel = Path::new(INPUTS).join(&name);
         let path = self.root.join(&rel);
         let owns = FileFormat::Inputs.replace(&name);
-        let bytes = encode_inputs_record(generated)?;
+        let bytes = encode_inputs_record(generated, disputed)?;
         warpspec_cachefile::write_atomic_under(&self.root, &rel, &bytes, Replace::Owned(&owns))
             .wrap_err_with(|| format!("write {}", path.display()))?;
         self.protect(&path);
@@ -2142,6 +2171,9 @@ const MAX_DIGEST_BYTES: u64 = DIGEST_HEADER.len() as u64 + 130;
 struct InputsEnvelopeRef<'a> {
     warpspec_cache: &'static str,
     generated: &'a Generated,
+    // after `generated`, so every record starts with `INPUTS_HEAD`
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    disputed: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -2149,12 +2181,22 @@ struct InputsEnvelopeRef<'a> {
 struct InputsEnvelope {
     warpspec_cache: String,
     generated: Generated,
+    #[serde(default)]
+    disputed: bool,
 }
 
-fn encode_inputs_record(generated: &Generated) -> serde_json::Result<Vec<u8>> {
+/// A parsed `v1/inputs/<key>.json` record
+struct InputsRecord {
+    generated: Generated,
+    /// Whether tier 0 disputed the compiled verdict on these inputs ([`Cache::dispute`])
+    disputed: bool,
+}
+
+fn encode_inputs_record(generated: &Generated, disputed: bool) -> serde_json::Result<Vec<u8>> {
     serde_json::to_vec(&InputsEnvelopeRef {
         warpspec_cache: INPUTS_FORMAT,
         generated,
+        disputed,
     })
 }
 
@@ -2170,7 +2212,7 @@ pub fn lowered_dir_key(lowered: &str) -> &str {
 
 /// Single typed parser for `v1/inputs/<key>.json`, shared by [`Cache::recorded`] and
 /// [`FileFormat::Inputs`]: rejects foreign JSON objects and malformed records alike
-fn parse_inputs_record(bytes: &[u8]) -> Option<Generated> {
+fn parse_inputs_record(bytes: &[u8]) -> Option<InputsRecord> {
     let env: InputsEnvelope = serde_json::from_slice(bytes).ok()?;
     let lowered_ok = env
         .generated
@@ -2178,7 +2220,10 @@ fn parse_inputs_record(bytes: &[u8]) -> Option<Generated> {
         .as_deref()
         .is_none_or(|h| is_hex(h, 64));
     (env.warpspec_cache == INPUTS_FORMAT && is_hex(&env.generated.digest, 64) && lowered_ok)
-        .then_some(env.generated)
+        .then_some(InputsRecord {
+            generated: env.generated,
+            disputed: env.disputed,
+        })
 }
 
 /// Parsed warpspec executable digest memo from `v1/digests/<base>`
@@ -2688,6 +2733,44 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{Cache, CacheLimit, DEFAULT_MAX, MODEL_MARKER, parse_bytes, parse_limit};
+
+    /// A dispute lives in the inputs record: a later record of the same inputs keeps it, and
+    /// the disputed record is still one warpspec owns, so maintenance evicts it with its model
+    #[test]
+    fn a_disputed_record_keeps_its_dispute_and_its_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::for_test(dir.path().join("cache"));
+        let key = "ab".repeat(32);
+        let generated: crate::generator::Generated = serde_json::from_value(serde_json::json!({
+            "digest": "cd".repeat(32),
+            "notes": [],
+            "summary": null,
+        }))
+        .unwrap();
+        // nothing to dispute before a record
+        cache.dispute(&key).unwrap();
+        assert!(!cache.disputed(&key));
+        assert!(cache.recorded(&key).is_none());
+        cache.record(&key, &generated).unwrap();
+        assert!(!cache.disputed(&key));
+        let (first, _) = cache.recorded(&key).unwrap();
+        assert_eq!(first.digest, generated.digest);
+        cache.dispute(&key).unwrap();
+        assert!(cache.disputed(&key));
+        let (again, _) = cache.recorded(&key).unwrap();
+        assert_eq!(again, first);
+        cache.record(&key, &generated).unwrap();
+        assert!(cache.disputed(&key));
+        let name = format!("{key}.json");
+        let path = cache.root.join(super::INPUTS).join(&name);
+        assert!(super::FileFormat::Inputs.owns_path(&name, &path));
+        let text = std::fs::read(&path).unwrap();
+        assert!(
+            text.starts_with(super::INPUTS_HEAD),
+            "{}",
+            String::from_utf8_lossy(&text)
+        );
+    }
 
     /// Checks racing to create one new model directory all get it, stamped, whichever renames
     /// its directory in first, while a directory standing there unstamped is refused by every

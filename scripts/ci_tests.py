@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # warpspec suites too slow for one job, and how many shards each runs in (soundness_audit
 # reached 38 to 46 minutes per shard on a hosted runner when it ran in 3)
-SHARDED = {"check": 3, "soundness_audit": 6}
+SHARDED = {"check": 4, "soundness_audit": 6}
 
 # xtask's suites that run TLC, which needs java and tla2tools.jar (fuzztla-nightly.yml runs
 # fuzz_diff.rs)
@@ -41,6 +41,11 @@ XTASK_NEEDS_TLC = {"trace_validate", "fuzz_diff"}
 # `--skip`, `--exact` or `--ignored` could swap a shard's tests for others of the same count
 SHARD_FLAGS = {"--nocapture", "--show-output", "-q", "--quiet", "--report-time", "--shuffle"}
 SHARD_OPTIONS = {"--test-threads", "--color", "--format", "--shuffle-seed", "-Z"}
+
+# libtest threads per suite unless the caller names its own: check's tests each spawn rustc,
+# warpspec and tla-gpu-gen, and even 2 at once (a wide frontier spilling beside another test)
+# ran a 16 GB hosted runner out of memory (exit 143), so check runs one test at a time
+SHARD_THREADS = {"check": 1}
 
 SUMMARY = re.compile(
     r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; "
@@ -144,6 +149,9 @@ def check_shard_args(extra):
 def run_shard(suite, shard, extra):
     k, n = parse_shard(suite, shard)
     check_shard_args(extra)
+    threads = SHARD_THREADS.get(suite)
+    if threads is not None and not any(a.split("=", 1)[0] == "--test-threads" for a in extra):
+        extra = [*extra, f"--test-threads={threads}"]
     names = listed(suite)
     mine = shards(names, n)[k - 1]
     print(f"{suite} shard {k}/{n}: {len(mine)} of {len(names)} tests", file=sys.stderr, flush=True)

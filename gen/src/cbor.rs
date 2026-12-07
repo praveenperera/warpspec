@@ -60,7 +60,7 @@ pub fn decode(
     op: &str,
     model: &dyn Fn(&str) -> bool,
     order: &TlcOrder,
-    keep: bool,
+    keep: Option<crate::cv::MadeAt>,
 ) -> Result<CV, String> {
     let mut d = Decoder {
         input: bytes,
@@ -245,21 +245,21 @@ struct Ranks<'a> {
     order: &'a TlcOrder,
     /// The strings decoding met that `order` lacks, by when it first met each
     made: HashMap<String, usize>,
-    /// Whether TLC keeps the strings decoding makes, as it does evaluating a value once, so
-    /// they join `order` for what is evaluated after
-    keep: bool,
+    /// When TLC keeps the strings decoding makes, if it does, as it does evaluating a value
+    /// once, so they join `order` for what is evaluated after
+    keep: Option<crate::cv::MadeAt>,
 }
 
 impl Ranks<'_> {
-    fn meet(&mut self, s: &str) {
-        if self.keep {
-            self.order.intern(s);
-            return;
+    fn meet(&mut self, s: &str) -> Result<(), String> {
+        if let Some(at) = self.keep {
+            return self.order.intern(s, at);
         }
         if self.order.rank(s).is_none() && !self.made.contains_key(s) {
             let next = self.made.len();
             self.made.insert(s.to_string(), next);
         }
+        Ok(())
     }
 
     /// `x` against `y` as TLC's `UniqueString.compareTo`, by when each was interned; a string
@@ -465,7 +465,7 @@ impl Decoder<'_> {
             .map_err(|_| self.error(start, "a text string is not valid UTF-8"))?
             .to_string();
         self.pos += n;
-        self.ranks.meet(&s);
+        self.ranks.meet(&s)?;
         Ok(s)
     }
 
@@ -851,7 +851,7 @@ mod tests {
     }
 
     fn dec(b: &[u8]) -> Result<CV, String> {
-        decode(b, "FromCBOR", &known, &TlcOrder::default(), false)
+        decode(b, "FromCBOR", &known, &TlcOrder::default(), None)
     }
 
     // each pair is a value and the bytes TLC's ToCBOR gave for it
@@ -1120,10 +1120,10 @@ mod tests {
                     v = CV::Tup(vec![v]);
                 }
                 assert_eq!(
-                    decode(&nested(MAX_DEPTH), "FromCBOR", &|_| false, &order, false),
+                    decode(&nested(MAX_DEPTH), "FromCBOR", &|_| false, &order, None),
                     Ok(v)
                 );
-                let e = decode(&nested(MAX_DEPTH + 1), "FromCBOR", &|_| false, &order, false)
+                let e = decode(&nested(MAX_DEPTH + 1), "FromCBOR", &|_| false, &order, None)
                     .unwrap_err();
                 assert_eq!(
                     e,
@@ -1132,7 +1132,7 @@ mod tests {
                     )
                 );
                 // a million levels, which would overflow the stack without the bound
-                assert!(decode(&vec![0x81; 1_000_000], "FromCBOR", &|_| false, &order, false).is_err());
+                assert!(decode(&vec![0x81; 1_000_000], "FromCBOR", &|_| false, &order, None).is_err());
             })
             .expect("spawn the decoding thread")
             .join()
@@ -1454,7 +1454,7 @@ mod tests {
             "CBORDeserialize could not read /tmp/x.cbor",
             &known,
             &TlcOrder::default(),
-            false,
+            None,
         );
         assert_eq!(
             e,

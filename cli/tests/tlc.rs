@@ -131,14 +131,6 @@ const CASES: &[Case] = &[
     case(
         &[
             "-config",
-            "CounterBoxBoxProperty.cfg",
-            "cli/tests/specs/tlc/Counter",
-        ],
-        12,
-    ),
-    case(
-        &[
-            "-config",
             "CounterInitProperty.cfg",
             "cli/tests/specs/tlc/Counter",
         ],
@@ -221,15 +213,6 @@ const CASES: &[Case] = &[
         &["-config", "TableReplaced.cfg", "cli/tests/specs/tlc/Table"],
         0,
     ),
-    // []Q, with Q == []P, through Q's name
-    case(
-        &[
-            "-config",
-            "CounterBoxName.cfg",
-            "cli/tests/specs/tlc/Counter",
-        ],
-        12,
-    ),
     case(&["cli/tests/specs/tlc/AssertAssume"], 10),
     case(
         &[
@@ -272,15 +255,6 @@ const CASES: &[Case] = &[
         ],
         151,
     ),
-    // []Q, with Q == []P and P replaced in the cfg, checks the replacement
-    case(
-        &[
-            "-config",
-            "CounterBoxReplaced.cfg",
-            "cli/tests/specs/tlc/Counter",
-        ],
-        12,
-    ),
     // the cfg's own errors come before a false ASSUME
     case(
         &[
@@ -309,11 +283,10 @@ const CASES: &[Case] = &[
     ),
     case(&["cli/tests/specs/tlc/SortSeqVariable"], 151),
     // a false Assert exits 14 wherever TLC evaluates it: in a [][A]_v conjunct on a step the
-    // CONSTRAINT prunes, before an Append past the sequence's capacity, and in a CONSTRAINT or
-    // ACTION_CONSTRAINT
+    // CONSTRAINT prunes and before an Append past the sequence's capacity (in a CONSTRAINT or
+    // ACTION_CONSTRAINT, see `a_false_assert_in_a_constraint_traces_the_successor`)
     case(&["cli/tests/specs/tlc/PrunedAssert"], 14),
     case(&["cli/tests/specs/tlc/CutOrder"], 14),
-    case(&["cli/tests/specs/tlc/RuntimeAssert"], 14),
     // and in a quantifier over a set held as interned handles
     case(&["cli/tests/specs/tlc/InternAssert"], 14),
     // an Assert that reads a register its own action wrote fails in the trace's replay too
@@ -338,22 +311,6 @@ const CASES: &[Case] = &[
     // a temporal atom that fails on an initial state sends TLC through Init again to find
     // the expression that failed, and Init's own error stops that replay
     case(&["cli/tests/specs/tlc/InitTemporalFault"], 75),
-    case(
-        &[
-            "-config",
-            "ConstraintAssertState.cfg",
-            "cli/tests/specs/tlc/ConstraintAssert",
-        ],
-        14,
-    ),
-    case(
-        &[
-            "-config",
-            "ConstraintAssertStep.cfg",
-            "cli/tests/specs/tlc/ConstraintAssert",
-        ],
-        14,
-    ),
     case(&["cli/tests/specs/tlc/AssumeNotBoolean"], 10),
     // every element of SUBSET (1..3) is a set, which TLC stops testing against 1..4
     case(
@@ -2006,9 +1963,41 @@ const CONTINUE_CASES: &[Case] = &[
     case(&["-continue", "cli/tests/specs/tlc/TraceAfterFatal"], 14),
 ];
 
+/// `[]Q` with Q a `[]` formula, which TLC checks through its tableau as it expands each state,
+/// so a deadlock or an error there comes first, and warpspec refuses
+const TABLEAU_CASES: &[Case] = &[
+    case(
+        &[
+            "-config",
+            "CounterBoxBoxProperty.cfg",
+            "cli/tests/specs/tlc/Counter",
+        ],
+        12,
+    ),
+    // []Q, with Q == []P, through Q's name
+    case(
+        &[
+            "-config",
+            "CounterBoxName.cfg",
+            "cli/tests/specs/tlc/Counter",
+        ],
+        12,
+    ),
+    // []Q, with Q == []P and P replaced in the cfg
+    case(
+        &[
+            "-config",
+            "CounterBoxReplaced.cfg",
+            "cli/tests/specs/tlc/Counter",
+        ],
+        12,
+    ),
+];
+
 /// `warpspec tlc` with TLC's command line `args`, on the CPU, sharing the tests' cache
 fn tlc(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .env("WARPSPEC_TIER0", "off")
         .arg("tlc")
         .args(args)
         .env("WARPSPEC_GEN", generator())
@@ -2019,10 +2008,34 @@ fn tlc(args: &[&str]) -> Output {
         .expect("run warpspec tlc")
 }
 
-/// `warpspec check --cpu --json` on what the TLC command line `args` checks
+/// `warpspec check --cpu --json` on what the TLC command line `args` checks, on the compiled
+/// pipeline
 fn check(args: &[&str]) -> Output {
+    check_with(args, Tier0::Off)
+}
+
+/// Whether a check may run tier 0
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tier0 {
+    /// The compiled pipeline alone
+    Off,
+    /// The default backend on a cold check, which gives tier 0's verdict wherever tier 0
+    /// checks the spec
+    Cold,
+}
+
+/// [`check`] with tier 0 as `tier0` says
+fn check_with(args: &[&str], tier0: Tier0) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
     cmd.arg("check");
+    match tier0 {
+        Tier0::Off => {
+            cmd.env("WARPSPEC_TIER0", "off");
+        }
+        Tier0::Cold => {
+            cmd.env_remove("WARPSPEC_TIER0").arg("--no-cache");
+        }
+    }
     let mut args = args.iter();
     let mut spec_and_cfg: (Option<String>, Option<String>) = (None, None);
     while let Some(&a) = args.next() {
@@ -2085,6 +2098,70 @@ fn tlc_continue_exits_as_tlc_does() {
         "{text}"
     );
     assert!(!text.contains("Assert"), "{text}");
+}
+
+/// A false Assert in a CONSTRAINT or ACTION_CONSTRAINT on a successor exits 14 with that
+/// successor in the trace, as TLC traces it, on tier 0 and on the compiled tier alone
+#[test]
+fn a_false_assert_in_a_constraint_traces_the_successor() {
+    const DIR: &str = "cli/tests/specs/tlc";
+    // (spec, cfg, TLC's trace of x)
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("RuntimeAssert", "RuntimeAssert", &["0", "1"]),
+        (
+            "ConstraintAssert",
+            "ConstraintAssertState",
+            &["0", "1", "2"],
+        ),
+        ("ConstraintAssert", "ConstraintAssertStep", &["0", "1", "2"]),
+    ];
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(args)
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .env("WARPSPEC_NO_GPU", "1")
+            .env_remove("WARPSPEC_TIER0")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec")
+    };
+    for &(spec, cfg, trace) in cases {
+        let (s, c) = (format!("{DIR}/{spec}"), format!("{cfg}.cfg"));
+        let out = run(&["tlc", "-config", &c, &s]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(14), "{cfg}: {text}");
+        let last = trace.last().expect("a state");
+        assert!(
+            text.contains(&format!("<Next>\nx = {last}")),
+            "{cfg}: {text}"
+        );
+
+        let (s, c) = (format!("{s}.tla"), format!("{DIR}/{c}"));
+        let out = run(&["check", &s, &c, "--cpu", "--no-cache", "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(14), "{cfg}: {v}");
+        let xs: Vec<&str> = v["trace"]
+            .as_array()
+            .expect("a trace")
+            .iter()
+            .map(|t| t["tla"]["x"].as_str().expect("x"))
+            .collect();
+        assert_eq!(xs, trace, "{cfg}: {v}");
+
+        // the compiled tier alone traces the successor too
+        let c = format!("{cfg}.cfg");
+        let out = check(&["-config", &c, &format!("{DIR}/{spec}")]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(14), "{cfg}: {v}");
+        let xs: Vec<&str> = v["trace"]
+            .as_array()
+            .expect("a trace")
+            .iter()
+            .map(|t| t["tla"]["x"].as_str().expect("x"))
+            .collect();
+        assert_eq!(xs, trace, "{cfg}: {v}");
+    }
 }
 
 #[test]
@@ -2159,10 +2236,22 @@ fn exit_as_tlc_does(cases: &[Case]) {
     std::thread::scope(|s| {
         let runs: Vec<_> = cases
             .iter()
-            .map(|c| s.spawn(move || (c, tlc(c.args), check(c.args))))
+            .map(|c| {
+                s.spawn(move || {
+                    let cold = check_with(c.args, Tier0::Cold);
+                    (c, tlc(c.args), check(c.args), cold)
+                })
+            })
             .collect();
         for run in runs {
-            let (c, tlc, check) = run.join().expect("the run finished");
+            let (c, tlc, check, cold) = run.join().expect("the run finished");
+            let v = json(&cold);
+            assert_eq!(
+                cold.status.code(),
+                Some(c.exit),
+                "warpspec check {:?} cold with tier 0: {v}",
+                c.args
+            );
             assert_eq!(
                 tlc.status.code(),
                 Some(c.exit),
@@ -2190,6 +2279,30 @@ fn exit_as_tlc_does(cases: &[Case]) {
             }
         }
     });
+}
+
+#[test]
+fn a_box_of_a_box_is_refused_where_tlc_checks_it_through_its_tableau() {
+    for c in TABLEAU_CASES {
+        let out = tlc(c.args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "warpspec tlc {:?}: {}",
+            c.args,
+            stdout(&out)
+        );
+        let out = check(c.args);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "warpspec check {:?}: {v}",
+            c.args
+        );
+        let m = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(m.contains("[]Q with Q a [] formula"), "{:?}: {m}", c.args);
+    }
 }
 
 /// The text between `Computing initial states...` and `Finished in`, without the line that
@@ -3286,14 +3399,17 @@ fn an_unknown_possible_replay_stops_before_the_search_verdict() {
             "Error: _POSSIBLE W: evaluating it on a state the search met fails (the first argument of Assert evaluated to FALSE), where TLC stops its search with that error, before the state's invariants, which warpspec does not reproduce\n",
             "Invariant Good is violated",
         ),
+        // the generator raises TLC's error on membership in a non-set, so P fails on x = 1
+        // as TLC's does, and on EarlyInit's two initial states with two errors, of which TLC
+        // computes one first
         (
             "UnknownNext",
-            "Error: _POSSIBLE P: it cannot be evaluated: membership in a non-set 1, so whether TLC stopped evaluating it before what the check found is not known\n",
+            "Error: _POSSIBLE P: evaluating it on a state the search met fails (membership in a non-set 1), where TLC stops its search with that error, before the state's invariants, which warpspec does not reproduce\n",
             "LATE",
         ),
         (
             "EarlyInit",
-            "Error: _POSSIBLE P: it cannot be evaluated: membership in a non-set 1, so whether TLC stopped evaluating it before what the check found is not known\n",
+            "Error: _POSSIBLE P: the _POSSIBLE predicates fail to evaluate on initial states with different errors, and which of them TLC computes first is not known, so whether TLC stopped evaluating it before what the check found is not known\n",
             "Invariant Inv is violated",
         ),
     ];
@@ -4128,7 +4244,11 @@ fn the_codes_are_tlcs() {
         return;
     };
     let meta = tempfile::tempdir().expect("a temporary directory");
-    let cases: Vec<&Case> = CASES.iter().chain(CONTINUE_CASES).collect();
+    let cases: Vec<&Case> = CASES
+        .iter()
+        .chain(CONTINUE_CASES)
+        .chain(TABLEAU_CASES)
+        .collect();
     for batch in cases.chunks(AT_ONCE) {
         codes_are_tlcs(&jar, meta.path(), batch);
     }
@@ -5738,6 +5858,456 @@ fn symmetry_liveness_is_tlcs_unless_asked_to_be_sound() {
     );
 }
 
+#[test]
+fn nowarning_walks_next_after_every_variable_is_assigned() {
+    // TLC's -nowarning also turns off its Boolean test of what is left of Next once every
+    // variable is assigned (Tool.java getNextStates0, TLCGlobals.warn), so `x' = x /\ (x = 0
+    // \/ x = 0)` generates 2 successors under it and 1 without (TLC 2026.11.28: 3 and 2
+    // generated)
+    let spec = repo().join("interp/tests/specs/PlainOr");
+    let spec = spec.to_str().expect("a UTF-8 path");
+    for backend in ["interp", "jit", "rustc"] {
+        for (flags, generated) in [(&[][..], 2), (&["-nowarning"][..], 3)] {
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .arg("tlc")
+                .args(flags)
+                .arg(spec)
+                .env("WARPSPEC_CPU_BACKEND", backend)
+                .env("WARPSPEC_GEN", generator())
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env("WARPSPEC_NO_GPU", "1")
+                .current_dir(repo())
+                .output()
+                .expect("run warpspec tlc");
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(0), "{backend} {flags:?}: {text}");
+            assert!(
+                text.contains(&format!(
+                    "{generated} states generated, 1 distinct states found"
+                )),
+                "{backend} {flags:?}: {text}"
+            );
+        }
+    }
+    let Some(jar) = tlc_jar() else {
+        return;
+    };
+    let work = tempfile::tempdir().expect("a work directory");
+    for (flags, generated) in [(&[][..], 2), (&["-nowarning"][..], 3)] {
+        let mut args = flags.to_vec();
+        args.push(spec);
+        let theirs = stdout(&tlc_from(
+            jar.as_os_str(),
+            work.path(),
+            &work.path().join(format!("meta{generated}")),
+            &args,
+        ));
+        assert!(
+            theirs.contains(&format!(
+                "{generated} states generated, 1 distinct states found"
+            )),
+            "TLC {flags:?}: {theirs}"
+        );
+    }
+}
+
+/// A cold `warpspec tlc` on the default backend hands an evaluation error tier 0 met to the
+/// compiled pipeline, and where the two agree closes with tier 0's totals at the failure,
+/// which are TLC's, rather than the compiled search's snapshot from before the failing level
+#[test]
+fn a_handed_on_error_closes_with_tier0s_totals() {
+    for (module, code) in [("GetUnset", 75), ("BadAssert", 14)] {
+        let cache = tempfile::tempdir().expect("a cache directory");
+        let spec = format!("interp/tests/specs/{module}");
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["tlc", "-workers", "1", &spec])
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_CACHE_DIR", cache.path())
+            .env("WARPSPEC_NO_GPU", "1")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec tlc");
+        let text = stdout(&out);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{module}: {text}{err}");
+        assert!(
+            err.contains("tier 0 declined: it met an evaluation error"),
+            "{module}: {err}"
+        );
+        assert!(
+            text.contains("1 states generated, 1 distinct states found, 0 states left on queue."),
+            "{module}: {text}"
+        );
+    }
+}
+
+/// `tlc(args)` checked by the tier-0 interpreter alone
+fn tlc_interp(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .arg("tlc")
+        .args(args)
+        .env("WARPSPEC_CPU_BACKEND", "interp")
+        .env("WARPSPEC_GEN", "/nonexistent/tla-gpu-gen")
+        .env("WARPSPEC_CACHE_DIR", cache_dir())
+        .env("WARPSPEC_NO_GPU", "1")
+        .current_dir(repo())
+        .output()
+        .expect("run warpspec tlc")
+}
+
+#[test]
+fn tier0_closes_a_failure_with_tlcs_totals_where_it_stopped() {
+    // (module, exit, Init's message, the closing totals and depth), each as TLC 2026.11.28
+    // prints them with one worker; TLC prints none of them for an initial state that violates
+    // an invariant, and no Init message for an error before Init finished
+    type Case = (
+        &'static str,
+        i32,
+        Option<(u16, &'static str)>,
+        Option<(&'static str, &'static str)>,
+    );
+    let cases: &[Case] = &[
+        (
+            "ViolationCounts",
+            12,
+            Some((2190, "1 distinct state generated")),
+            Some((
+                "2 states generated, 2 distinct states found, 0 states left on queue.",
+                "The depth of the complete state graph search is 2.",
+            )),
+        ),
+        (
+            "DeadL2",
+            11,
+            Some((2190, "2 distinct states generated")),
+            Some((
+                "5 states generated, 5 distinct states found, 1 states left on queue.",
+                "The depth of the complete state graph search is 3.",
+            )),
+        ),
+        (
+            "DeadInitDup",
+            11,
+            Some((2191, "3 states generated, with 2 of them distinct")),
+            Some((
+                "3 states generated, 2 distinct states found, 1 states left on queue.",
+                "The depth of the complete state graph search is 1.",
+            )),
+        ),
+        (
+            "NoInitCounts",
+            0,
+            Some((2191, "1 state generated, with 0 of them distinct")),
+            Some((
+                "1 states generated, 0 distinct states found, 0 states left on queue.",
+                "The depth of the complete state graph search is 1.",
+            )),
+        ),
+        (
+            "ViewCounts",
+            0,
+            Some((2191, "2 states generated, with 1 of them distinct")),
+            Some((
+                "3 states generated, 1 distinct states found, 0 states left on queue.",
+                "The depth of the complete state graph search is 1.",
+            )),
+        ),
+        ("InitViol", 12, None, None),
+        // an action property's violation leaves the rest of its level on the queue
+        (
+            "QueueAction",
+            13,
+            Some((2190, "1 distinct state generated")),
+            Some((
+                "4 states generated, 3 distinct states found, 1 states left on queue.",
+                "The depth of the complete state graph search is 2.",
+            )),
+        ),
+    ];
+    for &(module, code, init, closing) in cases {
+        let spec = format!("interp/tests/specs/{module}");
+        let out = tlc_interp(&["-tool", "-workers", "1", &spec]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(code), "{module}: {text}");
+        let f = frames(&text);
+        let msg = |c: u16| -> Option<&str> {
+            f.iter()
+                .find(|(code, ..)| *code == c)
+                .map(|(.., t)| t.as_str())
+        };
+        let got_init = [2190, 2191].into_iter().find_map(|c| {
+            msg(c).map(|t| {
+                let t = t.trim_start_matches("Finished computing initial states: ");
+                (c, t.split(" at ").next().unwrap_or(t).trim_end_matches('.'))
+            })
+        });
+        assert_eq!(got_init, init, "{module}: {text}");
+        assert_eq!(msg(2199).zip(msg(2194)), closing, "{module}: {text}");
+    }
+}
+
+#[test]
+fn tool_trace_includes_action_call_and_honors_max_set_size() {
+    // GeneratedLabel: TLC -tool state 2 carries the parameterized call `<A(1)>`
+    let out = tlc(&[
+        "-tool",
+        "-workers",
+        "1",
+        "interp/tests/specs/GeneratedLabel",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(12), "{text}");
+    let f = frames(&text);
+    assert!(
+        f.iter()
+            .any(|(c, class, t)| (*c, *class) == (2217, 4) && t == "2: <A(1)>\nx = 1\n"),
+        "{f:#?}"
+    );
+    // UnionLimitOutput: default 1,000,000 limit exits 75; `-maxSetSize 1100000` exits 0
+    let over = tlc(&[
+        "-tool",
+        "-workers",
+        "1",
+        "interp/tests/specs/UnionLimitOutput",
+    ]);
+    assert_eq!(over.status.code(), Some(75), "{}", stdout(&over));
+    let raised = tlc(&[
+        "-tool",
+        "-workers",
+        "1",
+        "-maxSetSize",
+        "1100000",
+        "interp/tests/specs/UnionLimitOutput",
+    ]);
+    let text = stdout(&raised);
+    assert_eq!(raised.status.code(), Some(0), "{text}");
+    let f = frames(&text);
+    assert!(
+        f.iter().any(|(c, _, t)| *c == 2199
+            && t == "2 states generated, 1 distinct states found, 0 states left on queue."),
+        "{f:#?}"
+    );
+    // -maxSetSize 2: TLC's ValueVec starts at capacity 10 so 8-element comprehensions and
+    // 4-element unions pass across every backend, while 11-element comprehensions exit 75
+    for (spec_path, want_code, want_stats) in [
+        (
+            "interp/tests/specs/WideSetsMap8",
+            0,
+            Some("16 states generated, 8 distinct states found, 0 states left on queue."),
+        ),
+        (
+            "interp/tests/specs/WideSetsCup4",
+            0,
+            Some("2 states generated, 1 distinct states found, 0 states left on queue."),
+        ),
+        ("interp/tests/specs/WideSetsMap11", 75, None),
+    ] {
+        for backend in ["auto", "interp", "jit"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .arg("tlc")
+                .args(["-tool", "-workers", "1", "-maxSetSize", "2", spec_path])
+                .env("WARPSPEC_CPU_BACKEND", backend)
+                .env("WARPSPEC_GEN", generator())
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env("WARPSPEC_NO_GPU", "1")
+                .current_dir(repo())
+                .output()
+                .expect("run warpspec tlc");
+            let text = stdout(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(want_code),
+                "{spec_path} ({backend}): {text}"
+            );
+            if let Some(stats) = want_stats {
+                let f = frames(&text);
+                assert!(
+                    f.iter().any(|(c, _, t)| *c == 2199 && t == stats),
+                    "{spec_path} ({backend}): {f:#?}"
+                );
+            }
+        }
+    }
+    // IncompleteNext and DivInView report TLC's exact exit code and closing totals in `warpspec tlc`
+    for (spec_path, want_code, want_stats) in [
+        (
+            "interp/tests/specs/IncompleteNext",
+            75,
+            "2 states generated, 1 distinct states found, 0 states left on queue.",
+        ),
+        (
+            "interp/tests/specs/DivInView",
+            255,
+            "2 states generated, 1 distinct states found, 0 states left on queue.",
+        ),
+    ] {
+        for backend in ["auto", "interp"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .arg("tlc")
+                .args(["-tool", "-workers", "1", spec_path])
+                .env("WARPSPEC_CPU_BACKEND", backend)
+                .env("WARPSPEC_GEN", generator())
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env("WARPSPEC_NO_GPU", "1")
+                .current_dir(repo())
+                .output()
+                .expect("run warpspec tlc");
+            let text = stdout(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(want_code),
+                "{spec_path} ({backend}): {text}"
+            );
+            let f = frames(&text);
+            assert!(
+                f.iter().any(|(c, _, t)| *c == 2199 && t == want_stats),
+                "{spec_path} ({backend}): {f:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
+    // Under -maxSetSize 11 TLC 2026.11.28 lists (1..4) \X (1..4) for TLCEval and ToString
+    // and raises its evaluation error (exit 75, x = 0), fingerprints the same product kept
+    // in a state only after generating it, and walks (1..12) and (1..1000001) member by
+    // member for \subseteq Nat (exit 0). The compiled model cannot tell how TLC built a set,
+    // so it refuses the listings (exit 1) rather than answer differently
+    let ok = Some("2 states generated, 1 distinct states found, 0 states left on queue.");
+    for (spec_path, want) in [
+        (
+            "interp/tests/specs/EvalProductBound",
+            [("auto", 75), ("interp", 75), ("jit", 1), ("rustc", 1)],
+        ),
+        (
+            "interp/tests/specs/StringProductBound",
+            [("auto", 75), ("interp", 75), ("jit", 1), ("rustc", 1)],
+        ),
+        // TLC raises 75 with 1 generated; the fingerprint error is not modeled, so stop
+        (
+            "interp/tests/specs/StateProductBound",
+            [("auto", 1), ("interp", 1), ("jit", 1), ("rustc", 1)],
+        ),
+        (
+            "interp/tests/specs/RangeBound",
+            [("auto", 0), ("interp", 0), ("jit", 0), ("rustc", 0)],
+        ),
+        (
+            "interp/tests/specs/LargeSubset",
+            [("auto", 0), ("interp", 0), ("jit", 0), ("rustc", 0)],
+        ),
+    ] {
+        for (backend, code) in want {
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .arg("tlc")
+                .args(["-tool", "-workers", "1", "-maxSetSize", "11", spec_path])
+                .env("WARPSPEC_CPU_BACKEND", backend)
+                .env("WARPSPEC_GEN", generator())
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env("WARPSPEC_NO_GPU", "1")
+                .current_dir(repo())
+                .output()
+                .expect("run warpspec tlc");
+            let text = stdout(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(code),
+                "{spec_path} ({backend}): {text}"
+            );
+            if code == 0 {
+                let f = frames(&text);
+                assert!(
+                    f.iter()
+                        .any(|(c, _, t)| *c == 2199 && Some(t.as_str()) == ok),
+                    "{spec_path} ({backend}): {f:#?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_quantifier_lists_its_set_under_max_set_size() {
+    // Under -maxSetSize 10 TLC 2026.12.01 lists the 16 functions of [1..4 -> BOOLEAN] for
+    // `\E f \in ...` and raises its evaluation error (exit 75), naming the state in its message
+    // with no behavior trace. The compiled tier walks the set and passes, so a cold default
+    // check stops on the dispute (exit 1) rather than pass
+    for (backend, code) in [("interp", 75), ("auto", 1)] {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .arg("tlc")
+            .args([
+                "-workers",
+                "1",
+                "-maxSetSize",
+                "10",
+                "interp/tests/specs/QuantSetCapSmall",
+            ])
+            .env("WARPSPEC_CPU_BACKEND", backend)
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .env("WARPSPEC_NO_GPU", "1")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec tlc");
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(code), "{backend}: {text}");
+        if code == 75 {
+            assert!(
+                text.contains("Error: Evaluating invariant Inv failed on an initial state.")
+                    && !text.contains("State 1: <Initial predicate>"),
+                "{backend}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn incomplete_initial_state_formats_as_tlc_2102_without_totals() {
+    for backend in ["auto", "interp"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .arg("tlc")
+            .args([
+                "-tool",
+                "-workers",
+                "1",
+                "-config",
+                "interp/tests/specs/InitUnassigned.cfg",
+                "interp/tests/specs/InitUnassigned.tla",
+            ])
+            .env("WARPSPEC_CPU_BACKEND", backend)
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .env("WARPSPEC_NO_GPU", "1")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec tlc");
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(255), "{backend}: {text}");
+        let f = frames(&text);
+        let c = codes(&f);
+        assert!(
+            f.iter().any(|(code, _, body)| {
+                *code == 2102
+                    && body.contains("current state is not a legal state")
+                    && body.contains("While working on the initial state:")
+                    && body.contains("/\\ x = 0")
+                    && body.contains("/\\ y = null")
+            }),
+            "{backend}: {f:#?}"
+        );
+        // TLC omits behavior (2121), state step (2217) and closing state totals (2190/2199)
+        for absent in [2121, 2217, 2190, 2199] {
+            assert!(
+                !c.contains(&absent),
+                "{backend}: unexpected {absent} in {f:#?}"
+            );
+        }
+    }
+}
+
 /// `tla-gpu-gen --eval-alias` names the ALIAS it printed each state through in its top-level
 /// `alias` field, as the release before `-view` gave it
 #[test]
@@ -6713,5 +7283,125 @@ fn the_walk_counts_tlc_reads_are_its_own() {
                 c.args
             );
         }
+    }
+}
+
+/// `-tool` output on the statechart corpus's specs, as `java tlc2.TLC -tool -workers 1`
+/// (2026.12.01) prints it: the run time in milliseconds, no warning for an `-fp` or a
+/// final-only `-lncheck`, the boxed definition a `[]P` PROPERTY names, the level of Init's
+/// states a CONSTRAINT prunes, and TLC's SYMMETRY warning only where the liveness pass runs
+/// over the orbits as TLC's does
+#[test]
+fn tool_output_follows_tlcs_on_the_statechart_corpus() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let write = |name: &str, tla: &str, cfg: &str| {
+        std::fs::write(dir.path().join(format!("{name}.tla")), tla).expect("write the spec");
+        std::fs::write(dir.path().join(format!("{name}.cfg")), cfg).expect("write the config");
+    };
+    // CounterInitPastHolds: the CONSTRAINT prunes the one initial state
+    write(
+        "Past",
+        "---- MODULE Past ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 9\nNext == x' = x + 1\nSpec == Init /\\ [][Next]_x\nSmall == x < 5\nPos == x >= 0\n====\n",
+        "SPECIFICATION Spec\nINVARIANT Pos\nCONSTRAINT Small\n",
+    );
+    // MediaPlayerProps: `Quiet == []Loud` reports Loud, as TLC checks it as an invariant
+    write(
+        "Boxed",
+        "---- MODULE Boxed ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x\nLoud == x < 1\nQuiet == []Loud\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Quiet\n",
+    );
+    // PickWorker: `<>P` under a SYMMETRY needs a tableau, which the pass keeps over every state
+    write(
+        "Pick",
+        "---- MODULE Pick ----\nEXTENDS TLC\nCONSTANTS Workers, First\nVARIABLE picked\nInit == picked = {}\nPick(w) == picked = {} /\\ picked' = {w}\nNext == \\E w \\in Workers : Pick(w)\nSpec == Init /\\ [][Next]_picked /\\ WF_picked(Next)\nPerms == Permutations(Workers)\nPicksFirst == <>(First \\in picked)\n====\n",
+        "CONSTANTS Workers = {w1, w2}\nCONSTANTS First = w1\nSPECIFICATION Spec\nPROPERTY PicksFirst\nSYMMETRY Perms\nCHECK_DEADLOCK FALSE\n",
+    );
+    let text_of = |f: &[(u16, u8, String)], code: u16| {
+        f.iter()
+            .filter(|(c, ..)| *c == code)
+            .map(|(.., t)| t.clone())
+            .collect::<Vec<_>>()
+    };
+    for backend in BACKENDS {
+        let out = tlc_on(backend, dir.path(), &["-tool", "-workers", "1", "Past"]);
+        let f = frames(&stdout(&out));
+        assert_eq!(out.status.code(), Some(0), "{backend}: {f:#?}");
+        assert_eq!(
+            text_of(&f, 2194),
+            ["The depth of the complete state graph search is 1."],
+            "{backend}: {f:#?}"
+        );
+        // TLC prints the run time in milliseconds under -tool
+        let finished = text_of(&f, 2186);
+        let ms = finished[0]
+            .strip_prefix("Finished in ")
+            .and_then(|t| t.split_once("ms at ("))
+            .map(|(n, _)| n);
+        assert!(
+            ms.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+            "{backend}: {finished:?}"
+        );
+
+        // a fingerprint seed and a final-only liveness check are TLC's own, with no warning
+        for args in [
+            &["-fp", "3", "-lncheck", "final"][..],
+            &["-lncheck", "SeqFinal"][..],
+        ] {
+            let out = tlc_on(
+                backend,
+                dir.path(),
+                &[&["-tool", "-workers", "1"][..], args, &["Past"][..]].concat(),
+            );
+            let f = frames(&stdout(&out));
+            assert_eq!(out.status.code(), Some(0), "{backend} {args:?}: {f:#?}");
+            assert!(
+                f.iter().all(|(c, ..)| *c != 1000),
+                "{backend} {args:?}: {f:#?}"
+            );
+        }
+        // a periodic strategy is ignored with a warning, and `off`, which skips TLC's cycle
+        // search, is refused
+        let out = tlc_on(
+            backend,
+            dir.path(),
+            &["-tool", "-workers", "1", "-lncheck", "default", "Past"],
+        );
+        let f = frames(&stdout(&out));
+        assert_eq!(out.status.code(), Some(0), "{backend}: {f:#?}");
+        assert_eq!(text_of(&f, 1000).len(), 1, "{backend}: {f:#?}");
+        let out = tlc_on(
+            backend,
+            dir.path(),
+            &["-tool", "-workers", "1", "-lncheck", "off", "Past"],
+        );
+        let f = frames(&stdout(&out));
+        assert_eq!(out.status.code(), Some(1), "{backend}: {f:#?}");
+        assert!(
+            text_of(&f, 1102)
+                .iter()
+                .any(|t| t.contains("-lncheck off is not supported")),
+            "{backend}: {f:#?}"
+        );
+
+        let out = tlc_on(backend, dir.path(), &["-tool", "-workers", "1", "Boxed"]);
+        let f = frames(&stdout(&out));
+        assert_eq!(out.status.code(), Some(12), "{backend}: {f:#?}");
+        assert_eq!(
+            text_of(&f, 2110),
+            ["Invariant Loud is violated."],
+            "{backend}: {f:#?}"
+        );
+
+        // TLC warns and passes; the tableau's check over every state finds the behavior
+        // that picks w2, so the warning that the check may miss a violation is not printed
+        let out = tlc_on(backend, dir.path(), &["-tool", "-workers", "1", "Pick"]);
+        let f = frames(&stdout(&out));
+        assert_eq!(out.status.code(), Some(13), "{backend}: {f:#?}");
+        assert!(f.iter().all(|(c, ..)| *c != 2279), "{backend}: {f:#?}");
+        assert_eq!(
+            text_of(&f, 2116),
+            ["Temporal property PicksFirst was violated.\n"],
+            "{backend}: {f:#?}"
+        );
     }
 }

@@ -1,0 +1,1116 @@
+//! The standard modules' operators, evaluated natively as TLC's Java does
+
+use std::rc::Rc;
+
+use crate::error::{Fault, R};
+use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, lookup};
+use crate::ir::{Bi, Expr};
+use crate::value::{
+    self, Dom, Items, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
+};
+
+/// TLC's integers are 32-bit, and leaving that range raises TLC's module `EvalException`
+fn int(n: i64, what: &str) -> R<Value> {
+    if n < i64::from(i32::MIN) || n > i64::from(i32::MAX) {
+        return Err(Fault::overflow(format!(
+            "Overflow when computing the value of {what}: TLC's integers are 32-bit"
+        )));
+    }
+    Ok(Value::Int(n))
+}
+
+/// The integer value of `v` for a standard-module operator, raising TLC's module `EvalException`
+fn mod_int(v: &Value) -> R<i64> {
+    v.as_int().map_err(|f| match f {
+        Fault::Eval(m) => Fault::Module(m),
+        other => other,
+    })
+}
+
+/// The integer value of `v` as an argument of the TLC override `method` of `Integers`, whose
+/// Java parameters are `IntValue`s: any other value fails the cast as TLC calls the method,
+/// a runtime exception (exit 75 computing a successor) rather than a module `EvalException`
+fn cast_int(v: &Value, method: &str) -> R<i64> {
+    match v {
+        Value::Int(i) => Ok(*i),
+        v => Err(Fault::eval(format!(
+            "Attempted to apply the operator overridden by the Java method\n{method},\nbut it produced the following error:\nCannot cast the {} {v} to an integer",
+            v.describe()
+        ))),
+    }
+}
+
+/// The Java signature of the `Integers` override `name` taking `arity` integers to `ret`
+fn int_method(ret: &str, name: &str, arity: usize) -> String {
+    let params = vec!["tlc2.value.impl.IntValue"; arity].join(",");
+    format!("public static tlc2.value.impl.{ret} tlc2.module.Integers.{name}({params})")
+}
+
+/// The size `n` of a set as TLC's 32-bit integer, which TLC fails to compute past `i32::MAX`
+/// however large `n` is, `u64::MAX` too
+fn count(n: u64, what: &str) -> R<Value> {
+    i32::try_from(n).map(|n| Value::Int(n.into())).map_err(|_| {
+        Fault::eval(format!(
+            "Overflow when computing the value of {what}: TLC's integers are 32-bit"
+        ))
+    })
+}
+
+/// `r`, a step of listing `what`, an intersection or difference: TLC lists one with a
+/// `Reducible` operand as it builds it, raising its errors, and keeps any other lazy, listing
+/// it only where it must, so an error the interpreter meets listing that one may be one TLC
+/// never raises
+fn listing<T>(r: R<T>, reducible: bool, what: &str) -> R<T> {
+    if reducible {
+        return r;
+    }
+    r.map_err(|f| match f {
+        Fault::Eval(why)
+        | Fault::Sourced(why)
+        | Fault::Module(why)
+        | Fault::Overflow(why)
+        | Fault::Assert(why) => Fault::maybe_eval(format!(
+            "listing {what}, which TLC lists only when it must: {why}"
+        )),
+        u => u,
+    })
+}
+
+/// Whether TLC's class for `v` implements `Enumerable`: every set but `Nat`, `Int`,
+/// `STRING` and `Seq(S)`, which TLC holds as user values
+fn tlc_enumerable(v: &Value) -> bool {
+    match v {
+        Value::Set(_) => true,
+        Value::Lazy(l) => !matches!(**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)),
+        _ => false,
+    }
+}
+
+/// SubSeq's first argument: a string's UTF-16 units, or a sequence's members
+enum Chars {
+    Str(Vec<u16>),
+    Seq(Items<Value>),
+}
+
+impl Machine<'_> {
+    /// The string of the UTF-16 units `units`, interned when first built, as TLC interns
+    /// the strings its operators build, which orders them. TLC keeps a lone surrogate, as
+    /// `Tail` or `SubSeq` leave of a character outside the BMP, which no Rust string holds,
+    /// so such a string is refused rather than replaced by U+FFFD, which would compare equal
+    /// to other such strings and unequal to what TLC compares it with
+    fn string(&self, units: &[u16]) -> R<Value> {
+        // the string, and the interner's copy of it, take up to three bytes a unit
+        self.budget()
+            .admit((units.len() as u64).saturating_mul(6))?;
+        let s = String::from_utf16(units).map_err(|_| {
+            Fault::unsupported(
+                "a string Tail or SubSeq cuts inside a character outside the BMP, which TLC keeps as a lone UTF-16 surrogate",
+            )
+        })?;
+        Ok(Value::Str(self.prog.interner.atom(&s)))
+    }
+}
+
+fn seq_of(v: &Value, op: &str) -> R<Items<Value>> {
+    match v {
+        Value::Seq(xs, _) => Ok(xs.clone()),
+        v => Err(Fault::module(format!(
+            "Attempted to apply {op} to {} {v}, which is not a sequence",
+            v.describe()
+        ))),
+    }
+}
+
+impl<'p> Machine<'p> {
+    /// The operator an argument expression passes
+    pub(crate) fn closure_of(&self, a: &'p Expr, env: &Env<'p>) -> R<Closure<'p>> {
+        match a {
+            Expr::Lambda(l) => Ok(Closure::Lambda(l, env.clone())),
+            Expr::OpRef(id) => Ok(Closure::Global(*id)),
+            Expr::Local(s) => {
+                let (b, frame) = lookup(env, *s);
+                match b {
+                    Binding::Op(c) => Ok(c.clone()),
+                    Binding::Let(d, ..) => Ok(Closure::Let(d, frame.clone())),
+                    _ => Err(Fault::unsupported("a value passed for an operator")),
+                }
+            }
+            // an operator argument the compiler refused, with its reason
+            Expr::Unsupported(why) => Err(Fault::unsupported(why.to_string())),
+            _ => Err(Fault::unsupported("an expression passed for an operator")),
+        }
+    }
+
+    pub(crate) fn builtin(&self, bi: Bi, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        if matches!(
+            bi,
+            Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime
+        ) {
+            match self.effects.get() {
+                Effects::Run => {}
+                // the label goes without its arguments rather than print, set or draw
+                Effects::Label => {
+                    return Err(Fault::eval("a trace label's argument with an effect"));
+                }
+                Effects::Deferred(at) => {
+                    return Err(Fault::unsupported(format!("{bi:?} in {}", at.site())));
+                }
+            }
+        }
+        let ev = |i: usize| self.eval(&args[i], env, cx);
+        // TLC evaluates every argument of an operator its Java overrides, left to right, before
+        // the method checks any: a later argument's error comes before an earlier one's type
+        let both = || -> R<(Value, Value)> { Ok((ev(0)?, ev(1)?)) };
+        // `<` and its kin take any values and raise a module `EvalException` on others
+        let ints = || -> R<(i64, i64)> {
+            let (a, b) = both()?;
+            Ok((mod_int(&a)?, mod_int(&b)?))
+        };
+        // the arithmetic and `..` take `IntValue`s, which Java casts
+        let cast = |ret: &str, name: &str| -> R<(i64, i64)> {
+            let (a, b) = both()?;
+            let m = || int_method(ret, name, 2);
+            Ok((cast_int(&a, &m())?, cast_int(&b, &m())?))
+        };
+        match bi {
+            Bi::Plus => {
+                let (a, b) = cast("IntValue", "Plus")?;
+                int(a + b, "+")
+            }
+            Bi::Minus => {
+                let (a, b) = cast("IntValue", "Minus")?;
+                int(a - b, "-")
+            }
+            Bi::Times => {
+                let (a, b) = cast("IntValue", "Times")?;
+                int(a * b, "*")
+            }
+            Bi::Div => {
+                let (a, b) = cast("IntValue", "Divide")?;
+                if b == 0 {
+                    return Err(Fault::module("The second argument of \\div is 0."));
+                }
+                // TLC's Integers.Divide raises its own overflow on the one quotient past 32
+                // bits, whatever the integers' width
+                if a == i64::from(i32::MIN) && b == -1 {
+                    return Err(Fault::module(
+                        "Overflow when computing -2147483648 \\div -1",
+                    ));
+                }
+                int(floor_div(a, b), "\\div")
+            }
+            Bi::Mod => {
+                let (a, b) = cast("IntValue", "Mod")?;
+                if b <= 0 {
+                    return Err(Fault::module(format!(
+                        "The second argument of % should be a positive number, but instead it is: {b}"
+                    )));
+                }
+                int(a.rem_euclid(b), "%")
+            }
+            Bi::Pow => {
+                let (a, b) = cast("IntValue", "Expt")?;
+                if b < 0 {
+                    return Err(Fault::module(format!(
+                        "Trying to raise a number to the negative power {b}"
+                    )));
+                }
+                if a == 0 && b == 0 {
+                    return Err(Fault::module("0 ^ 0 is undefined."));
+                }
+                let r = u32::try_from(b)
+                    .ok()
+                    .and_then(|b| a.checked_pow(b))
+                    .ok_or_else(|| {
+                        Fault::overflow(
+                            "Overflow when computing the value of ^: TLC's integers are 32-bit",
+                        )
+                    })?;
+                int(r, "^")
+            }
+            Bi::Lt => ints().map(|(a, b)| Value::Bool(a < b)),
+            Bi::Gt => ints().map(|(a, b)| Value::Bool(a > b)),
+            Bi::Le => ints().map(|(a, b)| Value::Bool(a <= b)),
+            Bi::Ge => ints().map(|(a, b)| Value::Bool(a >= b)),
+            Bi::Range => {
+                let (a, b) = cast("IntervalValue", "DotDot")?;
+                Ok(Value::Lazy(Rc::new(Lazy::Interval(a, b))))
+            }
+            Bi::Neg => int(-cast_int(&ev(0)?, &int_method("IntValue", "Neg", 1))?, "-"),
+            Bi::Nat => Ok(Value::Lazy(Rc::new(Lazy::Nat))),
+            Bi::IntSet => Ok(Value::Lazy(Rc::new(Lazy::Int))),
+            // TLC holds Real as a placeholder, which fails as a set in its own words
+            Bi::Real => Err(Fault::unsupported(
+                "Real, which TLC holds as a placeholder rather than a set",
+            )),
+            Bi::Strings => Ok(Value::Lazy(Rc::new(Lazy::Strings))),
+            Bi::Boolean => Ok(Value::set_sorted(Items::small(vec![
+                Value::FALSE,
+                Value::TRUE,
+            ]))),
+            Bi::Union => {
+                let (a, b) = (ev(0)?, ev(1)?);
+                // TLC's SetEnumValue.cup lists the other side's members with elements(), which
+                // sorts an unsorted enumeration and fails where its members do not compare, and
+                // otherwise keeps the enumeration's members in the order written
+                if value::unsorted_enum(&a).is_some() || value::unsorted_enum(&b).is_some() {
+                    return Err(Fault::unsupported(
+                        "a union with a set enumeration whose members do not compare",
+                    ));
+                }
+                // TLC dispatches \cup on the first Reducible operand (SetEnumValue or
+                // IntervalValue): an empty Reducible returns the other operand untouched; two
+                // Reducibles materialize eagerly; otherwise SetCupValue puts the Reducible
+                // side first so `Nat \cup {"hello"}` checks `{"hello"}` before `Nat`
+                if is_empty_reducible(&a) {
+                    return Ok(b);
+                }
+                if !is_reducible(&a) && is_empty_reducible(&b) {
+                    return Ok(a);
+                }
+                if is_reducible(&a) && is_reducible(&b) {
+                    let budget = self.budget();
+                    let ma = Members::of(&a, budget)?;
+                    let mb = Members::of(&b, budget)?;
+                    // union's distinct count is at least max(|a|, |b|), so reject huge sides early
+                    budget.check_set_size(ma.len() as u64)?;
+                    budget.check_set_size(mb.len() as u64)?;
+                    let mut xs = Vec::with_capacity(ma.len().saturating_add(mb.len()).min(16_384));
+                    for i in 0..ma.len() {
+                        budget.tick()?;
+                        budget.push(&mut xs, ma.get(i))?;
+                    }
+                    for i in 0..mb.len() {
+                        budget.tick()?;
+                        let x = mb.get(i);
+                        // TLC's Reducible.cup checks `!this.member(elem)` before adding,
+                        // raising cross-kind comparison errors when both sides are nonempty
+                        if !value::member(&x, &a, budget).map_err(Fault::demote_module)? {
+                            budget.push(&mut xs, x)?;
+                            budget.check_set_size(xs.len() as u64)?;
+                        }
+                    }
+                    return Value::set_unsized(xs, budget, false);
+                }
+                let (first, second) = if !is_reducible(&a) && is_reducible(&b) {
+                    (b, a)
+                } else {
+                    (a, b)
+                };
+                Ok(Value::Lazy(Rc::new(Lazy::Cup(first, second))))
+            }
+            Bi::Intersect => {
+                let (a, b) = (ev(0)?, ev(1)?);
+                // TLC dispatches \cap on the first Reducible operand, then on the first
+                // enumerable set, so `0 \cap {}` iterates `{}` and returns `{}` without
+                // rejecting `0`
+                // an unsorted set enumeration is a SetEnumValue, Reducible like any other
+                let red = |v: &Value| is_reducible(v) || value::unsorted_enum(v).is_some();
+                // a Reducible operand lists the intersection into a ValueVec, which
+                // -maxSetSize bounds; without one TLC keeps a lazy SetCapValue
+                let reducible = red(&a) || red(&b);
+                let origin = (!reducible).then(|| Origin::Cap(a.clone(), b.clone()));
+                // SetCapValue's enumerator lists the left operand where TLC's class for it is
+                // Enumerable and the right one otherwise, even where listing it fails
+                let (small, other) = if red(&a) {
+                    (a, b)
+                } else if red(&b) {
+                    (b, a)
+                } else if tlc_enumerable(&a) || !tlc_enumerable(&b) {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                let budget = self.budget();
+                // SetEnumValue.cap walks an unsorted enumeration in the order written and
+                // keeps what it picks unsorted
+                let written = value::unsorted_enum(&small).cloned();
+                let ms = match &written {
+                    Some(xs) => Members::Walk(xs.clone()),
+                    None => listing(Members::of(&small, budget), reducible, "S \\cap T")?,
+                };
+                let mut out = Vec::new();
+                for i in 0..ms.len() {
+                    budget.tick()?;
+                    let x = ms.get(i);
+                    let r = value::member(&x, &other, budget).map_err(Fault::demote_module);
+                    if listing(r, reducible, "S \\cap T")? {
+                        budget.push(&mut out, x)?;
+                        if reducible {
+                            budget.check_set_size(out.len() as u64)?;
+                        }
+                    }
+                }
+                match origin {
+                    Some(origin) => ms.unreduced(out, origin, budget),
+                    None if written.is_some() => Value::enumeration(out, budget),
+                    None => ms.subset(out, budget),
+                }
+            }
+            Bi::SetMinus => {
+                let (a, b) = (ev(0)?, ev(1)?);
+                if matches!(&a, Value::Lazy(l) if is_unlisted(l)) {
+                    return Ok(Value::Lazy(Rc::new(Lazy::Diff(a, b))));
+                }
+                // a Reducible `a` lists the difference into a ValueVec, which -maxSetSize
+                // bounds; any other `a` TLC keeps as a lazy SetDiffValue
+                let written = value::unsorted_enum(&a).cloned();
+                let reducible = is_reducible(&a) || written.is_some();
+                let budget = self.budget();
+                // SetEnumValue.diff walks an unsorted enumeration in the order written and
+                // keeps what it picks unsorted
+                let ma = match &written {
+                    Some(xs) => Members::Walk(xs.clone()),
+                    None => listing(Members::of(&a, budget), reducible, "S \\ T")?,
+                };
+                let mut out = Vec::new();
+                for i in 0..ma.len() {
+                    budget.tick()?;
+                    let x = ma.get(i);
+                    let r = value::member(&x, &b, budget).map_err(Fault::demote_module);
+                    if !listing(r, reducible, "S \\ T")? {
+                        budget.push(&mut out, x)?;
+                        if reducible {
+                            budget.check_set_size(out.len() as u64)?;
+                        }
+                    }
+                }
+                if written.is_some() {
+                    return Value::enumeration(out, budget);
+                }
+                if reducible {
+                    return ma.subset(out, budget);
+                }
+                ma.unreduced(out, Origin::Diff(a, b), budget)
+            }
+            Bi::Subseteq => {
+                let (a, b) = (ev(0)?, ev(1)?);
+                Ok(Value::Bool(value::subseteq(&a, &b, self.budget())?))
+            }
+            Bi::Subset => subset_of(ev(0)?),
+            Bi::BigUnion => {
+                let s = ev(0)?;
+                let budget = self.budget();
+                // TLC's UnionValue.union merges a set enumeration of set enumerations at
+                // once, adding each member it does not hold yet to a ValueVec, so
+                // -maxSetSize bounds the union without repeats; any other UNION it keeps as
+                // a lazy UnionValue
+                let combine =
+                    matches!(&s, Value::Set(xs) if xs.iter().all(|m| matches!(m, Value::Set(_))));
+                let ms = Members::of(&s, budget)?;
+                let mut xs = Vec::new();
+                let mut nonempty_sets = 0usize;
+                for i in 0..ms.len() {
+                    budget.tick()?;
+                    let m = ms.get(i);
+                    let mm = Members::of(&m, budget)?;
+                    if mm.len() > 0 {
+                        nonempty_sets += 1;
+                    }
+                    for j in 0..mm.len() {
+                        budget.tick()?;
+                        budget.push(&mut xs, mm.get(j))?;
+                    }
+                }
+                if !combine {
+                    // a lazy UnionValue walks each member's members in turn, repeats and all,
+                    // and lists that walk to normalize it
+                    let sorted = value::strictly_sorted(&xs, budget)?;
+                    return Ok(Value::unreduced_walk(
+                        budget.items(xs)?,
+                        sorted,
+                        Origin::Union(s),
+                    ));
+                }
+                let union = Value::set_unsized(xs, budget, nonempty_sets >= 2)?;
+                if let Value::Set(u) = &union {
+                    budget.check_set_size(u.len() as u64)?;
+                }
+                Ok(union)
+            }
+            Bi::Domain => ev(0)?.domain(self.budget()),
+            Bi::Seq => {
+                // TLC checks that the base is a set only when an operation inspects it
+                Ok(Value::Lazy(Rc::new(Lazy::Seq(ev(0)?))))
+            }
+            // TLC's Len, Tail and SubSeq take a string as the sequence of its characters, in
+            // Java's UTF-16 units, and the others refuse one
+            Bi::Len => match ev(0)? {
+                Value::Str(a) => Ok(Value::Int(a.as_str().encode_utf16().count() as i64)),
+                v => Ok(Value::Int(seq_of(&v, "Len")?.len() as i64)),
+            },
+            Bi::Concat => match (ev(0)?, ev(1)?) {
+                (Value::Str(a), Value::Str(b)) => {
+                    let budget = self.budget();
+                    let (a, b) = (a.as_str(), b.as_str());
+                    let mut s = String::new();
+                    budget.reserve_str(&mut s, a.len().saturating_add(b.len()))?;
+                    s.push_str(a);
+                    s.push_str(b);
+                    // interning keeps a copy of its own
+                    budget.admit(s.len() as u64)?;
+                    Ok(Value::Str(self.prog.interner.atom(&s)))
+                }
+                (a, b) => {
+                    let (xs, ys) = (seq_of(&a, "\\o")?, seq_of(&b, "\\o")?);
+                    let n = xs.len().saturating_add(ys.len());
+                    let joined = xs.iter().chain(ys.iter()).cloned();
+                    Ok(Value::tuple(self.budget().items_from(n, joined)?))
+                }
+            },
+            Bi::Append => {
+                let (s, x) = both()?;
+                let xs = seq_of(&s, "Append")?;
+                let x = x.normalized(self.budget())?;
+                let n = xs.len().saturating_add(1);
+                let appended = xs.iter().cloned().chain(std::iter::once(x));
+                Ok(Value::tuple(self.budget().items_from(n, appended)?))
+            }
+            Bi::Head => {
+                let xs = seq_of(&ev(0)?, "Head")?;
+                xs.first()
+                    .cloned()
+                    .ok_or_else(|| Fault::module("Attempted to apply Head to the empty sequence."))
+            }
+            Bi::Tail => {
+                let v = ev(0)?;
+                if let Value::Str(a) = &v {
+                    let units = self.budget().collect(a.as_str().encode_utf16())?;
+                    if units.is_empty() {
+                        return Err(Fault::module(
+                            "Attempted to apply Tail to the empty sequence.",
+                        ));
+                    }
+                    return self.string(&units[1..]);
+                }
+                let xs = seq_of(&v, "Tail")?;
+                if xs.is_empty() {
+                    return Err(Fault::module(
+                        "Attempted to apply Tail to the empty sequence.",
+                    ));
+                }
+                Ok(Value::tuple(self.budget().items_of(&xs[1..])?))
+            }
+            Bi::SubSeq => {
+                let (v, m, n) = (ev(0)?, ev(1)?, ev(2)?);
+                let (m, n) = (mod_int(&m)?, mod_int(&n)?);
+                let whole = match &v {
+                    Value::Str(a) => Chars::Str(self.budget().collect(a.as_str().encode_utf16())?),
+                    v => Chars::Seq(seq_of(v, "SubSeq")?),
+                };
+                let len = match &whole {
+                    Chars::Str(u) => u.len(),
+                    Chars::Seq(xs) => xs.len(),
+                };
+                let out_of = |which: &str, k: i64| {
+                    Fault::module(format!(
+                        "The {which} argument of SubSeq must be in the domain of its first argument:\n{v}\n, but instead it is\n{k}"
+                    ))
+                };
+                let range = if m > n {
+                    0..0
+                } else if m < 1 {
+                    return Err(out_of("second", m));
+                } else if n > len as i64 {
+                    return Err(out_of("third", n));
+                } else {
+                    m as usize - 1..n as usize
+                };
+                match whole {
+                    Chars::Str(u) => self.string(&u[range]),
+                    Chars::Seq(xs) => Ok(Value::tuple(self.budget().items_of(&xs[range])?)),
+                }
+            }
+            Bi::SelectSeq => {
+                let xs = seq_of(&ev(0)?, "SelectSeq")?;
+                let test = self.closure_of(&args[1], env)?;
+                let budget = self.budget();
+                let mut out = Vec::new();
+                for x in xs.iter() {
+                    if self
+                        .apply_closure(&test, vec![x.clone()], cx)?
+                        .as_bool()
+                        .map_err(|f| match f {
+                            Fault::Eval(m) => Fault::Module(m),
+                            other => other,
+                        })?
+                    {
+                        budget.push(&mut out, x.clone())?;
+                    }
+                }
+                Ok(Value::tuple(budget.items(out)?))
+            }
+            Bi::IsFiniteSet => match ev(0)? {
+                Value::Lazy(l) => Ok(Value::Bool(value::finite(&l, self.budget())?)),
+                Value::Set(_) => Ok(Value::TRUE),
+                v => Err(Fault::eval(format!(
+                    "Attempted to apply IsFiniteSet to {} {v}, which is not a set",
+                    v.describe()
+                ))),
+            },
+            // TLC's Cardinality is its size(), which asks the size of each part of a set
+            // of functions, records or tuples, failing on one TLC cannot count even where
+            // the cardinality would not need it
+            Bi::Cardinality => match ev(0)? {
+                Value::Set(xs) => count(xs.len() as u64, "Cardinality"),
+                v @ Value::Lazy(_) => count(value::tlc_size(&v, self.budget())?, "Cardinality"),
+                v => Err(Fault::module(format!(
+                    "Attempted to compute the cardinality of {} {v}, which is not a set",
+                    v.describe()
+                ))),
+            },
+            Bi::Print => {
+                let (out, v) = (ev(0)?, ev(1)?);
+                self.prints
+                    .borrow_mut()
+                    .push(vec![out.to_string(), v.to_string()]);
+                Ok(v)
+            }
+            Bi::PrintT => {
+                let out = ev(0)?;
+                self.prints.borrow_mut().push(vec![out.to_string()]);
+                Ok(Value::TRUE)
+            }
+            Bi::Assert => {
+                // TLC's Assert is Java's, which gets both arguments evaluated, in order, and
+                // holds only on TRUE: any other value, a non-Boolean one included, fails it
+                let (holds, msg) = (ev(0)?, ev(1)?);
+                if matches!(holds, Value::Bool(true)) {
+                    return Ok(Value::TRUE);
+                }
+                Err(Fault::Assert(format!(
+                    "The first argument of Assert evaluated to FALSE; the second argument was:\n{msg}"
+                )))
+            }
+            // TLC raises both errors from its TLCGetEval override, which reach it as a runtime
+            // exception (exit 75 in Next) rather than a module EvalException
+            Bi::TlcGet => match ev(0)? {
+                Value::Int(i) if i < 0 => Err(Fault::eval(format!(
+                    "The argument of TLCGet should be a nonnegative integer, but instead it is:\n{i}"
+                ))),
+                Value::Int(i) => self
+                    .regs
+                    .borrow()
+                    .get(&i)
+                    .cloned()
+                    .ok_or_else(|| Fault::eval(format!("TLCGet({i}) was undefined."))),
+                // primed, it is the level of the successor, one more than the state's, except
+                // inside ENABLED where TLC evaluates TLCGet("level")' at the current state's level
+                Value::Str(s) if s.as_str() == "level" => int(
+                    (self.level.get() + u64::from(cx.primed && !cx.enabled)) as i64,
+                    "TLCGet(\"level\")",
+                ),
+                v => Err(Fault::unsupported(format!("TLCGet({v})"))),
+            },
+            Bi::TlcSet => {
+                // TLC evaluates both arguments left-to-right before validating the register key
+                let k = ev(0)?;
+                let v = ev(1)?;
+                match k {
+                    Value::Int(i) if i < 0 => Err(Fault::module(format!(
+                        "The first argument of TLCSet should be a nonnegative integer, but instead it is {i}"
+                    ))),
+                    Value::Int(i) => {
+                        let v = v.normalized(self.budget())?;
+                        self.regs.borrow_mut().insert(i, v);
+                        Ok(Value::TRUE)
+                    }
+                    v => Err(Fault::unsupported(format!("TLCSet({v}, ...)"))),
+                }
+            }
+            // TLC builds `:>` and `@@` on their keys listed, whatever the operands were built on
+            Bi::ColonGt => {
+                let (k, v) = (ev(0)?, ev(1)?);
+                Value::fun(vec![(k, v)], Dom::Listed, self.budget())
+            }
+            Bi::AtAt => {
+                let (f, g) = (ev(0)?, ev(1)?);
+                let budget = self.budget();
+                let (Some(mut kv), Some(gv)) = (f.graph(budget)?, g.graph(budget)?) else {
+                    return Err(Fault::module(format!(
+                        "Attempted to apply @@ to {f} and {g}, which are not both functions"
+                    )));
+                };
+                // TLC's CombineFcn asks each key of g whether it equals a key of f, in turn,
+                // which compares sets as built rather than by their listings
+                let n = kv.len();
+                for (k, v) in gv {
+                    let mut found = false;
+                    for (fk, _) in &kv[..n] {
+                        budget.tick()?;
+                        if value::eq(&k, fk, budget)? {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        budget.push(&mut kv, (k, v))?;
+                    }
+                }
+                Value::fun(kv, Dom::Listed, budget)
+            }
+            Bi::Permutations => {
+                let s = ev(0)?.members(self.budget()).map_err(|f| match f {
+                    Fault::Eval(m) => Fault::Module(m),
+                    other => other,
+                })?;
+                let n = s.len();
+                if n > 9 {
+                    return Err(Fault::unsupported(format!(
+                        "Permutations of a set of {n} members"
+                    )));
+                }
+                let mut out = Vec::new();
+                let mut idx: Vec<usize> = (0..n).collect();
+                // up to 9! functions, so the deadline is checked as each is built
+                let budget = self.budget();
+                permute(&mut idx, 0, &mut |p| {
+                    budget.tick()?;
+                    let kv =
+                        budget.collect(s.iter().zip(p).map(|(k, &j)| (k.clone(), s[j].clone())))?;
+                    budget.push(&mut out, value::fun_sorted(kv, Dom::Listed, budget)?)
+                })?;
+                // TLC's Permutations pre-sizes `new ValueVec(n!)`, which -maxSetSize never
+                // bounds
+                Value::set_unsized(out, budget, false)
+            }
+            Bi::SortSeq => {
+                let xs = seq_of(&ev(0)?, "SortSeq")?;
+                let lt = self.closure_of(&args[1], env)?;
+                let budget = self.budget();
+                let mut v = budget.vec_of(&xs)?;
+                // an insertion sort: stable, and asks the order only of neighbours
+                for i in 1..v.len() {
+                    let mut j = i;
+                    while j > 0
+                        && self
+                            .apply_closure(&lt, vec![v[j].clone(), v[j - 1].clone()], cx)?
+                            .as_bool()
+                            .map_err(|f| match f {
+                                Fault::Eval(m) => Fault::Module(m),
+                                other => other,
+                            })?
+                    {
+                        v.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
+                Ok(Value::tuple(budget.items(v)?))
+            }
+            Bi::ToString => {
+                let v = ev(0)?;
+                if crate::value::holds_multi_field_record(&v) {
+                    return Err(Fault::unsupported(
+                        "ToString of a value holding a record of several fields, which TLC prints with its fields as built until it normalizes the record",
+                    ));
+                }
+                Ok(Value::Str(
+                    self.prog.interner.atom(&v.to_tla_string(self.budget())?),
+                ))
+            }
+            Bi::TlcEval => tlc_eval(ev(0)?, self.budget()),
+            Bi::JavaTime | Bi::RandomElement | Bi::Any => Err(Fault::unsupported(format!(
+                "{bi:?}, which TLC computes from the clock or randomness"
+            ))),
+            Bi::FoldSet
+            | Bi::FoldFunction
+            | Bi::FoldSeq
+            | Bi::FoldFunctionOnSet
+            | Bi::FoldLeft
+            | Bi::FoldRight
+            | Bi::FoldLeftDomain
+            | Bi::FoldRightDomain
+            | Bi::Quantify
+            | Bi::SelectInSeq
+            | Bi::SelectInSubSeq
+            | Bi::SelectLastInSeq
+            | Bi::SelectLastInSubSeq
+            | Bi::RemoveFirstMatch => self.java_method(bi, args, env, cx),
+        }
+    }
+
+    /// A CommunityModules operator TLC overrides with a Java method taking an operator: TLC
+    /// evaluates each argument, left to right, then runs the method, which calls the operator
+    /// on each element in its own order and stops where it stops. `MethodValue` passes an
+    /// `EvalException` the method raises through, and wraps any other error, an operator's
+    /// too, in its own message naming the method
+    fn java_method(&self, bi: Bi, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let mut vals = Vec::with_capacity(args.len());
+        let mut op = None;
+        for (i, a) in args.iter().enumerate() {
+            if i == java_op_slot(bi) {
+                op = Some(self.closure_of(a, env)?);
+            } else {
+                vals.push(self.eval(a, env, cx)?);
+            }
+        }
+        let op = op.expect("every Java override with an operator takes one");
+        self.java_run(bi, &op, vals, cx).map_err(|f| match f {
+            Fault::Eval(m) | Fault::Sourced(m) => Fault::eval(format!(
+                "Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\n{m}",
+                java_signature(bi)
+            )),
+            other => other,
+        })
+    }
+
+    /// The body of the Java method `bi`, on its operator and its other arguments' values
+    fn java_run(&self, bi: Bi, op: &Closure<'p>, vals: Vec<Value>, cx: &Ctx) -> R<Value> {
+        let budget = self.budget();
+        let name = java_name(bi);
+        match (bi, vals.as_slice()) {
+            (Bi::FoldSet, [base, set]) => {
+                let xs = java_enumerable(set, name, budget)?;
+                self.fold_right_to_left(op, base.clone(), (0..xs.len()).map(|i| xs.get(i)), cx)
+            }
+            (Bi::FoldFunction | Bi::FoldSeq, [base, fun]) => {
+                // FoldSeq's method is FoldFunction's, whose message it raises
+                java_function(fun, "third", "FoldFunction")?;
+                // TLC folds over the domain `getDomain` gives, normalized for a function it
+                // built and the set as written for one it holds unbuilt, which the interpreter
+                // does not keep
+                if fun.unbuilt() {
+                    return Err(Fault::unsupported(format!(
+                        "{name} of a function TLC holds unbuilt, which it folds in the order of the set it was built on"
+                    )));
+                }
+                let dom = Members::of(&fun.domain(budget)?, budget)?;
+                self.fold_function(op, base.clone(), fun, &dom, cx)
+            }
+            (Bi::FoldFunctionOnSet, [base, fun, set]) => {
+                java_function(fun, "third", name)?;
+                if !set.is_set() {
+                    return Err(arg_error("fourth", name, "set", set));
+                }
+                let xs = java_enumerable(set, name, budget)?;
+                self.fold_function(op, base.clone(), fun, &xs, cx)
+            }
+            (Bi::FoldLeft | Bi::FoldLeftDomain, [base, seq]) => {
+                let xs = java_tuple(seq, "third", name)?;
+                let mut acc = base.clone();
+                for (i, x) in xs.iter().enumerate() {
+                    budget.tick()?;
+                    let x = if bi == Bi::FoldLeft {
+                        x.clone()
+                    } else {
+                        index(i)?
+                    };
+                    acc = self.apply_closure(op, vec![acc, x], cx)?;
+                }
+                Ok(acc)
+            }
+            (Bi::FoldRight | Bi::FoldRightDomain, [seq, base]) => {
+                let xs = java_tuple(seq, "second", name)?;
+                let mut acc = base.clone();
+                for (i, x) in xs.iter().enumerate().rev() {
+                    budget.tick()?;
+                    let x = if bi == Bi::FoldRight {
+                        x.clone()
+                    } else {
+                        index(i)?
+                    };
+                    acc = self.apply_closure(op, vec![x, acc], cx)?;
+                }
+                Ok(acc)
+            }
+            (Bi::Quantify, [set]) => {
+                if !set.is_set() {
+                    return Err(arg_error("first", name, "set", set));
+                }
+                if let Value::Lazy(l) = set
+                    && is_unlisted(l)
+                {
+                    return Err(Fault::unsupported(format!(
+                        "Quantify of the non-enumerable set {set}"
+                    )));
+                }
+                // TLC lists the set (`toSetEnum`, which -maxSetSize bounds) and walks it sorted
+                let xs = set.members(budget)?;
+                let mut n: u64 = 0;
+                for x in xs.iter() {
+                    budget.tick()?;
+                    if self.java_test(op, x.clone(), name, cx)? {
+                        n += 1;
+                    }
+                }
+                count(n, "Quantify")
+            }
+            (Bi::SelectInSeq | Bi::SelectLastInSeq, [seq]) => {
+                let xs = java_tuple(seq, "first", name)?;
+                let mut at = budget.collect(0..xs.len())?;
+                if bi == Bi::SelectLastInSeq {
+                    at.reverse();
+                }
+                self.select_first(op, &xs, at, name, cx)
+            }
+            (Bi::SelectInSubSeq | Bi::SelectLastInSubSeq, [seq, from, to]) => {
+                let xs = java_tuple(seq, "first", name)?;
+                let Value::Int(f) = *from else {
+                    return Err(arg_error("second", name, "natural", from));
+                };
+                let Value::Int(t) = *to else {
+                    return Err(arg_error("third", name, "natural", to));
+                };
+                if f > t {
+                    return Ok(Value::Int(0));
+                }
+                let len = xs.len() as i64;
+                for (which, k) in [("second", f), ("third", t)] {
+                    if k < 1 || k > len {
+                        return Err(Fault::module(format!(
+                            "The {which} argument of {name} must be in the domain of its first argument:\n{seq}\n, but instead it is\n{k}"
+                        )));
+                    }
+                }
+                let mut at = budget.collect(f as usize - 1..t as usize)?;
+                if bi == Bi::SelectLastInSubSeq {
+                    at.reverse();
+                }
+                self.select_first(op, &xs, at, name, cx)
+            }
+            (Bi::RemoveFirstMatch, [seq]) => {
+                let xs = java_tuple(seq, "first", name)?;
+                let mut out = budget.vec(xs.len())?;
+                let mut found = false;
+                for x in xs.iter() {
+                    budget.tick()?;
+                    if !found && self.java_test(op, x.clone(), name, cx)? {
+                        found = true;
+                        continue;
+                    }
+                    out.push(x.clone());
+                }
+                Ok(Value::tuple(budget.items(out)?))
+            }
+            _ => Err(Fault::unsupported(format!(
+                "{name} applied to {} values",
+                vals.len()
+            ))),
+        }
+    }
+
+    /// `op(x, acc)` for each `x` of `xs` in turn, from `base`, as TLC's Java folds over a set
+    /// or a function's domain: the first element innermost
+    fn fold_right_to_left(
+        &self,
+        op: &Closure<'p>,
+        base: Value,
+        xs: impl Iterator<Item = Value>,
+        cx: &Ctx,
+    ) -> R<Value> {
+        let mut acc = base;
+        for x in xs {
+            self.budget().tick()?;
+            acc = self.apply_closure(op, vec![x, acc], cx)?;
+        }
+        Ok(acc)
+    }
+
+    /// TLC's `foldFunctionOnSet`: `op(fun[k], acc)` for each key `k` of `keys` in turn, each
+    /// applied as `f[k]` is, out of the domain TLC's error
+    fn fold_function(
+        &self,
+        op: &Closure<'p>,
+        base: Value,
+        fun: &Value,
+        keys: &Members,
+        cx: &Ctx,
+    ) -> R<Value> {
+        let mut acc = base;
+        for i in 0..keys.len() {
+            self.budget().tick()?;
+            let item = crate::eval::apply(fun, &keys.get(i), self.budget())?;
+            acc = self.apply_closure(op, vec![item, acc], cx)?;
+        }
+        Ok(acc)
+    }
+
+    /// `test(x)` as a Java override asks it, which must be a Boolean: TLC's error for another
+    /// value prints the operator, which the interpreter does not reproduce
+    fn java_test(&self, test: &Closure<'p>, x: Value, name: &str, cx: &Ctx) -> R<bool> {
+        match self.apply_closure(test, vec![x], cx)? {
+            Value::Bool(b) => Ok(b),
+            v => Err(Fault::unsupported(format!(
+                "{name}'s test giving the non-Boolean {v}, whose error TLC prints with the operator"
+            ))),
+        }
+    }
+
+    /// The 1-based index of the first element of `xs`, walked at `at` in turn, that `test`
+    /// holds of, or 0, as TLC's `SelectInSeq` and its kin stop at the first
+    fn select_first(
+        &self,
+        test: &Closure<'p>,
+        xs: &[Value],
+        at: Vec<usize>,
+        name: &str,
+        cx: &Ctx,
+    ) -> R<Value> {
+        for i in at {
+            self.budget().tick()?;
+            if self.java_test(test, xs[i].clone(), name, cx)? {
+                return index(i);
+            }
+        }
+        Ok(Value::Int(0))
+    }
+}
+
+/// TLC's `EvalException` for an override's argument of the wrong kind
+/// (`EC.TLC_MODULE_ARGUMENT_ERROR`)
+fn arg_error(which: &str, name: &str, kind: &str, v: &Value) -> Fault {
+    Fault::module(format!(
+        "The {which} argument of {name} should be a {kind}, but instead it is:\n{v}"
+    ))
+}
+
+/// The 1-based index of slot `i`
+fn index(i: usize) -> R<Value> {
+    i64::try_from(i + 1)
+        .map(Value::Int)
+        .map_err(|_| Fault::unsupported("a sequence longer than TLC's integers"))
+}
+
+/// The elements of `v`, an argument a Java override takes as a sequence (`toTuple`)
+fn java_tuple(v: &Value, which: &str, name: &str) -> R<Items<Value>> {
+    match v {
+        Value::Seq(xs, _) => Ok(xs.clone()),
+        v => Err(arg_error(which, name, "sequence", v)),
+    }
+}
+
+/// Checks `v`, an argument a Java override takes as a function (`FunctionValue`)
+fn java_function(v: &Value, which: &str, name: &str) -> R<()> {
+    if v.is_fcn() {
+        Ok(())
+    } else {
+        Err(arg_error(which, name, "function", v))
+    }
+}
+
+/// The slot of the operator argument of the Java override `bi`
+fn java_op_slot(bi: Bi) -> usize {
+    match bi {
+        Bi::Quantify | Bi::SelectInSeq | Bi::SelectLastInSeq | Bi::RemoveFirstMatch => 1,
+        Bi::SelectInSubSeq | Bi::SelectLastInSubSeq => 3,
+        _ => 0,
+    }
+}
+
+/// The TLA+ name of the Java override `bi`
+fn java_name(bi: Bi) -> &'static str {
+    match bi {
+        Bi::FoldSet => "FoldSet",
+        Bi::FoldFunction => "FoldFunction",
+        Bi::FoldSeq => "FoldSeq",
+        Bi::FoldFunctionOnSet => "FoldFunctionOnSet",
+        Bi::FoldLeft => "FoldLeft",
+        Bi::FoldRight => "FoldRight",
+        Bi::FoldLeftDomain => "FoldLeftDomain",
+        Bi::FoldRightDomain => "FoldRightDomain",
+        Bi::Quantify => "Quantify",
+        Bi::SelectInSeq => "SelectInSeq",
+        Bi::SelectInSubSeq => "SelectInSubSeq",
+        Bi::SelectLastInSeq => "SelectLastInSeq",
+        Bi::SelectLastInSubSeq => "SelectLastInSubSeq",
+        Bi::RemoveFirstMatch => "RemoveFirstMatch",
+        _ => "an operator",
+    }
+}
+
+/// The Java signature of the override `bi`, as TLC's `MethodValue` prints it (`Method.toString`)
+fn java_signature(bi: Bi) -> String {
+    const V: &str = "tlc2.value.impl.Value";
+    const OP: &str = "tlc2.value.impl.OpValue";
+    let (class, method, params): (&str, &str, &[&str]) = match bi {
+        Bi::FoldSet => (
+            "FiniteSetsExt",
+            "foldSet",
+            &[OP, V, "tlc2.value.impl.Enumerable"],
+        ),
+        Bi::Quantify => ("FiniteSetsExt", "quantify", &[V, OP]),
+        Bi::FoldFunction => ("Functions", "foldFunction", &[OP, V, V]),
+        Bi::FoldFunctionOnSet => ("Functions", "foldFunctionOnSet", &[OP, V, V, V]),
+        Bi::FoldSeq => ("SequencesExt", "foldSeq", &[OP, V, V]),
+        Bi::FoldLeft => ("SequencesExt", "foldLeft", &[OP, V, V]),
+        Bi::FoldRight => ("SequencesExt", "foldRight", &[OP, V, V]),
+        Bi::FoldLeftDomain => ("SequencesExt", "foldLeftDomain", &[OP, V, V]),
+        Bi::FoldRightDomain => ("SequencesExt", "foldRightDomain", &[OP, V, V]),
+        Bi::SelectInSeq => ("SequencesExt", "selectInSeq", &[V, OP]),
+        Bi::SelectInSubSeq => ("SequencesExt", "SelectInSubSeq", &[V, V, V, OP]),
+        Bi::SelectLastInSeq => ("SequencesExt", "selectLastInSeq", &[V, OP]),
+        Bi::SelectLastInSubSeq => ("SequencesExt", "SelectLastInSubSeq", &[V, V, V, OP]),
+        Bi::RemoveFirstMatch => ("SequencesExt", "removeFirstMatch", &[V, OP]),
+        _ => return format!("{bi:?}"),
+    };
+    format!(
+        "public static {V} tlc2.overrides.{class}.{method}({})",
+        params.join(",")
+    )
+}
+
+/// The members of `set`, an argument a Java override takes as an `Enumerable`, in the order
+/// its `elements()` walks them. TLC fails the call on a value that is no `Enumerable`, with a
+/// message from Java's reflection, which the interpreter does not reproduce
+fn java_enumerable(set: &Value, name: &str, budget: value::Budget<'_>) -> R<Members> {
+    match set {
+        Value::Lazy(l) if is_unlisted(l) => Err(Fault::unsupported(format!(
+            "{name} of the non-enumerable set {set}"
+        ))),
+        Value::Set(_) | Value::Lazy(_) => Members::of(set, budget),
+        v => Err(Fault::unsupported(format!(
+            "{name} of {} {v}, which is no set",
+            v.describe()
+        ))),
+    }
+}
+
+/// `a \div b`, rounding toward negative infinity
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b;
+    if (a % b != 0) && ((a < 0) != (b < 0)) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+fn permute(idx: &mut Vec<usize>, k: usize, f: &mut dyn FnMut(&[usize]) -> R<()>) -> R<()> {
+    if k == idx.len() {
+        return f(idx);
+    }
+    for i in k..idx.len() {
+        idx.swap(k, i);
+        let r = permute(idx, k + 1, f);
+        idx.swap(k, i);
+        r?;
+    }
+    Ok(())
+}
+
+/// `TLCEval(v)` as TLC forces it: a set it holds lazily is listed, an interval too, and `Nat`,
+/// `Int`, `STRING` and `Seq(S)`, which TLC never lists, stay as they are. Listing any other
+/// infinite set is TLC's error
+fn tlc_eval(v: Value, budget: value::Budget<'_>) -> R<Value> {
+    let Value::Lazy(l) = &v else {
+        return Ok(v);
+    };
+    match &**l {
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => Ok(v),
+        l if is_unlisted(l) => Err(Fault::eval(format!(
+            "Attempted to enumerate the non-enumerable set {v} computing TLCEval"
+        ))),
+        l => value::materialize(l, budget),
+    }
+}
+
+/// `SUBSET s`, held unlisted
+pub(crate) fn subset_of(s: Value) -> R<Value> {
+    if !s.is_set() {
+        return Err(Fault::eval(format!(
+            "Attempted to compute SUBSET of {} {s}, which is not a set",
+            s.describe()
+        )));
+    }
+    Ok(Value::Lazy(Rc::new(Lazy::Subset(s))))
+}

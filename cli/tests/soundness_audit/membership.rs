@@ -11,7 +11,9 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, Step, Tlc, arg, check_all_modes, steps_follow_tlc, write_spec};
+use crate::support::{
+    BACKENDS, Step, StepTlc as Tlc, arg, check_all_modes, steps_follow_tlc, write_spec,
+};
 
 /// The exit code and report of checking `Inv` over `VARIABLE v` with `init`, on `backend`
 fn check(dir: &Path, name: &str, init: &str, inv: &str, backend: &str) -> (Option<i32>, Value) {

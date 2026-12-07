@@ -200,7 +200,7 @@ impl<'a> Gen<'a> {
         if let Ast::Ident(x) | Ast::Apply(x, _) = e {
             // a name bound inside `e` may resolve to an outer one here, which only walks more
             let reached = match lookup(env, x) {
-                Some(Bind::Op(_, _, body, scope) | Bind::Lazy(body, scope)) => {
+                Some(Bind::Op(_, _, body, scope) | Bind::Lazy(body, scope, _)) => {
                     Some((*body, scope.clone()))
                 }
                 Some(Bind::Val(_) | Bind::AtBranches(_)) => None,

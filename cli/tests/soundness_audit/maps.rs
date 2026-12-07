@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::harness::{counts, json, run};
+use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// The exit code and report of checking `tla` (module `name`) with `cfg` on `backend`
@@ -486,6 +486,14 @@ fn an_empty_merge_is_a_function() {
         }
         let cfg = format!("CONSTANT Null = Null\n{cfg}");
         let (code, v) = check(dir.path(), "EmptyNullableWide", wide, &cfg, b);
+        if b == AUTO_COLD {
+            // a default check hands the overflow to tier 0, which stops on Null as TLC does
+            // (2026.11.28, -workers 1: exit 75, 1 state generated)
+            assert_eq!(code, Some(75), "{b}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{b}: {v}");
+            assert_eq!(v["trace"][0]["tla"]["r"], "Null", "{b}: {v}");
+            continue;
+        }
         assert_eq!(code, Some(76), "{b}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{b}: {v}");
     }

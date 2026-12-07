@@ -8,13 +8,15 @@ use std::os::unix::process::CommandExt;
 
 use tempfile::tempdir;
 
-use crate::harness::{json, run, warpspec};
+use crate::harness::{AUTO_COLD, json, run, warpspec};
 use crate::support::{BACKENDS, arg, write_spec};
 
 const SPEC: &str = "---- MODULE Grid ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == \\/ x < 20 /\\ x' = x + 1 /\\ UNCHANGED y\n        \\/ y < 20 /\\ y' = y + 1 /\\ UNCHANGED x\nInv == x + y <= 40\n====\n";
 
 /// `--slots 2^32` asks for a 32 GiB table and `--compact 2^32` for a 256 GiB set, past a 4 GiB
-/// address space, so the run stops with the size it asked for
+/// address space, so the run stops with the size it asked for. Tier 0 checks an exact
+/// `--slots` run without the table, so a cold default check gives TLC's verdict instead: the
+/// deadlock at x = y = 20 (exit 11, 841 generated, 441 distinct, depth 41)
 #[test]
 fn a_table_the_system_refuses_stops_with_an_error() {
     let dir = tempdir().unwrap();
@@ -68,6 +70,18 @@ fn a_table_the_system_refuses_stops_with_an_error() {
             }
             let out = cmd.output().expect("run warpspec");
             let v = json(&out);
+            if b == AUTO_COLD && flag == "--slots" {
+                assert_eq!(out.status.code(), Some(11), "{b} {flag}: {v}");
+                assert_eq!(v["result"], "deadlock", "{b} {flag}: {v}");
+                assert_eq!(v["tier0"]["outcome"], "checked", "{b} {flag}: {v}");
+                let stop = crate::support::stop_totals(&v);
+                let totals: Vec<_> = ["generated", "distinct", "depth"]
+                    .iter()
+                    .map(|k| stop[*k].as_u64())
+                    .collect();
+                assert_eq!(totals, [Some(841), Some(441), Some(41)], "{b} {flag}: {v}");
+                continue;
+            }
             assert_eq!(out.status.code(), Some(1), "{b} {flag}: {v}");
             assert_eq!(v["result"], "stopped", "{b} {flag}: {v}");
             assert_eq!(v["error"]["kind"], "runner", "{b} {flag}: {v}");

@@ -495,6 +495,7 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
             PrunedFail::Property { k, error, .. } => {
                 if !self.failed() {
                     self.f.action = Some((k, error.is_none()));
+                    self.f.action_fault = error;
                 }
             }
             PrunedFail::Invariant(c) => self.stop(SafetyStop::Invariant(c)),
@@ -742,7 +743,11 @@ pub fn run<P: Spec, D: Dev>(
                 }
                 Some((k, false)) => {
                     // an error TLC raises too, as the Tarjan pass reports it; a check the
-                    // encoding failed stops the run as an atom that could not be evaluated
+                    // encoding failed stops the run as an overflow a wider layout may hold
+                    if f.action_fault == Some(Fault::Overflow) {
+                        crate::progress::stopped(Some(at));
+                        return Err(crate::liveness::atom_overflow::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1));
+                    }
                     let raised = crate::generated::Raised::of(f.action_fault).map(crate::generated::Raised::name);
                     if let Some(raised) = raised {
                         tot.depth = depth;
@@ -764,7 +769,10 @@ pub fn run<P: Spec, D: Dev>(
             if let Some(a) = f.atom {
                 crate::progress::stopped(Some(at));
                 // an error TLC raises too, as the CPU pass reports it; a check the encoding
-                // failed stops the run as an atom that could not be evaluated
+                // failed stops the run as an overflow a wider layout may hold
+                if a.fault == Some(Fault::Overflow) {
+                    return Err(crate::liveness::atom_overflow::<P>(a.base, a.code));
+                }
                 if let Some(raised) = crate::liveness::raised_name(a.fault) {
                     tot.depth = depth;
                     let name = crate::liveness::atom_name::<P>(a.base, a.code);
@@ -2123,7 +2131,8 @@ mod tests {
     #[test]
     fn pruned_steps_fail_as_in_the_tarjan_pass() {
         // TLC checks [A]_v on the step CONSTRAINT prunes, where Append passes the sequence
-        // cap, so evaluating it errs; both passes must stop there rather than pass
+        // cap, so both passes must stop there as an overflow a wider cap may hold rather than
+        // pass
         let runs = [
             ("Prop", cross::<pruned_seq_prop::Params>(false, 1, 1 << 16, &CAPS, false, true, &crate::liveness::LiveSpill::auto(None).unwrap())),
             ("PropFold", cross::<pruned_seq_guard_fold::Params>(false, 1, 1 << 16, &CAPS, false, true, &crate::liveness::LiveSpill::auto(None).unwrap())),
@@ -2133,7 +2142,7 @@ mod tests {
         for (prop, r) in runs {
             assert_eq!(
                 r.unwrap_err().to_string(),
-                format!("checker error: error evaluating liveness atom {prop}: [A]_v")
+                format!("checker error: encoding overflow in liveness atom {prop}: [A]_v")
             );
         }
     }

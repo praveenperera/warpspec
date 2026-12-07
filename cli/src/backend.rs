@@ -157,6 +157,9 @@ pub struct GpuSetup<'a> {
     pub progress: bool,
     /// A `--simulate` check, which cuda-oxide's runner has no kernels for
     pub simulate: bool,
+    /// The auto choice on a check whose CPU backend runs neither cargo nor rustc, which then
+    /// runs neither for cuda-oxide: its toolchain probes and runner build need both
+    pub no_compiler: bool,
     /// `--gpu-device`: the CUDA device to check on, numbered as the driver numbers them
     /// after CUDA_VISIBLE_DEVICES
     pub device: usize,
@@ -256,8 +259,13 @@ pub fn no_gpu_env() -> Option<Blocker> {
 
 /// The compiler `WARPSPEC_CUDA_BACKEND` (`var`) picks, or why the CUDA backend it picks
 /// cannot run the check. A simulation is refused cuda-oxide, which writes no simulation
-/// kernels, before any toolchain is looked for, as installing one would not help
-fn compiler_choice(var: Option<&str>, simulate: bool) -> Result<Compiler, Blocker> {
+/// kernels, before any toolchain is looked for, as installing one would not help; so is a
+/// check that may run no compiler (`no_compiler`), before any `rustc` probe
+fn compiler_choice(
+    var: Option<&str>,
+    simulate: bool,
+    no_compiler: bool,
+) -> Result<Compiler, Blocker> {
     let compiler = match var {
         None | Some("") => Compiler::Default,
         Some("nvrtc") => Compiler::Nvrtc,
@@ -273,6 +281,14 @@ fn compiler_choice(var: Option<&str>, simulate: bool) -> Result<Compiler, Blocke
     };
     match compiler {
         Compiler::Oxide if simulate => return Err(crate::gpu_sim::oxide_blocker()),
+        Compiler::Oxide if no_compiler => {
+            return Err(Blocker::new(
+                Kind::Mode,
+                "WARPSPEC_CUDA_BACKEND=oxide builds the model with cargo and rustc, which the default backend never runs",
+                "pass --gpu to build with cuda-oxide, or unset WARPSPEC_CUDA_BACKEND to write the kernels as PTX",
+            )
+            .about(SubjectKind::Env, "WARPSPEC_CUDA_BACKEND"));
+        }
         // cuda-oxide and its toolchain layout are built and tested on Linux only
         Compiler::Oxide if cfg!(windows) => {
             return Err(missing(
@@ -289,12 +305,15 @@ fn compiler_choice(var: Option<&str>, simulate: bool) -> Result<Compiler, Blocke
 /// The GPU toolchain, or what is missing from it; NVRTC, when no install has one, downloaded
 /// into the cache with `setup`'s consent
 pub fn detect_gpu(setup: GpuSetup) -> Result<GpuToolchain, NoGpu> {
+    #[cfg(debug_assertions)]
+    hold_probe_for_test();
     if let Some(b) = no_gpu_env() {
         return Err(NoGpu::Absent(b));
     }
     let compiler = compiler_choice(
         std::env::var("WARPSPEC_CUDA_BACKEND").ok().as_deref(),
         setup.simulate,
+        setup.no_compiler,
     )?;
 
     // WARPSPEC_ARCH builds for that arch without probing a GPU, so a machine without one can
@@ -349,6 +368,21 @@ pub fn detect_gpu(setup: GpuSetup) -> Result<GpuToolchain, NoGpu> {
         arch,
         build,
     })
+}
+
+/// Holds the GPU probe open, as a slow driver load does, while `WARPSPEC_TEST_PROBE_GATE`
+/// names a directory: writes `probe-marker` there and waits for `probe-go`, so a test can
+/// watch what the CPU's speculative generation does while the probe is pending. Debug builds
+/// only, as no machine without a GPU driver has a probe that waits otherwise
+#[cfg(debug_assertions)]
+fn hold_probe_for_test() {
+    let Some(dir) = std::env::var_os("WARPSPEC_TEST_PROBE_GATE").map(PathBuf::from) else {
+        return;
+    };
+    let _ = std::fs::write(dir.join("probe-marker"), b"");
+    while !dir.join("probe-go").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// NVRTC for `arch`, found or, with `consent`, downloaded into the cache under `cache_root`
@@ -748,9 +782,25 @@ mod tests {
     /// A simulation under WARPSPEC_CUDA_BACKEND=oxide is a mode blocker that points at the
     /// default compiler, found before any cuda-oxide toolchain is looked for, so it never asks
     /// for an install that could not run it; direct PTX and NVRTC simulate
+    fn compiler_choice_(var: Option<&str>, simulate: bool) -> Result<Compiler, Blocker> {
+        compiler_choice(var, simulate, false)
+    }
+
+    /// The default backend never runs cargo or rustc, so its GPU probe refuses cuda-oxide
+    /// before any toolchain probe, and the check goes on on the CPU; `--gpu` builds with it
+    #[test]
+    fn oxide_is_refused_where_no_compiler_may_run() {
+        let b = compiler_choice(Some("oxide"), false, true).expect_err("no cargo or rustc");
+        assert_eq!(b.kind, Kind::Mode, "{b}");
+        assert!(b.reason.contains("never runs"), "{b}");
+        assert!(b.hint.contains("--gpu"), "{b}");
+        assert_eq!(compiler_choice(Some("ptx"), false, true), Ok(Compiler::Ptx));
+        assert_eq!(compiler_choice(None, false, true), Ok(Compiler::Default));
+    }
+
     #[test]
     fn oxide_refuses_a_simulation_before_any_toolchain() {
-        let b = compiler_choice(Some("oxide"), true).expect_err("cuda-oxide has no simulation");
+        let b = compiler_choice_(Some("oxide"), true).expect_err("cuda-oxide has no simulation");
         assert_eq!(b.kind, Kind::Mode, "{b}");
         assert_eq!(
             b.subject.as_ref().map(|s| s.name.as_str()),
@@ -759,17 +809,17 @@ mod tests {
         assert!(b.hint.contains("unset WARPSPEC_CUDA_BACKEND"), "{b}");
         assert!(!b.hint.contains("cargo-oxide"), "{b}");
         // direct PTX writes the simulation's kernels too, so a simulation needs no NVRTC
-        assert_eq!(compiler_choice(None, true), Ok(Compiler::Default));
-        assert_eq!(compiler_choice(Some("ptx"), true), Ok(Compiler::Ptx));
-        assert_eq!(compiler_choice(None, false), Ok(Compiler::Default));
-        assert_eq!(compiler_choice(Some(""), false), Ok(Compiler::Default));
-        assert_eq!(compiler_choice(Some("nvrtc"), false), Ok(Compiler::Nvrtc));
-        assert_eq!(compiler_choice(Some("nvrtc"), true), Ok(Compiler::Nvrtc));
-        assert_eq!(compiler_choice(Some("ptx"), false), Ok(Compiler::Ptx));
+        assert_eq!(compiler_choice_(None, true), Ok(Compiler::Default));
+        assert_eq!(compiler_choice_(Some("ptx"), true), Ok(Compiler::Ptx));
+        assert_eq!(compiler_choice_(None, false), Ok(Compiler::Default));
+        assert_eq!(compiler_choice_(Some(""), false), Ok(Compiler::Default));
+        assert_eq!(compiler_choice_(Some("nvrtc"), false), Ok(Compiler::Nvrtc));
+        assert_eq!(compiler_choice_(Some("nvrtc"), true), Ok(Compiler::Nvrtc));
+        assert_eq!(compiler_choice_(Some("ptx"), false), Ok(Compiler::Ptx));
         if !cfg!(windows) {
-            assert_eq!(compiler_choice(Some("oxide"), false), Ok(Compiler::Oxide));
+            assert_eq!(compiler_choice_(Some("oxide"), false), Ok(Compiler::Oxide));
         }
-        let bad = compiler_choice(Some("clang"), true).expect_err("none of nvrtc, ptx and oxide");
+        let bad = compiler_choice_(Some("clang"), true).expect_err("none of nvrtc, ptx and oxide");
         assert_eq!(bad.kind, Kind::Device, "{bad}");
     }
 }

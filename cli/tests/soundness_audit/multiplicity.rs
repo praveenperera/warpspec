@@ -8,6 +8,7 @@
 
 use serde_json::{Value, json};
 
+use crate::harness::AUTO_COLD;
 use crate::harness::{json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -85,7 +86,9 @@ fn a_wide_fork_whose_invariants_hold_stops_as_an_overflow() {
             &forking(name, forks, "x \\in {0, 1}"),
             CFG,
         );
-        for backend in BACKENDS {
+        // a default check hands the overflow to tier 0, which counts each of the 2^30 copies
+        // as TLC does and passes, for minutes; the widest packed fork below checks counting
+        for backend in BACKENDS.into_iter().filter(|b| *b != AUTO_COLD) {
             let (code, v) = check(&tla, &cfg, backend);
             assert_eq!(code, Some(75), "{name} {backend}: {v}");
             assert_eq!(v["result"], "error", "{name} {backend}: {v}");

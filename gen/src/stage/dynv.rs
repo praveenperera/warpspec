@@ -42,14 +42,35 @@ impl Seeds {
     pub fn new(order: &TlcOrder) -> Self {
         let names = order.names();
         Seeds {
-            arena: InternArena::new().with_order(NameOrder::new(names.iter().copied())),
-            order: names.into_iter().map(String::from).collect(),
+            arena: InternArena::new().with_order(NameOrder::new(names.iter().map(String::as_str))),
+            order: names,
             ops: Vec::new(),
             vals: HashMap::new(),
             strs: HashMap::new(),
             tables: Vec::new(),
             lazies: Vec::new(),
         }
+    }
+
+    /// Orders the arena by `order` as TLC's startup closed it, the strings it made included;
+    /// refused once a constant is interned in another order, whose handles would disagree
+    pub fn reorder(&mut self, order: &TlcOrder) -> Result<(), String> {
+        let names = order.names();
+        if names == self.order {
+            return Ok(());
+        }
+        if !(self.ops.is_empty()
+            && self.vals.is_empty()
+            && self.strs.is_empty()
+            && self.tables.is_empty()
+            && self.lazies.is_empty())
+        {
+            return Err(
+                "the model interned constants before TLC's startup made its last string, so its arena may not order them as TLC does".into(),
+            );
+        }
+        *self = Seeds::new(order);
+        Ok(())
     }
 }
 
@@ -785,7 +806,9 @@ impl Gen<'_> {
     fn tests_lazily(&self, c: &CV) -> R<bool> {
         match c {
             // listing a described set only to learn it is listable can exhaust memory
-            CV::Sym(s) if !matches!(&**s, Sym::Diff(..) | Sym::Perms(_)) => Ok(true),
+            CV::Sym(s) if !matches!(&**s, Sym::Diff(..) | Sym::Perms(_) | Sym::Interval(..)) => {
+                Ok(true)
+            }
             _ => Ok(c.elems().is_err() || !c.finite()?),
         }
     }
@@ -844,7 +867,7 @@ impl Gen<'_> {
                 ),
                 Sym::RecSet(fs) => {
                     let mut fs = fs.clone();
-                    fs.sort_by(|a, b| a.0.cmp(&b.0));
+                    crate::cv::sort_fields(&mut fs);
                     let mut parts = Vec::new();
                     for (n, x) in &fs {
                         parts.push(format!("({}u32, {})", self.h_str(n)?, self.lazy_code(x)?));
@@ -862,7 +885,7 @@ impl Gen<'_> {
                     }
                     acc
                 }
-                Sym::Diff(..) | Sym::Perms(_) => {
+                Sym::Diff(..) | Sym::Perms(_) | Sym::Interval(..) | Sym::Unlisted(_) => {
                     return Err(format!(
                         "membership of an interned value in {c}, which the generator does not test lazily"
                     ));
@@ -1069,9 +1092,14 @@ impl Gen<'_> {
                 self.check(cx, format!("{t}.{}", k + 2), *kind);
             }
         }
+        // a product of instances that each yield at most one branch yields at most one
+        let hi = match fold {
+            Fold::Prod(_) if self.irange(&r).is_some_and(|(lo, hi)| lo >= 0 && hi <= 1) => 1,
+            _ => i64::MAX,
+        };
         Ok(match ty {
             "bool" => V::B(self.t(cx, "bool", format!("{t}.0"))),
-            "i64" => self.ti(cx, format!("{t}.0"), Some((0, i64::MAX))),
+            "i64" => self.ti(cx, format!("{t}.0"), Some((0, hi))),
             _ => V::H(self.t(cx, "u32", format!("{t}.0"))),
         })
     }

@@ -8,7 +8,7 @@
 use serde_json::{Value, json};
 
 use crate::harness::counts;
-use crate::support::check_all_modes;
+use crate::support::{check_all_modes, tier0_on};
 
 /// The cfg every case here is checked with
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS\n m = m\n n = n\n t = A_t\n";
@@ -19,6 +19,17 @@ fn module(name: &str, body: &str) -> String {
     format!(
         "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC, FiniteSets\nCONSTANTS m, n, t\nVARIABLES v, f\n{body}\n====\n"
     )
+}
+
+/// The kind of error a run reports where TLC raises an error the compiled check cannot tell
+/// from a value its encoding cannot hold: that overflow, or TLC's error where tier 0 checks
+/// the spec past it (TLC 2026.11.28, -workers 1, raises it on the second state)
+fn unsure(at: &str) -> &'static str {
+    if tier0_on(at) {
+        "evaluation"
+    } else {
+        "encoding_overflow"
+    }
 }
 
 /// Asserts `v` reports no error with TLC's `(distinct, generated, depth)`
@@ -434,7 +445,7 @@ fn unknown_stored_set_forms_refuse_and_function_stored_intervals_keep_rep() {
         check_all_modes(dir.path(), name, &tla, unknown_cfg, |at, code, v| {
             assert_eq!(code, Some(76), "{at}: {v}");
             assert_eq!(v["result"], "error", "{at}: {v}");
-            assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], unsure(at), "{at}: {v}");
             assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
         });
     }
@@ -503,9 +514,12 @@ Inv == IF v = 0 THEN TRUE ELSE Cardinality({TRUE} \cup f) = 3",
             assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
             let trace = v["trace"].as_array().expect("a trace");
             assert_eq!(trace.len(), 2, "{at}: {v}");
-            assert_eq!(trace[0]["tla"]["f"], "{1, 2}", "{at}: {v}");
+            // tier 0, which reports an invariant's error on a successor itself, keeps the
+            // interval as TLC prints it; the compiled tiers list it
+            let f = if tier0_on(at) { "1..2" } else { "{1, 2}" };
+            assert_eq!(trace[0]["tla"]["f"], f, "{at}: {v}");
             assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
-            assert_eq!(trace[1]["tla"]["f"], "{1, 2}", "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["f"], f, "{at}: {v}");
         });
     }
     let name = "StoredIntervalUnionNext";
@@ -602,7 +616,7 @@ Inv == IF v = 0 THEN TRUE ELSE m \notin f[v]";
     check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
         assert_eq!(code, Some(76), "{at}: {v}");
         assert_eq!(v["result"], "error", "{at}: {v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], unsure(at), "{at}: {v}");
         assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
         let trace = v["trace"].as_array().expect("a trace");
         assert_eq!(trace.len(), 2, "{at}: {v}");
@@ -660,6 +674,10 @@ fn a_listed_write_joins_the_lazy_set_it_replaces() {
 Next == v = 0 /\ v' = 1 /\ f' = [a |-> {{2}}]
 Inv == IF v = 1 THEN m \notin f.a ELSE TRUE";
     check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+        // TLC 2026.11.28 (-workers 1) passes, which tier 0 reaches past the overflow
+        if tier0_on(at) {
+            return holds(at, code, v, (2, 2, 2));
+        }
         assert_eq!(code, Some(76), "{at}: {v}");
         assert_eq!(v["result"], "error", "{at}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
@@ -674,11 +692,18 @@ Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == /\ f \in [a : SUBSET [{1} -> {1, 2, 3}]]
        /\ IF v = 1 THEN [x \in {1} |-> 3] \notin f.a ELSE TRUE";
     check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
-        assert_eq!(code, Some(76), "{at}: {v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
         let trace = v["trace"].as_array().expect("a trace");
         assert_eq!(trace.len(), 2, "{at}: {v}");
         assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
         assert_eq!(trace[1]["tla"]["f"], "[a |-> {<<3>>}]", "{at}: {v}");
+        // TLC 2026.11.28 (-workers 1) finds Inv violated on the second state, 3 distinct of
+        // 3 generated, which tier 0 reaches past the overflow
+        if tier0_on(at) {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+            return;
+        }
+        assert_eq!(code, Some(76), "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
     });
 }

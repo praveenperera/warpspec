@@ -295,6 +295,38 @@ impl Tf {
     }
 }
 
+/// Where a conjunct of a PROPERTY sits
+#[derive(Clone, Copy)]
+struct Site<'s> {
+    /// The innermost definition it came from, which TLC names a violated initial or action
+    /// conjunct by
+    inner: &'s str,
+    /// How many conjunctions, quantifiers and names deep it is
+    depth: u32,
+}
+
+impl<'s> Site<'s> {
+    /// A conjunct of a conjunction or quantifier sitting here, inside definition `inner`
+    fn below<'t>(self, inner: &'t str) -> Site<'t> {
+        Site {
+            inner,
+            depth: self.depth + 1,
+        }
+    }
+}
+
+/// The name TLC reports a violated `[]p` by: p itself when p is a bare name, one step only,
+/// be it a definition, variable, constant, operator parameter, LET or bound name, or TRUE and
+/// FALSE, else `inner`, the innermost definition holding the `[]`
+pub fn always_name<'s>(inner: &'s str, p: &'s Ast) -> &'s str {
+    match p {
+        Ast::Ident(n) => n,
+        Ast::Bool(true) => "TRUE",
+        Ast::Bool(false) => "FALSE",
+        _ => inner,
+    }
+}
+
 /// A literal as the host reads it: `atom << 2 | step << 1 | positive`
 fn lit(step: bool, atom: usize, pos: bool) -> u32 {
     ((atom as u32) << 2) | (u32::from(step) << 1) | u32::from(pos)
@@ -546,6 +578,8 @@ pub struct Live<'a> {
     /// SPECIFICATION conjuncts that constrain behaviors as fairness does but are not WF or SF,
     /// such as `<>[][A]_v`, conjoined into every check
     pub assume: Vec<Tf>,
+    /// Which conjuncts the PROPERTIES are split into
+    split: Split,
     /// The bodies of the LET definitions a property's conjuncts were unfolded through, which
     /// TLC names a conjunct by as it does a module's definitions, unlike an argument bound to
     /// an operator's parameter
@@ -575,6 +609,18 @@ pub enum SetupStop {
     },
     /// The generator cannot evaluate a constant part TLC evaluates there
     Unsupported(String),
+}
+
+/// Which conjuncts of a PROPERTY [`Live`] keeps
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Split {
+    /// Every conjunct, each checked as TLC checks it
+    #[default]
+    All,
+    /// Only `[]P` for a state predicate P, checked as an invariant, as `--skip-liveness`
+    /// checks a PROPERTY: initial, action and temporal conjuncts are left unchecked rather
+    /// than refused, so a refusal of one never drops the invariants of the others
+    SafetyOnly,
 }
 
 /// A step atom's statements over `s` and `t`, its value, and its checks, each with the kind of
@@ -1498,7 +1544,7 @@ fn bound_constant<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> bool {
                 let constant = match lookup(env, n) {
                     Some(Bind::Val(_) | Bind::AtBranches(_)) => true,
                     // an operator reached again within itself adds nothing
-                    Some(Bind::Lazy(b, e) | Bind::Op(_, _, b, e)) => {
+                    Some(Bind::Lazy(b, e, _) | Bind::Op(_, _, b, e)) => {
                         let (b, e) = (*b, e.clone());
                         !ops.insert(b as *const Ast as usize) || go(g, b, &e, seen, ops)
                     }
@@ -1630,7 +1676,7 @@ impl<'a> Live<'a> {
                 Ast::Ident(n) | Ast::Apply(n, _) => {
                     let mut l = kids(w);
                     match lookup(env, n) {
-                        Some(Bind::Lazy(b, e)) | Some(Bind::Op(_, _, b, e)) => {
+                        Some(Bind::Lazy(b, e, _)) | Some(Bind::Op(_, _, b, e)) => {
                             let (b, e) = (*b, e.clone());
                             let key = Entered::Body(b as *const Ast as usize);
                             l = l.max(nested(w, key, b, &e).unwrap_or(l));
@@ -1664,7 +1710,7 @@ impl<'a> Live<'a> {
     fn unfold(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> R<Option<(&'a Ast, Env<'a>)>> {
         Ok(match a {
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(b, e)) => Some((*b, e.clone())),
+                Some(Bind::Lazy(b, e, _)) => Some((*b, e.clone())),
                 Some(_) => None,
                 None => {
                     let n2 = g.subst.get(n).map(|s| s.as_str()).unwrap_or(n);
@@ -1680,6 +1726,29 @@ impl<'a> Live<'a> {
             Ast::Let(defs, body) => Some((&**body, g.bind_let(env, defs))),
             _ => None,
         })
+    }
+
+    /// Adds `[]p`, for a state predicate p inside definition `inner`, as an invariant
+    fn always(&mut self, inner: &str, p: &'a Ast, env: &Env<'a>) {
+        self.invs
+            .push((always_name(inner, p).to_string(), p, env.clone()));
+    }
+
+    /// Whether `a`, through names, is itself `[]Q` for a formula Q
+    fn boxes_a_box(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> R<bool> {
+        let (mut a, mut env) = (a, env.clone());
+        for _ in 0..64 {
+            match a {
+                Ast::Temporal("[]", xs) => {
+                    return Ok(!matches!(xs.as_slice(), [Ast::BoxAction(..)]));
+                }
+                _ => match Self::unfold(g, a, &env)? {
+                    Some((b, e)) => (a, env) = (b, e),
+                    None => return Ok(false),
+                },
+            }
+        }
+        Ok(false)
     }
 
     /// The scopes of a bounded quantifier over constant domains
@@ -1703,6 +1772,32 @@ impl<'a> Live<'a> {
         Ok(out)
     }
 
+    /// No PROPERTY yet, only finding what TLC makes of the PROPERTYs ([`Self::classify`])
+    pub fn classifying() -> Self {
+        Self {
+            classify: true,
+            ..Self::default()
+        }
+    }
+
+    /// No PROPERTY yet, under a SPECIFICATION with the fairness conjuncts `fair_src`
+    pub fn with_fairness(fair_src: Vec<crate::act::Scoped<'a>>) -> Self {
+        Self {
+            fair_src,
+            ..Self::default()
+        }
+    }
+
+    /// Adds only the `[]P` conjuncts of PROPERTY `name`'s formula `a`, with P a state
+    /// predicate, to [`Self::invs`]; an error is one in the formula's structure, never a
+    /// conjunct left unchecked
+    pub fn safety_property(&mut self, g: &Gen<'a>, name: &str, a: &'a Ast, env: &Env<'a>) -> R<()> {
+        let was = std::mem::replace(&mut self.split, Split::SafetyOnly);
+        let r = self.property(g, name, a, env);
+        self.split = was;
+        r
+    }
+
     /// Adds PROPERTY `name`'s formula `a`, split into its conjuncts' kinds
     pub fn property(&mut self, g: &Gen<'a>, name: &str, a: &'a Ast, env: &Env<'a>) -> R<()> {
         // the tableau is built only for PROPERTYs whose `\A`s TLC found nonempty as it read
@@ -1711,7 +1806,11 @@ impl<'a> Live<'a> {
             self.empty_forall = true;
             return Ok(());
         }
-        self.conjunct(g, name, name, a, env)
+        let at = Site {
+            inner: name,
+            depth: 0,
+        };
+        self.conjunct(g, name, at, a, env)
     }
 
     /// Whether TLC finds a `\A` over no values as it splits a PROPERTY into what it checks,
@@ -1838,22 +1937,28 @@ impl<'a> Live<'a> {
         }
     }
 
-    /// One conjunct of PROPERTY `name`; `inner` is the innermost definition it came from, which
-    /// TLC names a violated initial or action conjunct by
+    /// One conjunct of PROPERTY `name`, sitting at `at`
     fn conjunct(
         &mut self,
         g: &Gen<'a>,
         name: &str,
-        inner: &str,
+        at: Site<'_>,
         a: &'a Ast,
         env: &Env<'a>,
     ) -> R<()> {
+        let Site { inner, depth } = at;
+        // TLC overflows its stack on a recursive definition here
+        if depth > 64 {
+            return Err(format!(
+                "PROPERTY {name}: its definitions name each other more than 64 deep"
+            ));
+        }
         let level = Self::level(g, a, env);
         match a {
             Ast::And(xs) => {
                 return xs
                     .iter()
-                    .try_for_each(|x| self.conjunct(g, name, inner, x, env));
+                    .try_for_each(|x| self.conjunct(g, name, at.below(inner), x, env));
             }
             Ast::Quant(true, bounds, body) if level == Level::Temporal => {
                 let instances = Self::instances(g, env, bounds).inspect_err(|m| {
@@ -1864,7 +1969,7 @@ impl<'a> Live<'a> {
                     }
                 })?;
                 for e in instances {
-                    self.conjunct(g, name, inner, body, &e)?;
+                    self.conjunct(g, name, at.below(inner), body, &e)?;
                 }
                 return Ok(());
             }
@@ -1879,9 +1984,22 @@ impl<'a> Live<'a> {
                 }
                 if let Some((b, e)) = Self::unfold(g, a, env)? {
                     let def = self.def_name(g, a, env).unwrap_or(inner);
-                    return self.conjunct(g, name, def, b, &e);
+                    let at = Site {
+                        inner: def,
+                        depth: depth + 1,
+                    };
+                    return self.conjunct(g, name, at, b, &e);
                 }
             }
+        }
+        if self.split == Split::SafetyOnly {
+            if let Ast::Temporal("[]", xs) = a
+                && let [p] = xs.as_slice()
+                && Self::level(g, p, env) == Level::State
+            {
+                self.always(inner, p, env);
+            }
+            return Ok(());
         }
         match level {
             Level::State => {
@@ -1916,6 +2034,13 @@ impl<'a> Live<'a> {
                 ));
             }
             Level::Temporal => match a {
+                Ast::Temporal("[]", xs) if xs.len() == 1 && Self::boxes_a_box(g, &xs[0], env)? => {
+                    return Err(format!(
+                        "PROPERTY {name} has []Q with Q a [] formula, which TLC checks through \
+                         its tableau as it expands each state, so a deadlock or error there \
+                         comes first; warpspec checks it neither as an invariant nor as liveness"
+                    ));
+                }
                 Ast::Temporal("[]", xs) if xs.len() == 1 => match &xs[0] {
                     Ast::BoxAction(act, v) => {
                         let k = self.step_atom(
@@ -1926,16 +2051,7 @@ impl<'a> Live<'a> {
                         );
                         self.actions.push((inner.to_string(), k));
                     }
-                    // TLC names the invariant by the definition P applies with no
-                    // arguments, as in `[](Inv)`, else by the innermost definition the box
-                    // came from (`SpecProcessor.processConfigProps`)
-                    p if Self::level(g, p, env) == Level::State => {
-                        let def = match p {
-                            Ast::Ident(_) => self.def_name(g, p, env).unwrap_or(inner),
-                            _ => inner,
-                        };
-                        self.invs.push((def.to_string(), p, env.clone()));
-                    }
+                    p if Self::level(g, p, env) == Level::State => self.always(inner, p, env),
                     _ => self.temporal_conjunct(g, name, a, env)?,
                 },
                 _ => self.temporal_conjunct(g, name, a, env)?,
@@ -1956,7 +2072,7 @@ impl<'a> Live<'a> {
                 let d = g.subst.get(n).map_or(n.as_str(), String::as_str);
                 (!g.vars.contains(n) && g.defs.contains_key(d)).then_some(n.as_str())
             }
-            Some(Bind::Lazy(b, _) | Bind::Op(_, _, b, _))
+            Some(Bind::Lazy(b, _, _) | Bind::Op(_, _, b, _))
                 if self.let_defs.contains(&(*b as *const Ast)) =>
             {
                 Some(n)
@@ -2183,7 +2299,12 @@ impl<'a> Live<'a> {
     /// Whether `a` is above constant level as SANY levels it, through the definitions and
     /// operator arguments it reaches: TLC evaluates only a constant-level formula as it builds
     /// the tableau, whatever its value would short-circuit
-    fn reads_state(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, seen: &mut Vec<usize>) -> bool {
+    pub(crate) fn reads_state(
+        g: &Gen<'a>,
+        a: &'a Ast,
+        env: &Env<'a>,
+        seen: &mut Vec<usize>,
+    ) -> bool {
         // SANY levels a LET as its body, so a definition the body never calls is never read,
         // and `(LET A == x = 0 IN TRUE) \/ <>P` folds to TRUE (`LetInNode.levelCheck`)
         if let Ast::Let(defs, body) = a {
@@ -2206,7 +2327,7 @@ impl<'a> Live<'a> {
             return true;
         }
         match lookup(env, n) {
-            Some(Bind::Lazy(b, e)) | Some(Bind::Op(_, _, b, e)) => {
+            Some(Bind::Lazy(b, e, _)) | Some(Bind::Op(_, _, b, e)) => {
                 let k = *b as *const Ast as usize;
                 if seen.contains(&k) {
                     return false;

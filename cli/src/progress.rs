@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::outcome::StoppedBfs;
+use crate::outcome::{BfsTotals, InitTotals};
 use crate::report::{Draft, Mode};
 
 /// The variable that asks the runner for progress lines
@@ -223,7 +223,7 @@ fn record_bfs(depth: u64, generated: u64, distinct: u64, queue: u64) {
 
 /// The counts of the last level a breadth-first search started, which an in-process GPU
 /// search that stops on a failure reports as where it stopped
-pub fn last_level() -> Option<StoppedBfs> {
+pub fn last_level() -> Option<BfsTotals> {
     match meter().latest {
         Some(Snapshot::Bfs {
             depth,
@@ -232,13 +232,15 @@ pub fn last_level() -> Option<StoppedBfs> {
             queue,
             init,
             init_generated,
-        }) => Some(StoppedBfs {
+        }) => Some(BfsTotals {
             depth,
             generated,
             distinct,
             queue,
-            init,
-            init_generated,
+            init: init.map(|distinct| InitTotals {
+                distinct,
+                generated: init_generated.unwrap_or(distinct),
+            }),
         }),
         _ => None,
     }

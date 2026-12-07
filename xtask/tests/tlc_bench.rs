@@ -161,7 +161,7 @@ fn tlc_run_execs_java_with_the_pinned_jars_and_flags() {
         format!("cwd={}", root.join("specs/demo").display())
     );
     let args = java_args(&text);
-    let metadir = args[16];
+    let metadir = args[15];
     assert!(
         metadir.starts_with("/var/tmp/xtask-test-states/Demo-w3-"),
         "metadir {metadir}"
@@ -185,15 +185,14 @@ fn tlc_run_execs_java_with_the_pinned_jars_and_flags() {
         "3".to_owned(),
         "-config".to_owned(),
         "Demo.cfg".to_owned(),
-        "-nowarning".to_owned(),
         "-cleanup".to_owned(),
         "-metadir".to_owned(),
     ];
     assert_eq!(
-        args[..16],
+        args[..15],
         expected.iter().map(String::as_str).collect::<Vec<_>>()[..]
     );
-    assert_eq!(args[17..], ["-deadlock", "-depth", "5", "Demo.tla"]);
+    assert_eq!(args[16..], ["-deadlock", "-depth", "5", "Demo.tla"]);
 
     // flags win over the environment, and an empty variable means the default
     let out = run(sb
@@ -208,7 +207,7 @@ fn tlc_run_execs_java_with_the_pinned_jars_and_flags() {
     assert_eq!(args[1], "-Xmx7g");
     assert_eq!(args[8], "auto");
     assert!(
-        args[14].starts_with("/var/tmp/tlc-states/Demo-wauto-"),
+        args[13].starts_with("/var/tmp/tlc-states/Demo-wauto-"),
         "{}",
         args[14]
     );
@@ -368,7 +367,7 @@ echo "warning on stderr" >&2
     let compose = read(&logs.join("demo_compose-w1.log"));
     let header = format!(
         "# java -XX:+UseParallelGC -Xmx6g -Dtlc2.tool.impl.Tool.cdot=true -cp {}:{}:{} tlc2.TLC \
-         -workers 1 -config {} -nowarning -cleanup -metadir /var/tmp/tlc-oracle/demo_compose Compose.tla\n",
+         -workers 1 -config {} -cleanup -metadir /var/tmp/tlc-oracle/demo_compose Compose.tla\n",
         tools.join("tla2tools.jar").display(),
         tools.join("CommunityModules-deps.jar").display(),
         tools.join("tlapm-lib").display(),

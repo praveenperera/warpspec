@@ -164,7 +164,7 @@ const EMPTY_LIVE_ITEMS: [&[&[u8]]; 3] = [
 
 /// The fault-stage flags every model declares since the generator told a CONSTRAINT's or an
 /// ACTION_CONSTRAINT's error from Next's (generator contract 7), and the standard-module flag
-/// it declares since it told a module's error from its evaluator's (generator contract 8),
+/// it declares since it told a module's error from its evaluator's (generator contract 9),
 /// which `source_hash` leaves out so that a model that raises none keeps the identity it had
 /// before them
 const FAULT_STAGE_LINES: [&[u8]; 4] = [
@@ -175,7 +175,7 @@ const FAULT_STAGE_LINES: [&[u8]; 4] = [
 ];
 
 /// The flag a `fault` code carries beside a standard module's evaluation error (generator
-/// contract 8), which `source_hash` leaves out: it says how a fault is reported, never which
+/// contract 9), which `source_hash` leaves out: it says how a fault is reported, never which
 /// states the search explores, and a search saves a checkpoint only at a level no fault
 /// stopped, so a model that differs from an older one only in it resumes that one's
 /// checkpoints
@@ -1382,7 +1382,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The standard-module flag, declared in every model since generator contract 8 and
+    /// The standard-module flag, declared in every model since generator contract 9 and
     /// raised beside an older code, leaves a model's identity as it was without it, while a
     /// `fault` that raises where it raised nothing before is a model of its own
     #[test]

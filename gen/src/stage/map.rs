@@ -2269,8 +2269,10 @@ impl<'a> Gen<'a> {
                 ));
             }
             Sym::Any => V::C(CV::Bool(true)),
+            // a lazy set TLC tests membership in without listing it, which its members decide
+            Sym::Unlisted(inner) => self.mem(cx, x, &V::C(inner.clone()))?,
             // TLC stops on a function tested against a set of numbers, strings or sets
-            Sym::Nat | Sym::Int | Sym::Str => self.shapeless(cx, x),
+            Sym::Nat | Sym::Int | Sym::Str | Sym::Interval(..) => self.shapeless(cx, x),
             Sym::Subset(_) => self.non_set(cx),
         })
     }
@@ -2782,6 +2784,63 @@ impl<'a> Gen<'a> {
             }
         }
         Ok(())
+    }
+
+    /// TLC's error sorting the set literal `xs` of runtime members, as it does before it
+    /// ranges over the set: two members of classes TLC cannot compare, such as an integer
+    /// and a string, stop it wherever they are both members. A member whose class the run
+    /// decides, a universe index of mixed classes, is tested against each class it may take
+    pub(super) fn elems_norm(&self, cx: &mut Cx, xs: &[V]) -> R<()> {
+        if xs.len() < 2 {
+            return Ok(());
+        }
+        let mut classes = Vec::with_capacity(xs.len());
+        for x in xs {
+            classes.push(self.class_conds(cx, x)?);
+        }
+        let mut clash = Vec::new();
+        for (i, a) in classes.iter().enumerate() {
+            for b in &classes[i + 1..] {
+                for (ca, ga) in a {
+                    for (cb, gb) in b {
+                        if super::stops(*ca, *cb) {
+                            clash.push(self.and(cx, ga.clone(), gb.clone())?);
+                        }
+                    }
+                }
+            }
+        }
+        let clash = self.any(cx, clash)?;
+        if !matches!(clash, V::C(CV::Bool(false))) {
+            let ok = self.not(cx, clash)?;
+            self.check(cx, bv(&ok)?, Kind::Error(crate::stage::Raise::Core));
+        }
+        Ok(())
+    }
+
+    /// Each kind a value `v` may hold, with the condition that it holds one of that kind;
+    /// none for a value whose kind is known only to the arena (`V::H`), which sorts it itself
+    fn class_conds(&self, cx: &mut Cx, v: &V) -> R<Vec<(Top, V)>> {
+        if let Some(c) = super::top(v) {
+            return Ok(vec![(c, V::C(CV::Bool(true)))]);
+        }
+        let V::E(u, _) = v else {
+            return Ok(vec![]);
+        };
+        let mut by: Vec<(Top, Vec<V>)> = Vec::new();
+        for m in &u.list {
+            let hit = self.eq(cx, v, &V::C(m.clone()))?;
+            let c = super::top_cv(m);
+            match by.iter_mut().find(|(k, _)| *k == c) {
+                Some((_, hits)) => hits.push(hit),
+                None => by.push((c, vec![hit])),
+            }
+        }
+        let mut out = Vec::with_capacity(by.len());
+        for (c, hits) in by {
+            out.push((c, self.any(cx, hits)?));
+        }
+        Ok(out)
     }
 
     /// Binds `name` to each member of a set of guarded runtime members, with its guard

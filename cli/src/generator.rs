@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use warpspec_interp::AfterAssigned;
 use warpspec_lir::gpu::Blocker;
 
 use crate::eligibility;
@@ -127,11 +128,14 @@ pub struct GenFlags {
     /// successor the CONSTRAINT prunes keeps the element TLC reads on it
     pub seq_cap_room: bool,
     pub skip_liveness: bool,
-    /// Walk Next's conjuncts as actions once every variable is assigned
-    /// (`--no-assigned-shortcut`), as TLC does under -nowarning
-    pub no_assigned_shortcut: bool,
     /// Which of the states Init emits the model keeps
     pub init: InitStates,
+    /// What Next does with its conjuncts once every variable is assigned: TLC's Boolean test,
+    /// or under `warpspec tlc -nowarning` its walk (`--no-assigned-shortcut`)
+    pub after_assigned: AfterAssigned,
+    /// TLC's `-maxSetSize` bound on constructed enumerated sets (`--max-set-size`); `None`
+    /// uses TLC's default 1,000,000
+    pub max_set_size: Option<u64>,
     /// TLC's `-postCondition Mod!Op`s: the root module extends each Mod, and each Op is
     /// evaluated once the check is done, before the cfg's checks
     pub postconditions: Vec<crate::postcondition::Operator>,
@@ -697,7 +701,7 @@ pub fn generate(
         generator, spec, cfg, out, gpu, lowering, flags, effects, bundled, cancel, &mut said,
     )
     .map_err(|verdict| Failed {
-        verdict: Box::new(verdict),
+        verdict,
         prints: said.prints,
         effects: said.effects,
         withheld: said.withheld,
@@ -756,7 +760,7 @@ fn run(
     bundled: &Path,
     cancel: Option<&crate::proc::Cancel>,
     said: &mut Said,
-) -> Result<Generated, Verdict> {
+) -> Result<Generated, Box<Verdict>> {
     let bin = generator.path();
     generator.verify()?;
     let dir = spec_dir(spec);
@@ -798,8 +802,13 @@ fn run(
         }
     }
     flags.jvm_properties.pass(&mut cmd);
-    if flags.no_assigned_shortcut {
+    if flags.after_assigned == AfterAssigned::Walk {
         cmd.arg("--no-assigned-shortcut");
+    }
+    if let Some(n) = flags.max_set_size
+        && n != warpspec_interp::DEFAULT_MAX_SET_SIZE
+    {
+        cmd.arg("--max-set-size").arg(n.to_string());
     }
     run_settings(&mut cmd, flags);
     let record = match effects {
@@ -868,10 +877,10 @@ fn run(
     generator.observe_process(meta.generator_id.clone())?;
     if !output.status.success() {
         let v = generator_failure(&meta, &output.stderr, output.status.code());
-        return Err(match flags.ints {
+        return Err(Box::new(match flags.ints {
             Ints::Tlc => init_overflow(v),
             Ints::Default | Ints::Bits(_) => v,
-        });
+        }));
     }
 
     let summary = meta.summary.map(|s| s.to_string());
@@ -1226,15 +1235,19 @@ pub fn input_key(
     part(spec.as_os_str().as_encoded_bytes());
     part(cfg.as_os_str().as_encoded_bytes());
     part(&read(cfg)?);
+    let max_set_size = flags
+        .max_set_size
+        .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE);
     part(
         format!(
-            "{:?} {:?} {} {} {:?} {} {:?} {:?} {:?} {:?} {:?} {} {} {:?}",
+            "{:?} {:?} {} {} {:?} {:?} {} {:?} {:?} {:?} {:?} {:?} {} {} {:?}",
             flags.ints,
             flags.seq_words,
             flags.seq_cap_room,
             flags.skip_liveness,
             flags.init,
-            flags.no_assigned_shortcut,
+            flags.after_assigned,
+            max_set_size,
             flags.postconditions,
             flags.parsed_modules,
             flags.seed,

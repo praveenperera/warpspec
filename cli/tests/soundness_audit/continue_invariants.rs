@@ -295,7 +295,7 @@ Last == x # 1
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_GEN", generator())
                 .env("WARPSPEC_NO_GPU", "1")
-                .env("WARPSPEC_CPU_BACKEND", b)
+                .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
                 .current_dir(repo())
                 .output()
                 .expect("run warpspec tlc");
@@ -454,7 +454,7 @@ Inv == {inv}
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_GEN", generator())
                 .env("WARPSPEC_NO_GPU", "1")
-                .env("WARPSPEC_CPU_BACKEND", b)
+                .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
                 .current_dir(repo())
                 .output()
                 .expect("run warpspec tlc");

@@ -177,6 +177,21 @@ Building the drivers once as the `tla_gpu_host` library, with incremental releas
 
 The very first check, which compiles every dependency into an empty cache, took about the same time (6.4 s before and 8.0 s after, from one run each).
 
+### Cold checks on tier 0
+
+A cold `warpspec check --cpu --no-cache` first runs the spec on the tier-0 interpreter in `warpspec`'s own process, and hands it to the compiled pipeline only past 25,000 distinct states or 25 ms by default (`WARPSPEC_TIER0_MAX_STATES`, `WARPSPEC_TIER0_MAX_MS`), or when it holds a construct the interpreter does not evaluate. The table was measured with the earlier limits of 50,000 distinct states and 100 ms. It gives medians of five cold runs on an Apple M-series Mac, each into an empty cache, with peak RSS taken over the whole process tree, before tier 0 and with it. Distinct counts match in every row.
+
+| Spec | Before (JIT) | With tier 0 | Tier 0 |
+| --- | --- | --- | --- |
+| `HourClock` | 16.6 ms / 12.0 MB | 4.5 ms / 11.1 MB | checked |
+| `DieHard` (violation) | 19.3 ms / 13.5 MB | 4.8 ms / 11.5 MB | checked |
+| `TwoPhase` | 20.6 ms / 16.3 MB | 7.3 ms / 12.2 MB | checked |
+| `DiningPhilosophers` | 51.4 ms / 25.2 MB | 53.7 ms / 27.4 MB | declined: liveness |
+| `Prisoners` | 41.4 ms / 21.2 MB | 43.6 ms / 23.1 MB | declined: liveness |
+| `SimplifiedFastPaxos/Paxos` | 1.36 s / 264 MB | 1.46 s / 264 MB | promoted after 100 ms |
+
+The interpreter generates about 0.3 to 1.1 million states a second, and a cold compiled check spends 50 to 270 ms generating and compiling before its search starts, so below the limits the interpreter finishes first, and past them a promoted check costs about the limit more than the compiled check alone. The interpreter reads the clock between evaluation steps, so one long step, such as building a large set, can run past the limit before the check is promoted. `warpspec --version` peaks at 6.9 MB, so a check on tier 0 adds about 4 MB to the process.
+
 ## Reproducing
 
 Benchmark models on the CPU, and their regeneration:

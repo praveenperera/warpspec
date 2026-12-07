@@ -1,0 +1,1845 @@
+//! Evaluating resolved expressions to values, as TLC evaluates them: left to right, with
+//! `/\`, `\/`, `=>`, IF and CASE short-circuiting, and TLC's errors
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Instant;
+
+use crate::check::MemoryLimit;
+use crate::error::{Fault, R};
+use crate::ir::{Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot};
+use crate::load::Program;
+use crate::memory::Gate;
+use crate::value::{self, Dom, Items, Lazy, Listed, Origin, Value};
+
+/// The frames of local names, innermost first
+pub(crate) type Env<'p> = Option<Rc<Frame<'p>>>;
+
+pub(crate) struct Frame<'p> {
+    pub slots: Vec<Binding<'p>>,
+    pub next: Env<'p>,
+}
+
+/// What a local name is bound to
+pub(crate) enum Binding<'p> {
+    Val(Value),
+    /// An argument not yet evaluated, as an action's operator gets one: it may read primed
+    /// variables that only later conjuncts assign
+    Thunk(&'p Expr, Env<'p>),
+    /// An argument an expression passes to an operator, evaluated where the body first uses
+    /// it, as TLC passes a `LazyValue`, so one the body never reads never runs; its value is
+    /// kept for the states it was computed in
+    Arg(&'p Expr, Env<'p>, Memo),
+    /// An operator argument
+    Op(Closure<'p>),
+    /// A LET definition of the group whose frame holds it, with how the frame was entered,
+    /// and the value it keeps for the states it was computed in
+    Let(&'p LetDef, LetFrom, Memo),
+}
+
+/// A set enumeration a membership test reads as TLC holds it
+enum Written<'p, 'e> {
+    /// The value a global definition keeps, which TLC sorted when it pre-evaluated it
+    Kept(Value),
+    /// The value a LET definition keeps, which TLC keeps as it enumerated it
+    Scanned(Value),
+    /// The members to evaluate, where, and what keeps the set once it is built
+    Members(&'p [Expr], Env<'p>, Ctx<'e>, Option<Keep<'e>>),
+}
+
+/// What keeps a set enumeration's value once it is built
+enum Keep<'e> {
+    /// A global definition's kept value, which TLC sorts as it pre-evaluates it
+    Global(&'e RefCell<Option<Value>>),
+    /// A LET definition's kept value, which TLC keeps unsorted
+    Let(&'e Memo),
+}
+
+/// The value a lazy argument or LET definition keeps, as TLC's `LazyValue` caches one: with
+/// the states and control it was computed under, and reused only under the same control where
+/// each variable those states assigned holds the same value. So a value computed for one
+/// partial successor, or outside an ENABLED, is never read for another successor or inside
+/// an ENABLED's witness
+#[derive(Default)]
+pub(crate) struct Memo(RefCell<Option<Kept>>);
+
+struct Kept {
+    value: Value,
+    enabled: bool,
+    /// The variables of the current state, then of the next, `None` where unassigned, as TLC
+    /// copies both states into a `LazyValue`'s cache; one allocation, as a value is kept at
+    /// every first use of an argument
+    seen: Vec<Option<Value>>,
+    /// Where the next state's variables start in `seen`
+    split: usize,
+}
+
+/// Appends the variables `st` assigns, `None` where it assigns none
+fn snapshot(st: St<'_>, out: &mut Vec<Option<Value>>) {
+    match st {
+        St::None => {}
+        St::Full(s) => out.extend(s.iter().cloned().map(Some)),
+        St::Partial(s) => out.extend_from_slice(s),
+    }
+}
+
+/// Whether `st` assigns each variable `kept` assigns the same value, as TLC's
+/// `TLCState.isSubset`: a pair TLC cannot compare is not the same
+fn within(kept: &[Option<Value>], st: St<'_>, budget: value::Budget<'_>) -> bool {
+    for (i, k) in kept.iter().enumerate() {
+        let Some(k) = k else { continue };
+        let now = match st {
+            St::None => None,
+            St::Full(s) => s.get(i),
+            St::Partial(s) => s.get(i).and_then(Option::as_ref),
+        };
+        if !now.is_some_and(|now| value::same(now, k, budget)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// How many variables `st` holds a slot for
+fn width(st: St<'_>) -> usize {
+    match st {
+        St::None => 0,
+        St::Full(s) => s.len(),
+        St::Partial(s) => s.len(),
+    }
+}
+
+impl Memo {
+    /// The value kept for evaluating in `cx`, if one may be reused there. TLC evaluates a
+    /// primed expression with no next state, where it never caches
+    fn get(&self, cx: &Ctx, budget: value::Budget<'_>) -> Option<Value> {
+        if cx.primed {
+            return None;
+        }
+        let kept = self.0.borrow();
+        let k = kept.as_ref()?;
+        let (cur, next) = k.seen.split_at(k.split);
+        (k.enabled == cx.enabled && within(cur, cx.cur, budget) && within(next, cx.next, budget))
+            .then(|| k.value.clone())
+    }
+
+    /// Keeps `v`, computed in `cx`, in place of any value kept before
+    fn put(&self, cx: &Ctx, v: &Value) {
+        if cx.primed {
+            return;
+        }
+        let mut seen = Vec::with_capacity(width(cx.cur) + width(cx.next));
+        snapshot(cx.cur, &mut seen);
+        let split = seen.len();
+        snapshot(cx.next, &mut seen);
+        *self.0.borrow_mut() = Some(Kept {
+            value: v.clone(),
+            enabled: cx.enabled,
+            seen,
+            split,
+        });
+    }
+}
+
+/// How a LET's frame was entered, which decides whether TLC keeps the values of its
+/// zero-argument definitions
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LetFrom {
+    /// Evaluated as an expression: TLC keeps each definition's value once computed in the
+    /// frame, so an effect in it (`TLCSet`, `Print`, `TLCGet`) runs once however often it is
+    /// read
+    Expression,
+    /// Walked as part of Init or an action: TLC evaluates a definition again at each use
+    Action,
+}
+
+/// When an operator's argument is evaluated
+#[derive(Clone, Copy)]
+pub(crate) enum Defer {
+    /// At each use, as an action's argument may read primed variables later conjuncts assign
+    EachUse,
+    /// At its first use, kept after
+    FirstUse,
+}
+
+/// An operator value
+#[derive(Clone)]
+pub(crate) enum Closure<'p> {
+    Global(OpId),
+    Lambda(&'p Lambda, Env<'p>),
+    /// A LET definition, with the LET's frame
+    Let(&'p LetDef, Rc<Frame<'p>>),
+}
+
+/// A state, or the next state being built
+#[derive(Clone, Copy)]
+pub(crate) enum St<'a> {
+    None,
+    Full(&'a [Value]),
+    Partial(&'a [Option<Value>]),
+}
+
+/// The states an expression reads: unprimed variables from `cur`, primed ones from `next`
+#[derive(Clone, Copy)]
+pub(crate) struct Ctx<'a> {
+    pub cur: St<'a>,
+    pub next: St<'a>,
+    /// Inside `e'`, where `cur` is the next state
+    pub primed: bool,
+    /// Inside an ENABLED's witness, where TLC evaluates under its `Enabled` control
+    pub enabled: bool,
+}
+
+impl<'a> Ctx<'a> {
+    pub const CONSTANT: Ctx<'static> = Ctx {
+        cur: St::None,
+        next: St::None,
+        primed: false,
+        enabled: false,
+    };
+
+    pub fn state(s: &'a [Value]) -> Self {
+        Ctx {
+            cur: St::Full(s),
+            next: St::None,
+            primed: false,
+            enabled: false,
+        }
+    }
+
+    pub fn step(s: &'a [Value], t: &'a [Value]) -> Self {
+        Ctx {
+            cur: St::Full(s),
+            next: St::Full(t),
+            primed: false,
+            enabled: false,
+        }
+    }
+
+    /// The context of `e'` evaluated in this one: the next state read as the current one
+    pub fn primed(&self) -> Ctx<'a> {
+        Ctx {
+            cur: self.next,
+            next: St::None,
+            primed: true,
+            enabled: self.enabled,
+        }
+    }
+}
+
+/// How deep evaluation may recurse before the interpreter gives up
+const MAX_DEPTH: u32 = 20_000;
+
+/// The stack the interpreter's thread runs on: evaluation recurses with the spec's own
+/// recursion, as TLC's does
+pub(crate) const STACK: usize = 256 << 20;
+
+/// The least stack the interpreter's thread runs on under an address-space limit
+const MIN_STACK: usize = 16 << 20;
+
+/// The stack the interpreter's thread runs on under an address-space limit of
+/// `address_space` (`RLIMIT_AS`), which holds a thread's whole stack from the start: an
+/// eighth of the limit, between [`MIN_STACK`] and [`STACK`], so a tight limit leaves room for
+/// the values a search builds; evaluation that recurses past it gives up as unsupported
+pub(crate) fn stack_for(address_space: Option<u64>) -> usize {
+    match address_space {
+        Some(max) => usize::try_from(max / 8).map_or(STACK, |s| s.clamp(MIN_STACK, STACK)),
+        None => STACK,
+    }
+}
+
+/// The stack evaluation may use of a thread's `stack` before the interpreter gives up rather
+/// than overflow: a frame count alone cannot bound it, as an unoptimized build's frames are
+/// many times larger
+fn stack_budget(stack: usize) -> usize {
+    stack / 4 * 3
+}
+
+/// Where the stack is now, as an address
+fn stack_here() -> usize {
+    let probe = 0u8;
+    std::ptr::addr_of!(probe) as usize
+}
+
+/// Evaluates a program's expressions
+pub(crate) struct Machine<'p> {
+    pub prog: &'p Program,
+    /// What Print and PrintT printed, in order, as [`crate::Report::prints`] holds it
+    pub prints: RefCell<Vec<Vec<String>>>,
+    /// TLC's registers, which TLCSet writes and TLCGet reads
+    pub regs: RefCell<HashMap<i64, Value>>,
+    /// The depth of the state being expanded, which `TLCGet("level")` reads
+    pub level: Cell<u64>,
+    depth: Cell<u32>,
+    /// When evaluation gives up for the caller's time limit, checked every few thousand
+    /// steps, so no one enumeration or closure outlasts the limit by much
+    deadline: Option<Instant>,
+    ticks: Cell<u32>,
+    /// Whether evaluation gave up at the deadline
+    expired: Cell<bool>,
+    /// Where the stack was when the machine was made, which evaluation's use is measured from
+    stack_base: usize,
+    /// The stack evaluation may use from `stack_base`
+    stack_budget: usize,
+    /// What the check may hold in memory, which the search's tables and the large values
+    /// evaluation builds are admitted against
+    pub(crate) memory: Gate,
+    /// Whether a builtin with an effect or a varying value may run where it is evaluated
+    pub effects: Cell<Effects>,
+    /// The unbuilt unions with a member on both sides that constant definitions computed,
+    /// by definition: TLC shares one such value and builds it in place on the first
+    /// operation that needs it built, such as `Cardinality`, after which it walks no repeat
+    shared_cups: RefCell<Vec<(Rc<Lazy>, String)>>,
+    /// The step of TLC's startup being computed ([`crate::load::Startup`]), where a
+    /// definition may make a new string, or `None` outside startup
+    pub(crate) startup_at: Cell<Option<u32>>,
+}
+
+/// Whether a builtin with an effect or a varying value (`Print`, `PrintT`, `TLCSet`,
+/// `TLCGet`, `RandomElement`, `JavaTime`) may run
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effects {
+    /// It runs, as TLC runs it there
+    Run,
+    /// A trace label's arguments, which TLC never evaluates, so the label goes without them
+    Label,
+    /// Evaluation TLC defers that the interpreter does in full, so the effect would run at
+    /// another time or for values TLC never evaluates
+    Deferred(Deferral),
+}
+
+/// What TLC evaluates later than the interpreter does
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deferral {
+    /// The entries of a function built in full, which TLC builds lazily and evaluates only at
+    /// the entries it applies, or once it must list them
+    FunctionEntries,
+    /// The predicate of a filter TLC keeps lazy (`{x \in S : P}` over a set it does not
+    /// list), which TLC tests only on the members a later walk or membership test reaches,
+    /// in that walk's order
+    FilterPredicate,
+}
+
+impl Deferral {
+    /// Where the effect stands, for the refusal
+    pub fn site(self) -> &'static str {
+        match self {
+            Deferral::FunctionEntries => {
+                "the entries of a function built in full, which TLC evaluates only at the entries it applies"
+            }
+            Deferral::FilterPredicate => {
+                "the predicate of a filter TLC keeps lazy, which TLC tests only on the members a later use reaches"
+            }
+        }
+    }
+}
+
+/// How many evaluation steps pass between looks at the clock
+pub(crate) const TICKS_PER_CLOCK: u32 = 4096;
+
+/// How many evaluation steps pass between readings of the memory the process holds, which
+/// bound what many small values built between two readings can hold
+pub(crate) const TICKS_PER_MEMORY: u32 = TICKS_PER_CLOCK * 16;
+
+/// Looks a slot up: its binding and the frame holding it
+pub(crate) fn lookup<'e, 'p>(env: &'e Env<'p>, s: Slot) -> (&'e Binding<'p>, &'e Rc<Frame<'p>>) {
+    let mut f = env.as_ref().expect("a compiled slot is in scope");
+    for _ in 0..s.depth {
+        f = f.next.as_ref().expect("a compiled slot is in scope");
+    }
+    (&f.slots[s.idx as usize], f)
+}
+
+pub(crate) fn push<'p>(env: &Env<'p>, slots: Vec<Binding<'p>>) -> Env<'p> {
+    Some(Rc::new(Frame {
+        slots,
+        next: env.clone(),
+    }))
+}
+
+impl<'p> Machine<'p> {
+    /// The machine on a thread whose stack is `stack` bytes deep, giving up once `deadline`
+    /// passes and short of the memory `memory` lets the check hold
+    pub fn with_limits(
+        prog: &'p Program,
+        deadline: Option<Instant>,
+        memory: MemoryLimit,
+        stack: usize,
+    ) -> Self {
+        Machine {
+            prog,
+            prints: RefCell::new(Vec::new()),
+            regs: RefCell::new(HashMap::new()),
+            level: Cell::new(0),
+            depth: Cell::new(0),
+            deadline,
+            ticks: Cell::new(0),
+            expired: Cell::new(false),
+            stack_base: stack_here(),
+            stack_budget: stack_budget(stack),
+            memory: Gate::new(memory),
+            effects: Cell::new(Effects::Run),
+            shared_cups: RefCell::default(),
+            startup_at: Cell::new(None),
+        }
+    }
+
+    /// Time, set-size and memory limits for this machine
+    pub(crate) fn budget(&self) -> value::Budget<'_> {
+        value::Budget::new(
+            self.deadline,
+            &self.ticks,
+            &self.expired,
+            self.prog.max_set_size,
+            &self.memory,
+        )
+    }
+
+    /// Whether evaluation gave up at the deadline, rather than for what the spec needs
+    pub fn expired(&self) -> bool {
+        self.expired.get()
+    }
+
+    /// Whether the deadline has passed, noting that evaluation gives up
+    pub fn past_deadline(&self) -> bool {
+        if self.deadline.is_some_and(|d| Instant::now() > d) {
+            self.expired.set(true);
+        }
+        self.expired.get()
+    }
+
+    pub(crate) fn enter(&self) -> R<DepthGuard<'_>> {
+        let t = self.ticks.get().wrapping_add(1);
+        self.ticks.set(t);
+        if t.is_multiple_of(TICKS_PER_CLOCK) {
+            if self.past_deadline() {
+                return Err(Fault::unsupported("evaluation passed the time limit"));
+            }
+            if t.is_multiple_of(TICKS_PER_MEMORY) {
+                self.memory.admit(0, || "a state being evaluated".into())?;
+            }
+        }
+        let d = self.depth.get() + 1;
+        if d > MAX_DEPTH || self.stack_base.abs_diff(stack_here()) > self.stack_budget {
+            return Err(Fault::unsupported(
+                "evaluation recursed deeper than the interpreter allows",
+            ));
+        }
+        self.depth.set(d);
+        Ok(DepthGuard(&self.depth))
+    }
+
+    pub fn var(&self, st: St<'_>, i: u32, primed: bool) -> R<Value> {
+        let name = || {
+            let n = &self.prog.vars[i as usize];
+            if primed { format!("{n}'") } else { n.clone() }
+        };
+        match st {
+            St::Full(s) => Ok(s[i as usize].clone()),
+            St::Partial(s) => s[i as usize].clone().ok_or_else(|| {
+                Fault::eval(format!(
+                    "In evaluation, the identifier {} is either undefined or not an operator",
+                    name()
+                ))
+            }),
+            St::None => Err(Fault::eval(format!(
+                "In evaluation, the identifier {} is either undefined or not an operator",
+                name()
+            ))),
+        }
+    }
+
+    pub fn bool(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<bool> {
+        self.eval(e, env, cx)?.as_bool()
+    }
+
+    /// The value of `e`
+    pub fn eval(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let _g = self.enter()?;
+        match e {
+            Expr::Lit(v) => Ok(v.clone()),
+            Expr::Unsupported(m) => Err(Fault::unsupported(m.to_string())),
+            Expr::Local(s) => self.local(*s, env, cx),
+            Expr::Var(i) => self.var(cx.cur, *i, cx.primed),
+            Expr::Primed(i) => self.var(cx.next, *i, true),
+            Expr::Prime(x) => {
+                if cx.primed {
+                    return Err(Fault::unsupported("a primed expression inside a prime"));
+                }
+                let pcx = cx.primed();
+                self.eval(x, env, &pcx)
+            }
+            Expr::Call(id, args) => self.call_global(*id, args, env, cx),
+            Expr::CallLocal(s, args) => {
+                let (b, frame) = lookup(env, *s);
+                match b {
+                    Binding::Op(c) => {
+                        let c = c.clone();
+                        self.call_closure(&c, args, env, cx)
+                    }
+                    Binding::Let(d, ..) => {
+                        let c = Closure::Let(d, frame.clone());
+                        self.call_closure(&c, args, env, cx)
+                    }
+                    Binding::Val(v) if args.is_empty() => Ok(v.clone()),
+                    _ => Err(Fault::unsupported("applying a value as an operator")),
+                }
+            }
+            Expr::Lambda(_) | Expr::OpRef(_) => {
+                Err(Fault::unsupported("an operator used as a value"))
+            }
+            Expr::Builtin(bi, args) => self.builtin(*bi, args, env, cx),
+            Expr::And(xs) => {
+                for x in xs {
+                    if !self.bool(x, env, cx)? {
+                        return Ok(Value::FALSE);
+                    }
+                }
+                Ok(Value::TRUE)
+            }
+            Expr::Or(xs) => {
+                for x in xs {
+                    if self.bool(x, env, cx)? {
+                        return Ok(Value::TRUE);
+                    }
+                }
+                Ok(Value::FALSE)
+            }
+            Expr::Not(x) => Ok(Value::Bool(!self.bool(x, env, cx)?)),
+            Expr::Implies(a, b) => Ok(Value::Bool(
+                !self.bool(a, env, cx)? || self.bool(b, env, cx)?,
+            )),
+            Expr::Equiv(a, b) => {
+                // TLC evaluates both sides before it checks either is a Boolean
+                let (x, y) = (self.eval(a, env, cx)?, self.eval(b, env, cx)?);
+                match (x, y) {
+                    (Value::Bool(x), Value::Bool(y)) => Ok(Value::Bool(x == y)),
+                    _ => Err(Fault::eval(
+                        "Attempted to evaluate an expression of form P <=> Q when P or Q was not a boolean.",
+                    )),
+                }
+            }
+            Expr::Eq(a, b) => {
+                let x = self.eval(a, env, cx)?;
+                let y = self.eval(b, env, cx)?;
+                Ok(Value::Bool(value::eq(&x, &y, self.budget())?))
+            }
+            Expr::Neq(a, b) => {
+                let x = self.eval(a, env, cx)?;
+                let y = self.eval(b, env, cx)?;
+                Ok(Value::Bool(!value::eq(&x, &y, self.budget())?))
+            }
+            Expr::In(a, b) => {
+                let x = self.eval(a, env, cx)?;
+                self.member_of(&x, b, env, cx).map(Value::Bool)
+            }
+            Expr::NotIn(a, b) => {
+                let x = self.eval(a, env, cx)?;
+                self.member_of(&x, b, env, cx).map(|m| Value::Bool(!m))
+            }
+            Expr::If(c, a, b) => {
+                if self.bool(c, env, cx)? {
+                    self.eval(a, env, cx)
+                } else {
+                    self.eval(b, env, cx)
+                }
+            }
+            Expr::Case(arms, other) => {
+                for (p, x) in arms {
+                    if self.bool(p, env, cx)? {
+                        return self.eval(x, env, cx);
+                    }
+                }
+                match other {
+                    Some(o) => self.eval(o, env, cx),
+                    None => Err(Fault::eval(
+                        "Attempted to evaluate a CASE with no conditions true",
+                    )),
+                }
+            }
+            Expr::Let(g, body) => {
+                let env = let_frame(g, env, LetFrom::Expression);
+                self.eval(body, &env, cx)
+            }
+            Expr::Quant(forall, binds, body) => {
+                let sets = self.bind_sets(binds, env, cx)?;
+                // \A is true unless a member fails it, \E false unless one satisfies it
+                let mut result = *forall;
+                self.each_binding(binds, &sets, env, &mut |env| {
+                    if self.bool(body, env, cx)? != *forall {
+                        result = !*forall;
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })?;
+                Ok(Value::Bool(result))
+            }
+            Expr::Choose(b, body) => {
+                let set = self.eval(&b.set, env, cx)?;
+                let budget = self.budget();
+                let members = Members::normalized(&set, budget)?;
+                for i in 0..members.len() {
+                    budget.tick()?;
+                    let x = members.get(i);
+                    let env2 = push(env, bind_slots(b, &x)?);
+                    if self.bool(body, &env2, cx)? {
+                        return Ok(x);
+                    }
+                }
+                Err(Fault::eval(format!(
+                    "Attempted to compute the value of an expression of form CHOOSE x \\in S: P, but no element of S satisfied P (S = {set})"
+                )))
+            }
+            Expr::SetEnum(xs) => {
+                let budget = self.budget();
+                let mut vs = Vec::with_capacity(xs.len());
+                for x in xs {
+                    budget.tick()?;
+                    vs.push(self.eval(x, env, cx)?);
+                }
+                // TLC's SetEnumerate allocates `new ValueVec(alen)` and never grows it
+                Value::enumeration(vs, budget)
+            }
+            Expr::SetFilter(b, body) => {
+                let set = self.eval(&b.set, env, cx)?;
+                let budget = self.budget();
+                // TLC lists the members of a set enumeration or interval that pass into a
+                // ValueVec, which -maxSetSize bounds, and keeps a filter of any other set as
+                // a lazy SetPredValue
+                let reducible = value::is_reducible(&set);
+                // the interpreter lists a filter TLC keeps lazy, and a base it cannot list
+                // (SUBSET of a set whose members do not compare) TLC may never list: TLC
+                // tests a member against the base and P alone, a rule the interpreter lacks
+                let members = match Members::of(&set, budget) {
+                    Err(Fault::MaybeEval(why)) if !reducible => {
+                        return Err(Fault::unsupported(format!(
+                            "a filter TLC keeps lazy over a set it lists only where it must: {why}"
+                        )));
+                    }
+                    r => r?,
+                };
+                let mut out = Vec::new();
+                // an outer label or build keeps its own, stricter mode
+                let was = self.effects.get();
+                if !reducible && was == Effects::Run {
+                    self.effects
+                        .set(Effects::Deferred(Deferral::FilterPredicate));
+                }
+                let walked = self.filter_members((b, body), &members, reducible, env, cx, &mut out);
+                self.effects.set(was);
+                walked?;
+                if reducible {
+                    return members.subset(out, budget);
+                }
+                members.unreduced(out, Origin::Filter(set, Listed::default()), budget)
+            }
+            Expr::SetMap(body, binds) => {
+                let sets = self.bind_sets(binds, env, cx)?;
+                let budget = self.budget();
+                let mut out = Vec::new();
+                self.each_binding(binds, &sets, env, &mut |env| {
+                    budget.tick()?;
+                    budget.push(&mut out, self.eval(body, env, cx)?)?;
+                    // TLC's SetOfAll pushes every image into `new ValueVec()` before dedup
+                    budget.check_set_size(out.len() as u64)?;
+                    Ok(true)
+                })?;
+                Value::enumeration(out, budget)
+            }
+            Expr::FuncCons(binds, body) => {
+                let sets = self.bind_sets(binds, env, cx)?;
+                let mut kv = Vec::new();
+                let single = binds.len() == 1;
+                let mut keys: Vec<Value> = Vec::new();
+                self.each_binding_keys(binds, &sets, env, &mut keys, &mut |env, keys| {
+                    let k = if single {
+                        keys[0].clone()
+                    } else {
+                        // one key a bound name
+                        Value::tuple(Items::small(keys.to_vec()))
+                    };
+                    // an outer label or build keeps its own, stricter mode
+                    let was = self.effects.get();
+                    if was == Effects::Run {
+                        self.effects
+                            .set(Effects::Deferred(Deferral::FunctionEntries));
+                    }
+                    let v = self.eval(body, env, cx);
+                    self.effects.set(was);
+                    let entry = (k, lazily(v, "[x \\in S |-> e]'s e")?);
+                    self.budget().push(&mut kv, entry)?;
+                    Ok(true)
+                })?;
+                // TLC keeps the domain it built the function on: one interval as written, and
+                // the keys listed for any other set or for several bounds, and holds it unbuilt
+                // where a bound is neither a set enumeration nor an interval
+                let dom = match &sets[..] {
+                    _ if !sets.iter().all(value::is_reducible) => Dom::Unbuilt,
+                    [set] => Dom::of(set),
+                    _ => Dom::Listed,
+                };
+                Value::fun(kv, dom, self.budget())
+            }
+            Expr::FuncSet(d, r) => {
+                let d = self.eval(d, env, cx)?;
+                let r = self.eval(r, env, cx)?;
+                // TLC checks that domain and range are sets only when an operation inspects them
+                Ok(Value::Lazy(Rc::new(Lazy::FunSet(d, r))))
+            }
+            Expr::Record(fs) => {
+                let fs = fs
+                    .iter()
+                    .map(|(a, x)| Ok((a.clone(), self.eval(x, env, cx)?)))
+                    .collect::<R<Vec<_>>>()?;
+                Value::rec(fs, self.budget())
+            }
+            Expr::RecordSet(fs) => {
+                // keep written field order and defer set checks, as TLC's SetOfRcdsValue does
+                let fs = fs
+                    .iter()
+                    .map(|(a, x)| Ok((a.clone(), self.eval(x, env, cx)?)))
+                    .collect::<R<Vec<_>>>()?;
+                Ok(Value::Lazy(Rc::new(Lazy::RecSet(fs))))
+            }
+            Expr::Except(f, ups) => {
+                let mut v = self.eval(f, env, cx)?;
+                for (path, x) in ups {
+                    let keys = path
+                        .iter()
+                        .map(|el| match el {
+                            PathEl::Field(a) => Ok(Value::Str(a.clone())),
+                            PathEl::Idx(ix) => {
+                                let vs = ix
+                                    .iter()
+                                    .map(|i| self.eval(i, env, cx))
+                                    .collect::<R<Vec<_>>>()?;
+                                if vs.len() == 1 {
+                                    Ok(vs.into_iter().next().expect("one index"))
+                                } else {
+                                    Value::seq(vs, self.budget())
+                                }
+                            }
+                        })
+                        .collect::<R<Vec<_>>>()?;
+                    v = self.except(&v, &keys, x, env, cx)?;
+                }
+                Ok(v)
+            }
+            Expr::App(f, args) => {
+                if let Some(v) = self.apply_cons(f, args, env, cx)? {
+                    return Ok(v);
+                }
+                let fv = self.eval(f, env, cx)?;
+                // TLC checks it applies a function before it evaluates the argument
+                if !matches!(fv, Value::Fun(..) | Value::Seq(..) | Value::Rec(_)) {
+                    return Err(Fault::eval(format!(
+                        "A non-function ({} {fv}) was applied as a function.",
+                        fv.describe()
+                    )));
+                }
+                let k = if args.len() == 1 {
+                    self.eval(&args[0], env, cx)?
+                } else {
+                    Value::seq(
+                        args.iter()
+                            .map(|a| self.eval(a, env, cx))
+                            .collect::<R<Vec<_>>>()?,
+                        self.budget(),
+                    )?
+                };
+                apply(&fv, &k, self.budget())
+            }
+            Expr::Field(r, a) => {
+                let rv = self.eval(r, env, cx)?;
+                match &rv {
+                    Value::Rec(_) | Value::Fun(..) | Value::Seq(..) => {
+                        match rv.apply(&Value::Str(a.clone()), self.budget())? {
+                            Some(v) => Ok(v),
+                            None => Err(Fault::eval(format!(
+                                "Attempted to access nonexistent field '{}' of record\n{rv}",
+                                a.as_str()
+                            ))),
+                        }
+                    }
+                    _ => Err(Fault::eval(format!(
+                        "Attempted to access field '{}' of {} {rv}, which is not a record",
+                        a.as_str(),
+                        rv.describe()
+                    ))),
+                }
+            }
+            Expr::Tuple(xs) => Value::seq(
+                xs.iter()
+                    .map(|x| self.eval(x, env, cx))
+                    .collect::<R<Vec<_>>>()?,
+                self.budget(),
+            ),
+            Expr::Product(xs) => {
+                // TLC checks that each factor is a set only when an operation inspects it
+                let ss = xs
+                    .iter()
+                    .map(|x| self.eval(x, env, cx))
+                    .collect::<R<Vec<_>>>()?;
+                Ok(Value::Lazy(Rc::new(Lazy::Product(ss))))
+            }
+            Expr::Unchanged(x) => {
+                if cx.primed {
+                    return Err(Fault::unsupported("UNCHANGED inside a prime"));
+                }
+                let now = self.eval(x, env, cx)?;
+                let pcx = cx.primed();
+                let then = self.eval(x, env, &pcx)?;
+                Ok(Value::Bool(value::eq(&now, &then, self.budget())?))
+            }
+            Expr::SquareAct(a, v) => {
+                if self.bool(a, env, cx)? {
+                    return Ok(Value::TRUE);
+                }
+                self.unchanged_value(v, env, cx).map(Value::Bool)
+            }
+            Expr::AngleAct(a, v) => {
+                if !self.bool(a, env, cx)? {
+                    return Ok(Value::FALSE);
+                }
+                self.unchanged_value(v, env, cx).map(|b| Value::Bool(!b))
+            }
+            Expr::Enabled(a) => {
+                let St::Full(s) = cx.cur else {
+                    return Err(Fault::unsupported("ENABLED outside a state"));
+                };
+                if cx.primed {
+                    return Err(Fault::unsupported("ENABLED inside a prime"));
+                }
+                self.enabled(a, env, s).map(Value::Bool)
+            }
+            Expr::Temporal(t, _) => Err(Fault::unsupported(format!(
+                "the temporal formula {t:?} evaluated as a value"
+            ))),
+        }
+    }
+
+    /// Whether `x` is a member of the set `set` evaluates to. TLC tests a set it has just
+    /// enumerated, which it has not sorted, member by member in the order written, so it
+    /// compares `x` with each member until one equals it and fails only on a member it
+    /// reaches that it cannot compare, where sorting the set would fail before any. A set
+    /// enumeration named by a LET definition is one TLC has not sorted either, and so is one
+    /// named by a definition of no arguments that TLC pre-evaluates only when it can sort it
+    /// (`SpecProcessor.evalConstantDefn`'s `deepNormalize`), evaluating it again at each use
+    /// otherwise
+    fn member_of(&self, x: &Value, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<bool> {
+        let budget = self.budget();
+        let Some(written) = self.written_set(set, env, cx, budget) else {
+            let s = self.eval(set, env, cx)?;
+            return value::member(x, &s, budget);
+        };
+        let (xs, xenv, xcx, keeps) = match written {
+            Written::Kept(v) => return value::member(x, &v, budget),
+            Written::Scanned(v) => return Self::scan(x, v.members(budget)?.iter(), budget),
+            Written::Members(xs, xenv, xcx, keeps) => (xs, xenv, xcx, keeps),
+        };
+        // an effect that ran evaluating a set TLC keeps, but which is kept here only once it
+        // sorts, would run again at the next use
+        let before = keeps
+            .is_some()
+            .then(|| (self.prints.borrow().len(), self.regs.borrow().clone()));
+        let ran = |m: &Self| {
+            before
+                .as_ref()
+                .is_some_and(|(p, r)| m.prints.borrow().len() != *p || *m.regs.borrow() != *r)
+        };
+        let members = xs
+            .iter()
+            .map(|e| self.eval(e, &xenv, &xcx))
+            .collect::<R<Vec<_>>>()?;
+        if let Some(keep) = keeps {
+            match Value::set_unsized(members.clone(), budget, false) {
+                Ok(v) => {
+                    let sorted = matches!(keep, Keep::Global(_));
+                    match keep {
+                        Keep::Global(memo) => *memo.borrow_mut() = Some(v.clone()),
+                        Keep::Let(memo) => memo.put(&xcx, &v),
+                    }
+                    if sorted {
+                        return value::member(x, &v, budget);
+                    }
+                }
+                Err(Fault::MaybeEval(why)) if ran(self) => return Err(Fault::MaybeEval(why)),
+                // TLC leaves the set unsorted and tests it as written
+                Err(Fault::MaybeEval(_)) => {}
+                Err(f) => return Err(f),
+            }
+        }
+        // the set was built here, which TLC's replay of Init builds with its source
+        Self::scan(x, members.iter(), budget).map_err(Fault::sourced)
+    }
+
+    /// Whether `x` equals a member of `members`, compared in their order as TLC's unsorted
+    /// `ValueVec.search` compares them, each member asked to equal `x`
+    fn scan<'v>(
+        x: &Value,
+        members: impl Iterator<Item = &'v Value>,
+        budget: value::Budget<'_>,
+    ) -> R<bool> {
+        for m in members {
+            if value::eq(m, x, budget)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `set` when it is a set enumeration TLC may hold unsorted: written there, or named by a
+    /// global definition or a LET definition of no arguments whose body is one
+    fn written_set<'e>(
+        &'e self,
+        set: &'p Expr,
+        env: &'e Env<'p>,
+        cx: &Ctx<'e>,
+        budget: value::Budget<'_>,
+    ) -> Option<Written<'p, 'e>> {
+        match set {
+            Expr::SetEnum(xs) => Some(Written::Members(xs, env.clone(), *cx, None)),
+            Expr::Call(id, args) if args.is_empty() => {
+                let op = &self.prog.ops[*id as usize];
+                let Expr::SetEnum(xs) = &op.body else {
+                    return None;
+                };
+                if !op.params.is_empty() {
+                    return None;
+                }
+                if !op.kept {
+                    return Some(Written::Members(xs, None, *cx, None));
+                }
+                if let Some(v) = &*op.memo.borrow() {
+                    return Some(Written::Kept(v.clone()));
+                }
+                Some(Written::Members(
+                    xs,
+                    None,
+                    Ctx::CONSTANT,
+                    Some(Keep::Global(&op.memo)),
+                ))
+            }
+            Expr::Local(s) => match lookup(env, *s) {
+                // an argument TLC passes as a `LazyValue`, which keeps the set as enumerated
+                (Binding::Arg(Expr::SetEnum(xs), aenv, memo), _) => {
+                    if let Some(v) = memo.get(cx, budget) {
+                        return Some(Written::Scanned(v));
+                    }
+                    Some(Written::Members(
+                        xs,
+                        aenv.clone(),
+                        *cx,
+                        Some(Keep::Let(memo)),
+                    ))
+                }
+                (Binding::Thunk(Expr::SetEnum(xs), aenv), _) => {
+                    Some(Written::Members(xs, aenv.clone(), *cx, None))
+                }
+                (Binding::Let(d, from, memo), frame) => {
+                    self.written_let(d, *from, memo, frame, cx, budget)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// A LET definition of no arguments whose body is a set enumeration, which TLC keeps as
+    /// it enumerated it
+    fn written_let<'e>(
+        &'e self,
+        d: &'p LetDef,
+        from: LetFrom,
+        memo: &'e Memo,
+        frame: &'e Rc<Frame<'p>>,
+        cx: &Ctx<'e>,
+        budget: value::Budget<'_>,
+    ) -> Option<Written<'p, 'e>> {
+        let Expr::SetEnum(xs) = &d.body else {
+            return None;
+        };
+        if !d.params.is_empty() {
+            return None;
+        }
+        let keep = d.memo || from == LetFrom::Expression;
+        if keep && let Some(v) = memo.get(cx, budget) {
+            return Some(Written::Scanned(v));
+        }
+        Some(Written::Members(
+            xs,
+            Some(frame.clone()),
+            *cx,
+            keep.then_some(Keep::Let(memo)),
+        ))
+    }
+
+    /// Whether `v` is unchanged from the current state to the next
+    fn unchanged_value(&self, v: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<bool> {
+        let now = self.eval(v, env, cx)?;
+        let pcx = cx.primed();
+        let then = self.eval(v, env, &pcx)?;
+        value::eq(&now, &then, self.budget())
+    }
+
+    pub(crate) fn local(&self, s: Slot, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let (b, frame) = lookup(env, s);
+        match b {
+            Binding::Val(v) => Ok(v.clone()),
+            Binding::Thunk(x, tenv) => self.eval(x, tenv, cx),
+            Binding::Arg(x, tenv, memo) => {
+                if let Some(v) = memo.get(cx, self.budget()) {
+                    return Ok(v);
+                }
+                let v = self.eval(x, tenv, cx)?;
+                memo.put(cx, &v);
+                Ok(v)
+            }
+            Binding::Let(d, from, memo) => {
+                if !d.params.is_empty() {
+                    return Err(Fault::unsupported("an operator used as a value"));
+                }
+                // an expression's LET keeps every value, as TLC keeps it, effects and all;
+                // one an action walks keeps only a value that cannot differ between uses
+                let keep = d.memo || *from == LetFrom::Expression;
+                if keep && let Some(v) = memo.get(cx, self.budget()) {
+                    return Ok(v);
+                }
+                let fenv = Some(frame.clone());
+                let v = self.eval(&d.body, &fenv, cx)?;
+                if keep {
+                    memo.put(cx, &v);
+                }
+                Ok(v)
+            }
+            Binding::Op(c) => match c {
+                Closure::Global(id) if self.prog.ops[*id as usize].params.is_empty() => {
+                    self.call_global(*id, &[], env, cx)
+                }
+                _ => Err(Fault::unsupported("an operator used as a value")),
+            },
+        }
+    }
+
+    /// `f[args]` when `f` is a function constructor, written there or as the body of a
+    /// definition with no parameters: its body at the argument alone, as TLC applies a
+    /// `FcnLambdaValue` without building the rest of the function. `None` when `f` is no
+    /// constructor, or the argument is outside its domain, which building it reports
+    fn apply_cons(
+        &self,
+        f: &'p Expr,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Option<Value>> {
+        let (binds, body, fenv) = match f {
+            Expr::FuncCons(binds, body) => (binds, body, env.clone()),
+            Expr::Call(id, a) if a.is_empty() => {
+                let op = &self.prog.ops[*id as usize];
+                match &op.body {
+                    Expr::FuncCons(binds, body) if op.params.is_empty() && !op.kept => {
+                        (binds, body, None)
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            Expr::Local(s) => match lookup(env, *s) {
+                (Binding::Let(d, ..), frame) if d.params.is_empty() => match &d.body {
+                    Expr::FuncCons(binds, body) => (binds, body, Some(frame.clone())),
+                    _ => return Ok(None),
+                },
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        // TLC builds the constructor, its bounds' sets included, before it evaluates the
+        // argument, so an error in a bound comes first; each set is in the scope around the
+        // constructor, as building it reads them
+        let sets = self.bind_sets(binds, &fenv, cx)?;
+        let key = if args.len() == 1 {
+            self.eval(&args[0], env, cx)?
+        } else {
+            Value::seq(
+                args.iter()
+                    .map(|a| self.eval(a, env, cx))
+                    .collect::<R<Vec<_>>>()?,
+                self.budget(),
+            )?
+        };
+        // the key's part for each bound: the key itself for one, else its components
+        // TLC takes one component of the key for each name, or tuple, it binds
+        let names: usize = binds
+            .iter()
+            .map(|b| if b.tuple { 1 } else { b.n as usize })
+            .sum();
+        let parts: Vec<Value> = match (binds.len(), &key) {
+            (_, Value::Seq(xs, _)) if names > 1 && xs.len() > names => {
+                return Err(Fault::unsupported(format!(
+                    "applying a function constructor of {names} bounds at the longer tuple \
+                     {key}, whose first components TLC binds"
+                )));
+            }
+            (1, k) => vec![k.clone()],
+            (n, Value::Seq(xs, _)) if xs.len() == n => xs.to_vec(),
+            _ => return Ok(None),
+        };
+        let mut inner = fenv;
+        for ((b, part), set) in binds.iter().zip(&parts).zip(&sets) {
+            if !value::member(part, set, self.budget())? {
+                return Ok(None);
+            }
+            inner = push(&inner, bind_slots(b, part)?);
+        }
+        self.eval(body, &inner, cx).map(Some)
+    }
+
+    /// The binding an argument expression passes for a parameter of arity `arity`
+    pub(crate) fn arg_binding(
+        &self,
+        a: &'p Expr,
+        arity: u32,
+        env: &Env<'p>,
+        cx: &Ctx,
+        defer: Defer,
+    ) -> R<Binding<'p>> {
+        match a {
+            Expr::Lambda(l) => return Ok(Binding::Op(Closure::Lambda(l, env.clone()))),
+            Expr::OpRef(id) => return Ok(Binding::Op(Closure::Global(*id))),
+            Expr::Local(s) if arity > 0 => {
+                let (b, frame) = lookup(env, *s);
+                return match b {
+                    Binding::Op(c) => Ok(Binding::Op(c.clone())),
+                    Binding::Let(d, ..) => Ok(Binding::Op(Closure::Let(d, frame.clone()))),
+                    _ => Err(Fault::unsupported("a value passed for an operator")),
+                };
+            }
+            // an operator argument the compiler refused, with its reason
+            Expr::Unsupported(why) if arity > 0 => {
+                return Err(Fault::unsupported(why.to_string()));
+            }
+            _ => {}
+        }
+        if arity > 0 {
+            return Err(Fault::unsupported("an expression passed for an operator"));
+        }
+        let _ = cx;
+        Ok(match defer {
+            Defer::EachUse => Binding::Thunk(a, env.clone()),
+            Defer::FirstUse => Binding::Arg(a, env.clone(), Memo::default()),
+        })
+    }
+
+    pub(crate) fn call_global(
+        &self,
+        id: OpId,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Value> {
+        let op = &self.prog.ops[id as usize];
+        if op.params.is_empty() {
+            if op.kept {
+                if let Some(v) = &*op.memo.borrow() {
+                    return Ok(v.clone());
+                }
+                let ranked = self.prog.interner.ranked();
+                let v = self.eval(&op.body, &None, &Ctx::CONSTANT)?;
+                // TLC computes every such definition at startup, in their order, and interns a
+                // string one makes then; the startup pass computes each that may make one, so
+                // a new string here is one that pass missed, whose rank may not be TLC's
+                let at = self.startup_at.get();
+                if at.is_none() && self.prog.interner.ranked() != ranked {
+                    return Err(Fault::unsupported(format!(
+                        "the constant definition {}, which makes a string TLC interns as it computes the definitions at startup",
+                        op.name
+                    )));
+                }
+                // TLC keeps a definition's value from its own step of startup on; a
+                // substitution or replacement computing it earlier leaves it to be computed
+                // again there
+                if at.is_some_and(|at| !self.prog.startup.keeps(id, at)) {
+                    return Ok(v);
+                }
+                if let Value::Lazy(l) = &v
+                    && self.shared_repeat(&v)?
+                {
+                    self.shared_cups
+                        .borrow_mut()
+                        .push((l.clone(), op.name.clone()));
+                }
+                *op.memo.borrow_mut() = Some(v.clone());
+                return Ok(v);
+            }
+            return self.eval(&op.body, &None, cx);
+        }
+        if args.len() != op.params.len() {
+            return Err(Fault::unsupported(format!(
+                "{} applied to {} arguments",
+                op.name,
+                args.len()
+            )));
+        }
+        let slots = args
+            .iter()
+            .zip(&op.params)
+            .map(|(a, &k)| self.arg_binding(a, k, env, cx, Defer::FirstUse))
+            .collect::<R<Vec<_>>>()?;
+        let fenv = push(&None, slots);
+        self.eval(&op.body, &fenv, cx)
+    }
+
+    /// Whether both sides of the unbuilt union `v` hold a member, which TLC's `SetCupValue`
+    /// walks twice until it builds the union in place; not where `v` is no unbuilt union or a
+    /// side cannot be walked, which fails where TLC walks it too
+    fn shared_repeat(&self, v: &Value) -> R<bool> {
+        let Value::Lazy(l) = v else {
+            return Ok(false);
+        };
+        let Lazy::Cup(a, b) = &**l else {
+            return Ok(false);
+        };
+        if value::is_unlisted(l) {
+            return Ok(false);
+        }
+        let budget = self.budget();
+        let Ok(mb) = Members::of(b, budget) else {
+            return Ok(false);
+        };
+        for i in 0..mb.len() {
+            budget.tick()?;
+            // values TLC cannot compare are never one member met twice
+            if value::member(&mb.get(i), a, budget).unwrap_or(false) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Refuses walking `set` in TLC's `elements()` order where the walk reaches a union a
+    /// constant definition shares with a repeat ([`Machine::shared_cups`]): TLC meets the
+    /// repeat only until some operation built the shared value in place, which the
+    /// interpreter does not track
+    pub(crate) fn walk_shared(&self, set: &Value) -> R<()> {
+        if self.shared_cups.borrow().is_empty() {
+            return Ok(());
+        }
+        let Value::Lazy(l) = set else {
+            return Ok(());
+        };
+        if let Some((_, name)) = self
+            .shared_cups
+            .borrow()
+            .iter()
+            .find(|(c, _)| Rc::ptr_eq(c, l))
+        {
+            return Err(Fault::unsupported(format!(
+                "walking the constant definition {name}, an unbuilt union with a member on both \
+                 sides, which TLC walks with the repeat only until an operation such as \
+                 Cardinality builds it in place"
+            )));
+        }
+        match &**l {
+            Lazy::Cup(a, b) => {
+                self.walk_shared(a)?;
+                self.walk_shared(b)
+            }
+            Lazy::Product(ss) => ss.iter().try_for_each(|s| self.walk_shared(s)),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn call_closure(
+        &self,
+        c: &Closure<'p>,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Value> {
+        match c {
+            Closure::Global(id) => self.call_global(*id, args, env, cx),
+            Closure::Lambda(l, lenv) => {
+                let slots = args
+                    .iter()
+                    .map(|a| self.arg_binding(a, 0, env, cx, Defer::FirstUse))
+                    .collect::<R<Vec<_>>>()?;
+                if slots.len() != l.params as usize {
+                    return Err(Fault::unsupported("a LAMBDA applied to the wrong arity"));
+                }
+                let fenv = push(lenv, slots);
+                self.eval(&l.body, &fenv, cx)
+            }
+            Closure::Let(d, frame) => {
+                let fenv = Some(frame.clone());
+                if d.params.is_empty() {
+                    return self.eval(&d.body, &fenv, cx);
+                }
+                let slots = args
+                    .iter()
+                    .zip(&d.params)
+                    .map(|(a, &k)| self.arg_binding(a, k, env, cx, Defer::FirstUse))
+                    .collect::<R<Vec<_>>>()?;
+                let fenv = push(&fenv, slots);
+                self.eval(&d.body, &fenv, cx)
+            }
+        }
+    }
+
+    /// Calls an operator value on argument values
+    pub(crate) fn apply_closure(&self, c: &Closure<'p>, args: Vec<Value>, cx: &Ctx) -> R<Value> {
+        let _g = self.enter()?;
+        let slots: Vec<Binding<'p>> = args.into_iter().map(Binding::Val).collect();
+        match c {
+            Closure::Global(id) => {
+                let op = &self.prog.ops[*id as usize];
+                if op.params.len() != slots.len() || op.params.iter().any(|&k| k > 0) {
+                    return Err(Fault::unsupported(format!(
+                        "{} applied as an operator argument",
+                        op.name
+                    )));
+                }
+                let fenv = push(&None, slots);
+                self.eval(&op.body, &fenv, cx)
+            }
+            Closure::Lambda(l, lenv) => {
+                if slots.len() != l.params as usize {
+                    return Err(Fault::unsupported("a LAMBDA applied to the wrong arity"));
+                }
+                let fenv = push(lenv, slots);
+                self.eval(&l.body, &fenv, cx)
+            }
+            Closure::Let(d, frame) => {
+                if d.params.len() != slots.len() || d.params.iter().any(|&k| k > 0) {
+                    return Err(Fault::unsupported(format!(
+                        "{} applied as an operator argument",
+                        d.name
+                    )));
+                }
+                let fenv = push(&Some(frame.clone()), slots);
+                self.eval(&d.body, &fenv, cx)
+            }
+        }
+    }
+
+    /// The sets of each bound, evaluated in the scope around the binder
+    pub(crate) fn bind_sets(&self, binds: &'p [Bind], env: &Env<'p>, cx: &Ctx) -> R<Vec<Value>> {
+        binds.iter().map(|b| self.eval(&b.set, env, cx)).collect()
+    }
+
+    /// The members of `members` that pass the filter `{b : body}`, onto `out`, under
+    /// -maxSetSize where TLC lists the filter (`reducible`)
+    fn filter_members(
+        &self,
+        (b, body): (&'p Bind, &'p Expr),
+        members: &Members,
+        reducible: bool,
+        env: &Env<'p>,
+        cx: &Ctx,
+        out: &mut Vec<Value>,
+    ) -> R<()> {
+        let budget = self.budget();
+        for i in 0..members.len() {
+            budget.tick()?;
+            let x = members.get(i);
+            let env2 = push(env, bind_slots(b, &x)?);
+            if lazily(self.bool(body, &env2, cx), "{x \\in S : P}'s P")? {
+                budget.push(out, x)?;
+                if reducible {
+                    budget.check_set_size(out.len() as u64)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Calls `f` with the environment of each binding of `binds` to members of `sets` until it
+    /// returns false, in the order of TLC's `ContextEnumerator`, which varies the first bound
+    /// fastest and walks each set normalized, so a quantifier over two bounds meets an error
+    /// or a witness when TLC does
+    pub(crate) fn each_binding(
+        &self,
+        binds: &'p [Bind],
+        sets: &[Value],
+        env: &Env<'p>,
+        f: &mut dyn FnMut(&Env<'p>) -> R<bool>,
+    ) -> R<bool> {
+        let budget = self.budget();
+        let dims: Vec<Members> = sets
+            .iter()
+            .map(|s| Members::normalized(s, budget))
+            .collect::<R<_>>()?;
+        if dims.iter().any(|d| d.len() == 0) {
+            return Ok(true);
+        }
+        let mut at = vec![0; dims.len()];
+        loop {
+            budget.tick()?;
+            let mut inner = env.clone();
+            for ((b, d), &i) in binds.iter().zip(&dims).zip(&at) {
+                inner = push(&inner, bind_slots(b, &d.get(i))?);
+            }
+            if !f(&inner)? {
+                return Ok(false);
+            }
+            // advance the first bound, carrying into the next as each wraps
+            let mut k = 0;
+            loop {
+                let Some(i) = at.get_mut(k) else {
+                    return Ok(true);
+                };
+                *i += 1;
+                if *i < dims[k].len() {
+                    break;
+                }
+                *i = 0;
+                k += 1;
+            }
+        }
+    }
+
+    /// Calls `f` with the environment and keys of each binding of `binds` to members of
+    /// `sets`, the first bound slowest, as a function's domain is ordered, until it returns
+    /// false
+    pub(crate) fn each_binding_keys(
+        &self,
+        binds: &'p [Bind],
+        sets: &[Value],
+        env: &Env<'p>,
+        keys: &mut Vec<Value>,
+        f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>,
+    ) -> R<bool> {
+        let Some((b, rest)) = binds.split_first() else {
+            return f(env, keys);
+        };
+        let set = &sets[0];
+        let go =
+            |x: &Value, keys: &mut Vec<Value>, f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>| {
+                let env2 = push(env, bind_slots(b, x)?);
+                keys.push(x.clone());
+                let more = self.each_binding_keys(rest, &sets[1..], &env2, keys, f)?;
+                keys.pop();
+                Ok(more)
+            };
+        let budget = self.budget();
+        if let Value::Lazy(l) = set
+            && let Lazy::Interval(a, z) = &**l
+        {
+            for i in *a..=*z {
+                budget.tick()?;
+                if !go(&Value::Int(i), keys, f)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        for x in set.members(budget)?.iter() {
+            budget.tick()?;
+            if !go(x, keys, f)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn except(&self, v: &Value, keys: &[Value], x: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let Some((k, rest)) = keys.split_first() else {
+            return Ok(v.clone());
+        };
+        let found = v.apply(k, self.budget()).map_err(|f| unbuilt_at(v, k, f));
+        let Some(old) = found? else {
+            return match (v, k) {
+                (v, k) if v.unbuilt() => Err(unbuilt_at(v, k, Fault::eval(""))),
+                // TLC fails a tuple, a function over 1..n or a record at a key of the wrong
+                // type, but leaves a function over another set unchanged, and the
+                // interpreter holds them alike
+                (Value::Seq(..), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(
+                    format!("EXCEPT at the key {k}, which is not an integer, of {v}"),
+                )),
+                (Value::Rec(_), k) if !matches!(k, Value::Str(_)) => Err(Fault::unsupported(
+                    format!("EXCEPT at the key {k}, which is not a string, of {v}"),
+                )),
+                // TLC fails a function it holds on an interval at a key that is no integer,
+                // but keeps one it applies lazily, which only tests the key against the
+                // interval; the interpreter does not tell the two apart
+                (Value::Fun(_, Dom::Interval), k) if !matches!(k, Value::Int(_)) => {
+                    Err(Fault::unsupported(format!(
+                        "EXCEPT at the key {k}, which is not an integer, of the function on an interval {v}"
+                    )))
+                }
+                _ if !v.is_fcn() => Err(Fault::eval(format!(
+                    "Attempted to apply EXCEPT to {} {v}, which is not a function",
+                    v.describe()
+                ))),
+                // TLC holds a function of several bounds unbuilt where it applies it
+                // (`[F EXCEPT ![k] = e][a]`), and its select fails a key that is no tuple
+                // as long as the bounds where the built one compares it as any other key; the
+                // interpreter does not tell the two apart
+                (Value::Fun(kv, _), k)
+                    if kv.first().is_some_and(|(first, _)| {
+                        let Value::Seq(names, _) = first else {
+                            return false;
+                        };
+                        kv.iter().all(
+                            |(key, _)| matches!(key, Value::Seq(xs, _) if xs.len() == names.len()),
+                        ) && !matches!(k, Value::Seq(xs, _) if xs.len() >= names.len())
+                    }) =>
+                {
+                    Err(Fault::unsupported(format!(
+                        "EXCEPT at the key {k}, no tuple as long as its keys, of the function on tuples {v}"
+                    )))
+                }
+                // TLC leaves a function unchanged at a key outside its domain
+                _ => Ok(v.clone()),
+            };
+        };
+        let new = if rest.is_empty() {
+            let env2 = push(env, vec![Binding::Val(old)]);
+            self.eval(x, &env2, cx)?.normalized(self.budget())?
+        } else {
+            self.except(&old, rest, x, env, cx)?
+        };
+        replace_at(v, k, new, self.budget())
+    }
+
+    /// Whether action `a` has a successor from state `s`
+    pub(crate) fn enabled(&self, a: &'p Expr, env: &Env<'p>, s: &[Value]) -> R<bool> {
+        let mut found = false;
+        let mut next = vec![None; self.prog.vars.len()];
+        crate::action::witnesses(
+            self,
+            a,
+            env,
+            s,
+            &mut next,
+            &mut crate::action::Sink::new(&mut |_, _| {
+                found = true;
+                Ok(false)
+            }),
+        )?;
+        Ok(found)
+    }
+}
+
+/// `r`, computed eagerly for `what`, which TLC computes only where it is used: an error
+/// there may be one TLC never meets, so the interpreter cannot report it as TLC would
+fn lazily<T>(r: R<T>, what: &str) -> R<T> {
+    r.map_err(|f| match f {
+        Fault::Eval(why)
+        | Fault::Sourced(why)
+        | Fault::Module(why)
+        | Fault::Overflow(why)
+        | Fault::Assert(why) => Fault::unsupported(format!(
+            "an error in {what}, which TLC evaluates only where it is used: {why}"
+        )),
+        u => u,
+    })
+}
+
+/// Resets the evaluation depth when an evaluation returns
+pub(crate) struct DepthGuard<'a>(&'a Cell<u32>);
+
+impl Drop for DepthGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+/// The frame of a LET's definitions
+pub(crate) fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>, from: LetFrom) -> Env<'p> {
+    push(
+        env,
+        g.defs
+            .iter()
+            .map(|d| Binding::Let(d, from, Memo::default()))
+            .collect(),
+    )
+}
+
+impl<'p> Machine<'p> {
+    /// The frames the body of the function constructor `binds` (in `fenv`) is evaluated in
+    /// at the argument `args` (in `env`), as TLC's `getFcnContext` binds them: an argument
+    /// outside the domain is an error
+    pub(crate) fn fcn_frame(
+        &self,
+        binds: &'p [Bind],
+        fenv: &Env<'p>,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Env<'p>> {
+        // TLC builds the constructor, its bounds' sets included, before the argument
+        let sets = self.bind_sets(binds, fenv, cx)?;
+        let arg = match args {
+            [a] => self.eval(a, env, cx)?,
+            _ => Value::seq(
+                args.iter()
+                    .map(|a| self.eval(a, env, cx))
+                    .collect::<R<_>>()?,
+                self.budget(),
+            )?,
+        };
+        let keys: Vec<Value> = match (binds.len(), &arg) {
+            (1, _) => vec![arg.clone()],
+            (n, Value::Seq(xs, _)) if xs.len() == n => xs.to_vec(),
+            _ => Vec::new(),
+        };
+        let outside = || {
+            Fault::eval(format!(
+                "In applying a function, the argument {arg} is not in its domain"
+            ))
+        };
+        if keys.is_empty() {
+            return Err(outside());
+        }
+        let mut out = fenv.clone();
+        for ((b, set), key) in binds.iter().zip(&sets).zip(&keys) {
+            if !value::member(key, set, self.budget())? {
+                return Err(outside());
+            }
+            out = push(&out, bind_slots(b, key)?);
+        }
+        Ok(out)
+    }
+}
+
+/// The members of a set value in one of TLC's enumeration orders, an interval kept as its
+/// ends. [`Members::of`] is TLC's `elements()`, which a membership assignment `x' \in S`
+/// walks; [`Members::normalized`] is TLC's `Ordering.NORMALIZED`, which `CHOOSE` and every
+/// bounded quantifier walk
+pub(crate) enum Members {
+    Interval(i64, usize),
+    /// `SUBSET` of a listed set, each subset made when it is reached, so a search that stops
+    /// at a limit never lists them all
+    Subset(Items<Value>, usize),
+    /// A lazy union `a \cup b` whose sides are enumerated in order without deduplicating, as
+    /// TLC's `SetCupValue.Enumerator` does
+    Pair(Box<Members>, Box<Members>),
+    Listed(Items<Value>),
+    /// Members in TLC's `elements()` order, unsorted and with repeats, as a filter,
+    /// intersection or difference built over a lazy union meets them
+    Walk(Items<Value>),
+}
+
+impl Members {
+    /// The members in TLC's `elements()` order: a lazy union's sides one after the other,
+    /// a member of both met twice
+    pub(crate) fn of(set: &Value, budget: value::Budget<'_>) -> R<Self> {
+        if let Value::Lazy(l) = set {
+            match &**l {
+                Lazy::Interval(a, z) => {
+                    let len = if z < a { 0 } else { (z - a) as usize + 1 };
+                    return Ok(Self::Interval(*a, len));
+                }
+                Lazy::Subset(s) => {
+                    let base = s.members_for_enum(budget)?;
+                    // a larger one is refused as listing it would be
+                    if base.len() < 63 && 1u64 << base.len() <= value::LIST_LIMIT {
+                        let len = 1usize << base.len();
+                        return Ok(Self::Subset(base, len));
+                    }
+                }
+                Lazy::Cup(a, b) => {
+                    let ma = Self::of(a, budget)?;
+                    let mb = Self::of(b, budget)?;
+                    return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
+                }
+                // `SetOfTuplesValue`'s enumerator walks each factor's `elements()`, so a
+                // factor's repeats repeat its tuples; a factor that fails to walk fails the
+                // listing below as it fails TLC's
+                Lazy::Product(ss) => {
+                    if let Ok(ms) = ss
+                        .iter()
+                        .map(|s| Self::of(s, budget))
+                        .collect::<R<Vec<_>>>()
+                        && !ms.iter().all(Self::sorted)
+                    {
+                        return Ok(Self::Walk(Self::tuples(&ms, budget)?));
+                    }
+                }
+                // TLC sorts an unsorted set enumeration to walk it
+                Lazy::Unreduced(_, _, value::Origin::Enum) => {}
+                Lazy::Unreduced(_, value::Walk::Elements, value::Origin::Union(_)) => {
+                    return Err(value::union_walk_refused(set));
+                }
+                Lazy::Unreduced(xs, value::Walk::Elements, _) => {
+                    return Ok(Self::Walk(xs.clone()));
+                }
+                _ => {}
+            }
+        }
+        Ok(Self::Listed(set.members_for_enum(budget)?))
+    }
+
+    /// The members in TLC's `Ordering.NORMALIZED`, sorted and without repeats, as
+    /// `CHOOSE`, `\E`, `\A` and `{e : x \in S}` walk them. TLC's `SubsetValue` walks its
+    /// subsets in that order and an interval is in it already; any other set it lists with
+    /// `toSetEnum`, whose `ValueVec` enforces `-maxSetSize`
+    pub(crate) fn normalized(set: &Value, budget: value::Budget<'_>) -> R<Self> {
+        if let Value::Lazy(l) = set
+            && matches!(&**l, Lazy::Interval(..) | Lazy::Subset(_))
+        {
+            return Self::of(set, budget);
+        }
+        Ok(Self::Listed(set.members(budget)?))
+    }
+
+    /// The set of `picked`, members taken from these in order: sorted as they are, unless
+    /// a union's sides left them unsorted or repeated
+    pub(crate) fn subset(&self, picked: Vec<Value>, budget: value::Budget<'_>) -> R<Value> {
+        if self.sorted() {
+            return Ok(Value::set_sorted(budget.items(picked)?));
+        }
+        Value::set_unsized(picked, budget, false)
+    }
+
+    /// The set TLC keeps lazy of `picked`, members taken from these in order, built from
+    /// `origin`, which keeps the order these were met in where they are unsorted
+    pub(crate) fn unreduced(
+        &self,
+        picked: Vec<Value>,
+        origin: Origin,
+        budget: value::Budget<'_>,
+    ) -> R<Value> {
+        Ok(Value::unreduced_walk(
+            budget.items(picked)?,
+            self.sorted(),
+            origin,
+        ))
+    }
+
+    /// The tuples of `factors` in the order TLC's `SetOfTuplesValue` enumerator walks them,
+    /// the last factor fastest
+    fn tuples(factors: &[Self], budget: value::Budget<'_>) -> R<Items<Value>> {
+        let mut out = Vec::new();
+        if factors.iter().any(|m| m.len() == 0) {
+            return budget.items(out);
+        }
+        let mut idx = vec![0usize; factors.len()];
+        loop {
+            budget.tick()?;
+            let tuple = Value::tuple(
+                budget.items_from(idx.len(), idx.iter().zip(factors).map(|(&i, m)| m.get(i)))?,
+            );
+            budget.push(&mut out, tuple)?;
+            let mut j = factors.len();
+            loop {
+                if j == 0 {
+                    return budget.items(out);
+                }
+                j -= 1;
+                idx[j] += 1;
+                if idx[j] < factors[j].len() {
+                    break;
+                }
+                idx[j] = 0;
+            }
+        }
+    }
+
+    /// Whether the members are in TLC's order without repeats
+    fn sorted(&self) -> bool {
+        match self {
+            Self::Interval(..) | Self::Subset(..) | Self::Listed(_) => true,
+            Self::Pair(..) | Self::Walk(_) => false,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Interval(_, n) | Self::Subset(_, n) => *n,
+            Self::Pair(a, b) => a.len().saturating_add(b.len()),
+            Self::Listed(xs) | Self::Walk(xs) => xs.len(),
+        }
+    }
+
+    pub(crate) fn get(&self, i: usize) -> Value {
+        match self {
+            Self::Interval(a, _) => Value::Int(a + i as i64),
+            Self::Subset(base, _) => value::subset_at(base, i as u64),
+            Self::Pair(a, b) => {
+                let n = a.len();
+                if i < n { a.get(i) } else { b.get(i - n) }
+            }
+            Self::Listed(xs) | Self::Walk(xs) => xs[i].clone(),
+        }
+    }
+}
+
+/// The slots one bound binds for member `x`: the member, or a tuple's parts
+pub(crate) fn bind_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {
+    if !b.tuple {
+        return Ok(vec![Binding::Val(x.clone())]);
+    }
+    match x {
+        Value::Seq(xs, _) if xs.len() == b.n as usize => {
+            Ok(xs.iter().cloned().map(Binding::Val).collect())
+        }
+        _ => Err(Fault::eval(format!(
+            "Attempted to bind a tuple of {} names to {x}",
+            b.n
+        ))),
+    }
+}
+
+/// `f[k]`, an error outside the domain
+pub(crate) fn apply(f: &Value, k: &Value, budget: value::Budget<'_>) -> R<Value> {
+    match f.apply(k, budget).map_err(|e| unbuilt_at(f, k, e))? {
+        Some(v) => Ok(v),
+        None => Err(unbuilt_at(
+            f,
+            k,
+            Fault::eval(format!(
+                "Attempted to apply function:\n{f}\nto argument {k}, which is not in the domain of the function."
+            )),
+        )),
+    }
+}
+
+/// The fault `e` met applying `f` at `k`, which is TLC's only when TLC built `f`: TLC tests a
+/// key of a function it holds unbuilt against the set it was built on, and of one it
+/// normalized against its keys, so an error there depends on which TLC holds
+fn unbuilt_at(f: &Value, k: &Value, e: Fault) -> Fault {
+    match e {
+        Fault::Eval(_) | Fault::Sourced(_) | Fault::Module(_) | Fault::Assert(_) if f.unbuilt() => {
+            Fault::unsupported(format!(
+                "applying a function TLC may hold unbuilt at {k}, outside its domain, which TLC \
+                 answers by whether it has normalized the function"
+            ))
+        }
+        e => e,
+    }
+}
+
+/// Function `f` with the value at key `k`, which is in its domain, replaced by `new`, its
+/// domain kept in the form it was built in, as TLC's `EXCEPT` keeps it
+pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget<'_>) -> R<Value> {
+    Ok(match f {
+        Value::Seq(xs, dom) => {
+            let i = k.as_int()? as usize - 1;
+            let mut v = budget.vec_of(xs)?;
+            v[i] = new;
+            Value::Seq(budget.items(v)?, *dom)
+        }
+        Value::Rec(fs) => {
+            let Value::Str(a) = k else {
+                unreachable!("a record's key is a string")
+            };
+            let mut v = budget.vec_of(fs)?;
+            if let Some(slot) = v.iter_mut().find(|(n, _)| n == a) {
+                slot.1 = new;
+            }
+            Value::Rec(budget.items(v)?)
+        }
+        Value::Fun(kv, dom) => {
+            let mut v = budget.vec_of(kv)?;
+            for slot in v.iter_mut() {
+                if value::eq(&slot.0, k, budget)? {
+                    slot.1 = new;
+                    break;
+                }
+            }
+            Value::Fun(budget.items(v)?, *dom)
+        }
+        _ => unreachable!("only a function has a key in its domain"),
+    })
+}

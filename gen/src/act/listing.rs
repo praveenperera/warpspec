@@ -745,6 +745,23 @@ impl<'a> Gen<'a> {
             }
             return self.run_cont_all(out, cont);
         }
+        // TLC walks a lazy set an `x' \in` ranges over with no `ValueVec`, so one past
+        // -maxSetSize is walked as it would be listed
+        let unlisted = |v: &V| match v {
+            V::C(CV::Sym(sym)) if let Sym::Unlisted(inner) = &**sym => Some(inner.clone()),
+            _ => None,
+        };
+        let s = match s {
+            ref v if let Some(inner) = unlisted(v) => V::C(inner),
+            // a lazy filter walks the members it keeps, held past the bound unlisted
+            V::X(ref sx)
+                if let SetX::Filter(_, kept) = &**sx
+                    && let Some(inner) = unlisted(kept) =>
+            {
+                V::C(inner)
+            }
+            s => s,
+        };
         // a listed set's members are taken as they are, not copied, unless TLC lists them in
         // another order (compact huge-Init representation)
         let s = match s {
@@ -2192,7 +2209,7 @@ impl<'a> Gen<'a> {
                 Some(_) => None,
                 None => match lookup(env, n) {
                     Some(Bind::Val(V::C(CV::Bool(b)))) => Some(*b),
-                    Some(Bind::Lazy(a, e2)) => self.const_bool(e2, &None, a),
+                    Some(Bind::Lazy(a, e2, _)) => self.const_bool(e2, &None, a),
                     _ => None,
                 },
             },
@@ -2208,7 +2225,7 @@ impl<'a> Gen<'a> {
         let d = depth + 1;
         match e {
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(a, e2)) => self.is_fingerprinted(br, e2, a, d),
+                Some(Bind::Lazy(a, e2, _)) => self.is_fingerprinted(br, e2, a, d),
                 Some(_) => false,
                 None if self.is_var(n) => {
                     if br.init || br.primed {
@@ -2533,7 +2550,7 @@ impl<'a> Gen<'a> {
                     };
                 }
                 match lookup(env, n) {
-                    Some(Bind::Lazy(a, e2)) => self.shape_at(ctx, e2, &None, a, d),
+                    Some(Bind::Lazy(a, e2, _)) => self.shape_at(ctx, e2, &None, a, d),
                     Some(Bind::Val(v)) => {
                         if matches!(v, V::C(c) if !matches!(c, CV::Set(_) | CV::Sym(_))) {
                             NotSet
@@ -2910,7 +2927,7 @@ impl<'a> Gen<'a> {
                     return false;
                 }
                 match lookup(env, n) {
-                    Some(Bind::Lazy(a, e2)) => self.is_built_set_enum(ctx, e2, &None, a, d),
+                    Some(Bind::Lazy(a, e2, _)) => self.is_built_set_enum(ctx, e2, &None, a, d),
                     Some(_) => false,
                     None if n == "BOOLEAN" => true,
                     None if matches!(self.consts.get(n), Some(CV::Set(_))) => true,
@@ -2969,7 +2986,9 @@ impl<'a> Gen<'a> {
                     return false;
                 }
                 match lookup(env, n) {
-                    Some(Bind::Lazy(a, e2)) => self.union_is_built_set_enum(ctx, e2, &None, a, d),
+                    Some(Bind::Lazy(a, e2, _)) => {
+                        self.union_is_built_set_enum(ctx, e2, &None, a, d)
+                    }
                     Some(_) => false,
                     None => self.spec_def(n).is_some_and(|def| {
                         self.union_is_built_set_enum(ctx, &None, &None, &def.body, d)
@@ -3020,7 +3039,7 @@ impl<'a> Gen<'a> {
                     return matches!(av, ArgVal::Shape(SetShape::BuiltFlat));
                 }
                 match lookup(env, n) {
-                    Some(Bind::Lazy(a, e2)) => self.is_tlc_ordered_flat(ctx, e2, &None, a, d),
+                    Some(Bind::Lazy(a, e2, _)) => self.is_tlc_ordered_flat(ctx, e2, &None, a, d),
                     _ => self.shape_at(ctx, env, fenv, s, depth) == SetShape::BuiltFlat,
                 }
             }
@@ -3096,7 +3115,7 @@ impl<'a> Gen<'a> {
                     return None;
                 }
                 match lookup(env, n) {
-                    Some(Bind::Lazy(a, e2)) => self.elem_union_ordered(ctx, e2, &None, a, d),
+                    Some(Bind::Lazy(a, e2, _)) => self.elem_union_ordered(ctx, e2, &None, a, d),
                     Some(_) => None,
                     None => self
                         .spec_def(n)
@@ -3172,7 +3191,7 @@ impl<'a> Gen<'a> {
                     return None;
                 }
                 match lookup(env, n) {
-                    Some(Bind::Lazy(a, e2)) => self.union_inner_ordered(ctx, e2, &None, a, d),
+                    Some(Bind::Lazy(a, e2, _)) => self.union_inner_ordered(ctx, e2, &None, a, d),
                     Some(_) => None,
                     None => self
                         .spec_def(n)
@@ -3226,7 +3245,7 @@ impl<'a> Gen<'a> {
                 _ => None,
             },
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(a, e2)) => self.union_class(ctx, e2, a),
+                Some(Bind::Lazy(a, e2, _)) => self.union_class(ctx, e2, a),
                 Some(_) => None,
                 None => self
                     .spec_def(n)
@@ -3264,7 +3283,7 @@ impl<'a> Gen<'a> {
                 self.union_elem_class(ctx, &e2, body, d)?
             }
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(a, e2)) => self.union_elem_class(ctx, e2, a, d)?,
+                Some(Bind::Lazy(a, e2, _)) => self.union_elem_class(ctx, e2, a, d)?,
                 _ => self.elem_union_ordered(ctx, env, &None, s, d)?,
             },
             _ => self.elem_union_ordered(ctx, env, &None, s, d)?,

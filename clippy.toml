@@ -1,0 +1,3 @@
+# a filter's listed flag is shared state TLC keeps on the one filter object, and the value's
+# equality and hashing ignore it
+ignore-interior-mutability = ["warpspec_interp::value::Listed"]

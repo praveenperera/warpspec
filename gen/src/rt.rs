@@ -47,7 +47,7 @@ pub enum When {
 
 impl When {
     /// Whether the code runs as the model runs, rather than while generating
-    fn runs(self) -> bool {
+    pub(crate) fn runs(self) -> bool {
         matches!(self, When::Next | When::Successor)
     }
 }
@@ -578,9 +578,8 @@ impl<'a> Gen<'a> {
         if !cx.when.runs() {
             return match self.rt.regs.borrow().get(&i) {
                 Some(&v) => Ok(V::C(CV::Int(v))),
-                None => Err(crate::cv::module_error(format!(
-                    "TLCGet({i}) was undefined"
-                ))),
+                // TLC's TLCGet override re-raises its EvalException as a runtime exception
+                None => Err(eval_error(format!("TLCGet({i}) was undefined."))),
             };
         }
         self.rt.note("TLCGet(i)");
@@ -588,8 +587,9 @@ impl<'a> Gen<'a> {
         // slots of one state share reads once, as TLC evaluates a shared prefix once
         let fx = self.fx_id(cx);
         let has = self.fresh(cx, "bool", format!("rt::reg_has({fx}, {i}i64)"));
-        // an undefined register is TLCGetSet's EvalException
-        self.check(cx, has, Kind::Error(crate::stage::Raise::Module));
+        // TLCGet's `@Evaluation` override re-raises TLCGetSet's EvalException through
+        // `Assert.fail`, a runtime exception, which TLC's search exits 75 on
+        self.check(cx, has, Kind::Error(crate::stage::Raise::Core));
         Ok(V::I(self.fresh(
             cx,
             "i64",
@@ -599,13 +599,20 @@ impl<'a> Gen<'a> {
 
     /// `TLCSet(i, x)`, which is TRUE
     fn reg_set(&self, cx: &mut Cx, env: &Env<'a>, i: i64, x: &'a Ast) -> R<V> {
-        // TLC checks the index before it evaluates the value
+        // TLC evaluates both arguments left-to-right before validating the register key
+        let x = self.ev(cx, env, x)?;
         if i < 0 {
-            return Err(eval_error(format!(
+            // emit as a check when running so an earlier Assert/Error from evaluating `x`
+            // fires first instead of being discarded by an early Err
+            // TLCSet's override raises TLCGetSet's EvalException as is, a module's error
+            if cx.when.runs() {
+                self.check(cx, "false".into(), Kind::Error(crate::stage::Raise::Module));
+                return Ok(V::C(CV::Bool(true)));
+            }
+            return Err(crate::cv::module_error(format!(
                 "The first argument of TLCSet should be a nonnegative integer, but instead it is:\n{i}"
             )));
         }
-        let x = self.ev(cx, env, x)?;
         self.volatile();
         self.rt.sets.set(self.rt.sets.get() + 1);
         // a register Init sets is read as the model runs, by the GPU's kernels too, and a

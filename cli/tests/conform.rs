@@ -691,8 +691,12 @@ fn a_view_keeps_no_initial_state_from_the_log() {
         &[r#"{"x": 0, "tag": "b"}"#, r#"{"x": 1, "tag": "b"}"#],
     );
     let c = log(dir.path(), "c.jsonl", &[r#"{"x": 0, "tag": "c"}"#]);
-    // only the rustc runner checks a VIEW, which the default backend picks for it
-    for extra in [&[][..], &["--cpu-backend", "rustc"]] {
+    // every CPU backend checks a VIEW, and conform keeps the log's states whatever it is
+    for extra in [
+        &[][..],
+        &["--cpu-backend", "jit"],
+        &["--cpu-backend", "rustc"],
+    ] {
         let (code, v) = conform_json(VIEW_INIT, &b, extra);
         assert_eq!(code, Some(0), "{extra:?}: {v}");
         let (code, v) = conform_json(VIEW_INIT, &c, extra);

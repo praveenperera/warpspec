@@ -138,7 +138,7 @@ pub struct Ran {
     /// when one is
     pub initial_violation: Option<warpspec_lir::meta::InitItem>,
     /// TLC's counts when an error stopped the search inside Init
-    pub stopped_bfs: Option<crate::outcome::StoppedBfs>,
+    pub stopped_bfs: Option<crate::outcome::BfsTotals>,
 }
 
 impl Ran {
@@ -231,7 +231,7 @@ pub fn run(
     }
     if let Some(stop) = out.stop {
         ran.stderr = format!("Error: {}", model.meta.stop_message(&stop));
-        ran.stopped_bfs = crate::outcome::StoppedBfs::of_stop(&model.meta, &stop);
+        ran.stopped_bfs = crate::outcome::BfsTotals::of_stop(&model.meta, &stop);
         ran.stop = Some(stop);
         return Ok(Searched::Ran(ran));
     }
@@ -509,7 +509,7 @@ fn live(
         }
         live::Verdict::Stopped(stop) => {
             ran.stderr = format!("Error: {}", model.meta.stop_message(&stop));
-            ran.stopped_bfs = crate::outcome::StoppedBfs::of_stop(&model.meta, &stop);
+            ran.stopped_bfs = crate::outcome::BfsTotals::of_stop(&model.meta, &stop);
             ran.stop = Some(stop);
         }
         // TLC follows a temporal atom's error on an initial state with a second pass over
@@ -540,7 +540,7 @@ fn live(
         live::Verdict::AtomError(e) => {
             ran.stderr = format!("Error: {}", crate::outcome::liveness_atom_error(&e));
             if let warpspec_lir::meta::AtomPhase::Init(cut) = e.phase {
-                ran.stopped_bfs = Some(crate::outcome::StoppedBfs::of_init_cutoff(cut));
+                ran.stopped_bfs = Some(crate::outcome::BfsTotals::of_init_cutoff(cut));
             }
         }
         live::Verdict::InitialViolated { property, at } => {
@@ -773,7 +773,7 @@ pub fn run_compact(
             success: false,
             stdout: String::new(),
             stderr: format!("Error: {}", model.meta.stop_message(&stop)),
-            stopped_bfs: crate::outcome::StoppedBfs::of_stop(&model.meta, &stop),
+            stopped_bfs: crate::outcome::BfsTotals::of_stop(&model.meta, &stop),
             stop: Some(stop),
             compile_s,
             run_s,
@@ -1267,7 +1267,7 @@ pub fn stage(
     report.runner = parsed.raw;
     report.stopped_bfs = parsed
         .stopped_bfs
-        .or(ran.stopped_bfs.map(crate::outcome::StopTotals::Exact));
+        .or(ran.stopped_bfs.map(crate::outcome::StopTotals::Compiled));
     report.init_generated = parsed.init_generated;
     let mut verdict = parsed.verdict;
     let stop_err = ran.stop.as_ref().map_or(0, |s| s.err);

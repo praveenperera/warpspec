@@ -15,7 +15,7 @@ use crate::stage::{
     Fresh, Gen, Kind, MAX_CALL_DEPTH, OriginTree, SetX, V, ViewNorm, WITNESS_ELEMS, bind,
     bound_before_enabled, is_fresh, lookup,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound, Def};
 
@@ -116,6 +116,17 @@ fn int_code(v: &V) -> String {
         V::C(CV::Int(n)) => crate::stage::int_lit(*n),
         V::I(c) => c.clone(),
         _ => unreachable!("an integer"),
+    }
+}
+
+/// The value TLC's startup (`SpecProcessor.processConstants`) gives `a` itself, which its
+/// lookup of a definition whose body is `a` returns: a numeral's or a string's. A numeral past
+/// TLC's integers stops TLC at startup wherever it is
+fn startup_literal(a: &Ast) -> Option<CV> {
+    match a {
+        Ast::Num(n) if i32::try_from(*n).is_ok() => Some(CV::Int(*n)),
+        Ast::Str(s) => Some(CV::Str(s.clone())),
+        _ => None,
     }
 }
 
@@ -222,7 +233,15 @@ impl<'a> Gen<'a> {
     /// branches, which all yield the same successor, stay one slot
     fn count_guard(&self, mut br: Cx, env: &Env<'a>, e: &'a Ast) -> R<Option<Cx>> {
         br.used_prime = false;
+        let sets = self.rt.sets();
         let m = self.mult(&mut br, env, e)?;
+        // a fork of at most one branch, such as an action's `\A` whose instances do not fork,
+        // runs every write before its one successor in TLC too
+        let one_branch =
+            matches!(m, V::C(CV::Int(0 | 1))) || self.irange(&m).is_some_and(|(_, hi)| hi <= 1);
+        if self.rt.sets() > sets && !one_branch {
+            self.forked_sets.set(true);
+        }
         match m {
             V::C(CV::Int(0)) => self.guard(br, V::C(CV::Bool(false))),
             V::C(CV::Int(1)) => Ok(Some(br)),
@@ -373,7 +392,7 @@ impl<'a> Gen<'a> {
             }
             Ast::Ident(n) => match lookup(env, n) {
                 // q' for a parameter q passed a variable
-                Some(Bind::Lazy(a, e2))
+                Some(Bind::Lazy(a, e2, _))
                     if !primed || matches!(a, Ast::Ident(_) | Ast::Apply(..)) =>
                 {
                     let e2 = e2.clone();
@@ -1043,6 +1062,21 @@ impl<'a> Gen<'a> {
             Ast::Ident(n) => self.enumerate_ident(e, n, env, br, cont),
             Ast::Bin("=", lhs, rhs) => self.enumerate_eq(e, lhs, rhs, env, br, cont),
             Ast::Bin("\\in", lhs, rhs) => self.enumerate_member(e, lhs, rhs, env, br, cont),
+            // TLC assigns each subset of S to an unassigned variable in `x' \subseteq S`, as
+            // for `x' \in SUBSET S` (Tool.java getNextStates, OPCODE_subseteq), which the
+            // generator does not stage; reading the variable instead would raise an error TLC
+            // never raises
+            Ast::Bin("\\subseteq", lhs, _)
+                if self
+                    .target(&br, env, lhs)
+                    .is_some_and(|v| !br.assigns.contains_key(&v)) =>
+            {
+                Err(
+                    "`\\subseteq` with a variable not yet assigned on its left, which TLC \
+                     assigns each subset of the right side"
+                        .into(),
+                )
+            }
             Ast::Unchanged(x) => self.enumerate_unchanged_cont(x, env, br, cont),
             Ast::Bool(true) => self.run_cont(br, cont),
             Ast::Bool(false) => self.enumerate_false(br, cont),
@@ -1145,7 +1179,7 @@ impl<'a> Gen<'a> {
         br: Cx,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
-        let env2 = self.bind_let(env, defs);
+        let env2 = self.bind_action_let(env, defs);
         self.enumerate_cont(body, &env2, br, cont)
     }
 
@@ -1324,6 +1358,10 @@ impl<'a> Gen<'a> {
         br: Cx,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
+        // TLC's split into actions stops at [A]_v, so the action holding it names both, not
+        // the operators A reaches
+        let mut br = br;
+        br.act.fixed = true;
         let out = self.force(self.enumerate_cont(a, env, br.clone(), cont)?)?;
         self.within_cap(&out)?;
         let mut b = br;
@@ -1842,7 +1880,7 @@ impl<'a> Gen<'a> {
     fn action_fn(&self, env: &Env<'a>, f: &'a Ast) -> Option<(&'a str, &'a Ast, &'a Ast, Env<'a>)> {
         let Ast::Ident(n) = f else { return None };
         let (cons, e2) = match lookup(env, n) {
-            Some(Bind::Lazy(a, e2)) => (*a, e2.clone()),
+            Some(Bind::Lazy(a, e2, _)) => (*a, e2.clone()),
             Some(_) => return None,
             None if self.is_var(n) || self.consts.contains_key(n) => return None,
             None => {
@@ -1936,7 +1974,7 @@ impl<'a> Gen<'a> {
         br: Cx,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
-        if let Some(Bind::Lazy(a, e2)) = lookup(env, n) {
+        if let Some(Bind::Lazy(a, e2, _)) = lookup(env, n) {
             let e2 = e2.clone();
             if !bound_before_enabled(env, n, &br) {
                 return self.enumerate_cont(a, &e2, br, cont);
@@ -2469,7 +2507,9 @@ impl<'a> Gen<'a> {
                         return true;
                     }
                     let (body, e2): (&'a Ast, Env<'a>) = match lookup(env, n) {
-                        Some(Bind::Lazy(b, e2)) | Some(Bind::Op(_, _, b, e2)) => (*b, e2.clone()),
+                        Some(Bind::Lazy(b, e2, _)) | Some(Bind::Op(_, _, b, e2)) => {
+                            (*b, e2.clone())
+                        }
                         Some(Bind::Val(_) | Bind::AtBranches(_)) => return false,
                         None => {
                             let n2 = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
@@ -2526,6 +2566,10 @@ impl<'a> Gen<'a> {
     /// method (even when the cfg gives it an expression-level value, or via `x <- StdOp`), a
     /// spec/substituted definition, a skipped non-Java module definition, or nothing
     pub fn cfg_binding<'s>(&'s self, n: &str) -> CfgBinding<'s, 'a> {
+        // another module's LOCAL definition is no definition the cfg sees
+        if self.cfg_hidden.contains(n) {
+            return CfgBinding::Undefined;
+        }
         if let Some(op) = self.java_methods.get(n) {
             return CfgBinding::JavaMethod(op.as_str());
         }
@@ -2613,7 +2657,14 @@ impl<'a> Gen<'a> {
         };
         match a {
             Ast::And(xs) => xs.iter().try_for_each(|x| walk(x, env, parts)),
-            Ast::Let(defs, body) => walk(body, &self.bind_let(env, defs), parts),
+            Ast::Let(defs, body) => {
+                parts.let_defs.extend(
+                    defs.iter()
+                        .filter(|d| d.params.is_empty())
+                        .map(|d| &d.body as *const Ast),
+                );
+                walk(body, &self.bind_let(env, defs), parts)
+            }
             Ast::Temporal("[]", xs) => match &xs[0] {
                 Ast::BoxAction(n, _) => {
                     if parts.next.is_some() {
@@ -2655,8 +2706,30 @@ impl<'a> Gen<'a> {
                 "The spec is trivially false because FALSE is false.".into(),
             )),
             Ast::Ident(n) => match lookup(env, n) {
-                // a parameter or LET definition stands for its argument in the caller's scope
-                Some(Bind::Lazy(b, e2)) => {
+                // TLC takes a LET definition of state level as one initial predicate, as it
+                // does a module's (`LET F == FALSE /\ x = 0 IN F` leaves no initial state),
+                // and reads one of constant level through to its value
+                Some(Bind::Lazy(b, e2, _))
+                    if parts.let_defs.contains(&(*b as *const Ast))
+                        && crate::liveness::Live::level(self, b, e2)
+                            == crate::liveness::Level::State
+                        && crate::liveness::Live::reads_state(self, b, e2, &mut Vec::new()) =>
+                {
+                    init(a, env, parts)
+                }
+                // TLC's lookup of a LET definition whose body is a numeral or a string
+                // returns the value startup gave the literal, which cannot be a spec
+                Some(Bind::Lazy(b, _, _))
+                    if parts.let_defs.contains(&(*b as *const Ast))
+                        && let Some(v) = startup_literal(b) =>
+                {
+                    Err(Config(format!(
+                        "The operator {n}, which equals {v}, cannot be used as a spec"
+                    )))
+                }
+                // a parameter or another LET definition stands for its argument in the
+                // caller's scope
+                Some(Bind::Lazy(b, e2, _)) => {
                     let (b, e2) = (*b, e2.clone());
                     walk(b, &e2, parts)
                 }
@@ -2704,7 +2777,7 @@ impl<'a> Gen<'a> {
             Ast::Bin("=>", _, q) => self.spec_fairness(q, env, depth + 1),
             Ast::Let(defs, body) => self.spec_fairness(body, &self.bind_let(env, defs), depth + 1),
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(b, e2)) => self.spec_fairness(b, &e2.clone(), depth + 1),
+                Some(Bind::Lazy(b, e2, _)) => self.spec_fairness(b, &e2.clone(), depth + 1),
                 Some(_) => false,
                 None => self
                     .spec_def(n)
@@ -2730,7 +2803,7 @@ impl<'a> Gen<'a> {
             Ast::And(xs) => xs.iter().any(|x| self.spec_temporal(x, env, depth + 1)),
             Ast::Let(defs, body) => self.spec_temporal(body, &self.bind_let(env, defs), depth + 1),
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(b, e2)) => self.spec_temporal(b, &e2.clone(), depth + 1),
+                Some(Bind::Lazy(b, e2, _)) => self.spec_temporal(b, &e2.clone(), depth + 1),
                 Some(_) => false,
                 None => self
                     .spec_def(n)
@@ -2804,7 +2877,7 @@ impl<'a> Gen<'a> {
                 }
             },
             Ast::Let(defs, body) => {
-                let env2 = self.bind_let(env, defs);
+                let env2 = self.bind_action_let(env, defs);
                 self.conjuncts(body, &env2, out)
             }
             _ => {
@@ -2825,6 +2898,9 @@ pub struct SpecParts<'a> {
     pub next: Option<Scoped<'a>>,
     /// Its temporal conjuncts, in the order TLC builds its tableau from them
     pub temporal: Vec<SpecTemporal<'a>>,
+    /// The bodies of the LET definitions without parameters the walk has bound, which TLC
+    /// takes as one initial predicate when of state level, as it does a module's definition
+    let_defs: HashSet<*const Ast>,
 }
 
 /// A temporal conjunct of the SPECIFICATION

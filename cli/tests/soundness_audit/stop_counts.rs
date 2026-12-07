@@ -117,7 +117,7 @@ fn trace(v: &Value) -> Vec<Value> {
 
 /// TLC's totals, where `check --json` reports where the search stopped
 fn stopped(v: &Value) -> (u64, u64, u64, u64) {
-    let s = &v["runner"]["stopped_bfs"];
+    let s = crate::support::stop_totals(v);
     let n = |k: &str| {
         s[k].as_u64()
             .unwrap_or_else(|| panic!("stopped_bfs.{k}: {v}"))
@@ -175,7 +175,7 @@ fn tlc(dir: &Path, name: &str, backend: &str) -> std::process::Output {
         .args(["tlc", "-workers", "1", name])
         .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_CACHE_DIR", cache_dir())
-        .env("WARPSPEC_CPU_BACKEND", backend)
+        .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
         .env("WARPSPEC_NO_GPU", "1")
         .current_dir(dir)
         .output()
@@ -188,7 +188,7 @@ fn tlc_tool(dir: &Path, name: &str, backend: &str) -> std::process::Output {
         .args(["tlc", "-tool", "-workers", "1", name])
         .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_CACHE_DIR", cache_dir())
-        .env("WARPSPEC_CPU_BACKEND", backend)
+        .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
         .env("WARPSPEC_NO_GPU", "1")
         .current_dir(dir)
         .output()
@@ -466,8 +466,8 @@ P == []<> F
             assert_eq!(out.status.code(), Some(255), "{at}");
             assert_eq!(v["result"], "error", "{at}");
             assert_eq!(stopped(&v), (3, 1, 0, 1), "{at}");
-            assert_eq!(v["runner"]["stopped_bfs"]["init"], 1, "{at}");
-            assert_eq!(v["runner"]["stopped_bfs"]["init_generated"], 1, "{at}");
+            assert_eq!(crate::support::stop_totals(&v)["init"], 1, "{at}");
+            assert_eq!(crate::support::stop_totals(&v)["init_generated"], 1, "{at}");
         }
 
         let out = tlc_tool(dir.path(), "AtomInitProgress", b);

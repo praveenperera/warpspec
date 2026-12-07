@@ -49,7 +49,7 @@ fn a_nested_boxed_state_predicate_is_named_as_tlc_names_it() {
             let at = format!("Prop == {prop} on {b}: {v}");
             assert_eq!(out.status.code(), Some(12), "{at}");
             assert_eq!(v["violation"]["property"], *want, "{at}");
-            let s = &v["runner"]["stopped_bfs"];
+            let s = crate::support::stop_totals(&v);
             assert_eq!(s["generated"], 2, "{at}");
             assert_eq!(s["distinct"], 2, "{at}");
             let xs: Vec<_> = v["trace"]

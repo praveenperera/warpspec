@@ -77,18 +77,21 @@ fn a_large_interval_is_tested_without_listing_it() {
     }
 }
 
-/// An interval the generator would have to list, `Cardinality(0..2^31-1)`, is refused as
-/// unsupported (exit 1) rather than listed until memory runs out
+/// `Cardinality(0..2^31-1)` asks the size of an interval past TLC's 32-bit integers, which
+/// TLC 2026.11.28 raises evaluating the invariant on the initial state (exit 75), and every
+/// backend keeps the interval described rather than list it until memory runs out
 #[test]
-fn an_interval_too_large_to_list_is_refused() {
+fn an_interval_too_large_to_size_is_tlcs_error() {
     let tla = "---- MODULE P2 ----\nEXTENDS Integers, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == Cardinality(0..2147483647) > 0\n====\n";
     for b in BACKENDS {
         let (code, v) = check("P2", tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", b, &[]);
-        assert_eq!(code, Some(1), "{b}: {v}");
-        assert_eq!(v["error"]["kind"], "generation", "{b}: {v}");
+        assert_eq!(code, Some(75), "{b}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{b}: {v}");
         let message = v["error"]["message"].as_str().expect("a message");
         assert!(
-            message.contains("the interval 0..2147483647 has 2147483648 members"),
+            message.contains(
+                "Size of interval value exceeds the maximum representable size (32bits): 0..2147483647"
+            ),
             "{b}: {message}"
         );
     }

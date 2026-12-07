@@ -45,10 +45,10 @@ The repository is also a GitHub Action that installs the release binaries, check
 
 | Check | Needs |
 |---|---|
-| CPU | Nothing else. The Cranelift JIT compiles the model in-process, liveness included |
+| CPU | Nothing else. A small model runs on the in-process tier-0 interpreter and a larger one on the Cranelift JIT, liveness included |
 | Apple silicon GPU | macOS 15 or later. No Rust toolchain or Xcode |
 | NVIDIA GPU | The NVIDIA driver. Older GPUs and models the PTX emitter refuses use NVRTC, which `warpspec install-nvrtc` downloads |
-| `--cpu-backend rustc`, or a model the JIT cannot run (liveness `PROPERTIES` under a `VIEW`, a state wider than 512 words) | A stable Rust toolchain from [rustup.rs](https://rustup.rs), plus the Visual Studio C++ build tools on Windows |
+| `--cpu-backend rustc` | A stable Rust toolchain from [rustup.rs](https://rustup.rs), plus the Visual Studio C++ build tools on Windows |
 
 `warpspec doctor` reports what this machine has and prints a hint for each problem it finds.
 

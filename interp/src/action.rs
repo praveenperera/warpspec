@@ -1,0 +1,935 @@
+//! Successor enumeration, as TLC's `getNextStates`: an action's conjuncts are taken left to
+//! right, `x' = e` assigns `x'` when it is not yet assigned (and compares it otherwise),
+//! `x' \in S` assigns each member of `S` in turn, disjunctions and `\E` branch, `\A` is the
+//! conjunction over its domain, IF and CASE pick their arm, and any other conjunct is a
+//! guard. Every way to reach the end of the conjuncts with every primed variable assigned
+//! is one generated successor, duplicates included, as TLC counts them
+//!
+//! Each successor carries the name TLC gives its action: the cfg's NEXT, or the last
+//! operator reached through disjunctions, `\E` over constant domains, LETs and calls with
+//! constant arguments; a conjunction, IF, CASE, `\A`, or `\E` over a domain that reads the
+//! state ends the split, as does a call whose arguments read the state, once named
+
+use std::rc::Rc;
+
+use crate::error::{Fault, R};
+use crate::eval::{
+    Binding, Closure, Ctx, Defer, Effects, Env, LetFrom, Machine, Members, St, let_frame, lookup,
+    push,
+};
+use crate::ir::{Bi, Expr, OpId};
+use crate::load::AfterAssigned;
+use crate::value::{self, Value};
+
+/// The action a successor comes from, as TLC splits Next into actions: the innermost
+/// operator applied to constant arguments, with those arguments
+#[derive(Clone, Debug)]
+pub(crate) struct Act {
+    pub name: Rc<str>,
+    args: Option<Rc<[Value]>>,
+    fixed: bool,
+    /// Which of TLC's actions it is: a hash of the disjuncts and constant `\E` bindings
+    /// taken to reach it, so two actions of one name and arguments differ. A collision only
+    /// joins two actions
+    split: u64,
+}
+
+/// A step's action as a trace names it: the operator, and the arguments TLC lists as its
+/// context
+#[derive(Clone, Debug)]
+pub(crate) struct Label {
+    pub name: Rc<str>,
+    pub args: Option<Rc<[Value]>>,
+}
+
+impl Label {
+    /// The application, `Send(p1, <<0, 1>>)`, when the operator has parameters
+    pub fn call(&self) -> Option<String> {
+        let args = self.args.as_ref()?;
+        let shown: Vec<String> = args.iter().map(ToString::to_string).collect();
+        Some(format!("{}({})", self.name, shown.join(", ")))
+    }
+}
+
+impl Act {
+    pub fn new(name: &str) -> Self {
+        Act {
+            name: Rc::from(name),
+            args: None,
+            fixed: false,
+            split: 0,
+        }
+    }
+
+    /// Which of TLC's actions this is, among those Next splits into
+    pub fn split(&self) -> u64 {
+        self.split
+    }
+
+    /// The action of branch `i` of a disjunction or a constant `\E`, which TLC splits into
+    /// an action of its own unless the split has ended
+    fn branch(&self, i: usize) -> Act {
+        let mut act = self.clone();
+        if !act.fixed {
+            act.split = (act.split ^ (i as u64 + 1))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .rotate_left(29);
+        }
+        act
+    }
+
+    /// The label a successor from this action is traced under
+    pub fn label(&self) -> Label {
+        Label {
+            name: self.name.clone(),
+            args: self.args.clone(),
+        }
+    }
+
+    fn enter(&self, n: &str) -> Act {
+        if self.fixed {
+            self.clone()
+        } else {
+            Act {
+                name: Rc::from(n),
+                args: None,
+                fixed: false,
+                split: self.split,
+            }
+        }
+    }
+
+    fn fix(&self) -> Act {
+        Act {
+            fixed: true,
+            ..self.clone()
+        }
+    }
+}
+
+/// A part of an `UNCHANGED`: a variable, or another expression in its scope
+enum Same<'p> {
+    Var(u32),
+    Expr(&'p Expr, Env<'p>),
+}
+
+/// Receives each successor: the next state's values and the action's name; returns false
+/// to stop the enumeration
+pub(crate) struct Sink<'s> {
+    emit: &'s mut dyn FnMut(&[Value], &Act) -> R<bool>,
+}
+
+impl<'s> Sink<'s> {
+    pub fn new(emit: &'s mut dyn FnMut(&[Value], &Act) -> R<bool>) -> Self {
+        Sink { emit }
+    }
+}
+
+/// A function constructor's bounds and body, with the frames it is evaluated in
+type Lambda<'p> = (&'p [crate::ir::Bind], &'p Expr, Env<'p>);
+
+/// Whether walking `e` as an action may fork, or reach what does
+fn may_fork(e: &Expr) -> bool {
+    match e {
+        Expr::Or(_)
+        | Expr::Quant(false, ..)
+        | Expr::Implies(..)
+        | Expr::In(..)
+        | Expr::Builtin(Bi::Subseteq, _)
+        | Expr::Call(..)
+        | Expr::CallLocal(..)
+        | Expr::App(..) => true,
+        _ => {
+            let mut any = false;
+            e.each_child(&mut |c| any = any || may_fork(c));
+            any
+        }
+    }
+}
+
+/// The conjuncts still to take
+enum Cont<'c, 'p> {
+    Exprs {
+        xs: &'p [Expr],
+        env: Env<'p>,
+        next: Option<&'c Cont<'c, 'p>>,
+    },
+    Pairs {
+        items: &'c [(&'p Expr, Env<'p>)],
+        next: Option<&'c Cont<'c, 'p>>,
+    },
+}
+
+struct Enum<'m, 'p, 's, 'k> {
+    m: &'m Machine<'p>,
+    s: &'m [Value],
+    next: &'m mut Vec<Option<Value>>,
+    sink: &'k mut Sink<'s>,
+    /// Enumerating initial states: unprimed variables are the ones assigned, and read from
+    /// the state being built
+    init: bool,
+    /// The action being evaluated where an error was raised, innermost first
+    failed_in: Option<Rc<str>>,
+    failed_split: Option<u64>,
+    /// Testing ENABLED: an action that completes is a witness, whatever it left unassigned,
+    /// as TLC's `enabled` takes it
+    witness: bool,
+    /// The successor Next completed with a variable unassigned, which stopped it
+    partial: Option<Partial>,
+}
+
+/// A successor Next completed with a variable unassigned, which TLC reports as an error and
+/// traces with `null` for each such variable
+#[derive(Clone, Debug)]
+pub(crate) struct Partial {
+    pub vars: Vec<Option<Value>>,
+    pub label: Label,
+}
+
+/// Why enumerating a state's successors stopped
+#[derive(Debug)]
+pub(crate) struct NextFault {
+    pub fault: Fault,
+    /// The action it was raised in, innermost first
+    pub action: Option<Rc<str>>,
+    /// Which of TLC's actions it was raised in ([`Act::split`])
+    pub split: Option<u64>,
+    /// The successor left incomplete, when that is what raised it
+    pub partial: Option<Partial>,
+}
+
+/// Enumerates the successors of state `s` under action `a`, from the partial next state
+/// `next` (all unassigned on entry), naming them from `Act::new(start)`; an error comes with
+/// the name of the action it was raised in, and the successor it left incomplete
+pub(crate) fn enumerate_named<'p>(
+    m: &Machine<'p>,
+    a: &'p Expr,
+    env: &Env<'p>,
+    s: &[Value],
+    next: &mut Vec<Option<Value>>,
+    start: &str,
+    sink: &mut Sink<'_>,
+) -> Result<(), NextFault> {
+    let mut e = Enum {
+        m,
+        s,
+        next,
+        sink,
+        init: false,
+        failed_in: None,
+        failed_split: None,
+        witness: false,
+        partial: None,
+    };
+    match e.go(a, env, None, &Act::new(start)) {
+        Ok(_) => Ok(()),
+        Err(fault) => Err(NextFault {
+            fault,
+            action: e.failed_in.take(),
+            split: e.failed_split.take(),
+            partial: e.partial.take(),
+        }),
+    }
+}
+
+/// Enumerates the initial states the predicate `a` allows, as TLC's `getInitStates`: `x = e`
+/// and `x \in S` assign an unassigned variable, as `x' = e` does in an action
+pub(crate) fn enumerate_init<'p>(
+    m: &Machine<'p>,
+    a: &'p Expr,
+    next: &mut Vec<Option<Value>>,
+    sink: &mut Sink<'_>,
+) -> Result<(), NextFault> {
+    let mut e = Enum {
+        m,
+        s: &[],
+        next,
+        sink,
+        init: true,
+        failed_in: None,
+        failed_split: None,
+        witness: false,
+        partial: None,
+    };
+    match e.go(a, &None, None, &Act::new("Init")) {
+        Ok(_) => Ok(()),
+        Err(fault) => Err(NextFault {
+            fault,
+            action: e.failed_in.take(),
+            split: e.failed_split.take(),
+            partial: e.partial.take(),
+        }),
+    }
+}
+
+/// The witnesses of ENABLED `a` in state `s`: each way the action completes, assigned or not,
+/// given to `sink` as an empty state
+pub(crate) fn witnesses<'p>(
+    m: &Machine<'p>,
+    a: &'p Expr,
+    env: &Env<'p>,
+    s: &[Value],
+    next: &mut Vec<Option<Value>>,
+    sink: &mut Sink<'_>,
+) -> R<()> {
+    let mut e = Enum {
+        m,
+        s,
+        next,
+        sink,
+        init: false,
+        failed_in: None,
+        failed_split: None,
+        witness: true,
+        partial: None,
+    };
+    e.go(a, env, None, &Act::new("Next"))?;
+    Ok(())
+}
+
+impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
+    fn cx(&self) -> Ctx<'_> {
+        if self.init {
+            return Ctx {
+                cur: St::Partial(self.next),
+                next: St::None,
+                primed: false,
+                enabled: false,
+            };
+        }
+        Ctx {
+            cur: St::Full(self.s),
+            next: St::Partial(self.next),
+            primed: false,
+            enabled: self.witness,
+        }
+    }
+
+    /// The variable an assignment's left side names, when it is one this mode assigns and
+    /// it is not yet assigned
+    /// Assigns variable `i` each member of `set` in turn, in TLC's `elements()` order, until
+    /// the rest of the action asks to stop
+    fn assign_each(&mut self, i: u32, set: &Value, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
+        // each member is made as it is assigned, so a limit stops the walk
+        self.m.walk_shared(set)?;
+        let ms = Members::of(set, self.m.budget())?;
+        for j in 0..ms.len() {
+            if !self.assign(i, ms.get(j), k, act)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn target(&self, lhs: &'p Expr, env: &Env<'p>) -> R<Option<u32>> {
+        let Some((i, primed)) = self.var_of(lhs, env, false)? else {
+            return Ok(None);
+        };
+        let i = match (primed, self.init) {
+            (true, false) | (false, true) => i,
+            _ => return Ok(None),
+        };
+        Ok(self.next[i as usize].is_none().then_some(i))
+    }
+
+    /// The function constructor `f` evaluates to, with the frames it is evaluated in, when TLC
+    /// holds its value unbuilt: applying one in an action, TLC walks its body as an action,
+    /// forking where it forks. A constant definition TLC keeps may have been built by then,
+    /// so one whose body could fork is refused
+    fn lambda_of(&self, f: &'p Expr, env: &Env<'p>, fuel: u32) -> R<Option<Lambda<'p>>> {
+        if fuel > 8 {
+            return Ok(None);
+        }
+        Ok(match f {
+            Expr::FuncCons(binds, body) => Some((binds, body, env.clone())),
+            Expr::Local(s) => match lookup(env, *s) {
+                (Binding::Let(d, ..), frame) if d.params.is_empty() => {
+                    self.lambda_of(&d.body, &Some(frame.clone()), fuel + 1)?
+                }
+                _ => None,
+            },
+            Expr::Call(id, args) if args.is_empty() => {
+                let op = &self.m.prog.ops[*id as usize];
+                match self.lambda_of(&op.body, &None, fuel + 1)? {
+                    Some((_, body, _)) if op.kept && may_fork(body) => {
+                        return Err(Fault::unsupported(format!(
+                            "applying the constant function {} in an action, which TLC walks \
+                             as an action only until it builds it",
+                            op.name
+                        )));
+                    }
+                    Some(_) if op.kept => None,
+                    l => l,
+                }
+            }
+            _ => None,
+        })
+    }
+
+    /// Follows zero-argument definitions, local LET aliases, `LET ... IN` wrappers, and
+    /// operator arguments to the underlying expression in its own frame, stopping at the
+    /// evaluator's depth limit so a cycle or deep chain is refused rather than misreported as
+    /// a TLC evaluation error
+    fn resolve_alias(&self, e: &'p Expr, env: Env<'p>) -> R<(&'p Expr, Env<'p>)> {
+        let _g = self.m.enter()?;
+        match e {
+            Expr::Call(id, args) if args.is_empty() => {
+                let op = &self.m.prog.ops[*id as usize];
+                if op.params.is_empty() && !op.kept {
+                    return self.resolve_alias(&op.body, None);
+                }
+            }
+            Expr::Local(s) => {
+                let (b, frame) = lookup(&env, *s);
+                match b {
+                    Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => {
+                        return self.resolve_alias(x, tenv.clone());
+                    }
+                    Binding::Let(d, ..) if d.params.is_empty() => {
+                        return self.resolve_alias(&d.body, Some(frame.clone()));
+                    }
+                    Binding::Op(Closure::Global(id)) => {
+                        let op = &self.m.prog.ops[*id as usize];
+                        if op.params.is_empty() && !op.kept {
+                            return self.resolve_alias(&op.body, None);
+                        }
+                    }
+                    Binding::Op(Closure::Let(d, f)) if d.params.is_empty() => {
+                        return self.resolve_alias(&d.body, Some(f.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            Expr::Let(g, body) => {
+                let fenv = let_frame(g, &env, LetFrom::Action);
+                return self.resolve_alias(body, fenv);
+            }
+            _ => {}
+        }
+        Ok((e, env))
+    }
+
+    /// The variable `e` names, and whether primed: through zero-argument definitions (such as
+    /// an INSTANCE substitution), local LET aliases in their own frames, and operator
+    /// arguments such as `Set(x')` passing `x'` for `p` to assign in `p = 1`
+    fn var_of(&self, e: &'p Expr, env: &Env<'p>, primed: bool) -> R<Option<(u32, bool)>> {
+        let (e, env) = self.resolve_alias(e, env.clone())?;
+        match e {
+            Expr::Var(i) => Ok(Some((*i, primed))),
+            Expr::Primed(i) => {
+                if primed {
+                    return Err(Fault::unsupported("a primed expression inside a prime"));
+                }
+                Ok(Some((*i, true)))
+            }
+            Expr::Prime(x) => {
+                if primed {
+                    return Err(Fault::unsupported("a primed expression inside a prime"));
+                }
+                self.var_of(x, &env, true)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn guard(
+        &mut self,
+        e: &'p Expr,
+        env: &Env<'p>,
+        k: Option<&Cont<'_, 'p>>,
+        act: &Act,
+    ) -> R<bool> {
+        let b = {
+            let cx = self.cx();
+            self.m.bool(e, env, &cx)?
+        };
+        if b { self.proceed(k, act) } else { Ok(true) }
+    }
+
+    fn proceed(&mut self, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
+        match k {
+            None => self.emit(act),
+            Some(Cont::Exprs { xs, env, next }) => match xs.split_first() {
+                None => self.proceed(*next, act),
+                Some((x, rest)) => {
+                    let node = Cont::Exprs {
+                        xs: rest,
+                        env: env.clone(),
+                        next: *next,
+                    };
+                    self.go(x, env, Some(&node), act)
+                }
+            },
+            Some(Cont::Pairs { items, next }) => match items.split_first() {
+                None => self.proceed(*next, act),
+                Some(((x, env), rest)) => {
+                    let node = Cont::Pairs {
+                        items: rest,
+                        next: *next,
+                    };
+                    self.go(x, env, Some(&node), act)
+                }
+            },
+        }
+    }
+
+    fn emit(&mut self, act: &Act) -> R<bool> {
+        if self.witness {
+            return (self.sink.emit)(&[], act);
+        }
+        let mut t = Vec::with_capacity(self.next.len());
+        for v in self.next.iter() {
+            match v {
+                Some(v) => t.push(v.clone()),
+                None => {
+                    let missing: Vec<&str> = self
+                        .next
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| v.is_none())
+                        .map(|(j, _)| self.m.prog.vars[j].as_str())
+                        .collect();
+                    if self.init {
+                        self.partial = Some(Partial {
+                            vars: self.next.clone(),
+                            label: act.label(),
+                        });
+                        return Err(Fault::eval("current state is not a legal state"));
+                    }
+                    self.partial = Some(Partial {
+                        vars: self.next.clone(),
+                        label: act.label(),
+                    });
+                    let (noun, verb) = match missing.len() {
+                        1 => ("variable", "is"),
+                        _ => ("variables", "are"),
+                    };
+                    return Err(Fault::eval(format!(
+                        "Successor state is not completely specified by the next-state action. The following {noun} {verb} not defined: {}.",
+                        missing.join(", ")
+                    )));
+                }
+            }
+        }
+        (self.sink.emit)(&t, act)
+    }
+
+    /// Assigns `x'` to `v` for the rest of the conjuncts
+    fn assign(&mut self, i: u32, v: Value, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
+        self.next[i as usize] = Some(v);
+        let r = self.proceed(k, act);
+        self.next[i as usize] = None;
+        r
+    }
+
+    fn go(&mut self, e: &'p Expr, env: &Env<'p>, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
+        let r = self.step(e, env, k, act);
+        if r.is_err() && self.failed_in.is_none() {
+            self.failed_in = Some(act.name.clone());
+            self.failed_split = Some(act.split);
+        }
+        r
+    }
+
+    fn step(&mut self, e: &'p Expr, env: &Env<'p>, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
+        let _g = self.m.enter()?;
+        // once every variable is assigned TLC evaluates the rest as a Boolean rather than
+        // walking its branches, so `x = 0 /\ (TRUE \/ TRUE)` gives one initial state and
+        // `x' = x /\ (TRUE \/ TRUE)` one successor, and a disjunct after one that holds is
+        // never evaluated (with no variables TLC gives no initial state at all). Under
+        // -nowarning Next keeps walking, so that action generates two successors
+        // (Tool.java getInitStates and getNextStates0, allAssigned). ENABLED keeps walking
+        // too, so a disjunct whose witness a later conjunct rejects gives way to the next
+        // (Tool.java enabled has no allAssigned)
+        let tests =
+            self.init || (!self.witness && self.m.prog.after_assigned == AfterAssigned::Test);
+        if tests && !self.next.is_empty() && self.next.iter().all(Option::is_some) {
+            return self.guard(e, env, k, act);
+        }
+        match e {
+            Expr::And(xs) => {
+                let act = act.fix();
+                match xs.split_first() {
+                    None => self.proceed(k, &act),
+                    Some((x, rest)) => {
+                        let node = Cont::Exprs {
+                            xs: rest,
+                            env: env.clone(),
+                            next: k,
+                        };
+                        self.go(x, env, Some(&node), &act)
+                    }
+                }
+            }
+            Expr::Or(xs) => {
+                for (i, x) in xs.iter().enumerate() {
+                    if !self.go(x, env, k, &act.branch(i))? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            // TLC replaces a constant definition with the value it computed at startup, so
+            // in an action it is that value, and what it prints is printed once
+            Expr::Call(id, args) if args.is_empty() && self.m.prog.ops[*id as usize].kept => {
+                self.guard(e, env, k, act)
+            }
+            Expr::Call(id, args) => self.call(*id, args, env, k, act),
+            Expr::Local(s) => {
+                let (b, frame) = lookup(env, *s);
+                match b {
+                    Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => {
+                        let tenv = tenv.clone();
+                        self.go(x, &tenv, k, act)
+                    }
+                    Binding::Let(d, ..) if d.params.is_empty() => {
+                        let fenv = Some(frame.clone());
+                        let act = act.enter(&d.name);
+                        self.go(&d.body, &fenv, k, &act)
+                    }
+                    Binding::Op(Closure::Global(id))
+                        if self.m.prog.ops[*id as usize].params.is_empty() =>
+                    {
+                        self.call(*id, &[], env, k, act)
+                    }
+                    _ => self.guard(e, env, k, act),
+                }
+            }
+            Expr::CallLocal(s, args) => {
+                let (b, frame) = lookup(env, *s);
+                match b {
+                    Binding::Op(Closure::Global(id)) => {
+                        let id = *id;
+                        self.call(id, args, env, k, act)
+                    }
+                    Binding::Op(Closure::Lambda(l, lenv)) => {
+                        let lenv = lenv.clone();
+                        let slots = self.lazy_args(args, None, env)?;
+                        let fenv = push(&lenv, slots);
+                        self.go(&l.body, &fenv, k, &act.fix())
+                    }
+                    Binding::Op(Closure::Let(d, f)) => {
+                        let (d, f) = (*d, f.clone());
+                        self.call_let(d, f, args, env, k, act)
+                    }
+                    Binding::Let(d, ..) if !d.params.is_empty() => {
+                        let (d, f) = (*d, frame.clone());
+                        self.call_let(d, f, args, env, k, act)
+                    }
+                    _ => self.guard(e, env, k, act),
+                }
+            }
+            Expr::Let(g, body) => {
+                let env = let_frame(g, env, LetFrom::Action);
+                self.go(body, &env, k, act)
+            }
+            Expr::Quant(false, binds, body) => {
+                let sets = {
+                    let cx = self.cx();
+                    self.m.bind_sets(binds, env, &cx)?
+                };
+                let act = if binds.iter().all(|b| self.m.prog.is_constant(&b.set, env)) {
+                    act.clone()
+                } else {
+                    act.fix()
+                };
+                let m = self.m;
+                let mut cont = true;
+                let mut i = 0;
+                m.each_binding(binds, &sets, env, &mut |env| {
+                    cont = self.go(body, env, k, &act.branch(i))?;
+                    i += 1;
+                    Ok(cont)
+                })?;
+                Ok(cont)
+            }
+            Expr::Quant(true, binds, body) => {
+                let act = act.fix();
+                let sets = {
+                    let cx = self.cx();
+                    self.m.bind_sets(binds, env, &cx)?
+                };
+                let mut items: Vec<(&'p Expr, Env<'p>)> = Vec::new();
+                let budget = self.m.budget();
+                self.m.each_binding(binds, &sets, env, &mut |env| {
+                    budget.push(&mut items, (&**body, env.clone()))?;
+                    Ok(true)
+                })?;
+                // TLC takes the first instance, then conses the others onto its list of
+                // actions, so it walks them last first
+                if items.len() > 2 {
+                    items[1..].reverse();
+                }
+                let node = Cont::Pairs {
+                    items: &items,
+                    next: k,
+                };
+                self.proceed(Some(&node), &act)
+            }
+            Expr::If(c, a, b) => {
+                let act = act.fix();
+                let c = {
+                    let cx = self.cx();
+                    self.m.bool(c, env, &cx)?
+                };
+                self.go(if c { a } else { b }, env, k, &act)
+            }
+            Expr::Case(arms, other) => {
+                let act = act.fix();
+                for (p, x) in arms {
+                    let c = {
+                        let cx = self.cx();
+                        self.m.bool(p, env, &cx)?
+                    };
+                    if c {
+                        return self.go(x, env, k, &act);
+                    }
+                }
+                match other {
+                    Some(o) => self.go(o, env, k, &act),
+                    None => Err(Fault::eval(
+                        "Attempted to evaluate a CASE with no conditions true",
+                    )),
+                }
+            }
+            Expr::Implies(a, b) => {
+                let act = act.fix();
+                let c = {
+                    let cx = self.cx();
+                    self.m.bool(a, env, &cx)?
+                };
+                if c {
+                    self.go(b, env, k, &act)
+                } else {
+                    self.proceed(k, &act)
+                }
+            }
+            Expr::Eq(lhs, rhs) => {
+                let act = act.fix();
+                if let Some(i) = self.target(lhs, env)? {
+                    let v = {
+                        let cx = self.cx();
+                        self.m.eval(rhs, env, &cx)?.normalized(self.m.budget())?
+                    };
+                    return self.assign(i, v, k, &act);
+                }
+                self.guard(e, env, k, &act)
+            }
+            Expr::In(lhs, set) => {
+                let act = act.fix();
+                if let Some(i) = self.target(lhs, env)? {
+                    let s = {
+                        let cx = self.cx();
+                        self.m.eval(set, env, &cx)?
+                    };
+                    return self.assign_each(i, &s, k, &act);
+                }
+                self.guard(e, env, k, &act)
+            }
+            // TLC assigns an unassigned `x \subseteq S` (`x' \subseteq S` in Next or ENABLED)
+            // each member of `SUBSET S` as it does `x \in SUBSET S`, and tests an assigned
+            // one as a guard
+            Expr::Builtin(Bi::Subseteq, xs) => {
+                let act = act.fix();
+                let [lhs, set] = &xs[..] else {
+                    unreachable!("\\subseteq has two operands")
+                };
+                if let Some(i) = self.target(lhs, env)? {
+                    let s = {
+                        let cx = self.cx();
+                        self.m.eval(set, env, &cx)?
+                    };
+                    let subsets = crate::builtins::subset_of(s)?;
+                    return self.assign_each(i, &subsets, k, &act);
+                }
+                self.guard(e, env, k, &act)
+            }
+            Expr::Unchanged(x) => {
+                let act = act.fix();
+                let mut parts = Vec::new();
+                self.flatten_unchanged(x, env, &mut parts)?;
+                self.unchanged(&parts, k, &act)
+            }
+            // TLC's split into actions stops at `[A]_v`, so both of its alternatives keep the
+            // name of the action holding it
+            Expr::SquareAct(a, v) => {
+                let act = act.fix();
+                if !self.go(a, env, k, &act)? {
+                    return Ok(false);
+                }
+                let mut parts = Vec::new();
+                self.flatten_unchanged(v, env, &mut parts)?;
+                self.unchanged(&parts, k, &act)
+            }
+            Expr::AngleAct(..) => Err(Fault::unsupported("<<A>>_v as an action")),
+            Expr::App(f, args) => match self.lambda_of(f, env, 0)? {
+                Some((binds, body, fenv)) => {
+                    let act = act.fix();
+                    let env2 = {
+                        let cx = self.cx();
+                        self.m.fcn_frame(binds, &fenv, args, env, &cx)?
+                    };
+                    self.go(body, &env2, k, &act)
+                }
+                None => self.guard(e, env, k, act),
+            },
+            Expr::Lit(Value::Bool(b)) => {
+                if *b {
+                    self.proceed(k, act)
+                } else {
+                    Ok(true)
+                }
+            }
+            Expr::Temporal(t, _) => Err(Fault::unsupported(format!(
+                "the temporal formula {t:?} as an action"
+            ))),
+            _ => self.guard(e, env, k, &act.fix()),
+        }
+    }
+
+    /// The bindings of an action operator's arguments: values lazily, as TLC substitutes
+    /// them, so an argument may read primed variables later conjuncts assign
+    fn lazy_args(
+        &self,
+        args: &'p [Expr],
+        arities: Option<&[u32]>,
+        env: &Env<'p>,
+    ) -> R<Vec<Binding<'p>>> {
+        let cx = self.cx();
+        args.iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let k = arities.and_then(|ar| ar.get(i).copied()).unwrap_or(0);
+                // a constant argument is evaluated once rather than at each use
+                let defer = match self.m.prog.is_constant(a, env) {
+                    true => Defer::FirstUse,
+                    false => Defer::EachUse,
+                };
+                self.m.arg_binding(a, k, env, &cx, defer)
+            })
+            .collect()
+    }
+
+    /// The values of an action's constant arguments, which only label its steps, so one TLC
+    /// would never evaluate leaves the label without them rather than fail the step, and one
+    /// that prints, sets or draws leaves it without them rather than do so
+    fn arg_values(&self, args: &'p [Expr], env: &Env<'p>) -> Option<Rc<[Value]>> {
+        let cx = self.cx();
+        let was = self.m.effects.replace(Effects::Label);
+        let vals = args
+            .iter()
+            .map(|a| self.m.eval(a, env, &cx).ok())
+            .collect::<Option<Vec<_>>>()
+            .map(Rc::from);
+        self.m.effects.set(was);
+        vals
+    }
+
+    fn call_let(
+        &mut self,
+        d: &'p crate::ir::LetDef,
+        frame: Rc<crate::eval::Frame<'p>>,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        k: Option<&Cont<'_, 'p>>,
+        act: &Act,
+    ) -> R<bool> {
+        let mut act = act.enter(&d.name);
+        if !args.iter().all(|a| self.m.prog.is_constant(a, env)) {
+            act = act.fix();
+        } else if !act.fixed {
+            act.args = self.arg_values(args, env);
+        }
+        let slots = self.lazy_args(args, Some(&d.params), env)?;
+        let fenv = push(&Some(frame), slots);
+        self.go(&d.body, &fenv, k, &act)
+    }
+
+    fn call(
+        &mut self,
+        id: OpId,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        k: Option<&Cont<'_, 'p>>,
+        act: &Act,
+    ) -> R<bool> {
+        let op = &self.m.prog.ops[id as usize];
+        let mut act = act.enter(&op.name);
+        if op.params.is_empty() {
+            return self.go(&op.body, &None, k, &act);
+        }
+        if args.len() != op.params.len() {
+            return Err(Fault::unsupported(format!(
+                "{} applied to {} arguments",
+                op.name,
+                args.len()
+            )));
+        }
+        if !args.iter().all(|a| self.m.prog.is_constant(a, env)) {
+            act = act.fix();
+        } else if !act.fixed {
+            act.args = self.arg_values(args, env);
+        }
+        let slots = self.lazy_args(args, Some(&op.params), env)?;
+        let fenv = push(&None, slots);
+        self.go(&op.body, &fenv, k, &act)
+    }
+
+    /// The parts of `UNCHANGED x` in order, through tuples and definitions: each variable,
+    /// and each other expression, which is compared as `e' = e`. A definition that reaches
+    /// itself, as `C <- Ref` with `Ref == C` does, stops at the evaluator's depth limit
+    fn flatten_unchanged(&self, x: &'p Expr, env: &Env<'p>, out: &mut Vec<Same<'p>>) -> R<()> {
+        let _g = self.m.enter()?;
+        let (e, eenv) = self.resolve_alias(x, env.clone())?;
+        match e {
+            Expr::Var(i) => out.push(Same::Var(*i)),
+            Expr::Tuple(xs) => {
+                for y in xs {
+                    self.flatten_unchanged(y, &eenv, out)?;
+                }
+            }
+            _ => out.push(Same::Expr(x, env.clone())),
+        }
+        Ok(())
+    }
+
+    /// Takes each part of an `UNCHANGED` in order, as TLC does: an unassigned variable is
+    /// assigned its value, an assigned one compared, and an expression compared with its
+    /// primed value, which reads only the variables assigned before it
+    fn unchanged(&mut self, parts: &[Same<'p>], k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
+        let Some((part, more)) = parts.split_first() else {
+            return self.proceed(k, act);
+        };
+        match part {
+            Same::Expr(x, env) => {
+                let same = {
+                    let cx = self.cx();
+                    let now = self.m.eval(x, env, &cx)?;
+                    let pcx = cx.primed();
+                    let then = self.m.eval(x, env, &pcx)?;
+                    value::eq(&now, &then, self.m.budget())?
+                };
+                if same {
+                    self.unchanged(more, k, act)
+                } else {
+                    Ok(true)
+                }
+            }
+            &Same::Var(i) => match &self.next[i as usize] {
+                None => {
+                    self.next[i as usize] = Some(self.s[i as usize].clone());
+                    let r = self.unchanged(more, k, act);
+                    self.next[i as usize] = None;
+                    r
+                }
+                Some(v) => {
+                    if value::eq(v, &self.s[i as usize], self.m.budget())? {
+                        self.unchanged(more, k, act)
+                    } else {
+                        Ok(true)
+                    }
+                }
+            },
+        }
+    }
+}

@@ -1469,6 +1469,7 @@ dependencies = [
  "warpspec-cranelift",
  "warpspec-cuda",
  "warpspec-intern",
+ "warpspec-interp",
  "warpspec-lir",
  "warpspec-metal",
  "warpspec-modules",
@@ -1518,6 +1519,15 @@ dependencies = [
 [[package]]
 name = "warpspec-intern"
 version = "0.2.1"
+
+[[package]]
+name = "warpspec-interp"
+version = "0.2.1"
+dependencies = [
+ "serde_json",
+ "warpspec-modules",
+ "warpspec-syntax",
+]
 
 [[package]]
 name = "warpspec-lir"

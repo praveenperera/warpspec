@@ -385,6 +385,10 @@ pub(crate) fn cv_subset_in(x: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
 }
 
 fn cv_subset_in_as(x: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
+    // an interval past -maxSetSize is walked in its order, as TLC walks it, never listed
+    if matches!(x, CV::Sym(s) if matches!(**s, Sym::Interval(..))) {
+        return x.subseteq_in(b, Some(ord)).map(Some);
+    }
     let xs = x.elems()?;
     if matches!(x, CV::Set(_)) && sort_stops(&xs, ord) {
         return Err(eval_error(format!(
@@ -431,6 +435,13 @@ fn listed_mem<'s>(
     let (Some(lo), Some(hi)) = (xs.first(), xs.last()) else {
         return Ok(Some(false));
     };
+    // TLC compares the value with the members it searches, and an interval of more than
+    // 2^31 - 1 members stops it when sized, which the search here does not model
+    if x.holds_unsized_interval() || xs.iter().any(CV::holds_unsized_interval) {
+        return Err(format!(
+            "membership of {x} in a set holding {lo}, which compares an interval TLC cannot size"
+        ));
+    }
     // a set sorts by kind first, so one whose ends are scalars of one kind holds only those
     let (k, kx) = (top_cv(lo), top_cv(x));
     if k == top_cv(hi) && matches!(k, Top::Int | Top::Bool | Top::Str) {
@@ -573,6 +584,10 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
             CV::Str(_) => Ok(Some(true)),
             _ => shapeless("value"),
         },
+        // an interval past -maxSetSize tests an integer by its bounds, as TLC does
+        Sym::Interval(..) => x.member(s, ord).map(Some),
+        // TLC tests membership in a lazy set without listing it
+        Sym::Unlisted(inner) => cv_tlc_mem(x, inner, ord),
         Sym::Perms(_) | Sym::Any => x.member(s, ord).map(Some),
     }
 }

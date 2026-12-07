@@ -68,6 +68,31 @@ pub struct Base {
     pub check_deadlock: bool,
 }
 
+impl Base {
+    /// The names of the operators the cfg has TLC evaluate: its SPECIFICATION, INIT, NEXT,
+    /// INVARIANTs, PROPERTYs, CONSTRAINTs, ACTION_CONSTRAINTs, SYMMETRY, VIEW, ALIAS,
+    /// POSTCONDITIONs and `_POSSIBLE`s
+    pub fn named(&self) -> impl Iterator<Item = &str> {
+        [
+            &self.spec,
+            &self.init,
+            &self.next,
+            &self.symmetry,
+            &self.view,
+            &self.alias,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(&self.invariants)
+        .chain(&self.properties)
+        .chain(&self.constraints)
+        .chain(&self.action_constraints)
+        .chain(&self.postconditions)
+        .chain(&self.possible)
+        .map(String::as_str)
+    }
+}
+
 /// A parsed cfg
 pub struct Cfg {
     pub base: Base,

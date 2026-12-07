@@ -7,8 +7,8 @@
 //! continuation, while membership/intersection/difference test only the candidate at hand.
 //! Unknown, recursive, or opaque set forms refuse cleanly instead of losing repeats or order
 
-use crate::harness::{counts, run};
-use crate::support::{BACKENDS, arg, check, modes, write_spec};
+use crate::harness::{AUTO_COLD, counts, run};
+use crate::support::{BACKENDS, arg, check, modes, stopped_counts, tier0_stops, write_spec};
 
 fn spec(name: &str, vars: &str, defs: &str) -> String {
     format!("---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLES {vars}\n{defs}\n====\n")
@@ -66,7 +66,8 @@ fn an_unbuilt_union_counts_its_repeats_as_tlc_does() {
 /// set), unions with a state variable (whose `Reducible` class is known only at run time,
 /// even beside a built literal such as `s \cup {<<1,1>>}`), and opaque set expressions
 /// (fresh function application or non-built recursive calls) are refused with exit 1
-/// rather than silently dropping repeats or changing operand order
+/// rather than silently dropping repeats or changing operand order. The default check's
+/// tier 0 walks the unshared ones as TLC does and gives TLC's answer
 #[test]
 fn a_shared_or_ambiguous_unbuilt_union_is_refused() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -128,7 +129,8 @@ fn a_shared_or_ambiguous_unbuilt_union_is_refused() {
             ),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         ),
-        // even beside a built literal, a state variable may hold a non-Reducible set at run time
+        // even beside a built literal, a state variable may hold a non-Reducible set at run
+        // time, so the compiled check refuses it while tier 0 walks the value it holds
         (
             "CupVarBesideBuilt",
             spec(
@@ -202,16 +204,45 @@ fn a_shared_or_ambiguous_unbuilt_union_is_refused() {
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         ),
     ];
+    // tier 0 walks an unbuilt union with no shared member in place, as written, so on these
+    // the default check reaches TLC 2026.11.28's exit 75 (1 generated, 1 distinct) on the
+    // initial state where the compiled check refuses; it refuses the rest too
+    let tier0_checks = ["NestedWitness", "FunctionWitness", "RecursiveWitness"];
+    // the same walk passes as TLC 2026.11.28 does, with its (generated, distinct): it finds
+    // `<<0,0>>` first, and meets the repeat of a union built over a variable, inside a function
+    // or in a recursion
+    let tier0_passes = [
+        ("EnCupLazyUnknown", 2, 1),
+        ("CupVar", 4, 3),
+        ("CupVarBesideBuilt", 4, 3),
+        ("CupVarDynamic", 7, 6),
+        ("FcnUnion", 3, 2),
+        ("RecurUnion", 3, 2),
+    ];
     for (name, tla, cfg_src) in cases {
         let (tla, cfg) = write_spec(dir.path(), name, &tla, cfg_src);
         for backend in BACKENDS {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
-                assert_eq!(code, Some(1), "{name} mode {i} {backend}: {v}");
-                assert_eq!(
-                    v["error"]["kind"], "generation",
-                    "{name} mode {i} {backend}: {v}"
-                );
+                let what = format!("{name} mode {i} {backend}: {v}");
+                // tier 0 runs no compact or spilled search, which the compiled check refuses
+                if backend == AUTO_COLD && i == 0 && tier0_checks.contains(&name) {
+                    assert_eq!(code, Some(75), "{what}");
+                    assert_eq!(v["error"]["invariant"], "Inv", "{what}");
+                    assert_eq!(stopped_counts(&v).1, 1, "{what}");
+                    continue;
+                }
+                let passes = tier0_passes.iter().find(|p| p.0 == name);
+                if let (true, Some(&(_, generated, distinct))) =
+                    (backend == AUTO_COLD && i == 0, passes)
+                {
+                    assert_eq!(code, Some(0), "{what}");
+                    assert_eq!(v["stats"]["generated"], generated, "{what}");
+                    assert_eq!(v["stats"]["distinct"], distinct, "{what}");
+                    continue;
+                }
+                assert_eq!(code, Some(1), "{what}");
+                assert_eq!(v["error"]["kind"], "generation", "{what}");
             }
         }
     }
@@ -993,7 +1024,8 @@ fn a_non_tuple_tested_in_a_product_is_tlcs_error() {
 /// A recursive set operator is proven built only for arguments of the forms the proof
 /// assumed: `R(n, S) == IF n = 0 THEN S ELSE R(n - 1, {2} \X {0})` returns a product once it
 /// recurses, whose repeats TLC enumerates (3 generated in TLC 2026.11.28) and whose operand
-/// order ENABLED follows (exit 75), so both refuse. A recursion that keeps its argument
+/// order ENABLED follows (exit 75), so the compiled check refuses both, where tier 0 walks
+/// them as TLC does. A recursion that keeps its argument
 /// built (`R(n - 1, S \cup {<<n,0>>})`) stays proven: 3 distinct of 4 generated, as in TLC
 #[test]
 fn a_recursive_set_proof_needs_recursive_arguments_of_the_assumed_form() {
@@ -1016,6 +1048,19 @@ fn a_recursive_set_proof_needs_recursive_arguments_of_the_assumed_form() {
         for backend in BACKENDS {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
+                // tier 0 walks the union in place, built operand first, and reaches TLC
+                // 2026.11.28's failed Assert in ENABLED on the initial state (exit 75)
+                if backend == AUTO_COLD && i == 0 && name == "RecursiveWitness" {
+                    assert_eq!(code, Some(75), "{name} {backend}: {v}");
+                    assert_eq!(v["error"]["invariant"], "Inv", "{name} {backend}: {v}");
+                    continue;
+                }
+                // and walks the product's repeats as TLC does: 3 generated, 2 distinct
+                if backend == AUTO_COLD && i == 0 && name == "RecursiveSet" {
+                    assert_eq!(code, Some(0), "{name} {backend}: {v}");
+                    assert_eq!(counts(&v), (2, 3, 2), "{name} {backend}: {v}");
+                    continue;
+                }
                 assert_eq!(code, Some(1), "{name} mode {i} {backend}: {v}");
                 assert_eq!(
                     v["error"]["kind"], "generation",
@@ -1258,6 +1303,9 @@ fn unused_lazy_cap_and_diff_do_not_evaluate_membership_eagerly() {
         for backend in BACKENDS {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
+                if tier0_stops(backend, code, &v) {
+                    continue;
+                }
                 assert_eq!(code, Some(0), "{name} mode {i} {backend}: {v}");
                 assert_eq!(counts(&v), want, "{name} mode {i} {backend}: {v}");
             }

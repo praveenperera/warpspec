@@ -1,0 +1,649 @@
+//! Resolves the lowered tree's names: locals to frame slots, state variables, the cfg's
+//! constants and overrides, global operators and the standard modules' operators
+//!
+//! A name nothing defines, a form the interpreter does not evaluate and an operator it does
+//! not know compile to [`Expr::Unsupported`], which fails only when evaluated, so a spec
+//! whose unused definitions hold such things still checks
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use warpspec_syntax::lower::{Ast, Bound, Def, PathEl as LPathEl};
+
+use crate::ir::{Bi, Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot, Temporal};
+use crate::value::{Interner, Value};
+
+/// What a global name means, apart from the locals in scope
+pub(crate) struct Globals<'a> {
+    pub vars: &'a HashMap<String, u32>,
+    /// The cfg's `X = v` values, which take a constant's place or override a definition
+    pub consts: &'a HashMap<String, Value>,
+    /// The cfg's `X <- Y` replacements
+    pub replace: &'a HashMap<String, String>,
+    pub ops: &'a HashMap<String, OpId>,
+    /// Each operator's parameter arities
+    pub op_params: &'a [Vec<u32>],
+    /// Names that resolve to no definition because two modules define them differently
+    pub ambiguous: &'a HashMap<String, String>,
+    /// The instances not expanded, by name (a bare one's by its module's), whose qualified
+    /// names are refused rather than read as the standard operator of the same name
+    pub skipped: &'a std::collections::HashSet<String>,
+    pub interner: &'a Interner,
+}
+
+#[derive(Clone)]
+enum Entry {
+    /// A value: a bound name, a value parameter or `@`
+    Val,
+    /// An operator parameter
+    OpParam,
+    /// A LET definition with these parameter arities
+    LetDef(Rc<[u32]>),
+}
+
+/// One frame of names
+struct Frame {
+    names: Vec<(String, Entry)>,
+}
+
+pub(crate) struct Compiler<'a> {
+    g: &'a Globals<'a>,
+    frames: Vec<Frame>,
+}
+
+fn unsupported(why: impl Into<String>) -> Expr {
+    Expr::Unsupported(Rc::from(why.into()))
+}
+
+/// The built-in operator a name means, with its arity, when the name is one
+pub(crate) fn builtin(name: &str) -> Option<(Bi, usize)> {
+    Some(match name {
+        "Nat" => (Bi::Nat, 0),
+        "Int" => (Bi::IntSet, 0),
+        "Real" => (Bi::Real, 0),
+        "BOOLEAN" => (Bi::Boolean, 0),
+        "STRING" => (Bi::Strings, 0),
+        "Seq" => (Bi::Seq, 1),
+        "Len" => (Bi::Len, 1),
+        "Append" => (Bi::Append, 2),
+        "Head" => (Bi::Head, 1),
+        "Tail" => (Bi::Tail, 1),
+        "SubSeq" => (Bi::SubSeq, 3),
+        "SelectSeq" => (Bi::SelectSeq, 2),
+        "IsFiniteSet" => (Bi::IsFiniteSet, 1),
+        "Cardinality" => (Bi::Cardinality, 1),
+        "Print" => (Bi::Print, 2),
+        "PrintT" => (Bi::PrintT, 1),
+        "Assert" => (Bi::Assert, 2),
+        "JavaTime" => (Bi::JavaTime, 0),
+        "TLCGet" => (Bi::TlcGet, 1),
+        "TLCSet" => (Bi::TlcSet, 2),
+        "Permutations" => (Bi::Permutations, 1),
+        "SortSeq" => (Bi::SortSeq, 2),
+        "RandomElement" => (Bi::RandomElement, 1),
+        "Any" => (Bi::Any, 0),
+        "ToString" => (Bi::ToString, 1),
+        "TLCEval" => (Bi::TlcEval, 1),
+        _ => return None,
+    })
+}
+
+/// The built-in operator an infix symbol of the standard modules means
+fn infix(op: &str) -> Option<Bi> {
+    Some(match op {
+        "+" => Bi::Plus,
+        "-" => Bi::Minus,
+        "*" => Bi::Times,
+        "\\div" => Bi::Div,
+        "%" => Bi::Mod,
+        "^" => Bi::Pow,
+        "<" => Bi::Lt,
+        ">" => Bi::Gt,
+        "<=" => Bi::Le,
+        ">=" => Bi::Ge,
+        ".." => Bi::Range,
+        "\\cup" => Bi::Union,
+        "\\cap" => Bi::Intersect,
+        "\\" => Bi::SetMinus,
+        "\\subseteq" => Bi::Subseteq,
+        "\\o" => Bi::Concat,
+        ":>" => Bi::ColonGt,
+        "@@" => Bi::AtAt,
+        _ => return None,
+    })
+}
+
+/// The CommunityModules operators taking an operator argument that TLC overrides in Java
+/// (`@TLAPlusOperator`), by module of origin and name, with the arity of each parameter. TLC
+/// runs the method wherever the module's definition is reached, through an INSTANCE or a cfg
+/// `x <- y` too, and whatever the module's text, so such a definition is evaluated as the
+/// method rather than as written. `MapThenFoldSet` has no method and is evaluated as written,
+/// lazily, as are the folds TLC defines through it without one
+pub(crate) fn java_override(module: &str, name: &str) -> Option<(Bi, &'static [u32])> {
+    Some(match (module, name) {
+        ("FiniteSetsExt", "FoldSet") => (Bi::FoldSet, &[2, 0, 0]),
+        ("FiniteSetsExt", "Quantify") => (Bi::Quantify, &[0, 1]),
+        ("Functions", "FoldFunction") => (Bi::FoldFunction, &[2, 0, 0]),
+        ("SequencesExt", "FoldSeq") => (Bi::FoldSeq, &[2, 0, 0]),
+        ("Functions", "FoldFunctionOnSet") => (Bi::FoldFunctionOnSet, &[2, 0, 0, 0]),
+        ("SequencesExt", "FoldLeft") => (Bi::FoldLeft, &[2, 0, 0]),
+        ("SequencesExt", "FoldRight") => (Bi::FoldRight, &[2, 0, 0]),
+        ("SequencesExt", "FoldLeftDomain") => (Bi::FoldLeftDomain, &[2, 0, 0]),
+        ("SequencesExt", "FoldRightDomain") => (Bi::FoldRightDomain, &[2, 0, 0]),
+        ("SequencesExt", "SelectInSeq") => (Bi::SelectInSeq, &[0, 1]),
+        ("SequencesExt", "SelectInSubSeq") => (Bi::SelectInSubSeq, &[0, 0, 0, 1]),
+        ("SequencesExt", "SelectLastInSeq") => (Bi::SelectLastInSeq, &[0, 1]),
+        ("SequencesExt", "SelectLastInSubSeq") => (Bi::SelectLastInSubSeq, &[0, 0, 0, 1]),
+        ("SequencesExt", "RemoveFirstMatch") => (Bi::RemoveFirstMatch, &[0, 1]),
+        _ => return None,
+    })
+}
+
+/// The body of a definition TLC overrides with the Java method `bi`: the method applied to
+/// the definition's `n` parameters, which a call binds as it binds any definition's
+pub(crate) fn java_body(bi: Bi, n: usize) -> Expr {
+    Expr::Builtin(
+        bi,
+        (0..n as u32)
+            .map(|idx| Expr::Local(Slot { depth: 0, idx }))
+            .collect(),
+    )
+}
+
+impl<'a> Compiler<'a> {
+    pub fn new(g: &'a Globals<'a>) -> Self {
+        Compiler {
+            g,
+            frames: Vec::new(),
+        }
+    }
+
+    /// A definition's body, its parameters in one frame; one without parameters opens none
+    pub fn def(&mut self, d: &Def) -> Expr {
+        if d.params.is_empty() {
+            return self.expr(&d.body);
+        }
+        self.with_frame(
+            d.params
+                .iter()
+                .zip(&d.op_arity)
+                .map(|(p, &a)| (p.clone(), param_entry(a)))
+                .collect(),
+            |c| c.expr(&d.body),
+        )
+    }
+
+    /// A top-level expression, in no frame
+    pub fn top(&mut self, a: &Ast) -> Expr {
+        self.expr(a)
+    }
+
+    fn with_frame<T>(&mut self, names: Vec<(String, Entry)>, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.frames.push(Frame { names });
+        let r = f(self);
+        self.frames.pop();
+        r
+    }
+
+    fn lookup(&self, name: &str) -> Option<(Slot, Entry)> {
+        for (depth, f) in self.frames.iter().rev().enumerate() {
+            if let Some(idx) = f.names.iter().rposition(|(n, _)| n == name) {
+                return Some((
+                    Slot {
+                        depth: depth as u32,
+                        idx: idx as u32,
+                    },
+                    f.names[idx].1.clone(),
+                ));
+            }
+        }
+        None
+    }
+
+    fn all(&mut self, v: &[Ast]) -> Vec<Expr> {
+        v.iter().map(|a| self.expr(a)).collect()
+    }
+
+    fn b(&mut self, a: &Ast) -> Box<Expr> {
+        Box::new(self.expr(a))
+    }
+
+    /// The global operator a name means, past the cfg's replacements, or the refusal of a
+    /// name two loaded modules define differently; every use of a global name, an operator
+    /// argument's too, resolves through here
+    fn global_op(&self, name: &str) -> Result<Option<OpId>, Expr> {
+        let mut n = name;
+        for _ in 0..16 {
+            // a name two loaded modules define differently, as a LOCAL definition may, is
+            // each module's own, which one namespace cannot tell apart
+            if let Some(why) = self.g.ambiguous.get(n) {
+                return Err(unsupported(why.clone()));
+            }
+            match self.g.replace.get(n) {
+                Some(r) => n = r,
+                None => break,
+            }
+        }
+        Ok(self.g.ops.get(n).copied())
+    }
+
+    /// The refusal of a name qualified by an instance that was not expanded
+    fn skipped_instance(&self, name: &str) -> Option<Expr> {
+        let (inst, _) = name.split_once('!')?;
+        self.g.skipped.contains(inst).then(|| {
+            unsupported(format!(
+                "{name}, of the INSTANCE {inst}, which the interpreter does not expand"
+            ))
+        })
+    }
+
+    fn ident(&mut self, name: &str) -> Expr {
+        if let Some((slot, e)) = self.lookup(name) {
+            // an operator named without arguments is passed as one, a local all the same
+            let _ = e;
+            return Expr::Local(slot);
+        }
+        if let Some(&i) = self.g.vars.get(name) {
+            return Expr::Var(i);
+        }
+        if let Some(v) = self.g.consts.get(name) {
+            return Expr::Lit(v.clone());
+        }
+        let global = match self.global_op(name) {
+            Ok(g) => g,
+            Err(refused) => return refused,
+        };
+        if let Some(id) = global {
+            return if self.g.op_params[id as usize].is_empty() {
+                Expr::Call(id, Vec::new())
+            } else {
+                Expr::OpRef(id)
+            };
+        }
+        if name == warpspec_syntax::lower::UNBOUNDED {
+            return unsupported("an unbounded CHOOSE or quantifier");
+        }
+        if let Some(why) = self.skipped_instance(name) {
+            return why;
+        }
+        if let Some((bi, 0)) = builtin(unqualified(name)) {
+            return Expr::Builtin(bi, Vec::new());
+        }
+        if let Some(r) = self.g.replace.get(name)
+            && let Some((bi, 0)) = builtin(r)
+        {
+            return Expr::Builtin(bi, Vec::new());
+        }
+        unsupported(format!(
+            "the name {name}, which no loaded definition defines"
+        ))
+    }
+
+    /// An argument for a parameter of arity `arity`: an operator when it is positive
+    fn arg(&mut self, a: &Ast, arity: u32) -> Expr {
+        if arity == 0 {
+            return self.expr(a);
+        }
+        match a {
+            Ast::Lambda(ps, body) => self.lambda(ps, body),
+            Ast::Ident(n) => {
+                if let Some((slot, _)) = self.lookup(n) {
+                    return Expr::Local(slot);
+                }
+                match self.global_op(n) {
+                    Ok(Some(id)) => return Expr::OpRef(id),
+                    Ok(None) => {}
+                    Err(refused) => return refused,
+                }
+                if let Some((bi, k)) = builtin(unqualified(n)) {
+                    // a built-in operator passed by name: a LAMBDA applying it
+                    let ps: Vec<String> = (0..k).map(|i| format!("$p{i}")).collect();
+                    let args = ps.iter().map(|p| Ast::Ident(p.clone())).collect();
+                    let _ = bi;
+                    return self.lambda(&ps, &Ast::Apply(unqualified(n).to_string(), args));
+                }
+                unsupported(format!("the operator argument {n}"))
+            }
+            other => self.expr(other),
+        }
+    }
+
+    fn lambda(&mut self, ps: &[String], body: &Ast) -> Expr {
+        let body = self.with_frame(ps.iter().map(|p| (p.clone(), Entry::Val)).collect(), |c| {
+            c.expr(body)
+        });
+        Expr::Lambda(Rc::new(Lambda {
+            params: ps.len() as u32,
+            body,
+        }))
+    }
+
+    fn apply(&mut self, name: &str, args: &[Ast]) -> Expr {
+        if let Some((slot, e)) = self.lookup(name) {
+            let args = match e {
+                Entry::LetDef(arities) => args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| self.arg(a, arities.get(i).copied().unwrap_or(0)))
+                    .collect(),
+                _ => args.iter().map(|a| self.arg_guess(a)).collect(),
+            };
+            return Expr::CallLocal(slot, args);
+        }
+        let global = match self.global_op(name) {
+            Ok(g) => g,
+            Err(refused) => return refused,
+        };
+        if self.g.consts.contains_key(name) {
+            return unsupported(format!(
+                "the operator constant {name}, which the cfg gives a value"
+            ));
+        }
+        if let Some(id) = global {
+            let arities = self.g.op_params[id as usize].clone();
+            let args = args
+                .iter()
+                .enumerate()
+                .map(|(i, a)| self.arg(a, arities.get(i).copied().unwrap_or(0)))
+                .collect();
+            return Expr::Call(id, args);
+        }
+        if name == warpspec_syntax::lower::DECIMAL {
+            return unsupported("a decimal number");
+        }
+        if let Some(why) = self.skipped_instance(name) {
+            return why;
+        }
+        let base = unqualified(name);
+        if let Some((bi, k)) = builtin(base)
+            && k == args.len()
+        {
+            return Expr::Builtin(bi, self.all(args));
+        }
+        if let Some(r) = self.g.replace.get(name)
+            && let Some((bi, k)) = builtin(r)
+            && k == args.len()
+        {
+            return Expr::Builtin(bi, self.all(args));
+        }
+        unsupported(format!(
+            "the operator {name}, which no loaded definition defines"
+        ))
+    }
+
+    /// An argument of an operator parameter, whose own parameters' arities are not known: an
+    /// operator when it names one or is a LAMBDA
+    fn arg_guess(&mut self, a: &Ast) -> Expr {
+        match a {
+            Ast::Lambda(ps, body) => self.lambda(ps, body),
+            Ast::Ident(n) => {
+                match self.lookup(n) {
+                    Some((slot, Entry::OpParam)) => return Expr::Local(slot),
+                    Some((slot, Entry::LetDef(ar))) if !ar.is_empty() => return Expr::Local(slot),
+                    _ => {}
+                }
+                if self.lookup(n).is_none() {
+                    match self.global_op(n) {
+                        Ok(Some(id)) if !self.g.op_params[id as usize].is_empty() => {
+                            return Expr::OpRef(id);
+                        }
+                        Ok(_) => {}
+                        Err(refused) => return refused,
+                    }
+                }
+                self.expr(a)
+            }
+            _ => self.expr(a),
+        }
+    }
+
+    fn bound(&mut self, b: &Bound) -> Bind {
+        Bind {
+            n: b.names.len() as u32,
+            tuple: b.tuple,
+            set: self.expr(&b.set),
+        }
+    }
+
+    /// Binders: the sets in the current scope, the body in one frame per bound
+    fn scoped<T>(&mut self, bs: &[Bound], body: impl FnOnce(&mut Self) -> T) -> (Vec<Bind>, T) {
+        let binds: Vec<Bind> = bs.iter().map(|b| self.bound(b)).collect();
+        let n = self.frames.len();
+        for b in bs {
+            self.frames.push(Frame {
+                names: b.names.iter().map(|x| (x.clone(), Entry::Val)).collect(),
+            });
+        }
+        let r = body(self);
+        self.frames.truncate(n);
+        (binds, r)
+    }
+
+    fn expr(&mut self, a: &Ast) -> Expr {
+        match a {
+            Ast::Num(n) => Expr::Lit(Value::Int(*n)),
+            Ast::Str(s) => Expr::Lit(Value::Str(self.g.interner.atom(s))),
+            Ast::Bool(b) => Expr::Lit(Value::Bool(*b)),
+            Ast::Ident(n) => self.ident(n),
+            Ast::Apply(n, args) => self.apply(n, args),
+            Ast::At => match self.lookup("@") {
+                Some((slot, _)) => Expr::Local(slot),
+                None => unsupported("@ outside an EXCEPT"),
+            },
+            Ast::Prime(x) => match &**x {
+                Ast::Ident(n) if self.lookup(n).is_none() && self.g.vars.contains_key(n) => {
+                    Expr::Primed(self.g.vars[n])
+                }
+                // a variable an INSTANCE substitutes for a parameter is primed the same way
+                _ => match self.expr(x) {
+                    Expr::Var(i) => Expr::Primed(i),
+                    e => Expr::Prime(Box::new(e)),
+                },
+            },
+            Ast::Unchanged(x) => Expr::Unchanged(self.b(x)),
+            Ast::Not(x) => Expr::Not(self.b(x)),
+            Ast::Neg(x) => Expr::Builtin(Bi::Neg, vec![self.expr(x)]),
+            Ast::And(v) => Expr::And(self.all(v)),
+            Ast::Or(v) => Expr::Or(self.all(v)),
+            Ast::Bin(op, x, y) => {
+                let (x, y) = (self.b(x), self.b(y));
+                match *op {
+                    "=" => Expr::Eq(x, y),
+                    "#" => Expr::Neq(x, y),
+                    "\\in" => Expr::In(x, y),
+                    "\\notin" => Expr::NotIn(x, y),
+                    "=>" => Expr::Implies(x, y),
+                    "<=>" => Expr::Equiv(x, y),
+                    op => match infix(op) {
+                        Some(bi) => Expr::Builtin(bi, vec![*x, *y]),
+                        None => unsupported(format!("the operator {op}")),
+                    },
+                }
+            }
+            Ast::Product(v) => Expr::Product(self.all(v)),
+            Ast::Prefix(k, x) => {
+                let x = self.expr(x);
+                match *k {
+                    "SUBSET" => Expr::Builtin(Bi::Subset, vec![x]),
+                    "UNION" => Expr::Builtin(Bi::BigUnion, vec![x]),
+                    "DOMAIN" => Expr::Builtin(Bi::Domain, vec![x]),
+                    k => unsupported(format!("the operator {k}")),
+                }
+            }
+            Ast::If(c, x, y) => Expr::If(self.b(c), self.b(x), self.b(y)),
+            Ast::Case(arms, other) => Expr::Case(
+                arms.iter()
+                    .map(|(p, e)| (self.expr(p), self.expr(e)))
+                    .collect(),
+                other.as_deref().map(|o| self.b(o)),
+            ),
+            Ast::Let(defs, body) => self.let_in(defs, body),
+            Ast::Quant(forall, bs, body) => {
+                let (binds, body) = self.scoped(bs, |c| c.b(body));
+                Expr::Quant(*forall, binds, body)
+            }
+            Ast::Choose(b, body) => {
+                let (mut binds, body) = self.scoped(std::slice::from_ref(&**b), |c| c.b(body));
+                Expr::Choose(Box::new(binds.remove(0)), body)
+            }
+            Ast::SetEnum(v) => Expr::SetEnum(self.all(v)),
+            Ast::SetFilter(b, body) => {
+                let (mut binds, body) = self.scoped(std::slice::from_ref(&**b), |c| c.b(body));
+                Expr::SetFilter(Box::new(binds.remove(0)), body)
+            }
+            Ast::SetMap(body, bs) => {
+                let (binds, body) = self.scoped(bs, |c| c.b(body));
+                Expr::SetMap(body, binds)
+            }
+            Ast::FuncCons(bs, body) => {
+                let (binds, body) = self.scoped(bs, |c| c.b(body));
+                Expr::FuncCons(binds, body)
+            }
+            Ast::FuncSet(d, r) => Expr::FuncSet(self.b(d), self.b(r)),
+            Ast::Record(fs) => Expr::Record(
+                fs.iter()
+                    .map(|(n, e)| (self.g.interner.atom(n), self.expr(e)))
+                    .collect(),
+            ),
+            Ast::RecordSet(fs) => Expr::RecordSet(
+                fs.iter()
+                    .map(|(n, e)| (self.g.interner.atom(n), self.expr(e)))
+                    .collect(),
+            ),
+            Ast::Except(f, ups) => {
+                let f = self.b(f);
+                let ups = ups
+                    .iter()
+                    .map(|(path, e)| {
+                        let path = path
+                            .iter()
+                            .map(|el| match el {
+                                LPathEl::Idx(ix) => PathEl::Idx(self.all(ix)),
+                                LPathEl::Field(n) => PathEl::Field(self.g.interner.atom(n)),
+                            })
+                            .collect();
+                        let e = self.with_frame(vec![("@".to_string(), Entry::Val)], |c| c.expr(e));
+                        (path, e)
+                    })
+                    .collect();
+                Expr::Except(f, ups)
+            }
+            Ast::App(f, args) => Expr::App(self.b(f), self.all(args)),
+            Ast::Field(r, n) => Expr::Field(self.b(r), self.g.interner.atom(n)),
+            Ast::Tuple(v) => Expr::Tuple(self.all(v)),
+            Ast::Lambda(ps, body) => self.lambda(ps, body),
+            Ast::BoxAction(x, v) => Expr::SquareAct(self.b(x), self.b(v)),
+            Ast::Temporal(k, v) => {
+                let t = match *k {
+                    "[]" => Temporal::Always,
+                    "<>" => Temporal::Eventually,
+                    "~>" => Temporal::LeadsTo,
+                    "WF" => Temporal::Wf,
+                    "SF" => Temporal::Sf,
+                    "\\EE" => Temporal::Eexists,
+                    "\\AA" => Temporal::Aforall,
+                    "ENABLED" if v.len() == 1 => return Expr::Enabled(self.b(&v[0])),
+                    "<<>>_" if v.len() == 2 => {
+                        return Expr::AngleAct(self.b(&v[0]), self.b(&v[1]));
+                    }
+                    k => return unsupported(format!("the temporal operator {k}")),
+                };
+                Expr::Temporal(t, self.all(v))
+            }
+        }
+    }
+
+    fn let_in(&mut self, defs: &[Rc<Def>], body: &Ast) -> Expr {
+        let names: Vec<(String, Entry)> = defs
+            .iter()
+            .map(|d| {
+                let arities: Rc<[u32]> = d.op_arity.iter().map(|&a| a as u32).collect();
+                (d.name.clone(), Entry::LetDef(arities))
+            })
+            .collect();
+        self.frames.push(Frame { names });
+        let group: Vec<LetDef> = defs
+            .iter()
+            .map(|d| {
+                let body = self.def(d);
+                LetDef {
+                    name: d.name.clone(),
+                    params: d.op_arity.iter().map(|&a| a as u32).collect(),
+                    body,
+                    memo: false,
+                }
+            })
+            .collect();
+        let body = self.b(body);
+        self.frames.pop();
+        let mut group = LetGroup { defs: group };
+        for d in &mut group.defs {
+            d.memo = d.params.is_empty() && !reads_beyond_values(&d.body, 0);
+        }
+        Expr::Let(Rc::new(group), body)
+    }
+}
+
+fn param_entry(arity: usize) -> Entry {
+    if arity == 0 {
+        Entry::Val
+    } else {
+        Entry::OpParam
+    }
+}
+
+/// The name after the last `!` of a qualified name
+fn unqualified(name: &str) -> &str {
+    name.rsplit('!').next().unwrap_or(name)
+}
+
+/// Whether `e` may read a primed variable or a local that is not a plain value of a frame
+/// inside `e`, so its value can differ between two evaluations in one frame. `depth` counts
+/// the frames `e` opened around the point reached
+fn reads_beyond_values(e: &Expr, depth: u32) -> bool {
+    match e {
+        Expr::Primed(_)
+        | Expr::Prime(_)
+        | Expr::Unchanged(_)
+        | Expr::Enabled(_)
+        | Expr::SquareAct(..)
+        | Expr::AngleAct(..)
+        | Expr::Temporal(..)
+        | Expr::Builtin(
+            Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime,
+            _,
+        ) => true,
+        // a local of a frame outside `e` may be a lazy argument, or a LET definition
+        Expr::Local(s) | Expr::CallLocal(s, _) if s.depth >= depth => true,
+        // a global operator's level is not known here
+        Expr::Call(..) | Expr::OpRef(_) => true,
+        Expr::Let(g, body) => {
+            g.defs.iter().any(|d| {
+                let params = u32::from(!d.params.is_empty());
+                reads_beyond_values(&d.body, depth + 1 + params)
+            }) || reads_beyond_values(body, depth + 1)
+        }
+        Expr::Quant(_, bs, body) | Expr::FuncCons(bs, body) | Expr::SetMap(body, bs) => {
+            bs.iter().any(|b| reads_beyond_values(&b.set, depth))
+                || reads_beyond_values(body, depth + bs.len() as u32)
+        }
+        Expr::Choose(b, body) | Expr::SetFilter(b, body) => {
+            reads_beyond_values(&b.set, depth) || reads_beyond_values(body, depth + 1)
+        }
+        Expr::Lambda(l) => reads_beyond_values(&l.body, depth + 1),
+        Expr::Except(f, ups) => {
+            reads_beyond_values(f, depth)
+                || ups.iter().any(|(path, e)| {
+                    path.iter().any(|el| match el {
+                        PathEl::Idx(ix) => ix.iter().any(|x| reads_beyond_values(x, depth)),
+                        PathEl::Field(_) => false,
+                    }) || reads_beyond_values(e, depth + 1)
+                })
+        }
+        _ => {
+            let mut any = false;
+            e.each_child(&mut |c| any |= reads_beyond_values(c, depth));
+            any
+        }
+    }
+}

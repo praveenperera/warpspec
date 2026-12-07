@@ -8,3 +8,7 @@ _scratch/
 model/sweep/
 __pycache__/
 target/
+
+# TLC writes these trace modules beside a spec unless run with -noGenerateSpecTE
+*_TTrace_*.tla
+*_TTrace_*.bin

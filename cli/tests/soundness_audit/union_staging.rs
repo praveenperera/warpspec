@@ -6,7 +6,9 @@
 //! Every verdict, count, trace and print here was confirmed with TLC 2026.11.28
 
 use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, Verdict, arg, assert_verdict, assert_verdicts, write_spec};
+use crate::support::{
+    BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, assert_verdicts, write_spec,
+};
 
 /// A spec over `x` from 0, with `next` as its action and `body` after it
 fn spec(next: &str, body: &str) -> String {
@@ -336,12 +338,19 @@ fn a_conditional_operand_is_tested_in_the_arm_taken() {
 
 /// `\cap` of a conditional TLC holds differently in its arms is refused, as TLC compares
 /// each member of the listed arm with the other operand's, which the generator does not
-/// model there: TLC stops on `FALSE \in SUBSET {3}` (exit 76)
+/// model there: TLC stops on `FALSE \in SUBSET {3}` (exit 76), as tier 0 does past the refusal
 #[test]
 fn a_conditional_under_cap_is_refused() {
     let tla = spec(
         "x' = 1",
         r"Inv == (x = x) /\ (TRUE \in (((IF x = 0 THEN SUBSET {2} ELSE {FALSE}) \cap SUBSET {3}) \cup {TRUE}))",
     );
-    assert_verdict("left_arm_under_cap", &tla, INV_CFG, &[], Verdict::Refused);
+    assert_verdict_past(
+        "left_arm_under_cap",
+        &tla,
+        INV_CFG,
+        &[],
+        Verdict::Refused,
+        Verdict::ErrorTrace(76, "x", &["0", "1"]),
+    );
 }

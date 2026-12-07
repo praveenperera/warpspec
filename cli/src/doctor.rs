@@ -119,8 +119,7 @@ pub struct CacheCheck {
     pub error: Option<String>,
 }
 
-const RUST_NOTE: &str =
-    "only needed for --cpu-backend rustc and for models that do not lower for Cranelift";
+const RUST_NOTE: &str = "only needed for --cpu-backend rustc; the default backend never runs it";
 
 /// Looks over this machine, with the cache at `cache_dir` or where checks put it
 pub fn run(cache_dir: Option<&Path>) -> Report {
@@ -269,7 +268,7 @@ fn cpu(hints: &mut Vec<String>) -> Cpu {
         },
         Err(e) => {
             hints.push(
-                "Cranelift cannot compile for this CPU, so CPU checks need --cpu-backend rustc and a Rust toolchain"
+                "Cranelift cannot compile for this CPU, so CPU checks run on the tier-0 interpreter, or with --cpu-backend rustc and a Rust toolchain"
                     .to_string(),
             );
             Cranelift {

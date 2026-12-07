@@ -13,14 +13,14 @@ use crate::support::{BACKENDS, arg, check_modes, write_spec};
 
 /// A Next over x and y, and TLC 2.19's answer with one worker and
 /// `-Dtlc2.tool.impl.Tool.cdot=true`: exit code, error kind, (generated, distinct, queue,
-/// depth) and the trace's (x, y)
+/// depth) and the trace's (x, y), y null where the successor left it unassigned
 struct Case {
     name: &'static str,
     defs: &'static str,
     exit: i32,
     kind: &'static str,
     totals: (u64, u64, u64, u64),
-    trace: &'static [(i64, i64)],
+    trace: &'static [(i64, Option<i64>)],
 }
 
 const CASES: [Case; 5] = [
@@ -34,7 +34,7 @@ Next == A \cdot B",
         exit: 255,
         kind: "composed_evaluation",
         totals: (1, 1, 0, 1),
-        trace: &[(0, 0)],
+        trace: &[(0, Some(0))],
     },
     // A's third branch raises after the first two built their successors
     Case {
@@ -45,11 +45,9 @@ Next == A \cdot B",
         exit: 255,
         kind: "composed_evaluation",
         totals: (1, 1, 0, 1),
-        trace: &[(0, 0)],
+        trace: &[(0, Some(0))],
     },
-    // B leaves y unassigned: A's x = 1 counts, then B's successor counts and is rejected.
-    // State vectors have no null sentinel, so `incomplete_successor` intentionally renders only
-    // the complete predecessor states up to the source state (shared with plain Next below)
+    // B leaves y unassigned: A's x = 1 counts, then B's successor counts and is rejected
     Case {
         name: "CdotPartialB",
         defs: r"A == x' = 1 /\ y' = 0
@@ -58,7 +56,7 @@ Next == A \cdot B",
         exit: 75,
         kind: "incomplete_successor",
         totals: (3, 1, 0, 1),
-        trace: &[(0, 0)],
+        trace: &[(0, Some(0))],
     },
     // the second branch leaves y unassigned from x = 1, after the first found it
     Case {
@@ -67,7 +65,7 @@ Next == A \cdot B",
         exit: 75,
         kind: "incomplete_successor",
         totals: (3, 2, 0, 2),
-        trace: &[(0, 0), (1, 0)],
+        trace: &[(0, Some(0)), (1, Some(0)), (2, None)],
     },
     // a false Assert in A is TLC's Assert error, in a composition too
     Case {
@@ -78,7 +76,7 @@ Next == A \cdot B"#,
         exit: 14,
         kind: "assert",
         totals: (1, 1, 0, 1),
-        trace: &[(0, 0)],
+        trace: &[(0, Some(0))],
     },
 ];
 
@@ -98,7 +96,7 @@ fn spec(c: &Case, property: bool) -> (String, String, String) {
 
 /// TLC's totals, where `check --json` reports where the search stopped
 fn stopped(v: &Value) -> (u64, u64, u64, u64) {
-    let s = &v["runner"]["stopped_bfs"];
+    let s = crate::support::stop_totals(v);
     let n = |k: &str| {
         s[k].as_u64()
             .unwrap_or_else(|| panic!("stopped_bfs.{k}: {v}"))
@@ -163,8 +161,16 @@ fn a_composition_or_an_incomplete_successor_stops_as_tlc_does() {
                     // the trace names the action, which a run without one leaves out
                     if !extra.contains(&"--no-trace") {
                         assert_eq!(v["error"]["action"], "Next", "{at}");
-                        let want: Vec<Value> =
-                            c.trace.iter().map(|&(x, y)| json!([x, y])).collect();
+                        // TLC ends the trace with the incomplete successor, which tier 0
+                        // shows too; the compiled tiers' state vectors have no null, so they
+                        // stop at its source state
+                        let shown = if v["cpu_backend"] == "interp" {
+                            c.trace
+                        } else {
+                            let complete = c.trace.iter().take_while(|(_, y)| y.is_some());
+                            &c.trace[..complete.count()]
+                        };
+                        let want: Vec<Value> = shown.iter().map(|&(x, y)| json!([x, y])).collect();
                         assert_eq!(trace(&v), want, "{at}");
                     }
                 }

@@ -44,6 +44,13 @@ pub fn from_fun(f: &CV) -> R<Perm> {
     let g = f
         .graph()
         .ok_or_else(|| format!("SYMMETRY: {f} is not a function"))?;
+    // TLC takes a member that merges or leaves its domain as given, and then finds orbits
+    // that are not ones, so only a bijection of the domain onto itself is taken
+    let domain: BTreeSet<&CV> = g.iter().map(|(k, _)| k).collect();
+    let image: BTreeSet<&CV> = g.iter().map(|(_, v)| v).collect();
+    if domain != image || domain.len() != g.len() {
+        return Err(format!("SYMMETRY: {f} is not a permutation of its domain"));
+    }
     let mut p = Perm::new();
     for (k, v) in g {
         match (k, v) {
@@ -117,13 +124,14 @@ pub fn apply(c: &CV, p: &Perm) -> CV {
 /// `SUBSET {a}` and `[{a} -> BOOLEAN]` move with `a` the way their elements would
 fn apply_sym(s: &Sym, p: &Perm) -> Sym {
     match s {
-        Sym::Nat | Sym::Int | Sym::Str | Sym::Any => s.clone(),
+        Sym::Nat | Sym::Int | Sym::Str | Sym::Any | Sym::Interval(..) => s.clone(),
         Sym::Seq(x) => Sym::Seq(apply(x, p)),
         Sym::FuncSet(d, r) => Sym::FuncSet(apply(d, p), apply(r, p)),
         Sym::Subset(x) => Sym::Subset(apply(x, p)),
         Sym::RecSet(fs) => Sym::RecSet(fs.iter().map(|(n, x)| (n.clone(), apply(x, p))).collect()),
         Sym::Product(xs) => Sym::Product(xs.iter().map(|x| apply(x, p)).collect()),
         Sym::Cup(xs) => Sym::Cup(xs.iter().map(|x| apply(x, p)).collect()),
+        Sym::Unlisted(x) => Sym::Unlisted(apply(x, p)),
         Sym::Diff(a, b) => Sym::Diff(apply(a, p), apply(b, p)),
         Sym::Perms(b) => Sym::Perms(apply(b, p)),
     }

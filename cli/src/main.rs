@@ -36,6 +36,7 @@ mod generator;
 mod gpu_build;
 mod gpu_sim;
 mod gpu_trace;
+mod interp;
 mod java;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal;
@@ -344,10 +345,15 @@ struct CheckArgs {
     /// Run on the CPU even when a GPU is available
     #[arg(long, conflicts_with = "gpu")]
     cpu: bool,
-    /// What compiles the model a CPU check runs: `jit` compiles it in-process with
-    /// Cranelift, `rustc` into a cached runner; `auto` takes the JIT and falls back to rustc
-    /// for a model the JIT cannot run, such as one whose state is wider than 512 words
-    /// [default: $WARPSPEC_CPU_BACKEND, else auto]
+    /// What runs a CPU check: `interp` checks the spec in process with the tier-0
+    /// interpreter, no generator or compiler; `jit` compiles the model in process with
+    /// Cranelift, `rustc` into a cached runner; `auto` runs the interpreter first on a cold
+    /// check (no cached model, or --no-cache) until it passes WARPSPEC_TIER0_MAX_STATES
+    /// distinct states or WARPSPEC_TIER0_MAX_MS milliseconds, then takes the JIT, and never
+    /// runs cargo or rustc: a model the JIT cannot run, such as one whose state is wider
+    /// than 512 words, or a spec the generator refuses, is checked by the interpreter, and
+    /// one the interpreter refuses too stops with a hint to pass `rustc` (WARPSPEC_TIER0=off
+    /// turns the interpreter off) [default: $WARPSPEC_CPU_BACKEND, else auto]
     #[arg(long, value_name = "BACKEND", value_enum, conflicts_with = "gpu")]
     cpu_backend: Option<CpuBackendChoice>,
     /// Run on the GPU: Metal on Apple silicon Macs, else NVIDIA GPU 0; fails with a setup hint
@@ -466,8 +472,8 @@ struct CheckArgs {
     /// reused, as this is a runtime flag
     #[arg(long)]
     no_deadlock: bool,
-    /// Stop on an encoding overflow computing a successor instead of checking again with a
-    /// wider --int-bits or --seq-words. Without it, a check whose integer or unbounded
+    /// Stop on an encoding overflow computing a successor, an invariant or a liveness atom
+    /// instead of checking again with a wider --int-bits or --seq-words. Without it, a check whose integer or unbounded
     /// sequence outgrew its encoding reruns from scratch with that flag doubled, up to 32
     /// and 16, and the report lists each widening; --checkpoint and --recover never widen,
     /// as a checkpoint holds states of one layout
@@ -573,8 +579,8 @@ struct ConformArgs {
     /// How many matched states and nearest candidate states a mismatch shows
     #[arg(long, value_name = "N", default_value_t = 3)]
     nearest: usize,
-    /// What compiles the model: `jit`, `rustc` or `auto`, as for check [default:
-    /// $WARPSPEC_CPU_BACKEND, else auto]
+    /// What compiles the model: `jit`, `rustc` or `auto`, as for check; conform always
+    /// compiles it, so `interp` is `auto` here [default: $WARPSPEC_CPU_BACKEND, else auto]
     #[arg(long, value_name = "BACKEND", value_enum)]
     cpu_backend: Option<CpuBackendChoice>,
     #[command(flatten)]
@@ -609,6 +615,7 @@ struct GenArgs {
 fn main() -> ExitCode {
     // SAFETY: no other thread has started yet
     unsafe { zero_rustc::inproc::take_runner_env() };
+    interp::one_heap_under_an_address_limit();
     let args = pcal::rewrite_java_options(std::env::args_os().collect());
     let is_pcal = pcal::is_pcal_command(&args);
     let cli = match Cli::try_parse_from(args) {
@@ -701,9 +708,10 @@ fn main() -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 init: generator::InitStates::Distinct,
+                after_assigned: warpspec_interp::AfterAssigned::Test,
+                max_set_size: None,
                 // `-D` properties come only from a `java` command line (`warpspec java`)
                 jvm_properties: generator::JvmProperties::default(),
-                no_assigned_shortcut: false,
                 postconditions: Vec::new(),
                 ..Default::default()
             };
@@ -1018,9 +1026,10 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             lib_first: Vec::new(),
             skip_liveness: args.generator.skip_liveness,
             init: generator::InitStates::Distinct,
+            after_assigned: warpspec_interp::AfterAssigned::Test,
+            max_set_size: None,
             // `-D` properties come only from a `java` command line (`warpspec java`)
             jvm_properties: generator::JvmProperties::default(),
-            no_assigned_shortcut: false,
             postconditions: Vec::new(),
             // `TLCGet("config").worker` is the threads the check asks for
             workers: generator::TlcWorkers::of(args.threads),
@@ -1068,9 +1077,10 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 init: generator::InitStates::All,
+                after_assigned: warpspec_interp::AfterAssigned::Test,
+                max_set_size: None,
                 // `-D` properties come only from a `java` command line (`warpspec java`)
                 jvm_properties: generator::JvmProperties::default(),
-                no_assigned_shortcut: false,
                 postconditions: Vec::new(),
                 ..Default::default()
             },

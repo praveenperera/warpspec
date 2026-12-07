@@ -634,14 +634,13 @@ fn fail_at_init(e: EvalError, dumps: &mut Vec<Rendered>, draft: &mut Draft, verd
     draft.possible_stop = Some(PossibleStop::Init);
     clear_later_result(dumps, draft);
     if draft.mode == Mode::Exhaustive {
-        draft.stopped_bfs = Some(crate::outcome::StopTotals::Exact(
-            crate::outcome::StoppedBfs {
+        draft.stopped_bfs = Some(crate::outcome::StopTotals::Compiled(
+            crate::outcome::BfsTotals {
                 depth: 1,
                 generated: 1,
                 distinct: 0,
                 queue: 0,
                 init: None,
-                init_generated: None,
             },
         ));
     }
@@ -785,7 +784,7 @@ fn bfs_counts(s: &Stats) -> (Value, Value) {
             "diameter": s.depth,
             "queue": 0,
             "duration": duration,
-            "initial": s.search.init,
+            "initial": s.search.init.distinct,
             "worker": 0,
         }),
     )

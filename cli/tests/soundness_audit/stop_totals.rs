@@ -10,7 +10,7 @@
 use serde_json::{Value, json};
 
 use crate::harness::{json, run};
-use crate::support::{BACKENDS, arg, tlc, write_spec};
+use crate::support::{BACKENDS, arg, stop_totals, tlc, write_spec};
 
 /// TLC (2026.12.05): C prunes x = 1, which Next builds before x = 2 and which still fails
 /// Inv, so the trace ends in it, exit 12, 2 / 1 / 0 at depth 1
@@ -131,7 +131,7 @@ fn check(
 
 /// The search's totals where it stopped, as TLC prints them
 fn stopped(v: &Value) -> Value {
-    let s = &v["runner"]["stopped_bfs"];
+    let s = stop_totals(v);
     json!([s["generated"], s["distinct"], s["queue"], s["depth"]])
 }
 

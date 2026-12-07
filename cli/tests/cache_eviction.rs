@@ -1110,10 +1110,11 @@ fn ptx_warm_hit_refreshes_stale_mtime_for_lru_pruning() {
     }
 }
 
-/// A check on the default backend whose GPU probe waits until `go` exists: a mocked
-/// cargo-oxide and a rustc that blocks on `--print sysroot`, so the CPU's speculative generation
-/// runs, and has finished, while the probe is still pending. `marker` appears once it waits.
-/// On macOS the default backend probes Metal, not cuda-oxide, so nothing waits there
+/// A check on the default backend whose GPU probe waits until `go` exists, held open by the
+/// debug build's `WARPSPEC_TEST_PROBE_GATE`, so the CPU's speculative generation runs, and has
+/// finished, while the probe is still pending. `marker` appears once it waits. The zero-rustc
+/// default backend never runs a compiler in its probe, so no mocked toolchain could hold it.
+/// On macOS the default backend probes Metal, not CUDA, so nothing waits there
 #[cfg(all(unix, not(target_os = "macos")))]
 struct GatedProbe {
     child: std::process::Child,
@@ -1129,30 +1130,8 @@ impl GatedProbe {
     const THREADS: &str = "2";
 
     fn spawn(t: &Path, cache: &Path, tla: &Path) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-        let fake_bin = t.join("bin");
-        std::fs::create_dir_all(&fake_bin).unwrap();
-        let oxide = fake_bin.join("cargo-oxide");
-        std::fs::write(&oxide, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&oxide, std::fs::Permissions::from_mode(0o755)).unwrap();
         let marker = t.join("probe-marker");
         let go = t.join("probe-go");
-        let rustc = fake_bin.join("rustc");
-        std::fs::write(
-            &rustc,
-            format!(
-                "#!/bin/sh\nif [ \"$2 $3\" = '--print sysroot' ]; then\n  touch '{}'\n  while [ ! -e '{}' ]; do sleep 0.02; done\n  exit 1\nfi\nexit 1\n",
-                marker.display(),
-                go.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path_env = format!(
-            "{}:{}",
-            fake_bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
         let child = bare(&[
             "check",
             "--cpu-backend",
@@ -1165,10 +1144,9 @@ impl GatedProbe {
         .arg(cache)
         .arg(tla)
         .env("WARPSPEC_GEN", generator())
-        .env("WARPSPEC_ARCH", "sm_120")
-        .env("WARPSPEC_CUDA_BACKEND", "oxide")
-        .env("PATH", path_env)
-        .env_remove("WARPSPEC_NO_GPU")
+        .env("WARPSPEC_TEST_PROBE_GATE", t)
+        // once released, the probe finds no GPU on any machine, so the CPU takes the check
+        .env("WARPSPEC_NO_GPU", "1")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()

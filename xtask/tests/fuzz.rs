@@ -110,16 +110,24 @@ fn adapter_gives_tlc_verdicts() {
     );
     assert_eq!(liveness.exit_code(), 13);
 
-    // TLC fails evaluating Next on Integers' division by zero, a standard module's error,
-    // which tools/tla2tools.jar's breadth-first search exits on with its generic 255, and
-    // warpspec tells the failed action apart from a value outside its encoding, so FuzzTLA
-    // compares it
+    // `10 \div 0` computing a successor is a standard-module exception, which TLC exits 255
+    // for (tools/tla2tools.jar), in process as on its command line, as both map TLC's error
+    // code to its exit the same way; warpspec tells the failed action apart from a value
+    // outside its encoding, so FuzzTLA compares it
     let eval = check("specs", "EvalError");
     assert!(
-        matches!(&eval, Outcome::EvalError { exit: 255, message } if message == "Error: Evaluating Next failed computing a successor."),
+        matches!(&eval, Outcome::EvalError { exit: 255, message } if message == "Error: Evaluating Next failed computing a successor with action Next."),
         "{eval:?}"
     );
     assert_eq!(eval.exit_code(), 255);
+
+    // `f[2]` outside f's domain is TLC's own evaluation error computing a successor: exit 75
+    let domain = check("specs", "DomainError");
+    assert!(
+        matches!(&domain, Outcome::EvalError { exit: 75, message } if message.starts_with("Error: Evaluating Next failed computing a successor")),
+        "{domain:?}"
+    );
+    assert_eq!(domain.exit_code(), 75);
 
     // TLC exits 76: an invariant whose evaluation fails is TLC's failure
     let inv = check("specs", "InvError");
@@ -161,14 +169,42 @@ fn adapter_gives_tlc_verdicts() {
     assert_eq!(refused.exit_code(), adapter::EXIT_REFUSED);
     assert!(!refused.render().contains("states found"));
 
-    // TLC passes with 1 distinct state; warpspec's encoding stop, past the widest sequence
-    // no widening reaches, is no TLC failure
+    // TLC passes with 2 generated and 1 distinct state, through a sequence past the widest
+    // carrier any widening reaches, so the tier-0 interpreter checks it in its place
     let encoding = check("specs", "Encoding");
-    assert!(
-        matches!(encoding, Outcome::EncodingStop { .. }),
-        "{encoding:?}"
+    assert_eq!(
+        encoding,
+        Outcome::Passed {
+            generated: 2,
+            distinct: 1
+        }
     );
-    assert_eq!(encoding.exit_code(), adapter::EXIT_ENCODING);
+    // with tier 0 off the compiled model's encoding stop is filed as one, never as TLC's
+    // failure
+    let scratch = tempfile::tempdir().unwrap();
+    let module = scratch.path().join("Encoding.tla");
+    std::fs::copy(fixtures().join("specs/Encoding.tla"), &module).unwrap();
+    std::fs::copy(
+        fixtures().join("specs/Encoding.cfg"),
+        module.with_extension("cfg"),
+    )
+    .unwrap();
+    let opts = AdapterOpts {
+        warpspec: WarpspecBin::resolve(warpspec()).unwrap(),
+        cache_dir: xtask::util::cache_dir().unwrap().join("fuzz-test-cache"),
+        timeout: Duration::from_secs(300),
+        archive: None,
+    };
+    let out = adapter::warpspec_command(&opts, &module, &module.with_extension("cfg"))
+        .env("WARPSPEC_TIER0", "off")
+        .output()
+        .unwrap();
+    let stopped = Outcome::from_report(&String::from_utf8_lossy(&out.stdout), out.status.code());
+    assert!(
+        matches!(stopped, Outcome::EncodingStop { .. }),
+        "{stopped:?}"
+    );
+    assert_eq!(stopped.exit_code(), adapter::EXIT_ENCODING);
 
     // TLC finds Inv violated in the initial state; warpspec once tightened x's range to Inv's
     // bound and stopped on Init's own value, which the adapter files as an encoding stop

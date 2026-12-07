@@ -115,7 +115,7 @@ fn tlc(dir: &Path, name: &str, backend: &str) -> std::process::Output {
         .args(["tlc", "-workers", "1", name])
         .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_CACHE_DIR", cache_dir())
-        .env("WARPSPEC_CPU_BACKEND", backend)
+        .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
         .env("WARPSPEC_NO_GPU", "1")
         .current_dir(dir)
         .output()

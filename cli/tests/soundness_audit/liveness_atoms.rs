@@ -4,7 +4,7 @@
 //! interned set finds included; and an operator called within its own argument is no
 //! recursion, so its level is the level of what it returns
 
-use crate::harness::{counts, json, run};
+use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// The first action of the composition leaves y unassigned, so comparing the subscript
@@ -168,7 +168,7 @@ fn a_liveness_atom_error_exits_255_with_tlcs_totals() {
                 assert_eq!(v["result"], "error", "{at}");
                 assert_eq!(v["error"]["kind"], kind, "{at}");
                 assert!(v["error"][atom].is_string(), "{at}");
-                let s = &v["runner"]["stopped_bfs"];
+                let s = crate::support::stop_totals(&v);
                 let got = ["generated", "distinct", "queue", "depth"]
                     .map(|k| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {at}")));
                 assert_eq!(got, <[u64; 4]>::from(totals), "{at}");
@@ -339,7 +339,7 @@ fn a_square_action_evaluates_its_action_before_its_subscript() {
                 assert_eq!(v["result"], "error", "{at}");
                 assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
                 assert!(v["violation"].is_null(), "{at}");
-                let stopped = &v["runner"]["stopped_bfs"];
+                let stopped = crate::support::stop_totals(&v);
                 assert_eq!(stopped["generated"], 2, "{at}");
                 assert_eq!(stopped["distinct"], 2, "{at}");
                 assert_eq!(stopped["queue"], 1, "{at}");
@@ -378,8 +378,8 @@ NextNoWitness == (ENABLED [x = 1 /\ x' = 1]_(1 \div x)) /\ x' = 1
 ";
 
 /// TLC passes `NextWitness` (exit 0, 3 generated, 2 distinct) and stops with an evaluation
-/// error on `NextNoWitness` (warpspec exit 75, `next_evaluation`) where `A` has no witness at
-/// `x = 0`
+/// error on `NextNoWitness` (`next_evaluation`; TLC's exit 255, the compiled runners' 75) where
+/// `A` has no witness at `x = 0`
 #[test]
 fn enabled_square_action_masks_failing_subscript_when_action_has_witness() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -434,9 +434,15 @@ fn enabled_square_action_masks_failing_subscript_when_action_has_witness() {
             let out = run(&args);
             let v = json(&out);
             let at = format!("NextNoWitness {b} {extra:?}: {v}");
-            assert_eq!(out.status.code(), Some(75), "{at}");
             assert_eq!(v["result"], "error", "{at}");
             assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+            // `1 \div 0` is TLC's standard-module error, its exit 255 (TLC 2026.11.28), which
+            // tier 0 reports; the compiled runners raise it as another error (exit 75)
+            if b == AUTO_COLD && extra.is_empty() {
+                assert_eq!(out.status.code(), Some(255), "{at}");
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(75), "{at}");
             assert_eq!(v["runner"]["violation"]["kind"], "evaluation error", "{at}");
         }
     }
@@ -682,7 +688,7 @@ Inv == x \div x = 1
                     }
                     _ => {}
                 }
-                let s = &v["runner"]["stopped_bfs"];
+                let s = crate::support::stop_totals(&v);
                 let got = ["generated", "distinct", "queue", "depth"]
                     .map(|k| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {at}")));
                 assert_eq!(got, <[u64; 4]>::from(c.totals), "{at}");
@@ -701,7 +707,7 @@ Inv == x \div x = 1
                 .args(["tlc", "-workers", "1", "-config", arg(&conf), arg(&spec)])
                 .env("WARPSPEC_GEN", crate::harness::generator())
                 .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
-                .env("WARPSPEC_CPU_BACKEND", b)
+                .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
                 .env("WARPSPEC_NO_GPU", "1")
                 .output()
                 .expect("run warpspec tlc");
@@ -824,7 +830,7 @@ fn a_raising_liveness_atom_stops_with_tlcs_error_and_trace() {
                 };
                 assert_eq!(v["error"]["kind"], kind, "{at}");
                 assert_eq!(v["error"]["atom"], "P: state predicate 0", "{at}");
-                let s = &v["runner"]["stopped_bfs"];
+                let s = crate::support::stop_totals(&v);
                 let got = ["generated", "distinct", "queue", "depth"]
                     .map(|k| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {at}")));
                 assert_eq!(got, totals, "{at}");
@@ -847,7 +853,7 @@ fn a_raising_liveness_atom_stops_with_tlcs_error_and_trace() {
                 .args(["tlc", "-tool", "-workers", "1", name])
                 .env("WARPSPEC_GEN", crate::harness::generator())
                 .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
-                .env("WARPSPEC_CPU_BACKEND", b)
+                .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
                 .env("WARPSPEC_NO_GPU", "1")
                 .current_dir(dir.path())
                 .output()
@@ -1043,7 +1049,7 @@ fn a_shared_predicate_keeps_its_checks_in_every_atom() {
                         .is_some_and(|m| m.contains(&format!("{owner}: state predicate"))),
                     "{at}"
                 );
-                let s = &v["runner"]["stopped_bfs"];
+                let s = crate::support::stop_totals(&v);
                 let got = ["generated", "distinct", "queue"]
                     .map(|k| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {at}")));
                 assert_eq!(got, totals, "{at}");

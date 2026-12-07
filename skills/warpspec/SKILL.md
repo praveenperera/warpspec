@@ -19,7 +19,7 @@ curl -LSfs https://github.com/praveenperera/warpspec/releases/latest/download/in
 
 A CPU check needs nothing else: the checker compiles each spec in-process with the Cranelift JIT, liveness `PROPERTIES` included, with no Rust toolchain or C compiler. On Apple silicon (macOS 15 or later) the GPU check runs through Metal, also with no toolchain. On an NVIDIA GPU warpspec writes the kernels as PTX itself, so a check needs only the driver; `--simulate`, GPUs older than `sm_70` and models the PTX emitter refuses compile with NVRTC, which `warpspec install-nvrtc` (or `--install-nvrtc`) downloads from NVIDIA when no CUDA toolkit has it.
 
-Some models still need the rustc runner and so a stable Rust toolchain from https://rustup.rs: one with a state wider than 512 words, or liveness atoms the lowering cannot translate; `--cpu-backend rustc` asks for it too. On Windows the rustc runner also needs the Visual Studio C++ build tools. The `notes` say when a check took that path and why. Without cargo, such a check stops (exit 1, `error.kind` `build`) and says why it needed it.
+The default backend never needs a Rust toolchain. A model the Cranelift JIT cannot run (liveness `PROPERTIES` under a `VIEW`, a state wider than 512 words, liveness atoms the lowering cannot translate), or whose state encoding overflows, is checked by the tier-0 interpreter instead (`tier0.outcome` `fallback` in `--json`); one the interpreter refuses too (a liveness property, say) stops with exit 1, `error.kind` `generation`, and a hint to pass `--cpu-backend rustc`, which builds the rustc runner and needs a stable Rust toolchain from https://rustup.rs (and on Windows the Visual Studio C++ build tools).
 
 ## Workflow
 

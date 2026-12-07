@@ -656,3 +656,86 @@ fn multi_file_specs_load_and_fail_like_sany() {
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+/// Writes `modules` as `Name.tla` files into a fresh directory named `case` under the test
+/// tmpdir and returns that directory
+fn write_modules(case: &str, modules: &[(String, String)]) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(case);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for (name, text) in modules {
+        fs::write(dir.join(format!("{name}.tla")), text).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn a_diamond_of_extends_loads_each_file_once_in_sany_order() {
+    // `D_n` extends `D_{n-1}` and `D_{n-2}`, so a walk that revisits a file it already placed
+    // would take Fibonacci-many steps and never finish
+    const N: usize = 45;
+    let mut modules: Vec<(String, String)> = (0..N)
+        .map(|n| {
+            let extends = match n {
+                0 => String::new(),
+                1 => "EXTENDS D0\n".to_owned(),
+                _ => format!("EXTENDS D{}, D{}\n", n - 1, n - 2),
+            };
+            (
+                format!("D{n}"),
+                format!("---- MODULE D{n} ----\n{extends}V{n} == {n}\n====\n"),
+            )
+        })
+        .collect();
+    modules.push((
+        "M".to_owned(),
+        format!("---- MODULE M ----\nEXTENDS D{}\nW == V0\n====\n", N - 1),
+    ));
+    let dir = write_modules("sema-extends-diamond", &modules);
+    let start = std::time::Instant::now();
+    let checked = check_file(&dir.join("M.tla"), &Library::new(Vec::new()));
+    let elapsed = start.elapsed();
+    assert!(checked.accepted(), "{:?}", checked.errors());
+    let order: Vec<&str> = checked.sources().iter().map(|f| &*f.name).collect();
+    let expected: Vec<String> = (0..N)
+        .map(|n| format!("D{n}"))
+        .chain(["M".to_owned()])
+        .collect();
+    assert_eq!(order, expected);
+    assert!(elapsed.as_secs() < 5, "{elapsed:?}");
+}
+
+#[test]
+fn a_diamond_of_extends_copies_assumptions_as_sany_does() {
+    // SANY's `copyAssumes` appends an extendee's assumptions without dropping repeats, so TLC
+    // evaluates an ASSUME once per path it arrives by: for this spec TLC 2026.11.28 prints
+    // "d0" "d1" "d0" "d2" "d0" "d1" "m" from `ASSUME PrintT(..)`s in that order
+    let modules = [
+        ("D0", "EXTENDS Naturals\nASSUME A0 == TRUE\n"),
+        ("D1", "EXTENDS D0\nASSUME A1 == TRUE\n"),
+        ("D2", "EXTENDS D1, D0\nASSUME A2 == TRUE\n"),
+        ("M", "EXTENDS D2, D1\nASSUME Am == TRUE\n"),
+    ]
+    .map(|(name, body)| {
+        (
+            name.to_owned(),
+            format!("---- MODULE {name} ----\n{body}====\n"),
+        )
+    });
+    let dir = write_modules("sema-extends-diamond-assume", &modules);
+    let checked = check_file(&dir.join("M.tla"), &Library::new(Vec::new()));
+    let spec = checked.spec().expect("accepted");
+    let assumptions: Vec<Option<&str>> = spec.root().assumptions().map(|a| a.name()).collect();
+    assert_eq!(
+        assumptions,
+        [
+            Some("A0"),
+            Some("A1"),
+            Some("A0"),
+            Some("A2"),
+            Some("A0"),
+            Some("A1"),
+            Some("Am")
+        ]
+    );
+}

@@ -182,7 +182,9 @@ impl TlcInvocation<'_> {
             .arg(self.workers.to_string())
             .arg("-config")
             .arg(self.cfg)
-            .args(["-nowarning", "-cleanup", "-metadir"])
+            // warnings stay on: -nowarning also switches TLC's successor walk once every
+            // variable is assigned, away from the default warpspec matches
+            .args(["-cleanup", "-metadir"])
             .arg(metadir)
             .args(self.extra)
             .arg(spec_file_name(self.spec));
@@ -662,7 +664,8 @@ fn oracle_run(
         "1".to_owned(),
         "-config".to_owned(),
         examples.join(&model.cfg).display().to_string(),
-        "-nowarning".to_owned(),
+        // warnings stay on: -nowarning also switches TLC's successor walk once every
+        // variable is assigned, away from the default warpspec matches
         "-cleanup".to_owned(),
         "-metadir".to_owned(),
         format!("/var/tmp/tlc-oracle/{slug}"),

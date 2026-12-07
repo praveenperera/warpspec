@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-use crate::harness::{counts, generator, json, run, stdout};
+use crate::harness::{AUTO_COLD, counts, generator, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// 2000 initial states fanning to 8000 more, far past the 4096 slots the default table
@@ -254,7 +254,8 @@ Next == Fan \\/ Stay
 
     let print_level_tla = spec("PrintLevelBudget", "", "");
 
-    for b in BACKENDS {
+    // the runners alone, as tier 0 has no memory budget to spill past
+    for b in ["jit", "rustc"] {
         // 1. Single-worker printing model stops with a capacity error at 96 KiB
         let _ = std::fs::remove_dir_all(&spill);
         std::fs::create_dir_all(&spill).expect("spill dir");
@@ -441,6 +442,27 @@ Small == x # 1
                 args.extend_from_slice(extra);
                 let out = run(&args);
                 let v = json(&out);
+                if b == AUTO_COLD && extra.is_empty() {
+                    // tier 0 checks the initial states in Init's order, invariants and effects
+                    // as TLC does, so its stopping run is TLC's (2026.11.28, -workers 1): the
+                    // print on x = 0 and First on the pruned x = 1, or a pass printing each
+                    let (exit, printed): (i32, &[&str]) = if name == "PrunedPrintPass" {
+                        (
+                            0,
+                            &["<<\"later\", 0>>", "<<\"later\", 1>>", "<<\"later\", 2>>"],
+                        )
+                    } else {
+                        (12, &["<<\"later\", 0>>"])
+                    };
+                    assert_eq!(out.status.code(), Some(exit), "{name} {b}: {v}");
+                    assert_eq!(prints(&v), printed, "{name} {b}: {v}");
+                    if exit == 0 {
+                        assert_eq!(counts(&v), (2, 5, 1), "{name} {b}: {v}");
+                    } else {
+                        assert_eq!(v["violation"]["property"], "First", "{name} {b}: {v}");
+                    }
+                    continue;
+                }
                 assert_eq!(out.status.code(), Some(1), "{name} {b} {extra:?}: {v}");
                 assert_eq!(v["result"], "stopped", "{name} {b} {extra:?}: {v}");
                 assert_eq!(
@@ -655,7 +677,8 @@ Inv == PrintT(<<\"inv\", x>>)
 ====
 ";
     let cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n";
-    for b in BACKENDS {
+    // the runners alone, as tier 0 has no memory budget to spill past
+    for b in ["jit", "rustc"] {
         let _ = std::fs::remove_dir_all(&spill);
         std::fs::create_dir_all(&spill).expect("spill dir");
         let out = run_bfs_direct(

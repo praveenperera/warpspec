@@ -567,7 +567,7 @@ fn shaped<'a>(
             shaped(g, cx, &env2, body, d, in_startup)
         }
         Ast::Ident(n) => match lookup(env, n) {
-            Some(Bind::Lazy(a, e2)) => {
+            Some(Bind::Lazy(a, e2, _)) => {
                 let (a, e2) = (*a, e2.clone());
                 shaped(g, cx, &e2, a, d, in_startup)
             }
@@ -666,7 +666,7 @@ fn hint<'a>(g: &Gen<'a>, env: &Env<'a>, e: &'a Ast, depth: u32) -> Hint {
         ),
         Ast::Let(defs, body) => hint(g, &g.bind_let(env, defs), body, d),
         Ast::Ident(n) => match lookup(env, n) {
-            Some(Bind::Lazy(a, e2)) => hint(g, e2, a, d),
+            Some(Bind::Lazy(a, e2, _)) => hint(g, e2, a, d),
             Some(_) => Hint::None,
             None if g.startup.iter().any(|s| s == n) => match g.startup_done.borrow().get(n) {
                 Some(StartupDef::Cached(s)) => s.to_hint(),
@@ -690,7 +690,7 @@ fn is_interval<'a>(g: &Gen<'a>, env: &Env<'a>, b: &'a Bound, depth: u32) -> bool
             _ if depth > MAX_SHAPE_DEPTH => false,
             Ast::Bin("..", ..) => true,
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(a, e2)) => walk(g, e2, a, depth + 1),
+                Some(Bind::Lazy(a, e2, _)) => walk(g, e2, a, depth + 1),
                 Some(_) => false,
                 None => global_body(g, n).is_some_and(|b| walk(g, &None, b, depth + 1)),
             },
