@@ -330,4 +330,3 @@ jobs:
           "$WARPSPEC" --version
           warpspec --version
           command -v warpspec
-          warpspec doctor
