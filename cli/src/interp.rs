@@ -211,6 +211,10 @@ fn unfit(opts: &CheckOptions) -> Option<&'static str> {
     } else if opts.spill.is_some() {
         // nor does it spill anything to disk
         "--spill"
+    } else if std::env::var_os("WARPSPEC_LIVE_SPILL_RAM").is_some() {
+        // nor its liveness graph, so the budget this sets, and the error a value that is no
+        // byte count raises, are the compiled liveness pass's
+        "WARPSPEC_LIVE_SPILL_RAM"
     } else {
         return None;
     })

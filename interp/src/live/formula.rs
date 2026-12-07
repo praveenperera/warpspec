@@ -180,6 +180,17 @@ impl<'m, 'p> Build<'m, 'p> {
             used_st.insert(f.enabled);
             used_sp.insert(f.step);
         }
+        // a step or ENABLED over a constant subscript folds to the value it gives wherever it
+        // computes, but TLC computes it on every state and step all the same, its action and
+        // its subscript, so one that fails there (`[][Bad]_0`, `<<A>>_(1 \div 0)`) is TLC's
+        // error; it is still evaluated, to decline the check where it fails
+        let folded = |atoms: &[Atom<'p>], vals: &[Result<usize, bool>]| -> Vec<usize> {
+            (0..atoms.len())
+                .filter(|&k| vals[k].is_err() && !matches!(atoms[k].kind, AtomKind::Pred(_)))
+                .collect()
+        };
+        used_st.extend(folded(&self.state, &st));
+        used_sp.extend(folded(&self.step, &sp));
         let mut checks = Vec::new();
         // the expansion grows with the formula's disjuncts, so it gives up at the run's
         // deadline as evaluation does, which the check reads as its limit

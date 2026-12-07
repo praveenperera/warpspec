@@ -289,3 +289,6 @@ mod chi_square_boundary;
 
 #[path = "soundness_audit/fuzztla.rs"]
 mod fuzztla;
+
+#[path = "soundness_audit/constant_subscript.rs"]
+mod constant_subscript;

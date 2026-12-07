@@ -29,4 +29,5 @@ warpspec-lir = { path = "lir", version = "=0.2.1" }
 warpspec-modules = { path = "gen/modules", version = "=0.2.1" }
 warpspec-ptx = { path = "ptx", version = "=0.2.1" }
 warpspec-syntax = { path = "syntax", version = "=0.2.1" }
+warpspec-tableau = { path = "tableau", version = "=0.2.1" }
 warpspec-trace = { path = "trace", version = "=0.2.1" }
