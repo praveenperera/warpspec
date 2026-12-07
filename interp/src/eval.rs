@@ -199,19 +199,11 @@ impl<'a> Ctx<'a> {
         enabled: false,
     };
 
-    pub fn state(s: &'a [Value]) -> Self {
+    /// A successor `t` read where the enumeration holds it, alone or as the step from `s`
+    pub fn succ(s: Option<&'a [Value]>, t: St<'a>) -> Self {
         Ctx {
-            cur: St::Full(s),
-            next: St::None,
-            primed: false,
-            enabled: false,
-        }
-    }
-
-    pub fn step(s: &'a [Value], t: &'a [Value]) -> Self {
-        Ctx {
-            cur: St::Full(s),
-            next: St::Full(t),
+            cur: s.map_or(t, St::Full),
+            next: if s.is_some() { t } else { St::None },
             primed: false,
             enabled: false,
         }
@@ -805,13 +797,18 @@ impl<'p> Machine<'p> {
                 self.unchanged_value(v, env, cx).map(|b| Value::Bool(!b))
             }
             Expr::Enabled(a) => {
-                let St::Full(s) = cx.cur else {
-                    return Err(Fault::unsupported("ENABLED outside a state"));
-                };
                 if cx.primed {
                     return Err(Fault::unsupported("ENABLED inside a prime"));
                 }
-                self.enabled(a, env, s).map(Value::Bool)
+                match cx.cur {
+                    St::Full(s) => self.enabled(a, env, s).map(Value::Bool),
+                    // a successor checked where the enumeration holds it
+                    St::Partial(p) if p.iter().all(Option::is_some) => {
+                        let s: Vec<Value> = p.iter().flatten().cloned().collect();
+                        self.enabled(a, env, &s).map(Value::Bool)
+                    }
+                    _ => Err(Fault::unsupported("ENABLED outside a state")),
+                }
             }
             Expr::Temporal(t, _) => Err(Fault::unsupported(format!(
                 "the temporal formula {t:?} evaluated as a value"
@@ -1511,7 +1508,7 @@ impl<'p> Machine<'p> {
             env,
             s,
             &mut next,
-            &mut crate::action::Sink::new(&mut |_, _| {
+            &mut crate::action::Sink::new(&mut |_, _, _| {
                 found = true;
                 Ok(false)
             }),

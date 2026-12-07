@@ -95,6 +95,8 @@ pub struct Program {
     /// with the PROPERTY's name
     pub(crate) action_props: Vec<(String, Expr)>,
     pub(crate) constraints: Vec<Expr>,
+    /// The CONSTRAINTs' conjuncts, in the order TLC asks them
+    pub(crate) conjuncts: Vec<crate::early::Conjunct>,
     pub(crate) action_constraints: Vec<Expr>,
     pub(crate) view: Option<Expr>,
     pub(crate) symmetry: Option<Expr>,
@@ -1872,6 +1874,8 @@ impl<'a> Loader<'a> {
         }
         let startup = self.startup(&ops, &copies, &overrides)?;
 
+        let conjuncts = crate::early::conjuncts(&ops, &constraints);
+
         let Loader {
             interner,
             var_names,
@@ -1906,6 +1910,7 @@ impl<'a> Loader<'a> {
             init_props,
             action_props,
             constraints,
+            conjuncts,
             action_constraints,
             view,
             symmetry,

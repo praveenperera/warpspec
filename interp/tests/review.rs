@@ -1777,3 +1777,65 @@ fn an_invariant_error_on_a_successor_follows_tlcs_replay_of_the_step() {
         );
     }
 }
+
+/// The verdict, distinct and generated states and trace text of `LazyCup` under `config`
+fn lazy_cup(config: &str) -> (Verdict, u64, u64, String) {
+    let r = run_with("LazyCup", config, &Options::default())
+        .unwrap_or_else(|e| panic!("{config}: {e:?}"));
+    let trace = r.trace.map(|t| t.text).unwrap_or_default();
+    (r.verdict, r.stats.distinct, r.stats.generated, trace)
+}
+
+#[test]
+fn a_union_tlc_keeps_unbuilt_is_assigned_operand_by_operand() {
+    // <<1, 1>> is in both operands and assigned twice from each state
+    let (v, d, g, _) = lazy_cup("LazyCupL");
+    assert_eq!((v, d, g), (Verdict::Passed, 4, 17));
+    let (v, d, g, _) = lazy_cup("LazyCupP");
+    assert_eq!((v, d, g), (Verdict::Passed, 4, 17));
+    // an empty set written out gives the product alone
+    let (v, d, g, _) = lazy_cup("LazyCupE");
+    assert_eq!((v, d, g), (Verdict::Passed, 3, 7));
+    // <<2, 1>> comes after <<1, 1>>, <<3, 3>> and <<1, 1>> again
+    let (v, d, g, trace) = lazy_cup("LazyCupTwo");
+    assert_eq!(
+        v,
+        Verdict::Violated {
+            invariant: "NoTwoOne".into()
+        }
+    );
+    assert_eq!((d, g), (4, 5));
+    assert!(
+        trace.ends_with("/\\ x = <<2, 1>>\n/\\ s = {<<5, 5>>}"),
+        "{trace}"
+    );
+    // the set written out comes first though the product is written first
+    let (v, d, g, _) = lazy_cup("LazyCupSwap");
+    assert_eq!(
+        v,
+        Verdict::Violated {
+            invariant: "NoThree".into()
+        }
+    );
+    assert_eq!((d, g), (3, 3));
+    // Init assigns in the same order
+    let (v, _, _, trace) = lazy_cup("LazyCupInitTwo");
+    assert_eq!(
+        v,
+        Verdict::Violated {
+            invariant: "NoTwoOne".into()
+        }
+    );
+    assert!(trace.contains("/\\ x = <<2, 1>>"), "{trace}");
+    // and so does ENABLED's search for a witness, which meets <<3, 3>> first
+    let (v, d, g, _) = lazy_cup("LazyCupWitness");
+    assert_eq!((v, d, g), (Verdict::Passed, 4, 17));
+    // a union a LET or a kept definition names, which TLC may have built in place, or with
+    // a variable, which may hold a set TLC keeps unbuilt, is refused
+    for config in ["LazyCupLet", "LazyCupKept", "LazyCupVar"] {
+        match run_with("LazyCup", config, &Options::default()) {
+            Err(Stop::Unsupported(why)) => assert!(why.contains("union"), "{why}"),
+            other => panic!("{config}: expected a refusal, got {other:?}"),
+        }
+    }
+}

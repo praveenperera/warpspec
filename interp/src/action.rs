@@ -12,12 +12,14 @@
 
 use std::rc::Rc;
 
+use crate::early::{self, Known};
 use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Defer, Effects, Env, LetFrom, Machine, Members, St, let_frame, lookup,
     push,
 };
 use crate::ir::{Bi, Expr, OpId};
+use crate::list::List;
 use crate::load::AfterAssigned;
 use crate::value::{self, Value};
 
@@ -26,7 +28,7 @@ use crate::value::{self, Value};
 #[derive(Clone, Debug)]
 pub(crate) struct Act {
     pub name: Rc<str>,
-    args: Option<Rc<[Value]>>,
+    args: Option<List<Value>>,
     fixed: bool,
     /// Which of TLC's actions it is: a hash of the disjuncts and constant `\E` bindings
     /// taken to reach it, so two actions of one name and arguments differ. A collision only
@@ -39,7 +41,7 @@ pub(crate) struct Act {
 #[derive(Clone, Debug)]
 pub(crate) struct Label {
     pub name: Rc<str>,
-    pub args: Option<Rc<[Value]>>,
+    pub args: Option<List<Value>>,
 }
 
 impl Label {
@@ -113,14 +115,62 @@ enum Same<'p> {
     Expr(&'p Expr, Env<'p>),
 }
 
-/// Receives each successor: the next state's values and the action's name; returns false
-/// to stop the enumeration
+/// A successor as the enumeration holds it, every variable assigned in place: the search
+/// probes and checks it there, and builds a state of its own only for one it keeps
+#[derive(Clone, Copy)]
+pub(crate) struct Succ<'a>(&'a [Option<Value>]);
+
+impl<'a> Succ<'a> {
+    /// The successor in `next`, when every variable is assigned
+    fn complete(next: &'a [Option<Value>]) -> Option<Self> {
+        next.iter().all(Option::is_some).then_some(Succ(next))
+    }
+
+    /// The empty successor of an ENABLED witness, which no one reads
+    const WITNESS: Succ<'static> = Succ(&[]);
+
+    /// Variable `i`'s value
+    pub fn get(self, i: usize) -> &'a Value {
+        self.0[i]
+            .as_ref()
+            .expect("a successor has every variable assigned")
+    }
+
+    /// The values, in variable order
+    pub fn iter(self) -> impl ExactSizeIterator<Item = &'a Value> + 'a {
+        let all = self.0;
+        (0..all.len()).map(move |i| Succ(all).get(i))
+    }
+
+    /// The successor as a state of its own
+    pub fn to_list(self) -> List<Value> {
+        self.iter().cloned().collect()
+    }
+
+    /// The state as `St`, which reads it in place
+    pub fn st(self) -> St<'a> {
+        St::Partial(self.0)
+    }
+
+    /// The hash of the state built from it, [`Value::hash64`] of its sequence
+    pub fn hash64(self) -> u64 {
+        Value::seq_hash(self.iter())
+    }
+
+    /// Whether it holds the values of state `t`
+    pub fn same_as(self, t: &[Value]) -> bool {
+        t.len() == self.0.len() && self.iter().zip(t).all(|(a, b)| a == b)
+    }
+}
+
+/// Receives each successor: the next state, the action's name, and what the enumeration
+/// asked of its CONSTRAINT; returns false to stop the enumeration
 pub(crate) struct Sink<'s> {
-    emit: &'s mut dyn FnMut(&[Value], &Act) -> R<bool>,
+    emit: &'s mut dyn FnMut(Succ<'_>, &Act, &Known) -> R<bool>,
 }
 
 impl<'s> Sink<'s> {
-    pub fn new(emit: &'s mut dyn FnMut(&[Value], &Act) -> R<bool>) -> Self {
+    pub fn new(emit: &'s mut dyn FnMut(Succ<'_>, &Act, &Known) -> R<bool>) -> Self {
         Sink { emit }
     }
 }
@@ -176,6 +226,8 @@ struct Enum<'m, 'p, 's, 'k> {
     witness: bool,
     /// The successor Next completed with a variable unassigned, which stopped it
     partial: Option<Partial>,
+    /// Enumerating Next's successors: what this branch has asked of their CONSTRAINT
+    early: Option<Known>,
 }
 
 /// A successor Next completed with a variable unassigned, which TLC reports as an error and
@@ -220,6 +272,12 @@ pub(crate) fn enumerate_named<'p>(
         failed_split: None,
         witness: false,
         partial: None,
+        early: m
+            .prog
+            .conjuncts
+            .first()
+            .is_some_and(|c| c.early.is_some())
+            .then_some(Known::NONE),
     };
     match e.go(a, env, None, &Act::new(start)) {
         Ok(_) => Ok(()),
@@ -250,6 +308,7 @@ pub(crate) fn enumerate_init<'p>(
         failed_split: None,
         witness: false,
         partial: None,
+        early: None,
     };
     match e.go(a, &None, None, &Act::new("Init")) {
         Ok(_) => Ok(()),
@@ -282,6 +341,7 @@ pub(crate) fn witnesses<'p>(
         failed_split: None,
         witness: true,
         partial: None,
+        early: None,
     };
     e.go(a, env, None, &Act::new("Next"))?;
     Ok(())
@@ -475,51 +535,65 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
 
     fn emit(&mut self, act: &Act) -> R<bool> {
         if self.witness {
-            return (self.sink.emit)(&[], act);
+            return (self.sink.emit)(Succ::WITNESS, act, &Known::NONE);
         }
-        let mut t = Vec::with_capacity(self.next.len());
-        for v in self.next.iter() {
-            match v {
-                Some(v) => t.push(v.clone()),
-                None => {
-                    let missing: Vec<&str> = self
-                        .next
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, v)| v.is_none())
-                        .map(|(j, _)| self.m.prog.vars[j].as_str())
-                        .collect();
-                    if self.init {
-                        self.partial = Some(Partial {
-                            vars: self.next.clone(),
-                            label: act.label(),
-                        });
-                        return Err(Fault::eval("current state is not a legal state"));
-                    }
-                    self.partial = Some(Partial {
-                        vars: self.next.clone(),
-                        label: act.label(),
-                    });
-                    let (noun, verb) = match missing.len() {
-                        1 => ("variable", "is"),
-                        _ => ("variables", "are"),
-                    };
-                    return Err(Fault::eval(format!(
-                        "Successor state is not completely specified by the next-state action. The following {noun} {verb} not defined: {}.",
-                        missing.join(", ")
-                    )));
-                }
+        let Some(t) = Succ::complete(self.next) else {
+            let missing: Vec<&str> = self
+                .next
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.is_none())
+                .map(|(j, _)| self.m.prog.vars[j].as_str())
+                .collect();
+            self.partial = Some(Partial {
+                vars: self.next.clone(),
+                label: act.label(),
+            });
+            if self.init {
+                return Err(Fault::eval("current state is not a legal state"));
             }
-        }
-        (self.sink.emit)(&t, act)
+            let (noun, verb) = match missing.len() {
+                1 => ("variable", "is"),
+                _ => ("variables", "are"),
+            };
+            return Err(Fault::eval(format!(
+                "Successor state is not completely specified by the next-state action. The following {noun} {verb} not defined: {}.",
+                missing.join(", ")
+            )));
+        };
+        let known = self.early.as_ref().unwrap_or(&Known::NONE);
+        (self.sink.emit)(t, act, known)
     }
 
     /// Assigns `x'` to `v` for the rest of the conjuncts
     fn assign(&mut self, i: u32, v: Value, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
         self.next[i as usize] = Some(v);
+        let asked = self.ask();
         let r = self.proceed(k, act);
         self.next[i as usize] = None;
+        self.unask(asked);
         r
+    }
+
+    /// Asks what of the CONSTRAINT the variables now assigned decide, giving how many
+    /// conjuncts held before, for [`Self::unask`]; once every variable is assigned the
+    /// successor is emitted next, or not at all, so the rest is asked there
+    fn ask(&mut self) -> Option<usize> {
+        let known = self.early.as_mut()?;
+        if known.decided.is_some() || self.next.iter().all(Option::is_some) {
+            return None;
+        }
+        let held = known.held;
+        early::ask(self.m, self.next, known);
+        Some(held)
+    }
+
+    /// Forgets what [`Self::ask`] asked, as the variable it followed is unassigned
+    fn unask(&mut self, asked: Option<usize>) {
+        if let (Some(held), Some(known)) = (asked, self.early.as_mut()) {
+            known.held = held;
+            known.decided = None;
+        }
     }
 
     fn go(&mut self, e: &'p Expr, env: &Env<'p>, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
@@ -813,14 +887,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     /// The values of an action's constant arguments, which only label its steps, so one TLC
     /// would never evaluate leaves the label without them rather than fail the step, and one
     /// that prints, sets or draws leaves it without them rather than do so
-    fn arg_values(&self, args: &'p [Expr], env: &Env<'p>) -> Option<Rc<[Value]>> {
+    fn arg_values(&self, args: &'p [Expr], env: &Env<'p>) -> Option<List<Value>> {
         let cx = self.cx();
         let was = self.m.effects.replace(Effects::Label);
         let vals = args
             .iter()
             .map(|a| self.m.eval(a, env, &cx).ok())
             .collect::<Option<Vec<_>>>()
-            .map(Rc::from);
+            .map(List::from);
         self.m.effects.set(was);
         vals
     }
@@ -918,8 +992,10 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             &Same::Var(i) => match &self.next[i as usize] {
                 None => {
                     self.next[i as usize] = Some(self.s[i as usize].clone());
+                    let asked = self.ask();
                     let r = self.unchanged(more, k, act);
                     self.next[i as usize] = None;
+                    self.unask(asked);
                     r
                 }
                 Some(v) => {

@@ -1524,6 +1524,7 @@ version = "0.2.1"
 name = "warpspec-interp"
 version = "0.2.1"
 dependencies = [
+ "hashbrown 0.16.1",
  "serde_json",
  "warpspec-modules",
  "warpspec-syntax",

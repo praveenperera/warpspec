@@ -7,12 +7,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use hashbrown::HashTable;
 use serde_json::{Map, Value as Json, json};
 
-use crate::action::{Label, Sink, enumerate_init, enumerate_named};
+use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
+use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
-use crate::eval::{Ctx, Machine};
+use crate::eval::{Ctx, Machine, St};
 use crate::ir::Expr;
+use crate::list::List;
 use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant, StartupKind};
 use crate::value::{self, Atom, Budget, Items, Lazy, Value};
 
@@ -387,7 +390,7 @@ impl Stop {
 }
 
 /// A state of a trace, the action into it, and whether the constraints pruned it
-type Step = (Rc<[Value]>, Option<Label>, bool);
+type Step = (List<Value>, Option<Label>, bool);
 /// A state computing which failed, with the action into it and whether a CONSTRAINT or
 /// ACTION_CONSTRAINT raised on it, which a trace marks as it marks a state they prune
 type PartialStep = (Rc<[Option<Value>]>, Option<Label>, bool);
@@ -401,7 +404,7 @@ struct Row<'a> {
 
 /// A kept state, with how the search reached it
 struct Node {
-    state: Rc<[Value]>,
+    state: List<Value>,
     /// The state it was generated from, none for an initial state
     parent: Option<u32>,
     action: Option<Label>,
@@ -423,16 +426,119 @@ enum At {
     Kept(u32),
     Pruned {
         parent: Option<u32>,
-        state: Rc<[Value]>,
+        state: List<Value>,
         action: Option<Label>,
     },
     /// A step from kept state `parent` to a state found before, which a `[][A]_v` is checked
     /// on all the same
     Seen {
         parent: u32,
-        state: Rc<[Value]>,
+        state: List<Value>,
         action: Label,
     },
+}
+
+/// A state the search checks: one it built, or a successor where the enumeration holds it,
+/// which it builds only to keep it or show it in a trace
+#[derive(Clone, Copy)]
+enum State<'a> {
+    Built(&'a List<Value>),
+    Held(Succ<'a>),
+}
+
+impl<'a> State<'a> {
+    fn st(self) -> St<'a> {
+        match self {
+            State::Built(t) => St::Full(t),
+            State::Held(t) => t.st(),
+        }
+    }
+
+    /// The values, in variable order
+    fn values(self) -> impl Iterator<Item = &'a Value> {
+        let (built, held) = match self {
+            State::Built(t) => (Some(t.iter()), None),
+            State::Held(t) => (None, Some(t.iter())),
+        };
+        built
+            .into_iter()
+            .flatten()
+            .chain(held.into_iter().flatten())
+    }
+
+    /// The hash of the state as a sequence, which keys it without a VIEW or SYMMETRY
+    fn hash64(self) -> u64 {
+        match self {
+            State::Built(t) => Value::seq_hash(t.iter()),
+            State::Held(t) => t.hash64(),
+        }
+    }
+
+    fn same_as(self, u: &[Value]) -> bool {
+        match self {
+            State::Built(t) => t[..] == *u,
+            State::Held(t) => t.same_as(u),
+        }
+    }
+
+    fn to_list(self) -> List<Value> {
+        match self {
+            State::Built(t) => t.clone(),
+            State::Held(t) => t.to_list(),
+        }
+    }
+}
+
+/// The compound values of the kept states, each held once: a kept state takes the value
+/// held already in place of its own where the two are built alike ([`Value::identical`]),
+/// so states share their parts, and comparing a successor with a kept state finds shared
+/// parts equal at once. Values equal but built differently (a domain's form, a set TLC
+/// holds unlisted) are never merged, as they behave differently
+#[derive(Default)]
+struct Pool {
+    table: HashTable<Value>,
+}
+
+impl Pool {
+    /// The value held built alike to `v`, which is held from now on when none was
+    fn intern(&mut self, v: &Value) -> Value {
+        if matches!(
+            v,
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
+        ) {
+            return v.clone();
+        }
+        let h = v.hash64();
+        if let Some(x) = self.table.find(h, |x| x.identical(v)) {
+            return x.clone();
+        }
+        self.table.insert_unique(h, v.clone(), Value::hash64);
+        v.clone()
+    }
+
+    /// State `t` with each value the one held
+    fn state(&mut self, t: State<'_>) -> List<Value> {
+        t.values().map(|v| self.intern(v)).collect()
+    }
+}
+
+/// The kept states, told apart by their keys: a table of their ids, by key hash
+#[derive(Default)]
+struct Seen {
+    table: HashTable<u32>,
+    /// Each kept state's key, by id, under a VIEW or SYMMETRY; empty when the key is the
+    /// state itself
+    keys: Vec<Value>,
+}
+
+impl Seen {
+    /// The hash the table keys node `j` by
+    fn hash_of(keys: &[Value], nodes: &[Node], j: u32) -> u64 {
+        match keys.get(j as usize) {
+            Some(k) => k.hash64(),
+            None => Value::seq_hash(nodes[j as usize].state.iter()),
+        }
+    }
 }
 
 struct Search<'m, 'p> {
@@ -441,7 +547,8 @@ struct Search<'m, 'p> {
     /// The initial predicate
     init: &'p Expr,
     nodes: Vec<Node>,
-    seen: HashSet<Value>,
+    seen: Seen,
+    pool: Pool,
     perms: Vec<HashMap<Atom, Value>>,
     stats: Stats,
     limits: Limits,
@@ -669,7 +776,8 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         prog,
         init,
         nodes: Vec::new(),
-        seen: HashSet::new(),
+        seen: Seen::default(),
+        pool: Pool::default(),
         perms,
         stats: Stats::default(),
         limits,
@@ -814,6 +922,10 @@ fn group(
 
 /// `v` with each model value replaced as `p` maps it
 fn permute(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> {
+    // a part without a model value is its own image, however large
+    if !v.has_model() {
+        return Ok(v.clone());
+    }
     Ok(match v {
         Value::Model(a) => p.get(a).cloned().unwrap_or_else(|| v.clone()),
         Value::Bool(_) | Value::Int(_) | Value::Str(_) => v.clone(),
@@ -906,10 +1018,11 @@ enum InModel {
 }
 
 impl<'m, 'p> Search<'m, 'p> {
-    /// The key state `t`, at TLC level `level`, is told apart by: its VIEW, which reads that
-    /// level, or under SYMMETRY the least of its permutations. TLC fingerprints the value
-    /// the key is taken from, listing the filters it holds
-    fn key(&self, t: &Rc<[Value]>, level: u64) -> R<Value> {
+    /// The key state `t`, at TLC level `level`, is told apart by when it is not the state
+    /// itself: its VIEW, which reads that level, or under SYMMETRY the least of its
+    /// permutations, with the state when building the key built it. TLC fingerprints the
+    /// value the key is taken from, listing the filters it holds
+    fn derived_key(&self, t: State<'_>, level: u64) -> R<Option<(Value, Option<List<Value>>)>> {
         let sorts = |v: &Value| -> R<()> {
             if value::holds_unsorted(v) {
                 return Err(Fault::maybe_eval(format!(
@@ -925,21 +1038,22 @@ impl<'m, 'p> Search<'m, 'p> {
             self.m.level.set(level);
             let key = self
                 .m
-                .eval(v, &None, &Ctx::state(t))?
+                .eval(v, &None, &Ctx::succ(None, t.st()))?
                 .normalized(self.m.budget())?;
             sorts(&key)?;
             value::fingerprinted(&key);
-            return Ok(key);
+            return Ok(Some((key, None)));
         }
-        t.iter().try_for_each(sorts)?;
+        t.values().try_for_each(sorts)?;
         // TLC fingerprints the state, or permutes each value under SYMMETRY, either of
         // which lists the filters it holds
-        t.iter().for_each(value::fingerprinted);
-        // one entry a variable
-        let plain = Value::tuple(Items::small_shared(t.clone()));
+        t.values().for_each(value::fingerprinted);
         if self.perms.is_empty() {
-            return Ok(plain);
+            return Ok(None);
         }
+        let built = t.to_list();
+        // one entry a variable
+        let plain = Value::tuple(Items::small_shared(built.clone()));
         let mut best = plain.clone();
         for p in &self.perms {
             let q = permute(&plain, p, self.m.budget())?;
@@ -947,15 +1061,70 @@ impl<'m, 'p> Search<'m, 'p> {
                 best = q;
             }
         }
-        Ok(best)
+        Ok(Some((best, Some(built))))
+    }
+
+    /// The whole key built state `t` at TLC level `level` is told apart by: its
+    /// [`Self::derived_key`], or the state itself
+    fn key(&self, t: &List<Value>, level: u64) -> R<Value> {
+        Ok(match self.derived_key(State::Built(t), level)? {
+            Some((k, _)) => k,
+            // one entry a variable
+            None => Value::tuple(Items::small_shared(t.clone())),
+        })
+    }
+
+    /// Keeps state `t` at TLC level `level`, keyed by `derived` ([`Self::derived_key`]),
+    /// reached from `parent` by the action `action` gives, unless a state with its key is
+    /// kept already; its id when it is new. [`Self::room`] has made room for it
+    fn admit(
+        &mut self,
+        t: State<'_>,
+        derived: Option<(Value, Option<List<Value>>)>,
+        parent: Option<u32>,
+        action: impl FnOnce() -> Option<Label>,
+        level: u64,
+    ) -> R<Option<u32>> {
+        let hash = match &derived {
+            Some((k, _)) => k.hash64(),
+            None => t.hash64(),
+        };
+        let (nodes, seen) = (&self.nodes, &self.seen);
+        let found = match &derived {
+            Some((k, _)) => seen.table.find(hash, |&j| seen.keys[j as usize] == *k),
+            None => seen
+                .table
+                .find(hash, |&j| t.same_as(&nodes[j as usize].state)),
+        };
+        if found.is_some() {
+            return Ok(None);
+        }
+        let state = match &derived {
+            Some((_, Some(built))) => self.pool.state(State::Built(built)),
+            _ => self.pool.state(t),
+        };
+        let id = self.keep(Node {
+            state,
+            parent,
+            action: action(),
+            level,
+        })?;
+        if let Some((k, _)) = derived {
+            self.seen.keys.push(k);
+        }
+        let Search { nodes, seen, .. } = self;
+        let Seen { table, keys } = seen;
+        table.insert_unique(hash, id, |&j| Seen::hash_of(keys, nodes, j));
+        Ok(Some(id))
     }
 
     /// The first invariant `t`, a state at TLC level `level`, fails, as a code, with why when
     /// it fails to evaluate
-    fn invariants(&self, t: &[Value], level: u64) -> R<Option<(usize, Breach)>> {
+    fn invariants(&self, t: St<'_>, level: u64) -> R<Option<(usize, Breach)>> {
         self.m.level.set(level);
+        let cx = Ctx::succ(None, t);
         for (k, (_, e)) in self.prog.invariants.iter().enumerate() {
-            let breach = match self.m.eval(e, &None, &Ctx::state(t)) {
+            let breach = match self.m.eval(e, &None, &cx) {
                 Ok(Value::Bool(true)) => continue,
                 Ok(Value::Bool(false)) => Breach::False,
                 Ok(v) => Breach::Error {
@@ -986,12 +1155,12 @@ impl<'m, 'p> Search<'m, 'p> {
         &self,
         kind: PropertyKind,
         s: Option<&[Value]>,
-        t: &[Value],
+        t: St<'_>,
         level: u64,
     ) -> R<Option<usize>> {
         let (parts, cx) = match (kind, s) {
-            (PropertyKind::Initial, _) => (&self.prog.init_props, Ctx::state(t)),
-            (PropertyKind::Action, Some(s)) => (&self.prog.action_props, Ctx::step(s, t)),
+            (PropertyKind::Initial, _) => (&self.prog.init_props, Ctx::succ(None, t)),
+            (PropertyKind::Action, Some(s)) => (&self.prog.action_props, Ctx::succ(Some(s), t)),
             (PropertyKind::Action, None) => return Ok(None),
         };
         self.m.level.set(level);
@@ -1018,17 +1187,18 @@ impl<'m, 'p> Search<'m, 'p> {
     }
 
     /// Whether `t`, a state at TLC level `level`, passes the CONSTRAINTs and, from `s`, the
-    /// ACTION_CONSTRAINTs
-    fn in_model(&self, s: Option<&[Value]>, t: &[Value], level: u64) -> R<InModel> {
-        self.judge(s, t, level).map_err(|(_, f)| f)
+    /// ACTION_CONSTRAINTs; `known` is what the enumeration asked of its CONSTRAINT already
+    fn in_model(&self, s: Option<&[Value]>, t: St<'_>, level: u64, known: &Known) -> R<InModel> {
+        self.judge(s, t, level, known).map_err(|(_, f)| f)
     }
 
     /// [`Self::in_model`], with the check that raised an error
     fn judge(
         &self,
         s: Option<&[Value]>,
-        t: &[Value],
+        t: St<'_>,
         level: u64,
+        known: &Known,
     ) -> Result<InModel, (Pruner, Fault)> {
         let holds =
             |c: &'p Expr, cx: &Ctx, by: Pruner| -> Result<Option<InModel>, (Pruner, Fault)> {
@@ -1044,18 +1214,32 @@ impl<'m, 'p> Search<'m, 'p> {
                     )),
                 })
             };
+        // the conjuncts the enumeration asked hold, and the one after them gives its verdict
+        // as TLC's would, which the enumeration kept for this successor
+        match &known.decided {
+            Some(Decided::False) => return Ok(InModel::Pruned),
+            Some(Decided::NotBoolean(why)) => {
+                return Ok(InModel::NotBoolean(Pruner::Constraint, why.clone()));
+            }
+            Some(Decided::Failed(f)) => return Err((Pruner::Constraint, f.clone())),
+            None => {}
+        }
         self.m.level.set(level);
-        for c in &self.prog.constraints {
-            if let Some(out) = holds(c, &Ctx::state(t), Pruner::Constraint)? {
-                return Ok(out);
+        let cx = Ctx::succ(None, t);
+        for c in &self.prog.conjuncts[known.held..] {
+            match early::holds(self.m, c.at, &cx).map_err(|f| (Pruner::Constraint, f))? {
+                Ok(true) => {}
+                Ok(false) => return Ok(InModel::Pruned),
+                Err(why) => return Ok(InModel::NotBoolean(Pruner::Constraint, why)),
             }
         }
         if let Some(s) = s {
             // TLC evaluates a step's ACTION_CONSTRAINT at the level of the state it leaves,
             // as it evaluates Next
             self.m.level.set(level.saturating_sub(1));
+            let cx = Ctx::succ(Some(s), t);
             for c in &self.prog.action_constraints {
-                if let Some(out) = holds(c, &Ctx::step(s, t), Pruner::ActionConstraint)? {
+                if let Some(out) = holds(c, &cx, Pruner::ActionConstraint)? {
                     return Ok(out);
                 }
             }
@@ -1108,12 +1292,25 @@ impl<'m, 'p> Search<'m, 'p> {
         if self.nodes.len() == self.nodes.capacity() {
             growth += (self.nodes.capacity().max(4) * 2 * size_of::<Node>()) as u64;
         }
-        if self.seen.len() >= self.seen.capacity() {
-            // a hash table's buckets are a power of two, an eighth of them left empty, each
-            // a value and a control byte
-            let buckets = (self.seen.capacity() + 1) * 8 / 7;
-            growth += (buckets.next_power_of_two() * 2 * (size_of::<Value>() + 1)) as u64;
+        // a hash table's buckets are a power of two, an eighth of them left empty, each an
+        // entry and a control byte
+        let table = |len: usize, cap: usize, add: usize, entry: usize| -> u64 {
+            if len + add <= cap {
+                return 0;
+            }
+            let buckets = (cap.max(len + add) * 2 + 1) * 8 / 7;
+            (buckets.next_power_of_two() * (entry + 1)) as u64
+        };
+        let seen = &self.seen;
+        growth += table(seen.table.len(), seen.table.capacity(), 1, size_of::<u32>());
+        let keyed = self.prog.view.is_some() || !self.perms.is_empty();
+        if keyed && seen.keys.len() == seen.keys.capacity() {
+            growth += (seen.keys.capacity().max(4) * 2 * size_of::<Value>()) as u64;
         }
+        // each of a kept state's values may be held anew in the pool
+        let vars = self.prog.vars.len();
+        let pool = &self.pool.table;
+        growth += table(pool.len(), pool.capacity(), vars, size_of::<Value>());
         if let Some(q) = &queue
             && q.len() == q.capacity()
         {
@@ -1127,8 +1324,16 @@ impl<'m, 'p> Search<'m, 'p> {
                 .memory
                 .admit(growth, || format!("{kept} distinct states kept"))?;
         }
-        if self.nodes.try_reserve(1).is_err()
-            || self.seen.try_reserve(1).is_err()
+        let Search {
+            nodes, seen, pool, ..
+        } = self;
+        let Seen { table, keys } = seen;
+        if nodes.try_reserve(1).is_err()
+            || table
+                .try_reserve(1, |&j| Seen::hash_of(keys, nodes, j))
+                .is_err()
+            || (keyed && keys.try_reserve(1).is_err())
+            || pool.table.try_reserve(vars, Value::hash64).is_err()
             || queue.as_mut().is_some_and(|q| q.try_reserve(1).is_err())
         {
             return Err(self.m.memory.refuse(format!(
@@ -1196,7 +1401,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let res = {
             let this = &mut *self;
             let (found, level, checking, past) = (&mut found, &mut level, &mut checking, &mut past);
-            let mut emit = |t: &[Value], _: &crate::action::Act| -> R<bool> {
+            let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
                 if let Some(n) = past {
                     *n += 1;
                     // a count that would hold tier 0 past its time is not one it knows
@@ -1209,7 +1414,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     }
                     return Ok(!late);
                 }
-                let t: Rc<[Value]> = Rc::from(t);
+                let t = t.to_list();
                 this.stats.generated += 1;
                 let checked = match this.initial(t, level) {
                     Ok(c) => c,
@@ -1314,16 +1519,17 @@ impl<'m, 'p> Search<'m, 'p> {
                 let res = {
                     let this = &mut *self;
                     let (found, next_level) = (&mut found, &mut next_level);
-                    let mut emit = |t: &[Value], act: &crate::action::Act| -> R<bool> {
-                        count += 1;
-                        *found = this.successor(i, &s, t, act, depth + 1, next_level)?;
-                        m.level.set(depth);
-                        // and within one state's successors, however many it has
-                        if found.is_none() {
-                            this.within_limits()?;
-                        }
-                        Ok(found.is_none())
-                    };
+                    let mut emit =
+                        |t: Succ<'_>, act: &crate::action::Act, known: &Known| -> R<bool> {
+                            count += 1;
+                            *found = this.successor(i, &s, t, act, known, depth + 1, next_level)?;
+                            m.level.set(depth);
+                            // and within one state's successors, however many it has
+                            if found.is_none() {
+                                this.within_limits()?;
+                            }
+                            Ok(found.is_none())
+                        };
                     let mut sink = Sink::new(&mut emit);
                     enumerate_named(m, &prog.next, &None, &s, &mut buf, &start, &mut sink)
                 };
@@ -1388,26 +1594,20 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// Checks initial state `t` as TLC does when Init generates it, keeping it in `level`
     /// unless the CONSTRAINT prunes it or it was seen
-    fn initial(&mut self, t: Rc<[Value]>, level: &mut Vec<u32>) -> R<Initial> {
+    fn initial(&mut self, t: List<Value>, level: &mut Vec<u32>) -> R<Initial> {
         // an error evaluating the CONSTRAINT or VIEW of an initial state stops the run as
         // one computing Init does
-        let kept = match self.in_model(None, &t, 1)? {
-            InModel::Kept => Some(self.key(&t, 1)?),
+        let kept = match self.in_model(None, St::Full(&t), 1, &Known::NONE)? {
+            InModel::Kept => Some(self.derived_key(State::Built(&t), 1)?),
             InModel::Pruned => None,
             InModel::NotBoolean(_, why) => return Ok(Initial::Raised(why, Raised::NotBoolean)),
         };
         let at = match kept {
-            Some(key) => {
+            Some(derived) => {
                 self.room(Some(level))?;
-                if !self.seen.insert(key) {
+                let Some(id) = self.admit(State::Built(&t), derived, None, || None, 1)? else {
                     return Ok(Initial::Checked(None));
-                }
-                let id = self.keep(Node {
-                    state: t.clone(),
-                    parent: None,
-                    action: None,
-                    level: 1,
-                })?;
+                };
                 level.push(id);
                 At::Kept(id)
             }
@@ -1418,28 +1618,31 @@ impl<'m, 'p> Search<'m, 'p> {
             },
         };
         // TLC checks a new initial state's invariants, then the PROPERTY's state predicates
-        if let Some((k, breach)) = self.invariants(&t, 1)? {
+        if let Some((k, breach)) = self.invariants(St::Full(&t), 1)? {
             return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
         }
         Ok(Initial::Checked(
-            self.properties(PropertyKind::Initial, None, &t, 1)?
+            self.properties(PropertyKind::Initial, None, St::Full(&t), 1)?
                 .map(|k| Failure::Property(PropertyKind::Initial, k, at)),
         ))
     }
 
     /// Checks successor `t` of kept state `i` as TLC does when it generates it: a state the
     /// CONSTRAINT or ACTION_CONSTRAINT prunes, at TLC level `depth`, has its invariants
-    /// checked each time, and a kept one the first time
+    /// checked each time, and a kept one the first time; `known` is what the enumeration
+    /// asked of its CONSTRAINT. The successor is read where the enumeration holds it, and
+    /// built only to keep it or show it in a trace
+    #[allow(clippy::too_many_arguments)]
     fn successor(
         &mut self,
         i: u32,
-        s: &Rc<[Value]>,
-        t: &[Value],
+        s: &List<Value>,
+        t: Succ<'_>,
         act: &crate::action::Act,
+        known: &Known,
         depth: u64,
         next_level: &mut Vec<u32>,
     ) -> R<Option<Failure>> {
-        let t: Rc<[Value]> = Rc::from(t);
         // TLC traces the successor a constraint failed to evaluate on, and exits by the Java
         // class of the exception as it does in Next: 255 for a standard module's
         // `EvalException` (`\div` by 0, `Head(<<>>)`), 75 for another error (an index outside
@@ -1453,7 +1656,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 successor: Some((t.iter().cloned().map(Some).collect(), act.label())),
             })))
         };
-        let kept = match self.judge(Some(s), &t, depth) {
+        let kept = match self.judge(Some(s), t.st(), depth, known) {
             Ok(InModel::Kept) => true,
             Ok(InModel::Pruned) => false,
             Ok(InModel::NotBoolean(by, why)) => {
@@ -1469,41 +1672,54 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             Err((_, u)) => return Err(u),
         };
-        if kept {
-            self.room(Some(next_level))?;
+        /// Where the successor went, its state built only when a failure shows it
+        enum Went {
+            Pruned,
+            Seen,
+            Kept(u32),
         }
-        let at = if !kept {
-            At::Pruned {
-                parent: Some(i),
-                state: t.clone(),
-                action: Some(act.label()),
-            }
-        } else if !self.seen.insert(self.key(&t, depth)?) {
-            At::Seen {
-                parent: i,
-                state: t.clone(),
-                action: act.label(),
+        let went = if kept {
+            self.room(Some(next_level))?;
+            let derived = self.derived_key(State::Held(t), depth)?;
+            match self.admit(
+                State::Held(t),
+                derived,
+                Some(i),
+                || Some(act.label()),
+                depth,
+            )? {
+                Some(id) => {
+                    next_level.push(id);
+                    Went::Kept(id)
+                }
+                None => Went::Seen,
             }
         } else {
-            let id = self.keep(Node {
-                state: t.clone(),
+            Went::Pruned
+        };
+        let at = |went: &Went| match *went {
+            Went::Kept(id) => At::Kept(id),
+            Went::Pruned => At::Pruned {
                 parent: Some(i),
+                state: t.to_list(),
                 action: Some(act.label()),
-                level: depth,
-            })?;
-            next_level.push(id);
-            At::Kept(id)
+            },
+            Went::Seen => At::Seen {
+                parent: i,
+                state: t.to_list(),
+                action: act.label(),
+            },
         };
         // TLC checks the invariants of a state it has not seen, then the PROPERTY's
         // [][A]_v on every step it generates, at the level of the state the step leaves
-        if !matches!(at, At::Seen { .. })
-            && let Some((k, breach)) = self.invariants(&t, depth)?
+        if !matches!(went, Went::Seen)
+            && let Some((k, breach)) = self.invariants(t.st(), depth)?
         {
-            return Ok(Some(Failure::Invariant(k, at, breach)));
+            return Ok(Some(Failure::Invariant(k, at(&went), breach)));
         }
         Ok(self
-            .properties(PropertyKind::Action, Some(s), &t, depth - 1)?
-            .map(|k| Failure::Property(PropertyKind::Action, k, at)))
+            .properties(PropertyKind::Action, Some(s), t.st(), depth - 1)?
+            .map(|k| Failure::Property(PropertyKind::Action, k, at(&went))))
     }
 
     /// TLC's replay of the successors of kept state `i`, at depth `depth`, after an invariant
@@ -1519,7 +1735,7 @@ impl<'m, 'p> Search<'m, 'p> {
     fn replay(
         &mut self,
         i: u32,
-        s: &Rc<[Value]>,
+        s: &List<Value>,
         depth: u64,
         buf: &mut Vec<Option<Value>>,
     ) -> R<Replay> {
@@ -1530,9 +1746,10 @@ impl<'m, 'p> Search<'m, 'p> {
         let res = {
             let this = &mut *self;
             let phase = &mut phase;
-            let mut emit = |t: &[Value], act: &crate::action::Act| -> R<bool> {
+            let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| -> R<bool> {
                 if let ReplayPhase::Checking { queued } = phase {
-                    let stop = this.replayed(i, s, Rc::from(t), act.label(), depth, queued)?;
+                    let stop =
+                        this.replayed(i, s, t.to_list(), act.label(), known, depth, queued)?;
                     m.level.set(depth);
                     match stop {
                         Some(met) => *phase = ReplayPhase::Draining(met),
@@ -1572,12 +1789,14 @@ impl<'m, 'p> Search<'m, 'p> {
     /// Checks successor `t` in TLC's replay of the step from kept state `i` at depth
     /// `depth`, keeping it if TLC does and counting it in `queued` if TLC queues it: where
     /// the replay stops at it, what it met and the count TLC queued
+    #[allow(clippy::too_many_arguments)]
     fn replayed(
         &mut self,
         i: u32,
-        s: &Rc<[Value]>,
-        t: Rc<[Value]>,
+        s: &List<Value>,
+        t: List<Value>,
         label: Label,
+        known: &Known,
         depth: u64,
         queued: &mut u64,
     ) -> R<Option<ReplayStop>> {
@@ -1599,7 +1818,10 @@ impl<'m, 'p> Search<'m, 'p> {
                 queued: *queued,
             }))
         };
-        let kept = match self.in_model(Some(s), &t, depth + 1).map_err(placed)? {
+        let kept = match self
+            .in_model(Some(s), St::Full(&t), depth + 1, known)
+            .map_err(placed)?
+        {
             InModel::Kept => true,
             InModel::Pruned => false,
             InModel::NotBoolean(..) => {
@@ -1613,17 +1835,21 @@ impl<'m, 'p> Search<'m, 'p> {
             self.room(None)?;
         }
         // TLC checks the invariants of a successor the constraints prune every time
-        let unseen = !kept || self.seen.insert(self.key(&t, depth + 1).map_err(placed)?);
-        if kept && unseen {
-            self.keep(Node {
-                state: t.clone(),
-                parent: Some(i),
-                action: Some(label),
-                level: depth + 1,
-            })?;
-        }
+        let unseen = !kept || {
+            let derived = self
+                .derived_key(State::Built(&t), depth + 1)
+                .map_err(placed)?;
+            self.admit(
+                State::Built(&t),
+                derived,
+                Some(i),
+                || Some(label),
+                depth + 1,
+            )?
+            .is_some()
+        };
         if unseen {
-            match self.invariants(&t, depth + 1).map_err(placed)? {
+            match self.invariants(St::Full(&t), depth + 1).map_err(placed)? {
                 None => {}
                 Some((_, Breach::False)) => return stop(Replay::Quiet),
                 Some((
@@ -1637,7 +1863,7 @@ impl<'m, 'p> Search<'m, 'p> {
             }
         }
         if self
-            .properties(PropertyKind::Action, Some(s), &t, depth)?
+            .properties(PropertyKind::Action, Some(s), St::Full(&t), depth)?
             .is_some()
         {
             return stop(Replay::Quiet);
@@ -1796,8 +2022,8 @@ impl<'m, 'p> Search<'m, 'p> {
         m.level.set(0);
         let res = {
             let (problem, found) = (&mut problem, &mut found);
-            let mut emit = |t: &[Value], _: &crate::action::Act| -> R<bool> {
-                let t: Rc<[Value]> = Rc::from(t);
+            let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
+                let t = t.to_list();
                 let key = self.key(&t, 1)?;
                 m.level.set(0);
                 if key != want {
@@ -1834,7 +2060,7 @@ impl<'m, 'p> Search<'m, 'p> {
             m.level.set(depth);
             let res = {
                 let (matched, action, problem) = (&mut matched, &mut action, &mut problem);
-                let mut emit = |t: &[Value], act: &crate::action::Act| -> R<bool> {
+                let mut emit = |t: Succ<'_>, act: &crate::action::Act, _: &Known| -> R<bool> {
                     let split = act.split();
                     if matched.is_some_and(|s| s != split) {
                         return Ok(false);
@@ -1856,7 +2082,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     if matched.is_some() {
                         return Ok(true);
                     }
-                    let t: Rc<[Value]> = Rc::from(t);
+                    let t = t.to_list();
                     let key = self.key(&t, depth + 1)?;
                     m.level.set(depth);
                     if key == want {
