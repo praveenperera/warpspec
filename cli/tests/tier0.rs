@@ -59,6 +59,9 @@ const PASSING: &[(&str, (u64, u64, u64))] = &[
     // UndirectedGraphs!ConnectedComponents as TLC's Java computes it, whose definition
     // quantifies over Seq(S) (TLC 2026.12.07)
     ("Components", (4, 9, 3)),
+    // a record in no empty domain, an empty bag's, BagRemove's, <<>>'s or 1..0 (TLC
+    // 2026.12.07)
+    ("EmptyDomain", (2, 3, 2)),
 ];
 
 #[test]

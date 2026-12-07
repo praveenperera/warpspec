@@ -1371,13 +1371,9 @@ fn membership_of_a_value_of_another_kind_is_tlcs_error() {
     ] {
         inv_error_on_init(name);
     }
-    // the empty interval holds nothing, whatever the value, which TLC answers by how it
-    // built the set, so the interpreter refuses it rather than guess
-    assert!(
-        matches!(run("EmptyIntervalKind"), Err(Stop::Unsupported(_))),
-        "{:?}",
-        run("EmptyIntervalKind")
-    );
+    // IntervalValue.member answers FALSE for an empty interval before it asks what the
+    // value is (TLC 2026.11.28: 2 distinct, 4 generated, depth 1)
+    assert_eq!(passed("EmptyIntervalKind"), (2, 4, 1));
 }
 
 #[test]

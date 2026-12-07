@@ -35,14 +35,13 @@ fn a_value_of_another_kind_is_tlcs_error_on_every_run() {
         &Expect::everywhere(Tlc::Passed((1, 2, 1))),
     );
     assert_promoted("InitShortCircuit", &Tlc::Passed((1, 2, 1)));
-    // an empty interval holds no value, which TLC answers without comparing; tier 0, which
-    // cannot tell how TLC built the set, refuses it
-    let compiled_answers = Expect {
-        tier0: Tlc::Refused,
-        compiled: Tlc::Passed((2, 4, 1)),
-        compact: Tlc::Passed((2, 4, 1)),
-    };
-    assert_every_run("EmptyIntervalKind", &[], &compiled_answers);
+    // an empty interval holds no value, which TLC's IntervalValue.member answers before it
+    // asks what the value is
+    assert_every_run(
+        "EmptyIntervalKind",
+        &[],
+        &Expect::everywhere(Tlc::Passed((2, 4, 1))),
+    );
     // TLC puts the Reducible operand first in `Nat \cup {"hello"}`, so `0 \in` and `\cap {0}`
     // fail with TLC's comparison error (exit 75), while `"hello" \in` and `0 \in (Nat \cup STRING)`
     // pass on every backend and under forced promotion

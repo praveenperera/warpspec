@@ -839,6 +839,11 @@ impl Value {
     /// The domain of a function, in the form it was built in
     pub(crate) fn domain(&self, budget: Budget<'_>) -> R<Value> {
         match self {
+            // TLC's domain is the set the function was built on, which may raise an error
+            // testing a member where its listing, empty, does not
+            Value::Seq(xs, Dom::Unbuilt) if xs.is_empty() => Err(Fault::unsupported(
+                "DOMAIN of an empty function built on a set TLC holds unbuilt, which it tests members against",
+            )),
             Value::Seq(xs, Dom::Interval) => {
                 Ok(Value::Lazy(Rc::new(Lazy::Interval(1, xs.len() as i64))))
             }
@@ -2339,8 +2344,10 @@ pub(crate) fn try_sort_by<T>(
 /// A function's canonical form from its graph sorted by key, keys distinct, its domain in
 /// form `dom`, which is kept as an interval only when the keys are consecutive integers
 pub(crate) fn fun_sorted(kv: Vec<(Value, Value)>, dom: Dom, budget: Budget<'_>) -> R<Value> {
+    // an empty function keeps the form it was built in, as `DOMAIN` gives TLC's: the
+    // interval it was built on, the empty set it lists, or the set it holds unbuilt
     if kv.is_empty() {
-        return Ok(Value::empty_seq());
+        return Ok(Value::Seq(no_values(), dom));
     }
     let consecutive_from = |lo: i64| {
         kv.iter()
@@ -2911,11 +2918,9 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
     match l {
         Lazy::Interval(a, b) => match x {
             Value::Int(i) => Ok(a <= i && i <= b),
-            // the domain of an empty function, which is 1..0 to TLC only when it holds it as
-            // the tuple <<>>
-            _ if b < a && !untyped(x) => Err(Fault::unsupported(format!(
-                "testing {x} against the empty domain {s}, which TLC decides by how it built it"
-            ))),
+            // IntervalValue.member answers FALSE for an empty interval before it asks what
+            // the value is
+            _ if b < a => Ok(false),
             _ => wrong(),
         },
         Lazy::Nat => match x {
