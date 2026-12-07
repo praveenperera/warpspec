@@ -167,3 +167,60 @@ fn edges_states_hold_give_tlcs_components() {
         );
     }
 }
+
+/// The module `M` checking `Inv == inv` on one state, whose text alone decides the order TLC
+/// interns the names `z` and `a` in: a record's field names in the order they appear, and
+/// the strings `"z"` and `"a"` alone with `a` first, as TLC's own run of each case shows
+fn ordered(inv: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Naturals, UndirectedGraphs\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {inv}\n====\n"
+    )
+}
+
+/// The module `M` whose edge set `es` stays `init`, checking `Inv == inv`
+fn held(init: &str, inv: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Naturals, UndirectedGraphs\nVARIABLE es\nInit == es = {init}\nNext == UNCHANGED es\nInv == {inv}\n====\n"
+    )
+}
+
+/// TLC compares an endpoint's fields with a node's in the order it interned their names, here
+/// `z` first, so it reaches the string against the integer before the integers that differ,
+/// and stops (exit 75), whether the endpoint is a record, a function on the same strings, or
+/// lies within a set or a tuple, and whether the edges are constant or a state holds them
+#[test]
+fn endpoint_fields_tlc_compares_first_stop_it() {
+    for inv in [
+        "ConnectedComponents([node |-> {[z |-> 1, a |-> 1]}, edge |-> {{[z |-> \"x\", a |-> 2]}}]) = {{[z |-> 1, a |-> 1]}}",
+        "ConnectedComponents([node |-> {[z |-> 1, a |-> 1]}, edge |-> {{[k \\in {\"z\", \"a\"} |-> IF k = \"z\" THEN \"x\" ELSE 2]}}]) = {{[z |-> 1, a |-> 1]}}",
+        "ConnectedComponents([node |-> {{[z |-> 1, a |-> 1]}}, edge |-> {{{[z |-> \"x\", a |-> 2]}}}]) = {{{[z |-> 1, a |-> 1]}}}",
+        "ConnectedComponents([node |-> {<<[z |-> 1, a |-> 1]>>}, edge |-> {{<<[z |-> \"x\", a |-> 2]>>}}]) = {{<<[z |-> 1, a |-> 1]>>}}",
+    ] {
+        assert_verdict(inv, &ordered(inv), DYNAMIC_CFG, &[], Verdict::Error(75));
+    }
+    for (init, inv) in [
+        (
+            "{{[z |-> \"x\", a |-> 2]}}",
+            "ConnectedComponents([node |-> {[z |-> 1, a |-> 1]}, edge |-> es]) = {{[z |-> 1, a |-> 1]}}",
+        ),
+        (
+            "{{{<<[z |-> \"x\", a |-> 2]>>}}}",
+            "ConnectedComponents([node |-> {{<<[z |-> 1, a |-> 1]>>}}, edge |-> es]) = {{{<<[z |-> 1, a |-> 1]>>}}}",
+        ),
+    ] {
+        assert_verdict(inv, &held(init, inv), DYNAMIC_CFG, &[], Verdict::Error(75));
+    }
+}
+
+/// Where TLC interned `a` first, it finds the integers differ and never compares `z`, so the
+/// endpoint is no node and adds no edge (exit 0, 1 distinct, 2 generated)
+#[test]
+fn endpoint_fields_tlc_compares_later_never_stop_it() {
+    for inv in [
+        "ConnectedComponents([node |-> {[a |-> 1, z |-> 1]}, edge |-> {{[a |-> 2, z |-> \"x\"]}}]) = {{[a |-> 1, z |-> 1]}}",
+        // with no record literal naming them, TLC interns `a` first
+        "ConnectedComponents([node |-> {[k \\in {\"z\", \"a\"} |-> 1]}, edge |-> {{[k \\in {\"z\", \"a\"} |-> IF k = \"z\" THEN \"x\" ELSE 2]}}]) = {{[k \\in {\"z\", \"a\"} |-> 1]}}",
+    ] {
+        assert_verdict(inv, &ordered(inv), DYNAMIC_CFG, &[], Verdict::Ok(1, 2));
+    }
+}

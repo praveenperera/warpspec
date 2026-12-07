@@ -26,7 +26,7 @@ use warpspec_syntax::lower::{Ast, Bound, Def, PathEl};
 mod cycle;
 pub mod dynv;
 mod map;
-pub(crate) use map::order_stops;
+pub(crate) use map::{OrderMeets, order_meets};
 mod member;
 mod nested;
 use member::{Members, Search};

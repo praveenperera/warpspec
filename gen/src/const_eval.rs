@@ -3530,15 +3530,17 @@ impl UndirectedNodes {
 
     /// The position of endpoint `x` among the nodes, as TLC's `member` finds it: a binary
     /// search of the sorted nodes by `x.compareTo(node)`, which stops on a node it reaches
-    /// that `x` does not compare with. Where TLC's order is not known and some node may stop
-    /// it, the generator refuses
+    /// that `x` does not compare with. Where TLC's order is not known, of the nodes or of the
+    /// members it compares within `x` and a node, and some node may stop it, the generator
+    /// refuses
     fn position(&self, x: &CV, ord: &TlcOrder) -> R<Option<usize>> {
-        let stops: Vec<bool> = self
+        use crate::stage::OrderMeets;
+        let meets: Vec<OrderMeets> = self
             .list
             .iter()
-            .map(|n| crate::stage::order_stops(x, n))
+            .map(|n| crate::stage::order_meets(x, n, ord))
             .collect();
-        if !stops.contains(&true) {
+        if !meets.iter().any(|m| m.may_stop()) {
             return Ok(self.list.iter().position(|n| n == x));
         }
         let unknown = || {
@@ -3552,11 +3554,15 @@ impl UndirectedNodes {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let at = order[mid];
-            if stops[at] {
-                return Err(crate::cv::eval_error(format!(
-                    "Attempted to compare {x} with the node {}, which TLC stops on in UndirectedGraphs!ConnectedComponents",
-                    self.list[at]
-                )));
+            match meets[at] {
+                OrderMeets::Stops => {
+                    return Err(crate::cv::eval_error(format!(
+                        "Attempted to compare {x} with the node {}, which TLC stops on in UndirectedGraphs!ConnectedComponents",
+                        self.list[at]
+                    )));
+                }
+                OrderMeets::Unknown => return Err(unknown()),
+                OrderMeets::Equal | OrderMeets::Differs => {}
             }
             match ord.cmp(x, &self.list[at]).ok_or_else(unknown)? {
                 std::cmp::Ordering::Equal => return Ok(Some(at)),
@@ -4438,6 +4444,54 @@ mod tests {
             to_tlc_string(&v),
             r#"<<1, "a\"b", {1, 2}, [a |-> m, b |-> TRUE], (2 :> "x" @@ 3 :> "y"), <<>>>>"#
         );
+    }
+
+    /// ConnectedComponents compares an endpoint's record fields with a node's in TLC's order
+    /// of the field names, so which field it reaches first decides whether it stops, and the
+    /// generator refuses where that order is not known and decides it
+    #[test]
+    fn connected_components_compares_fields_in_tlc_order() {
+        let rec = |z: CV, a: CV| CV::rec(vec![("z".into(), z), ("a".into(), a)]);
+        let graph = |node: CV, end: CV| {
+            CV::rec(vec![
+                ("node".into(), CV::set(vec![node])),
+                ("edge".into(), CV::set(vec![CV::set(vec![end])])),
+            ])
+        };
+        let node = rec(CV::Int(1), CV::Int(1));
+        let clash = graph(node.clone(), rec(s("x"), CV::Int(2)));
+        let order = |names: &[&str]| TlcOrder::new(names.iter().map(|n| n.to_string()));
+        let one = CV::set(vec![CV::set(vec![node.clone()])]);
+        // `z` first reaches the string against the integer
+        let err = connected_components(&clash, &order(&["z", "a"])).unwrap_err();
+        assert!(err.starts_with(EVAL_ERROR), "{err}");
+        // `a` first finds the integers differ and never compares `z`
+        assert_eq!(
+            connected_components(&clash, &order(&["a", "z"])).unwrap(),
+            one
+        );
+        // in an unknown order either may come first, so the generator refuses
+        let err = connected_components(&clash, &TlcOrder::default()).unwrap_err();
+        assert!(!err.starts_with(EVAL_ERROR), "{err}");
+        // the same inside a set and a tuple, whose members TLC compares in order
+        let nested = graph(
+            CV::set(vec![CV::Tup(vec![node.clone()])]),
+            CV::set(vec![CV::Tup(vec![rec(s("x"), CV::Int(2))])]),
+        );
+        let err = connected_components(&nested, &order(&["z", "a"])).unwrap_err();
+        assert!(err.starts_with(EVAL_ERROR), "{err}");
+        let err = connected_components(&nested, &TlcOrder::default()).unwrap_err();
+        assert!(!err.starts_with(EVAL_ERROR), "{err}");
+        // fields that all differ without error give the components in any order
+        let apart = graph(node.clone(), rec(CV::Int(2), CV::Int(3)));
+        assert_eq!(
+            connected_components(&apart, &TlcOrder::default()).unwrap(),
+            one
+        );
+        // as do fields that all stop TLC, which stops it in any order
+        let stop = graph(node, rec(s("x"), s("y")));
+        let err = connected_components(&stop, &TlcOrder::default()).unwrap_err();
+        assert!(err.starts_with(EVAL_ERROR), "{err}");
     }
 
     #[test]
