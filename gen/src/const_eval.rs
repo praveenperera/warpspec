@@ -3493,38 +3493,151 @@ pub fn refused_recursion(msg: &str) -> Option<String> {
         .then(|| name.to_string())
 }
 
-/// The endpoints of edge `e` as TLC's UndirectedGraphs override reads them: a set of two
-/// nodes, or of one for a self-loop; any other value adds no edge. A set TLC may not list
-/// whole is refused, as is an endpoint TLC would compare with nodes of another kind, which
-/// raises an error in TLC that the generator does not reproduce
-pub fn undirected_ends(e: &CV, nodes: &[CV]) -> R<Option<(CV, CV)>> {
-    let ends = match e {
-        CV::Set(xs) if xs.len() == 1 => (xs[0].clone(), xs[0].clone()),
-        CV::Set(xs) if xs.len() == 2 => (xs[0].clone(), xs[1].clone()),
-        CV::Sym(_) => {
-            return Err(format!(
-                "UndirectedGraphs!ConnectedComponents of an edge {e}, which TLC lists as it reads it"
-            ));
+/// The nodes of a graph TLC's UndirectedGraphs override reads, which it normalizes as it
+/// lists them and then searches by `compareTo` for each endpoint of an edge
+pub struct UndirectedNodes {
+    /// The nodes, in the generator's order
+    pub list: Vec<CV>,
+    /// The positions of `list` in TLC's order, None where it is not known
+    sorted: Option<Vec<usize>>,
+}
+
+/// What TLC's UndirectedGraphs override makes of one element of a graph's edge set
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UndirectedEdge {
+    /// No edge: no set of one or two elements, or one with an endpoint that is no node
+    Skipped,
+    /// An edge between the nodes at these positions of `UndirectedNodes::list`, the same one
+    /// twice for a self-loop
+    Joins(usize, usize),
+}
+
+impl UndirectedNodes {
+    /// The nodes `nodes` as TLC lists them, which stops on two it cannot sort
+    pub fn new(nodes: Vec<CV>, ord: &TlcOrder) -> R<Self> {
+        if crate::stage::sort_stops(&nodes, ord) {
+            return Err(crate::cv::eval_error(format!(
+                "UndirectedGraphs!ConnectedComponents sorting the nodes {}, which TLC cannot compare",
+                CV::Set(nodes.clone())
+            )));
         }
-        _ => return Ok(None),
-    };
-    let kind = std::mem::discriminant;
-    if [&ends.0, &ends.1]
-        .iter()
-        .any(|x| nodes.iter().any(|n| kind(n) != kind(x)))
-    {
-        return Err(format!(
-            "UndirectedGraphs!ConnectedComponents with an edge {e} TLC compares with nodes of another kind"
-        ));
+        let sorted = ord.members(&nodes.iter().collect::<Vec<_>>());
+        Ok(UndirectedNodes {
+            list: nodes,
+            sorted,
+        })
     }
-    Ok(Some(ends))
+
+    /// The position of endpoint `x` among the nodes, as TLC's `member` finds it: a binary
+    /// search of the sorted nodes by `x.compareTo(node)`, which stops on a node it reaches
+    /// that `x` does not compare with. Where TLC's order is not known and some node may stop
+    /// it, the generator refuses
+    fn position(&self, x: &CV, ord: &TlcOrder) -> R<Option<usize>> {
+        let stops: Vec<bool> = self
+            .list
+            .iter()
+            .map(|n| crate::stage::order_stops(x, n))
+            .collect();
+        if !stops.contains(&true) {
+            return Ok(self.list.iter().position(|n| n == x));
+        }
+        let unknown = || {
+            format!(
+                "UndirectedGraphs!ConnectedComponents looking {x} up among the nodes {}, in an order the generator does not know, where TLC stops on some",
+                CV::Set(self.list.clone())
+            )
+        };
+        let order = self.sorted.as_ref().ok_or_else(unknown)?;
+        let (mut lo, mut hi) = (0usize, order.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = order[mid];
+            if stops[at] {
+                return Err(crate::cv::eval_error(format!(
+                    "Attempted to compare {x} with the node {}, which TLC stops on in UndirectedGraphs!ConnectedComponents",
+                    self.list[at]
+                )));
+            }
+            match ord.cmp(x, &self.list[at]).ok_or_else(unknown)? {
+                std::cmp::Ordering::Equal => return Ok(Some(at)),
+                std::cmp::Ordering::Less => hi = mid,
+                std::cmp::Ordering::Greater => lo = mid + 1,
+            }
+        }
+        Ok(None)
+    }
+
+    /// What edge `e` adds, as TLC's override reads it: a set of two nodes, or of one for a
+    /// self-loop, looked up first endpoint first in TLC's order, the second only where the
+    /// first is a node; any other value adds no edge. TLC normalizes a listed edge as it
+    /// counts it, so one whose elements it cannot sort stops it, whatever its size. An error
+    /// TLC raises is an evaluation error, and an edge whose answer the generator cannot tell,
+    /// such as one TLC lists as it reads it, is refused
+    pub fn edge(&self, e: &CV, ord: &TlcOrder) -> R<UndirectedEdge> {
+        crate::cv::in_forms(|| self.edge_as(e, ord))
+    }
+
+    /// `edge` in the form of `<<>>` the caller chose
+    fn edge_as(&self, e: &CV, ord: &TlcOrder) -> R<UndirectedEdge> {
+        let xs = match e {
+            CV::Set(xs) => xs,
+            CV::Sym(_) => {
+                return Err(format!(
+                    "UndirectedGraphs!ConnectedComponents of an edge {e}, which TLC lists as it reads it"
+                ));
+            }
+            _ => return Ok(UndirectedEdge::Skipped),
+        };
+        if crate::stage::sort_stops(xs, ord) {
+            return Err(crate::cv::eval_error(format!(
+                "UndirectedGraphs!ConnectedComponents sorting the edge {e}, whose endpoints TLC cannot compare"
+            )));
+        }
+        let join = |a: &CV, b: &CV| -> R<UndirectedEdge> {
+            let Some(i) = self.position(a, ord)? else {
+                return Ok(UndirectedEdge::Skipped);
+            };
+            Ok(match self.position(b, ord)? {
+                Some(j) => UndirectedEdge::Joins(i, j),
+                None => UndirectedEdge::Skipped,
+            })
+        };
+        match xs.as_slice() {
+            [a] => join(a, a),
+            [a, b] => match ord.members(&[a, b]) {
+                Some(o) if o == [1, 0] => join(b, a),
+                Some(_) => join(a, b),
+                // either endpoint may be looked up first; refused where that changes TLC's
+                // answer
+                None => {
+                    let (one, other) = (join(a, b), join(b, a));
+                    let same = match (&one, &other) {
+                        (Ok(UndirectedEdge::Joins(i, j)), Ok(UndirectedEdge::Joins(k, l))) => {
+                            (i, j) == (l, k)
+                        }
+                        (Ok(x), Ok(y)) => x == y,
+                        (Err(x), Err(y)) => x.starts_with(EVAL_ERROR) && y.starts_with(EVAL_ERROR),
+                        _ => false,
+                    };
+                    if !same {
+                        return Err(format!(
+                            "UndirectedGraphs!ConnectedComponents of an edge {e}, whose endpoints TLC looks up in an order the generator does not know"
+                        ));
+                    }
+                    one
+                }
+            },
+            _ => Ok(UndirectedEdge::Skipped),
+        }
+    }
 }
 
 /// `UndirectedGraphs!ConnectedComponents(g)` on a constant graph, as TLC's Java override
 /// computes it, where the definition ranges over the infinite `Seq(S)`: the nodes joined by
 /// the edges whose endpoints are both nodes, as a set of sets. A graph TLC would stop on, as
-/// one that is no record or whose node or edge field is no set it can list, is refused
-pub fn connected_components(g: &CV) -> R<CV> {
+/// one that is no record or whose node or edge field is no set it can list, is refused; an
+/// error TLC raises reading the nodes or the edges is an evaluation error
+pub fn connected_components(g: &CV, ord: &TlcOrder) -> R<CV> {
     let fields = g.graph().ok_or_else(|| {
         format!("UndirectedGraphs!ConnectedComponents of {g}, which is no record")
     })?;
@@ -3537,11 +3650,17 @@ pub fn connected_components(g: &CV) -> R<CV> {
                 format!("UndirectedGraphs!ConnectedComponents of {g}, which has no {name} field")
             })?
     };
-    let nodes = field("node")?;
+    let nodes = UndirectedNodes::new(field("node")?, ord)?;
     let edges = field("edge")?;
-    let at = |x: &CV| nodes.iter().position(|n| n == x);
+    // TLC lists the edges, sorting them, before it reads any
+    if crate::stage::sort_stops(&edges, ord) {
+        return Err(crate::cv::eval_error(format!(
+            "UndirectedGraphs!ConnectedComponents sorting the edges {}, which TLC cannot compare",
+            CV::Set(edges.clone())
+        )));
+    }
     // each node's representative, joined along every edge between nodes
-    let mut rep: Vec<usize> = (0..nodes.len()).collect();
+    let mut rep: Vec<usize> = (0..nodes.list.len()).collect();
     fn find(rep: &mut [usize], i: usize) -> usize {
         let mut r = i;
         while rep[r] != r {
@@ -3551,16 +3670,13 @@ pub fn connected_components(g: &CV) -> R<CV> {
         r
     }
     for e in &edges {
-        let Some((a, b)) = undirected_ends(e, &nodes)? else {
-            continue;
-        };
-        if let (Some(i), Some(j)) = (at(&a), at(&b)) {
+        if let UndirectedEdge::Joins(i, j) = nodes.edge(e, ord)? {
             let (ri, rj) = (find(&mut rep, i), find(&mut rep, j));
             rep[rj] = ri;
         }
     }
     let mut comps: BTreeMap<usize, Vec<CV>> = BTreeMap::new();
-    for (i, n) in nodes.iter().enumerate() {
+    for (i, n) in nodes.list.iter().enumerate() {
         let r = find(&mut rep, i);
         comps.entry(r).or_default().push(n.clone());
     }

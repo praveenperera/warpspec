@@ -81,7 +81,7 @@ pub(super) fn tlc_eq(a: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
 /// sizes, so a function on a key that is no string stops it; a function on an interval
 /// tests each key of one as large an integer; otherwise sizes come first, then the keys and
 /// then the values in order up to the first pair that differs
-pub(super) fn order_stops(a: &CV, b: &CV) -> bool {
+pub(crate) fn order_stops(a: &CV, b: &CV) -> bool {
     let (ca, cb) = (top_cv(a), top_cv(b));
     if stops(ca, cb) {
         return true;

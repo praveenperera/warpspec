@@ -26,6 +26,7 @@ use warpspec_syntax::lower::{Ast, Bound, Def, PathEl};
 mod cycle;
 pub mod dynv;
 mod map;
+pub(crate) use map::order_stops;
 mod member;
 mod nested;
 use member::{Members, Search};
@@ -17626,20 +17627,24 @@ impl<'a> Gen<'a> {
 
     /// ConnectedComponents(G) as TLC's UndirectedGraphs override computes it, for a graph of
     /// constant nodes: each nonempty set of nodes is a component where its nodes reach each
-    /// other along G's edges and reach no other node, which a closure of the edges decides
+    /// other along G's edges and reach no other node, which a closure of the edges decides.
+    /// An edge G may hold that TLC stops on, as one whose endpoints it cannot compare with
+    /// the nodes, raises TLC's error where G holds it
     fn connected_components(&self, cx: &mut Cx, g: &V) -> R<V> {
         /// The most nodes the closure below is unrolled over, whose sets of nodes are the
         /// possible components
         const MAX_NODES: usize = 8;
         if let Some(c) = self.const_cv(g) {
-            return crate::const_eval::connected_components(&c).map(V::C);
+            return crate::const_eval::connected_components(&c, &self.order).map(V::C);
         }
         let node = self.field(cx, g, "node")?;
-        let nodes = self
-            .const_cv(&node)
-            .ok_or("UndirectedGraphs!ConnectedComponents of a graph whose nodes are known only at run time")?
-            .elems()?;
-        let k = nodes.len();
+        let nodes = crate::const_eval::UndirectedNodes::new(
+            self.const_cv(&node)
+                .ok_or("UndirectedGraphs!ConnectedComponents of a graph whose nodes are known only at run time")?
+                .elems()?,
+            &self.order,
+        )?;
+        let k = nodes.list.len();
         if k > MAX_NODES {
             return Err(format!(
                 "UndirectedGraphs!ConnectedComponents over {k} nodes, past the {MAX_NODES} it unrolls"
@@ -17650,15 +17655,32 @@ impl<'a> Gen<'a> {
         let mut conn: Vec<Vec<V>> = (0..k)
             .map(|i| (0..k).map(|j| V::C(CV::Bool(i == j))).collect())
             .collect();
-        for (e, ge) in self.domain_of(cx, &edge)? {
-            let Some((a, b)) = crate::const_eval::undirected_ends(&e, &nodes)? else {
+        let edges = self.domain_of(cx, &edge)?;
+        // TLC sorts the edges G holds before it reads any, stopping on two it cannot compare
+        let listed: Vec<CV> = edges.iter().map(|(e, _)| e.clone()).collect();
+        if sort_stops(&listed, &self.order) {
+            for (a, (x, gx)) in edges.iter().enumerate() {
+                for (y, gy) in &edges[a + 1..] {
+                    if sort_stops(&[x.clone(), y.clone()], &self.order) {
+                        let both = self.and(cx, gx.clone(), gy.clone())?;
+                        self.raise_if(cx, both, Kind::Error)?;
+                    }
+                }
+            }
+        }
+        for (e, ge) in edges {
+            if matches!(ge, V::C(CV::Bool(false))) {
                 continue;
-            };
-            let (Some(i), Some(j)) = (
-                nodes.iter().position(|n| *n == a),
-                nodes.iter().position(|n| *n == b),
-            ) else {
-                continue;
+            }
+            let (i, j) = match nodes.edge(&e, &self.order) {
+                Ok(crate::const_eval::UndirectedEdge::Joins(i, j)) => (i, j),
+                Ok(crate::const_eval::UndirectedEdge::Skipped) => continue,
+                // TLC stops reading this edge, wherever G holds it
+                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                    self.raise_if(cx, ge, Kind::Error)?;
+                    continue;
+                }
+                Err(m) => return Err(m),
             };
             for (x, y) in [(i, j), (j, i)] {
                 let old = std::mem::replace(&mut conn[x][y], V::C(CV::Bool(false)));
@@ -17688,7 +17710,7 @@ impl<'a> Gen<'a> {
                     is = self.and(cx, is, want)?;
                 }
             }
-            let members = (0..k).filter(|&i| inside(i)).map(|i| nodes[i].clone());
+            let members = (0..k).filter(|&i| inside(i)).map(|i| nodes.list[i].clone());
             picked.push((CV::listed(members.collect()), is));
         }
         let all = V::C(CV::listed(picked.iter().map(|(x, _)| x.clone()).collect()));
