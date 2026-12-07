@@ -6715,3 +6715,123 @@ fn the_walk_counts_tlc_reads_are_its_own() {
         }
     }
 }
+
+/// `-tool` output on the statechart corpus's specs, as `java tlc2.TLC -tool -workers 1`
+/// (2026.12.01) prints it: the run time in milliseconds, no warning for an `-fp` or a
+/// final-only `-lncheck`, the boxed definition a `[]P` PROPERTY names, the level of Init's
+/// states a CONSTRAINT prunes, and TLC's SYMMETRY warning only where the liveness pass runs
+/// over the orbits as TLC's does
+#[test]
+fn tool_output_follows_tlcs_on_the_statechart_corpus() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let write = |name: &str, tla: &str, cfg: &str| {
+        std::fs::write(dir.path().join(format!("{name}.tla")), tla).expect("write the spec");
+        std::fs::write(dir.path().join(format!("{name}.cfg")), cfg).expect("write the config");
+    };
+    // CounterInitPastHolds: the CONSTRAINT prunes the one initial state
+    write(
+        "Past",
+        "---- MODULE Past ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 9\nNext == x' = x + 1\nSpec == Init /\\ [][Next]_x\nSmall == x < 5\nPos == x >= 0\n====\n",
+        "SPECIFICATION Spec\nINVARIANT Pos\nCONSTRAINT Small\n",
+    );
+    // MediaPlayerProps: `Quiet == []Loud` reports Loud, as TLC checks it as an invariant
+    write(
+        "Boxed",
+        "---- MODULE Boxed ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x\nLoud == x < 1\nQuiet == []Loud\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Quiet\n",
+    );
+    // PickWorker: `<>P` under a SYMMETRY needs a tableau, which the pass keeps over every state
+    write(
+        "Pick",
+        "---- MODULE Pick ----\nEXTENDS TLC\nCONSTANTS Workers, First\nVARIABLE picked\nInit == picked = {}\nPick(w) == picked = {} /\\ picked' = {w}\nNext == \\E w \\in Workers : Pick(w)\nSpec == Init /\\ [][Next]_picked /\\ WF_picked(Next)\nPerms == Permutations(Workers)\nPicksFirst == <>(First \\in picked)\n====\n",
+        "CONSTANTS Workers = {w1, w2}\nCONSTANTS First = w1\nSPECIFICATION Spec\nPROPERTY PicksFirst\nSYMMETRY Perms\nCHECK_DEADLOCK FALSE\n",
+    );
+    let text_of = |f: &[(u16, u8, String)], code: u16| {
+        f.iter()
+            .filter(|(c, ..)| *c == code)
+            .map(|(.., t)| t.clone())
+            .collect::<Vec<_>>()
+    };
+    for backend in BACKENDS {
+        let out = tlc_on(backend, dir.path(), &["-tool", "-workers", "1", "Past"]);
+        let f = frames(&stdout(&out));
+        assert_eq!(out.status.code(), Some(0), "{backend}: {f:#?}");
+        assert_eq!(
+            text_of(&f, 2194),
+            ["The depth of the complete state graph search is 1."],
+            "{backend}: {f:#?}"
+        );
+        // TLC prints the run time in milliseconds under -tool
+        let finished = text_of(&f, 2186);
+        let ms = finished[0]
+            .strip_prefix("Finished in ")
+            .and_then(|t| t.split_once("ms at ("))
+            .map(|(n, _)| n);
+        assert!(
+            ms.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+            "{backend}: {finished:?}"
+        );
+
+        // a fingerprint seed and a final-only liveness check are TLC's own, with no warning
+        for args in [
+            &["-fp", "3", "-lncheck", "final"][..],
+            &["-lncheck", "SeqFinal"][..],
+        ] {
+            let out = tlc_on(
+                backend,
+                dir.path(),
+                &[&["-tool", "-workers", "1"][..], args, &["Past"][..]].concat(),
+            );
+            let f = frames(&stdout(&out));
+            assert_eq!(out.status.code(), Some(0), "{backend} {args:?}: {f:#?}");
+            assert!(
+                f.iter().all(|(c, ..)| *c != 1000),
+                "{backend} {args:?}: {f:#?}"
+            );
+        }
+        // a periodic strategy is ignored with a warning, and `off`, which skips TLC's cycle
+        // search, is refused
+        let out = tlc_on(
+            backend,
+            dir.path(),
+            &["-tool", "-workers", "1", "-lncheck", "default", "Past"],
+        );
+        let f = frames(&stdout(&out));
+        assert_eq!(out.status.code(), Some(0), "{backend}: {f:#?}");
+        assert_eq!(text_of(&f, 1000).len(), 1, "{backend}: {f:#?}");
+        let out = tlc_on(
+            backend,
+            dir.path(),
+            &["-tool", "-workers", "1", "-lncheck", "off", "Past"],
+        );
+        let f = frames(&stdout(&out));
+        assert_eq!(out.status.code(), Some(1), "{backend}: {f:#?}");
+        assert!(
+            text_of(&f, 1102)
+                .iter()
+                .any(|t| t.contains("-lncheck off is not supported")),
+            "{backend}: {f:#?}"
+        );
+
+        let out = tlc_on(backend, dir.path(), &["-tool", "-workers", "1", "Boxed"]);
+        let f = frames(&stdout(&out));
+        assert_eq!(out.status.code(), Some(12), "{backend}: {f:#?}");
+        assert_eq!(
+            text_of(&f, 2110),
+            ["Invariant Loud is violated."],
+            "{backend}: {f:#?}"
+        );
+
+        // TLC warns and passes; the tableau's check over every state finds the behavior
+        // that picks w2, so the warning that the check may miss a violation is not printed
+        let out = tlc_on(backend, dir.path(), &["-tool", "-workers", "1", "Pick"]);
+        let f = frames(&stdout(&out));
+        assert_eq!(out.status.code(), Some(13), "{backend}: {f:#?}");
+        assert!(f.iter().all(|(c, ..)| *c != 2279), "{backend}: {f:#?}");
+        assert_eq!(
+            text_of(&f, 2116),
+            ["Temporal property PicksFirst was violated.\n"],
+            "{backend}: {f:#?}"
+        );
+    }
+}

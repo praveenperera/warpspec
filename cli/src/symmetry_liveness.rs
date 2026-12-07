@@ -135,10 +135,11 @@ impl SymmetryRun {
         self.mode == SymmetryLiveness::Unreduced
     }
 
-    /// Whether TLC would print its warning that symmetry during liveness checking is
-    /// dangerous: `warpspec tlc` prints it whenever it was asked to check as TLC does
+    /// Whether `warpspec tlc` prints TLC's warning that symmetry during liveness checking may
+    /// miss violations: only when the pass runs over the orbits, as a tableau that keeps the
+    /// check over every state leaves nothing for the warning to be true of
     pub fn tlc_warns(&self) -> bool {
-        self.requested.mode == SymmetryLiveness::Orbits
+        self.mode == SymmetryLiveness::Orbits
     }
 
     /// Whether the note goes to stderr: `warpspec tlc` leaves it out under `-nowarning`, as it
@@ -319,10 +320,13 @@ mod tests {
                 "effect": "check safety only, leaving the liveness PROPERTIES unchecked",
             }])
         );
-        // tlc's default is TLC's, and warns as TLC does even when a tableau keeps it sound
+        // tlc's default is TLC's and warns as TLC does, but not when a tableau keeps it sound
         let tlc = run(SymmetryRequest::tlc(false, false), &free);
         assert_eq!(tlc.mode, SymmetryLiveness::Orbits);
-        assert!(tlc.tlc_warns() && run(SymmetryRequest::tlc(false, false), &tableau).tlc_warns());
+        assert!(tlc.tlc_warns());
+        let tlc_tableau = run(SymmetryRequest::tlc(false, false), &tableau);
+        assert_eq!(tlc_tableau.mode, SymmetryLiveness::Unreduced);
+        assert!(!tlc_tableau.tlc_warns());
         let tlc_sound = run(SymmetryRequest::tlc(true, false), &free);
         assert!(!tlc_sound.tlc_warns() && tlc_sound.sound());
         // -nowarning silences the note as it does TLC's warning
