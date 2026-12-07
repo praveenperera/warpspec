@@ -18,7 +18,7 @@
 use serde_json::{Value, json};
 
 use crate::generator::{GenFlags, Ints};
-use crate::outcome::{EvalError, Failure, OverflowSite, Verdict};
+use crate::outcome::{CheckStage, EvalError, Failure, OverflowSite, Raised, Verdict};
 
 /// The `--int-bits` the generator uses when it is not given
 pub const DEFAULT_INT_BITS: u32 = 5;
@@ -68,28 +68,26 @@ impl Cause {
             {
                 Some(Cause::SameLevel)
             }
-            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { site, .. })) => {
-                Some(match site {
-                    Some(0 | tla_gpu_host::generated::GENERATED_SITE) => Cause::EvalError,
-                    Some(tla_gpu_host::generated::FORK_SITE) => Cause::Fork,
-                    Some(tla_gpu_host::generated::TRUNCATED_SITE) => Cause::Site(Site {
-                        id: tla_gpu_host::generated::TRUNCATED_SITE,
-                        kind: SiteKind::Cut,
-                        at: "Append".into(),
-                        detail: "the capacity its CONSTRAINT's cap gives it".into(),
-                    }),
-                    Some(id) => sites
-                        .iter()
-                        .find(|s| s.id == *id)
-                        .map_or(Cause::Unknown, |s| Cause::Site(s.clone())),
-                    None => Cause::Unknown,
-                })
-            }
+            Verdict::EncodingLimit(OverflowSite::Next { site, .. }) => Some(match site {
+                Some(0 | tla_gpu_host::generated::GENERATED_SITE) => Cause::EvalError,
+                Some(tla_gpu_host::generated::FORK_SITE) => Cause::Fork,
+                Some(tla_gpu_host::generated::TRUNCATED_SITE) => Cause::Site(Site {
+                    id: tla_gpu_host::generated::TRUNCATED_SITE,
+                    kind: SiteKind::Cut,
+                    at: "Append".into(),
+                    detail: "the capacity its CONSTRAINT's cap gives it".into(),
+                }),
+                Some(id) => sites
+                    .iter()
+                    .find(|s| s.id == *id)
+                    .map_or(Cause::Unknown, |s| Cause::Site(s.clone())),
+                None => Cause::Unknown,
+            }),
             // TLC raises no error there, and the check leaves no site, as an invariant or an
             // atom such as `ENABLED A` builds values in no state
-            Verdict::Error(EvalError::EncodingOverflow(
-                OverflowSite::Invariant(_) | OverflowSite::LivenessAtom(_),
-            )) => Some(Cause::Unknown),
+            Verdict::EncodingLimit(OverflowSite::Invariant(_) | OverflowSite::LivenessAtom(_)) => {
+                Some(Cause::Unknown)
+            }
             // a --continue search skipped a successor past the encoding, so it missed the
             // states past it; the summary names no site for it
             Verdict::Violations { found, .. }
@@ -148,10 +146,33 @@ impl Cause {
                     "a sequence in {} was cut short in a successor the CONSTRAINT prunes ({})",
                     s.at, s.detail
                 ),
+                SiteKind::Fingerprint => format!(
+                    "a state holds a value in {} TLC cannot fingerprint ({})",
+                    s.at, s.detail
+                ),
             },
             Cause::Unknown => "the run did not name the value that left the encoding".into(),
             Cause::SameLevel => "a successor in the level where an invariant failed left the encoding or raised an error, which TLC may meet before that invariant".into(),
         }
+    }
+}
+
+/// `verdict` as TLC reports a successor it cannot fingerprint, which the model stops on at a
+/// site of `cause`'s, placed as the encoding's checks are since TLC fingerprints only the
+/// successors its constraints keep: TLC's error computing that successor. None for any
+/// other verdict or cause
+pub fn fingerprint_error(verdict: &Verdict, cause: Option<&Cause>) -> Option<Verdict> {
+    match (verdict, cause) {
+        (Verdict::EncodingLimit(OverflowSite::Next { action, .. }), Some(Cause::Site(s)))
+            if s.kind == SiteKind::Fingerprint =>
+        {
+            Some(Verdict::Error(EvalError::Next {
+                action: action.clone(),
+                raised: Raised::Error,
+                stage: CheckStage::Next,
+            }))
+        }
+        _ => None,
     }
 }
 
@@ -259,6 +280,9 @@ impl Room {
                 SiteKind::Value => {
                     Err("the value is of a kind the encoding does not hold, which no wider layout changes".into())
                 }
+                SiteKind::Fingerprint => {
+                    Err("TLC cannot fingerprint the state either, which no layout changes".into())
+                }
                 SiteKind::Limit => Err(format!(
                     "no flag packs a sequence wider than {MAX_SEQ_WORDS} words; bound its length with `Len(s) <= k` in an invariant or CONSTRAINT"
                 )),
@@ -317,7 +341,7 @@ impl Met {
     /// violation whose level overflowed or a `--continue` search's skipped successor
     pub fn of(verdict: &Verdict) -> Self {
         match verdict {
-            Verdict::Error(EvalError::EncodingOverflow(site)) => match site {
+            Verdict::EncodingLimit(site) => match site {
                 OverflowSite::Next { action, .. } => Met::Successor(action.clone()),
                 OverflowSite::Invariant(n) => Met::Invariant(n.clone()),
                 OverflowSite::LivenessAtom(a) => Met::LivenessAtom(a.clone()),
@@ -555,10 +579,10 @@ mod tests {
         )
         .unwrap()];
         let next = |site| {
-            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+            Verdict::EncodingLimit(OverflowSite::Next {
                 action: Some("Next".into()),
                 site,
-            }))
+            })
         };
         assert_eq!(
             Cause::of(&next(Some(2)), &table, false),
@@ -573,13 +597,10 @@ mod tests {
             Some(Cause::Unknown)
         );
         assert_eq!(Cause::of(&next(None), &table, false), Some(Cause::Unknown));
-        let inv = Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(
-            "I".into(),
-        )));
+        let inv = Verdict::EncodingLimit(OverflowSite::Invariant("I".into()));
         assert_eq!(Cause::of(&inv, &table, false), Some(Cause::Unknown));
-        let atom = Verdict::Error(EvalError::EncodingOverflow(OverflowSite::LivenessAtom(
-            "Live: ENABLED <<A>>_v".into(),
-        )));
+        let atom =
+            Verdict::EncodingLimit(OverflowSite::LivenessAtom("Live: ENABLED <<A>>_v".into()));
         assert_eq!(Cause::of(&atom, &table, false), Some(Cause::Unknown));
         assert_eq!(
             Met::of(&atom),

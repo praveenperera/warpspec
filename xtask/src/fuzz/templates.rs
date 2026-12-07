@@ -13,6 +13,14 @@
 //!   non-ASCII text, all reaching the generated code through `gen/src/text.rs`
 //! - `multiplicity`: primeless `\E`, `\/`, `\A`, `IF` and `CASE` forks that make TLC generate
 //!   one successor many times (often past 16), beside nested and multi-path `EXCEPT`s
+//! - `runtime-set-tuple`: tuples of runtime sets lengthened by `\o` and `Append`, so no
+//!   tuple length is fixed by `Init`'s value
+//! - `lazy-function`: `[t \in S |-> body]` with a failing body held in tuples, records,
+//!   `DOMAIN` and operator arguments, which TLC leaves unforced, beside reads that force it
+//! - `infinite-compare`: finite sets compared with `Nat`, `Int` and `Seq(Nat)`, which TLC
+//!   fails on, beside comparisons TLC decides before reaching the infinite set
+//! - `subseq`: `SubSeq` with bounds from the state, which TLC's Sequences module fails on
+//!   outside the sequence, in `Init`, actions and invariants
 //!
 //! Each case is one module named [`MODULE`] and its cfg; a seed names one case on every platform
 
@@ -36,6 +44,10 @@ pub enum Template {
     Symmetry,
     HostileText,
     Multiplicity,
+    RuntimeSetTuple,
+    LazyFunction,
+    InfiniteCompare,
+    Subseq,
 }
 
 /// Why a template skips a check before running it
@@ -47,11 +59,15 @@ pub struct SkipReason {
 
 impl Template {
     /// The adversarial families, without the random generator
-    pub const ADVERSARIAL: [Template; 4] = [
+    pub const ADVERSARIAL: [Template; 8] = [
         Template::Override,
         Template::Symmetry,
         Template::HostileText,
         Template::Multiplicity,
+        Template::RuntimeSetTuple,
+        Template::LazyFunction,
+        Template::InfiniteCompare,
+        Template::Subseq,
     ];
 
     pub fn label(self) -> &'static str {
@@ -61,6 +77,10 @@ impl Template {
             Template::Symmetry => "symmetry",
             Template::HostileText => "hostile-text",
             Template::Multiplicity => "multiplicity",
+            Template::RuntimeSetTuple => "runtime-set-tuple",
+            Template::LazyFunction => "lazy-function",
+            Template::InfiniteCompare => "infinite-compare",
+            Template::Subseq => "subseq",
         }
     }
 
@@ -75,7 +95,11 @@ impl Template {
             Template::Random
             | Template::Override
             | Template::HostileText
-            | Template::Multiplicity => &[],
+            | Template::Multiplicity
+            | Template::RuntimeSetTuple
+            | Template::LazyFunction
+            | Template::InfiniteCompare
+            | Template::Subseq => &[],
         }
     }
 
@@ -100,6 +124,10 @@ impl Template {
             Template::Symmetry => symmetry_spec(&mut rng),
             Template::HostileText => hostile_spec(&mut rng),
             Template::Multiplicity => multiplicity_spec(&mut rng),
+            Template::RuntimeSetTuple => runtime_set_tuple_spec(&mut rng),
+            Template::LazyFunction => lazy_function_spec(&mut rng),
+            Template::InfiniteCompare => infinite_compare_spec(&mut rng),
+            Template::Subseq => subseq_spec(&mut rng),
         })
     }
 }
@@ -704,6 +732,338 @@ fn multiplicity_spec(rng: &mut Rng) -> TextSpec {
     }
 }
 
+/// The members a `runtime-set-tuple` case's sets draw from
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetElems {
+    Bool,
+    Int,
+}
+
+/// A set expression over `x` and `t` whose members are all of `elems`
+fn runtime_set(rng: &mut Rng, elems: SetElems) -> String {
+    match elems {
+        SetElems::Bool => (*rng.pick(&[
+            "{TRUE}",
+            "{FALSE}",
+            "{x > 0}",
+            "{}",
+            "BOOLEAN",
+            "t[1] \\cup {x = 0}",
+            "t[Len(t)] \\ {TRUE}",
+        ]))
+        .to_string(),
+        SetElems::Int => (*rng.pick(&[
+            "{x}",
+            "{x, (x + 1) % 3}",
+            "0..x",
+            "{}",
+            "t[Len(t)] \\cup {x}",
+            "t[1] \\ {x}",
+            "{y \\in 0..2 : y # x}",
+        ]))
+        .to_string(),
+    }
+}
+
+/// Tuples of runtime sets lengthened by `\o` and `Append` (#450), whose length the
+/// generated model must not fix from `Init`'s tuple
+fn runtime_set_tuple_spec(rng: &mut Rng) -> TextSpec {
+    let mut features = BTreeSet::from(["runtime_set_tuple"]);
+    let elems = if rng.chance(1, 2) {
+        SetElems::Bool
+    } else {
+        features.insert("int_sets");
+        SetElems::Int
+    };
+    let (universe, first) = match elems {
+        SetElems::Bool => ("BOOLEAN", *rng.pick(&["{TRUE}", "{FALSE}", "{}"])),
+        SetElems::Int => ("0..2", *rng.pick(&["{0}", "{1, 2}", "{}"])),
+    };
+    let k = rng.range(2, 3);
+    let m = rng.range(2, 3);
+    let mut body = String::new();
+    let _ = writeln!(body, "VARIABLES x, t");
+    let _ = writeln!(body, "vars == <<x, t>>");
+    let _ = writeln!(body, "Init == x = 0 /\\ t = <<{first}>>");
+    let mut names = Vec::new();
+    // one action always lengthens the tuple, so every case reaches the bug class
+    let lengthen = rng.below(2);
+    for i in 0..rng.range(2, 4) {
+        let pick = if i == 0 { lengthen } else { rng.below(5) };
+        let (action, feature) = match pick {
+            0 => (
+                format!(
+                    "Len(t) < {m} /\\ t' = Append(t, {}) /\\ x' = (x + 1) % {k}",
+                    runtime_set(rng, elems)
+                ),
+                "append",
+            ),
+            1 => (
+                format!(
+                    "Len(t) < {m} /\\ t' = t \\o <<{}, {}>> /\\ UNCHANGED x",
+                    runtime_set(rng, elems),
+                    runtime_set(rng, elems)
+                ),
+                "concat",
+            ),
+            2 => (
+                "Len(t) > 1 /\\ t' = Tail(t) /\\ UNCHANGED x".to_string(),
+                "tail",
+            ),
+            3 => (
+                format!(
+                    "t' = [t EXCEPT ![1] = @ \\cup ({})] /\\ UNCHANGED x",
+                    runtime_set(rng, elems)
+                ),
+                "except_union",
+            ),
+            _ => (format!("x' = (x + 1) % {k} /\\ UNCHANGED t"), "step"),
+        };
+        features.insert(feature);
+        let name = format!("A{}", i + 1);
+        let _ = writeln!(body, "{name} == {action}");
+        names.push(name);
+    }
+    let _ = writeln!(body, "Next == {}", names.join(" \\/ "));
+    let _ = writeln!(
+        body,
+        "TypeOK == x \\in 0..{} /\\ t \\in Seq(SUBSET {universe})",
+        k - 1
+    );
+    let (inv, feature) = match rng.below(4) {
+        0 => (format!("Len(t) <= {}", rng.range(1, m + 1)), "len_bound"),
+        1 => (
+            format!(
+                "\\A i \\in 1..Len(t) : Cardinality(t[i]) <= {}",
+                rng.range(1, 2)
+            ),
+            "cardinality",
+        ),
+        2 => (format!("t # <<{first}, {first}>>"), "tuple_ne"),
+        _ => (
+            format!("{{}} \\notin {{t[i] : i \\in DOMAIN t}} \\/ Len(t) < {m}"),
+            "image",
+        ),
+    };
+    features.insert(feature);
+    let _ = writeln!(body, "Inv == {inv}");
+    TextSpec {
+        module: wrap("", &body),
+        cfg: cfg(&[], &["TypeOK".into(), "Inv".into()], "", false),
+        features,
+    }
+}
+
+/// A body that fails whenever TLC evaluates it
+const LAZY_ERRORS: [&str; 3] = ["(1 :> 1)[2]", "CHOOSE y \\in {} : TRUE", "<<>>[1]"];
+
+/// Lambda functions `[t \in S |-> body]` whose body fails, held in tuples, records,
+/// `DOMAIN` and operator arguments that TLC never forces (#457), beside ones it does
+fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
+    let mut features = BTreeSet::from(["lazy_function"]);
+    let k = rng.range(2, 4);
+    let err = *rng.pick(&LAZY_ERRORS);
+    let f = format!("[t \\in BOOLEAN |-> {err}]");
+    let sel = rng.range(0, 1);
+    // safe only at `sel`, so applying it there forces one body
+    let g = format!("[t \\in 0..1 |-> IF t = {sel} THEN x + 1 ELSE {err}]");
+    let mut body = String::new();
+    let _ = writeln!(body, "VARIABLE x");
+    let _ = writeln!(body, "Pick(v, p) == v");
+    let _ = writeln!(body, "Init == x = 0");
+    // an integer that is `x + 1` when TLC leaves the failing body unforced
+    let lazy_int = |rng: &mut Rng, features: &mut BTreeSet<&'static str>| -> String {
+        let (e, feature) = match rng.below(6) {
+            0 => (format!("<<x + 1, {f}>>[1]"), "tuple_pick"),
+            1 => (format!("[a |-> x + 1, b |-> {f}][\"a\"]"), "record_bracket"),
+            2 => (format!("Pick(x + 1, {f})"), "op_arg"),
+            3 => (format!("<<x, {g}>>[2][{sel}]"), "lazy_apply"),
+            4 => (format!("[a |-> x + 1, b |-> {f}].a"), "record_dot"),
+            _ => (
+                format!("IF x = {} THEN {f}[TRUE] ELSE x + 1", rng.range(1, k)),
+                "forced_late",
+            ),
+        };
+        features.insert(feature);
+        e
+    };
+    let mut names = Vec::new();
+    for i in 0..rng.range(1, 3) {
+        let action = if rng.chance(1, 4) {
+            features.insert("set_choice");
+            format!("x < {k} /\\ x' \\in [a |-> {{x + 1}}, b |-> {f}][\"a\"]")
+        } else {
+            format!("x < {k} /\\ x' = {}", lazy_int(rng, &mut features))
+        };
+        let name = format!("A{}", i + 1);
+        let _ = writeln!(body, "{name} == {action}");
+        names.push(name);
+    }
+    let _ = writeln!(body, "Next == {}", names.join(" \\/ "));
+    let (inv, feature) = match rng.below(4) {
+        0 => (format!("DOMAIN <<x, {f}>>[2] = BOOLEAN"), "domain"),
+        1 => (
+            format!("x \\in DOMAIN <<{f}, [i \\in 0..{k} |-> i]>>[2]"),
+            "domain_other",
+        ),
+        2 => (
+            format!("{} <= {k} + 1", lazy_int(rng, &mut features)),
+            "inv_lazy",
+        ),
+        _ => (format!("x # {}", rng.range(1, k + 1)), "plain"),
+    };
+    features.insert(feature);
+    let _ = writeln!(body, "Inv == {inv}");
+    TextSpec {
+        module: wrap("", &body),
+        cfg: cfg(&[], &["Inv".into()], "", false),
+        features,
+    }
+}
+
+/// Finite sets compared with `Nat`, `Int` and `Seq(Nat)`, which TLC cannot compare and so
+/// fails on, beside comparisons it decides before reaching them (#458)
+fn infinite_compare_spec(rng: &mut Rng) -> TextSpec {
+    let mut features = BTreeSet::from(["infinite_compare"]);
+    let k = rng.range(1, 3);
+    let seqs = rng.chance(1, 3);
+    let (inits, inf, lit) = if seqs {
+        features.insert("seq_sets");
+        ("{{<<0>>}, {<<1>>}}", "Seq(Nat)", "{<<0>>}")
+    } else {
+        (
+            *rng.pick(&["{{0}, {1}}", "{{0}}", "{{}, {1}}"]),
+            *rng.pick(&["Nat", "Int"]),
+            *rng.pick(&["{0}", "{2}", "{}"]),
+        )
+    };
+    let mut body = String::new();
+    let _ = writeln!(body, "VARIABLES x, s");
+    let _ = writeln!(body, "Init == x = 0 /\\ s \\in {inits}");
+    let (cmp, feature) = match rng.below(9) {
+        0 => (format!("s = {inf}"), "eq_inf"),
+        1 => (format!("s # {inf}"), "ne_inf"),
+        2 => (format!("s \\in {{{inf}, {lit}}}"), "member_inf_first"),
+        3 => (format!("s \\in {{{lit}, {inf}}}"), "member_inf_last"),
+        4 => (format!("s \\notin {{{inf}, {lit}}}"), "notin_inf"),
+        5 => (format!("{{}} \\in {{{inf}, {lit}}}"), "empty_member"),
+        6 => (format!("{{{inf}, {{}}}} = {{{{}}}}"), "set_of_inf"),
+        7 => ("<<x>> \\notin {Seq(Nat), {<<1>>}}".to_string(), "tuple_seq"),
+        _ => (
+            if seqs {
+                "\\A e \\in s : e \\in Seq(Nat)".to_string()
+            } else {
+                format!("s \\subseteq {inf}")
+            },
+            "decided",
+        ),
+    };
+    features.insert(feature);
+    let cmp = if rng.chance(1, 3) {
+        features.insert("guarded");
+        format!("(x >= {} => {cmp})", rng.range(1, k))
+    } else {
+        cmp
+    };
+    let grow = if seqs {
+        "UNCHANGED s"
+    } else {
+        features.insert("grow");
+        "s' = s \\cup {x}"
+    };
+    let in_next = rng.chance(1, 3);
+    let guard = if in_next {
+        features.insert("in_next");
+        format!("({cmp} \\/ TRUE) /\\ ")
+    } else {
+        String::new()
+    };
+    let _ = writeln!(
+        body,
+        "Next == {guard}x < {k} /\\ x' = x + 1 /\\ {}",
+        if rng.chance(1, 2) {
+            grow
+        } else {
+            "UNCHANGED s"
+        }
+    );
+    let mut invs = Vec::new();
+    if !seqs && rng.chance(1, 2) {
+        features.insert("typed");
+        let _ = writeln!(body, "TypeOK == s \\in SUBSET 0..{k}");
+        invs.push("TypeOK".to_string());
+    }
+    if !in_next {
+        let _ = writeln!(body, "Inv == {cmp}");
+        invs.push("Inv".to_string());
+    }
+    TextSpec {
+        module: wrap("", &body),
+        cfg: cfg(&[], &invs, "", false),
+        features,
+    }
+}
+
+/// A `SubSeq` bound drawn from the state, so it can fall outside the sequence
+fn subseq_bound(rng: &mut Rng) -> &'static str {
+    rng.pick(&["0", "1", "2", "3", "Len(q)", "Len(q) + 1", "x"])
+}
+
+/// `SubSeq` with bounds from the state, which TLC's Sequences module fails on outside the
+/// sequence, in `Init`, actions and invariants (#460)
+fn subseq_spec(rng: &mut Rng) -> TextSpec {
+    let mut features = BTreeSet::from(["subseq"]);
+    let k = rng.range(2, 3);
+    let m = rng.range(2, 3);
+    let sub = |rng: &mut Rng| -> String {
+        format!("SubSeq(q, {}, {})", subseq_bound(rng), subseq_bound(rng))
+    };
+    let mut body = String::new();
+    let _ = writeln!(body, "VARIABLES x, q");
+    let inits = *rng.pick(&["{<<>>, <<1>>}", "{<<1, 2>>}", "{<<0>>, <<1, 2>>}"]);
+    let init_check = if rng.chance(1, 4) {
+        features.insert("subseq_init");
+        format!(" /\\ Len({}) >= 0", sub(rng))
+    } else {
+        String::new()
+    };
+    let _ = writeln!(body, "Init == x = 0 /\\ q \\in {inits}{init_check}");
+    let mut names = Vec::new();
+    for i in 0..rng.range(2, 3) {
+        let (action, feature) = match rng.below(3) {
+            0 => (
+                format!("Len(q) < {m} /\\ q' = Append(q, x) /\\ x' = (x + 1) % {k}"),
+                "append",
+            ),
+            1 => (format!("q' = {} /\\ UNCHANGED x", sub(rng)), "subseq_next"),
+            _ => (
+                format!("Len(q) > 0 /\\ q' = Tail(q) /\\ x' = (x + 1) % {k}"),
+                "tail",
+            ),
+        };
+        features.insert(feature);
+        let name = format!("A{}", i + 1);
+        let _ = writeln!(body, "{name} == {action}");
+        names.push(name);
+    }
+    let _ = writeln!(body, "Next == {}", names.join(" \\/ "));
+    let (inv, feature) = match rng.below(3) {
+        0 => (
+            format!("Len({}) <= {}", sub(rng), rng.range(1, m)),
+            "subseq_inv",
+        ),
+        1 => (format!("{} # <<1, 2>>", sub(rng)), "subseq_ne"),
+        _ => (format!("Len(q) <= {m}"), "plain"),
+    };
+    features.insert(feature);
+    let _ = writeln!(body, "Inv == {inv}");
+    TextSpec {
+        module: wrap("", &body),
+        cfg: cfg(&[], &["Inv".into()], "", false),
+        features,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,6 +1182,57 @@ mod tests {
             "duplicate_branch",
         ] {
             assert!(m.contains(f), "multiplicity never reaches {f}");
+        }
+        let cases = [
+            (
+                Template::RuntimeSetTuple,
+                &[
+                    "append",
+                    "concat",
+                    "tail",
+                    "except_union",
+                    "int_sets",
+                    "len_bound",
+                ][..],
+            ),
+            (
+                Template::LazyFunction,
+                &[
+                    "tuple_pick",
+                    "record_bracket",
+                    "record_dot",
+                    "op_arg",
+                    "lazy_apply",
+                    "forced_late",
+                    "domain",
+                    "set_choice",
+                ][..],
+            ),
+            (
+                Template::InfiniteCompare,
+                &[
+                    "eq_inf",
+                    "member_inf_first",
+                    "member_inf_last",
+                    "notin_inf",
+                    "empty_member",
+                    "set_of_inf",
+                    "tuple_seq",
+                    "seq_sets",
+                    "typed",
+                    "in_next",
+                ][..],
+            ),
+            (
+                Template::Subseq,
+                &["subseq_init", "subseq_next", "subseq_inv", "subseq_ne"][..],
+            ),
+        ];
+        for (t, want) in cases {
+            let got = features(t);
+            for f in want {
+                assert!(got.contains(f), "{} never reaches {f}", t.label());
+            }
         }
         // a fork past 16 copies, which a 4-bit count would wrap
         assert!(

@@ -242,7 +242,7 @@ fn an_encoding_overflow_keeps_its_hint() {
         "--no-auto-widen",
     ]);
     let v = json(&out);
-    assert_eq!(out.status.code(), Some(75), "{v}");
+    assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
     assert_eq!(v["error"]["action"], "Next", "{v}");
     let hint = v["error"]["hint"].as_str().expect("a hint");

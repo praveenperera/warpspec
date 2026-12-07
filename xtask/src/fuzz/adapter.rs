@@ -196,13 +196,13 @@ impl Outcome {
                     exit: TlcViolation::Assumption,
                     what: message(),
                 },
-                "encoding_overflow" => Self::EncodingStop { message: message() },
                 _ => Self::EvalError {
                     exit: report.exit_code,
                     message: message(),
                 },
             },
             "stopped" => match error.kind.as_str() {
+                "encoding_overflow" => Self::EncodingStop { message: message() },
                 "spec" | "config" => Self::Rejected {
                     exit: report.exit_code,
                     message: message(),
@@ -723,8 +723,8 @@ mod tests {
     #[test]
     fn encoding_stop_is_no_tlc_failure() {
         let o = Outcome::from_report(
-            r#"{"result":"error","exit_code":75,"error":{"kind":"encoding_overflow","message":"Encoding overflow"}}"#,
-            Some(75),
+            r#"{"result":"stopped","exit_code":1,"error":{"kind":"encoding_overflow","message":"Encoding overflow"}}"#,
+            Some(1),
         );
         assert_eq!(
             o,

@@ -39,7 +39,7 @@ pub enum Outcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Unanswered {
-    /// warpspec's encoding overflow, which also stands for an action that failed to evaluate
+    /// A value outside warpspec's own state encoding, a limit TLC does not share
     Encoding,
     /// warpspec stopped because an initial value does not fit the encoding it inferred. Init
     /// produced the value, so the inferred range or shape is wrong: `fuzz diff` counts this
@@ -296,6 +296,11 @@ pub fn parse_tlc(out: &str, code: Option<i32>, mode: TlcMode) -> Run {
             _ => Outcome::Unanswered(Unanswered::Tlc),
         },
         (_, Some(75..=77)) => Outcome::EvalError,
+        // a standard module's error (`SubSeq` out of range, `\div` by zero), unless the JVM
+        // itself failed, as on a stack overflow
+        (_, Some(255)) if !first_error.is_empty() && !out.contains("java.lang.") => {
+            Outcome::EvalError
+        }
         _ => Outcome::Unanswered(Unanswered::Tlc),
     };
     let mut run = Run::new(outcome, first_error);
@@ -486,9 +491,9 @@ pub fn parse_warpspec(json: &str, code: Option<i32>, backend: CpuBackend) -> Run
         "deadlock" => Outcome::Deadlock,
         "error" => match error.kind.as_str() {
             "assumption" => Outcome::Assumption,
-            "encoding_overflow" => Outcome::Unanswered(Unanswered::Encoding),
             _ => Outcome::EvalError,
         },
+        "stopped" if error.kind == "encoding_overflow" => Outcome::Unanswered(Unanswered::Encoding),
         // the zero-rustc backend names itself in a refusal of a model it cannot lower
         "stopped" if error.kind == "usage" && message.starts_with("--cpu-backend") => {
             Outcome::Unanswered(Unanswered::Backend)
@@ -638,6 +643,18 @@ mod tests {
         let run = parse_tlc(dfid, Some(0), TlcMode::Dfid(4));
         assert_eq!(run.outcome, Outcome::EvalError);
         assert!(run.detail.contains("integer 1"), "{}", run.detail);
+
+        // a standard module's error exits 255, which a JVM failure does too
+        let module = "Error: The third argument of SubSeq must be in the domain of its first argument:\n<<1>>\n1 states generated, 1 distinct states found, 0 states left on queue.\n";
+        assert_eq!(
+            parse_tlc(module, Some(255), TlcMode::Bfs).outcome,
+            Outcome::EvalError
+        );
+        let jvm = "Error: TLC threw an unexpected exception.\njava.lang.StackOverflowError\n";
+        assert_eq!(
+            parse_tlc(jvm, Some(255), TlcMode::Bfs).outcome,
+            Outcome::Unanswered(Unanswered::Tlc)
+        );
 
         let rejected = "Error: The invariant of Inv1 is equal to FALSE\n";
         assert_eq!(

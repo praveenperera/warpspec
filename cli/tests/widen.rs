@@ -49,7 +49,7 @@ fn a_narrow_integer_widens_to_tlcs_counts() {
 
     // the same check without widening stops at the overflow, naming what overflowed
     let (out, v) = check(spec, &["--no-auto-widen"]);
-    assert_eq!(out.status.code(), Some(75), "{v}");
+    assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
     assert_eq!(v["error"]["cause"]["kind"], "int", "{v}");
     assert_eq!(v["error"]["cause"]["at"], "x", "{v}");
@@ -59,7 +59,7 @@ fn a_narrow_integer_widens_to_tlcs_counts() {
     let dir = harness::target().join("widen-checkpoint");
     let _ = std::fs::remove_dir_all(&dir);
     let (out, v) = check(spec, &["--checkpoint", dir.to_str().unwrap()]);
-    assert_eq!(out.status.code(), Some(75), "{v}");
+    assert_eq!(out.status.code(), Some(1), "{v}");
     assert!(
         v["auto_widen"]["refused"]
             .as_str()
@@ -80,7 +80,7 @@ fn a_cut_in_an_earlier_action_outranks_a_later_error() {
             "cli/tests/specs/CutFirst.tla",
             &["--cpu-backend", backend, "--no-auto-widen"],
         );
-        assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
         assert_eq!(v["error"]["action"], "Grow", "{backend}: {v}");
         assert_eq!(v["error"]["cause"]["kind"], "cut", "{backend}: {v}");
     }
@@ -318,7 +318,7 @@ fn a_violation_in_the_overflows_level_outranks_it() {
         // unwidened, nothing settles it, so the check stops on the overflow rather than
         // report an invariant TLC might not
         let (out, v) = check(spec, &["--threads", threads, "--no-auto-widen"]);
-        assert_eq!(out.status.code(), Some(75), "{threads} threads: {v}");
+        assert_eq!(out.status.code(), Some(1), "{threads} threads: {v}");
         assert_eq!(v["error"]["cause"]["kind"], "same_level", "{v}");
         assert_eq!(v["trace"], Value::Null, "{v}");
         assert_eq!(v["auto_widen"], Value::Null, "{v}");
@@ -416,7 +416,7 @@ fn a_trim_past_the_widest_carrier_stops_rather_than_prunes() {
     // pruning the 102-element Append under the CONSTRAINT would lose the state TLC breaks
     // Safe in, a false pass; the run stops, naming the limit, without a futile widening
     let (out, v) = check("cli/tests/specs/SeqLimit.tla", &[]);
-    assert_eq!(out.status.code(), Some(75), "{v}");
+    assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["error"]["cause"]["kind"], "limit", "{v}");
     assert!(
         v["auto_widen"]["refused"]

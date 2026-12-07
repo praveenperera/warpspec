@@ -70,7 +70,8 @@ fn an_unwidened_enabled_overflow_names_its_atom() {
     );
     for b in BACKENDS {
         let (code, v) = check(&p, &c, b, &["--no-auto-widen".to_string()]);
-        assert_eq!(code, Some(255), "{b}: {v}");
+        assert_eq!(code, Some(1), "{b}: {v}");
+        assert_eq!(v["result"], "stopped", "{b}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{b}: {v}");
         assert_eq!(v["error"]["cause"]["kind"], "unknown", "{b}: {v}");
         let atom = v["error"]["atom"].as_str().unwrap_or_default();

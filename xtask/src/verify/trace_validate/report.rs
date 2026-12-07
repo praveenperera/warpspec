@@ -451,9 +451,15 @@ fn top_failure(report: &Value) -> Option<(&str, Option<&str>)> {
         "error" => {
             let error = field(report, "error")?;
             match text(error, "kind")? {
-                kind @ ("evaluation" | "encoding_overflow") => {
-                    Some((kind, text(error, "invariant")))
-                }
+                kind @ "evaluation" => Some((kind, text(error, "invariant"))),
+                _ => None,
+            }
+        }
+        // warpspec's encoding limit, which a `--continue` list names as its own failure
+        "stopped" => {
+            let error = field(report, "error")?;
+            match text(error, "kind")? {
+                kind @ "encoding_overflow" => Some((kind, text(error, "invariant"))),
                 _ => None,
             }
         }
@@ -496,18 +502,25 @@ fn parse_primary(report: &Value) -> Result<Parsed, String> {
                 ("evaluation", Some(name)) if field(report, "trace").is_some() => {
                     parse_safety(report, Witness::InvariantError(name.to_string()))
                 }
-                ("encoding_overflow", invariant) if field(report, "trace").is_some() => {
-                    let witness = Witness::Overflow {
-                        invariant: invariant.map(str::to_string),
-                        action: error.and_then(|e| text(e, "action")).map(str::to_string),
-                    };
-                    parse_safety(report, witness)
-                }
+
                 (kind, invariant) => Ok(Parsed::NoTrace(format!(
                     "{kind} error{} without a trace",
                     invariant.map(|i| format!(" in {i}")).unwrap_or_default()
                 ))),
             }
+        }
+        // warpspec's encoding limit, whose trace leads to the value it could not hold
+        "stopped"
+            if field(report, "error").and_then(|e| text(e, "kind"))
+                == Some("encoding_overflow")
+                && field(report, "trace").is_some() =>
+        {
+            let error = field(report, "error");
+            let witness = Witness::Overflow {
+                invariant: error.and_then(|e| text(e, "invariant")).map(str::to_string),
+                action: error.and_then(|e| text(e, "action")).map(str::to_string),
+            };
+            parse_safety(report, witness)
         }
         "ok" => match ["violation", "error", "trace", "lasso_trace"]
             .into_iter()

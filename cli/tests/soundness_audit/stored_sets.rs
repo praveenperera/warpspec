@@ -21,16 +21,23 @@ fn module(name: &str, body: &str) -> String {
     )
 }
 
-/// The kind of error a run reports where TLC raises an error the compiled check cannot tell
-/// from a value its encoding cannot hold: that overflow, or TLC's error where tier 0 checks
-/// the spec past it (TLC 2026.11.28, -workers 1, raises it on the second state)
-fn unsure(at: &str) -> &'static str {
+/// The exit, result and error kind of a run where TLC raises an error the compiled check
+/// cannot tell from a value its encoding cannot hold: a stop on warpspec's own limit (exit 1),
+/// or TLC's error where tier 0 checks the spec past it (TLC 2026.11.28, -workers 1, raises it
+/// on the second state)
+fn unsure(at: &str) -> (i32, &'static str, &'static str) {
     if tier0_on(at) {
-        "evaluation"
+        (76, "error", "evaluation")
     } else {
-        "encoding_overflow"
+        STOP
     }
 }
+
+/// A stop on warpspec's own encoding limit, which is never TLC's verdict
+const STOP: (i32, &str, &str) = (1, "stopped", "encoding_overflow");
+
+/// TLC's error evaluating `Inv` on a successor
+const INV_ERROR: (i32, &str, &str) = (76, "error", "evaluation");
 
 /// Asserts `v` reports no error with TLC's `(distinct, generated, depth)`
 fn holds(at: &str, code: Option<i32>, v: &Value, want: (u64, u64, u64)) {
@@ -340,16 +347,18 @@ fn a_member_a_variable_stores_keeps_tlc_set_representation() {
     };
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
     // the invariant errs at v = 1 with s = 1..2, TLC's first failing state
-    let errs_at_first_interval = |at: &str, code: Option<i32>, v: &Value, kind: &str| {
-        assert_eq!(code, Some(76), "{at}: {v}");
-        assert_eq!(v["result"], "error", "{at}: {v}");
-        assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
-        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-        let trace = v["trace"].as_array().expect("trace");
-        assert_eq!(trace.len(), 2, "{at}: {v}");
-        assert_eq!(trace[0]["vars"], json!({"v": 0, "s": [1, 2]}), "{at}: {v}");
-        assert_eq!(trace[1]["vars"], json!({"v": 1, "s": [1, 2]}), "{at}: {v}");
-    };
+    let errs_at_first_interval =
+        |at: &str, code: Option<i32>, v: &Value, want: (i32, &str, &str)| {
+            let (exit, result, kind) = want;
+            assert_eq!(code, Some(exit), "{at}: {v}");
+            assert_eq!(v["result"], result, "{at}: {v}");
+            assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(trace[0]["vars"], json!({"v": 0, "s": [1, 2]}), "{at}: {v}");
+            assert_eq!(trace[1]["vars"], json!({"v": 1, "s": [1, 2]}), "{at}: {v}");
+        };
     // TLC exits 76: every member is an interval
     for (name, init, next) in [
         ("MemberIntervals", r"s \in {1..2, 1..3}", "UNCHANGED s"),
@@ -360,7 +369,7 @@ fn a_member_a_variable_stores_keeps_tlc_set_representation() {
             name,
             &module(name, init, next),
             cfg,
-            |at, code, v| errs_at_first_interval(at, code, v, "evaluation"),
+            |at, code, v| errs_at_first_interval(at, code, v, INV_ERROR),
         );
     }
     // TLC exits 0 (4 distinct, 4 generated, depth 2): every member is listed
@@ -370,7 +379,8 @@ fn a_member_a_variable_stores_keeps_tlc_set_representation() {
         holds(at, code, v, (4, 4, 2))
     });
     // TLC exits 76 on MemberMixed and NextMemberMixed and 0 on NextMemberEnums: `s` is an
-    // interval in one state and listed in another, so the run stops where it reads it
+    // interval in one state and listed in another, so the run stops on its own limit where
+    // it reads it
     for (name, init, next) in [
         ("MemberMixed", r"s \in {1..2, {1, 2, 3}}", "UNCHANGED s"),
         ("NextMemberMixed", "s = 1..2", r"s' \in {1..2, {1, 2, 3}}"),
@@ -381,7 +391,7 @@ fn a_member_a_variable_stores_keeps_tlc_set_representation() {
             name,
             &module(name, init, next),
             cfg,
-            |at, code, v| errs_at_first_interval(at, code, v, "encoding_overflow"),
+            |at, code, v| errs_at_first_interval(at, code, v, STOP),
         );
     }
     // both successors of the initial state fail the invariant, which TLC reports with exit 75
@@ -390,7 +400,7 @@ fn a_member_a_variable_stores_keeps_tlc_set_representation() {
     let name = "NextMemberIntervals";
     let tla = module(name, "s = 1..2", r"s' \in {1..2, 1..3}");
     check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-        errs_at_first_interval(at, code, v, "evaluation")
+        errs_at_first_interval(at, code, v, INV_ERROR)
     });
 }
 
@@ -443,9 +453,10 @@ fn unknown_stored_set_forms_refuse_and_function_stored_intervals_keep_rep() {
             "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC, FiniteSets\nVARIABLES v, f\nInit == v = 0 /\\ {init_f}\nNext == v = 0 /\\ v' = 1 /\\ {next_f}\nInv == IF v = 0 THEN TRUE ELSE {inv}\n====\n"
         );
         check_all_modes(dir.path(), name, &tla, unknown_cfg, |at, code, v| {
-            assert_eq!(code, Some(76), "{at}: {v}");
-            assert_eq!(v["result"], "error", "{at}: {v}");
-            assert_eq!(v["error"]["kind"], unsure(at), "{at}: {v}");
+            let (exit, result, kind) = unsure(at);
+            assert_eq!(code, Some(exit), "{at}: {v}");
+            assert_eq!(v["result"], result, "{at}: {v}");
+            assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
             assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
         });
     }
@@ -614,9 +625,10 @@ Inv == IF v = 0 THEN TRUE ELSE {1} \in f.a /\ {} \in f.a",
 Next == v < 2 /\ v' = v + 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE m \notin f[v]";
     check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
-        assert_eq!(code, Some(76), "{at}: {v}");
-        assert_eq!(v["result"], "error", "{at}: {v}");
-        assert_eq!(v["error"]["kind"], unsure(at), "{at}: {v}");
+        let (exit, result, kind) = unsure(at);
+        assert_eq!(code, Some(exit), "{at}: {v}");
+        assert_eq!(v["result"], result, "{at}: {v}");
+        assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
         assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
         let trace = v["trace"].as_array().expect("a trace");
         assert_eq!(trace.len(), 2, "{at}: {v}");
@@ -678,8 +690,8 @@ Inv == IF v = 1 THEN m \notin f.a ELSE TRUE";
         if tier0_on(at) {
             return holds(at, code, v, (2, 2, 2));
         }
-        assert_eq!(code, Some(76), "{at}: {v}");
-        assert_eq!(v["result"], "error", "{at}: {v}");
+        assert_eq!(code, Some(1), "{at}: {v}");
+        assert_eq!(v["result"], "stopped", "{at}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
         assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
         let trace = v["trace"].as_array().expect("a trace");
@@ -703,7 +715,8 @@ Inv == /\ f \in [a : SUBSET [{1} -> {1, 2, 3}]]
             assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
             return;
         }
-        assert_eq!(code, Some(76), "{at}: {v}");
+        assert_eq!(code, Some(1), "{at}: {v}");
+        assert_eq!(v["result"], "stopped", "{at}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
     });
 }

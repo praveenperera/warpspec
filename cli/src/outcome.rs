@@ -181,6 +181,13 @@ pub enum Verdict {
     },
     /// TLC would stop with an error here too
     Error(EvalError),
+    /// A value fell outside warpspec's state encoding where no wider layout the check tried
+    /// holds it, or one TLC may hold in a form or meet in an order warpspec does not know:
+    /// warpspec's own limit, which TLC does not have, so the check stops with no answer of
+    /// TLC's (exit 1) rather than one of TLC's error codes. Where no CPU trace tells them
+    /// apart, a successor's site may also stand for an error TLC raises, whose exit code
+    /// warpspec then does not know either
+    EncodingLimit(OverflowSite),
     /// The check could not run to an answer
     Stopped(Stop),
     /// `--build-only`: the runner is compiled and cached, and no search ran
@@ -218,9 +225,6 @@ pub enum EvalError {
     /// where it stops TLC inside Init (TLC's exit 75): a property's initial predicate, or a
     /// temporal state predicate as TLC computes Init again after another one raised
     InitAtom(String),
-    /// A value fell outside the state encoding, or, where no CPU trace tells them apart, an
-    /// action's evaluation failed
-    EncodingOverflow(OverflowSite),
     /// Computing a successor raised an error TLC raises too, with the action the
     /// counterexample trace names and the check stage where it ran
     Next {
@@ -348,8 +352,7 @@ pub enum InitReported {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PossibleBefore {
     /// None that can be replayed: it raised the error before any state (an ASSUME, a
-    /// numeral), on a predicate itself, or the error is warpspec's encoding limit on an
-    /// invariant, which TLC does not have
+    /// numeral) or on a predicate itself
     Nothing,
     /// Those on the initial states it computed before the error, which it raised computing
     /// them or checking one, in an order warpspec does not know
@@ -376,9 +379,7 @@ impl EvalError {
         match self {
             Self::Assumption(_) => 10,
             // TLC's "Evaluating invariant X failed"
-            Self::Invariant(_)
-            | Self::InvariantLevel(_)
-            | Self::EncodingOverflow(OverflowSite::Invariant(_)) => 76,
+            Self::Invariant(_) | Self::InvariantLevel(_) => 76,
             Self::Tautology => 77,
             Self::Next { raised, .. } => match (bfs, raised) {
                 (true, Raised::Assert) => 14,
@@ -406,9 +407,7 @@ impl EvalError {
             Self::InvariantReplayed(_) => 75,
             // TLC's EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_INITIAL
             Self::InitIncomplete(_) => 255,
-            // no error of TLC's: the encoding keeps TLC's exit for computing a successor
-            Self::EncodingOverflow(OverflowSite::Next { .. })
-            | Self::Incomplete { .. }
+            Self::Incomplete { .. }
             | Self::InitPossible { .. }
             | Self::InitAtom(_)
             | Self::NoNextAction => 75,
@@ -425,7 +424,6 @@ impl EvalError {
             },
             Self::NumberTooBig { .. }
             | Self::Composed { .. }
-            | Self::EncodingOverflow(OverflowSite::LivenessAtom(_))
             | Self::Temporal { .. }
             | Self::InitTemporal { .. }
             | Self::SimInitInvariant(_) => 255,
@@ -445,10 +443,7 @@ impl EvalError {
             | Self::NoNextAction
             | Self::Invariant(_)
             | Self::InvariantReplayed(_)
-            | Self::PrunedInvariant { .. }
-            | Self::EncodingOverflow(OverflowSite::Next { .. } | OverflowSite::LivenessAtom(_)) => {
-                PossibleBefore::Search
-            }
+            | Self::PrunedInvariant { .. } => PossibleBefore::Search,
             Self::Int { at, .. } => match at {
                 OverflowAt::Next { .. } | OverflowAt::Invariant { initial: false, .. } => {
                     PossibleBefore::Search
@@ -466,7 +461,6 @@ impl EvalError {
             | Self::InitIncomplete(_) => PossibleBefore::InitialStates,
             // TLC refuses these before it computes a state
             Self::Assumption(_)
-            | Self::EncodingOverflow(OverflowSite::Invariant(_))
             | Self::InitPossible { .. }
             | Self::NumberTooBig { .. }
             | Self::InvariantLevel(_)
@@ -624,15 +618,14 @@ impl TraceRebuild {
 /// Where an encoding overflow happened
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverflowSite {
-    /// Evaluating the named invariant (TLC's exit 76)
+    /// Evaluating the named invariant
     Invariant(String),
     /// Evaluating the named atom of a temporal PROPERTY or fairness condition as the liveness
-    /// checks met it on a state or step, which TLC would report as its general error (exit
-    /// 255) had it raised one there
+    /// checks met it on a state or step
     LivenessAtom(String),
-    /// Computing a successor (TLC's exit 75), with the action that overflowed and the
-    /// overflow site its failed check left when the counterexample trace names them: 0 for
-    /// an error TLC raises too, else an entry of the generator's site table, from 1
+    /// Computing a successor, with the action that overflowed and the overflow site its
+    /// failed check left when the counterexample trace names them: 0 for an error TLC raises
+    /// too, else an entry of the generator's site table, from 1
     Next {
         action: Option<String>,
         site: Option<u64>,
@@ -701,13 +694,13 @@ impl Failure {
                 name: name.clone(),
                 cause: *cause,
             }),
-            Self::EncodingOverflow(n) => Verdict::Error(EvalError::EncodingOverflow(match n {
+            Self::EncodingOverflow(n) => Verdict::EncodingLimit(match n {
                 Some(n) => OverflowSite::Invariant(n.clone()),
                 None => OverflowSite::Next {
                     action: None,
                     site: None,
                 },
-            })),
+            }),
             Self::Next {
                 action,
                 raised,
@@ -1099,16 +1092,14 @@ impl Verdict {
     /// counted, as a model whose Next is only TLC's error has no other
     pub fn computing_a_successor_failed(&self) -> bool {
         match self {
-            Self::Error(e) => matches!(
-                e,
-                EvalError::Next {
-                    raised: Raised::Error,
-                    ..
-                } | EvalError::EncodingOverflow(OverflowSite::Next {
-                    site: None | Some(0),
-                    ..
-                })
-            ),
+            Self::Error(EvalError::Next {
+                raised: Raised::Error,
+                ..
+            })
+            | Self::EncodingLimit(OverflowSite::Next {
+                site: None | Some(0),
+                ..
+            }) => true,
             Self::Violations { found, .. } => found.all().iter().all(|f| {
                 matches!(
                     f.failure,
@@ -1134,6 +1125,8 @@ impl Verdict {
             // TLC files a violated initial-state or action property with liveness
             Self::PropertyViolated { .. } | Self::LivenessViolated { .. } => 13,
             Self::Error(e) => e.exit_code(mode),
+            // warpspec's own limit, which TLC has no code for
+            Self::EncodingLimit(_) => 1,
             Self::Stopped(s) => s.kind.exit_code(),
             Self::Violations { found, .. } => found.primary().failure.verdict().exit_code(mode),
             Self::Paused { .. } => 3,
@@ -1168,7 +1161,7 @@ impl Verdict {
             | Self::PostconditionFailed { .. } => "violation",
             Self::Deadlock => "deadlock",
             Self::Error(_) => "error",
-            Self::Stopped(_) => "stopped",
+            Self::EncodingLimit(_) | Self::Stopped(_) => "stopped",
             Self::Built => "built",
             Self::Violations { found, .. } => found.primary().failure.verdict().label(),
             Self::Paused { .. } => "paused",
@@ -1666,13 +1659,15 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             _ if v.get("stopped_bfs").is_some() || v.get("stopped_bfs_unknown").is_some() => {
                 StopTotals::of(v)
             }
-            (Verdict::Error(_), Some(s)) => Some(StopTotals::Compiled(BfsTotals {
-                depth: s.depth.max(steps),
-                generated: s.generated,
-                distinct: s.distinct,
-                queue: 0,
-                init: Some(s.search.init),
-            })),
+            (Verdict::Error(_) | Verdict::EncodingLimit(_), Some(s)) => {
+                Some(StopTotals::Compiled(BfsTotals {
+                    depth: s.depth.max(steps),
+                    generated: s.generated,
+                    distinct: s.distinct,
+                    queue: 0,
+                    init: Some(s.search.init),
+                }))
+            }
             _ => None,
         };
         return RunnerOutcome {
@@ -1697,10 +1692,10 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         Some((_, errs)) => match checker_errors(errs) {
             // the trace of an overflow in Next names the action that overflowed and the site
             // of its failed check, or the error TLC raises too that it raised instead
-            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+            Verdict::EncodingLimit(OverflowSite::Next {
                 action: None,
                 site: None,
-            })) => Verdict::Error(next_failure(raw.as_ref())),
+            }) => next_failure(raw.as_ref()),
             v => v,
         },
         // the GPU driver's own checks on its frontier buffers, outside the kernels' error bits
@@ -1734,7 +1729,9 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
     // a level can fail more than one way, so the error the runner reports can come with a
     // trace that leads to another failure
     let (trace, trace_text) = match &verdict {
-        Verdict::Error(e) if !traces_error(raw.as_ref(), e) => (None, None),
+        Verdict::Error(_) | Verdict::EncodingLimit(_) if !traces_error(raw.as_ref(), &verdict) => {
+            (None, None)
+        }
         _ => (
             raw.as_ref().and_then(|v| v.get("trace").cloned()),
             trace_text,
@@ -1765,7 +1762,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
 /// The error computing a successor that the trace the runner printed with `raw` names: its
 /// action, and an Assert or another error TLC raises apart from an encoding overflow, which
 /// names the site of its failed check
-pub(crate) fn next_failure(raw: Option<&Value>) -> EvalError {
+pub(crate) fn next_failure(raw: Option<&Value>) -> Verdict {
     let violation = raw.map(|v| &v["violation"]);
     let kind = violation.and_then(|v| v["kind"].as_str());
     let action = || {
@@ -1780,7 +1777,7 @@ pub(crate) fn next_failure(raw: Option<&Value>) -> EvalError {
             .unwrap_or(CheckStage::Next)
     };
     let site = violation.and_then(|v| v["site"].as_u64());
-    match (kind, site) {
+    let error = match (kind, site) {
         // the model's sites for errors TLC words apart from the rest of Next's, which no
         // layout flag widens
         (Some("evaluation error"), Some(COMPOSED_SITE)) => EvalError::Composed { action: action() },
@@ -1797,21 +1794,40 @@ pub(crate) fn next_failure(raw: Option<&Value>) -> EvalError {
             raised: Raised::of_field(violation.and_then(|v| v["raised"].as_str())),
             stage: stage(),
         },
-        (Some("encoding overflow"), site) => EvalError::EncodingOverflow(OverflowSite::Next {
-            action: action(),
-            site,
-        }),
-        _ => EvalError::EncodingOverflow(OverflowSite::Next {
-            action: None,
-            site: None,
-        }),
-    }
+        (Some("encoding overflow"), site) => {
+            return Verdict::EncodingLimit(OverflowSite::Next {
+                action: action(),
+                site,
+            });
+        }
+        _ => {
+            return Verdict::EncodingLimit(OverflowSite::Next {
+                action: None,
+                site: None,
+            });
+        }
+    };
+    Verdict::Error(error)
 }
 
-/// Whether the trace the runner printed with `raw` leads to the evaluation error `e`
-fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
+/// Whether the trace the runner printed with `raw` leads to the evaluation error or the
+/// encoding limit `verdict` reports
+fn traces_error(raw: Option<&Value>, verdict: &Verdict) -> bool {
     let violation = raw.and_then(|v| v.get("violation"));
     let field = |k: &str| violation.and_then(|v| v.get(k)).and_then(Value::as_str);
+    let e = match verdict {
+        Verdict::EncodingLimit(OverflowSite::Invariant(n)) => {
+            return field("kind") == Some("invariant encoding overflow")
+                && field("name") == Some(n.as_str());
+        }
+        Verdict::EncodingLimit(OverflowSite::Next { .. }) => {
+            return field("kind") == Some("encoding overflow");
+        }
+        // the liveness checks stop on it with no behavior
+        Verdict::EncodingLimit(OverflowSite::LivenessAtom(_)) => return false,
+        Verdict::Error(e) => e,
+        _ => return true,
+    };
     match e {
         EvalError::Invariant(n)
         | EvalError::InvariantReplayed(n)
@@ -1820,15 +1836,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         | EvalError::PrunedInvariant { name: n, .. } => {
             field("kind") == Some("invariant evaluation error") && field("name") == Some(n.as_str())
         }
-        EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => {
-            field("kind") == Some("invariant encoding overflow")
-                && field("name") == Some(n.as_str())
-        }
-        EvalError::EncodingOverflow(OverflowSite::Next { .. }) | EvalError::Incomplete { .. } => {
-            field("kind") == Some("encoding overflow")
-        }
-        // the liveness checks stop on it with no behavior
-        EvalError::EncodingOverflow(OverflowSite::LivenessAtom(_)) => false,
+        EvalError::Incomplete { .. } => field("kind") == Some("encoding overflow"),
         EvalError::Composed { .. } => field("kind") == Some("evaluation error"),
         EvalError::Next { raised, .. } => {
             field("kind")
@@ -1959,17 +1967,17 @@ fn found_of(v: &Value) -> Option<Found> {
         // the trace of a failure computing a successor tells an error TLC raises from an
         // overflow
         ("encoding_overflow", None) => match next_failure(Some(v)) {
-            EvalError::Next {
+            Verdict::Error(EvalError::Next {
                 action,
                 raised,
                 stage,
-            } => Failure::Next {
+            }) => Failure::Next {
                 action,
                 raised,
                 stage,
             },
-            EvalError::Composed { action } => Failure::Composed { action },
-            EvalError::Incomplete { action } => Failure::Incomplete { action },
+            Verdict::Error(EvalError::Composed { action }) => Failure::Composed { action },
+            Verdict::Error(EvalError::Incomplete { action }) => Failure::Incomplete { action },
             _ => Failure::EncodingOverflow(None),
         },
         ("encoding_overflow", n) => Failure::EncodingOverflow(n),
@@ -2305,7 +2313,7 @@ fn checker_errors(errs: &str) -> Verdict {
     let overflow = find(|e| matches!(e, CheckerError::Overflow(OverflowSite::Invariant(_))))
         .or_else(|| find(|e| matches!(e, CheckerError::Overflow(_))));
     if let Some(CheckerError::Overflow(site)) = overflow {
-        return Verdict::Error(EvalError::EncodingOverflow(site.clone()));
+        return Verdict::EncodingLimit(site.clone());
     }
     if let Some(CheckerError::Capacity(what)) = find(|e| matches!(e, CheckerError::Capacity(_))) {
         let hint = if what == "frontier full" {
@@ -2343,7 +2351,7 @@ pub fn level_failures(stderr: &str) -> Vec<Verdict> {
                 raised: None,
             })),
             CheckerError::InitAtomError(n) => Some(Verdict::Error(EvalError::InitAtom(n))),
-            CheckerError::Overflow(n) => Some(Verdict::Error(EvalError::EncodingOverflow(n))),
+            CheckerError::Overflow(n) => Some(Verdict::EncodingLimit(n)),
             CheckerError::InitView => Some(Verdict::Error(EvalError::InitView)),
             CheckerError::Deadlock => Some(Verdict::Deadlock),
             CheckerError::Capacity(_) | CheckerError::Other(_) => None,
@@ -2356,12 +2364,9 @@ pub fn level_failures(stderr: &str) -> Vec<Verdict> {
 /// backend reporting through the runner's message (the CPU runner, CUDA's settle run, Metal)
 /// lists each failure of the level it stopped in
 pub fn level_overflowed(stderr: &str) -> bool {
-    level_failures(stderr).iter().any(|v| {
-        matches!(
-            v,
-            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { .. }))
-        )
-    })
+    level_failures(stderr)
+        .iter()
+        .any(|v| matches!(v, Verdict::EncodingLimit(OverflowSite::Next { .. })))
 }
 
 #[cfg(test)]
@@ -2457,10 +2462,10 @@ mod tests {
             Verdict::Violated {
                 property: "Inv".into(),
             },
-            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+            Verdict::EncodingLimit(OverflowSite::Next {
                 action: None,
                 site: None,
-            })),
+            }),
             Verdict::Deadlock,
         ]
         .iter()
@@ -2633,8 +2638,9 @@ mod tests {
             Some(3)
         );
 
+        // an encoding limit is warpspec's own stop, never TLC's evaluation error (exit 75)
         let out = parse_runner(false, &summary(&format!("[{dead},{over}]")), "");
-        assert_eq!(out.verdict.exit_code(Mode::Exhaustive), 75);
+        assert_eq!(out.verdict.exit_code(Mode::Exhaustive), 1);
         let Verdict::Violations { ref found, .. } = out.verdict else {
             panic!("violations")
         };
@@ -2708,14 +2714,14 @@ mod tests {
         );
         assert!(matches!(
             checker_errors("encoding overflow, table full"),
-            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+            Verdict::EncodingLimit(OverflowSite::Next {
                 action: None,
                 site: None
-            }))
+            })
         ));
         assert!(matches!(
             checker_errors("encoding overflow, encoding overflow in invariant Inv"),
-            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(ref n))) if n == "Inv"
+            Verdict::EncodingLimit(OverflowSite::Invariant(ref n)) if n == "Inv"
         ));
         assert!(
             matches!(checker_errors("error evaluating invariant Inv"), Verdict::Error(EvalError::Invariant(ref n)) if n == "Inv")

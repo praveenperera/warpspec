@@ -91,13 +91,11 @@ pub fn failure(meta: &ModelMeta, verdict: &Verdict, stop: &KernelStop) -> Option
             EvalError::Invariant(_)
             | EvalError::InitInvariant(_)
             | EvalError::PrunedInvariant { .. }
-            | EvalError::SimInitInvariant(_)
-            | EvalError::EncodingOverflow(OverflowSite::Invariant(_)),
-        ) => invariant(meta, stop.inv),
+            | EvalError::SimInitInvariant(_),
+        )
+        | Verdict::EncodingLimit(OverflowSite::Invariant(_)) => invariant(meta, stop.inv),
         Verdict::Deadlock => Some(Failure::Deadlock),
-        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { .. })) => {
-            Some(Failure::Overflow)
-        }
+        Verdict::EncodingLimit(OverflowSite::Next { .. }) => Some(Failure::Overflow),
         _ => None,
     }
 }
@@ -107,10 +105,8 @@ pub fn failure(meta: &ModelMeta, verdict: &Verdict, stop: &KernelStop) -> Option
 /// wider layout moves and TLC's exit code, and a failed invariant TLC may meet another
 /// failure before ([`first_failure_unsettled`])
 pub fn settled_by_trace(meta: &ModelMeta, verdict: &Verdict) -> bool {
-    matches!(
-        verdict,
-        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { .. }))
-    ) || first_failure_unsettled(meta, verdict)
+    matches!(verdict, Verdict::EncodingLimit(OverflowSite::Next { .. }))
+        || first_failure_unsettled(meta, verdict)
 }
 
 /// Whether the failed invariant `verdict` may not be the first failure TLC meets: the kernels
@@ -131,8 +127,8 @@ pub fn invariant_failure(verdict: &Verdict) -> bool {
                 EvalError::Invariant(_)
                     | EvalError::InitInvariant(_)
                     | EvalError::PrunedInvariant { .. }
-                    | EvalError::EncodingOverflow(OverflowSite::Invariant(_))
             )
+            | Verdict::EncodingLimit(OverflowSite::Invariant(_))
     )
 }
 
@@ -168,9 +164,7 @@ impl Traced {
             let name = name.clone();
             *verdict = match kind {
                 InvKind::Violated => Verdict::Violated { property: name },
-                InvKind::Overflow => {
-                    Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(name)))
-                }
+                InvKind::Overflow => Verdict::EncodingLimit(OverflowSite::Invariant(name)),
                 InvKind::EvalError if self.initial => {
                     Verdict::Error(EvalError::InitInvariant(name))
                 }
@@ -200,10 +194,7 @@ fn names(verdict: &Verdict, kind: InvKind, name: &str) -> bool {
             ),
             InvKind::EvalError,
         ) => n == name,
-        (
-            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(n))),
-            InvKind::Overflow,
-        ) => n == name,
+        (Verdict::EncodingLimit(OverflowSite::Invariant(n)), InvKind::Overflow) => n == name,
         _ => false,
     }
 }
@@ -212,8 +203,8 @@ fn names(verdict: &Verdict, kind: InvKind, name: &str) -> bool {
 /// overflowed and the site of its failed check named, or the false Assert or error TLC raises
 /// there, as the CPU runner's trace tells it (outcome.rs)
 pub fn name_overflow(verdict: &mut Verdict, r: &Rendered) {
-    if let Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { .. })) = verdict {
-        *verdict = Verdict::Error(crate::outcome::next_failure(Some(&r.json)));
+    if let Verdict::EncodingLimit(OverflowSite::Next { .. }) = verdict {
+        *verdict = crate::outcome::next_failure(Some(&r.json));
     }
 }
 

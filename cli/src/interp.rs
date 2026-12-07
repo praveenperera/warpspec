@@ -380,7 +380,7 @@ fn handed_on(v: &Verdict) -> Option<(String, Recheck)> {
             ),
             Recheck::Answer,
         )),
-        Verdict::Error(EvalError::EncodingOverflow(_)) => Some((
+        Verdict::EncodingLimit(_) => Some((
             "the compiled model's state encoding overflowed".to_string(),
             Recheck::Answer,
         )),
@@ -613,9 +613,7 @@ pub(crate) fn agree(report: &mut Draft, after: &mut Option<AfterCheck>, v: Verdi
     let agrees = match (&v, &met.met) {
         (Verdict::Stopped(_), _) => true,
         // a value the compiled encoding cannot hold is no answer of TLC's, and stops the check
-        (Verdict::Error(EvalError::EncodingOverflow(_)), _) | (Verdict::Error(_), Met::Maybe) => {
-            true
-        }
+        (Verdict::EncodingLimit(_), _) | (Verdict::Error(_), Met::Maybe) => true,
         (Verdict::Error(_), Met::Raised { exit, totals }) if v.exit_code(report.mode) == *exit => {
             // tier 0 stopped where TLC stops, so its totals are TLC's closing ones, where the
             // compiled search's are a snapshot from before the failing level

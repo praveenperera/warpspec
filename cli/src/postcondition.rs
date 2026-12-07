@@ -26,7 +26,8 @@ use serde_json::{Value, json};
 
 use crate::generator::{After, AfterCheck, EvalFailure};
 use crate::outcome::{
-    AfterContinue, AfterKind, EvalError, PossibleBefore, Stats, Stop, StopKind, Verdict,
+    AfterContinue, AfterKind, EvalError, OverflowSite, PossibleBefore, Stats, Stop, StopKind,
+    Verdict,
 };
 use crate::report::{Draft, Mode};
 use crate::trace_dump::{Rendered, Written};
@@ -408,6 +409,13 @@ pub fn witness_scope(mode: Mode, verdict: &Verdict, has_possible: bool) -> Optio
             PossibleBefore::InitialStates => Some(WitnessScope::InitialStates),
             PossibleBefore::Search => Some(WitnessScope::Search),
         },
+        // warpspec's limit on an invariant has no TLC error to order the predicates against;
+        // one met computing a successor or checking liveness comes after every state the
+        // search met before it, whose predicates may stop TLC first
+        Verdict::EncodingLimit(OverflowSite::Invariant(_)) => None,
+        Verdict::EncodingLimit(OverflowSite::Next { .. } | OverflowSite::LivenessAtom(_)) => {
+            Some(WitnessScope::Search)
+        }
         _ => None,
     }
 }
