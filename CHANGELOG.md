@@ -51,7 +51,7 @@
 - A `SPECIFICATION` is split as TLC splits it, and `\cdot`, liveness `PROPERTIES` and an `ALIAS` reading `TLCGet("level")` follow TLC's levels, counts, errors and evaluation order. 31 more models of TLC's `test-model` suite match TLC.
 - The startup checks follow TLC's order and exit codes: cfg overrides of operator symbols, standard operators and module-scoped `<-[M]` names, INVARIANT and PROPERTY levels (76), tautologies (77), and membership errors TLC raises.
 - Liveness `PROPERTIES` are checked under a cfg's `VIEW`, as TLC checks them, `[A]_v` and `<<A>>_v` inside an action (MCRealTimeHourClock's `RTnow`) work, and specs with huge Init or constant sets (`CoffeeCan3000Beans`, `MCQuicksort`) or recursion over a state's data (`MCNano`) generate instead of running out of memory.
-- UndirectedGraphs' `ConnectedComponents` and `IsStronglyConnected` are computed as TLC's Java computes them, and an `IF` between sequences whose common type needs a wider carrier than either arm's no longer stops generation.
+- UndirectedGraphs' `ConnectedComponents` and `IsStronglyConnected` are computed as TLC's Java computes them (`ConnectedComponents` for a graph whose nodes and edge endpoints are all integers, all Booleans, all strings or all model values; others are refused), and an `IF` between sequences whose common type needs a wider carrier than either arm's no longer stops generation.
 
 ### Fixes
 

@@ -76,121 +76,56 @@ pub(super) fn tlc_eq(a: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
     }
 }
 
-/// What TLC meets first ordering one value against another (`compareTo`)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OrderMeets {
-    /// The two are equal, which it finds without error
-    Equal,
-    /// A pair of members it orders without error that differ, so it stops comparing there
-    Differs,
-    /// A pair it cannot compare, before any pair that differs
-    Stops,
-    /// Either of `Differs` and `Stops`, as TLC compares members in an order the generator does
-    /// not know
-    Unknown,
-}
-
-impl OrderMeets {
-    /// Whether TLC may stop ordering the two
-    pub(crate) fn may_stop(self) -> bool {
-        matches!(self, OrderMeets::Stops | OrderMeets::Unknown)
-    }
-
-    /// What TLC meets comparing pairs of members in a known order: the first that is not
-    /// equal decides
-    fn first(each: impl IntoIterator<Item = OrderMeets>) -> Self {
-        each.into_iter()
-            .find(|m| *m != OrderMeets::Equal)
-            .unwrap_or(OrderMeets::Equal)
-    }
-
-    /// What TLC meets comparing, in an order the generator does not know, pairs among
-    /// `each`, at least one of which is not equal: the one outcome every pair that is not
-    /// equal has, and `Unknown` where two differ
-    fn any(each: impl IntoIterator<Item = OrderMeets>) -> Self {
-        let mut out = OrderMeets::Equal;
-        for m in each {
-            match (out, m) {
-                (_, OrderMeets::Equal) => {}
-                (OrderMeets::Equal, m) => out = m,
-                (o, m) if o == m => {}
-                _ => return OrderMeets::Unknown,
-            }
-        }
-        out
-    }
-}
-
-/// What TLC meets ordering `a` against `b` in either direction, as sorting a set compares its
-/// members both ways. A record takes the other side as a record whatever the sizes, so a
-/// function on a key that is no string stops it; a function on an interval tests each key of
-/// one as large an integer; otherwise sizes come first, then the keys and then the values,
-/// and a set's elements, each in TLC's order (`TlcOrder`), up to the first pair that differs.
-/// Where that order is not known, the answer is the one every order gives, or `Unknown`
-pub(crate) fn order_meets(a: &CV, b: &CV, ord: &TlcOrder) -> OrderMeets {
+/// Whether TLC may stop ordering `a` against `b` in either direction, as sorting a set
+/// compares its members both ways. A record takes the other side as a record whatever the
+/// sizes, so a function on a key that is no string stops it; a function on an interval
+/// tests each key of one as large an integer; otherwise sizes come first, then the keys and
+/// then the values in order up to the first pair that differs
+pub(super) fn order_stops(a: &CV, b: &CV) -> bool {
     let (ca, cb) = (top_cv(a), top_cv(b));
     if stops(ca, cb) {
-        return OrderMeets::Stops;
-    }
-    if a == b {
-        return OrderMeets::Equal;
+        return true;
     }
     if ca != cb {
-        return OrderMeets::Differs;
+        return false;
     }
-    let meets = |x: &CV, y: &CV| order_meets(x, y, ord);
-    // in an unknown order, any pair of `xs` and `ys` may be the first TLC compares; the two
-    // lists differ, so some pair it compares is not equal
-    let cross = |xs: &[CV], ys: &[CV]| {
-        OrderMeets::any(xs.iter().flat_map(|x| ys.iter().map(move |y| meets(x, y))))
+    // Some(stop) once a pair stops TLC or differs, None where every pair is equal
+    let first = |xs: &[&CV], ys: &[&CV]| -> Option<bool> {
+        xs.iter().zip(ys).find_map(|(x, y)| {
+            if order_stops(x, y) {
+                Some(true)
+            } else {
+                (x != y).then_some(false)
+            }
+        })
     };
     match (a, b) {
         _ if ca == Top::Fcn => {
             let (Some(ga), Some(gb)) = (a.graph(), b.graph()) else {
-                return OrderMeets::Differs;
+                return false;
             };
             let all = |g: &[(CV, CV)], f: fn(&CV) -> bool| g.iter().all(|(k, _)| f(k));
             let named = |g: &[(CV, CV)]| all(g, |k| matches!(k, CV::Str(_)));
             if !ga.is_empty() && !gb.is_empty() && named(&ga) != named(&gb) {
-                return OrderMeets::Stops;
+                return true;
             }
             if ga.len() != gb.len() {
-                return OrderMeets::Differs;
+                return false;
             }
             let ints = |g: &[(CV, CV)]| all(g, |k| matches!(k, CV::Int(_)));
             if ints(&ga) != ints(&gb) {
-                return OrderMeets::Stops;
+                return true;
             }
-            let keys = |g: &[(CV, CV)]| g.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
-            let (ka, kb) = (keys(&ga), keys(&gb));
-            match (ord.sort_graph(ga.clone()), ord.sort_graph(gb.clone())) {
-                // TLC compares the sorted domains first, then the values in that order
-                (Some(sa), Some(sb)) => OrderMeets::first(
-                    sa.iter()
-                        .zip(&sb)
-                        .map(|((x, _), (y, _))| meets(x, y))
-                        .chain(sa.iter().zip(&sb).map(|((_, x), (_, y))| meets(x, y))),
-                ),
-                // one domain, so each value is compared with the one at its key
-                _ if ka == kb => {
-                    OrderMeets::any(ga.iter().zip(&gb).map(|((_, x), (_, y))| meets(x, y)))
-                }
-                // two domains, TLC stops at the first pair of keys that is not equal
-                _ => cross(&ka, &kb),
-            }
+            let (ka, va): (Vec<&CV>, Vec<&CV>) = ga.iter().map(|(k, v)| (k, v)).unzip();
+            let (kb, vb): (Vec<&CV>, Vec<&CV>) = gb.iter().map(|(k, v)| (k, v)).unzip();
+            first(&ka, &kb).unwrap_or_else(|| first(&va, &vb).unwrap_or(false))
         }
         (CV::Set(xs), CV::Set(ys)) => {
-            if xs.len() != ys.len() {
-                return OrderMeets::Differs;
-            }
-            match (ord.sort(xs), ord.sort(ys)) {
-                (Some(sx), Some(sy)) => {
-                    OrderMeets::first(sx.iter().zip(&sy).map(|(x, y)| meets(x, y)))
-                }
-                _ => cross(xs, ys),
-            }
+            let xs: Vec<&CV> = xs.iter().collect();
+            let ys: Vec<&CV> = ys.iter().collect();
+            xs.len() == ys.len() && first(&xs, &ys).unwrap_or(false)
         }
-        _ => OrderMeets::Differs,
+        _ => false,
     }
 }
 
@@ -302,7 +237,7 @@ fn may_clash(a: &Form, b: &Form) -> bool {
 }
 
 /// Whether two values of forms `a` and `b` may stop TLC ordering them in either direction
-/// (`order_meets`): as `may_clash`, except that a record takes any other function as a
+/// (`order_stops`): as `may_clash`, except that a record takes any other function as a
 /// record, and a function on an interval tests each key of one as large an integer
 fn may_misorder(a: &Form, b: &Form) -> bool {
     fn any<'f>(mut xs: impl Iterator<Item = (&'f Form, &'f Form)>) -> bool {
@@ -353,7 +288,7 @@ impl Cmp {
         Ok(match self {
             Cmp::Eq => tlc_eq(a, b, ord)?.is_none(),
             Cmp::Found => tlc_eq(b, a, ord)?.is_none(),
-            Cmp::Order => order_meets(a, b, ord).may_stop(),
+            Cmp::Order => order_stops(a, b),
         })
     }
 }
@@ -2517,7 +2452,7 @@ impl<'a> Gen<'a> {
     /// Raises TLC's error storing a map whose domain, bitset `ws` over `keys`, holds keys TLC
     /// cannot sort, as it sorts a function's domain before the state holding it is kept: keys
     /// of two classes it cannot compare, two of which any sort compares, are its error, while
-    /// two functions or sets TLC may not order (`order_meets`), such as a record and a tuple,
+    /// two functions or sets TLC may not order (`order_stops`), such as a record and a tuple,
     /// stop the run, as a sort need not compare that pair, nor in a known direction
     pub(super) fn check_sortable(&self, cx: &mut Cx, keys: &Univ, ws: &[(String, u64)]) -> R<()> {
         let (sure, unsure) = self.unsortable(cx, keys, ws)?;
