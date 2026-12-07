@@ -137,8 +137,11 @@ Options:
   -userFile FILE      write what Print and PrintT print to FILE instead of stdout
   -maxSetSize N       the most successors one action may generate as TLC recovers a
                       counterexample's earlier states [default: 1000000]
+  -lncheck WHEN       final or seqfinal: check liveness once the state graph is complete,
+                      as warpspec always does; off is refused, and any other strategy is
+                      ignored with a warning
   -cleanup, -terse, -gzip, -fpbits N, -fpmem X, -noGenerateSpecTE,
-  -teSpecOutDir DIR, -lncheck WHEN, -aril N
+  -teSpecOutDir DIR, -aril N
                       accepted and ignored with a warning: they tune TLC itself
   -generateSpecTE, -debugger
                       refused: warpspec has no counterpart yet
@@ -204,11 +207,6 @@ const IGNORED: &[(&str, Takes, &str)] = &[
         "warpspec writes no trace-exploration spec",
     ),
     (
-        "-lncheck",
-        Takes::Text,
-        "warpspec checks liveness once the state graph is complete",
-    ),
-    (
         "-aril",
         Takes::Integer {
             min: i64::MIN,
@@ -217,6 +215,29 @@ const IGNORED: &[(&str, Takes, &str)] = &[
         "warpspec derives no seed from it",
     ),
 ];
+
+/// When TLC checks liveness, from `-lncheck`'s strategy, which TLC lowercases and compares
+/// whole (`TLCGlobals.doLiveness`, `LiveCheck.finalCheck`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LivenessCheck {
+    /// `final` or `seqfinal`: once, on the complete state graph, as warpspec always does
+    Final,
+    /// `off`: never searched for cycles, so a liveness violation warpspec finds TLC misses
+    Off,
+    /// Any other strategy, TLC's `default`: also while the graph grows, which can only stop TLC
+    /// on the same violation sooner
+    Periodic,
+}
+
+impl LivenessCheck {
+    fn parse(strategy: &str) -> Self {
+        match strategy.to_lowercase().as_str() {
+            "final" | "seqfinal" => Self::Final,
+            "off" => Self::Off,
+            _ => Self::Periodic,
+        }
+    }
+}
 
 /// TLC options warpspec has no counterpart for, refused because ignoring them would lose what
 /// they ask for, with why
@@ -421,6 +442,19 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                     )
                 })?);
             }
+            "-lncheck" => match LivenessCheck::parse(&value("-lncheck")?) {
+                LivenessCheck::Final => {}
+                LivenessCheck::Off => {
+                    return Err(ArgError::Unsupported {
+                        flag: "-lncheck off".into(),
+                        why: "warpspec always searches the complete state graph for liveness cycles, which TLC skips under it",
+                    });
+                }
+                LivenessCheck::Periodic => inv.ignored.push((
+                    "-lncheck".into(),
+                    "warpspec checks liveness once the state graph is complete",
+                )),
+            },
             "-maxSetSize" => {
                 let v = value("-maxSetSize")?;
                 inv.max_set_size = Some(
@@ -1543,7 +1577,7 @@ fn head_until_search(out: &mut Lines, report: &Report, inv: &Invocation, clock: 
             // error apart by code
             UnreadCfg::Malformed(kind) => {
                 out.push(Msg::new(kind.tlc_code(), Class::Error, s.message.clone()));
-                finish(out, clock);
+                finish(out, clock, inv.tool);
             }
         }
         return false;
@@ -1561,7 +1595,7 @@ fn head_until_search(out: &mut Lines, report: &Report, inv: &Invocation, clock: 
                 Class::Error,
                 format!("Parsing or semantic analysis failed.{possible}"),
             ));
-            finish(out, clock);
+            finish(out, clock, inv.tool);
             return false;
         }
         out.push(Msg::new(CODE_GENERAL, Class::Error, s.message.clone()));
@@ -1570,7 +1604,7 @@ fn head_until_search(out: &mut Lines, report: &Report, inv: &Invocation, clock: 
             Class::Error,
             "Parsing or semantic analysis failed.",
         ));
-        finish(out, clock);
+        finish(out, clock, inv.tool);
         return false;
     }
     opening(out, &header, inv, clock.started);
@@ -1856,7 +1890,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             ),
         ));
     }
-    finish(out, clock);
+    finish(out, clock, inv.tool);
 }
 
 /// The coverage `-coverage` measured, as TLC reports it at the end: Init and each action with
@@ -2025,20 +2059,22 @@ fn version() -> Msg {
     )
 }
 
-/// TLC's closing message
-fn finish(out: &mut Lines, clock: &Clock) {
+/// TLC's closing message, its run time in milliseconds under `-tool` as TLC prints it there
+/// (TLC.java, `TLCGlobals.tool`) and readable otherwise
+fn finish(out: &mut Lines, clock: &Clock, tool: bool) {
     let elapsed = clock
         .finished
         .duration_since(clock.started)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .as_millis();
+    let took = match tool {
+        true => format!("{elapsed}ms"),
+        false => duration(elapsed),
+    };
     out.push(Msg::new(
         2186,
         Class::Info,
-        format!(
-            "Finished in {} at ({})",
-            duration(elapsed.as_millis()),
-            timestamp(clock.finished, ' ')
-        ),
+        format!("Finished in {took} at ({})", timestamp(clock.finished, ' ')),
     ));
 }
 
@@ -2385,7 +2421,9 @@ fn failure(
                 // TLC raises these while it computes a state as a general error
                 EvalError::LivenessAtom { .. }
                 | EvalError::Composed { .. }
-                | EvalError::EncodingOverflow(OverflowSite::Next { .. })
+                | EvalError::EncodingOverflow(
+                    OverflowSite::Next { .. } | OverflowSite::LivenessAtom(_),
+                )
                 | EvalError::Next { .. }
                 | EvalError::Init(_)
                 | EvalError::InitPossible { .. }

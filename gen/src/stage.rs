@@ -16,7 +16,7 @@ use crate::cv::{
     Univ, cap_enumerated_side, clash, domains_stop, eval_error, model_type, set_eq, top_cv,
     tuple_order,
 };
-use crate::ty::{Edge, Lay, Layout, Past, Pos, Reach, Ty, clog2};
+use crate::ty::{Edge, Lay, Layout, MAX_SEQ_BITS, Past, Pos, Reach, Ty, clog2};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -6683,11 +6683,12 @@ impl<'a> Gen<'a> {
                 // the wider of two sequence types, so neither branch's cast checks a length
                 let t = match (&a, &b) {
                     (Seq(x, _, _), Seq(y, _, _)) if Self::seq_kin(x, y) => Self::seq_wider(x, y),
-                    // different element types: one holding both arms' elements, when it fits
+                    // different element types: one holding both arms' elements, when it fits a
+                    // carrier, which may be wider than either arm's as each arm is recast to it
                     (Seq(x, _, _), Seq(y, _, _)) => Self::ty_join(x, y)
                         .filter(|j| {
-                            let room = Word::of(x).room().max(Word::of(y).room());
-                            j.width().is_ok_and(|w| w <= room) && elem_fits_word(j)
+                            j.width().is_ok_and(|w| w <= MAX_SEQ_BITS)
+                                && elem_fits_word(j)
                         })
                         .map(Rc::new)
                         .ok_or_else(|| {
@@ -15853,6 +15854,9 @@ impl<'a> Gen<'a> {
             }
             ("Cardinality", [s]) => self.card(cx, s),
             ("AreConnectedIn", [m, k, g]) => self.are_connected(cx, m, k, g),
+            ("ConnectedComponents", [g]) if self.natives.contains("ConnectedComponents") => {
+                self.connected_components(cx, g)
+            }
             ("Reduce", [r]) => self.dyadic_reduce(cx, r),
             ("IsABag", [b]) if self.natives.contains("IsABag") => self.is_a_bag(cx, b),
             ("shiftR", [n, k]) if self.natives.contains("shiftR") => self.shift_r(cx, n, k),
@@ -17703,11 +17707,37 @@ impl<'a> Gen<'a> {
         Ok(None)
     }
 
+    /// The graph `g` as `op`, one of TLC's graph overrides, reads it with `toRcd`: a function
+    /// whose keys are all strings is the record of them, and one that may have a key that is
+    /// no string, which TLC stops on, is refused, where selecting its node and edge fields
+    /// alone would answer. A constant function whose keys are all strings is a `CV::Rec`, so a
+    /// constant `CV::Fun` holds such a key
+    fn graph_record(op: &str, g: &V) -> R<V> {
+        let refused =
+            || format!("{op} of a graph that may be a function with a key that is no string");
+        match g {
+            V::Fun(kv) => kv
+                .iter()
+                .map(|(k, v)| match k {
+                    CV::Str(f) => Ok((f.clone(), v.clone())),
+                    _ => Err(refused()),
+                })
+                .collect::<R<_>>()
+                .map(V::Rec),
+            V::E(u, _) if u.list.iter().any(|c| matches!(c, CV::Fun(_))) => Err(refused()),
+            V::Map { keys, .. } if keys.list.iter().any(|k| !matches!(k, CV::Str(_))) => {
+                Err(refused())
+            }
+            _ => Ok(g.clone()),
+        }
+    }
+
     /// AreConnectedIn(m, n, G): a path of G's edges from m to n through nodes of G, as TLC's
     /// Graphs override computes it; edges that are no pair of nodes add no arc
     fn are_connected(&self, cx: &mut Cx, m: &V, n: &V, g: &V) -> R<V> {
         /// The most nodes the reachability below is unrolled over
         const MAX_NODES: usize = 64;
+        let g = &Self::graph_record("AreConnectedIn", g)?;
         let node = self.field(cx, g, "node")?;
         let edge = self.field(cx, g, "edge")?;
         let nodes = self.domain_of(cx, &node)?;
@@ -17755,6 +17785,81 @@ impl<'a> Gen<'a> {
             acc = self.or(cx, acc, hit)?;
         }
         Ok(acc)
+    }
+
+    /// ConnectedComponents(G) as TLC's UndirectedGraphs override computes it, for a graph of
+    /// constant nodes: each nonempty set of nodes is a component where its nodes reach each
+    /// other along G's edges and reach no other node, which a closure of the edges decides.
+    /// Every edge G may hold must be one TLC reads without error (`UndirectedNodes::edges`),
+    /// or the graph is refused
+    fn connected_components(&self, cx: &mut Cx, g: &V) -> R<V> {
+        /// The most nodes the closure below is unrolled over, whose sets of nodes are the
+        /// possible components
+        const MAX_NODES: usize = 8;
+        if let Some(c) = self.const_cv(g) {
+            return crate::const_eval::connected_components(&c).map(V::C);
+        }
+        let g = &Self::graph_record("UndirectedGraphs!ConnectedComponents", g)?;
+        let node = self.field(cx, g, "node")?;
+        let nodes = crate::const_eval::UndirectedNodes::new(
+            self.const_cv(&node)
+                .ok_or("UndirectedGraphs!ConnectedComponents of a graph whose nodes are known only at run time")?
+                .elems()?,
+        )?;
+        let k = nodes.list.len();
+        if k > MAX_NODES {
+            return Err(format!(
+                "UndirectedGraphs!ConnectedComponents over {k} nodes, past the {MAX_NODES} it unrolls"
+            ));
+        }
+        let edge = self.field(cx, g, "edge")?;
+        // conn[i][j]: node j is reached from node i, each node from itself
+        let mut conn: Vec<Vec<V>> = (0..k)
+            .map(|i| (0..k).map(|j| V::C(CV::Bool(i == j))).collect())
+            .collect();
+        let edges = self.domain_of(cx, &edge)?;
+        let listed: Vec<CV> = edges.iter().map(|(e, _)| e.clone()).collect();
+        let read = nodes.edges(&listed)?;
+        for ((_, ge), e) in edges.into_iter().zip(read) {
+            let crate::const_eval::UndirectedEdge::Joins(i, j) = e else {
+                continue;
+            };
+            if matches!(ge, V::C(CV::Bool(false))) {
+                continue;
+            }
+            for (x, y) in [(i, j), (j, i)] {
+                let old = std::mem::replace(&mut conn[x][y], V::C(CV::Bool(false)));
+                conn[x][y] = self.or(cx, old, ge.clone())?;
+            }
+        }
+        for m in 0..k {
+            for i in 0..k {
+                for j in 0..k {
+                    let step = self.and(cx, conn[i][m].clone(), conn[m][j].clone())?;
+                    let old = std::mem::replace(&mut conn[i][j], V::C(CV::Bool(false)));
+                    conn[i][j] = self.or(cx, old, step)?;
+                }
+            }
+        }
+        let mut picked = Vec::new();
+        for mask in 1u32..(1 << k) {
+            let inside = |i: usize| mask >> i & 1 == 1;
+            let mut is = V::C(CV::Bool(true));
+            for i in (0..k).filter(|&i| inside(i)) {
+                for (j, c) in conn[i].iter().enumerate() {
+                    let want = if inside(j) {
+                        c.clone()
+                    } else {
+                        self.not(cx, c.clone())?
+                    };
+                    is = self.and(cx, is, want)?;
+                }
+            }
+            let members = (0..k).filter(|&i| inside(i)).map(|i| nodes.list[i].clone());
+            picked.push((CV::listed(members.collect()), is));
+        }
+        let all = V::C(CV::listed(picked.iter().map(|(x, _)| x.clone()).collect()));
+        self.set_from_bits(cx, &all, picked)
     }
 
     /// IsABag(b) as TLC's Java computes it: whether b is a function every value of which is

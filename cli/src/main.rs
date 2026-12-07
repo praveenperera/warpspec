@@ -466,8 +466,8 @@ struct CheckArgs {
     /// reused, as this is a runtime flag
     #[arg(long)]
     no_deadlock: bool,
-    /// Stop on an encoding overflow computing a successor instead of checking again with a
-    /// wider --int-bits or --seq-words. Without it, a check whose integer or unbounded
+    /// Stop on an encoding overflow computing a successor, an invariant or a liveness atom
+    /// instead of checking again with a wider --int-bits or --seq-words. Without it, a check whose integer or unbounded
     /// sequence outgrew its encoding reruns from scratch with that flag doubled, up to 32
     /// and 16, and the report lists each widening; --checkpoint and --recover never widen,
     /// as a checkpoint holds states of one layout

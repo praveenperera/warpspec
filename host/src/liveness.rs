@@ -190,7 +190,7 @@ impl ActionFail {
     /// TLC's verdict on the step as the run's status fields, and the head of the message its
     /// trace follows; `fault` gives how evaluating the conjunct failed, read only for an error.
     /// A check the encoding failed, such as an Append past its cap, is no error TLC raises,
-    /// and stops the run as an atom that could not be evaluated
+    /// and stops the run as an overflow a wider layout may hold ([`atom_overflow`])
     pub(crate) fn verdict<P: Spec>(self, fault: impl FnOnce() -> Option<Fault>) -> Result<(Value, String)> {
         let property = self.property::<P>();
         match self {
@@ -205,7 +205,10 @@ impl ActionFail {
                 let raised = match fault {
                     Some(Fault::Assert) => "assert",
                     Some(Fault::Eval) => "error",
-                    Some(Fault::Overflow) | None => {
+                    Some(Fault::Overflow) => {
+                        return Err(atom_overflow::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1));
+                    }
+                    None => {
                         atom_error::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1, false)?;
                         unreachable!("a nonzero code is an error")
                     }
@@ -1088,11 +1091,16 @@ pub(crate) fn raised_name(fault: Option<Fault>) -> Option<&'static str> {
 /// Stops the run where evaluating a liveness atom raised `raised` as TLC's search expanded
 /// graph state `src`, with `tot` TLC's totals there. TLC stops with the error the atom raised
 /// and the behavior up to `src`: a false Assert exits 14 and another error 255. An atom whose
-/// encoding failed a check, or whose model does not tell its checks apart, stops as the
-/// general error with no behavior ([`atom_error`])
+/// encoding failed a check stops as an overflow a wider layout may hold ([`atom_overflow`]),
+/// and one whose model does not tell its checks apart as the general error with no behavior
+/// ([`atom_error`])
 fn atom_raised<P: Spec>(raised: AtomRaised<P::St>, src: u32, g: Rec, tot: &Totals, start: Instant, text: Option<&mut Option<String>>, mem: &Mem) -> Result<Value> {
     let (base, code) = (raised.base::<P>(), raised.code);
-    let Some(kind) = raised_name(raised.fault::<P>()) else {
+    let fault = raised.fault::<P>();
+    if fault == Some(Fault::Overflow) {
+        return Err(atom_overflow::<P>(base, code));
+    }
+    let Some(kind) = raised_name(fault) else {
         return atom_error::<P>(base, code, false).map(|()| unreachable!("a nonzero code is an error"));
     };
     let name = atom_name::<P>(base, code);
@@ -1228,6 +1236,13 @@ pub(crate) fn atom_error<P: Spec>(base: usize, code: u32, initial: bool) -> Resu
     }
 
     Ok(())
+}
+
+/// The error that stops the run where evaluating the liveness atom `code` names, past the
+/// first `base` atoms, failed a check of the state encoding. TLC raises no error there, so
+/// `warpspec check` runs again with a wider layout, as for a successor's overflow
+pub(crate) fn atom_overflow<P: Spec>(base: usize, code: u32) -> color_eyre::eyre::Report {
+    eyre!("checker error: {}{}", crate::generated::ATOM_OVERFLOW_PREFIX, atom_name::<P>(base, code))
 }
 
 /// The name of the liveness atom `code` (1-based) names, past the first `base` atoms
@@ -2608,10 +2623,7 @@ mod tests {
         let e = search::<pruned_seq_prop::Params>(false, 1, None, true, Default::default(), &mut Totals::default(), &Mem::new(&in_memory()))
             .unwrap_err()
             .to_string();
-        assert_eq!(
-            e,
-            "checker error: error evaluating liveness atom Prop: [A]_v"
-        );
+        assert_eq!(e, "checker error: encoding overflow in liveness atom Prop: [A]_v");
     }
 
     #[test]
@@ -2637,7 +2649,7 @@ mod tests {
         for (prop, r) in runs {
             assert_eq!(
                 r.unwrap_err().to_string(),
-                format!("checker error: error evaluating liveness atom {prop}: [A]_v")
+                format!("checker error: encoding overflow in liveness atom {prop}: [A]_v")
             );
         }
     }

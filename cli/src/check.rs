@@ -378,7 +378,8 @@ fn no_next_action(draft: &mut Draft, verdict: &mut Verdict) {
 }
 
 /// Runs a whole check; every failure ends up as the report's verdict. A check that stops on
-/// an encoding overflow computing a successor runs again from scratch with a wider layout
+/// an encoding overflow computing a successor or evaluating an invariant or liveness atom runs
+/// again from scratch with a wider layout
 /// while one holds the value (`widen`), and the report is the last run's
 pub fn run(mut opts: CheckOptions) -> Report {
     let start = Instant::now();
@@ -482,7 +483,7 @@ pub fn run(mut opts: CheckOptions) -> Report {
                         let (&to, rest) = choices.split_first().expect("a wider room");
                         let step = widen::Step {
                             cause,
-                            action: overflow_action(&verdict),
+                            met: widen::Met::of(&verdict),
                             from: widen::Room::of(&opts.generator),
                             to,
                         };
@@ -876,16 +877,6 @@ struct Narrow {
     flags: GenFlags,
     cause: Option<widen::Cause>,
     rest: Vec<widen::Room>,
-}
-
-/// The action an overflow in Next names, when its trace names one
-fn overflow_action(verdict: &Verdict) -> Option<String> {
-    match verdict {
-        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action, .. })) => {
-            action.clone()
-        }
-        _ => None,
-    }
 }
 
 /// The rooms the next run of the check may get for an overflow at `cause`, in the order

@@ -3661,6 +3661,178 @@ pub fn refused_recursion(msg: &str) -> Option<String> {
         .then(|| name.to_string())
 }
 
+/// The one kind of scalar a graph's nodes and edge endpoints all are. TLC's `compareTo` orders
+/// two scalars of one kind totally and without error, and normalizing them changes nothing, so
+/// its UndirectedGraphs override reads such a graph without error and finds an endpoint among
+/// the nodes by equality alone
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScalarKind {
+    Int,
+    Bool,
+    Str,
+    /// Model values of one type (`model_type`), None for untyped ones. TLC stops comparing
+    /// model values of two types, and an untyped one beside a typed one is refused with them
+    Model(Option<char>),
+}
+
+impl ScalarKind {
+    /// The kind of `v`, None where it is no scalar
+    fn of(v: &CV) -> Option<Self> {
+        Some(match v {
+            CV::Int(_) => ScalarKind::Int,
+            CV::Bool(_) => ScalarKind::Bool,
+            CV::Str(_) => ScalarKind::Str,
+            CV::Model(m) => ScalarKind::Model(crate::cv::model_type(m)),
+            _ => return None,
+        })
+    }
+}
+
+/// The kind every scalar of one graph shares, fixed by the first one read. A record, function,
+/// tuple or set as a node or endpoint, or scalars of two kinds, are refused: whether TLC stops
+/// comparing them depends on its intern order, the direction of each comparison and how it
+/// normalizes the values inside, which the generator does not model
+#[derive(Default)]
+struct GraphScalars(Option<ScalarKind>);
+
+impl GraphScalars {
+    /// Reads `v`, a node or an endpoint of the graph `what` names
+    fn read(&mut self, v: &CV, what: impl Fn() -> String) -> R<()> {
+        let Some(kind) = ScalarKind::of(v) else {
+            return Err(format!(
+                "UndirectedGraphs!ConnectedComponents of {}, whose {v} is no integer, Boolean, string or model value",
+                what()
+            ));
+        };
+        match self.0 {
+            Some(k) if k != kind => Err(format!(
+                "UndirectedGraphs!ConnectedComponents of {}, whose {v} is another kind of value than its other nodes and endpoints",
+                what()
+            )),
+            _ => {
+                self.0 = Some(kind);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The nodes of a graph TLC's UndirectedGraphs override reads, all scalars of one kind
+pub struct UndirectedNodes {
+    /// The nodes, in the generator's order
+    pub list: Vec<CV>,
+    /// The kind the nodes share, None for no nodes
+    kind: GraphScalars,
+}
+
+/// What TLC's UndirectedGraphs override makes of one element of a graph's edge set
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UndirectedEdge {
+    /// No edge: no set of one or two elements, or one with an endpoint that is no node
+    Skipped,
+    /// An edge between the nodes at these positions of `UndirectedNodes::list`, the same one
+    /// twice for a self-loop
+    Joins(usize, usize),
+}
+
+impl UndirectedNodes {
+    /// The nodes `nodes`, refused unless all are scalars of one kind
+    pub fn new(nodes: Vec<CV>) -> R<Self> {
+        let mut kind = GraphScalars::default();
+        for n in &nodes {
+            kind.read(n, || format!("the nodes {}", CV::Set(nodes.clone())))?;
+        }
+        Ok(UndirectedNodes { list: nodes, kind })
+    }
+
+    /// What each of `edges` adds, as TLC's override reads it: a set of two nodes, or of one
+    /// for a self-loop; any other value adds no edge. TLC sorts the edges together and each
+    /// edge, so the generator answers only where every edge is a set of scalars of the nodes'
+    /// kind or every edge is such a scalar, which no sort and no lookup stops on, and refuses
+    /// any other edges, whatever a state may hold of them
+    pub fn edges(&self, edges: &[CV]) -> R<Vec<UndirectedEdge>> {
+        let what = || format!("the edges {}", CV::Set(edges.to_vec()));
+        let mut kind = GraphScalars(self.kind.0);
+        let sets = edges.iter().filter(|e| matches!(e, CV::Set(_))).count();
+        if sets != 0 && sets != edges.len() {
+            return Err(format!(
+                "UndirectedGraphs!ConnectedComponents of {}, which mix sets and other values",
+                what()
+            ));
+        }
+        let position = |x: &CV| self.list.iter().position(|n| n == x);
+        edges
+            .iter()
+            .map(|e| {
+                let CV::Set(xs) = e else {
+                    kind.read(e, what)?;
+                    return Ok(UndirectedEdge::Skipped);
+                };
+                for x in xs {
+                    kind.read(x, what)?;
+                }
+                let joins = |a: &CV, b: &CV| match (position(a), position(b)) {
+                    (Some(i), Some(j)) => UndirectedEdge::Joins(i, j),
+                    _ => UndirectedEdge::Skipped,
+                };
+                Ok(match xs.as_slice() {
+                    [a] => joins(a, a),
+                    [a, b] => joins(a, b),
+                    _ => UndirectedEdge::Skipped,
+                })
+            })
+            .collect()
+    }
+}
+
+/// `UndirectedGraphs!ConnectedComponents(g)` on a constant graph, as TLC's Java override
+/// computes it, where the definition ranges over the infinite `Seq(S)`: the nodes joined by
+/// the edges whose endpoints are both nodes, as a set of sets. A graph TLC would stop on, as
+/// one that is no record or whose node or edge field is no set it can list, is refused, as is
+/// one whose nodes and endpoints are not all scalars of one kind (`UndirectedNodes`). TLC reads
+/// the graph with `toRcd`, which stops on a function with any key that is no string, and a
+/// function whose keys are all strings is a `CV::Rec`, so any other value is refused
+pub fn connected_components(g: &CV) -> R<CV> {
+    let CV::Rec(fields) = g else {
+        return Err(format!(
+            "UndirectedGraphs!ConnectedComponents of {g}, which is no record"
+        ));
+    };
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.elems())
+            .ok_or_else(|| {
+                format!("UndirectedGraphs!ConnectedComponents of {g}, which has no {name} field")
+            })?
+    };
+    let nodes = UndirectedNodes::new(field("node")?)?;
+    let edges = nodes.edges(&field("edge")?)?;
+    // each node's representative, joined along every edge between nodes
+    let mut rep: Vec<usize> = (0..nodes.list.len()).collect();
+    fn find(rep: &mut [usize], i: usize) -> usize {
+        let mut r = i;
+        while rep[r] != r {
+            r = rep[r];
+        }
+        rep[i] = r;
+        r
+    }
+    for e in edges {
+        if let UndirectedEdge::Joins(i, j) = e {
+            let (ri, rj) = (find(&mut rep, i), find(&mut rep, j));
+            rep[rj] = ri;
+        }
+    }
+    let mut comps: BTreeMap<usize, Vec<CV>> = BTreeMap::new();
+    for (i, n) in nodes.list.iter().enumerate() {
+        let r = find(&mut rep, i);
+        comps.entry(r).or_default().push(n.clone());
+    }
+    Ok(CV::listed(comps.into_values().map(CV::listed).collect()))
+}
+
 /// `Permutations(s)`: every bijection on a constant finite set, listed for at most
 /// `LISTED_PERMUTATIONS` elements and held as `Permutations(s)` past that, so membership and
 /// `Cardinality` need no listing
@@ -4561,6 +4733,112 @@ mod tests {
             to_tlc_string(&v),
             r#"<<1, "a\"b", {1, 2}, [a |-> m, b |-> TRUE], (2 :> "x" @@ 3 :> "y"), <<>>>>"#
         );
+    }
+
+    /// ConnectedComponents answers for a graph of scalars of one kind as TLC's override does,
+    /// and refuses, never raising TLC's error, a graph with a record, function, tuple or set as
+    /// a node or endpoint, or with scalars of two kinds
+    #[test]
+    fn connected_components_answers_only_one_scalar_kind() {
+        let graph = |node: Vec<CV>, edge: Vec<CV>| {
+            CV::rec(vec![
+                ("node".into(), CV::set(node)),
+                ("edge".into(), CV::set(edge)),
+            ])
+        };
+        let ints = |xs: &[i64]| xs.iter().map(|&i| CV::Int(i)).collect::<Vec<_>>();
+        let set = |xs: &[i64]| CV::set(ints(xs));
+        // a pair joins, a self-loop and sets of no or three elements add nothing, nor does an
+        // endpoint outside the nodes
+        let g = graph(
+            ints(&[1, 2, 3, 4]),
+            vec![
+                set(&[1, 2]),
+                set(&[3]),
+                set(&[]),
+                set(&[2, 3, 4]),
+                set(&[4, 5]),
+            ],
+        );
+        assert_eq!(
+            connected_components(&g).unwrap(),
+            CV::set(vec![set(&[1, 2]), set(&[3]), set(&[4])])
+        );
+        // edges that are no sets add nothing
+        let g = graph(ints(&[1, 2]), ints(&[1]));
+        assert_eq!(
+            connected_components(&g).unwrap(),
+            CV::set(vec![set(&[1]), set(&[2])])
+        );
+        // strings and model values join as integers do
+        let g = graph(
+            vec![CV::Model("m1".into()), CV::Model("m2".into())],
+            vec![CV::set(vec![
+                CV::Model("m1".into()),
+                CV::Model("m2".into()),
+            ])],
+        );
+        assert_eq!(
+            connected_components(&g).unwrap(),
+            CV::set(vec![CV::set(vec![
+                CV::Model("m1".into()),
+                CV::Model("m2".into())
+            ])])
+        );
+        let refused = |g: CV| {
+            let err = connected_components(&g).unwrap_err();
+            assert!(!err.starts_with(EVAL_ERROR), "{err}");
+        };
+        let rec = |a: CV| CV::rec(vec![("a".into(), a)]);
+        // a record node beside a tuple endpoint of another size
+        refused(graph(
+            vec![rec(CV::Int(1))],
+            vec![CV::set(vec![CV::Tup(ints(&[1, 2]))])],
+        ));
+        // a function node beside a function endpoint
+        refused(graph(
+            vec![CV::fun(vec![
+                (CV::Int(2), CV::Int(2)),
+                (CV::Int(4), CV::Int(4)),
+            ])],
+            vec![CV::set(vec![CV::fun(vec![
+                (CV::Int(1), CV::Int(1)),
+                (CV::Model("m1".into()), CV::Int(1)),
+            ])])],
+        ));
+        // a set node, equal to its endpoint, TLC cannot normalize
+        let mixed = CV::set(vec![CV::Int(1), s("x")]);
+        refused(graph(vec![mixed.clone()], vec![CV::set(vec![mixed])]));
+        // scalars of two kinds, among the nodes, the endpoints, or the edges themselves
+        refused(graph(vec![CV::Int(1), s("x")], vec![]));
+        refused(graph(
+            ints(&[1, 2]),
+            vec![CV::set(vec![CV::Model("m1".into())])],
+        ));
+        refused(graph(vec![], vec![set(&[1]), CV::set(vec![s("x")])]));
+        refused(graph(ints(&[1, 2]), vec![set(&[1, 2]), CV::Int(3)]));
+        // a compound node with no edges at all
+        refused(graph(vec![rec(CV::Int(1))], vec![]));
+        // model values of one type join; of two types, or typed beside untyped, are refused
+        let m = |x: &str| CV::Model(x.into());
+        assert_eq!(
+            connected_components(&graph(
+                vec![m("A_a"), m("A_b")],
+                vec![CV::set(vec![m("A_a"), m("A_b")])]
+            ))
+            .unwrap(),
+            CV::set(vec![CV::set(vec![m("A_a"), m("A_b")])])
+        );
+        refused(graph(vec![m("A_a"), m("B_a")], vec![]));
+        refused(graph(vec![m("A_a")], vec![CV::set(vec![m("B_a")])]));
+        refused(graph(vec![m("A_a")], vec![m("B_a")]));
+        refused(graph(vec![m("m1"), m("A_a")], vec![]));
+        // a graph function with a key that is no string, which TLC's `toRcd` stops on
+        refused(CV::fun(vec![
+            (s("node"), set(&[1, 2])),
+            (s("edge"), CV::set(vec![])),
+            (m("m1"), CV::set(vec![])),
+        ]));
     }
 
     #[test]

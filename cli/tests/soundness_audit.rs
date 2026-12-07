@@ -163,3 +163,9 @@ mod intern_order;
 
 #[path = "soundness_audit/emitted_stop.rs"]
 mod emitted_stop;
+
+#[path = "soundness_audit/enabled_overflow.rs"]
+mod enabled_overflow;
+
+#[path = "soundness_audit/connected_components.rs"]
+mod connected_components;
