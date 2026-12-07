@@ -7877,9 +7877,58 @@ fn generate(args: &Args) -> Result<(Model, Report)> {
     Ok(out)
 }
 
-/// The size past which rustc takes many minutes or more; the usual cause is a set operation
-/// over a runtime set that the prototype unrolls instead of lowering to a loop
-const MAX_BYTES: usize = 16 << 20;
+/// The size past which generation tries again with an action's `\E` over many members as a
+/// loop and with wide sets held as interned handles, which compile much faster than code
+/// unrolled per member; the usual cause is a set operation over a runtime set
+const SOFT_MAX_BYTES: usize = 16 << 20;
+
+/// The size past which the model is refused: code still this large once looped and interned
+/// takes rustc many minutes or more
+const HARD_MAX_BYTES: usize = 64 << 20;
+
+/// Where generated code of some size stands against [`SOFT_MAX_BYTES`] and [`HARD_MAX_BYTES`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodeSize {
+    /// At most [`SOFT_MAX_BYTES`]: kept as generated
+    Small,
+    /// Past [`SOFT_MAX_BYTES`] and at most [`HARD_MAX_BYTES`]: generated again with loops and
+    /// interned variables where those apply, and kept when neither does
+    Large,
+    /// Past [`HARD_MAX_BYTES`]: refused
+    TooLarge,
+}
+
+impl CodeSize {
+    fn of(bytes: usize) -> Self {
+        if bytes <= SOFT_MAX_BYTES {
+            Self::Small
+        } else if bytes <= HARD_MAX_BYTES {
+            Self::Large
+        } else {
+            Self::TooLarge
+        }
+    }
+}
+
+/// `bytes` in whole MB, rounded up so code just past a limit never reads as the limit itself
+fn megabytes(bytes: usize) -> usize {
+    bytes.div_ceil(1 << 20)
+}
+
+/// The refusal of a model whose generated code is `bytes`, past [`HARD_MAX_BYTES`]
+fn too_large(bytes: usize, live: bool) -> String {
+    // the liveness atoms restage the actions, so a model may fit without them
+    let hint = if live {
+        " (--skip-liveness checks safety only)"
+    } else {
+        ""
+    };
+    format!(
+        "generated code is {} MB, over the {} MB limit: runtime set operations unroll per element{hint}",
+        megabytes(bytes),
+        HARD_MAX_BYTES >> 20
+    )
+}
 
 /// Generates the model and its code with leaves of many records and untyped model values,
 /// such as a variable that starts at `NULL` and later holds records, typed as variant
@@ -7907,7 +7956,7 @@ fn generate_nullable(args: &Args) -> Result<(Model, Report, String)> {
 /// Generates the model and its code, holding a variable as interned handles (`Ty::Dyn`)
 /// where no packed type holds its values: a set over a universe too wide for a bitset, a set
 /// Next stores values with no small listing into, or sets whose unrolled code passes
-/// `MAX_BYTES`. Each such variable is found by one failed or flagged generation and typed
+/// [`SOFT_MAX_BYTES`]. Each such variable is found by one failed or flagged generation and typed
 /// again, so a model with none generates exactly as before
 fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
     /// The most variables typed as interned handles one after another
@@ -7943,7 +7992,7 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
                     out.1.notes.push(loops_note(why));
                 }
                 let src = emit::file(&out.0, &out.1);
-                if src.len() <= MAX_BYTES {
+                if CodeSize::of(src.len()) == CodeSize::Small {
                     return Ok((out.0, out.1, src));
                 }
                 // unrolling an action's `\E` over a set's members folds each one, which is
@@ -7951,7 +8000,7 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
                 // large; a packed loop is tried before any variable is interned
                 if !args.member_loops && out.0.unrolled_members {
                     args.member_loops = true;
-                    loops_why = Some(format!("is over the {} MB limit", MAX_BYTES >> 20));
+                    loops_why = Some(format!("is over {} MB", SOFT_MAX_BYTES >> 20));
                     continue;
                 }
                 // the code unrolls a set operation per element of a wide set: held as a
@@ -7965,10 +8014,10 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
                     .max_by_key(|(_, l)| l.set_bits());
                 if let Some((v, l)) = widest {
                     let why = format!(
-                        "its sets range over {} values, and the generated code unrolled per value is {} MB, over the {} MB limit",
+                        "its sets range over {} values, and the generated code unrolled per value is {} MB, over {} MB",
                         l.set_bits(),
-                        src.len() >> 20,
-                        MAX_BYTES >> 20
+                        megabytes(src.len()),
+                        SOFT_MAX_BYTES >> 20
                     );
                     args.dyn_vars.insert(v.clone(), why);
                     continue;
@@ -7979,10 +8028,10 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
                 }
                 for v in sparse {
                     let why = format!(
-                        "its sets range over more than {} values, and the generated code unrolled per slot of the sparse set that packs them is {} MB, over the {} MB limit",
+                        "its sets range over more than {} values, and the generated code unrolled per slot of the sparse set that packs them is {} MB, over {} MB",
                         ty::MAX_SET_BITS,
-                        src.len() >> 20,
-                        MAX_BYTES >> 20
+                        megabytes(src.len()),
+                        SOFT_MAX_BYTES >> 20
                     );
                     args.dyn_vars.insert(v, why);
                 }
@@ -8781,18 +8830,8 @@ fn run(args: &Args) -> Result<()> {
     // TLC prints and writes these before its search, once, so only the final round of
     // `generate` does
     perform_effects(args, &report.io)?;
-    if src.len() > MAX_BYTES {
-        // the liveness atoms restage the actions, so a model may fit without them
-        let hint = if model.live.on() {
-            " (--skip-liveness checks safety only)"
-        } else {
-            ""
-        };
-        bail!(
-            "generated code is {} MB, over the {} MB limit: runtime set operations unroll per element{hint}",
-            src.len() >> 20,
-            MAX_BYTES >> 20
-        );
+    if CodeSize::of(src.len()) == CodeSize::TooLarge {
+        bail!("{}", too_large(src.len(), model.live.on()));
     }
     std::fs::write(&args.out, &src)?;
     let spec_src = locate::Source::read(&args.spec);
@@ -10514,8 +10553,8 @@ fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> Option<CV> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, InitStop, Report, compile, distinct_outputs, emit, generate, refuse_shared_meta,
-        refuse_shared_outputs,
+        Args, CodeSize, HARD_MAX_BYTES, InitStop, Report, SOFT_MAX_BYTES, compile,
+        distinct_outputs, emit, generate, refuse_shared_meta, refuse_shared_outputs, too_large,
     };
     use crate::ty::{Edge, Past, Reach, Ty};
     use clap::Parser;
@@ -10523,6 +10562,32 @@ mod tests {
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use warpspec_lir::Dialect;
+
+    /// Code past 16 MB is generated again with loops and interned variables, and refused only
+    /// past 64 MB, with its size rounded up so it never reads as the limit itself
+    #[test]
+    fn generated_code_retries_past_16_mb_and_stops_past_64_mb() {
+        assert_eq!((SOFT_MAX_BYTES, HARD_MAX_BYTES), (16 << 20, 64 << 20));
+        for (bytes, want) in [
+            (0, CodeSize::Small),
+            (16 << 20, CodeSize::Small),
+            ((16 << 20) + 1, CodeSize::Large),
+            (40 << 20, CodeSize::Large),
+            (64 << 20, CodeSize::Large),
+            ((64 << 20) + 1, CodeSize::TooLarge),
+            (317 << 20, CodeSize::TooLarge),
+        ] {
+            assert_eq!(CodeSize::of(bytes), want, "{bytes} bytes");
+        }
+        assert_eq!(
+            too_large((64 << 20) + 1, false),
+            "generated code is 65 MB, over the 64 MB limit: runtime set operations unroll per element"
+        );
+        assert_eq!(
+            too_large(91 << 20, true),
+            "generated code is 91 MB, over the 64 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)"
+        );
+    }
 
     /// --emit-lir takes only a .lir path, where the JIT looks for the IR beside the .json
     #[test]
