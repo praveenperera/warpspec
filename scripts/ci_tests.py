@@ -42,6 +42,10 @@ XTASK_NEEDS_TLC = {"trace_validate", "fuzz_diff"}
 SHARD_FLAGS = {"--nocapture", "--show-output", "-q", "--quiet", "--report-time", "--shuffle"}
 SHARD_OPTIONS = {"--test-threads", "--color", "--format", "--shuffle-seed", "-Z"}
 
+# libtest threads per suite unless the caller names its own: check's tests each spawn rustc,
+# warpspec and tla-gpu-gen, and 4 at once ran a 16 GB hosted runner out of memory (exit 143)
+SHARD_THREADS = {"check": 2}
+
 SUMMARY = re.compile(
     r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; "
     r"(\d+) filtered out"
@@ -144,6 +148,9 @@ def check_shard_args(extra):
 def run_shard(suite, shard, extra):
     k, n = parse_shard(suite, shard)
     check_shard_args(extra)
+    threads = SHARD_THREADS.get(suite)
+    if threads is not None and not any(a.split("=", 1)[0] == "--test-threads" for a in extra):
+        extra = [*extra, f"--test-threads={threads}"]
     names = listed(suite)
     mine = shards(names, n)[k - 1]
     print(f"{suite} shard {k}/{n}: {len(mine)} of {len(names)} tests", file=sys.stderr, flush=True)

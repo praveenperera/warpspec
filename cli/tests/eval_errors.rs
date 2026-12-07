@@ -130,32 +130,76 @@ fn an_assert_is_one_wherever_tlc_evaluates_it() {
     }
 }
 
-/// The runner reports an error a CONSTRAINT or ACTION_CONSTRAINT raises as Next's, with the
-/// trace up to the state before, where TLC traces the successor it evaluated, and it cannot tell
-/// that error from Next's own: a compiled check of a model whose constraint may raise stops on
-/// either, and the default backend's tier 0 gives TLC's exit 14 and trace: on a cold check
-/// directly, for an error a constraint raised, and as the fallback for Next's own
+/// An error a CONSTRAINT or ACTION_CONSTRAINT raises is TLC's exit 14 with TLC's trace, whose
+/// last state is the successor the constraint pruned, on every CPU backend; a cold check's tier 0
+/// answers it directly and leaves Next's own error beside such a constraint to the compiled
+/// pipeline, which tells the two apart
 #[test]
 fn an_error_a_constraint_may_raise_is_tier_0s() {
+    /// What raised a case's error
+    #[derive(Clone, Copy, PartialEq)]
+    enum Raiser {
+        Constraint,
+        Next,
+    }
+    /// A spec, its cfg, TLC's message, TLC's trace of x and what raised the error
+    type Case<'a> = (&'a str, Option<&'a str>, &'a str, &'a [i64], Raiser);
     let tlc = |f: &str| format!("cli/tests/specs/tlc/{f}");
-    // (spec, cfg, TLC's trace of x)
-    let cases: [(&str, Option<&str>, &[i64]); 4] = [
+    const STATE: &str = "Error: The first argument of Assert evaluated to FALSE evaluating the \
+                         CONSTRAINT on a successor with action Next.";
+    const STEP: &str = "Error: The first argument of Assert evaluated to FALSE evaluating the \
+                        ACTION_CONSTRAINT on a successor with action Next.";
+    const NEXT: &str = "Error: The first argument of Assert evaluated to FALSE computing a successor with action Next.";
+    let cases: [Case; 4] = [
         // an Assert in a CONSTRAINT that runs TLC's operators as the CPU explores
-        ("RuntimeAssert.tla", None, &[0, 1]),
+        (
+            "RuntimeAssert.tla",
+            None,
+            STATE,
+            &[0, 1],
+            Raiser::Constraint,
+        ),
         (
             "ConstraintAssert.tla",
             Some("ConstraintAssertState.cfg"),
+            STATE,
             &[0, 1, 2],
+            Raiser::Constraint,
         ),
         (
             "ConstraintAssert.tla",
             Some("ConstraintAssertStep.cfg"),
+            STEP,
             &[0, 1, 2],
+            Raiser::Constraint,
         ),
         // Next's own Assert, beside a CONSTRAINT that could divide by zero but never does
-        ("NextAssertBesideConstraint.tla", None, &[0, 1]),
+        (
+            "NextAssertBesideConstraint.tla",
+            None,
+            NEXT,
+            &[0, 1],
+            Raiser::Next,
+        ),
     ];
-    for (spec, cfg, trace) in cases {
+    let expect = |args: &[&str], out: &Output, v: &Value, message: &str, trace: &[i64], pruned| {
+        assert_eq!(out.status.code(), Some(14), "{args:?}: {v}");
+        assert_eq!(v["exit_code"], 14, "{args:?}: {v}");
+        assert_eq!(v["error"]["kind"], "assert", "{args:?}: {v}");
+        assert_eq!(v["error"]["action"], "Next", "{args:?}: {v}");
+        assert_eq!(v["error"]["message"], message, "{args:?}: {v}");
+        assert_eq!(xs(v), trace, "{args:?}: {v}");
+        let last = v["trace"].as_array().and_then(|t| t.last());
+        let pruned = if pruned {
+            Value::Bool(true)
+        } else {
+            Value::Null
+        };
+        assert_eq!(last.map(|s| &s["pruned"]), Some(&pruned), "{args:?}: {v}");
+    };
+    for (spec, cfg, message, trace, raiser) in cases {
+        // the trace ends on the successor a constraint pruned, marked as such
+        let pruned = raiser == Raiser::Constraint;
         let spec = tlc(spec);
         let cfg = cfg.map(tlc);
         let mut args = vec!["check", &spec];
@@ -165,28 +209,18 @@ fn an_error_a_constraint_may_raise_is_tier_0s() {
             let args = [&args[..], &["--cpu-backend", backend]].concat();
             let out = run(&args);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(1), "{args:?}: {v}");
-            assert_eq!(v["error"]["kind"], "generation", "{args:?}: {v}");
-            let message = v["error"]["message"].as_str().expect("a message");
-            assert!(
-                message.contains("CONSTRAINT or ACTION_CONSTRAINT may"),
-                "{message}"
-            );
-            assert!(v["trace"].is_null(), "{args:?}: {v}");
+            expect(&args, &out, &v, message, trace, pruned);
+            assert_eq!(v["cpu_backend"], backend, "{args:?}: {v}");
         }
-        let out = harness::tier0(&[&args[..], &["--no-cache"]].concat())
-            .output()
-            .expect("run warpspec");
+        let args = [&args[..], &["--no-cache"]].concat();
+        let out = harness::tier0(&args).output().expect("run warpspec");
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(14), "{args:?}: {v}");
-        assert_eq!(v["error"]["kind"], "assert", "{args:?}: {v}");
-        let how = if spec.contains("NextAssert") {
-            "fallback"
-        } else {
-            "checked"
+        expect(&args, &out, &v, message, trace, pruned);
+        let how = match raiser {
+            Raiser::Constraint => "checked",
+            Raiser::Next => "declined",
         };
         assert_eq!(v["tier0"]["outcome"], how, "{args:?}: {v}");
-        assert_eq!(xs(&v), trace, "{args:?}: {v}");
     }
 }
 
