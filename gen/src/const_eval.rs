@@ -725,8 +725,9 @@ impl Builtins {
         self.config.jvm.cdot_disabled()
     }
 
-    /// `v` as `Print` and `PrintT` write it, which deep-normalize a copy of it first, so
-    /// every record lists its fields in TLC's order of their names
+    /// `v` as `Print`, `PrintT`, `CSVWrite` and `CSVWriteRecord` write it, which
+    /// deep-normalize it first (`Print` a copy of it), so every record lists its fields in
+    /// TLC's order of their names
     pub fn normalized_string(&self, v: &CV) -> String {
         // a value held normalized has no record whose order is unknown
         self.printer(|p| to_tlc_string_in(v, Some(p), HeldFields::NORMALIZED))
@@ -1919,9 +1920,10 @@ impl Builtins {
             ("Json!ndJsonSerialize", [CV::Str(p), v]) => self.nd_json_serialize(p, v, held(1)),
             ("Json!JsonDeserialize", [CV::Str(p)]) => self.json_deserialize(p),
             ("Json!ndJsonDeserialize", [CV::Str(p)]) => self.nd_json_deserialize(p),
-            ("CSV!CSVWrite", [CV::Str(t), v, CV::Str(p)]) => self.csv_write(t, v, p, held(1)),
+            // the CSV writers deep-normalize their argument, so how it is held does not matter
+            ("CSV!CSVWrite", [CV::Str(t), v, CV::Str(p)]) => self.csv_write(t, v, p),
             ("CSV!CSVWriteRecord", [r, CV::Str(d), CV::Bool(h), CV::Str(p)]) => {
-                self.csv_write_record(r, d, *h, p, held(0))
+                self.csv_write_record(r, d, *h, p)
             }
             ("CSV!CSVRead", [cols, CV::Str(d), CV::Str(p)]) => self.csv_read(cols, d, p),
             ("CSV!CSVRecords", [CV::Str(p)]) => self.csv_records(p),
@@ -1959,7 +1961,7 @@ impl Builtins {
                 Err(eval_error(format!("TLCModelValue of a non-string {v}")))
             }
             ("TLCExt!TLCGetOrDefault", [k, d]) => self.tlc_get_or_default(k, d),
-            ("SVG!SVGElemToString", [e]) => self.svg_elem(e).map(CV::Str),
+            ("SVG!SVGElemToString", [e]) => self.svg_elem(e, held(0)).map(CV::Str),
             ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => ring_node([cx, cy, r, n, m]),
             ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k),
             ("Statistics!ChiSquare", [e, a, CV::Str(alpha)]) => {
@@ -2417,17 +2419,16 @@ impl Builtins {
         Ok(v)
     }
 
-    fn csv_write(&self, template: &str, v: &CV, path: &str, held: &HeldFields) -> R<CV> {
+    /// CSVWrite: `template` formatted with the values of `v`, each as TLC prints it, appended
+    /// as a line. TLC deep-normalizes `v` first (`CSV.write`), so every record in it, also
+    /// one built right there, lists its fields in TLC's order of names
+    fn csv_write(&self, template: &str, v: &CV, path: &str) -> R<CV> {
         let CV::Tup(xs) = v else {
             return Err(eval_error(format!(
                 "CSVWrite of {v}, which is not a sequence"
             )));
         };
-        let params: Vec<String> = xs
-            .iter()
-            .enumerate()
-            .map(|(i, x)| self.held_string(x, held.elem(i)))
-            .collect::<R<_>>()?;
+        let params: Vec<String> = xs.iter().map(|x| self.normalized_string(x)).collect();
         let mut line = java_format(template, &params)?;
         line.push_str(if cfg!(windows) { "\r\n" } else { "\n" });
         self.write_file(path, line.as_bytes(), true, false, "CSVWrite")?;
@@ -2435,20 +2436,12 @@ impl Builtins {
     }
 
     /// CSVWriteRecord: the record's field names (when `headers` holds) and then its values,
-    /// each as TLC prints it, joined by `delim`, appended as lines
-    fn csv_write_record(
-        &self,
-        r: &CV,
-        delim: &str,
-        headers: bool,
-        path: &str,
-        held: &HeldFields,
-    ) -> R<CV> {
+    /// each as TLC prints it, joined by `delim`, appended as lines. TLC deep-normalizes the
+    /// record first (`CSV.writeRecord`), so its fields and every record in its values are in
+    /// TLC's order of names, which `record_fields` keeps
+    fn csv_write_record(&self, r: &CV, delim: &str, headers: bool, path: &str) -> R<CV> {
         let fields = record_fields(r)
             .ok_or_else(|| eval_error(format!("CSVWriteRecord of {r}, which is not a record")))?;
-        // TLC writes the fields as it holds the record (`HeldFields`), which is in its order of
-        // their names once it normalized it
-        let fields = self.printed(|p| record_in_order(r, &fields, Some(p), held))?;
         let nl = if cfg!(windows) { "\r\n" } else { "\n" };
         let mut text = String::new();
         if headers {
@@ -2458,8 +2451,8 @@ impl Builtins {
         }
         let vals: Vec<String> = fields
             .iter()
-            .map(|(n, v)| self.held_string(v, held.field(n)))
-            .collect::<R<_>>()?;
+            .map(|(_, v)| self.normalized_string(v))
+            .collect();
         text.push_str(&vals.join(delim));
         text.push_str(nl);
         self.write_file(path, text.as_bytes(), true, false, "CSVWriteRecord")?;
@@ -2995,7 +2988,9 @@ impl Builtins {
 impl Builtins {
     /// SVG's SVGElemToString: the element's tag with its attributes in TLC's order of their
     /// names, its inner text with `<<` and `>>` escaped, then its children
-    fn svg_elem(&self, e: &CV) -> R<String> {
+    /// SVGElemToString of element `e`, held as `held`: TLC lists the attributes, and the
+    /// children of a record of them, as it holds that record (`held_order`)
+    fn svg_elem(&self, e: &CV, held: &HeldFields) -> R<String> {
         let bad = |m: String| eval_error(format!("SVGElemToString: {m}"));
         let CV::Rec(_) = e else {
             return Err(bad(format!("an SVG element must be a record, not {e}")));
@@ -3006,12 +3001,12 @@ impl Builtins {
             Err(_) => Err(bad(format!("{e} has no field {f}"))),
         };
         let name = string("name")?;
-        let attrs = e
+        let attrs_v = e
             .field("attrs")
             .map_err(|_| bad(format!("{e} has no field attrs")))?;
-        let attrs = record_fields(&attrs)
-            .ok_or_else(|| bad(format!("the attributes {attrs} are not a record")))?;
-        let attrs = self.in_tlc_order(&attrs, "SVGElemToString")?;
+        let attrs = record_fields(&attrs_v)
+            .ok_or_else(|| bad(format!("the attributes {attrs_v} are not a record")))?;
+        let attrs = self.held_order(&attrs_v, &attrs, held.field("attrs"), "SVGElemToString")?;
         let mut out = format!("<{name}");
         for (n, v) in attrs {
             let CV::Str(v) = v else {
@@ -3028,27 +3023,51 @@ impl Builtins {
         let children = e
             .field("children")
             .map_err(|_| bad(format!("{e} has no field children")))?;
-        let children: Vec<CV> = match &children {
-            CV::Tup(xs) => xs.clone(),
+        let kids = held.field("children");
+        let children: Vec<(CV, &HeldFields)> = match &children {
+            CV::Tup(xs) => xs
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (x.clone(), kids.elem(i)))
+                .collect(),
             CV::Rec(fs) => self
-                .in_tlc_order(fs, "SVGElemToString")?
+                .held_order(&children, fs, kids, "SVGElemToString")?
                 .into_iter()
-                .map(|(_, v)| v)
+                .map(|(n, v)| (v, kids.field(&n)))
                 .collect(),
             CV::Fun(kv) => self
                 .order
                 .sort_graph(kv.clone())
                 .ok_or("SVGElemToString of children on keys TLC orders by when it first saw them")?
                 .into_iter()
-                .map(|(_, v)| v)
+                .map(|(_, v)| (v, kids.member()))
                 .collect(),
             v => return Err(bad(format!("the children {v} are not a tuple or function"))),
         };
-        for c in &children {
-            out.push_str(&self.svg_elem(c)?);
+        for (c, h) in &children {
+            out.push_str(&self.svg_elem(c, h)?);
         }
         let _ = write!(out, "</{name}>");
         Ok(out)
+    }
+
+    /// Record `v`'s fields `fs`, held as `held`, in the order `SVGElemToString` lists them:
+    /// as built for a record built right there, which the Java reads without normalizing,
+    /// else in TLC's order of names, which it needs to know. The Java's `toRcd` normalizes a
+    /// function such as `f @@ g` as it makes it a record, so a value held otherwise keeps
+    /// TLC's order rather than stop as one held either way
+    fn held_order(
+        &self,
+        v: &CV,
+        fs: &[(String, CV)],
+        held: &HeldFields,
+        op: &str,
+    ) -> R<Vec<(String, CV)>> {
+        let fs = self.in_tlc_order(fs, op)?;
+        match held {
+            HeldFields::Record(_) => self.printed(|p| record_in_order(v, &fs, Some(p), held)),
+            _ => Ok(fs),
+        }
     }
 
     /// A record's fields in TLC's order, which an operator that lists them in that order
@@ -3707,7 +3726,8 @@ pub fn to_tlc_string_in(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> Str
 }
 
 /// How TLC holds the records in a value it prints or writes without normalizing it
-/// (`ToString`, the Json writers, `CSVWrite`): TLC builds a record with its fields in the
+/// (`ToString`, `IOEnvExec`'s variables and the Json writers, but not the CSV writers, which
+/// deep-normalize their argument): TLC builds a record with its fields in the
 /// order its constructor writes them and keeps that order until it normalizes the record,
 /// as comparing, fingerprinting or deep-normalizing it does (`RecordValue.normalize`),
 /// which sorts them by when TLC interned each name. A `CV` keeps only the normalized order,

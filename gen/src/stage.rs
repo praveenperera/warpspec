@@ -14677,9 +14677,9 @@ impl<'a> Gen<'a> {
         })
     }
 
-    /// How TLC holds the records in the value of `e`, evaluated already, which `ToString`,
-    /// the Json writers and `CSVWrite` print without normalizing them (`HeldFields`): a record or
-    /// tuple constructor builds its value right there, also as the body of an operator
+    /// How TLC holds the records in the value of `e`, evaluated already, which `ToString` and
+    /// the Json writers print without normalizing them (`HeldFields`): a record or tuple
+    /// constructor builds its value right there, also as the body of an operator
     /// applied to arguments; a constant definition TLC computed at startup holds its value
     /// normalized; a literal holds no record. Any other form, such as a LET name or an
     /// operator's parameter, whose value TLC may have normalized meanwhile, is not known

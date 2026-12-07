@@ -7,10 +7,12 @@
 //! its fields in the order the spec wrote them. Each case holds TLC 2026.11.28's answer
 //! (`-workers 1`) on both CPU backends under exact, `--compact` and `--spill` storage
 
+use std::path::Path;
+
 use serde_json::Value;
 
-use crate::harness::counts;
-use crate::support::check_all_modes;
+use crate::harness::{counts, json, warpspec};
+use crate::support::{BACKENDS, arg, check_all_modes, write_spec};
 
 /// The cfg lists `zb, ya, xc`, an order neither their text nor the spec's `{xc, zb, ya}`
 /// follows
@@ -365,5 +367,164 @@ PhaseZero == phase = 0
         let stopped = &v["runner"]["stopped_bfs"];
         let at_stop = ["generated", "distinct", "depth"].map(|k| stopped[k].as_u64());
         assert_eq!(at_stop, [Some(2), Some(2), Some(2)], "{at}: {v}");
+    });
+}
+
+/// The files a CSV case writes, beside its spec
+const CSV_FILES: [&str; 3] = ["a.csv", "b.csv", "c.csv"];
+
+/// Runs spec `name` in `dir`, its I/O directory, on both CPU backends under exact,
+/// `--compact` and `--spill` storage, each run from no CSV file, and asserts `assert_case`
+/// on its exit code, JSON report and the files it wrote (`""` for one it did not)
+fn check_all_modes_writing(
+    dir: &Path,
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    mut assert_case: impl FnMut(&str, Option<i32>, &Value, [String; 3]),
+) {
+    let (spec, conf) = write_spec(dir, name, tla, cfg);
+    let spill = dir.join(format!("spill-{name}"));
+    let spill_s = arg(&spill).to_string();
+    let modes: [(&str, &[&str]); 3] = [
+        ("exact", &[]),
+        ("compact", &["--compact", "16"]),
+        (
+            "spill",
+            &["--compact", "16", "--spill", &spill_s, "--spill-ram", "0"],
+        ),
+    ];
+    for backend in BACKENDS {
+        for (label, extra) in modes {
+            let _ = std::fs::remove_dir_all(&spill);
+            // the writers append, so each run starts from no file
+            for f in CSV_FILES {
+                let _ = std::fs::remove_file(dir.join(f));
+            }
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ];
+            args.extend_from_slice(extra);
+            let out = warpspec(&args)
+                .current_dir(dir)
+                .output()
+                .expect("run warpspec");
+            let files = CSV_FILES.map(|f| std::fs::read_to_string(dir.join(f)).unwrap_or_default());
+            let at = format!("{name} {backend} {label}");
+            assert_case(&at, out.status.code(), &json(&out), files);
+        }
+    }
+}
+
+/// Unlike `ToString` and the Json writers, `CSVWrite` and `CSVWriteRecord` deep-normalize
+/// their argument before they write it (`CSV.java`), so even a record built right there, and
+/// every record nested in it, lists its fields in TLC's order of names: `zeta` first, as
+/// `Seed` interned it first. TLC 2026.11.28 (`-workers 1`)
+#[test]
+fn csv_writers_list_fields_in_tlcs_order() {
+    let nl = if cfg!(windows) { "\r\n" } else { "\n" };
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    // the row written without headers is read back: TLC wrote `2,1`, so `first` is "2"
+    // and Inv holds (2 states generated, 1 distinct, depth 1)
+    let verdict = "---- MODULE CsvVerdict ----
+EXTENDS TLC, CSV
+Seed == [zeta |-> 0, alpha |-> 0]
+ASSUME CSVWriteRecord([alpha |-> 1, zeta |-> 2], \",\", FALSE, \"a.csv\")
+VARIABLE x
+Init == x = CSVRead(<<\"first\", \"second\">>, \",\", \"a.csv\")[1].first
+Next == UNCHANGED x
+Inv == x = \"2\"
+====
+";
+    check_all_modes_writing(
+        dir.path(),
+        "CsvVerdict",
+        verdict,
+        cfg,
+        |at, code, v, [a, b, c]| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+            assert_eq!(
+                [a, b, c],
+                [format!("2,1{nl}"), String::new(), String::new()]
+            );
+        },
+    );
+    // a fresh record, one nested in it, in a tuple and in a record, with and without headers
+    let nested = "---- MODULE CsvNested ----
+EXTENDS TLC, CSV
+Seed == [zeta |-> 0, alpha |-> 0]
+ASSUME CSVWrite(\"%s|%s|%s\", <<[alpha |-> 1, zeta |-> [alpha |-> 3, zeta |-> 4]], <<[alpha |-> 5, zeta |-> 6]>>, [n |-> [alpha |-> 7, zeta |-> 8]]>>, \"a.csv\")
+ASSUME CSVWriteRecord([alpha |-> <<[alpha |-> 1, zeta |-> 2]>>, zeta |-> [alpha |-> 3, zeta |-> 4]], \";\", TRUE, \"b.csv\")
+ASSUME CSVWriteRecord([alpha |-> 1, zeta |-> 2], \",\", TRUE, \"c.csv\")
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == TRUE
+====
+";
+    check_all_modes_writing(
+        dir.path(),
+        "CsvNested",
+        nested,
+        cfg,
+        |at, code, v, files| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+            assert_eq!(
+                files,
+                [
+                    format!(
+                        "[zeta |-> [zeta |-> 4, alpha |-> 3], alpha |-> 1]|<<[zeta |-> 6, alpha |-> 5]>>|[n |-> [zeta |-> 8, alpha |-> 7]]{nl}"
+                    ),
+                    format!(
+                        "zeta;alpha{nl}[zeta |-> 4, alpha |-> 3];<<[zeta |-> 2, alpha |-> 1]>>{nl}"
+                    ),
+                    format!("zeta,alpha{nl}2,1{nl}"),
+                ],
+                "{at}"
+            );
+        },
+    );
+}
+
+/// `SVGElemToString` lists an element's attributes, and the children of a record of them,
+/// as TLC holds the record: as written for a record built right there, in TLC's order for a
+/// constant definition. TLC 2026.11.28
+#[test]
+fn svg_attributes_print_as_tlc_holds_them() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let tla = "---- MODULE FreshSvg ----
+EXTENDS TLC, SVG
+Seed == [zeta |-> 0, alpha |-> 0]
+A == [alpha |-> \"1\", zeta |-> \"2\"]
+ASSUME PrintT(SVGElemToString([name |-> \"g\", attrs |-> [alpha |-> \"1\", zeta |-> \"2\"], children |-> <<>>, innerText |-> \"\"]))
+ASSUME PrintT(SVGElemToString([name |-> \"g\", attrs |-> A, children |-> <<>>, innerText |-> \"\"]))
+ASSUME PrintT(SVGElemToString([name |-> \"g\", attrs |-> <<>>, innerText |-> \"\", children |-> [alpha |-> [name |-> \"g\", attrs |-> [alpha |-> \"1\", zeta |-> \"2\"], children |-> <<>>, innerText |-> \"\"], zeta |-> [name |-> \"h\", attrs |-> <<>>, children |-> <<>>, innerText |-> \"\"]]]))
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == TRUE
+====
+";
+    check_all_modes(dir.path(), "FreshSvg", tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(0), "{at}: {v}");
+        assert_eq!(
+            prints(v),
+            [
+                "\"<g alpha='1' zeta='2'></g>\"",
+                "\"<g zeta='2' alpha='1'></g>\"",
+                "\"<g><g alpha='1' zeta='2'></g><h></h></g>\"",
+            ],
+            "{at}: {v}"
+        );
     });
 }
