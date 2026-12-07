@@ -11,8 +11,7 @@
 
 use std::rc::Rc;
 
-use crate::action::{Act, Label, Sink, Succ, enumerate_named};
-use crate::early::Known;
+use crate::action::{Label, witnesses};
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Deferral, Effects, Env, Frame, Machine, Memo, St};
 use crate::ir::Expr;
@@ -225,8 +224,11 @@ fn same<'p>(m: &Machine<'p>, sub: &'p Expr, env: &Env<'p>, s: St<'_>, t: St<'_>)
     value::eq(&a, &b, m.budget())
 }
 
-/// `ENABLED <<act>>_sub` on `s`: whether some successor `act` generates from `s` changes
-/// `sub`, searched in TLC's order up to the first that does
+/// `ENABLED <<act>>_sub` on `s`, as TLC's `enabled` computes it: each way `act` completes,
+/// in TLC's order, whatever it left unassigned, until one changes `sub`. TLC reads `sub` on
+/// that partial successor and stops with an error where it reads a variable the action left
+/// unassigned (`TLC_STATE_NOT_COMPLETELY_SPECIFIED_LIVE`), which tier 0 refuses rather than
+/// word as TLC does
 fn enabled<'p>(
     m: &Machine<'p>,
     act: &'p Expr,
@@ -235,23 +237,26 @@ fn enabled<'p>(
     s: &[Value],
 ) -> R<bool> {
     let mut found = false;
-    let mut next = vec![None; m.prog.vars.len()];
-    let mut emit = |t: Succ<'_>, _: &Act, _: &Known| -> R<bool> {
-        if !same(m, sub, env, St::Full(s), t.st())? {
-            found = true;
+    witnesses(m, act, env, s, &mut |t| {
+        let partial = matches!(t, St::Partial(next) if next.iter().any(Option::is_none));
+        match same(m, sub, env, St::Full(s), t) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                found = true;
+                Ok(false)
+            }
+            Err(
+                Fault::Eval(why)
+                | Fault::Sourced(why)
+                | Fault::Module(why)
+                | Fault::Overflow(why)
+                | Fault::Assert(why),
+            ) if partial => Err(Fault::unsupported(format!(
+                "ENABLED <<A>>_v of a successor A leaves partly unassigned, where reading v fails ({why}), which TLC reports in words tier 0 does not give"
+            ))),
+            Err(f) => Err(f),
         }
-        Ok(!found)
-    };
-    enumerate_named(
-        m,
-        act,
-        env,
-        s,
-        &mut next,
-        "ENABLED",
-        &mut Sink::new(&mut emit),
-    )
-    .map_err(|f| f.fault)?;
+    })?;
     Ok(found)
 }
 

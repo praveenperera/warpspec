@@ -1539,18 +1539,10 @@ impl<'p> Machine<'p> {
     /// Whether action `a` has a successor from state `s`
     pub(crate) fn enabled(&self, a: &'p Expr, env: &Env<'p>, s: &[Value]) -> R<bool> {
         let mut found = false;
-        let mut next = vec![None; self.prog.vars.len()];
-        crate::action::witnesses(
-            self,
-            a,
-            env,
-            s,
-            &mut next,
-            &mut crate::action::Sink::new(&mut |_, _, _| {
-                found = true;
-                Ok(false)
-            }),
-        )?;
+        crate::action::witnesses(self, a, env, s, &mut |_| {
+            found = true;
+            Ok(false)
+        })?;
         Ok(found)
     }
 }

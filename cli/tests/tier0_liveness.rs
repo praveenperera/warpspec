@@ -94,6 +94,8 @@ const CASES: &[Case] = &[
         (3, 4, 3),
         Some(("ReachesFive", (0, 1))),
     ),
+    // ENABLED <<Step>>_x takes Step's successor with y unassigned, as TLC does
+    case("Partial", "PartialFair", 0, (3, 3, 3), None),
 ];
 
 fn paths(module: &str, cfg: &str) -> (String, String) {
@@ -300,4 +302,26 @@ fn liveness_under_symmetry_is_declined() {
     assert_eq!(outcome(&v), "declined", "{v}");
     assert_eq!(v["cpu_backend"], "jit", "{v}");
     assert_eq!(counts(&v), (3, 4, 3), "{v}");
+}
+
+/// TLC stops with an error (exit 255, 2 states generated) where a fairness subscript reads a
+/// variable the action leaves unassigned: forced, the interpreter refuses rather than word
+/// it; cold, it leaves the check to the compiled pipeline, which stops as TLC does
+#[test]
+fn a_fairness_subscript_the_action_leaves_unassigned_is_declined() {
+    let out = check(
+        "Partial",
+        "PartialSubscript",
+        &["--json", "--cpu-backend", "interp"],
+    );
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let msg = v["error"]["message"].as_str().expect("a message");
+    assert!(msg.contains("leaves partly unassigned"), "{msg}");
+
+    let out = check("Partial", "PartialSubscript", &["--json"]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(255), "{v}");
+    assert_eq!(outcome(&v), "declined", "{v}");
+    assert_eq!(v["error"]["kind"], "liveness_evaluation", "{v}");
 }

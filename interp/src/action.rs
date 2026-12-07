@@ -126,9 +126,6 @@ impl<'a> Succ<'a> {
         next.iter().all(Option::is_some).then_some(Succ(next))
     }
 
-    /// The empty successor of an ENABLED witness, which no one reads
-    const WITNESS: Succ<'static> = Succ(&[]);
-
     /// Variable `i`'s value
     pub fn get(self, i: usize) -> &'a Value {
         self.0[i]
@@ -163,15 +160,23 @@ impl<'a> Succ<'a> {
     }
 }
 
-/// Receives each successor: the next state, the action's name, and what the enumeration
-/// asked of its CONSTRAINT; returns false to stop the enumeration
-pub(crate) struct Sink<'s> {
-    emit: &'s mut dyn FnMut(Succ<'_>, &Act, &Known) -> R<bool>,
+/// Receives what an enumeration finds; returns false to stop it
+pub(crate) enum Sink<'s> {
+    /// Each successor, every variable assigned: the next state, the action's name, and what
+    /// the enumeration asked of its CONSTRAINT
+    Succ(&'s mut dyn FnMut(Succ<'_>, &Act, &Known) -> R<bool>),
+    /// Each ENABLED witness: the successor as far as the action assigned it, which TLC's
+    /// `enabled` takes whatever it left unassigned
+    Witness(&'s mut dyn FnMut(St<'_>) -> R<bool>),
 }
 
 impl<'s> Sink<'s> {
     pub fn new(emit: &'s mut dyn FnMut(Succ<'_>, &Act, &Known) -> R<bool>) -> Self {
-        Sink { emit }
+        Sink::Succ(emit)
+    }
+
+    fn witness(&self) -> bool {
+        matches!(self, Sink::Witness(_))
     }
 }
 
@@ -221,9 +226,6 @@ struct Enum<'m, 'p, 's, 'k> {
     /// The action being evaluated where an error was raised, innermost first
     failed_in: Option<Rc<str>>,
     failed_split: Option<u64>,
-    /// Testing ENABLED: an action that completes is a witness, whatever it left unassigned,
-    /// as TLC's `enabled` takes it
-    witness: bool,
     /// The successor Next completed with a variable unassigned, which stopped it
     partial: Option<Partial>,
     /// Enumerating Next's successors: what this branch has asked of their CONSTRAINT
@@ -270,7 +272,6 @@ pub(crate) fn enumerate_named<'p>(
         init: false,
         failed_in: None,
         failed_split: None,
-        witness: false,
         partial: None,
         early: m
             .prog
@@ -306,7 +307,6 @@ pub(crate) fn enumerate_init<'p>(
         init: true,
         failed_in: None,
         failed_split: None,
-        witness: false,
         partial: None,
         early: None,
     };
@@ -321,25 +321,24 @@ pub(crate) fn enumerate_init<'p>(
     }
 }
 
-/// The witnesses of ENABLED `a` in state `s`: each way the action completes, assigned or not,
-/// given to `sink` as an empty state
+/// The witnesses of ENABLED `a` in state `s`, in TLC's order: each way the action completes,
+/// given to `found` as far as it assigned the successor, until `found` returns false
 pub(crate) fn witnesses<'p>(
     m: &Machine<'p>,
     a: &'p Expr,
     env: &Env<'p>,
     s: &[Value],
-    next: &mut Vec<Option<Value>>,
-    sink: &mut Sink<'_>,
+    found: &mut dyn FnMut(St<'_>) -> R<bool>,
 ) -> R<()> {
+    let mut next = vec![None; m.prog.vars.len()];
     let mut e = Enum {
         m,
         s,
-        next,
-        sink,
+        next: &mut next,
+        sink: &mut Sink::Witness(found),
         init: false,
         failed_in: None,
         failed_split: None,
-        witness: true,
         partial: None,
         early: None,
     };
@@ -361,7 +360,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             cur: St::Full(self.s),
             next: St::Partial(self.next),
             primed: false,
-            enabled: self.witness,
+            enabled: self.sink.witness(),
         }
     }
 
@@ -534,9 +533,10 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     }
 
     fn emit(&mut self, act: &Act) -> R<bool> {
-        if self.witness {
-            return (self.sink.emit)(Succ::WITNESS, act, &Known::NONE);
-        }
+        let emit = match &mut self.sink {
+            Sink::Witness(found) => return found(St::Partial(self.next)),
+            Sink::Succ(emit) => emit,
+        };
         let Some(t) = Succ::complete(self.next) else {
             let missing: Vec<&str> = self
                 .next
@@ -562,7 +562,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             )));
         };
         let known = self.early.as_ref().unwrap_or(&Known::NONE);
-        (self.sink.emit)(t, act, known)
+        emit(t, act, known)
     }
 
     /// Assigns `x'` to `v` for the rest of the conjuncts
@@ -615,8 +615,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         // (Tool.java getInitStates and getNextStates0, allAssigned). ENABLED keeps walking
         // too, so a disjunct whose witness a later conjunct rejects gives way to the next
         // (Tool.java enabled has no allAssigned)
-        let tests =
-            self.init || (!self.witness && self.m.prog.after_assigned == AfterAssigned::Test);
+        let tests = self.init
+            || (!self.sink.witness() && self.m.prog.after_assigned == AfterAssigned::Test);
         if tests && !self.next.is_empty() && self.next.iter().all(Option::is_some) {
             return self.guard(e, env, k, act);
         }
