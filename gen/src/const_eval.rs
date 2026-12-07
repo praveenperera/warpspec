@@ -2986,10 +2986,9 @@ impl Builtins {
 }
 
 impl Builtins {
-    /// SVG's SVGElemToString: the element's tag with its attributes in TLC's order of their
-    /// names, its inner text with `<<` and `>>` escaped, then its children
-    /// SVGElemToString of element `e`, held as `held`: TLC lists the attributes, and the
-    /// children of a record of them, as it holds that record (`held_order`)
+    /// SVG's SVGElemToString of element `e`, held as `held`: the element's tag with its
+    /// attributes, its inner text with `<<` and `>>` escaped, then its children, the
+    /// attributes and a record of children in the order TLC holds them (`held_order`)
     fn svg_elem(&self, e: &CV, held: &HeldFields) -> R<String> {
         let bad = |m: String| eval_error(format!("SVGElemToString: {m}"));
         let CV::Rec(_) = e else {
@@ -3006,7 +3005,7 @@ impl Builtins {
             .map_err(|_| bad(format!("{e} has no field attrs")))?;
         let attrs = record_fields(&attrs_v)
             .ok_or_else(|| bad(format!("the attributes {attrs_v} are not a record")))?;
-        let attrs = self.held_order(&attrs_v, &attrs, held.field("attrs"), "SVGElemToString")?;
+        let attrs = self.held_order(&attrs_v, &attrs, held.field("attrs"), SvgRead::Attrs)?;
         let mut out = format!("<{name}");
         for (n, v) in attrs {
             let CV::Str(v) = v else {
@@ -3031,7 +3030,7 @@ impl Builtins {
                 .map(|(i, x)| (x.clone(), kids.elem(i)))
                 .collect(),
             CV::Rec(fs) => self
-                .held_order(&children, fs, kids, "SVGElemToString")?
+                .held_order(&children, fs, kids, SvgRead::Children)?
                 .into_iter()
                 .map(|(n, v)| (v, kids.field(&n)))
                 .collect(),
@@ -3051,22 +3050,29 @@ impl Builtins {
         Ok(out)
     }
 
-    /// Record `v`'s fields `fs`, held as `held`, in the order `SVGElemToString` lists them:
-    /// as built for a record built right there, which the Java reads without normalizing,
-    /// else in TLC's order of names, which it needs to know. The Java's `toRcd` normalizes a
-    /// function such as `f @@ g` as it makes it a record, so a value held otherwise keeps
-    /// TLC's order rather than stop as one held either way
+    /// Record `v`'s fields `fs`, held as `held`, in the order `SVGElemToString` lists them,
+    /// read as `read`: in TLC's order of names, which it needs to know, for a value held
+    /// normalized and for a function whose attributes the Java's `toRcd` normalizes; else
+    /// as TLC prints the record (`Printer::fields`), which is as built for a record built
+    /// right there, and stops as not known for any other record the spec builds out of
+    /// TLC's order, which TLC may hold as built or normalized
     fn held_order(
         &self,
         v: &CV,
         fs: &[(String, CV)],
         held: &HeldFields,
-        op: &str,
+        read: SvgRead,
     ) -> R<Vec<(String, CV)>> {
-        let fs = self.in_tlc_order(fs, op)?;
-        match held {
-            HeldFields::Record(_) => self.printed(|p| record_in_order(v, &fs, Some(p), held)),
-            _ => Ok(fs),
+        let fs = self.in_tlc_order(fs, "SVGElemToString")?;
+        match (held, read) {
+            (HeldFields::Normalized, _) | (HeldFields::Function, SvgRead::Attrs) => Ok(fs),
+            (
+                HeldFields::Record(_) | HeldFields::Tuple(_) | HeldFields::Unknown,
+                SvgRead::Attrs | SvgRead::Children,
+            )
+            | (HeldFields::Function, SvgRead::Children) => self
+                .printed(|p| record_in_order(v, &fs, Some(p), held))
+                .map_err(|e| format!("SVGElemToString of {e}")),
         }
     }
 
@@ -3075,6 +3081,16 @@ impl Builtins {
     fn in_tlc_order(&self, fs: &[(String, CV)], op: &str) -> R<Vec<(String, CV)>> {
         in_tlc_order(fs, &self.order, op)
     }
+}
+
+/// How `SVGElemToString` reads a record-like part of an element, which decides whether a
+/// function's order is normalized
+#[derive(Clone, Copy, Debug)]
+enum SvgRead {
+    /// The attributes, which `toRcd` makes a record of, normalizing a function first
+    Attrs,
+    /// The children, a function among which `toFcnRcd` passes on as TLC holds it
+    Children,
 }
 
 /// SVG's NodeOfRingNetwork(cx, cy, r, n, m): node `n` of `m` spaced evenly on the circle
@@ -3741,6 +3757,10 @@ pub enum HeldFields {
     Record(Vec<(String, HeldFields)>),
     /// A tuple built right there, each element held as given
     Tuple(Vec<HeldFields>),
+    /// A function TLC holds as one (`FcnRcdValue` or `FcnLambdaValue`), as a function
+    /// constructor, `:>`, `@@` or an EXCEPT of one builds it: its `toRcd` normalizes it,
+    /// but it is not known whether TLC holds the function itself normalized
+    Function,
     /// Not known, so a record some constructor builds with its fields out of TLC's order
     /// may be held either way
     Unknown,
@@ -3758,7 +3778,9 @@ impl HeldFields {
                 .iter()
                 .find(|(n, _)| n == name)
                 .map_or(HeldFields::UNKNOWN, |(_, h)| h),
-            _ => HeldFields::UNKNOWN,
+            HeldFields::Tuple(_) | HeldFields::Function | HeldFields::Unknown => {
+                HeldFields::UNKNOWN
+            }
         }
     }
 
@@ -3767,7 +3789,9 @@ impl HeldFields {
         match self {
             HeldFields::Normalized => HeldFields::NORMALIZED,
             HeldFields::Tuple(xs) => xs.get(i).unwrap_or(HeldFields::UNKNOWN),
-            _ => HeldFields::UNKNOWN,
+            HeldFields::Record(_) | HeldFields::Function | HeldFields::Unknown => {
+                HeldFields::UNKNOWN
+            }
         }
     }
 
@@ -3776,7 +3800,10 @@ impl HeldFields {
     fn member(&self) -> &HeldFields {
         match self {
             HeldFields::Normalized => HeldFields::NORMALIZED,
-            _ => HeldFields::UNKNOWN,
+            HeldFields::Record(_)
+            | HeldFields::Tuple(_)
+            | HeldFields::Function
+            | HeldFields::Unknown => HeldFields::UNKNOWN,
         }
     }
 }
@@ -3811,7 +3838,12 @@ impl Printer<'_> {
                     .filter_map(|(n, _)| fs.iter().find(|(f, _)| f == n).cloned())
                     .collect();
             }
-            _ => {}
+            // a function `toFcnRcd` passes on as held, as `ToString` and the Json writers
+            // read it, is held in an order not known, as any other value
+            HeldFields::Record(_)
+            | HeldFields::Tuple(_)
+            | HeldFields::Function
+            | HeldFields::Unknown => {}
         }
         if let Some((_, java)) = self.java.iter().find(|(x, _)| x == v) {
             return java

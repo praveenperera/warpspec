@@ -14681,18 +14681,26 @@ impl<'a> Gen<'a> {
     /// the Json writers print without normalizing them (`HeldFields`): a record or tuple
     /// constructor builds its value right there, also as the body of an operator
     /// applied to arguments; a constant definition TLC computed at startup holds its value
-    /// normalized; a literal holds no record. Any other form, such as a LET name or an
+    /// normalized; a literal holds no record; a function constructor builds a function
+    /// (`HeldFields::Function`). Any other form, such as a LET name or an
     /// operator's parameter, whose value TLC may have normalized meanwhile, is not known
     pub(crate) fn how_held(&self, env: &Env<'a>, e: &'a Ast) -> HeldFields {
         self.held_in(env, e, &[], 0)
     }
 
-    fn held_in(&self, env: &Env<'a>, e: &'a Ast, params: &[String], depth: usize) -> HeldFields {
+    fn held_in(
+        &self,
+        env: &Env<'a>,
+        e: &'a Ast,
+        params: &[HeldParam<'a>],
+        depth: usize,
+    ) -> HeldFields {
         // a definition that names itself is not a constructor TLC evaluates
         if depth > 64 {
             return HeldFields::Unknown;
         }
-        let bound = |n: &str| lookup_frame(env, n).is_some() || params.iter().any(|p| p == n);
+        let param = |n: &str| params.iter().find(|p| p.name == n);
+        let bound = |n: &str| lookup_frame(env, n).is_some() || param(n).is_some();
         match e {
             Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) => HeldFields::Normalized,
             Ast::Record(fs) => HeldFields::Record(
@@ -14706,13 +14714,28 @@ impl<'a> Gen<'a> {
                     .collect(),
             ),
             Ast::Ident(n) if !bound(n) => self.held_name(n),
-            // the operator's body, its parameters read from values TLC holds lazily
+            Ast::Ident(n) if param(n).is_some_and(|p| p.function) => HeldFields::Function,
+            // the operator's body, its parameters read from values TLC holds lazily, which
+            // may be normalized meanwhile but stay functions if built as one
             Ast::Apply(n, args) if !bound(n) => match self.defs.get(n.as_str()) {
                 Some(d) if !d.params.is_empty() && d.params.len() == args.len() => {
-                    self.held_in(&None, &d.body, &d.params, depth + 1)
+                    let inner: Vec<HeldParam<'a>> = d
+                        .params
+                        .iter()
+                        .zip(args)
+                        .map(|(name, a)| HeldParam {
+                            name,
+                            function: matches!(
+                                self.held_in(env, a, params, depth + 1),
+                                HeldFields::Function
+                            ),
+                        })
+                        .collect();
+                    self.held_in(&None, &d.body, &inner, depth + 1)
                 }
                 _ => HeldFields::Unknown,
             },
+            _ if self.built_as_function(env, e, depth) => HeldFields::Function,
             _ => HeldFields::Unknown,
         }
     }
@@ -23847,4 +23870,11 @@ pub fn instance_scopes(
         }
     }
     out
+}
+
+/// An operator's parameter as `Gen::held_in` reads the operator's body: whether TLC passes it
+/// a function (`HeldFields::Function`), which it stays as TLC normalizes it
+struct HeldParam<'a> {
+    name: &'a str,
+    function: bool,
 }

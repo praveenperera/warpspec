@@ -528,3 +528,147 @@ Inv == TRUE
         );
     });
 }
+
+/// A record TLC holds lazily, as a LET name, an operator's parameter or an IF's value, may
+/// reach `SVGElemToString` as built or normalized, so where the spec builds a record with
+/// its fields out of TLC's order the generator stops rather than guess. TLC 2026.11.28 lists
+/// each as built here (`<g alpha='1' zeta='2'></g>`, `<g><a></a><z></z></g>`): a normalized
+/// guess passed `SvgFalsePass`, which TLC finds violated, and broke the others, which hold
+const SVG_HEAD: &str = "EXTENDS TLC, CSV, SVG, Naturals
+Seed == [zeta |-> 0, alpha |-> 0]
+Attrs == [alpha |-> \"1\", zeta |-> \"2\"]
+Draw(a) == SVGElemToString([name |-> \"g\", attrs |-> a, children |-> <<>>, innerText |-> \"\"])
+";
+
+/// An SVG element named `name` with attributes `attrs` and children `kids`
+fn svg_elem(name: &str, attrs: &str, kids: &str) -> String {
+    format!("[name |-> \"{name}\", attrs |-> {attrs}, children |-> {kids}, innerText |-> \"\"]")
+}
+
+#[test]
+fn svg_records_held_either_way_stop_the_check() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let attrs = "[alpha |-> \"1\", zeta |-> \"2\"]";
+    let fresh = "\"<g alpha='1' zeta='2'></g>\"";
+    let normalized = "\"<g zeta='2' alpha='1'></g>\"";
+    let kids = format!(
+        "[alpha |-> {}, zeta |-> {}]",
+        svg_elem("a", "<<>>", "<<>>"),
+        svg_elem("z", "<<>>", "<<>>")
+    );
+    let state = |init: &str, inv: &str| {
+        format!("VARIABLE x\nInit == x = {init}\nNext == UNCHANGED x\nInv == x = {inv}\n")
+    };
+    let cases = [
+        (
+            "SvgFalsePass",
+            state(
+                &format!(
+                    "LET a == {attrs} IN SVGElemToString({})",
+                    svg_elem("g", "a", "<<>>")
+                ),
+                normalized,
+            ),
+        ),
+        (
+            "SvgLetAttr",
+            state(
+                &format!(
+                    "LET a == {attrs} IN SVGElemToString({})",
+                    svg_elem("g", "a", "<<>>")
+                ),
+                fresh,
+            ),
+        ),
+        (
+            "SvgParamAttr",
+            format!(
+                "Render(a) == SVGElemToString({})\n{}",
+                svg_elem("g", "a", "<<>>"),
+                state(&format!("Render({attrs})"), fresh)
+            ),
+        ),
+        (
+            "SvgIfAttr",
+            state(
+                &format!(
+                    "SVGElemToString({})",
+                    svg_elem("g", &format!("IF TRUE THEN {attrs} ELSE <<>>"), "<<>>")
+                ),
+                fresh,
+            ),
+        ),
+        (
+            "SvgLetChildren",
+            state(
+                &format!(
+                    "LET cs == {kids} IN SVGElemToString({})",
+                    svg_elem("g", "<<>>", "cs")
+                ),
+                "\"<g><a></a><z></z></g>\"",
+            ),
+        ),
+        (
+            "CsvSvgLetNested",
+            format!(
+                "ASSUME LET a == {attrs} IN CSVWrite(\"%s\", <<SVGElemToString({})>>, \"nested.csv\")\n{}",
+                svg_elem("g", "a", "<<>>"),
+                state(
+                    "CSVRead(<<\"value\">>, \"#\", \"nested.csv\")[1].value",
+                    "\"\\\"<g alpha='1' zeta='2'></g>\\\"\"",
+                )
+            ),
+        ),
+    ];
+    for (name, body) in &cases {
+        let tla = format!("---- MODULE {name} ----\n{SVG_HEAD}{body}====\n");
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            assert_eq!(code, Some(1), "{name} {at}: {v}");
+            assert_eq!(v["result"], "stopped", "{name} {at}: {v}");
+            assert_eq!(v["error"]["kind"], "generation", "{name} {at}: {v}");
+            let msg = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                msg.contains("SVGElemToString")
+                    && msg.contains("[\"alpha\", \"zeta\"]")
+                    && msg.contains("cannot tell which TLC prints"),
+                "{name} {at}: {v}"
+            );
+        });
+    }
+    // the Java's `toRcd` normalizes a function before it lists its attributes, also one an
+    // operator's parameter passes on, and TLC normalizes a constant definition at startup:
+    // each holds, 2 states generated, 1 distinct
+    let combined = "(\"alpha\" :> \"1\") @@ (\"zeta\" :> \"2\")";
+    for (name, init) in [
+        (
+            "SvgConstAttr",
+            format!("SVGElemToString({})", svg_elem("g", "Attrs", "<<>>")),
+        ),
+        (
+            "SvgFunctionAttr",
+            format!("SVGElemToString({})", svg_elem("g", combined, "<<>>")),
+        ),
+        (
+            "SvgLetFnAttr",
+            format!(
+                "LET f == {combined} IN SVGElemToString({})",
+                svg_elem("g", "f", "<<>>")
+            ),
+        ),
+        ("SvgParamFnAttr", format!("Draw({combined})")),
+        (
+            "SvgElemFnAttr",
+            format!("SVGElemToString(SVGElem(\"g\", {combined}, <<>>, \"\"))"),
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\n{SVG_HEAD}{}====\n",
+            state(&init, normalized)
+        );
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            assert_eq!(code, Some(0), "{name} {at}: {v}");
+            assert_eq!(counts(v), (1, 2, 1), "{name} {at}: {v}");
+        });
+    }
+}
