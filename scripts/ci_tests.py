@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # warpspec suites too slow for one job, and how many shards each runs in (soundness_audit
 # reached 38 to 46 minutes per shard on a hosted runner when it ran in 3)
-SHARDED = {"check": 3, "soundness_audit": 6}
+SHARDED = {"check": 4, "soundness_audit": 6}
 
 # xtask's suites that run TLC, which needs java and tla2tools.jar (fuzztla-nightly.yml runs
 # fuzz_diff.rs)
@@ -43,8 +43,9 @@ SHARD_FLAGS = {"--nocapture", "--show-output", "-q", "--quiet", "--report-time",
 SHARD_OPTIONS = {"--test-threads", "--color", "--format", "--shuffle-seed", "-Z"}
 
 # libtest threads per suite unless the caller names its own: check's tests each spawn rustc,
-# warpspec and tla-gpu-gen, and 4 at once ran a 16 GB hosted runner out of memory (exit 143)
-SHARD_THREADS = {"check": 2}
+# warpspec and tla-gpu-gen, and even 2 at once (a wide frontier spilling beside another test)
+# ran a 16 GB hosted runner out of memory (exit 143), so check runs one test at a time
+SHARD_THREADS = {"check": 1}
 
 SUMMARY = re.compile(
     r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; "
