@@ -10,7 +10,9 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use harness::{cache_dir, counts, generator, json, repo, run, stdout, target, tier0, warpspec};
+use harness::{
+    AUTO_COLD, cache_dir, counts, generator, json, repo, run, stdout, target, tier0, warpspec,
+};
 
 #[test]
 fn ewd998_n3_matches_tlc_in_human_and_json_output() {
@@ -9453,6 +9455,101 @@ fn coverage_rows(v: &Value) -> Vec<(String, u64, u64)> {
             )
         })
         .collect()
+}
+
+/// `--dump-dot` labels each edge with the action's whole call as TLC 2026.11.28's
+/// `-workers 1 -dump dot,actionlabels` does (`results/tlc/dump/dotlabels.dot`): its arguments
+/// with no space between them, and a bare name for an action with none, on every CPU backend.
+/// Under `colorize` an operator's calls share one color, numbered in the order TLC meets them
+#[test]
+fn dump_dot_labels_each_call_as_tlc_does_on_every_cpu_backend() {
+    let spec = "cli/tests/specs/DotLabels.tla";
+    let tlc = parse_dot(
+        &std::fs::read_to_string(repo().join("results/tlc/dump/dotlabels.dot"))
+            .expect("TLC's dump"),
+    );
+    let mut labels: Vec<&str> = tlc.edges.iter().map(|e| e.2.as_str()).collect();
+    labels.sort_unstable();
+    labels.dedup();
+    assert_eq!(
+        labels,
+        [
+            "Done",
+            "RMPrepare(r1)",
+            "RMPrepare(r2)",
+            "Send(r1,r2)",
+            "Send(r2,r1)"
+        ]
+    );
+    assert_eq!(tlc.edges.len(), 17);
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    for backend in [AUTO_COLD, "jit", "rustc"] {
+        let dot = dir.path().join(format!("{backend}.dot"));
+        let dot_arg = dot.to_str().expect("utf-8 path");
+        let out = run(&[
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--dump-dot",
+            dot_arg,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["dump_dot"]["nodes"], 9, "{backend}: {v}");
+        assert_eq!(v["dump_dot"]["edges"], 17, "{backend}: {v}");
+        let ours = parse_dot(&std::fs::read_to_string(&dot).expect("the dump"));
+        assert_eq!(ours, tlc, "{backend}");
+
+        // the colors come from each call's operator, as TLC numbers them from 2
+        let colored = dir.path().join(format!("{backend}-colorize.dot"));
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["tlc", "-workers", "1", "-dump", "dot,actionlabels,colorize"])
+            .arg(&colored)
+            .arg(spec)
+            .env("WARPSPEC_CPU_BACKEND", harness::cpu_backend(backend))
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .env("WARPSPEC_NO_GPU", "1")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec tlc");
+        assert_eq!(out.status.code(), Some(0), "{backend}: {}", stdout(&out));
+        let text = std::fs::read_to_string(&colored).expect("the colored dump");
+        let mut colors: Vec<(&str, &str)> = text
+            .lines()
+            .filter(|l| l.contains(" -> "))
+            .map(|l| {
+                let attrs = l.split_once(" [label=\"").expect("an edge").1;
+                let (label, rest) = attrs.split_once("\",color=\"").expect("a color");
+                let (color, _) = rest.split_once('"').expect("a closed color");
+                (label, color)
+            })
+            .collect();
+        colors.sort_unstable();
+        colors.dedup();
+        assert_eq!(
+            colors,
+            [
+                ("Done", "4"),
+                ("RMPrepare(r1)", "2"),
+                ("RMPrepare(r2)", "2"),
+                ("Send(r1,r2)", "3"),
+                ("Send(r2,r1)", "3"),
+            ],
+            "{backend}"
+        );
+        for legend in [
+            "Done [label=\"Done\",fillcolor=4]",
+            "RMPrepare [label=\"RMPrepare\",fillcolor=2]",
+            "Send [label=\"Send\",fillcolor=3]",
+        ] {
+            assert!(text.lines().any(|l| l == legend), "{backend}: {legend}");
+        }
+    }
 }
 
 #[test]
