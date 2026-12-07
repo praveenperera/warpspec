@@ -481,8 +481,8 @@ fn every_kind_of_report_matches_the_schema() {
     let overflow = check(
         &v,
         &["cli/tests/specs/WidenCount.tla", "--cpu", "--no-auto-widen"],
-        75,
-        "error",
+        1,
+        "stopped",
     );
     assert_eq!(overflow["error"]["kind"], "encoding_overflow");
     assert_eq!(overflow["error"]["cause"]["kind"], "int");
@@ -493,11 +493,11 @@ fn every_kind_of_report_matches_the_schema() {
             "--cpu",
             "--no-auto-widen",
         ],
-        75,
-        "error",
+        1,
+        "stopped",
     );
     assert_eq!(cut["error"]["cause"]["kind"], "cut");
-    let refused = check(&v, &["cli/tests/specs/SeqLimit.tla", "--cpu"], 75, "error");
+    let refused = check(&v, &["cli/tests/specs/SeqLimit.tla", "--cpu"], 1, "stopped");
     assert_eq!(refused["error"]["cause"]["kind"], "limit");
     assert!(refused["auto_widen"]["refused"].is_string());
 

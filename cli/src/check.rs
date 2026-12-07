@@ -494,6 +494,11 @@ pub fn run(mut opts: CheckOptions) -> Report {
             log.refused = Some(format!("the wider layout does not generate: {first}"));
         } else if compiled {
             log.cause = widen::Cause::of(&verdict, &draft.overflow_sites, draft.level_overflow);
+            // TLC's own error, which no layout settles
+            if let Some(v) = widen::fingerprint_error(&verdict, log.cause.as_ref()) {
+                verdict = v;
+                log.cause = None;
+            }
             if let Some(cause) = log.cause.clone() {
                 match next_room(&opts, &draft, &verdict, &log, &cause) {
                     Ok(choices) => {
@@ -544,7 +549,7 @@ pub fn run(mut opts: CheckOptions) -> Report {
             };
         }
         let unsettled = match failed {
-            Some(failed) if matches!(verdict, Verdict::Error(EvalError::EncodingOverflow(_))) => {
+            Some(failed) if matches!(verdict, Verdict::EncodingLimit(_)) => {
                 note_to(
                     &mut draft,
                     &opts,
@@ -711,10 +716,10 @@ fn unsettled_level(draft: &mut Draft, verdict: &mut Verdict) -> String {
         }
         _ => unreachable!("a same-level cause names a failed invariant"),
     };
-    *verdict = Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+    *verdict = Verdict::EncodingLimit(OverflowSite::Next {
         action: None,
         site: None,
-    }));
+    });
     draft.clear_trace();
     failed
 }
@@ -746,10 +751,7 @@ fn resolve_unknown_stop(draft: &mut Draft, verdict: &mut Verdict) {
     let action_prop = matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "action");
     if (!unknown_rebuild && verdict.stats().is_some() && !action_prop)
         || draft.mode != Mode::Exhaustive
-        || matches!(
-            verdict,
-            Verdict::Stopped(_) | Verdict::Error(EvalError::EncodingOverflow(_))
-        )
+        || matches!(verdict, Verdict::Stopped(_) | Verdict::EncodingLimit(_))
     {
         return;
     }
@@ -917,7 +919,7 @@ fn next_room(
     // an error TLC raises, a value of a kind the encoding lacks, or a successor forked past
     // what a run counts, is no layout's to hold
     let fixed = matches!(cause, widen::Cause::EvalError | widen::Cause::Fork)
-        || matches!(cause, widen::Cause::Site(s) if s.kind == widen::SiteKind::Value);
+        || matches!(cause, widen::Cause::Site(s) if matches!(s.kind, widen::SiteKind::Value | widen::SiteKind::Fingerprint));
     if !opts.auto_widen || fixed {
         return Err(None);
     }

@@ -286,3 +286,6 @@ mod standard_replacement;
 
 #[path = "soundness_audit/chi_square_boundary.rs"]
 mod chi_square_boundary;
+
+#[path = "soundness_audit/fuzztla.rs"]
+mod fuzztla;

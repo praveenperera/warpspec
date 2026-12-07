@@ -615,8 +615,8 @@ pub enum StepTlc {
     /// An error evaluating `Inv` in the second state (exit 76), which warpspec raises too
     Errs,
     /// An error evaluating `Inv` in the second state (exit 76), where warpspec cannot tell
-    /// TLC's error from a value its encoding cannot hold, and stops as an overflow instead,
-    /// except where tier 0 checks it past the overflow
+    /// TLC's error from a value its encoding cannot hold, and so stops on its own limit (exit
+    /// 1) rather than answer as TLC, except where tier 0 checks it past the overflow
     StopsUnsure,
 }
 
@@ -670,23 +670,23 @@ pub fn steps_follow_tlc(dir: &Path, cases: &[Step<'_>]) {
     for case in cases {
         let (tla, cfg) = case.spec();
         check_all_modes(dir, case.name, &tla, &cfg, |at, code, v| {
-            let kind = match case.want {
+            let (exit, result, kind) = match case.want {
                 StepTlc::Holds(want) => {
                     assert_eq!(code, Some(0), "{at}: {v}");
                     assert_eq!(v["result"], "ok", "{at}: {v}");
                     assert_eq!(counts(v), want, "{at}: {v}");
                     return;
                 }
-                StepTlc::Errs => "evaluation",
+                StepTlc::Errs => (76, "error", "evaluation"),
                 // tier 0 raises TLC's error where it answers, and leaves the rest to the
-                // compiled check, which stops as an overflow
+                // compiled check, which stops on its own limit
                 StepTlc::StopsUnsure if tier0_on(at) && v["cpu_backend"] == "interp" => {
-                    "evaluation"
+                    (76, "error", "evaluation")
                 }
-                StepTlc::StopsUnsure => "encoding_overflow",
+                StepTlc::StopsUnsure => (1, "stopped", "encoding_overflow"),
             };
-            assert_eq!(code, Some(76), "{at}: {v}");
-            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(code, Some(exit), "{at}: {v}");
+            assert_eq!(v["result"], result, "{at}: {v}");
             assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
             assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
             let trace = v["trace"].as_array().expect("a trace");

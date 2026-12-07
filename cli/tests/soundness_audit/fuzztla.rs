@@ -1,0 +1,551 @@
+//! The FuzzTLA campaign's bug classes (#150): tuples of runtime sets lengthened past `Init`'s
+//! length (#450), lambda functions TLC never forces (#457), finite sets compared with `Nat`,
+//! `Int` and `Seq(Nat)` (#458), an error beside a violation (#459) and `SubSeq` outside its
+//! sequence (#460), each once answered differently from TLC. A value outside warpspec's own
+//! encoding, which TLC does not share, stops with exit 1 rather than TLC's exit 75, in the
+//! report, `--json` and `warpspec tlc -tool`
+
+use serde_json::Value;
+
+use crate::harness::{AUTO_COLD, counts, json, run};
+use crate::support::{
+    BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, tlc, write_spec,
+};
+
+/// Module `M`'s text around `body`
+fn module(body: &str) -> String {
+    format!("---- MODULE M ----\n{body}\n====\n")
+}
+
+/// Init, Next and Inv, with `TypeOK` checked first where the module defines it
+fn cfg(body: &str) -> String {
+    let typeok = if body.contains("TypeOK ==") {
+        "INVARIANT TypeOK\n"
+    } else {
+        ""
+    };
+    format!("INIT Init\nNEXT Next\n{typeok}INVARIANT Inv\nCHECK_DEADLOCK FALSE\n")
+}
+
+/// Asserts each case gives TLC's verdict on every backend and storage mode
+fn assert_cases(cases: &[(&str, &str, Verdict)]) {
+    for (name, body, want) in cases {
+        assert_verdict(name, &module(body), &cfg(body), &[], *want);
+    }
+}
+
+/// #450: tuples of runtime sets lengthened by `\o` and `Append`, with TLC 2.19's verdicts
+#[test]
+fn runtime_set_tuples_grow_past_inits_length() {
+    assert_cases(&[
+        (
+            "tuple_of_sets_cat",
+            "EXTENDS Integers, Sequences\nVARIABLE x\nInit == x = <<{TRUE}>>\nNext == Len(x) < 3 /\\ x' = x \\o <<{FALSE}>>\nInv == TRUE",
+            Verdict::Ok(3, 3),
+        ),
+        (
+            "tuple_of_sets_append",
+            "EXTENDS Integers, Sequences\nVARIABLE x\nInit == x = <<{TRUE}>>\nNext == Len(x) < 3 /\\ x' = Append(x, {TRUE})\nInv == TRUE",
+            Verdict::Ok(3, 3),
+        ),
+        (
+            "tuple_of_sets_inv",
+            "EXTENDS Integers, Sequences\nVARIABLE x\nInit == x = <<{TRUE}>>\nNext == Len(x) < 3 /\\ x' = x \\o <<{TRUE}, {FALSE}>>\nInv == Len(x) < 3",
+            Verdict::Violated(12, "Inv"),
+        ),
+        (
+            "tuple_length",
+            "EXTENDS Integers, Sequences\nVARIABLE x\nInit == x = <<TRUE, FALSE>>\nNext == x' = <<TRUE, FALSE, FALSE>>\nInv == TRUE",
+            Verdict::Ok(2, 3),
+        ),
+        (
+            "runtime_set_tuple_append",
+            "EXTENDS Integers, Sequences\nVARIABLE x\nInit == x = <<{0}>>\nNext == Len(x) < 3 /\\ x' = Append(x, x[Len(x)] \\cup {Len(x)})\nInv == \\A i \\in 1..Len(x) : i \\in x[i] \\/ i = 1",
+            Verdict::Violated(12, "Inv"),
+        ),
+    ]);
+}
+
+/// #457: lambda functions TLC leaves unforced in tuples, records, `DOMAIN` and operator arguments, beside reads that force them, with TLC 2.19's verdicts
+#[test]
+fn lambda_functions_fail_only_where_tlc_forces_them() {
+    assert_cases(&[
+        (
+            "lazy_in_tuple",
+            "EXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = <<x + 1, [t \\in BOOLEAN |-> (1 :> 1)[2]]>>[1]\nInv == TRUE",
+            Verdict::Ok(3, 3),
+        ),
+        (
+            "lazy_in_record_bracket",
+            "EXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' \\in [a |-> {x + 1}, b |-> [t \\in BOOLEAN |-> (1 :> 1)[2]]][\"a\"]\nInv == TRUE",
+            Verdict::Ok(3, 3),
+        ),
+        (
+            "lazy_in_op_arg",
+            "EXTENDS Integers, TLC\nVARIABLE x\nOp(v, p) == x' \\in [a |-> {v}, b |-> [t \\in BOOLEAN |-> p]][\"a\"]\nInit == x = 0\nNext == x < 2 /\\ Op(x + 1, (1 :> 1)[2])\nInv == TRUE",
+            Verdict::Ok(3, 3),
+        ),
+        (
+            "lazy_domain",
+            "EXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == DOMAIN <<x, [t \\in BOOLEAN |-> (1 :> 1)[2]]>>[2] = BOOLEAN",
+            Verdict::Ok(1, 2),
+        ),
+        (
+            "lazy_apply_in_tuple",
+            "EXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = <<x, [t \\in BOOLEAN |-> IF t THEN x + 1 ELSE (1 :> 1)[2]]>>[2][TRUE]\nInv == TRUE",
+            Verdict::Ok(3, 3),
+        ),
+        (
+            "record_dot_forces",
+            "EXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = [a |-> x + 1, b |-> [t \\in BOOLEAN |-> (1 :> 1)[2]]].a\nInv == TRUE",
+            Verdict::ErrorTrace(75, "x", &["0"]),
+        ),
+        (
+            "lazy_forced_late",
+            "EXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = IF x = 2 THEN [t \\in BOOLEAN |-> (1 :> 1)[2]][TRUE] ELSE x + 1\nInv == TRUE",
+            Verdict::ErrorTrace(75, "x", &["0", "1", "2"]),
+        ),
+    ]);
+}
+
+/// Selecting a lazy function from a tuple or record literal evaluates its domains once, in
+/// TLC's order, and reuses them when applying the function or taking its `DOMAIN`
+#[test]
+fn picked_lazy_function_evaluates_domains_once() {
+    struct Case {
+        name: &'static str,
+        body: &'static str,
+        want: (u64, u64, u64),
+        prints: Option<&'static [&'static str]>,
+    }
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let cases = [
+        Case {
+            name: "TupleRegisterDomain",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ x' = <<x, [t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)]>>[2][TRUE]
+Inv == x <= 1",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "RecordRegisterDomain",
+            body: r#"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ x' = [a |-> x, b |-> [t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)]]["b"][TRUE]
+Inv == x <= 1"#,
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "MultiVarRegisterDomain",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ x' = <<x, [a \in (IF TLCSet(0, TLCGet(0) + 1) THEN {1} ELSE {}), b \in (IF TLCSet(0, TLCGet(0) + 10) THEN {2} ELSE {}) |-> TLCGet(0)]>>[2][1, 2]
+Inv == x \in {0, 11}",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "NestedPickedRegisterDomain",
+            body: r#"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ x' = <<x, [r |-> [t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)]]["r"]>>[2][TRUE]
+Inv == x <= 1"#,
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "TrailingElementBeforeBody",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ x' = <<[t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)], TLCSet(0, TLCGet(0) * 10)>>[1][TRUE]
+Inv == x \in {0, 10}",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "MultiVarPickedDomain",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ DOMAIN <<x, [a \in (IF TLCSet(0, TLCGet(0) + 1) THEN {1} ELSE {}), b \in (IF TLCSet(0, TLCGet(0) + 10) THEN {2} ELSE {}) |-> (1 :> 1)[2]]>>[2] = {1} \X {2} /\ x' = TLCGet(0)
+Inv == x \in {0, 11}",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "IfPickedRegisterDomain",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ x' = <<x, IF TLCSet(0, TLCGet(0) + 1) THEN [t \in (IF TLCSet(0, TLCGet(0) + 10) THEN BOOLEAN ELSE {}) |-> TLCGet(0)] ELSE [t \in {} |-> 0]>>[2][TRUE]
+Inv == x \in {0, 11}",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "ExceptPickedRegisterDomain",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ x' = <<x, [[t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)] EXCEPT ![FALSE] = 99]>>[2][TRUE]
+Inv == x <= 1",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "ConfirmExceptAtRewrap",
+            body: r"EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+ASSUME TLCSet(0, 0)
+Init == x = 0
+Next == x = 0 /\ x' =
+  <<[[t \in {1} |->
+       [s \in (IF TLCSet(0, TLCGet(0) + 1) THEN {1} ELSE {}) |-> TLCGet(0)]]
+      EXCEPT ![1] = IF x = 0 THEN @ ELSE @], 0>>[1][1][1]
+Inv == x <= 1",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "ExceptAtCaseRewrap",
+            body: r"EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+ASSUME TLCSet(0, 0)
+Init == x = 0
+Next == x = 0 /\ x' =
+  <<[[t \in {1} |->
+       [s \in (IF TLCSet(0, TLCGet(0) + 1) THEN {1} ELSE {}) |-> TLCGet(0)]]
+      EXCEPT ![1] = CASE x = 0 -> @ [] OTHER -> @], 0>>[1][1][1]
+Inv == x <= 1",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "ExceptAtMaterialized",
+            body: r"EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+ASSUME TLCSet(0, 0)
+Init == x = 0
+Next == x = 0 /\ x' =
+  ([[t \in {1} |->
+       [s \in (IF TLCSet(0, TLCGet(0) + 1) THEN {1} ELSE {}) |-> TLCGet(0)]]
+      EXCEPT ![1] = IF x = 0 THEN @ ELSE @][1])[1]
+Inv == x <= 1",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "TuplePrintDomain",
+            body: r#"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = <<x, [t \in Print(<<"domain", x>>, BOOLEAN) |-> x + 1]>>[2][TRUE]
+Inv == x <= 1"#,
+            want: (2, 2, 2),
+            prints: Some(&[r#"<<"domain", 0>>  {FALSE, TRUE}"#]),
+        },
+        Case {
+            name: "RecordPrintDomain",
+            body: r#"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = [a |-> x, b |-> [t \in Print(<<"domain", x>>, BOOLEAN) |-> x + 1]]["b"][TRUE]
+Inv == x <= 1"#,
+            want: (2, 2, 2),
+            prints: Some(&[r#"<<"domain", 0>>  {FALSE, TRUE}"#]),
+        },
+    ];
+    for case in cases {
+        let tla = format!("---- MODULE {} ----\n{}\n====\n", case.name, case.body);
+        let (spec, conf) = write_spec(dir.path(), case.name, &tla, cfg);
+        for backend in BACKENDS {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            let at = format!("{} {backend}", case.name);
+            assert_eq!(out.status.code(), Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(&v), case.want, "{at}: {v}");
+            if let Some(expected) = case.prints {
+                let prints: Vec<&str> = v["prints"]
+                    .as_array()
+                    .expect("prints array")
+                    .iter()
+                    .map(|s| s.as_str().expect("string print"))
+                    .collect();
+                assert_eq!(prints, expected, "{at}: {v}");
+            }
+        }
+    }
+
+    // confirm the register-domain successor value in the trace is 1 (not 2) on every backend
+    // and that `warpspec tlc -tool` passes the `Inv == x <= 1` check too
+    let trace_body = r"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ x' = <<x, [t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)]>>[2][TRUE]
+Inv == x = 0";
+    let (trace_spec, trace_cfg) = write_spec(
+        dir.path(),
+        "TupleRegisterTrace",
+        &format!("---- MODULE TupleRegisterTrace ----\n{trace_body}\n====\n"),
+        cfg,
+    );
+    for backend in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&trace_spec),
+            arg(&trace_cfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        let trace: Vec<i64> = v["trace"]
+            .as_array()
+            .expect("trace array")
+            .iter()
+            .map(|s| s["vars"]["x"].as_i64().expect("x value"))
+            .collect();
+        assert_eq!(trace, vec![0, 1], "{backend}: {v}");
+    }
+    for backend in BACKENDS {
+        let (code, text) = tlc(dir.path(), backend, &["-tool", "TupleRegisterDomain"]);
+        assert_eq!(code, Some(0), "{backend}: {text}");
+        assert!(
+            text.contains("2 states generated, 2 distinct states found"),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// #458: finite sets compared with `Nat`, `Int` and `Seq(Nat)`, which TLC fails on unless it decides first, with TLC 2.19's verdicts
+#[test]
+fn finite_sets_compared_with_infinite_ones_fail_as_tlc_does() {
+    assert_cases(&[
+        (
+            "nat_member",
+            "EXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = {0}\nNext == UNCHANGED x\nInv == x \\in {Nat, {0}}",
+            Verdict::Error(75),
+        ),
+        (
+            "nat_member_decided_first",
+            "EXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = {0}\nNext == UNCHANGED x\nInv == x \\in {{0}, Nat}",
+            Verdict::Ok(1, 2),
+        ),
+        (
+            "nat_set_eq",
+            "EXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {Nat, {}} = {{}}",
+            Verdict::Error(75),
+        ),
+        (
+            "empty_in_nat_set",
+            "EXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {} \\in {Nat, {1}}",
+            Verdict::Error(75),
+        ),
+        (
+            "runtime_set_eq_nat",
+            "EXTENDS Naturals, Sequences\nVARIABLE x\nInit == x \\in {{0}, {1}}\nNext == UNCHANGED x\nInv == x # Nat",
+            Verdict::Error(75),
+        ),
+        (
+            "runtime_set_in_seq_nat",
+            "EXTENDS Naturals, Sequences\nVARIABLE x\nInit == x \\in {{<<0>>}, {<<1>>}}\nNext == UNCHANGED x\nInv == x \\in {Seq(Nat), {<<0>>}}",
+            Verdict::Error(75),
+        ),
+        (
+            "typed_set_not_in_nat",
+            "EXTENDS Naturals\nVARIABLE x\nTypeOK == x \\in SUBSET {0, 1}\nInit == x \\in {{0}, {1}}\nNext == UNCHANGED x\nInv == x \\notin {Nat, {2}}",
+            Verdict::Error(75),
+        ),
+        (
+            "tuple_not_in_seq_nat",
+            "EXTENDS Naturals, Sequences\nVARIABLE x\nInit == x \\in {0, 1}\nNext == UNCHANGED x\nInv == <<x>> \\notin {Seq(Nat), {<<1>>}}",
+            Verdict::Error(75),
+        ),
+        (
+            "int_eq_in_next",
+            "EXTENDS Integers\nVARIABLE x\nInit == x = {0}\nNext == x = Int /\\ UNCHANGED x\nInv == TRUE",
+            Verdict::ErrorTrace(75, "x", &["{0}"]),
+        ),
+    ]);
+}
+
+/// #459: an error and a violation TLC meets in one level or one Init, settled in TLC's order, with TLC 2.19's verdicts
+#[test]
+fn an_error_beside_a_violation_follows_tlcs_order() {
+    assert_cases(&[
+        (
+            "action_error_first",
+            "EXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x = 0 /\\ (x' = <<1>>[2] \\/ x' = 1)\nInv == x # 1",
+            Verdict::ErrorTrace(75, "x", &["0"]),
+        ),
+        (
+            "action_violation_first",
+            "EXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x = 0 /\\ (x' = 1 \\/ x' = <<1>>[2])\nInv == x # 1",
+            Verdict::Violated(12, "Inv"),
+        ),
+        (
+            "case_init",
+            "EXTENDS Integers\nVARIABLE x\nInit == x \\in {TRUE, FALSE}\nNext == UNCHANGED x\nInv == CASE x -> FALSE",
+            Verdict::Error(75),
+        ),
+        (
+            "error_first_init",
+            "EXTENDS Integers\nVARIABLE x\nInit == x \\in 1..3\nNext == UNCHANGED x\nInv == IF x = 1 THEN <<1>>[2] = 1 ELSE FALSE",
+            Verdict::Error(75),
+        ),
+        (
+            "error_first_successor",
+            "EXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' \\in {1, 2}\nInv == IF x = 1 THEN <<1>>[2] = 1 ELSE x # 2",
+            Verdict::ErrorTrace(76, "x", &["0", "1"]),
+        ),
+    ]);
+}
+
+/// #460: `SubSeq` outside its sequence, the Sequences module's error, with TLC 2.19's verdicts
+#[test]
+fn subseq_outside_its_sequence_is_the_sequences_modules_error() {
+    assert_cases(&[
+        (
+            "subseq_init",
+            "EXTENDS Integers, Sequences\nVARIABLE x\nInit == x \\in {<<>>, <<1>>}\nNext == UNCHANGED x\nInv == Len(SubSeq(x, 1, 2)) <= 1",
+            Verdict::Error(75),
+        ),
+        (
+            "subseq_low",
+            "EXTENDS Integers, Sequences\nVARIABLE x\nInit == x = <<1>>\nNext == UNCHANGED x\nInv == SubSeq(x, 0, 1) = <<>>",
+            Verdict::Error(75),
+        ),
+        (
+            "subseq_next",
+            "EXTENDS Integers, Sequences\nVARIABLE x\nInit == x = <<1>>\nNext == x' = SubSeq(x, 1, 2)\nInv == TRUE",
+            Verdict::ErrorTrace(255, "x", &["<<1>>"]),
+        ),
+        (
+            "subseq_successor",
+            "EXTENDS Integers, Sequences\nVARIABLE x\nInit == x = <<1, 2>>\nNext == x' = <<1>>\nInv == Len(SubSeq(x, 1, 2)) <= 2",
+            Verdict::ErrorTrace(76, "x", &["<<1, 2>>", "<<1>>"]),
+        ),
+        (
+            "subseq_empty_range",
+            "EXTENDS Integers, Sequences\nVARIABLE x\nInit == x = <<1>>\nNext == UNCHANGED x\nInv == SubSeq(x, 3, 2) = <<>>",
+            Verdict::Ok(1, 2),
+        ),
+    ]);
+}
+
+/// An initial value outside the set an invariant types the variable with is that invariant's
+/// violation, as TLC reports it (exit 12), rather than a refusal to encode it
+#[test]
+fn an_initial_value_outside_its_invariants_set_fails_the_invariant() {
+    assert_cases(&[
+        (
+            "init_outside_typed_enum",
+            "EXTENDS Integers\nVARIABLE x\nTypeOK == x \\in {\"a\", \"b\"}\nInit == x \\in {\"a\", \"c\"}\nNext == UNCHANGED x\nInv == TRUE",
+            Verdict::Violated(12, "TypeOK"),
+        ),
+        (
+            "init_outside_typed_set",
+            "EXTENDS Integers\nVARIABLE x\nTypeOK == x \\in SUBSET {1, 2}\nInit == x = {1, 3}\nNext == UNCHANGED x\nInv == TRUE",
+            Verdict::Violated(12, "TypeOK"),
+        ),
+    ]);
+}
+
+/// `Grow`'s successor fails Inv, as TLC reports (exit 12), but no layout holds its 102nd
+/// element, so the compiled checks stop on warpspec's own limit
+const LIMIT: &str = "EXTENDS Naturals, Sequences
+VARIABLE s
+TypeOK == s \\in Seq(0..1023)
+Init == s = [i \\in 1..101 |-> 1023]
+Next == s' = Append(s, 1023)
+Bound == Len(s) <= 101
+Inv == Len(s) <= 101";
+
+const LIMIT_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\nCONSTRAINT Bound\nCHECK_DEADLOCK FALSE\n";
+
+/// An encoding limit no widening moves is a refusal (exit 1), never TLC's evaluation error
+/// (exit 75); tier 0, which has no such limit, reaches TLC's violation
+#[test]
+fn an_encoding_limit_stops_with_exit_1() {
+    assert_verdict_past(
+        "encoding limit",
+        &module(LIMIT),
+        LIMIT_CFG,
+        &[],
+        Verdict::Refused,
+        Verdict::Violated(12, "Inv"),
+    );
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (tla, cfg) = write_spec(dir.path(), "M", &module(LIMIT), LIMIT_CFG);
+    for backend in BACKENDS.into_iter().filter(|b| *b != AUTO_COLD) {
+        let base = [
+            "check",
+            arg(&tla),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+        ];
+        let out = run(&[&base[..], &["--json"]].concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{backend}: {v}");
+        assert_eq!(v["error"]["action"], "Next", "{backend}: {v}");
+        assert_eq!(v["error"]["cause"]["kind"], "seq_len", "{backend}: {v}");
+        assert_eq!(v["error"]["cause"]["at"], "Append", "{backend}: {v}");
+        assert_eq!(v["violation"], Value::Null, "{backend}: {v}");
+        let out = run(&base);
+        let text = String::from_utf8_lossy(&out.stdout).to_string()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("This is a limit of warpspec's state encoding, not an error TLC raises"),
+            "{backend}: {text}"
+        );
+        let (code, text) = tlc(dir.path(), backend, &["-tool", "M"]);
+        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("@!@!@STARTMSG 1000:1 @!@!@"),
+            "{backend}: {text}"
+        );
+        assert!(
+            !text.contains("Invariant Inv is violated"),
+            "{backend}: {text}"
+        );
+    }
+}

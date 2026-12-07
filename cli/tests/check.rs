@@ -1476,7 +1476,7 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
             backend,
             "--json",
         ]);
-        assert_eq!(out.status.code(), Some(75), "{backend}");
+        assert_eq!(out.status.code(), Some(1), "{backend}");
         let v = json(&out);
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{backend}: {v}");
         assert!(v["stats"].is_null(), "{backend}: {v}");
@@ -2724,12 +2724,13 @@ fn view_specs_match_tlc_on_every_backend() {
         .map(|(a, x, y, h)| (a.into(), x.into(), y.into(), h.into()));
         assert_eq!(steps, want, "{backend}: {v}");
 
-        // an error evaluating the view stops where TLC does: after Init, or on a successor;
-        // an invariant an initial state before the failing view violates comes first
+        // an error evaluating the view stops where TLC does: after Init, or on a successor,
+        // where the model cannot tell TLC's error from its own limit and so stops on it (exit
+        // 1); an invariant an initial state before the failing view violates comes first
         for (cfg, code, kind) in [
             ("ViewEvalErrorInit", 75, Some("view_evaluation")),
             ("ViewEvalErrorNat", 75, Some("view_evaluation")),
-            ("ViewEvalError", 75, Some("encoding_overflow")),
+            ("ViewEvalError", 1, Some("encoding_overflow")),
             ("ViewEvalErrorInitInv", 12, None),
         ] {
             let cfg_path = format!("specs/regress/{cfg}.cfg");
@@ -8178,7 +8179,7 @@ fn a_pruned_successor_cut_short_names_its_action() {
         for spec in ["PrunedTruncated", "PrunedTruncatedWide"] {
             let what = format!("{spec} {mode:?}");
             let (code, v) = check(spec, mode, false);
-            assert_eq!(code, Some(75), "{what} unwidened: {v}");
+            assert_eq!(code, Some(1), "{what} unwidened: {v}");
             assert_eq!(v["error"]["kind"], "encoding_overflow", "{what}: {v}");
             assert_eq!(v["error"]["action"], "Grow", "{what}: {v}");
             assert_eq!(v["error"]["cause"]["kind"], "cut", "{what}: {v}");
@@ -8272,7 +8273,7 @@ fn a_guard_reading_a_cut_short_value_stops_on_the_cut() {
     };
     for next in ["Direct", "Memo"] {
         let (code, v) = check(next, false);
-        assert_eq!(code, Some(75), "{next}: {v}");
+        assert_eq!(code, Some(1), "{next}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{next}: {v}");
         assert_eq!(v["error"]["action"], next, "{next}: {v}");
         assert_eq!(v["error"]["cause"]["kind"], "cut", "{next}: {v}");
@@ -8348,7 +8349,7 @@ fn an_append_cut_short_stops_before_a_fold_or_a_prune_hides_it() {
             (out.status.code(), json(&out))
         };
         let (code, v) = check(false);
-        assert_eq!(code, Some(75), "{next}: {v}");
+        assert_eq!(code, Some(1), "{next}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{next}: {v}");
         assert_eq!(v["error"]["action"], next, "{next}: {v}");
         assert_eq!(v["error"]["cause"]["kind"], cause, "{next}: {v}");
@@ -8651,8 +8652,9 @@ fn one_worker_under_a_view_stops_where_tlc_does_between_a_deadlock_and_a_view_er
     // the initial state other than Src deadlocks, and Src's successor has a view applied
     // outside its domain; TLC reports whichever it expands first, x = 0: 75 for Src = 0 and 11
     // for Src = 1. One worker under a VIEW expands in TLC's order, so it stops there too, on
-    // the JIT and on tier 0
-    for (src, code) in [("0", 75), ("1", 11)] {
+    // the JIT and on tier 0. The JIT cannot tell the view's error from its own limit, so it
+    // stops on the view (exit 1) where tier 0 raises TLC's error
+    for (src, code, tier0_code) in [("0", 1, 75), ("1", 11, 11)] {
         let cfg = format!("cli/tests/specs/ViewDeadlock{src}.cfg");
         let args = [
             "check",
@@ -8666,7 +8668,7 @@ fn one_worker_under_a_view_stops_where_tlc_does_between_a_deadlock_and_a_view_er
         let out = run(&args);
         let v = json(&out);
         assert_eq!(out.status.code(), Some(code), "Src = {src}: {v}");
-        let result = if code == 11 { "deadlock" } else { "error" };
+        let result = if code == 11 { "deadlock" } else { "stopped" };
         assert_eq!(v["result"], result, "Src = {src}: {v}");
         assert_eq!(
             v["trace"].as_array().map(Vec::len),
@@ -8677,7 +8679,7 @@ fn one_worker_under_a_view_stops_where_tlc_does_between_a_deadlock_and_a_view_er
         let out = tier0(&args).output().expect("run warpspec");
         assert_eq!(
             out.status.code(),
-            Some(code),
+            Some(tier0_code),
             "Src = {src} tier 0: {}",
             json(&out)
         );
@@ -13293,15 +13295,15 @@ fn variant_records_and_set_folds_match_tlc() {
     assert_eq!(v["error"]["invariant"], "Inv", "{v}");
     // a tuple stored through an operator's parameter, an INSTANCE's substitution or another
     // variable may be what the EXCEPT updates, where TLC stops (exit 76): the run stops as
-    // unsure rather than read the variable as the listed function Init gives it
+    // unsure (exit 1) rather than read the variable as the listed function Init gives it
     for spec in [
         "ParamStoreModelKey",
         "InstStoreModelKey",
         "VarCycleModelKey",
     ] {
         let v = check(spec);
-        assert_eq!(v["result"], "error", "{spec}: {v}");
-        assert_eq!(v["exit_code"], 76, "{spec}: {v}");
+        assert_eq!(v["result"], "stopped", "{spec}: {v}");
+        assert_eq!(v["exit_code"], 1, "{spec}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{spec}: {v}");
         assert_eq!(v["error"]["invariant"], "Inv", "{spec}: {v}");
     }

@@ -203,7 +203,7 @@ impl<'a> Gen<'a> {
                 Some(Bind::Op(_, _, body, scope) | Bind::Lazy(body, scope, _)) => {
                     Some((*body, scope.clone()))
                 }
-                Some(Bind::Val(_) | Bind::AtBranches(_)) => None,
+                Some(Bind::Val(_) | Bind::At(_)) => None,
                 None if is_effect(self.subst.get(x.as_str()).unwrap_or(x)) => return false,
                 None => self.evaluated_def(x).map(|d| (&d.body, None)),
             };

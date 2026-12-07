@@ -238,7 +238,7 @@ fn a_lazy_set_under_a_view_is_one_warpspec_cannot_pack() {
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW Vis\n",
     );
     let (code, v) = check(&tla, &cfg, "rustc", &[]);
-    assert_eq!(code, Some(75), "{v}");
+    assert_eq!(code, Some(1), "{v}");
     assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
 }
 
@@ -455,7 +455,7 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         assert_eq!(v["error"]["kind"], "generation", "{what}");
     }
     // Under a VIEW with runtime CONSTRAINT: pruned passes (exit 0), kept stops with
-    // encoding_overflow (exit 75) on rustc
+    // encoding_overflow (exit 1) on rustc
     let (vp_tla, vp_cfg) = write_spec(
         dir.path(),
         "RuntimeConstraintViewPruned",
@@ -483,7 +483,7 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nVIEW Vis\n",
     );
     let (code, v) = check(&vk_tla, &vk_cfg, "rustc", &[]);
-    assert_eq!(code, Some(75), "RuntimeConstraintViewKept: {v}");
+    assert_eq!(code, Some(1), "RuntimeConstraintViewKept: {v}");
     assert_eq!(
         v["error"]["kind"], "encoding_overflow",
         "RuntimeConstraintViewKept: {v}"

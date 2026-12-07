@@ -70,4 +70,7 @@ pub use value::Val;
 ///   failure lines on stderr, `FAULT_MODULE` for an error a standard module's operator raises,
 ///   `INIT_CONSTRAINT_ERROR` for an initial state's CONSTRAINT that raises, and the startup
 ///   I/O record a postcondition or `--explain-error` replays
-pub const GENERATOR_CONTRACT: u32 = 9;
+/// - 10: the `fingerprint` site kind for a state TLC cannot fingerprint, which a site of kind
+///   `value` stood for before, and `SubSeq` outside its sequence raised as the Sequences
+///   module's error rather than at a `value` site
+pub const GENERATOR_CONTRACT: u32 = 10;
