@@ -314,6 +314,12 @@ fn a_view_run_stops_at_the_budget_rather_than_spill() {
         stderr.contains("a run under the cfg's VIEW cannot move to the compact set and spill"),
         "{stderr}"
     );
+    // the hint names warpspec's own flags, not the runner's internal budget flag
+    assert!(
+        stderr.contains("set a fixed table large enough with --slots")
+            && !stderr.contains("--auto-ram"),
+        "{stderr}"
+    );
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
     // the table it starts with holds the search when the budget does
     let (ok, v) = runner_bfs("specs/regress/ViewHistory.tla", &["--threads", "4"]);
@@ -13395,14 +13401,9 @@ fn review_fixtures_exit_as_tlc_does() {
             std::fs::write(dir.path().join("r.csv"), "y\n").expect("write r.csv");
             std::fs::write(dir.path().join("c.cbor"), [1]).expect("write c.cbor");
         }
-        if spec == "TextLinks" {
-            std::os::unix::fs::symlink("target.txt", dir.path().join("dangling"))
-                .expect("link dangling");
-            let wo = dir.path().join("writeonly.txt");
-            std::fs::write(&wo, "old").expect("write writeonly.txt");
-            let mut perm = std::fs::metadata(&wo).expect("writeonly.txt").permissions();
-            std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o200);
-            std::fs::set_permissions(&wo, perm).expect("make writeonly.txt write-only");
+        // the dangling link and the write-only file need Unix links and modes
+        if spec == "TextLinks" && !plant_text_links(dir.path()) {
+            continue;
         }
         if spec == "TextErrors" {
             for (f, b) in [
@@ -13451,19 +13452,47 @@ fn review_fixtures_exit_as_tlc_does() {
                 "old"
             );
         }
+        #[cfg(unix)]
         if spec == "TextLinks" {
-            assert!(!dir.path().join("target.txt").exists());
-            let wo = dir.path().join("writeonly.txt");
-            let mut perm = std::fs::metadata(&wo).expect("writeonly.txt").permissions();
-            std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o600);
-            std::fs::set_permissions(&wo, perm).expect("make writeonly.txt readable");
-            assert_eq!(std::fs::read_to_string(&wo).expect("writeonly.txt"), "b");
+            check_text_links(dir.path());
         }
         if spec == "StartupEffects" {
             assert!(dir.path().join("frame003.svg").exists());
             assert!(!dir.path().join("e.txt").exists());
         }
     }
+}
+
+/// Plants `TextLinks`' dangling link and write-only file in `dir`, returning whether it could
+#[cfg(unix)]
+fn plant_text_links(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::os::unix::fs::symlink("target.txt", dir.join("dangling")).expect("link dangling");
+    let wo = dir.join("writeonly.txt");
+    std::fs::write(&wo, "old").expect("write writeonly.txt");
+    let mut perm = std::fs::metadata(&wo).expect("writeonly.txt").permissions();
+    perm.set_mode(0o200);
+    std::fs::set_permissions(&wo, perm).expect("make writeonly.txt write-only");
+    true
+}
+
+#[cfg(not(unix))]
+fn plant_text_links(_dir: &Path) -> bool {
+    false
+}
+
+/// Checks that `TextLinks` wrote through neither the dangling link nor past the write-only mode
+#[cfg(unix)]
+fn check_text_links(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    assert!(!dir.join("target.txt").exists());
+    let wo = dir.join("writeonly.txt");
+    let mut perm = std::fs::metadata(&wo).expect("writeonly.txt").permissions();
+    perm.set_mode(0o600);
+    std::fs::set_permissions(&wo, perm).expect("make writeonly.txt readable");
+    assert_eq!(std::fs::read_to_string(&wo).expect("writeonly.txt"), "b");
 }
 
 /// TLC searches a set the spec writes in the order it was written, and comparing `Any` with

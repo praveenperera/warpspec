@@ -4305,11 +4305,11 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             Some(s) => s,
             None => {
                 if P::meta().view {
-                    bail!("the checkpoint's {} states and frontier reach the {} memory budget, and a run under the cfg's VIEW cannot move to the compact set and spill; raise --auto-ram, or set a fixed table with --slots", l.tot.distinct, human_bytes(a.ram));
+                    bail!("the checkpoint's {} states and frontier reach the {} memory budget, and a run under the cfg's VIEW cannot move to the compact set and spill; set a fixed table large enough with --slots, or free memory for the budget, half of what is available", l.tot.distinct, human_bytes(a.ram));
                 }
 
                 if let Some(order) = in_order::<P>(threads) {
-                    bail!("the checkpoint's {} states and frontier reach the {} memory budget; {order}, which the compact set and spilling do not; raise --auto-ram", l.tot.distinct, human_bytes(a.ram));
+                    bail!("the checkpoint's {} states and frontier reach the {} memory budget; {order}, which the compact set and spilling do not; set a fixed table large enough with --slots, or free memory for the budget, half of what is available", l.tot.distinct, human_bytes(a.ram));
                 }
 
                 eprintln!("the checkpoint's {} states and frontier reach the {} memory budget; resuming on the compact set and spilling to {}", l.tot.distinct, human_bytes(a.ram), a.dir.display());
@@ -4511,7 +4511,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                         // the compact set checks the invariants of states whose view it already
                         // holds, as `compact_view` says, so a VIEW run stops at the budget
                         if P::meta().view {
-                            bail!("{why} the {} memory budget at depth {} with {held} states, and a run under the cfg's VIEW cannot move to the compact set and spill; raise --auto-ram, or set a fixed table with --slots", human_bytes(a.ram), tot.depth);
+                            bail!("{why} the {} memory budget at depth {} with {held} states, and a run under the cfg's VIEW cannot move to the compact set and spill; set a fixed table large enough with --slots, or free memory for the budget, half of what is available", human_bytes(a.ram), tot.depth);
                         }
 
                         if let Some(order) = in_order::<P>(threads) {

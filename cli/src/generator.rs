@@ -1364,26 +1364,106 @@ fn hex(bytes: &[u8]) -> String {
 /// ([`Generated::lowered`]); a lowering without IR, of a model with a liveness pass, hashes
 /// apart from one with it
 pub fn lowering_hash(desc: &Path, lir: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(desc)
-        .map_err(|e| format!("read the CPU lowering {}: {e}", desc.display()))?;
-    let lir_bytes = match std::fs::read(lir) {
-        Ok(b) => Some(b),
+    let read = |p: &Path, e: std::io::Error| format!("read the CPU lowering {}: {e}", p.display());
+    let desc_file = std::fs::File::open(desc).map_err(|e| read(desc, e))?;
+    let lir_file = match std::fs::File::open(lir) {
+        Ok(f) => Some(f),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("read the CPU lowering {}: {e}", lir.display())),
+        Err(e) => return Err(read(lir, e)),
     };
-    Ok(lowering_hash_bytes(&bytes, lir_bytes.as_deref()))
+    lowering_hash_files(desc_file, lir_file)
+        .map_err(|e| format!("hash the CPU lowering {}: {e}", desc.display()))
 }
 
-/// Computes the lowering digest from already-read regular-file bytes
-pub fn lowering_hash_bytes(desc: &[u8], lir: Option<&[u8]>) -> String {
+/// Streams the lowering digest from the open description `desc` and IR `lir`, so a large
+/// IR is never held in memory whole
+pub fn lowering_hash_files(
+    desc: std::fs::File,
+    lir: Option<std::fs::File>,
+) -> std::io::Result<String> {
     let mut h = Sha256::new();
     // each file's length first, so no two pairs hash alike
-    h.update((desc.len() as u64).to_le_bytes());
-    h.update(desc);
-    if let Some(bytes) = lir {
+    hash_sized(&mut h, desc)?;
+    if let Some(file) = lir {
         h.update(b"lir");
-        h.update((bytes.len() as u64).to_le_bytes());
-        h.update(bytes);
+        hash_sized(&mut h, file)?;
     }
-    hex(&h.finalize())
+    Ok(hex(&h.finalize()))
+}
+
+/// Feeds `file`'s length, then its bytes, to `h`; an error when the file changes length as it
+/// is read, since the digest would then name neither its old nor its new content
+fn hash_sized(h: &mut Sha256, file: std::fs::File) -> std::io::Result<()> {
+    use std::io::Read;
+
+    let len = file.metadata()?.len();
+    h.update(len.to_le_bytes());
+    let mut file = file;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut seen = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        seen += n as u64;
+        if seen > len {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    if seen != len {
+        return Err(std::io::Error::other(format!(
+            "the file changed size from {len} bytes while it was hashed"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest, Sha256};
+
+    use super::{hex, lowering_hash};
+
+    /// The digest of reading both files whole: each length, then its bytes, the IR's after a
+    /// `lir` tag
+    fn whole_digest(desc: &[u8], lir: Option<&[u8]>) -> String {
+        let mut h = Sha256::new();
+        h.update((desc.len() as u64).to_le_bytes());
+        h.update(desc);
+        if let Some(bytes) = lir {
+            h.update(b"lir");
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        }
+        hex(&h.finalize())
+    }
+
+    /// Streaming an IR many read chunks long gives the digest reading it whole does, and a
+    /// lowering without IR, or with an empty one, hashes apart from it
+    #[test]
+    fn streamed_lowering_hash_matches_whole_files() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let desc = dir.path().join("model.json");
+        let lir = dir.path().join("model.lir");
+        let desc_bytes = br#"{"words": 4}"#;
+        std::fs::write(&desc, desc_bytes).expect("write model.json");
+        let lir_bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&lir, &lir_bytes).expect("write model.lir");
+
+        let with_ir = lowering_hash(&desc, &lir).expect("hash the lowering");
+        assert_eq!(with_ir, whole_digest(desc_bytes, Some(&lir_bytes)));
+
+        std::fs::write(&lir, b"").expect("empty model.lir");
+        let empty_ir = lowering_hash(&desc, &lir).expect("hash the lowering");
+        assert_eq!(empty_ir, whole_digest(desc_bytes, Some(b"")));
+
+        std::fs::remove_file(&lir).expect("remove model.lir");
+        let without_ir = lowering_hash(&desc, &lir).expect("hash the lowering");
+        assert_eq!(without_ir, whole_digest(desc_bytes, None));
+
+        assert_ne!(with_ir, without_ir);
+        assert_ne!(empty_ir, without_ir);
+    }
 }

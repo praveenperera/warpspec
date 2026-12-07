@@ -3326,19 +3326,22 @@ fn only_nvrtc_installs_with_their_manifest_are_cleaned() {
     let staging = nvrtc.join(".13.0.48-1234-5678");
     std::fs::create_dir_all(&staging).unwrap();
     std::fs::write(staging.join("nvrtc.tar.xz"), "my archive").unwrap();
-    let mut foreign = vec![&repro, &unstamped, &added, &edited, &copied, &staging];
-    // stamped, then relinked to another sibling library
+    // stamped, then relinked to another sibling library, which only Unix links can plant
     #[cfg(unix)]
-    let relinked = {
+    let relinked = Some({
         let install = plant("13.2.9-linux-x86_64", "NVIDIA\n");
         std::fs::write(install.join("lib/libnvrtc.so.12"), "old").unwrap();
         stamp_nvrtc(&install);
         std::fs::remove_file(install.join("lib/libnvrtc.so")).unwrap();
         std::os::unix::fs::symlink("libnvrtc.so.12", install.join("lib/libnvrtc.so")).unwrap();
         install
-    };
-    #[cfg(unix)]
-    foreign.push(&relinked);
+    });
+    #[cfg(not(unix))]
+    let relinked: Option<PathBuf> = None;
+    let foreign: Vec<_> = [&repro, &unstamped, &added, &edited, &copied, &staging]
+        .into_iter()
+        .chain(relinked.as_ref())
+        .collect();
     let kept: Vec<_> = foreign.iter().map(|d| snapshot(d)).collect();
 
     // what warpspec leaves: a stamped install and the stamped staging directory of an install
