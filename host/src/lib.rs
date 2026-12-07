@@ -462,7 +462,7 @@ impl Sink for CpuSink<'_> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Totals {
     init: u64,
     gen_all: u64,

@@ -321,3 +321,49 @@ fn dfid_refuses_what_it_cannot_run() {
     let safety = run(&[&live[..], &["--skip-liveness"]].concat());
     assert_eq!(safety.status.code(), Some(0), "{}", stdout(&safety));
 }
+
+/// TLC's depth-first worker computes Next one action at a time, so an error computing a
+/// successor stops it before the later actions' successors are counted or found; it then
+/// computes the earlier actions again to print the call stack, counting their successors a
+/// second time. Counts from `tlc2.TLC -dfid 5 -workers 1`, on both CPU backends
+#[test]
+fn an_error_computing_a_successor_keeps_tlc_counts() {
+    // (spec, generated, distinct, the trace's x values)
+    let cases: [(&str, u64, u64, &[i64]); 3] = [
+        // the Assert comes before Bad's successor, which would fail Inv
+        ("AssertFirst", 1, 1, &[0]),
+        // two actions' successors before the Assert, one after it
+        ("TwoBefore", 5, 3, &[0]),
+        // the Assert three steps down, before Bad's successor would fail Inv
+        ("DeepCrash", 11, 6, &[0, 1, 2]),
+    ];
+    for backend in ["jit", "rustc"] {
+        for (name, generated, distinct, xs) in cases {
+            let spec = format!("cli/tests/specs/DfidFault/{name}.tla");
+            let cfg = format!("cli/tests/specs/DfidFault/{name}.cfg");
+            let out = run(&[
+                "check",
+                &spec,
+                &cfg,
+                "--dfid",
+                "5",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v: Value = serde_json::from_str(stdout(&out).trim()).expect("one JSON object");
+            let at = format!("{name} on {backend}: {v}");
+            assert_eq!(out.status.code(), Some(255), "{at}");
+            assert_eq!(v["error"]["kind"], "assert", "{at}");
+            assert_eq!(v["runner"]["generated_all"], generated, "{at}");
+            assert_eq!(v["runner"]["distinct"], distinct, "{at}");
+            let got: Vec<i64> = v["runner"]["trace"]
+                .as_array()
+                .expect("a trace")
+                .iter()
+                .map(|s| s["vars"]["x"].as_i64().expect("x"))
+                .collect();
+            assert_eq!(got, xs, "{at}");
+        }
+    }
+}

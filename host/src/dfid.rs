@@ -84,6 +84,8 @@ struct Collect<St> {
     overflow: bool,
     /// How many kept successors Next emitted before the first that overflowed
     overflow_at: Option<usize>,
+    /// How many successors, kept or pruned, Next generated before the first that overflowed
+    gen_before_overflow: u64,
     /// The codes of the checks pruned successors fail, each with the number of kept
     /// successors Next emitted before it, so they keep Next's order
     pruned: Vec<(usize, u32)>,
@@ -91,12 +93,12 @@ struct Collect<St> {
 
 impl<St> Collect<St> {
     fn new() -> Self {
-        Self { out: Vec::new(), gen_all: 0, gen_in: 0, overflow: false, overflow_at: None, pruned: Vec::new() }
+        Self { out: Vec::new(), gen_all: 0, gen_in: 0, overflow: false, overflow_at: None, gen_before_overflow: 0, pruned: Vec::new() }
     }
 
     fn clear(&mut self) {
         self.out.clear();
-        (self.gen_all, self.gen_in, self.overflow, self.overflow_at) = (0, 0, false, None);
+        (self.gen_all, self.gen_in, self.overflow, self.overflow_at, self.gen_before_overflow) = (0, 0, false, None, 0);
         self.pruned.clear();
     }
 }
@@ -114,7 +116,11 @@ impl<St: Copy> GenSink<St> for Collect<St> {
 
     fn overflow(&mut self) {
         self.overflow = true;
-        self.overflow_at.get_or_insert(self.out.len());
+        if self.overflow_at.is_none() {
+            self.overflow_at = Some(self.out.len());
+            // `generated` already counted the successor that failed
+            self.gen_before_overflow = self.gen_all.saturating_sub(1);
+        }
     }
 
     fn pruned(&mut self, code: u32) {
@@ -167,6 +173,17 @@ enum Failure<St> {
     InitStop(Report),
 }
 
+/// The counts TLC reports when it stops on an error computing a successor: its depth-first
+/// worker computes Next one action at a time, counting each action's successors and
+/// checking them before it computes the next, and on the error it computes the failing
+/// state's actions again to print the call stack, counting their successors a second time
+/// (DFIDModelChecker.java `doNext` under `keepCallStack`). The successors Next emitted before
+/// the failing one stand for those earlier actions' successors
+struct AtFault {
+    tot: Totals,
+    widths: Vec<u64>,
+}
+
 struct Search<P: Spec> {
     inline: bool,
     /// Whether a state with no successor stops the run
@@ -181,6 +198,8 @@ struct Search<P: Spec> {
     sink: Collect<P::St>,
     /// The current iteration found a state
     found: bool,
+    /// The counts where the expansion that failed met its first error computing a successor
+    at_fault: Option<AtFault>,
 }
 
 impl<P: Spec> Search<P> {
@@ -195,6 +214,7 @@ impl<P: Spec> Search<P> {
             spare: Vec::new(),
             sink: Collect::new(),
             found: false,
+            at_fault: None,
         }
     }
 
@@ -250,6 +270,9 @@ impl<P: Spec> Search<P> {
             }
         }
         self.sink.pruned = pruned;
+        // the counts before this expansion, which TLC's stop on an error computing a successor
+        // goes back to
+        let before = (self.tot.gen_all, self.tot.gen_in);
         self.tot.gen_all += self.sink.gen_all;
         self.tot.gen_in += self.sink.gen_in;
         // an error evaluating Next outranks the deadlock it leaves, as in the breadth-first
@@ -262,6 +285,8 @@ impl<P: Spec> Search<P> {
         let leaf = depth + 1 >= k;
         let mut all_done = true;
         let out = std::mem::take(&mut self.sink.out);
+        // the new successors at or past the first that failed to compute, which TLC never finds
+        let mut new_past_fault = 0;
         for (j, t) in out.iter().enumerate() {
             // a pruned successor Next emitted before this one fails first
             // an overflow at the same place may come before the pruned successor, so it is
@@ -272,15 +297,20 @@ impl<P: Spec> Search<P> {
             {
                 let beside = Beside::of(overflow_at, at, true);
                 self.sink.out = out;
+                self.note_fault(before, depth, new_past_fault);
                 return Err(Failure::PrunedInvariant { code, states: self.path(None), beside });
             }
 
             let tf = P::fingerprint(t);
             let (m, new) = self.discover(tf, depth + 1);
             if new {
+                if overflow_at.is_some_and(|a| j >= a) {
+                    new_past_fault += 1;
+                }
                 let code = P::invariants_hold(t);
                 if code != 0 {
                     let beside = Beside::of(overflow_at, j, false);
+                    self.note_fault(before, depth, new_past_fault);
                     return Err(Failure::Invariant { code, states: self.path(Some(*t)), beside });
                 }
             }
@@ -294,10 +324,12 @@ impl<P: Spec> Search<P> {
         self.sink.out = out;
         if let Some((at, code)) = failed_pruned {
             let beside = Beside::of(self.sink.overflow_at, at, true);
+            self.note_fault(before, depth, new_past_fault);
             return Err(Failure::PrunedInvariant { code, states: self.path(None), beside });
         }
 
         if self.sink.overflow {
+            self.note_fault(before, depth, new_past_fault);
             // the state still heads the stack, so the path ends at it
             return Err(Failure::Encoding(self.path(None)));
         }
@@ -308,6 +340,29 @@ impl<P: Spec> Search<P> {
 
         self.stack.last_mut().expect("the state was pushed").kids = kids;
         Ok(())
+    }
+
+    /// Records [`AtFault`] for the expansion of a state at `depth` that is failing, where it
+    /// met an error computing a successor: the counts were `before` it, and `new_past_fault`
+    /// of the new successors it found came at or past that error
+    fn note_fault(&mut self, before: (u64, u64), depth: u32, new_past_fault: u64) {
+        let Some(kept) = self.sink.overflow_at else {
+            return;
+        };
+        let mut widths = self.widths.clone();
+        if let Some(w) = widths.get_mut(depth as usize + 1) {
+            *w -= new_past_fault;
+        }
+        while widths.last() == Some(&0) {
+            widths.pop();
+        }
+        let tot = Totals {
+            gen_all: before.0.saturating_add(self.sink.gen_before_overflow.saturating_mul(2)),
+            gen_in: before.1.saturating_add((kept as u64).saturating_mul(2)),
+            distinct: self.tot.distinct - new_past_fault,
+            ..self.tot.clone()
+        };
+        self.at_fault = Some(AtFault { tot, widths });
     }
 
     /// Reports the counts so far of iteration `k`, which explores behaviors of `k + 1` states
@@ -427,13 +482,17 @@ pub fn run<P: Spec>(inline: bool, max_depth: u32, trace: bool, deadlock: bool) -
     let start = Instant::now();
     let mut search = Search::<P>::new(inline, deadlock);
     crate::rt::set_thread_level(Some(0));
-    let run = search.run(max_depth);
+    let run = search.run(max_depth).map_err(settled::<P>);
     let secs = start.elapsed().as_secs_f64();
-    let mut tot = search.tot;
-    tot.depth = search.widths.len() as u64;
-    tot.widest = search.widths.iter().copied().max().unwrap_or(0);
+    // a stop on an error computing a successor reports what TLC had counted when it met it
+    let (mut tot, widths) = match (&run, search.at_fault.take()) {
+        (Err(Failure::Encoding(_)), Some(at)) => (at.tot, at.widths),
+        _ => (search.tot, search.widths),
+    };
+    tot.depth = widths.len() as u64;
+    tot.widest = widths.iter().copied().max().unwrap_or(0);
     let counted = |complete: bool, iterations: Option<u32>| {
-        let mut out = summary::<P>("cpu-dfid", &tot, secs, json!({"threads": 1, "inline": inline, "iterations": iterations, "widths": search.widths}));
+        let mut out = summary::<P>("cpu-dfid", &tot, secs, json!({"threads": 1, "inline": inline, "iterations": iterations, "widths": widths}));
         out["dfid"] = json!({"max_depth": max_depth, "complete": complete, "deadlock": deadlock});
         out
     };
@@ -462,7 +521,7 @@ fn settled<P: Spec>(f: Failure<P::St>) -> Failure<P::St> {
     }
 }
 
-/// The error a failure stops the run with, carrying what the run counted, its counterexample
+/// The error a failure, [`settled`], stops the run with, carrying what the run counted, its counterexample
 /// rendered when `trace` is on
 fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
     /// Where the trace ends
@@ -475,7 +534,6 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
         PrunedInit(usize),
     }
 
-    let f = settled::<P>(f);
     let mut beside = Beside::No;
     let invariant = |code: u32| InvFailure::parse::<P>(code).map(|failure| (Cause::Invariant { code, failure }, Target::Invariant(code)));
     let (cause, target, states, end) = match f {
