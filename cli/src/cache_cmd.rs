@@ -1100,9 +1100,9 @@ mod tests {
     use super::{CleanSelection, Root, clean_with, human_bytes, parse_bytes, parse_days, utc};
     use crate::cache::Area;
 
-    /// Regression for PR #149 r7 P0 (`clean-race`): a `cache clean` that started before the
-    /// layout existed never reads or deletes what a check then created there and holds
-    /// `cache.lock` shared over, while one that starts after refuses as the cache is in use
+    /// A `cache clean` that started before the layout existed never reads or deletes what a check
+    /// then created there and holds `cache.lock` shared over, while one that starts after refuses
+    /// as the cache is in use
     #[test]
     fn a_clean_that_found_no_layout_never_deletes_one_made_after() {
         let dir = tempfile::tempdir().unwrap();

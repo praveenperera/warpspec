@@ -728,9 +728,9 @@ Inv == PrintT(<<\"inv\", x>>)
     }
 }
 
-/// P2 (r9): a model that only reads `TLCGet("level")` neither writes registers nor prints, so
-/// `--compact` and `--compact --spill` on one worker must run it instead of refusing it as a
-/// printing model, and still evaluate `TLCGet("level")` at each state's actual depth
+/// A model that only reads `TLCGet("level")` neither writes registers nor prints, so `--compact`
+/// and `--compact --spill` on one worker must run it instead of refusing it as a printing model,
+/// and still evaluate `TLCGet("level")` at each state's actual depth
 #[test]
 fn read_only_tlcget_runs_under_compact_and_spill_on_one_worker() {
     let dir = tempfile::tempdir().expect("temp dir");
