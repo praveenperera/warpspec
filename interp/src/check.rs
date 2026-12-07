@@ -367,6 +367,9 @@ pub struct Report {
     pub prints: Vec<Vec<String>>,
     /// How the cfg's checks were read, as the generator notes them
     pub notes: Vec<String>,
+    /// Whether the check wrote a file or started a process, as the startup definitions and
+    /// ASSUMEs called for under [`crate::EffectPolicy::Perform`]
+    pub changed_world: bool,
 }
 
 /// Why a check did not finish here
@@ -631,6 +634,7 @@ pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop>
         trace,
         prints: m.prints.take(),
         notes: prog.notes.clone(),
+        changed_world: m.changed_world.get(),
     })
 }
 

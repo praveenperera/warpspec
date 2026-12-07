@@ -294,6 +294,9 @@ pub(crate) struct Machine<'p> {
     /// Whether evaluation read a variable where it has no state since this was last cleared,
     /// which tells a formula that short-circuits before reading one from one that reads one
     pub read_stateless: Cell<bool>,
+    /// Whether the check wrote a file or started a process, which an evaluation after it
+    /// would read past
+    pub changed_world: Cell<bool>,
 }
 
 /// What TLC is computing
@@ -400,6 +403,7 @@ impl<'p> Machine<'p> {
             stage: Cell::new(Stage::Startup),
             made_models: RefCell::new(std::collections::HashSet::new()),
             read_stateless: Cell::new(false),
+            changed_world: Cell::new(false),
         }
     }
 

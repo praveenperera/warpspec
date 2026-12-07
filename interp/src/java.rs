@@ -46,6 +46,11 @@ pub enum EffectPolicy {
     /// Writes the files and starts the processes the startup definitions and ASSUMEs call
     /// for, once each, in TLC's order, as TLC does
     Perform,
+    /// Writes and starts nothing, and refuses the spec at the first operator that would, as
+    /// the check would perform them alone, and an evaluation after it (an ALIAS, a VIEW, a
+    /// POSTCONDITION) reads the files anew, past what its writes changed, with no record of
+    /// what its startup read
+    Withheld,
 }
 
 /// An operator TLC computes in Java that tier 0 computes as well
@@ -636,7 +641,14 @@ impl<'p> Machine<'p> {
             )));
         }
         match self.prog.effects {
-            EffectPolicy::Perform => Ok(()),
+            EffectPolicy::Perform => {
+                self.changed_world.set(true);
+                Ok(())
+            }
+            EffectPolicy::Withheld => Err(Fault::unsupported(format!(
+                "{} {what}, which an ALIAS, VIEW or POSTCONDITION evaluated after this check would read past, where TLC evaluates them over what its startup read",
+                op.name()
+            ))),
             EffectPolicy::Decline => Err(Fault::unsupported(format!(
                 "{} {what}, an effect this speculative tier-0 check does not perform",
                 op.name()

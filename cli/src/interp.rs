@@ -138,17 +138,34 @@ enum Use {
 /// Whether a tier-0 check writes files and starts processes. A cold check may hand the spec
 /// on, and the compiled pipeline then performs them, so it declines the spec instead. A
 /// fallback performs them only where the generator run before it performed none, so each
-/// happens once, as under TLC
-fn effect_policy(how: Use, report: &Draft) -> warpspec_interp::EffectPolicy {
-    use warpspec_interp::EffectPolicy::{Decline, Perform, Performed};
+/// happens once, as under TLC. Neither performs them where the generator may evaluate the
+/// cfg's ALIAS, VIEW or POSTCONDITION after the check (`replays`): it reads the files anew,
+/// past what the writes changed, where TLC reads what its startup saw, and tier 0 keeps no
+/// record of that for it
+fn effect_policy(how: Use, report: &Draft, replays: bool) -> warpspec_interp::EffectPolicy {
+    use warpspec_interp::EffectPolicy::{Decline, Perform, Performed, Withheld};
     match how {
         Use::Cold => Decline,
-        Use::Only => Perform,
-        Use::Fallback => match &report.generator_effects {
-            Some(e) if e.changed_world() => Performed,
-            _ => Perform,
-        },
+        Use::Fallback
+            if report
+                .generator_effects
+                .as_ref()
+                .is_some_and(|e| e.changed_world()) =>
+        {
+            Performed
+        }
+        Use::Only | Use::Fallback if replays => Withheld,
+        Use::Only | Use::Fallback => Perform,
     }
+}
+
+/// Whether the generator may evaluate part of the spec after the check whatever its verdict:
+/// the cfg's ALIAS over a trace, its VIEW for `-view`, or a POSTCONDITION
+fn replays_after(opts: &CheckOptions, inputs: &Inputs) -> bool {
+    crate::alias::configured(&inputs.cfg).is_some()
+        || (opts.trace_output.view
+            && warpspec_syntax::cfg::parse_file(&inputs.cfg).is_ok_and(|c| c.view.is_some()))
+        || crate::postcondition::Configured::read(&inputs.cfg).any()
 }
 
 /// Whether tier 0 is turned off by `WARPSPEC_TIER0`
@@ -302,6 +319,7 @@ fn after_check(
     inputs: &Inputs,
     trace: bool,
     verdict: &Verdict,
+    changed_world: bool,
 ) -> Result<Option<AfterCheck>, Stop> {
     // `-view` prints the trace as the cfg's VIEW of it, which the generator evaluates
     let view = || {
@@ -313,6 +331,15 @@ fn after_check(
         || crate::postcondition::Configured::read(&inputs.cfg).any();
     if !needed {
         return Ok(None);
+    }
+    // the generator would read the files anew, past what tier 0's writes and processes
+    // changed, where TLC evaluates over what its startup read, which tier 0 keeps no record of
+    if changed_world {
+        return Err(Stop::new(
+            StopKind::Generation,
+            "unsupported by the tier-0 interpreter: an evaluation after the check, which would read the files past what the check's startup wrote or ran".to_string(),
+        )
+        .with_hint("use --cpu-backend auto, which records what its startup read for the evaluations after it"));
     }
     let usage = |m: String| Stop::new(StopKind::Usage, m);
     let generator = generator.get()?;
@@ -721,7 +748,7 @@ fn run(
             .generator
             .max_set_size
             .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE),
-        effects: effect_policy(how, report),
+        effects: effect_policy(how, report, replays_after(opts, inputs)),
     };
     let res = warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits);
     let seconds = start.elapsed().as_secs_f64();
@@ -940,6 +967,7 @@ fn run(
         inputs,
         report.trace.is_some() || report.lasso_trace.is_some(),
         &v,
+        r.changed_world,
     )?;
     // the trace's heading is the verdict's, which the JSON and the exit code read too
     if let (Verdict::Error(EvalError::Next { .. }), Some(t)) = (&v, &mut report.trace_text) {

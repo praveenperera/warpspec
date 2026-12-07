@@ -478,3 +478,50 @@ fn a_named_pipe_is_refused_before_any_engine_reads_it() {
         );
     }
 }
+
+/// TLC 1.8.0 on `AliasAfterWrite`, with `log.csv` empty: the ASSUME appends one row, and the
+/// ALIAS, which counts the file's records, shows `count = 0` in both states of the trace to
+/// the violated `Inv` (exit 12), as TLC evaluates it over what its startup read. A cold check
+/// and the compiled check write the row once and show TLC's trace; the interpreter alone,
+/// which keeps no record of what its startup read for the generator's ALIAS after it,
+/// refuses before it writes anything
+#[test]
+fn an_alias_after_a_startup_write_sees_what_tlc_read() {
+    for more in [&["--json"][..], &["--json", "--cpu-backend", "jit"]] {
+        let d = workdir(TIER0, "AliasAfterWrite", |d| {
+            std::fs::write(d.join("log.csv"), "").expect("an empty log")
+        });
+        let out = check(d.path(), "AliasAfterWrite", &[], more);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{more:?}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{more:?}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 2, "{more:?}: {v}");
+        for (i, x) in ["0", "1"].into_iter().enumerate() {
+            assert_eq!(trace[i]["tla"]["x"], x, "{more:?}: {v}");
+            assert_eq!(trace[i]["tla"]["count"], "0", "{more:?}: {v}");
+        }
+        assert_eq!(read(d.path(), "log.csv"), "1\n", "{more:?}");
+    }
+    let d = workdir(TIER0, "AliasAfterWrite", |d| {
+        std::fs::write(d.join("log.csv"), "").expect("an empty log")
+    });
+    let out = check(
+        d.path(),
+        "AliasAfterWrite",
+        &[],
+        &["--json", "--cpu-backend", "interp"],
+    );
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let message = v["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("CSV!CSVWrite writes log.csv, which an ALIAS, VIEW or POSTCONDITION"),
+        "{v}"
+    );
+    assert_eq!(
+        read(d.path(), "log.csv"),
+        "",
+        "the interpreter wrote nothing"
+    );
+}
