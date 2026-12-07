@@ -2569,7 +2569,9 @@ fn constant_value(g: &Gen, what: &str, n: &str, body: &Ast) -> Result<bool> {
 /// the cfg's INVARIANTs and long before the ASSUMEs, so what they print, draw and write comes
 /// first; one it cannot compute is computed at its use instead. TLC's order is the spec's
 /// extended modules, then each external `-postCondition` option module (appended to the root
-/// module's EXTENDS list), then the root module's own definitions
+/// module's EXTENDS list), then the root module's own definitions. It also computes each
+/// definition that makes strings (`makes_strings`), so they take TLC's intern order before
+/// `Gen::close_startup` fixes the model's order of names
 fn run_startup<'a>(
     g: &Gen<'a>,
     modules: &'a [Module],
@@ -2588,11 +2590,69 @@ fn run_startup<'a>(
         }
         g.builtins.set_startup(false);
     };
-    evaluate(startup_defs(ext_modules, g));
+    evaluate(startup_evaluated(ext_modules, g));
     if !option_scopes.is_empty() {
         run_option_startup(g, option_scopes, opt_gens);
     }
-    evaluate(startup_defs(root_modules, g));
+    evaluate(startup_evaluated(root_modules, g));
+}
+
+/// The definitions the generator computes as TLC's startup does, in module order: those
+/// `startup_defs` lists, and those at constant level that make a string, which TLC interns
+/// as it makes it, so the strings take their place in TLC's order of names (`TlcOrder`)
+/// rather than the place a later first use would give them
+fn startup_evaluated<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
+    let effects: HashSet<&str> = startup_defs(modules, g).into_iter().collect();
+    let (mut seen, mut strings) = (HashMap::new(), HashMap::new());
+    modules
+        .iter()
+        .flat_map(|m| &m.defs)
+        .filter(|d| d.params.is_empty())
+        .filter(|d| g.defs.get(&d.name).is_some_and(|x| std::ptr::eq(*x, &***d)))
+        .filter(|d| {
+            effects.contains(d.name.as_str())
+                || reach(&d.name, g, &mut seen) == (false, false)
+                    && makes_strings(&d.name, g, &mut strings)
+        })
+        .map(|d| d.name.as_str())
+        .collect()
+}
+
+/// The operators TLC's Java implements that make a string value, which TLC interns
+const STRING_JAVA: &[&str] = &[
+    "Json!ToJson",
+    "Json!ToJsonArray",
+    "Json!ToJsonObject",
+    "CBOR!FromCBOR",
+];
+
+/// Whether the definition named `n` may make a string as it is computed: through every name
+/// its body uses, a `\o`, `ToString` or one of `STRING_JAVA`
+fn makes_strings(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
+    if let Some(&r) = seen.get(n) {
+        return r;
+    }
+    let Some(d) = g.defs.get(n) else {
+        return n == "ToString";
+    };
+    // a recursive definition makes what it makes without itself
+    seen.insert(n.to_string(), false);
+    fn here(a: &Ast) -> bool {
+        let made = match a {
+            Ast::Bin("\\o", ..) => true,
+            Ast::Ident(x) | Ast::Apply(x, _) if x == "ToString" => true,
+            Ast::Apply(x, args) if x == bundled::JAVA_OVERRIDE => {
+                matches!(args.first(), Some(Ast::Str(op)) if STRING_JAVA.contains(&op.as_str()))
+            }
+            _ => false,
+        };
+        made || warpspec_syntax::lower::children(a).into_iter().any(here)
+    }
+    let mut names = BTreeSet::new();
+    idents(&d.body, &mut names);
+    let r = here(&d.body) || names.iter().any(|m| makes_strings(m, g, seen));
+    seen.insert(n.to_string(), r);
+    r
 }
 
 /// Checks the ASSUMEs of the root module and of those it extends, as TLC does before it
@@ -2984,6 +3044,9 @@ pub struct InitPruned {
 }
 
 pub struct Model {
+    /// Orders names as TLC does for as long as the model is used, as it is emitted too
+    /// (`cv::NameOrder`)
+    pub names: cv::NameOrder,
     pub layout: Layout,
     pub init: Vec<Vec<u64>>,
     /// The place in Init's order of each of `init`'s states: how many distinct states Init
@@ -3613,6 +3676,8 @@ struct Front {
     parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
     /// The order TLC sorts strings and model values in
     order: stage::TlcOrder,
+    /// Orders every value made on this thread by `order` until the generation drops it
+    name_order: cv::NameOrder,
     /// The constant function each cfg table `F(a, b) = v` became, by its constant's name
     tables: Vec<(String, CV)>,
     /// The cfg's value TLC holds for each declared constant or definition, through `<-`,
@@ -3643,7 +3708,7 @@ fn front(args: &Args) -> Result<Front> {
     let mut sources = check_spec(args, &mut uses)?;
     // every value made from here on, the cfg's included, takes TLC's order of the names
     let order = tlc_order(args, &sources);
-    order.install();
+    let name_order = order.install();
     let cfg::Cfg {
         base: mut cfg,
         scoped_values,
@@ -3990,6 +4055,7 @@ fn front(args: &Args) -> Result<Front> {
         cfg_written,
         parsed,
         order,
+        name_order,
         tables,
         held,
         builtin_substs,
@@ -4609,6 +4675,7 @@ fn compile_staged(
         root_overridden,
         java_methods,
         skipped_defs,
+        name_order,
         ..
     } = front(args)?;
     let named = checked_names(&cfg);
@@ -4815,6 +4882,10 @@ fn compile_staged(
         args.skip_liveness,
     )?;
     check_assumes_only(&g, &modules)?;
+    g.close_startup().map_err(|m| eyre!(m))?;
+    for og in &opt_gens {
+        og.close_startup().map_err(|m| eyre!(m))?;
+    }
     // TLC's registers keep what the ASSUMEs set, so Init and the search start from them
     for (i, v) in g.builtins.int_registers() {
         g.rt.seed(i, &v);
@@ -6625,6 +6696,7 @@ fn compile_staged(
         .map(|(n, _)| (n.clone(), args.dyn_vars.get(n).cloned().unwrap_or_default()))
         .collect();
     let model = Model {
+        names: name_order,
         intern,
         interned,
         layout,
@@ -7455,6 +7527,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         tables,
         java_methods,
         skipped_defs,
+        name_order: _name_order,
         ..
     } = front(args)?;
     let builtins = Rc::new(const_eval::Builtins::new(
@@ -12190,8 +12263,8 @@ ASSUME (SUBSET (1..13)) \in SUBSET {E \in SUBSET (1..21) : \A e \in E : e <= 13}
             }
         }
         // a sparse set of strings TLC interns only as the constants make them, "zz" before
-        // "aa", which the values' order takes by their text, reorders via a reversible
-        // TLC-order key and lowers to both GPU dialects
+        // "aa", packs in TLC's order, which the values take as the startup makes them, so
+        // ranging over it reorders nothing and lowers to both GPU dialects
         let made = tempfile::tempdir().expect("a temp dir");
         let spec = std::fs::read_to_string(format!("{dir}/SparseMemberOrder.tla"))
             .expect("SparseMemberOrder.tla")
@@ -12223,26 +12296,25 @@ ASSUME (SUBSET (1..13)) \in SUBSET {E \in SUBSET (1..21) : \A e \in E : e <= 13}
         ]);
         let (model, report) = generate(&args).expect("SparseMemberOrderNoView");
         let src = crate::emit::file(&model, &report);
-        assert!(src.contains("fn sp_build_"), "no sparse helper");
+        assert!(
+            !src.contains("fn sp_build_"),
+            "a TLC-order key for strings in TLC's order"
+        );
         for d in [crate::Dialect::Msl, crate::Dialect::Cuda] {
-            let low = warpspec_lir::lower_model(&src, "SparseMemberOrderNoView", d)
+            warpspec_lir::lower_model(&src, "SparseMemberOrderNoView", d)
                 .unwrap_or_else(|e| panic!("SparseMemberOrderNoView {d:?}: {}", e.reason));
-            assert!(
-                low.code.contains("sp_build_"),
-                "SparseMemberOrderNoView {d:?}"
-            );
         }
-        // a sparse set whose element type holds nested sets of strings out of the values'
-        // order, as the constants make them, cannot be keyed in TLC order and is refused
-        // cleanly when enumerated in successor order
+        // a sparse set whose element type holds nested sets of strings Init makes, which TLC
+        // interns as its search makes them, in an order the generator does not know, cannot
+        // be keyed in TLC order and is refused cleanly when enumerated in successor order
         let unkeyable_set = "\
 EXTENDS Naturals, FiniteSets, Sequences
-ZZ == \"z\" \\o \"z\"
-AA == \"a\" \\o \"a\"
+Zz(u) == \"z\" \\o \"z\"
+Aa(u) == \"a\" \\o \"a\"
 VARIABLES x, s
-Init == x = <<{ZZ}, 0>> /\\ s = {<<{ZZ}, 0>>, <<{AA}, 0>>}
+Init == x = <<{Zz(0)}, 0>> /\\ s = {<<{Zz(0)}, 0>>, <<{Aa(0)}, 0>>}
 Next == x' \\in s /\\ UNCHANGED s
-TypeOK == x \\in ((SUBSET {ZZ, AA}) \\X (0..3000)) /\\ s \\subseteq ((SUBSET {ZZ, AA}) \\X (0..3000)) /\\ Cardinality(s) <= 4
+TypeOK == x \\in ((SUBSET {Zz(0), Aa(0)}) \\X (0..3000)) /\\ s \\subseteq ((SUBSET {Zz(0), Aa(0)}) \\X (0..3000)) /\\ Cardinality(s) <= 4
 ";
         let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
         let err = match compile_model("sparse-unkeyable-set", &[("Main", unkeyable_set)], cfg) {

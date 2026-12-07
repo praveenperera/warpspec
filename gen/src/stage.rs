@@ -10,6 +10,7 @@
 //! Every runtime piece is bound to a fresh `let vN` in the current block, so code size
 //! stays linear in the spec; LLVM removes what a block doesn't use and merges repeats
 
+use crate::const_eval::HeldFields;
 use crate::cv::{
     CV, CapSide, Clash, FcnDomain, FcnRepr, R, SetRep, SortShape, Sym, TlcEnumerableClass, Top,
     Univ, cap_enumerated_side, clash, domains_stop, eval_error, model_type, set_eq, top_cv,
@@ -3846,55 +3847,47 @@ fn clash_error(a: &V, b: &V) -> String {
 
 /// The order TLC sorts values in (`compareTo`), which is the order it compares a set's
 /// elements and a record's or function's members in. TLC orders strings and model values,
-/// and so field names, by when it first interned each: a cfg's string and model values,
-/// then the names `warpspec_syntax::tlc_interned_names` lists for the spec, then the
-/// strings the constants make, as TLC interns each string value it makes
+/// and so field names, by when it first interned each (`crate::cv::NameRanks`): a cfg's
+/// string and model values, then the names `warpspec_syntax::tlc_interned_names` lists for
+/// the spec, then the strings its startup makes, as TLC interns each string value it makes.
+/// `close` fixes the order once startup is done; a string made later ranks after every
+/// ranked name, by its text
 #[derive(Clone, Debug, Default)]
 pub struct TlcOrder {
-    /// The names TLC reads before evaluating anything, by when it read each, which order
-    /// every value the generator makes (`crate::cv::name_cmp`)
-    read: Rc<HashMap<String, usize>>,
-    /// The strings evaluating the constants made that TLC had not read, by when each was
-    /// made; shared by every clone, as the generator and its builtins evaluate together
-    made: Rc<RefCell<HashMap<String, usize>>>,
+    /// The ranks every clone shares, as the generator and its builtins evaluate together,
+    /// and which order every value the generator makes once installed (`install`)
+    ranks: Rc<crate::cv::NameRanks>,
 }
 
 impl TlcOrder {
     /// The order of `names`, each ranked by its first occurrence
     pub fn new(names: impl IntoIterator<Item = String>) -> Self {
-        let mut read = HashMap::new();
-        for n in names {
-            let next = read.len();
-            read.entry(n).or_insert(next);
-        }
         TlcOrder {
-            read: Rc::new(read),
-            made: Rc::default(),
+            ranks: Rc::new(crate::cv::NameRanks::new(names)),
         }
     }
 
-    /// Orders every value this thread's generation makes from now on by the names TLC
-    /// reads before evaluating anything (`crate::cv::set_name_order`)
-    pub fn install(&self) {
-        crate::cv::set_name_order(self.read.clone());
+    /// Orders every value this thread's generation makes, while the guard lives, by this
+    /// order, the strings the startup makes included as it makes them (`crate::cv::name_cmp`)
+    pub fn install(&self) -> crate::cv::NameOrder {
+        crate::cv::NameOrder::install(self.ranks.clone())
     }
 
     /// When TLC interned `name`: among the names it read, or after them all among the
-    /// strings the constants made, if either
+    /// strings its startup made, if either
     pub fn rank(&self, name: &str) -> Option<usize> {
-        self.read.get(name).copied().or_else(|| {
-            let made = self.made.borrow();
-            made.get(name).map(|m| self.read.len() + m)
-        })
+        self.ranks.rank(name)
     }
 
-    /// Notes string `s`, which evaluating the constants made, as TLC interns it then
-    pub fn intern(&self, s: &str) {
-        if !self.read.contains_key(s) {
-            let mut made = self.made.borrow_mut();
-            let next = made.len();
-            made.entry(s.to_string()).or_insert(next);
-        }
+    /// Notes string `s`, which TLC made, and so interned, `at`
+    pub fn intern(&self, s: &str, at: crate::cv::MadeAt) -> R<()> {
+        self.ranks.make(s, at)
+    }
+
+    /// Ends TLC's startup: the names ranked so far are the model's whole order, which its
+    /// layouts, arena and traces follow, and a string made later stays unranked
+    pub fn close(&self) {
+        self.ranks.close();
     }
 
     /// The positions of record field `names` in TLC's order: the names TLC interned before
@@ -3915,10 +3908,8 @@ impl TlcOrder {
 
     /// The ranked names, first ranked first, which a model's interned arena orders its
     /// strings and model values by (`warpspec_intern::NameOrder`)
-    pub fn names(&self) -> Vec<&str> {
-        let mut ns: Vec<(&str, usize)> = self.read.iter().map(|(n, &r)| (n.as_str(), r)).collect();
-        ns.sort_by_key(|&(_, r)| r);
-        ns.into_iter().map(|(n, _)| n).collect()
+    pub fn names(&self) -> Vec<String> {
+        self.ranks.names()
     }
 
     /// TLC's order on values of one kind (`compareTo`), extended to a total order by
@@ -11783,6 +11774,13 @@ impl<'a> Gen<'a> {
 
     /// Promotes any global cached constant definition normalized unconditionally in `cx`
     /// (during startup definitions or ASSUMEs) to `GlobalNorm::Always`
+    /// Ends TLC's startup once the ASSUMEs are evaluated: the names it interned so far, the
+    /// strings it made included, are the order every layout, the arena and the traces follow
+    pub(crate) fn close_startup(&self) -> R<()> {
+        self.order.close();
+        self.seeds.borrow_mut().reorder(&self.order)
+    }
+
     pub(crate) fn promote_unconditional_fn_norms(&self, cx: &Cx) {
         let Some(norms) = cx.fn_norms.as_deref() else {
             return;
@@ -14679,6 +14677,71 @@ impl<'a> Gen<'a> {
         })
     }
 
+    /// How TLC holds the records in the value of `e`, evaluated already, which `ToString`,
+    /// the Json writers and `CSVWrite` print without normalizing them (`HeldFields`): a record or
+    /// tuple constructor builds its value right there, also as the body of an operator
+    /// applied to arguments; a constant definition TLC computed at startup holds its value
+    /// normalized; a literal holds no record. Any other form, such as a LET name or an
+    /// operator's parameter, whose value TLC may have normalized meanwhile, is not known
+    pub(crate) fn how_held(&self, env: &Env<'a>, e: &'a Ast) -> HeldFields {
+        self.held_in(env, e, &[], 0)
+    }
+
+    fn held_in(&self, env: &Env<'a>, e: &'a Ast, params: &[String], depth: usize) -> HeldFields {
+        // a definition that names itself is not a constructor TLC evaluates
+        if depth > 64 {
+            return HeldFields::Unknown;
+        }
+        let bound = |n: &str| lookup_frame(env, n).is_some() || params.iter().any(|p| p == n);
+        match e {
+            Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) => HeldFields::Normalized,
+            Ast::Record(fs) => HeldFields::Record(
+                fs.iter()
+                    .map(|(n, x)| (n.clone(), self.held_in(env, x, params, depth + 1)))
+                    .collect(),
+            ),
+            Ast::Tuple(xs) => HeldFields::Tuple(
+                xs.iter()
+                    .map(|x| self.held_in(env, x, params, depth + 1))
+                    .collect(),
+            ),
+            Ast::Ident(n) if !bound(n) => self.held_name(n),
+            // the operator's body, its parameters read from values TLC holds lazily
+            Ast::Apply(n, args) if !bound(n) => match self.defs.get(n.as_str()) {
+                Some(d) if !d.params.is_empty() && d.params.len() == args.len() => {
+                    self.held_in(&None, &d.body, &d.params, depth + 1)
+                }
+                _ => HeldFields::Unknown,
+            },
+            _ => HeldFields::Unknown,
+        }
+    }
+
+    /// How TLC holds the value of the module-level name `n` (`held`): a cfg constant, and a
+    /// constant definition TLC computed at startup, which it deep-normalizes
+    /// (`SpecProcessor.evalConstantDefn`), are normalized, unless the definition holds a
+    /// function TLC keeps lazy, whose values it computes, records built fresh, as it prints
+    fn held_name(&self, n: &str) -> HeldFields {
+        if self.vars.iter().any(|v| v == n) || self.subst.get(n).is_some_and(|r| r != n) {
+            return HeldFields::Unknown;
+        }
+        if self.consts.contains_key(n) {
+            return HeldFields::Normalized;
+        }
+        let startup = self.defs.get(n).is_some_and(|d| d.params.is_empty())
+            && self.memo.borrow().contains_key(n)
+            && !self.memo_lazy.borrow().contains_key(n)
+            && self
+                .memo_origins
+                .borrow()
+                .get(n)
+                .is_none_or(OriginTree::is_empty);
+        match startup {
+            true => HeldFields::Normalized,
+            false => HeldFields::Unknown,
+        }
+    }
+
     /// Whether TLC holds the value of `e` as a function (`FcnRcdValue`) rather than as the
     /// tuple or record it may equal: a function constructor, `:>` or `@@`, or an EXCEPT of
     /// one, also through operators of no arguments. Any other form answers false
@@ -15380,6 +15443,19 @@ impl<'a> Gen<'a> {
                     .iter()
                     .map(|p| self.built_as_function(env, p, 0))
                     .collect();
+                // and how it holds the records in each, which a writer lists as held: TLC
+                // passes the Java the values of the call's arguments, which the operator's
+                // parameters stand for here
+                let held: Vec<HeldFields> = params
+                    .iter()
+                    .map(|p| match p {
+                        Ast::Ident(n) => match lookup_frame(env, n).map(|f| &f.b) {
+                            Some(Bind::Lazy(a, e)) => self.how_held(e, a),
+                            _ => self.how_held(env, p),
+                        },
+                        _ => self.how_held(env, p),
+                    })
+                    .collect();
                 // SetToSeq of a set known only at run time: its members in TLC's order, which
                 // the Java sorts the set into
                 if let ("SequencesExt!SetToSeq", [s]) = (op, args.as_slice())
@@ -15395,7 +15471,7 @@ impl<'a> Gen<'a> {
                         None => return Err(crate::bundled::override_error(op)),
                     }
                 }
-                return match self.builtins.java(op, &vals, &fcns) {
+                return match self.builtins.java(op, &vals, &fcns, &held) {
                     Some(r) => r.map(V::C),
                     None => Err(crate::bundled::override_error(op)),
                 };
@@ -15885,13 +15961,14 @@ impl<'a> Gen<'a> {
                 if !matches!(x, V::C(_))
                     && let Some(vals) = self.ty_of(x).as_ref().and_then(Self::values_of) =>
             {
+                let held = self.how_held(env, &args[0]);
                 let table = CV::fun(
                     vals.into_iter()
                         .map(|v| {
-                            let s = self.builtins.tlc_string(&v);
-                            (v, CV::Str(s))
+                            let s = self.builtins.held_string(&v, &held)?;
+                            Ok((v, CV::Str(s)))
                         })
-                        .collect(),
+                        .collect::<R<_>>()?,
                 );
                 self.apply(cx, &V::C(table), x)
             }
@@ -15925,7 +16002,8 @@ impl<'a> Gen<'a> {
                             })
                             .collect()
                     };
-                match consts.and_then(|cs| self.builtins.tlc(n, &cs)) {
+                let held: Vec<HeldFields> = args.iter().map(|x| self.how_held(env, x)).collect();
+                match consts.and_then(|cs| self.builtins.tlc(n, &cs, &held)) {
                     Some(Ok(CV::Tup(xs)))
                         if xs.is_empty()
                             && n == "RandomElement"
@@ -19787,6 +19865,9 @@ impl<'a> Gen<'a> {
             }
             out.push((n.clone(), v));
         }
+        // TLC holds the record with its fields as written until it normalizes it
+        let written: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
+        self.builtins.note_built(&written);
         crate::cv::sort_fields(&mut out);
         cx.lazy_dom = (!nested.is_empty()).then_some(LazyDom::Nested(nested));
         cx.fn_origins = OriginTree {
@@ -23286,6 +23367,11 @@ impl<'a> Gen<'a> {
                     let out = self
                         .map_merge(cx, &x, &y)?
                         .ok_or_else(|| "@@ of non-functions".to_string())?;
+                    // TLC holds the function with f's domain and then g's in their orders
+                    if let Some(fs) = rec_fields(&out) {
+                        self.builtins
+                            .note_unsorted(fs.iter().map(|(n, _)| n.as_str()));
+                    }
                     let mut other = x_orig.nested_conditional();
                     merge_origins(&mut other, y_orig.nested_conditional());
                     cx.fn_origins = if holds_no_fn(&out) {
@@ -23301,6 +23387,8 @@ impl<'a> Gen<'a> {
                 let mut other = x_orig.other.clone();
                 merge_origins(&mut other, y_orig.other.clone());
                 let mut kv = g;
+                let split = kv.len();
+                let h_kv = h.clone();
                 for (k, _) in &kv {
                     let eo = x_orig.at(k);
                     if !eo.is_empty() {
@@ -23315,6 +23403,21 @@ impl<'a> Gen<'a> {
                         }
                         kv.push((k, v));
                     }
+                }
+                // TLC holds the function with f's domain and then g's new keys in their
+                // orders, which prints as a record held unnormalized where every key is a
+                // string
+                let names = |kv: &[(CV, V)]| -> Option<Vec<String>> {
+                    kv.iter()
+                        .map(|(k, _)| match k {
+                            CV::Str(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                };
+                if let (Some(f), Some(both)) = (names(&kv[..split]), names(&kv)) {
+                    let g = names(&h_kv).unwrap_or_default();
+                    self.builtins.note_combined(&f, &g, &both);
                 }
                 kv.sort_by(|a, b| a.0.cmp(&b.0));
                 cx.fn_origins = OriginTree {
@@ -23422,8 +23525,8 @@ impl<'a> Gen<'a> {
         // TLC joins two strings too, and interns the string it makes
         if let (V::C(CV::Str(a)), V::C(CV::Str(b))) = (&x, &y) {
             let s = format!("{a}{b}");
-            if self.builtins.evaluates_once() {
-                self.order.intern(&s);
+            if let Some(at) = self.builtins.made_at() {
+                self.order.intern(&s, at)?;
             }
             return Ok(V::C(CV::Str(s)));
         }

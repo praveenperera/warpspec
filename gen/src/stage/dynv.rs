@@ -42,14 +42,35 @@ impl Seeds {
     pub fn new(order: &TlcOrder) -> Self {
         let names = order.names();
         Seeds {
-            arena: InternArena::new().with_order(NameOrder::new(names.iter().copied())),
-            order: names.into_iter().map(String::from).collect(),
+            arena: InternArena::new().with_order(NameOrder::new(names.iter().map(String::as_str))),
+            order: names,
             ops: Vec::new(),
             vals: HashMap::new(),
             strs: HashMap::new(),
             tables: Vec::new(),
             lazies: Vec::new(),
         }
+    }
+
+    /// Orders the arena by `order` as TLC's startup closed it, the strings it made included;
+    /// refused once a constant is interned in another order, whose handles would disagree
+    pub fn reorder(&mut self, order: &TlcOrder) -> Result<(), String> {
+        let names = order.names();
+        if names == self.order {
+            return Ok(());
+        }
+        if !(self.ops.is_empty()
+            && self.vals.is_empty()
+            && self.strs.is_empty()
+            && self.tables.is_empty()
+            && self.lazies.is_empty())
+        {
+            return Err(
+                "the model interned constants before TLC's startup made its last string, so its arena may not order them as TLC does".into(),
+            );
+        }
+        *self = Seeds::new(order);
+        Ok(())
     }
 }
 

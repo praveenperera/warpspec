@@ -2,7 +2,9 @@
 //! (`UniqueString.compareTo`): the cfg's model values in their cfg order, then the spec's
 //! names as they appear, not by their text. That order decides which member of a SYMMETRY
 //! orbit TLC keeps, the state a search meets first, `CHOOSE`, and how TLC prints sets and
-//! records in a trace, `ToString` and `ToJson`. Each case holds TLC 2026.11.28's answer
+//! records in a trace, `ToString` and `ToJson`. Strings TLC's startup makes rank after the
+//! names it read, in the order it made them, and a record TLC has not yet normalized prints
+//! its fields in the order the spec wrote them. Each case holds TLC 2026.11.28's answer
 //! (`-workers 1`) on both CPU backends under exact, `--compact` and `--spill` storage
 
 use serde_json::Value;
@@ -149,5 +151,219 @@ NoZed2 == y.zed # 2
             ["[zed |-> 1, abc |-> 1]", "[zed |-> 1, abc |-> 2]"],
             "{at}: {v}"
         );
+    });
+}
+
+/// TLC holds a record with its fields in the order its constructor writes them until it
+/// normalizes the record, so `ToString`, `ToJson` and `ToJsonObject` of a record built right
+/// there, also as an operator's body or inside a tuple or record built there, list `alpha`
+/// first though `Seed` interned `zeta` first; a constant definition TLC computed at startup
+/// is normalized, and lists `zeta` first, as `PrintT` lists any record. TLC 2026.11.28
+const FRESH_HEAD: &str = "EXTENDS TLC, Json
+Seed == [zeta |-> 0, alpha |-> 0]
+Mk(a) == [alpha |-> a, zeta |-> 2]
+R == [alpha |-> 1, zeta |-> 2]
+";
+
+fn prints(v: &Value) -> Vec<String> {
+    v["prints"]
+        .as_array()
+        .unwrap_or_else(|| panic!("prints: {v}"))
+        .iter()
+        .map(|p| p.as_str().expect("a print").to_string())
+        .collect()
+}
+
+fn fresh_spec(name: &str, body: &str) -> String {
+    format!("---- MODULE {name} ----\n{FRESH_HEAD}{body}====\n")
+}
+
+#[test]
+fn fresh_records_print_as_built_until_tlc_normalizes_them() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    // `#` against the order written: TLC finds the initial state violates it
+    let miss = fresh_spec(
+        "FreshJsonMiss",
+        "VARIABLE x
+Init == x = ToJson([alpha |-> 1, zeta |-> 2])
+Next == UNCHANGED x
+Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
+",
+    );
+    check_all_modes(dir.path(), "FreshJsonMiss", &miss, cfg, |at, code, v| {
+        assert_eq!(code, Some(12), "{at}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+        assert_eq!(
+            trace_of(v, "x"),
+            ["\"{\\\"alpha\\\":1,\\\"zeta\\\":2}\""],
+            "{at}: {v}"
+        );
+    });
+    // each holds in TLC: 2 states generated, 1 distinct, depth 1
+    for (name, init, expect) in [
+        (
+            "FreshJson",
+            "ToJson([alpha |-> 1, zeta |-> 2])",
+            "\"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"",
+        ),
+        (
+            "FreshString",
+            "ToString([alpha |-> 1, zeta |-> 2])",
+            "\"[alpha |-> 1, zeta |-> 2]\"",
+        ),
+        (
+            "FreshObject",
+            "ToJsonObject([alpha |-> 1, zeta |-> 2])",
+            "\"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"",
+        ),
+        (
+            "NormalizedJson",
+            "ToJson(R)",
+            "\"{\\\"zeta\\\":2,\\\"alpha\\\":1}\"",
+        ),
+        (
+            "FreshOperator",
+            "ToString(Mk(1))",
+            "\"[alpha |-> 1, zeta |-> 2]\"",
+        ),
+        (
+            "FreshNested",
+            "ToJson(<<[alpha |-> 1, zeta |-> 2], R, [n |-> [alpha |-> 1, zeta |-> 2]]>>)",
+            "\"[{\\\"alpha\\\":1,\\\"zeta\\\":2},{\\\"zeta\\\":2,\\\"alpha\\\":1},{\\\"n\\\":{\\\"alpha\\\":1,\\\"zeta\\\":2}}]\"",
+        ),
+    ] {
+        let tla = fresh_spec(
+            name,
+            &format!("VARIABLE x\nInit == x = {init}\nNext == UNCHANGED x\nInv == x = {expect}\n"),
+        );
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+        });
+    }
+    // `PrintT` deep-normalizes a copy before it prints, as TLC prints
+    // `[zeta |-> 2, alpha |-> 1]`
+    let printed = fresh_spec(
+        "FreshPrintT",
+        "ASSUME PrintT([alpha |-> 1, zeta |-> 2])
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == TRUE
+",
+    );
+    check_all_modes(dir.path(), "FreshPrintT", &printed, cfg, |at, code, v| {
+        assert_eq!(code, Some(0), "{at}: {v}");
+        assert_eq!(prints(v), ["[zeta |-> 2, alpha |-> 1]"], "{at}: {v}");
+    });
+}
+
+/// A LET name TLC holds lazily may be normalized before `ToString` reads it, so where a
+/// record with its fields is built out of TLC's order the generator stops rather than guess.
+/// TLC prints `[alpha |-> 1, zeta |-> 2]` here, its LET value never compared
+#[test]
+fn a_record_held_either_way_stops_the_check() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let tla = fresh_spec(
+        "FreshLet",
+        "VARIABLE x
+Init == x = LET r == [alpha |-> 1, zeta |-> 2] IN ToString(r)
+Next == UNCHANGED x
+Inv == x = \"[alpha |-> 1, zeta |-> 2]\"
+",
+    );
+    check_all_modes(dir.path(), "FreshLet", &tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(1), "{at}: {v}");
+        assert_eq!(v["result"], "stopped", "{at}: {v}");
+        let msg = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains("[\"alpha\", \"zeta\"]") && msg.contains("cannot tell which TLC prints"),
+            "{at}: {v}"
+        );
+    });
+}
+
+/// TLC interns a string its startup makes as it makes it, after the names it read and in
+/// the order it computes the constant definitions (module order), whatever order Init uses
+/// them in: `"zz"` before `"aa"` in a set's trace, a function's fields and a sparse set's
+/// members. TLC 2026.11.28
+const MADE_HEAD: &str = "EXTENDS Naturals, FiniteSets, Sequences, TLC
+ZZ == \"z\" \\o \"z\"
+AA == \"a\" \\o \"a\"
+";
+
+#[test]
+fn strings_the_startup_makes_take_tlcs_order() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for (name, init, inv, var, shown) in [
+        (
+            "MadeTrace",
+            "x = {ZZ, AA}",
+            "x = {}",
+            "x",
+            "{\"zz\", \"aa\"}",
+        ),
+        (
+            "MadeFields",
+            "x = [k \\in {ZZ, AA} |-> 1]",
+            "DOMAIN x = {}",
+            "x",
+            "[zz |-> 1, aa |-> 1]",
+        ),
+        (
+            "MadeUseOrder",
+            "y = AA /\\ x = {AA, ZZ}",
+            "x = {}",
+            "x",
+            "{\"zz\", \"aa\"}",
+        ),
+    ] {
+        let vars = if name == "MadeUseOrder" { "y, x" } else { "x" };
+        let tla = format!(
+            "---- MODULE {name} ----\n{MADE_HEAD}VARIABLES {vars}\nInit == {init}\nNext == UNCHANGED <<{vars}>>\nInv == {inv}\n====\n"
+        );
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+            assert_eq!(trace_of(v, var), [shown], "{at}: {v}");
+        });
+    }
+    // TLC lists `<<"zz", 0>>` first in the sparse set `s`, so Pick takes it as `x` and both
+    // states print `s` in that order
+    let sparse = "---- MODULE SparseMade ----
+EXTENDS Naturals, FiniteSets, Sequences
+ZZ == \"z\" \\o \"z\"
+AA == \"a\" \\o \"a\"
+VARIABLES phase, x, s
+Init == /\\ phase = 0
+        /\\ x = <<ZZ, 0>>
+        /\\ s = {<<ZZ, 0>>, <<AA, 0>>}
+Pick == phase = 0 /\\ phase' = 1 /\\ x' \\in s /\\ UNCHANGED s
+Hold == phase = 1 /\\ UNCHANGED <<phase, x, s>>
+Next == Pick \\/ Hold
+TypeOK == /\\ phase \\in 0..1
+          /\\ x \\in ({ZZ, AA} \\X (0..3000))
+          /\\ s \\subseteq ({ZZ, AA} \\X (0..3000))
+          /\\ Cardinality(s) <= 4
+PhaseZero == phase = 0
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK PhaseZero\n";
+    check_all_modes(dir.path(), "SparseMade", sparse, cfg, |at, code, v| {
+        assert_eq!(code, Some(12), "{at}: {v}");
+        assert_eq!(v["violation"]["property"], "PhaseZero", "{at}: {v}");
+        assert_eq!(
+            trace_of(v, "x"),
+            ["<<\"zz\", 0>>", "<<\"zz\", 0>>"],
+            "{at}: {v}"
+        );
+        let s = "{<<\"zz\", 0>>, <<\"aa\", 0>>}";
+        assert_eq!(trace_of(v, "s"), [s, s], "{at}: {v}");
+        let stopped = &v["runner"]["stopped_bfs"];
+        let at_stop = ["generated", "distinct", "depth"].map(|k| stopped[k].as_u64());
+        assert_eq!(at_stop, [Some(2), Some(2), Some(2)], "{at}: {v}");
     });
 }

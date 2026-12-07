@@ -657,6 +657,10 @@ pub struct Builtins {
     made_models: RefCell<BTreeSet<String>>,
     /// The records TLC's Java built, each with its fields in the order the Java lists them
     java_records: RefCell<Vec<(CV, Vec<String>)>>,
+    /// The field names, sorted by their text, of each record the spec or the Java built
+    /// with its fields out of TLC's order of names, which TLC holds in that order until it
+    /// normalizes the record (`HeldFields`); only grows, a probe's included
+    unsorted: RefCell<BTreeSet<Vec<String>>>,
     /// The order TLC prints the members of sets, records and functions in
     order: TlcOrder,
 }
@@ -721,26 +725,111 @@ impl Builtins {
         self.config.jvm.cdot_disabled()
     }
 
-    /// `v` as TLC's `ToString` and `PrintT` write it, in TLC's order
-    pub fn tlc_string(&self, v: &CV) -> String {
-        self.with_printer(|p| to_tlc_string_in(v, Some(p)))
+    /// `v` as `Print` and `PrintT` write it, which deep-normalize a copy of it first, so
+    /// every record lists its fields in TLC's order of their names
+    pub fn normalized_string(&self, v: &CV) -> String {
+        // a value held normalized has no record whose order is unknown
+        self.printer(|p| to_tlc_string_in(v, Some(p), HeldFields::NORMALIZED))
+            .0
     }
 
-    /// `f` with the order TLC prints values in (`Printer`)
-    fn with_printer<T>(&self, f: impl FnOnce(&Printer) -> T) -> T {
+    /// `v`, held as `held`, as TLC's `ToString` writes it, which does not normalize it: in
+    /// TLC's order, but each record not normalized in the order it was built
+    pub fn held_string(&self, v: &CV, held: &HeldFields) -> R<String> {
+        self.printed(|p| to_tlc_string_in(v, Some(p), held))
+    }
+
+    /// `f` with the order TLC prints values in (`Printer`), and the fields of a record it
+    /// printed whose order TLC may hold either way, if any
+    fn printer<T>(&self, f: impl FnOnce(&Printer) -> T) -> (T, Option<Vec<String>>) {
         let java = self.java_records.borrow();
-        f(&Printer {
+        let unsorted = self.unsorted.borrow();
+        let p = Printer {
             order: &self.order,
             java: &java,
-        })
+            unsorted: &unsorted,
+            unknown: RefCell::new(None),
+        };
+        let out = f(&p);
+        (out, p.unknown.into_inner())
     }
 
-    /// The string the Json module's `write` makes of `v`, in the order TLC lists values,
-    /// interned as TLC interns each string value it makes (see `ToString`)
-    fn json(&self, v: &CV, write: fn(&CV, Option<&Printer>) -> R<Json>) -> R<CV> {
-        let s = self.with_printer(|p| write(v, Some(p)))?.0;
-        if self.evaluates_once() {
-            self.order.intern(&s);
+    /// `f` with the order TLC prints values in (`Printer`), or why that order is not known
+    fn printed<T>(&self, f: impl FnOnce(&Printer) -> T) -> R<T> {
+        match self.printer(f) {
+            (_, Some(names)) => Err(format!(
+                "a value holding a record with the fields {names:?}, which TLC may hold in the order it was built or sorted by name, as the spec builds one with those fields out of TLC's order of names: the generator cannot tell which TLC prints"
+            )),
+            (out, None) => Ok(out),
+        }
+    }
+
+    /// Notes a record built with its fields in the order `names`, which TLC holds in that
+    /// order until it normalizes it (`HeldFields`), where that is not TLC's order of names
+    pub fn note_built(&self, names: &[&str]) {
+        let sorted = names
+            .windows(2)
+            .all(|w| crate::cv::name_cmp(w[0], w[1]) == std::cmp::Ordering::Less);
+        if !sorted {
+            self.note_unsorted(names.iter().copied());
+        }
+    }
+
+    /// Notes the function `f @@ g` with keys `both`, `f`'s keys `f` and then `g`'s new ones,
+    /// each `f` and `g` in TLC's order of names, as TLC holds it unnormalized
+    /// (`TLC.CombineFcn`), where that order or the order TLC holds `f` or `g` in, as one
+    /// such function itself, may not be TLC's order of names
+    pub fn note_combined(&self, f: &[String], g: &[String], both: &[String]) {
+        let key = |ns: &[String]| {
+            let mut k = ns.to_vec();
+            k.sort();
+            k
+        };
+        let unsorted = self.unsorted.borrow();
+        let held_unsorted = unsorted.contains(&key(f)) || unsorted.contains(&key(g));
+        drop(unsorted);
+        let names: Vec<&str> = both.iter().map(String::as_str).collect();
+        if held_unsorted {
+            self.note_unsorted(names);
+        } else {
+            self.note_built(&names);
+        }
+    }
+
+    /// Notes a record TLC may hold with its fields `names` in some order other than its
+    /// order of names
+    pub fn note_unsorted<'n>(&self, names: impl IntoIterator<Item = &'n str>) {
+        let mut key: Vec<String> = names.into_iter().map(String::from).collect();
+        if key.len() < 2 {
+            return;
+        }
+        key.sort();
+        self.unsorted.borrow_mut().insert(key);
+    }
+
+    /// Notes each record in `v` with two or more fields, which a Java built in an order
+    /// the generator does not keep
+    fn note_unsorted_in(&self, v: &CV) {
+        match v {
+            CV::Rec(fs) => {
+                self.note_unsorted(fs.iter().map(|(n, _)| n.as_str()));
+                fs.iter().for_each(|(_, x)| self.note_unsorted_in(x));
+            }
+            CV::Tup(xs) | CV::Set(xs) => xs.iter().for_each(|x| self.note_unsorted_in(x)),
+            CV::Fun(kv) => kv.iter().for_each(|(k, x)| {
+                self.note_unsorted_in(k);
+                self.note_unsorted_in(x);
+            }),
+            _ => {}
+        }
+    }
+
+    /// The string the Json module's `write` makes of `v`, held as `held`, in the order TLC
+    /// lists values, interned as TLC interns each string value it makes (see `ToString`)
+    fn json(&self, v: &CV, held: &HeldFields, write: JsonWriter) -> R<CV> {
+        let s = self.printed(|p| write(v, Some(p), held))??.0;
+        if let Some(at) = self.made_at() {
+            self.order.intern(&s, at)?;
         }
         Ok(CV::Str(s))
     }
@@ -881,6 +970,16 @@ impl Builtins {
     /// when TLC interns it
     pub fn evaluates_once(&self) -> bool {
         self.in_frame() || self.startup.get()
+    }
+
+    /// When TLC makes, and interns, a string the current evaluation makes, if it is one TLC
+    /// performs once (`evaluates_once`)
+    pub fn made_at(&self) -> Option<crate::cv::MadeAt> {
+        use crate::cv::MadeAt;
+        self.evaluates_once().then(|| match self.in_post() {
+            true => MadeAt::AfterSearch,
+            false => MadeAt::Startup,
+        })
     }
 
     /// Whether a POSTCONDITION encloses the current evaluation
@@ -1161,7 +1260,7 @@ impl Builtins {
         let written = self.write_file(path, text.as_bytes(), false, mkdirs, OP);
         if written.is_ok() {
             let line = CV::Str(format!("CounterExample written: {shown}"));
-            self.print(self.tlc_string(&line), OP);
+            self.print(self.normalized_string(&line), OP);
         }
         self.leave(true, &name)?;
         written.map(Ok)
@@ -1201,16 +1300,20 @@ impl Builtins {
         Ok((self.view(&p) == FileWas::Dir).then_some(Unwritable::DirAtPath))
     }
 
-    /// `PrintT(v)`, TRUE
+    /// `PrintT(v)`, TRUE, printing `v` as TLC's deep-normalized copy of it
     pub fn print_t(&self, v: &CV) -> CV {
-        self.print(self.tlc_string(v), "PrintT");
+        self.print(self.normalized_string(v), "PrintT");
         CV::Bool(true)
     }
 
-    /// `Print(out, v)`, which is `v`
+    /// `Print(out, v)`, which is `v`, printing each as TLC's deep-normalized copy of it
     pub fn print2(&self, out: &CV, v: &CV) -> CV {
         self.print(
-            format!("{}  {}", self.tlc_string(out), self.tlc_string(v)),
+            format!(
+                "{}  {}",
+                self.normalized_string(out),
+                self.normalized_string(v)
+            ),
             "Print",
         );
         v.clone()
@@ -1239,19 +1342,20 @@ impl Builtins {
 
     /// A TLC module operator `op` applied to constant `args`, or `None` when `op` is not one
     /// this evaluates (or takes other arguments)
-    pub fn tlc(&self, op: &str, args: &[CV]) -> Option<R<CV>> {
-        self.tlc_op(op, args).map(|r| r.map_err(|m| self.fail(m)))
+    pub fn tlc(&self, op: &str, args: &[CV], held: &[HeldFields]) -> Option<R<CV>> {
+        self.tlc_op(op, args, held)
+            .map(|r| r.map_err(|m| self.fail(m)))
     }
 
-    fn tlc_op(&self, op: &str, args: &[CV]) -> Option<R<CV>> {
+    fn tlc_op(&self, op: &str, args: &[CV], held: &[HeldFields]) -> Option<R<CV>> {
+        let held = |i: usize| held.get(i).unwrap_or(HeldFields::UNKNOWN);
         Some(match (op, args) {
-            ("ToString", [v]) => {
-                let s = self.tlc_string(v);
-                if self.evaluates_once() {
-                    self.order.intern(&s);
+            ("ToString", [v]) => self.held_string(v, held(0)).and_then(|s| {
+                if let Some(at) = self.made_at() {
+                    self.order.intern(&s, at)?;
                 }
                 Ok(CV::Str(s))
-            }
+            }),
             ("TLCEval", [v]) => Ok(v.clone()),
             ("Permutations", [s]) => permutations(s),
             ("RandomElement", [s]) => self.random_element(s),
@@ -1774,12 +1878,13 @@ impl Builtins {
     /// `Module!Op`, applied to constant `args`, where `fcns` tells which of them TLC holds as functions
     /// rather than as the tuples or records they equal; `None` when the generator does not
     /// compute it
-    pub fn java(&self, op: &str, args: &[CV], fcns: &[bool]) -> Option<R<CV>> {
-        self.java_op(op, args, fcns)
+    pub fn java(&self, op: &str, args: &[CV], fcns: &[bool], held: &[HeldFields]) -> Option<R<CV>> {
+        self.java_op(op, args, fcns, held)
             .map(|r| r.map_err(|m| self.fail(m)))
     }
 
-    fn java_op(&self, op: &str, args: &[CV], fcns: &[bool]) -> Option<R<CV>> {
+    fn java_op(&self, op: &str, args: &[CV], fcns: &[bool], held: &[HeldFields]) -> Option<R<CV>> {
+        let held = |i: usize| held.get(i).unwrap_or(HeldFields::UNKNOWN);
         if let Some(r) = self.java_classes(op, args, fcns) {
             return Some(r);
         }
@@ -1807,16 +1912,16 @@ impl Builtins {
                 .map(|i| CV::Int(i as i64))
                 .map_err(|_| eval_error(format!("atoi of \"{s}\""))),
             ("IOUtils!atoi", [v]) => Err(eval_error(format!("atoi of a non-string {v}"))),
-            ("Json!ToJson", [v]) => self.json(v, json_node),
-            ("Json!ToJsonArray", [v]) => self.json(v, json_array),
-            ("Json!ToJsonObject", [v]) => self.json(v, json_object),
-            ("Json!JsonSerialize", [CV::Str(p), v]) => self.json_serialize(p, v),
-            ("Json!ndJsonSerialize", [CV::Str(p), v]) => self.nd_json_serialize(p, v),
+            ("Json!ToJson", [v]) => self.json(v, held(0), json_node),
+            ("Json!ToJsonArray", [v]) => self.json(v, held(0), json_array),
+            ("Json!ToJsonObject", [v]) => self.json(v, held(0), json_object),
+            ("Json!JsonSerialize", [CV::Str(p), v]) => self.json_serialize(p, v, held(1)),
+            ("Json!ndJsonSerialize", [CV::Str(p), v]) => self.nd_json_serialize(p, v, held(1)),
             ("Json!JsonDeserialize", [CV::Str(p)]) => self.json_deserialize(p),
             ("Json!ndJsonDeserialize", [CV::Str(p)]) => self.nd_json_deserialize(p),
-            ("CSV!CSVWrite", [CV::Str(t), v, CV::Str(p)]) => self.csv_write(t, v, p),
+            ("CSV!CSVWrite", [CV::Str(t), v, CV::Str(p)]) => self.csv_write(t, v, p, held(1)),
             ("CSV!CSVWriteRecord", [r, CV::Str(d), CV::Bool(h), CV::Str(p)]) => {
-                self.csv_write_record(r, d, *h, p)
+                self.csv_write_record(r, d, *h, p, held(0))
             }
             ("CSV!CSVRead", [cols, CV::Str(d), CV::Str(p)]) => self.csv_read(cols, d, p),
             ("CSV!CSVRecords", [CV::Str(p)]) => self.csv_records(p),
@@ -2212,7 +2317,7 @@ impl Builtins {
             "FromCBOR",
             &|m| self.has_model(m),
             &self.order,
-            self.evaluates_once(),
+            self.made_at(),
         )
     }
 
@@ -2253,30 +2358,30 @@ impl Builtins {
             &op,
             &|m| self.has_model(m),
             &self.order,
-            self.evaluates_once(),
+            self.made_at(),
         )
     }
 
-    fn json_serialize(&self, path: &str, v: &CV) -> R<CV> {
+    fn json_serialize(&self, path: &str, v: &CV, held: &HeldFields) -> R<CV> {
         if !matches!(v, CV::Tup(_) | CV::Rec(_)) {
             return Err(eval_error(format!(
                 "JsonSerialize of {v}, which is not a sequence or record"
             )));
         }
-        let text = self.with_printer(|p| json_node(v, Some(p)))?.0;
+        let text = self.printed(|p| json_node(v, Some(p), held))??.0;
         self.write_file(path, text.as_bytes(), false, true, "JsonSerialize")?;
         Ok(CV::Bool(true))
     }
 
-    fn nd_json_serialize(&self, path: &str, v: &CV) -> R<CV> {
+    fn nd_json_serialize(&self, path: &str, v: &CV, held: &HeldFields) -> R<CV> {
         let CV::Tup(xs) = v else {
             return Err(eval_error(format!(
                 "ndJsonSerialize of {v}, which is not a sequence"
             )));
         };
         let mut text = String::new();
-        for x in xs {
-            text.push_str(&self.with_printer(|p| json_node(x, Some(p)))?.0);
+        for (i, x) in xs.iter().enumerate() {
+            text.push_str(&self.printed(|p| json_node(x, Some(p), held.elem(i)))??.0);
             text.push('\n');
         }
         self.write_file(path, text.as_bytes(), false, true, "ndJsonSerialize")?;
@@ -2287,7 +2392,10 @@ impl Builtins {
         let text = self.read_file(path, "JsonDeserialize")?;
         let j: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| eval_error(format!("JsonDeserialize: {path}: {e}")))?;
-        from_json(&j)
+        let v = from_json(&j)?;
+        // the Java builds each record with its fields in the file's order
+        self.note_unsorted_in(&v);
+        Ok(v)
     }
 
     fn nd_json_deserialize(&self, path: &str) -> R<CV> {
@@ -2304,33 +2412,43 @@ impl Builtins {
             })?;
             out.push(from_json(&j)?);
         }
-        Ok(CV::Tup(out))
+        let v = CV::Tup(out);
+        self.note_unsorted_in(&v);
+        Ok(v)
     }
 
-    fn csv_write(&self, template: &str, v: &CV, path: &str) -> R<CV> {
+    fn csv_write(&self, template: &str, v: &CV, path: &str, held: &HeldFields) -> R<CV> {
         let CV::Tup(xs) = v else {
             return Err(eval_error(format!(
                 "CSVWrite of {v}, which is not a sequence"
             )));
         };
-        let params: Vec<String> = xs.iter().map(|x| self.tlc_string(x)).collect();
+        let params: Vec<String> = xs
+            .iter()
+            .enumerate()
+            .map(|(i, x)| self.held_string(x, held.elem(i)))
+            .collect::<R<_>>()?;
         let mut line = java_format(template, &params)?;
         line.push_str(if cfg!(windows) { "\r\n" } else { "\n" });
         self.write_file(path, line.as_bytes(), true, false, "CSVWrite")?;
         Ok(CV::Bool(true))
     }
+
     /// CSVWriteRecord: the record's field names (when `headers` holds) and then its values,
     /// each as TLC prints it, joined by `delim`, appended as lines
-    fn csv_write_record(&self, r: &CV, delim: &str, headers: bool, path: &str) -> R<CV> {
+    fn csv_write_record(
+        &self,
+        r: &CV,
+        delim: &str,
+        headers: bool,
+        path: &str,
+        held: &HeldFields,
+    ) -> R<CV> {
         let fields = record_fields(r)
             .ok_or_else(|| eval_error(format!("CSVWriteRecord of {r}, which is not a record")))?;
-        // TLC writes the fields in its order of their names, which is when it first saw them
-        let java = self.java_records.borrow();
-        let printer = Printer {
-            order: &self.order,
-            java: &java,
-        };
-        let fields = record_in_order(r, &fields, Some(&printer));
+        // TLC writes the fields as it holds the record (`HeldFields`), which is in its order of
+        // their names once it normalized it
+        let fields = self.printed(|p| record_in_order(r, &fields, Some(p), held))?;
         let nl = if cfg!(windows) { "\r\n" } else { "\n" };
         let mut text = String::new();
         if headers {
@@ -2338,7 +2456,10 @@ impl Builtins {
             text.push_str(&names.join(delim));
             text.push_str(nl);
         }
-        let vals: Vec<String> = fields.iter().map(|(_, v)| self.tlc_string(v)).collect();
+        let vals: Vec<String> = fields
+            .iter()
+            .map(|(n, v)| self.held_string(v, held.field(n)))
+            .collect::<R<_>>()?;
         text.push_str(&vals.join(delim));
         text.push_str(nl);
         self.write_file(path, text.as_bytes(), true, false, "CSVWriteRecord")?;
@@ -2452,10 +2573,10 @@ impl Builtins {
                 .into_iter()
                 // TLC passes a string as it is and any other value as it prints it
                 .map(|(k, v)| match v {
-                    CV::Str(s) => (k, s),
-                    v => (k, self.tlc_string(&v)),
+                    CV::Str(s) => Ok((k, s)),
+                    v => Ok((k, self.held_string(&v, HeldFields::UNKNOWN)?)),
                 })
-                .collect(),
+                .collect::<R<_>>()?,
         };
         if argv.is_empty() {
             return Err(eval_error(format!("{op} of an empty command")));
@@ -3569,40 +3690,125 @@ pub fn sort_seq(xs: Vec<CV>, mut less: impl FnMut(&CV, &CV) -> R<bool>) -> R<CV>
     Ok(CV::Tup(out))
 }
 
-/// `v` as TLC prints it normalized: a `CV` already lists its names in TLC's order, so only
-/// a value TLC built unnormalized (`to_tlc_string_in` with a `Printer`) prints otherwise
+/// `v` as TLC prints it normalized: a `CV` lists its names in TLC's order, so only a value
+/// TLC holds unnormalized (`to_tlc_string_in` with a `Printer`) prints otherwise
 pub fn to_tlc_string(v: &CV) -> String {
-    to_tlc_string_in(v, None)
+    to_tlc_string_in(v, None, HeldFields::NORMALIZED)
 }
 
-/// `v` as TLC writes it, with sets, records and functions in TLC's order `ord` where it is
-/// known: TLC normalizes a value before it prints it, and orders strings, field names and
-/// model values by when it first saw them
-pub fn to_tlc_string_in(v: &CV, ord: Option<&Printer>) -> String {
+/// `v`, held as `held`, as TLC writes it, with sets, records and functions in TLC's order
+/// `ord` where it is known: TLC normalizes a set before it prints it, and orders strings,
+/// field names and model values by when it first saw them, but prints a record it has not
+/// normalized in the order it was built (`HeldFields`)
+pub fn to_tlc_string_in(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> String {
     let mut s = String::new();
-    write_tlc(&mut s, v, ord);
+    write_tlc(&mut s, v, ord, held);
     s
 }
 
-/// How TLC orders what it prints: the model's order of names, and the records its Java
-/// built, which keep the Java's order of their fields
-pub struct Printer<'a> {
-    pub order: &'a TlcOrder,
-    /// Each record TLC's Java built, with its fields as the Java lists them
-    pub java: &'a [(CV, Vec<String>)],
+/// How TLC holds the records in a value it prints or writes without normalizing it
+/// (`ToString`, the Json writers, `CSVWrite`): TLC builds a record with its fields in the
+/// order its constructor writes them and keeps that order until it normalizes the record,
+/// as comparing, fingerprinting or deep-normalizing it does (`RecordValue.normalize`),
+/// which sorts them by when TLC interned each name. A `CV` keeps only the normalized order,
+/// so the caller tells how TLC holds the value from where it comes from
+#[derive(Clone, Debug, PartialEq)]
+pub enum HeldFields {
+    /// Every record in it normalized, as in a constant definition TLC computed at startup
+    /// (`SpecProcessor.evalConstantDefn`) and in what `Print` deep-normalizes
+    Normalized,
+    /// A record a constructor builds right there, its fields as written, each held as given
+    Record(Vec<(String, HeldFields)>),
+    /// A tuple built right there, each element held as given
+    Tuple(Vec<HeldFields>),
+    /// Not known, so a record some constructor builds with its fields out of TLC's order
+    /// may be held either way
+    Unknown,
 }
 
-fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>) {
-    let list = |o: &mut String, xs: &[CV], open: &str, close: &str| {
-        o.push_str(open);
-        for (i, x) in xs.iter().enumerate() {
-            if i > 0 {
-                o.push_str(", ");
-            }
-            write_tlc(o, x, ord);
+impl HeldFields {
+    pub const NORMALIZED: &'static HeldFields = &HeldFields::Normalized;
+    pub const UNKNOWN: &'static HeldFields = &HeldFields::Unknown;
+
+    /// How field `name` of a record held as this is held
+    fn field(&self, name: &str) -> &HeldFields {
+        match self {
+            HeldFields::Normalized => HeldFields::NORMALIZED,
+            HeldFields::Record(fs) => fs
+                .iter()
+                .find(|(n, _)| n == name)
+                .map_or(HeldFields::UNKNOWN, |(_, h)| h),
+            _ => HeldFields::UNKNOWN,
         }
-        o.push_str(close);
-    };
+    }
+
+    /// How element `i` (0-based) of a tuple held as this is held
+    pub fn elem(&self, i: usize) -> &HeldFields {
+        match self {
+            HeldFields::Normalized => HeldFields::NORMALIZED,
+            HeldFields::Tuple(xs) => xs.get(i).unwrap_or(HeldFields::UNKNOWN),
+            _ => HeldFields::UNKNOWN,
+        }
+    }
+
+    /// How a member of a set, or a key or value of a function, held as this is held: a set
+    /// TLC normalizes compares its members, normalizing some but not all of their records
+    fn member(&self) -> &HeldFields {
+        match self {
+            HeldFields::Normalized => HeldFields::NORMALIZED,
+            _ => HeldFields::UNKNOWN,
+        }
+    }
+}
+
+/// How TLC orders what it prints: the model's order of names, the records its Java built,
+/// which keep the Java's order of their fields, and the records built out of that order
+pub struct Printer<'a> {
+    order: &'a TlcOrder,
+    /// Each record TLC's Java built, with its fields as the Java lists them
+    java: &'a [(CV, Vec<String>)],
+    /// The field names of each record built out of TLC's order (`Builtins::note_built`)
+    unsorted: &'a BTreeSet<Vec<String>>,
+    /// The fields of the first record printed whose order TLC may hold either way
+    unknown: RefCell<Option<Vec<String>>>,
+}
+
+impl Printer<'_> {
+    /// Record `v`'s fields `fs`, held as `held`, in the order TLC prints them: as built for
+    /// a record built right there, as the Java listed them for one the Java built, else in
+    /// TLC's order of names, which `fs` keeps. A record no constructor builds out of that
+    /// order is held in it either way; any other record not known normalized is noted as
+    /// one whose order is not known
+    fn fields(&self, v: &CV, fs: &[(String, CV)], held: &HeldFields) -> Vec<(String, CV)> {
+        match held {
+            HeldFields::Normalized => return fs.to_vec(),
+            HeldFields::Record(written)
+                if written.len() == fs.len()
+                    && written.iter().all(|(n, _)| fs.iter().any(|(f, _)| f == n)) =>
+            {
+                return written
+                    .iter()
+                    .filter_map(|(n, _)| fs.iter().find(|(f, _)| f == n).cloned())
+                    .collect();
+            }
+            _ => {}
+        }
+        if let Some((_, java)) = self.java.iter().find(|(x, _)| x == v) {
+            return java
+                .iter()
+                .filter_map(|n| fs.iter().find(|(f, _)| f == n).cloned())
+                .collect();
+        }
+        let mut names: Vec<String> = fs.iter().map(|(n, _)| n.clone()).collect();
+        names.sort();
+        if self.unsorted.contains(&names) {
+            self.unknown.borrow_mut().get_or_insert(names);
+        }
+        fs.to_vec()
+    }
+}
+
+fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) {
     match v {
         CV::Bool(b) => o.push_str(if *b { "TRUE" } else { "FALSE" }),
         CV::Int(i) => {
@@ -3624,38 +3830,56 @@ fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>) {
             o.push('"');
         }
         CV::Model(m) => o.push_str(m),
-        CV::Tup(xs) => list(o, xs, "<<", ">>"),
-        CV::Set(xs) => match ord.and_then(|t| t.order.sort(xs)) {
-            Some(sorted) => list(o, &sorted, "{", "}"),
-            None => list(o, xs, "{", "}"),
-        },
+        CV::Tup(xs) => {
+            o.push_str("<<");
+            for (i, x) in xs.iter().enumerate() {
+                if i > 0 {
+                    o.push_str(", ");
+                }
+                write_tlc(o, x, ord, held.elem(i));
+            }
+            o.push_str(">>");
+        }
+        CV::Set(xs) => {
+            let member = held.member();
+            let sorted = ord.and_then(|t| t.order.sort(xs));
+            o.push('{');
+            for (i, x) in sorted.as_deref().unwrap_or(xs).iter().enumerate() {
+                if i > 0 {
+                    o.push_str(", ");
+                }
+                write_tlc(o, x, ord, member);
+            }
+            o.push('}');
+        }
         // TLC prints a function from strings as a record only when every string is a name
         CV::Rec(fs) if !fs.iter().all(|(n, _)| is_field_name(n)) => {
-            let fs = record_in_order(v, fs, ord);
+            let fs = record_in_order(v, fs, ord, held);
             o.push('(');
             for (i, (n, x)) in fs.iter().enumerate() {
                 if i > 0 {
                     o.push_str(" @@ ");
                 }
-                write_tlc(o, &CV::Str(n.clone()), ord);
+                write_tlc(o, &CV::Str(n.clone()), ord, HeldFields::NORMALIZED);
                 o.push_str(" :> ");
-                write_tlc(o, x, ord);
+                write_tlc(o, x, ord, held.field(n));
             }
             o.push(')');
         }
         CV::Rec(fs) => {
-            let fs = record_in_order(v, fs, ord);
+            let fs = record_in_order(v, fs, ord, held);
             o.push('[');
             for (i, (n, x)) in fs.iter().enumerate() {
                 if i > 0 {
                     o.push_str(", ");
                 }
                 let _ = write!(o, "{n} |-> ");
-                write_tlc(o, x, ord);
+                write_tlc(o, x, ord, held.field(n));
             }
             o.push(']');
         }
         CV::Fun(kv) => {
+            let member = held.member();
             let kv = ord
                 .and_then(|t| t.order.sort_graph(kv.clone()))
                 .unwrap_or_else(|| kv.clone());
@@ -3664,19 +3888,16 @@ fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>) {
                 if i > 0 {
                     o.push_str(" @@ ");
                 }
-                write_tlc(o, k, ord);
+                write_tlc(o, k, ord, member);
                 o.push_str(" :> ");
-                write_tlc(o, x, ord);
+                write_tlc(o, x, ord, member);
             }
             o.push(')');
         }
         // TLC lists a finite set it holds described, such as [S -> T], when it prints it
         CV::Sym(s) => match v.elems() {
-            Ok(xs) => match ord.and_then(|t| t.order.sort(&xs)) {
-                Some(sorted) => list(o, &sorted, "{", "}"),
-                None => list(o, &xs, "{", "}"),
-            },
-            Err(_) => write_sym(o, s, ord),
+            Ok(xs) => write_tlc(o, &CV::Set(xs), ord, held),
+            Err(_) => write_sym(o, s, ord, held.member()),
         },
     }
 }
@@ -3688,21 +3909,16 @@ fn is_field_name(s: &str) -> bool {
         && s.chars().any(|c| c.is_ascii_alphabetic())
 }
 
-/// Record `v`'s fields `fs` in the order TLC prints them: as its Java listed them for a
-/// record the Java built, else in TLC's order of names where it is known, else as held (by
-/// name). A record the spec builds equal to one the Java built prints as the Java's does
-fn record_in_order(v: &CV, fs: &[(String, CV)], ord: Option<&Printer>) -> Vec<(String, CV)> {
-    if let Some((_, java)) = ord.and_then(|p| p.java.iter().find(|(x, _)| x == v)) {
-        return java
-            .iter()
-            .filter_map(|n| fs.iter().find(|(f, _)| f == n).cloned())
-            .collect();
-    }
-    // a name the table lacks may be one TLC's Java interned itself, which may come before
-    // the spec's names rather than after them
-    let names: Vec<CV> = fs.iter().map(|(n, _)| CV::Str(n.clone())).collect();
-    match ord.and_then(|t| t.order.members(&names.iter().collect::<Vec<_>>())) {
-        Some(ix) => ix.into_iter().map(|i| fs[i].clone()).collect(),
+/// Record `v`'s fields `fs`, held as `held`, in the order TLC prints them (`Printer::fields`),
+/// or as held (by name) without a `Printer`
+fn record_in_order(
+    v: &CV,
+    fs: &[(String, CV)],
+    ord: Option<&Printer>,
+    held: &HeldFields,
+) -> Vec<(String, CV)> {
+    match ord {
+        Some(p) => p.fields(v, fs, held),
         None => fs.to_vec(),
     }
 }
@@ -3719,13 +3935,14 @@ fn in_tlc_order(fs: &[(String, CV)], ord: &TlcOrder, op: &str) -> R<Vec<(String,
     Ok(ix.into_iter().map(|i| fs[i].clone()).collect())
 }
 
-fn write_sym(o: &mut String, s: &Sym, ord: Option<&Printer>) {
+/// A described set as TLC prints it, each value in it held as `held`
+fn write_sym(o: &mut String, s: &Sym, ord: Option<&Printer>, held: &HeldFields) {
     let join = |o: &mut String, xs: &[CV], sep: &str| {
         for (i, x) in xs.iter().enumerate() {
             if i > 0 {
                 o.push_str(sep);
             }
-            write_tlc(o, x, ord);
+            write_tlc(o, x, ord, held);
         }
     };
     match s {
@@ -3735,19 +3952,19 @@ fn write_sym(o: &mut String, s: &Sym, ord: Option<&Printer>) {
         Sym::Str => o.push_str("STRING"),
         Sym::Seq(e) => {
             o.push_str("Seq(");
-            write_tlc(o, e, ord);
+            write_tlc(o, e, ord, held);
             o.push(')');
         }
         Sym::FuncSet(d, c) => {
             o.push('[');
-            write_tlc(o, d, ord);
+            write_tlc(o, d, ord, held);
             o.push_str(" -> ");
-            write_tlc(o, c, ord);
+            write_tlc(o, c, ord, held);
             o.push(']');
         }
         Sym::Subset(b) => {
             o.push_str("SUBSET ");
-            write_tlc(o, b, ord);
+            write_tlc(o, b, ord, held);
         }
         Sym::RecSet(fs) => {
             o.push('[');
@@ -3756,20 +3973,20 @@ fn write_sym(o: &mut String, s: &Sym, ord: Option<&Printer>) {
                     o.push_str(", ");
                 }
                 let _ = write!(o, "{n} : ");
-                write_tlc(o, x, ord);
+                write_tlc(o, x, ord, held);
             }
             o.push(']');
         }
         Sym::Product(xs) => join(o, xs, " \\X "),
         Sym::Cup(xs) => join(o, xs, " \\cup "),
         Sym::Diff(a, b) => {
-            write_tlc(o, a, ord);
+            write_tlc(o, a, ord, held);
             o.push_str(" \\ ");
-            write_tlc(o, b, ord);
+            write_tlc(o, b, ord, held);
         }
         Sym::Perms(b) => {
             o.push_str("Permutations(");
-            write_tlc(o, b, ord);
+            write_tlc(o, b, ord, held);
             o.push(')');
         }
     }
@@ -3777,6 +3994,9 @@ fn write_sym(o: &mut String, s: &Sym, ord: Option<&Printer>) {
 
 /// JSON text, as Gson writes it compactly
 pub struct Json(pub String);
+
+/// One of the Json module's writers (`json_node`, `json_array`, `json_object`)
+type JsonWriter = fn(&CV, Option<&Printer>, &HeldFields) -> R<Json>;
 
 fn json_string(o: &mut String, s: &str) {
     o.push('"');
@@ -3802,12 +4022,12 @@ fn json_string(o: &mut String, s: &str) {
     o.push('"');
 }
 
-/// `v` as the Json module's `getNode` converts it: records and functions as objects (a
-/// function on 1..n as an array), sequences and sets as arrays, model values as strings,
-/// each set, record and function in the order TLC lists it (`Printer`)
-fn json_node(v: &CV, ord: Option<&Printer>) -> R<Json> {
+/// `v`, held as `held`, as the Json module's `getNode` converts it: records and functions as
+/// objects (a function on 1..n as an array), sequences and sets as arrays, model values as
+/// strings, each set, record and function in the order TLC lists it (`Printer`)
+fn json_node(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<Json> {
     let mut o = String::new();
-    write_json(&mut o, v, ord)?;
+    write_json(&mut o, v, ord, held)?;
     Ok(Json(o))
 }
 
@@ -3817,42 +4037,58 @@ fn json_members(v: &CV, ord: Option<&Printer>) -> R<Vec<CV>> {
     Ok(ord.and_then(|p| p.order.sort(&xs)).unwrap_or(xs))
 }
 
-fn write_json(o: &mut String, v: &CV, ord: Option<&Printer>) -> R<()> {
+fn write_json(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<()> {
     match v {
         CV::Bool(b) => o.push_str(if *b { "true" } else { "false" }),
         CV::Int(i) => {
             let _ = write!(o, "{i}");
         }
         CV::Str(s) | CV::Model(s) => json_string(o, s),
-        CV::Tup(xs) => write_json_array(o, xs, ord)?,
-        CV::Set(_) | CV::Sym(_) => write_json_array(o, &json_members(v, ord)?, ord)?,
-        CV::Rec(_) | CV::Fun(_) => write_json_object(o, v, ord)?,
+        CV::Tup(xs) => write_json_array(o, xs, ord, held, true)?,
+        CV::Set(_) | CV::Sym(_) => write_json_array(o, &json_members(v, ord)?, ord, held, false)?,
+        CV::Rec(_) | CV::Fun(_) => write_json_object(o, v, ord, held)?,
     }
     Ok(())
 }
 
-fn write_json_array(o: &mut String, xs: &[CV], ord: Option<&Printer>) -> R<()> {
+/// The values `xs` as a JSON array: a tuple's elements (`tuple`) or a set's members, of a
+/// value held as `held`
+fn write_json_array(
+    o: &mut String,
+    xs: &[CV],
+    ord: Option<&Printer>,
+    held: &HeldFields,
+    tuple: bool,
+) -> R<()> {
     o.push('[');
     for (i, x) in xs.iter().enumerate() {
         if i > 0 {
             o.push(',');
         }
-        write_json(o, x, ord)?;
+        let h = if tuple { held.elem(i) } else { held.member() };
+        write_json(o, x, ord, h)?;
     }
     o.push(']');
     Ok(())
 }
 
-/// A record or function as a JSON object: a key that is not a string is written as TLC
-/// prints it, and a tuple's keys are its 0-based positions, as `getObjectNode` writes them.
-/// A record's fields come in the order TLC prints them (`record_in_order`)
-fn write_json_object(o: &mut String, v: &CV, ord: Option<&Printer>) -> R<()> {
-    let pairs: Vec<(String, CV)> = match v {
-        CV::Rec(fs) => record_in_order(v, fs, ord),
+/// A record or function, held as `held`, as a JSON object: a key that is not a string is
+/// written as TLC prints it, and a tuple's keys are its 0-based positions, as
+/// `getObjectNode` writes them. A record's fields come in the order TLC holds them
+/// (`record_in_order`)
+fn write_json_object(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<()> {
+    let pairs: Vec<(String, CV, &HeldFields)> = match v {
+        CV::Rec(fs) => record_in_order(v, fs, ord, held)
+            .into_iter()
+            .map(|(n, x)| {
+                let h = held.field(&n);
+                (n, x, h)
+            })
+            .collect(),
         CV::Tup(xs) => xs
             .iter()
             .enumerate()
-            .map(|(i, x)| (i.to_string(), x.clone()))
+            .map(|(i, x)| (i.to_string(), x.clone(), held.elem(i)))
             .collect(),
         CV::Fun(kv) => ord
             .and_then(|p| p.order.sort_graph(kv.clone()))
@@ -3861,42 +4097,44 @@ fn write_json_object(o: &mut String, v: &CV, ord: Option<&Printer>) -> R<()> {
             .map(|(k, x)| {
                 let key = match k {
                     CV::Str(s) => s,
-                    k => to_tlc_string_in(&k, ord),
+                    k => to_tlc_string_in(&k, ord, held.member()),
                 };
-                (key, x)
+                (key, x, held.member())
             })
             .collect(),
         _ => return Err(eval_error(format!("{v} as a JSON object"))),
     };
     o.push('{');
-    for (i, (k, x)) in pairs.iter().enumerate() {
+    for (i, (k, x, h)) in pairs.iter().enumerate() {
         if i > 0 {
             o.push(',');
         }
         json_string(o, k);
         o.push(':');
-        write_json(o, x, ord)?;
+        write_json(o, x, ord, h)?;
     }
     o.push('}');
     Ok(())
 }
 
-fn json_array(v: &CV, ord: Option<&Printer>) -> R<Json> {
+fn json_array(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<Json> {
     let mut o = String::new();
     match v {
-        CV::Tup(xs) => write_json_array(&mut o, xs, ord)?,
-        CV::Set(_) | CV::Sym(_) => write_json_array(&mut o, &json_members(v, ord)?, ord)?,
+        CV::Tup(xs) => write_json_array(&mut o, xs, ord, held, true)?,
+        CV::Set(_) | CV::Sym(_) => {
+            write_json_array(&mut o, &json_members(v, ord)?, ord, held, false)?
+        }
         // a function that is not a sequence is an object, as `getArrayNode` falls back to;
         // a record it cannot convert
-        CV::Fun(_) => write_json_object(&mut o, v, ord)?,
+        CV::Fun(_) => write_json_object(&mut o, v, ord, held)?,
         _ => return Err(eval_error(format!("ToJsonArray of {v}"))),
     }
     Ok(Json(o))
 }
 
-fn json_object(v: &CV, ord: Option<&Printer>) -> R<Json> {
+fn json_object(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<Json> {
     let mut o = String::new();
-    write_json_object(&mut o, v, ord)?;
+    write_json_object(&mut o, v, ord, held)?;
     Ok(Json(o))
 }
 
@@ -4310,7 +4548,7 @@ mod tests {
                 (1..=40).map(CV::Int).collect(),
             ))));
             let v = b
-                .tlc("RandomElement", std::slice::from_ref(&set))
+                .tlc("RandomElement", std::slice::from_ref(&set), &[])
                 .unwrap()
                 .unwrap();
             assert!(v.member(&set, &crate::stage::TlcOrder::default()).unwrap());
@@ -4330,20 +4568,24 @@ mod tests {
         );
         b.enter(FrameKind::Assume, "ASSUME");
         let err = b
-            .tlc("RandomElement", &[CV::set(vec![CV::Int(1), CV::Int(2)])])
+            .tlc(
+                "RandomElement",
+                &[CV::set(vec![CV::Int(1), CV::Int(2)])],
+                &[],
+            )
             .unwrap()
             .unwrap_err();
         assert!(err.contains("RandomElement under -seed 7"), "{err}");
 
         let b = Builtins::default();
         let err = b
-            .tlc("RandomElement", &[CV::set(vec![CV::Int(1)])])
+            .tlc("RandomElement", &[CV::set(vec![CV::Int(1)])], &[])
             .unwrap()
             .unwrap_err();
         assert!(err.contains("for each state"), "{err}");
         // a draw in a frame whose value turns out to depend on the state is refused
         b.enter(FrameKind::Def, "D");
-        b.tlc("RandomElement", &[CV::set(vec![CV::Int(1)])])
+        b.tlc("RandomElement", &[CV::set(vec![CV::Int(1)])], &[])
             .unwrap()
             .unwrap();
         let err = b.leave(false, "Pick").err().unwrap();
@@ -4360,11 +4602,11 @@ mod tests {
         b.enter(FrameKind::Assume, "ASSUME");
         b.print_t(&s("hi"));
         assert_eq!(
-            b.tlc("TLCSet", &[CV::Int(1), CV::Int(5)]).unwrap(),
+            b.tlc("TLCSet", &[CV::Int(1), CV::Int(5)], &[]).unwrap(),
             Ok(CV::Bool(true))
         );
-        assert_eq!(b.tlc("TLCGet", &[CV::Int(1)]).unwrap(), Ok(CV::Int(5)));
-        assert_eq!(b.tlc("TLCGet", &[s("level")]).unwrap(), Ok(CV::Int(0)));
+        assert_eq!(b.tlc("TLCGet", &[CV::Int(1)], &[]).unwrap(), Ok(CV::Int(5)));
+        assert_eq!(b.tlc("TLCGet", &[s("level")], &[]).unwrap(), Ok(CV::Int(0)));
         b.leave(true, "ASSUME 1").unwrap();
         assert_eq!(b.take_io().printed, vec!["\"hi\"".to_string()]);
 
@@ -4377,14 +4619,14 @@ mod tests {
 
         // TLCGet("level") outside an ASSUME is refused, and inside a definition evaluated
         // from an ASSUME it keeps the definition from being memoized
-        let err = b.tlc("TLCGet", &[s("level")]).unwrap().unwrap_err();
+        let err = b.tlc("TLCGet", &[s("level")], &[]).unwrap().unwrap_err();
         assert_eq!(
             refused_call(&format!("CONSTRAINT 1: {err}")).as_deref(),
             Some("TLCGet(\"level\")")
         );
         b.enter(FrameKind::Assume, "ASSUME");
         b.enter(FrameKind::Def, "D");
-        b.tlc("TLCGet", &[s("level")]).unwrap().unwrap();
+        b.tlc("TLCGet", &[s("level")], &[]).unwrap().unwrap();
         assert!(!b.leave(true, "Lvl").unwrap().memoize);
         b.leave(true, "ASSUME 2").unwrap();
     }
@@ -4397,7 +4639,7 @@ mod tests {
             ("t".into(), CV::Tup(vec![s("a\nb"), CV::Bool(false)])),
             ("f".into(), CV::fun(vec![(CV::Int(2), CV::Int(0))])),
         ]);
-        let j = json_node(&v, None).unwrap().0;
+        let j = json_node(&v, None, HeldFields::NORMALIZED).unwrap().0;
         assert_eq!(j, r#"{"f":{"2":0},"n":3,"s":[1,2],"t":["a\nb",false]}"#);
         let back = from_json(&serde_json::from_str(&j).unwrap()).unwrap();
         // sets come back as sequences and functions as records, as in TLC
