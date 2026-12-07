@@ -2909,4 +2909,47 @@ mod tests {
         assert!(parse_limit("lots").is_err());
         assert!(parse_limit("99999999999T").is_err());
     }
+
+    /// Cargo 1.100's build directory nests each unit of `build/<crate>/` under its own
+    /// `<16-hex>/` with `out/` (a library's `.rlib`, `.rmeta` and `.d`, a build script's binary
+    /// or its generated code), `fingerprint/` and `run/`, all of it the runner's own; a foreign
+    /// file in a nested `out/` is not
+    #[test]
+    fn cargo_1_100_nested_build_units_are_the_runner_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let krate = dir.path().join("serde_core");
+        // a library's unit, a build script's, and the unit running it
+        let (lib, script, run) = ("53990ab79f2239db", "1f556a046c37a163", "0f394088023f3e87");
+        for rel in [
+            format!("{lib}/out/libserde_core-{lib}.rlib"),
+            format!("{lib}/out/libserde_core-{lib}.rmeta"),
+            format!("{lib}/out/serde_core-{lib}.d"),
+            format!("{lib}/fingerprint/invoked.timestamp"),
+            format!("{lib}/fingerprint/dep-lib-serde_core"),
+            format!("{lib}/fingerprint/lib-serde_core"),
+            format!("{lib}/fingerprint/lib-serde_core.json"),
+            format!("{lib}/fingerprint/output-lib-serde_core"),
+            format!("{script}/out/build_script_build"),
+            format!("{script}/out/build_script_build.d"),
+            format!("{script}/fingerprint/build-script-build-script-build"),
+            format!("{script}/fingerprint/build-script-build-script-build.json"),
+            format!("{script}/fingerprint/dep-build-script-build-script-build"),
+            format!("{script}/fingerprint/output-build-script-build-script-build"),
+            format!("{run}/out/private.rs"),
+            format!("{run}/fingerprint/run-build-script-build-script-build"),
+            format!("{run}/fingerprint/run-build-script-build-script-build.json"),
+            format!("{run}/run/invoked.timestamp"),
+            format!("{run}/run/root-output"),
+            format!("{run}/run/stderr"),
+            format!("{run}/run/stdout"),
+        ] {
+            let path = krate.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        assert!(super::is_build_script_dir(&krate));
+
+        std::fs::write(krate.join(lib).join("out/notes.txt"), "mine").unwrap();
+        assert!(!super::is_build_script_dir(&krate));
+    }
 }

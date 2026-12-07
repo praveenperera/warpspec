@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use crate::harness::{generator, json, stdout, warpspec};
+use crate::harness::{json, stdout, warpspec};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// A constant definition's print, which TLC computes at startup, and ASSUMEs that print,
@@ -279,7 +279,7 @@ fn a_generator_that_does_not_say_it_named_its_effects_runs_again() {
         &old,
         format!(
             "#!/usr/bin/env bash\n'{}' \"$@\"\ncode=$?\nwhile [ \"$1\" != --meta-out ]; do shift; done\nsed -i 's/\"effects\":\\[[^]]*\\]/\"effects\":null/' \"$2\"\nexit $code\n",
-            generator().display()
+            crate::harness::generator().display()
         ),
     )
     .expect("write the stand-in generator");

@@ -4,14 +4,15 @@
 //! search meets later; one that fails on a successor is refused rather than hidden behind
 //! Next's later error; a POSTCONDITION reads the files as the ASSUMEs left them on disk; and
 //! a `TLCGet("config")` field whose value only TLC knows is refused; and TLC's depth-first
-//! search checks no postcondition at all
+//! search checks no postcondition at all; a `-continue` search that stops past a violation
+//! checks them only where TLC would without `-continue`
 
 use std::path::Path;
 
 use serde_json::Value;
 
 use crate::harness::{json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, arg, tlc, write_spec};
 
 /// The exit code and report of checking `tla` (module `name`) with `cfg` on `backend`, one
 /// thread
@@ -827,5 +828,58 @@ fn constant_cfg_postcondition_skips_dumps_and_matches_tlc() {
             text.contains("The post condition Post cannot be a constant."),
             "{b} PostFalseOk Sim: {text}"
         );
+    }
+}
+
+/// Searches past `Inv`'s failure at x = 1 under -continue, then stops at a failure of
+/// another kind: `Inv` raises on x = 3, a successor `Bound` prunes, or `Halting` deadlocks at
+/// x = 2
+const CONTINUE_STOP: &str = "---- MODULE ContinueStop ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 4 /\\ x' = x + 1
+Bound == x < 3
+Inv == IF x = 3 THEN Assert(FALSE, \"pruned\") ELSE x # 1
+Halting == x < 2 /\\ x' = x + 1
+Post == PrintT(<<\"post\", TLCGet(\"distinct\")>>)
+====
+";
+
+/// TLC's -continue that stops past a violated invariant runs its POSTCONDITION only as it does
+/// without -continue: after a deadlock, never after an error. TLC (2026.11.28): exit 14 with
+/// no `<<"post", 3>>` for the pruned invariant's error, exit 11 printing it for the deadlock
+#[test]
+fn a_continue_stop_runs_postconditions_as_its_failure_allows() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, cfg, code, post) in [
+        (
+            "PrunedStop",
+            "INIT Init\nNEXT Next\nCONSTRAINT Bound\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nPOSTCONDITION Post\n",
+            14,
+            false,
+        ),
+        (
+            "DeadlockStop",
+            "INIT Init\nNEXT Halting\nINVARIANT Inv\nPOSTCONDITION Post\n",
+            11,
+            true,
+        ),
+    ] {
+        let tla = CONTINUE_STOP.replace("ContinueStop", name);
+        write_spec(dir.path(), name, &tla, cfg);
+        for b in BACKENDS {
+            let (got, text) = tlc(dir.path(), b, &["-continue", name]);
+            assert_eq!(got, Some(code), "{b} {name}: {text}");
+            assert!(
+                text.contains("Invariant Inv is violated."),
+                "{b} {name}: {text}"
+            );
+            assert_eq!(
+                text.contains("<<\"post\", 3>>\n"),
+                post,
+                "{b} {name}: {text}"
+            );
+        }
     }
 }

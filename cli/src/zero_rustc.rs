@@ -140,26 +140,15 @@ impl ModelFiles {
     /// Whether the CPU lowering in the root-anchored cache directory `dir` is held as regular
     /// files (never following symlinks) and hashes to `lowered`
     pub fn holds_in(dir: &warpspec_cachefile::CacheDir, lowered: &str) -> bool {
-        use std::io::Read;
-        let Ok(mut desc_file) = dir.open_regular("model.json") else {
+        let Ok(desc) = dir.open_regular("model.json") else {
             return false;
         };
-        let mut desc = Vec::new();
-        if desc_file.read_to_end(&mut desc).is_err() {
-            return false;
-        }
         let lir = match dir.open_regular("model.lir") {
-            Ok(mut f) => {
-                let mut buf = Vec::new();
-                if f.read_to_end(&mut buf).is_err() {
-                    return false;
-                }
-                Some(buf)
-            }
+            Ok(f) => Some(f),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return false,
         };
-        crate::generator::lowering_hash_bytes(&desc, lir.as_deref()) == lowered
+        crate::generator::lowering_hash_files(desc, lir).is_ok_and(|h| h == lowered)
     }
 
     /// The directory of the lowering

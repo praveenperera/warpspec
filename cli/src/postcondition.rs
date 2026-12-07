@@ -359,30 +359,33 @@ impl Plan {
         has_finalizers: bool,
         rebuild_failed: bool,
     ) -> Self {
-        let finalizers_eligible = has_finalizers
-            && !rebuild_failed
-            && match verdict {
-                Verdict::Passed(_)
-                | Verdict::Simulated
-                | Verdict::Violated { .. }
-                | Verdict::PropertyViolated { .. }
-                | Verdict::Deadlock
-                | Verdict::Violations { .. } => true,
-                // the simulator checks them after each behavior's liveness, and the
-                // breadth-first search once its liveness check fails; TLC's depth-first one
-                // is not known to
-                Verdict::LivenessViolated { .. } => {
-                    matches!(mode, Mode::Simulate | Mode::Exhaustive)
-                }
-                _ => false,
-            };
-        if finalizers_eligible {
+        if has_finalizers && !rebuild_failed && finalizers_follow(mode, verdict) {
             return Self::WitnessAndFinalizers;
         }
         match witness_scope(mode, verdict, has_possible) {
             Some(scope) => Self::WitnessOnly(scope),
             None => Self::None,
         }
+    }
+}
+
+/// Whether TLC runs the post-search finalizers once a check in `mode` ends with `verdict`
+fn finalizers_follow(mode: Mode, verdict: &Verdict) -> bool {
+    match verdict {
+        Verdict::Passed(_)
+        | Verdict::Simulated
+        | Verdict::Violated { .. }
+        | Verdict::PropertyViolated { .. }
+        | Verdict::Deadlock => true,
+        // TLC's -continue runs them after searching past its violations, or after the failure
+        // it stops at as it would without -continue: a deadlock, but no evaluation error
+        Verdict::Violations { found, .. } => found
+            .tlc_stop()
+            .is_none_or(|stop| finalizers_follow(mode, &stop.failure.verdict())),
+        // the simulator checks them after each behavior's liveness, and the breadth-first
+        // search once its liveness check fails; TLC's depth-first one is not known to
+        Verdict::LivenessViolated { .. } => matches!(mode, Mode::Simulate | Mode::Exhaustive),
+        _ => false,
     }
 }
 
