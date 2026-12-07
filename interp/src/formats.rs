@@ -739,7 +739,20 @@ pub(crate) fn chi_square(
         })
         .sum();
     let df = (e.len() - 1) as f64;
-    let p = 1.0 - regularized_gamma_p(df / 2.0, stat / 2.0);
+    let Some(below) = regularized_gamma_p(df / 2.0, stat / 2.0) else {
+        return Err(Fault::unsupported(format!(
+            "ChiSquare's continued fraction for the statistic {stat} fails to converge, which commons-math raises in words of its own"
+        )));
+    };
+    let p = 1.0 - below;
+    // commons-math's log-gamma and FastMath round otherwise than these, by far less than
+    // this band, so a p-value inside it is no decision this computation can make as the Java
+    // does
+    if (p - alpha).abs() <= 1e-9 * alpha + 1e-15 {
+        return Err(Fault::unsupported(format!(
+            "ChiSquare's p-value {p} lies within the rounding error of the significance {alpha}, where commons-math's own arithmetic decides the test"
+        )));
+    }
     // the Java answers FALSE only when the test rejects, so a p-value that is NaN, as when
     // every observed count is 0, answers TRUE
     Ok(Value::Bool(
@@ -747,57 +760,71 @@ pub(crate) fn chi_square(
     ))
 }
 
-/// The regularized lower incomplete gamma function P(a, x), by the series below `a + 1` and
-/// the continued fraction for Q above it, as commons-math computes it
-fn regularized_gamma_p(a: f64, x: f64) -> f64 {
+/// The regularized lower incomplete gamma function P(a, x) as commons-math 3.2's
+/// `Gamma.regularizedGammaP` computes it: the series below `a + 1`, and above it 1 less the
+/// continued fraction for Q by the modified Lentz method; None where that fraction diverges
+/// or fails to converge, which the Java raises
+fn regularized_gamma_p(a: f64, x: f64) -> Option<f64> {
     const EPS: f64 = 1e-14;
-    // as commons-math's Gamma.regularizedGammaP
     if a.is_nan() || x.is_nan() || a <= 0.0 || x < 0.0 {
-        return f64::NAN;
+        return Some(f64::NAN);
     }
     if x == 0.0 {
-        return 0.0;
+        return Some(0.0);
     }
-    let front = (-x + a * x.ln() - ln_gamma(a)).exp();
+    let front = || (-x + a * x.ln() - ln_gamma(a)).exp();
     if x < a + 1.0 {
         let (mut n, mut an) = (0.0, 1.0 / a);
         let mut sum = an;
-        while (an / sum).abs() > EPS && sum.is_finite() {
+        while (an / sum).abs() > EPS && sum < f64::INFINITY {
             n += 1.0;
             an *= x / (a + n);
             sum += an;
         }
-        return front * sum;
+        return Some(if sum.is_infinite() {
+            1.0
+        } else {
+            front() * sum
+        });
     }
-    // modified Lentz for Q(a, x) = front / (b0 + a1 / (b1 + a2 / ...))
+    // Q(a, x) = front / (b0 + a1 / (b1 + a2 / ...)), which the Java takes as front times the
+    // reciprocal of the fraction
     let small = 1e-50;
     let ca = |n: f64| 2.0 * n + 1.0 - a + x;
     let cb = |n: f64| n * (a - n);
     let mut h = ca(0.0);
-    if h.abs() < small {
+    if h.abs() <= small {
         h = small;
     }
     let (mut d, mut c) = (0.0, h);
-    for n in 1..100_000 {
-        let n = n as f64;
+    let mut n = 1.0;
+    loop {
+        // the Java iterates up to Integer.MAX_VALUE times, so one this slow is left to it
+        if n >= 100_000.0 {
+            return None;
+        }
         let mut dn = ca(n) + cb(n) * d;
-        if dn.abs() < small {
+        if dn.abs() <= small {
             dn = small;
         }
         let mut cn = ca(n) + cb(n) / c;
-        if cn.abs() < small {
+        if cn.abs() <= small {
             cn = small;
         }
         dn = 1.0 / dn;
         let delta = cn * dn;
         h *= delta;
-        d = dn;
-        c = cn;
+        if !h.is_finite() {
+            return None;
+        }
         if (delta - 1.0).abs() < EPS {
             break;
         }
+        d = dn;
+        c = cn;
+        n += 1.0;
     }
-    1.0 - front / h
+    Some(1.0 - front() * (1.0 / h))
 }
 
 /// ln Γ(x) for x > 0, by the Lanczos approximation (g = 7, 9 terms), accurate to about 15
@@ -1282,7 +1309,12 @@ mod tests {
             )),
             "ChiSquare: 1 is not a function"
         );
-        assert!((regularized_gamma_p(1.0, 1.0) - (1.0 - (-1.0f64).exp())).abs() < 1e-14);
+        assert!(
+            (regularized_gamma_p(1.0, 1.0).expect("the series converges")
+                - (1.0 - (-1.0f64).exp()))
+            .abs()
+                < 1e-14
+        );
         assert!((ln_gamma(5.0) - 24f64.ln()).abs() < 1e-13);
     }
 

@@ -283,3 +283,6 @@ mod connected_components;
 
 #[path = "soundness_audit/standard_replacement.rs"]
 mod standard_replacement;
+
+#[path = "soundness_audit/chi_square_boundary.rs"]
+mod chi_square_boundary;
