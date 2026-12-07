@@ -86,6 +86,9 @@ pub enum Java {
     TlcGetOrDefault,
     SetToSeq,
     SetToSeqs,
+    /// DyadicRationals' LOCAL Reduce, whose Java divides by `gcd(num, den)` from Apache
+    /// Commons Math, where its definition fails on a numerator of 0
+    DyadicReduce,
 }
 
 /// What evaluating an operator does beyond computing its value
@@ -138,6 +141,7 @@ const TABLE: &[(&str, &str, Java, usize)] = &[
     ("TLCExt", "TLCGetOrDefault", Java::TlcGetOrDefault, 2),
     ("SequencesExt", "SetToSeq", Java::SetToSeq, 1),
     ("SequencesExt", "SetToSeqs", Java::SetToSeqs, 1),
+    ("DyadicRationals", "Reduce", Java::DyadicReduce, 1),
 ];
 
 impl Java {
@@ -177,9 +181,8 @@ impl Java {
     pub(crate) fn same_everywhere(self) -> bool {
         use Java::*;
         match self {
-            Atoi | ToCbor | ChiSquare | SetToSeq | SetToSeqs | NodeOfRingNetwork | PointOnLine => {
-                true
-            }
+            Atoi | ToCbor | ChiSquare | SetToSeq | SetToSeqs | NodeOfRingNetwork | PointOnLine
+            | DyadicReduce => true,
             // these build strings the check may not have interned yet
             ToJson | ToJsonArray | ToJsonObject | FromCbor | SvgElemToString | TlcModelValue => {
                 false
@@ -203,7 +206,9 @@ impl Java {
             TlcModelValue => Reach::Names,
             TlcGetOrDefault => Reach::Registers,
             Atoi | ToJson | ToJsonArray | ToJsonObject | ToCbor | FromCbor | SvgElemToString
-            | NodeOfRingNetwork | PointOnLine | ChiSquare | SetToSeq | SetToSeqs => Reach::Pure,
+            | NodeOfRingNetwork | PointOnLine | ChiSquare | SetToSeq | SetToSeqs | DyadicReduce => {
+                Reach::Pure
+            }
         }
     }
 }
@@ -455,6 +460,7 @@ impl<'p> Machine<'p> {
                 .map(|n| Value::Int(n.into()))
                 .map_err(|_| Fault::eval(format!("atoi of \"{}\"", s.as_str()))),
             (Java::Atoi, [v]) => Err(Fault::eval(format!("atoi of a non-string {v}"))),
+            (Java::DyadicReduce, [p]) => self.dyadic_reduce(p),
             (Java::CsvWrite, [Value::Str(t), v, Value::Str(p)]) => {
                 self.csv_write(t.as_str(), v, p.as_str())
             }
@@ -653,6 +659,45 @@ impl<'p> Machine<'p> {
             )));
         }
         Ok(Value::Str(i.atom(&v)))
+    }
+
+    /// DyadicRationals!Reduce as its Java computes it: `p` itself when `gcd(p.num, p.den)` is
+    /// 1, else `[den |-> p.den / gcd, num |-> p.num / gcd]`. What the Java throws on (no
+    /// record, a field missing or no integer, a gcd of 0 or past 2^31 - 1) TLC reports in
+    /// words tier 0 does not give, so it declines those
+    fn dyadic_reduce(&self, p: &Value) -> R<Value> {
+        let decline = |why: &str| {
+            Err(Fault::unsupported(format!(
+                "DyadicRationals!Reduce of {p}, {why}, which TLC's Java reports in its own words"
+            )))
+        };
+        let Value::Rec(fs) = p else {
+            return decline("no record");
+        };
+        let i = &self.prog.interner;
+        let (Some(den), Some(num)) = (i.get("den"), i.get("num")) else {
+            return decline("a record without den and num");
+        };
+        let field = |a: &Atom| fs.iter().find(|(k, _)| k == a).map(|(_, v)| v);
+        let (Some(&Value::Int(d)), Some(&Value::Int(n))) = (field(&den), field(&num)) else {
+            return decline("whose den or num is missing or no integer");
+        };
+        let (Ok(d32), Ok(n32)) = (i32::try_from(d), i32::try_from(n)) else {
+            return decline("whose den or num is past TLC's 32-bit integers");
+        };
+        // ArithmeticUtils.gcd: |gcd| of the two, 0 for two zeros, and an exception for 2^31
+        let gcd = gcd(u64::from(d32.unsigned_abs()), u64::from(n32.unsigned_abs()));
+        if gcd == 1 {
+            return Ok(p.clone());
+        }
+        if gcd == 0 || gcd > i32::MAX as u64 {
+            return decline("whose gcd Java cannot divide by or hold");
+        }
+        let g = gcd as i64;
+        Value::rec(
+            vec![(den, Value::Int(d / g)), (num, Value::Int(n / g))],
+            self.budget(),
+        )
     }
 
     /// Whether the environment sets `name`, which interns nothing: TLC's record holds every
@@ -1685,4 +1730,12 @@ impl<'p> Machine<'p> {
         }
         self.java(op, args, env, cx, taken)
     }
+}
+
+/// The greatest common divisor of `a` and `b`, 0 for two zeros
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
 }

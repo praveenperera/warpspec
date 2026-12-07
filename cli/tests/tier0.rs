@@ -54,6 +54,8 @@ const PASSING: &[(&str, (u64, u64, u64))] = &[
     // membership in a filter of a function set, whose P divides by zero on members TLC never
     // tests (TLC 2026.12.07)
     ("LazyFilter", (2, 3, 2)),
+    // DyadicRationals!Reduce as TLC's Java computes it, Half(Zero) included (TLC 2026.12.07)
+    ("Dyadic", (4, 5, 4)),
 ];
 
 #[test]

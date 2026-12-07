@@ -69,7 +69,6 @@ const JAVA_DIFFERS: &[(&str, &str)] = &[
     ("Bitwise", "shiftR"),
     ("Bitwise", "Not"),
     ("SequencesExt", "LongestCommonPrefix"),
-    ("DyadicRationals", "Reduce"),
 ];
 
 /// A spec and its cfg, ready to check
@@ -2772,7 +2771,12 @@ const MERGED_LITERALS: &[(&str, &str)] = &[
 fn record_order(all: &[&Expr], interner: &Interner) -> RecordOrder {
     // `seen_whole` is false for a record literal its parent only compares, reads a field
     // of, or gives a Java operator that normalizes it first, so its order never shows
-    fn find(e: &Expr, seen_whole: bool, xy_reversed: bool) -> Option<String> {
+    fn find(
+        e: &Expr,
+        seen_whole: bool,
+        xy_reversed: bool,
+        den_num_reversed: bool,
+    ) -> Option<String> {
         let ascending = |xs: &[Expr]| {
             let atoms: Option<Vec<&Atom>> = xs
                 .iter()
@@ -2808,6 +2812,11 @@ fn record_order(all: &[&Expr], interner: &Interner) -> RecordOrder {
                     j.name()
                 ));
             }
+            Expr::Builtin(Bi::Java(Java::DyadicReduce), _) if den_num_reversed => {
+                return Some(
+                    "DyadicRationals!Reduce, whose records the Java builds as [den, num]".into(),
+                );
+            }
             Expr::Builtin(Bi::Java(j @ (Java::PointOnLine | Java::NodeOfRingNetwork)), _)
                 if xy_reversed =>
             {
@@ -2837,7 +2846,7 @@ fn record_order(all: &[&Expr], interner: &Interner) -> RecordOrder {
         let mut found = None;
         e.each_child(&mut |c| {
             if found.is_none() {
-                found = find(c, !consumes, xy_reversed);
+                found = find(c, !consumes, xy_reversed, den_num_reversed);
             }
         });
         found
@@ -2846,8 +2855,12 @@ fn record_order(all: &[&Expr], interner: &Interner) -> RecordOrder {
         (interner.get("x"), interner.get("y")),
         (Some(x), Some(y)) if x > y
     );
+    let den_num_reversed = matches!(
+        (interner.get("den"), interner.get("num")),
+        (Some(d), Some(n)) if d > n
+    );
     all.iter()
-        .find_map(|e| find(e, true, xy_reversed))
+        .find_map(|e| find(e, true, xy_reversed, den_num_reversed))
         .map_or(RecordOrder::Interned, RecordOrder::MayDiffer)
 }
 
