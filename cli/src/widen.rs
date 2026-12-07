@@ -1,5 +1,5 @@
-//! Adaptive re-layout: a check whose successor leaves the state encoding runs again with a
-//! wider one
+//! Adaptive re-layout: a check whose successor, invariant or liveness atom leaves the state
+//! encoding runs again with a wider one
 //!
 //! The generator sizes what no invariant, TypeOK or CONSTRAINT bounds from two flags:
 //! `--int-bits`, the room an integer gets past the values it is known to take, and
@@ -11,7 +11,9 @@
 //! kinds, the check runs again from scratch with that flag doubled (or set), up to TLC's
 //! 32-bit integers or `MAX_SEQ_WORDS`, so no state of the narrower layout is mixed into the
 //! wider one's search. A wider layout encodes every state the narrower one did, so the rerun
-//! explores the same states up to the overflow and goes on past it
+//! explores the same states up to the overflow and goes on past it. An invariant or a liveness
+//! atom such as `ENABLED A` that overflows leaves no site, as it builds values no state holds,
+//! so either flag may be the one
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -90,8 +92,8 @@ pub enum Cause {
 
 impl Cause {
     /// The cause the verdict names against the model's site table, or None for a verdict that
-    /// is no overflow in Next; `level_overflow` says a successor overflowed in the level of
-    /// a failed invariant
+    /// is no overflow; `level_overflow` says a successor overflowed in the level of a failed
+    /// invariant
     pub fn of(verdict: &Verdict, sites: &[Site], level_overflow: bool) -> Option<Self> {
         match verdict {
             Verdict::Violated { .. }
@@ -117,6 +119,11 @@ impl Cause {
                     None => Cause::Unknown,
                 })
             }
+            // TLC raises no error there, and the check leaves no site, as an invariant or an
+            // atom such as `ENABLED A` builds values in no state
+            Verdict::Error(EvalError::EncodingOverflow(
+                OverflowSite::Invariant(_) | OverflowSite::LivenessAtom(_),
+            )) => Some(Cause::Unknown),
             // a --continue search skipped a successor past the encoding, so it missed the
             // states past it; the summary names no site for it
             Verdict::Violations { found, .. }
@@ -328,12 +335,54 @@ impl Room {
     }
 }
 
+/// What the check was evaluating when it met the overflow a widening answers
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Met {
+    /// A successor, built by the named action when the trace names it
+    Successor(Option<String>),
+    /// The named invariant
+    Invariant(String),
+    /// The named atom of a temporal PROPERTY or fairness condition
+    LivenessAtom(String),
+}
+
+impl Met {
+    /// Where the verdict met its overflow; a successor for a verdict that names none, as a
+    /// violation whose level overflowed or a `--continue` search's skipped successor
+    pub fn of(verdict: &Verdict) -> Self {
+        match verdict {
+            Verdict::Error(EvalError::EncodingOverflow(site)) => match site {
+                OverflowSite::Next { action, .. } => Met::Successor(action.clone()),
+                OverflowSite::Invariant(n) => Met::Invariant(n.clone()),
+                OverflowSite::LivenessAtom(a) => Met::LivenessAtom(a.clone()),
+            },
+            _ => Met::Successor(None),
+        }
+    }
+
+    /// The action whose successor overflowed, when the trace names it
+    pub fn action(&self) -> Option<&str> {
+        match self {
+            Met::Successor(action) => action.as_deref(),
+            Met::Invariant(_) | Met::LivenessAtom(_) => None,
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Met::Successor(None) => "computing a successor".into(),
+            Met::Successor(Some(a)) => format!("computing a successor with action {a}"),
+            Met::Invariant(n) => format!("evaluating invariant {n}"),
+            Met::LivenessAtom(a) => format!("evaluating the liveness check {a}"),
+        }
+    }
+}
+
 /// One rerun with a wider layout
 #[derive(Clone, Debug)]
 pub struct Step {
     pub cause: Cause,
-    /// The action that overflowed, when the trace names it
-    pub action: Option<String>,
+    pub met: Met,
     pub from: Room,
     pub to: Room,
 }
@@ -342,7 +391,7 @@ impl Step {
     pub fn to_json(&self) -> Value {
         json!({
             "cause": self.cause.to_json(),
-            "action": self.action,
+            "action": self.met.action(),
             "from": self.from.to_json(),
             "to": self.to.to_json(),
         })
@@ -373,13 +422,9 @@ impl Step {
                     .to_string(),
             );
         }
-        let at = self
-            .action
-            .as_ref()
-            .map(|a| format!(" with action {a}"))
-            .unwrap_or_default();
         format!(
-            "encoding overflow computing a successor{at}: {}; widening {} and checking again",
+            "encoding overflow {}: {}; widening {} and checking again",
+            self.met.describe(),
             self.cause.describe(),
             moved.join(" and ")
         )
@@ -563,7 +608,28 @@ mod tests {
         let inv = Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(
             "I".into(),
         )));
-        assert_eq!(Cause::of(&inv, &table, false), None);
+        assert_eq!(Cause::of(&inv, &table, false), Some(Cause::Unknown));
+        let atom = Verdict::Error(EvalError::EncodingOverflow(OverflowSite::LivenessAtom(
+            "Live: ENABLED <<A>>_v".into(),
+        )));
+        assert_eq!(Cause::of(&atom, &table, false), Some(Cause::Unknown));
+        assert_eq!(
+            Met::of(&atom),
+            Met::LivenessAtom("Live: ENABLED <<A>>_v".into())
+        );
+        let step = Step {
+            cause: Cause::Unknown,
+            met: Met::of(&inv),
+            from: Room::of(&GenFlags::default()),
+            to: Room::of(&GenFlags::default()).wider_both().unwrap(),
+        };
+        assert!(
+            step.describe()
+                .starts_with("encoding overflow evaluating invariant I: "),
+            "{}",
+            step.describe()
+        );
+        assert_eq!(step.to_json()["action"], Value::Null);
         // a violation is the verdict alone, or settled wider when its level also overflowed
         let violated = Verdict::Violated {
             property: "Inv".into(),

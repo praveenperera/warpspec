@@ -104,10 +104,10 @@ fn sparse_helpers_come_from_calls_not_text() {
         .filter_map(|l| l.strip_prefix("fn sp_"))
         .map(|l| &l[..l.find('(').unwrap()])
         .collect();
-    assert_eq!(defined, ["build_4_4", "build_5_5", "keep_4"]);
-    // and each is called, in code rather than text (`build_4_4` sorts `sent` into TLC's
-    // string-interning order when `\E m \in sent` enumerates it)
-    assert!(src.contains("= sp_build_4_4(["));
+    // the tags' strings pack in TLC's order already, so no helper reorders `sent` for
+    // `\E m \in sent`
+    assert_eq!(defined, ["build_5_5", "keep_4"]);
+    // and each is called, in code rather than text
     assert!(src.contains("= sp_build_5_5(["));
     assert!(src.contains("= sp_keep_4(["));
     assert_compiles(&out);

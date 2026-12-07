@@ -100,7 +100,8 @@ pub struct Program {
     pub(crate) symmetry: Option<Expr>,
     /// Each ASSUME, with where it is (`line l, col c to ... of module M`)
     pub(crate) assumes: Vec<(String, Expr)>,
-    /// The constant definitions TLC evaluates at startup for what they print or set
+    /// The constant definitions TLC evaluates at startup for what they print or set, or for
+    /// the strings they make, which TLC ranks as it makes them
     pub(crate) startup: Vec<OpId>,
     /// Each definition the cfg substitutes for a declared constant (`C <- D`), which TLC
     /// computes as it reads the cfg and refuses the cfg where that fails: the constant and the
@@ -1636,10 +1637,11 @@ impl<'a> Loader<'a> {
             }
         }
         let effects = op_effects(&ops);
+        let makes_strings = op_makes_strings(&ops);
         let startup = ops
             .iter()
             .enumerate()
-            .filter(|&(i, op)| op.kept && op.params.is_empty() && effects[i])
+            .filter(|&(i, op)| op.kept && op.params.is_empty() && (effects[i] || makes_strings[i]))
             .map(|(i, _)| i as OpId)
             .collect();
         // TLC computes a definition the cfg substitutes for a constant before its checker
@@ -2176,57 +2178,50 @@ fn has_effects(e: &Expr) -> bool {
 /// operator they call or pass on, so a constant definition that prints through a helper is
 /// evaluated at startup as one that prints directly
 fn op_effects(ops: &[OpDef]) -> Vec<bool> {
-    fn reaches(e: &Expr, eff: &[bool]) -> bool {
-        match e {
-            Expr::Builtin(Bi::Print | Bi::PrintT | Bi::TlcSet, _) => true,
-            Expr::Call(id, _) | Expr::OpRef(id) if eff[*id as usize] => true,
-            _ => {
-                let mut any = false;
-                e.each_child(&mut |c| any = any || reaches(c, eff));
-                any
-            }
-        }
-    }
-    let mut eff = vec![false; ops.len()];
-    loop {
-        let mut changed = false;
-        for (i, op) in ops.iter().enumerate() {
-            if !eff[i] && reaches(&op.body, &eff) {
-                eff[i] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            return eff;
-        }
-    }
+    ops_reaching(ops, |bi| matches!(bi, Bi::Print | Bi::PrintT | Bi::TlcSet))
 }
 
 /// Which operators reach `TLCGet` or `TLCSet`, whose value TLC computes at each use even at
 /// constant level, as it does not keep it at startup
 fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
-    fn reaches(e: &Expr, vol: &[bool]) -> bool {
+    ops_reaching(ops, |bi| matches!(bi, Bi::TlcGet | Bi::TlcSet))
+}
+
+/// Which operators may make a string when evaluated (`\o`, `Tail`, `SubSeq`, `ToString`),
+/// which TLC interns, ranking it, as it makes it: TLC makes the strings of a constant
+/// definition as it computes every one at startup, in their order, so a definition that
+/// makes one is evaluated at startup too
+fn op_makes_strings(ops: &[OpDef]) -> Vec<bool> {
+    ops_reaching(ops, |bi| {
+        matches!(bi, Bi::Concat | Bi::Tail | Bi::SubSeq | Bi::ToString)
+    })
+}
+
+/// Which operators reach a builtin `leaf` picks when evaluated, directly or through an
+/// operator they call or pass on
+fn ops_reaching(ops: &[OpDef], leaf: impl Fn(&Bi) -> bool + Copy) -> Vec<bool> {
+    fn reaches(e: &Expr, hit: &[bool], leaf: impl Fn(&Bi) -> bool + Copy) -> bool {
         match e {
-            Expr::Builtin(Bi::TlcGet | Bi::TlcSet, _) => true,
-            Expr::Call(id, _) | Expr::OpRef(id) if vol[*id as usize] => true,
+            Expr::Builtin(bi, _) if leaf(bi) => true,
+            Expr::Call(id, _) | Expr::OpRef(id) if hit[*id as usize] => true,
             _ => {
                 let mut any = false;
-                e.each_child(&mut |c| any = any || reaches(c, vol));
+                e.each_child(&mut |c| any = any || reaches(c, hit, leaf));
                 any
             }
         }
     }
-    let mut vol = vec![false; ops.len()];
+    let mut hit = vec![false; ops.len()];
     loop {
         let mut changed = false;
         for (i, op) in ops.iter().enumerate() {
-            if !vol[i] && reaches(&op.body, &vol) {
-                vol[i] = true;
+            if !hit[i] && reaches(&op.body, &hit, leaf) {
+                hit[i] = true;
                 changed = true;
             }
         }
         if !changed {
-            return vol;
+            return hit;
         }
     }
 }

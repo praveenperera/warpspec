@@ -312,6 +312,11 @@ impl Interner {
         i
     }
 
+    /// How many atoms are ranked so far
+    pub(crate) fn ranked(&self) -> usize {
+        self.map.borrow().len()
+    }
+
     /// The atom of `s`, ranked after every atom before it when new
     pub fn atom(&self, s: &str) -> Atom {
         let mut map = self.map.borrow_mut();
@@ -2350,6 +2355,35 @@ pub(crate) fn unsorted_enum(v: &Value) -> Option<&Items<Value>> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Whether `v` holds a record of two or more fields, written or listed anywhere in it:
+/// TLC's `ToString` prints a record it has not normalized with its fields as built, which
+/// the interpreter, holding every record sorted, does not keep
+pub(crate) fn holds_multi_field_record(v: &Value) -> bool {
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+        Value::Rec(fs) => fs.len() > 1 || fs.iter().any(|(_, x)| holds_multi_field_record(x)),
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(holds_multi_field_record),
+        Value::Fun(kv, _) => kv
+            .iter()
+            .any(|(k, x)| holds_multi_field_record(k) || holds_multi_field_record(x)),
+        Value::Lazy(l) => match &**l {
+            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
+            // TLC sorts a record set's fields as it builds it (`SetOfRcdsValue`) and lists
+            // its members normalized
+            Lazy::RecSet(fs) => fs.iter().any(|(_, x)| holds_multi_field_record(x)),
+            Lazy::Subset(x) | Lazy::Seq(x) => holds_multi_field_record(x),
+            Lazy::FunSet(a, b) | Lazy::Cup(a, b) | Lazy::Diff(a, b) => {
+                holds_multi_field_record(a) || holds_multi_field_record(b)
+            }
+            Lazy::Product(xs) => xs.iter().any(holds_multi_field_record),
+            Lazy::Unreduced(xs, ..) => xs.iter().any(holds_multi_field_record),
+            Lazy::Held(xs, held) => {
+                xs.iter().any(holds_multi_field_record) || holds_multi_field_record(held)
+            }
+        },
     }
 }
 

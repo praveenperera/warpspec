@@ -568,14 +568,18 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
 fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, Stop> {
     let start = Instant::now();
     // TLC evaluates the constant definitions before the ASSUMEs, so what they print comes
-    // first; one it cannot evaluate is evaluated at its use instead
-    for &id in &prog.startup {
+    // first and the strings they make take TLC's ranks; one it cannot evaluate is evaluated
+    // at its use instead
+    m.in_startup.set(true);
+    let startup = prog.startup.iter().try_for_each(|&id| {
         match m.call_global(id, &[], &None, &Ctx::CONSTANT) {
-            Err(Fault::Unsupported(w)) => return Err(Stop::Unsupported(w)),
-            Err(Fault::MaybeEval(w)) => return Err(Stop::MaybeEval(w)),
-            _ => continue,
+            Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
+            Err(Fault::MaybeEval(w)) => Err(Stop::MaybeEval(w)),
+            _ => Ok(()),
         }
-    }
+    });
+    m.in_startup.set(false);
+    startup?;
     // TLC refuses the cfg where computing a definition it substitutes for a constant fails;
     // the compiled pipeline reports that in TLC's words
     for (x, y, id) in &prog.substitutes {

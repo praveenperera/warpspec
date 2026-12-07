@@ -127,7 +127,12 @@ pub(crate) fn replay_startup<'a>(
     let assumed = crate::check_assumes(g, modules, option_scopes, opt_gens);
     g.builtins.replace_io(printed);
     g.builtins.replayed(performed);
-    assumed
+    assumed?;
+    g.close_startup().map_err(|m| eyre!(m))?;
+    for og in opt_gens.iter() {
+        og.close_startup().map_err(|m| eyre!(m))?;
+    }
+    Ok(())
 }
 
 /// `--eval-postcondition`: each POSTCONDITION of the cfg over the finished run in `input`,
@@ -146,6 +151,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         postconditions_written,
         java_methods,
         skipped_defs,
+        name_order: _name_order,
         ..
     } = front(args)?;
     let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
@@ -189,9 +195,14 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         .collect();
     // TLC interns `_POSSIBLE`'s register as it builds its `_Possible` module, after the spec
     if !cfg.possible.is_empty() {
-        g.order.intern(const_eval::POSSIBLE_REGISTER);
+        let at = crate::cv::MadeAt::Startup;
+        g.order
+            .intern(const_eval::POSSIBLE_REGISTER, at)
+            .map_err(|m| eyre!(m))?;
         for og in &mut opt_gens {
-            og.order.intern(const_eval::POSSIBLE_REGISTER);
+            og.order
+                .intern(const_eval::POSSIBLE_REGISTER, at)
+                .map_err(|m| eyre!(m))?;
         }
     }
     replay_startup(&mut g, &modules, &option_scopes, &mut opt_gens, &req)?;

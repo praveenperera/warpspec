@@ -1,6 +1,6 @@
 //! Constant TLA+ values, known when the model is generated
 //!
-//! Sets are kept sorted and deduplicated, records sorted by field name, a function whose
+//! Sets are kept sorted and deduplicated, records sorted by field name (`name_cmp`), a function whose
 //! domain is 1..n is stored as a tuple, and one whose domain is a nonempty set of strings
 //! as a record, so derived equality is TLA+ equality as TLC decides it.
 //! Infinite or large sets that are only ever tested for membership stay symbolic
@@ -10,13 +10,15 @@
 //! element by element (a record's names before its values, a function's domain before
 //! its values), and tuples, records and functions against each other as functions. An
 //! untyped model value comes before any other value. Strings, record names and model
-//! values stay in lexicographic order where TLC uses the order it first saw them in, and
-//! values of other different kinds, which TLC stops on comparing, keep a fixed order
+//! values are ordered by when TLC interned each (`name_cmp`), so a record's fields are
+//! stored, packed and printed in that order, and values of other different kinds, which
+//! TLC stops on comparing, keep a fixed order
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::rc::Rc;
 
 use crate::stage::{Forms, TlcOrder, unknown_form};
 
@@ -188,6 +190,175 @@ impl EvalErrorKind {
             Self::Assert => "assert",
         }
     }
+}
+
+/// When TLC makes a string the generator computes once
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MadeAt {
+    /// As its startup computes the constant definitions and the ASSUMEs
+    Startup,
+    /// After its search, evaluating a POSTCONDITION
+    AfterSearch,
+}
+
+/// When TLC interned each string, model value and record field name, which is the order it
+/// compares them in (`UniqueString.compareTo`): the names it reads before evaluating
+/// anything, by when it read each, then the strings its startup makes (evaluating the
+/// constant definitions and the ASSUMEs), by when each was made. A string made after the
+/// startup closes, as TLC's search makes it, is ranked by neither and comes after them all
+#[derive(Debug, Default)]
+pub struct NameRanks {
+    read: HashMap<String, usize>,
+    made: RefCell<HashMap<String, usize>>,
+    /// Whether the startup is over, after which no string is ranked
+    closed: Cell<bool>,
+    /// The unranked names compared with one another, whose order a later rank could
+    /// contradict
+    placed: RefCell<HashSet<String>>,
+}
+
+impl NameRanks {
+    /// The ranks of `names`, the names TLC reads, each by its first occurrence
+    pub fn new(names: impl IntoIterator<Item = String>) -> Self {
+        let mut read = HashMap::new();
+        for n in names {
+            let next = read.len();
+            read.entry(n).or_insert(next);
+        }
+        NameRanks {
+            read,
+            ..NameRanks::default()
+        }
+    }
+
+    /// When TLC interned `name`: among the names it read, or after them all among the
+    /// strings its startup made, if either
+    pub fn rank(&self, name: &str) -> Option<usize> {
+        self.read
+            .get(name)
+            .copied()
+            .or_else(|| self.made.borrow().get(name).map(|m| self.read.len() + m))
+    }
+
+    /// Notes string `s`, which TLC made, and so interned, `at`. A string made after the
+    /// startup is left unranked, as TLC interns it after every string its search makes. A
+    /// string the generator met only after the startup closed, or one some comparison already
+    /// placed among the unranked names, cannot take its rank without reordering what was
+    /// ordered then, so it stops the generation
+    pub fn make(&self, s: &str, at: MadeAt) -> Result<(), String> {
+        if self.rank(s).is_some() || at == MadeAt::AfterSearch {
+            return Ok(());
+        }
+        if self.closed.get() {
+            return Err(format!(
+                "the string {s:?}, which TLC interns as its startup makes it, was made only after the generator ordered the model's names, so its values may not follow TLC's order"
+            ));
+        }
+        if self.placed.borrow().contains(s) {
+            return Err(format!(
+                "the string {s:?}, which TLC interns as its startup makes it, was ordered before the generator made it, so its values may not follow TLC's order"
+            ));
+        }
+        let mut made = self.made.borrow_mut();
+        let next = made.len();
+        made.insert(s.to_string(), next);
+        Ok(())
+    }
+
+    /// Ends TLC's startup: every name ranked so far keeps its rank, and no other is ranked
+    pub fn close(&self) {
+        self.closed.set(true);
+        self.placed.borrow_mut().clear();
+    }
+
+    /// The ranked names, first ranked first
+    pub fn names(&self) -> Vec<String> {
+        let made = self.made.borrow();
+        let mut ns: Vec<(&str, usize)> = self
+            .read
+            .iter()
+            .map(|(n, &r)| (n.as_str(), r))
+            .chain(made.iter().map(|(n, &m)| (n.as_str(), self.read.len() + m)))
+            .collect();
+        ns.sort_by_key(|&(_, r)| r);
+        ns.into_iter().map(|(n, _)| n.to_string()).collect()
+    }
+
+    fn cmp(&self, a: &str, b: &str) -> Ordering {
+        match (self.rank(a), self.rank(b)) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            // a rank either takes later puts it after every name ranked now but before the
+            // other, which its text may not
+            (None, None) => {
+                if !self.closed.get() {
+                    let mut placed = self.placed.borrow_mut();
+                    for n in [a, b] {
+                        if !placed.contains(n) {
+                            placed.insert(n.to_string());
+                        }
+                    }
+                }
+                a.cmp(b)
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// The ranks each live `NameOrder` on this thread installed, in the order installed, the
+    /// last of which orders names (`name_cmp`)
+    static NAME_RANKS: RefCell<Vec<(u64, Rc<NameRanks>)>> = const { RefCell::new(Vec::new()) };
+    static NEXT_ORDER: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Orders the strings, model values and record field names of the generation under way on
+/// this thread by its ranks (`name_cmp`) while it lives: the generator installs it from the
+/// spec and cfg before it makes any value, and the model it makes keeps it, so every value it
+/// sorts, lists, packs or emits follows it. Dropped, on return or unwinding alike, it
+/// gives the order back to the one installed before it that still lives, whatever order the
+/// two are dropped in
+#[must_use = "the order holds only while the guard lives"]
+pub struct NameOrder {
+    id: u64,
+}
+
+impl NameOrder {
+    pub fn install(ranks: Rc<NameRanks>) -> Self {
+        let id = NEXT_ORDER.with(|n| {
+            let id = n.get();
+            n.set(id + 1);
+            id
+        });
+        NAME_RANKS.with(|r| r.borrow_mut().push((id, ranks)));
+        NameOrder { id }
+    }
+}
+
+impl Drop for NameOrder {
+    fn drop(&mut self) {
+        NAME_RANKS.with(|r| r.borrow_mut().retain(|(id, _)| *id != self.id));
+    }
+}
+
+/// TLC's order on two strings, model values or record field names (`UniqueString.compareTo`),
+/// which is when it interned each (`NameRanks`): a name the generation under way does not
+/// rank comes after every ranked one, and then by its text
+pub fn name_cmp(a: &str, b: &str) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    NAME_RANKS.with(|r| match r.borrow().last() {
+        Some((_, ranks)) => ranks.cmp(a, b),
+        None => a.cmp(b),
+    })
+}
+
+/// Sorts a record's fields in TLC's order of their names (`name_cmp`), the one order every
+/// record the generator holds keeps them in
+pub fn sort_fields<T>(fs: &mut [(String, T)]) {
+    fs.sort_by(|a, b| name_cmp(&a.0, &b.0));
 }
 
 thread_local! {
@@ -1098,7 +1269,7 @@ impl CV {
     }
 
     pub fn rec(mut fs: Vec<(String, CV)>) -> CV {
-        fs.sort_by(|a, b| a.0.cmp(&b.0));
+        sort_fields(&mut fs);
         CV::Rec(fs)
     }
 
@@ -1447,7 +1618,7 @@ impl CV {
             }
             Sym::RecSet(fs) => {
                 let mut fs = fs.clone();
-                fs.sort_by(|a, b| a.0.cmp(&b.0));
+                sort_fields(&mut fs);
                 let mut parts = Vec::new();
                 for (_, s) in &fs {
                     parts.push(s.elems()?);
@@ -2168,14 +2339,14 @@ impl Ord for CV {
         match (self, o) {
             (CV::Bool(a), CV::Bool(b)) => a.cmp(b),
             (CV::Int(a), CV::Int(b)) => a.cmp(b),
-            (CV::Str(a), CV::Str(b)) | (CV::Model(a), CV::Model(b)) => a.cmp(b),
+            (CV::Str(a), CV::Str(b)) | (CV::Model(a), CV::Model(b)) => name_cmp(a, b),
             (CV::Tup(a), CV::Tup(b)) | (CV::Set(a), CV::Set(b)) => {
                 a.len().cmp(&b.len()).then_with(|| a.cmp(b))
             }
             (CV::Rec(a), CV::Rec(b)) => cmp_fun(
                 a.len(),
                 b.len(),
-                |i| a[i].0.cmp(&b[i].0),
+                |i| name_cmp(&a[i].0, &b[i].0),
                 |i| a[i].1.cmp(&b[i].1),
             ),
             (CV::Fun(a), CV::Fun(b)) => cmp_fun(

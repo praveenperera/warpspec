@@ -227,6 +227,8 @@ mod effect_order;
 
 #[path = "soundness_audit/init_tlc_order.rs"]
 mod init_tlc_order;
+#[path = "soundness_audit/intern_order.rs"]
+mod intern_order;
 
 #[path = "soundness_audit/lazy_sets.rs"]
 mod lazy_sets;
@@ -245,3 +247,9 @@ mod java_folds;
 
 #[path = "soundness_audit/emitted_stop.rs"]
 mod emitted_stop;
+
+#[path = "soundness_audit/enabled_overflow.rs"]
+mod enabled_overflow;
+
+#[path = "soundness_audit/connected_components.rs"]
+mod connected_components;
