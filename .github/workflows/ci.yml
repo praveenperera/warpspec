@@ -1,8 +1,8 @@
 # Fast checks for every pull request to master and every push to it, as jobs that run side
 # by side:
 #
-#   lint     formatting, clippy with warnings denied, and lockfiles that match the manifests
-#            (the workspace, xtask and the standalone host crate), on Linux
+#   lint     internal-ID lint, formatting, clippy with warnings denied, and lockfiles that
+#            match the manifests (the workspace, xtask and the standalone host crate), on Linux
 #   test     cargo test for the workspace and for xtask on Linux, with the tlaplus/Examples
 #            corpus, CommunityModules and the TLAPS library the syntax tests parse, pinned to
 #            the commits the checked-in results were made with; xtask's TLC-backed suites
@@ -64,7 +64,31 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 200 || 1 }}
           persist-credentials: false
+
+      - name: Check tracked files for internal IDs
+        run: |
+          python3 scripts/check_internal_ids.py --self-test
+          python3 scripts/check_internal_ids.py
+
+      - name: Check PR commits and title for internal IDs
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if git merge-base "$BASE_SHA" "$HEAD_SHA" > /dev/null 2>&1; then
+            HEAD_REF="$HEAD_SHA"
+          else
+            git fetch --no-tags --depth=200 --filter=blob:none origin "$BASE_SHA" "refs/pull/$PR_NUMBER/head:refs/remotes/origin/pr-head"
+            HEAD_REF="refs/remotes/origin/pr-head"
+          fi
+          python3 scripts/check_internal_ids.py \
+            --commit-range "${BASE_SHA}..${HEAD_REF}" \
+            --check-env "PR title" PR_TITLE
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable

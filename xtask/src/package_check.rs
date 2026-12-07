@@ -612,7 +612,7 @@ fn scan_crate_sources(dir: &Path, targets: &[Target], listed: &BTreeSet<PathBuf>
     let mut roles: BTreeMap<PathBuf, FileRole> = BTreeMap::new();
     let mut blockers = Vec::new();
 
-    // Phase 1: production targets and every module reachable without a test-only cfg
+    // pass 1: production targets and every module reachable without a test-only cfg
     while let Some((file, is_crate_root, via_path_attr)) = prod_queue.pop_front() {
         if roles.contains_key(&file) {
             continue;
@@ -640,7 +640,7 @@ fn scan_crate_sources(dir: &Path, targets: &[Target], listed: &BTreeSet<PathBuf>
         }
     }
 
-    // Phase 2: test/example/bench targets and modules reached only behind test-only cfgs
+    // pass 2: test/example/bench targets and modules reached only behind test-only cfgs
     while let Some((file, is_crate_root, via_path_attr)) = test_queue.pop_front() {
         if roles.contains_key(&file) {
             continue;
@@ -663,7 +663,7 @@ fn scan_crate_sources(dir: &Path, targets: &[Target], listed: &BTreeSet<PathBuf>
         }
     }
 
-    // Phase 3: any remaining packaged `.rs` files not reached from a target's module graph
+    // pass 3: any remaining packaged `.rs` files not reached from a target's module graph
     for file in listed.iter().filter(|f| is_rust(f)) {
         if roles.contains_key(file) {
             continue;

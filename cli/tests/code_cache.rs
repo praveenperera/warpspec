@@ -439,9 +439,9 @@ fn symlinked_code_dir_never_reads_touches_writes_or_removes_external_files() {
     assert_eq!(modified(&ext_file), before);
 }
 
-/// Regression for PR #149 r8 P0 (`code-budget`): a foreign file named `<16hex>-<40hex>.wscode`
-/// whose content lacks the `.wscode` magic is classified as `other` and must never be removed by
-/// `WARPSPEC_CODE_CACHE_MAX` tidying (neither as stale nor under a tight code budget)
+/// A foreign file named `<16hex>-<40hex>.wscode` whose content lacks the `.wscode` magic is
+/// classified as `other` and must never be removed by `WARPSPEC_CODE_CACHE_MAX` tidying (neither
+/// as stale nor under a tight code budget)
 #[test]
 fn code_budget_keeps_foreign_wscode_named_file_missing_magic() {
     let t = tempfile::tempdir().unwrap();

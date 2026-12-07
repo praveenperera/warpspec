@@ -909,9 +909,9 @@ mod tests {
         );
     }
 
-    /// Regression for PR #149 r12 (`ptx_memory`): a multi-gigabyte sparse foreign `.ptx` or
-    /// `.cubin` file at a cache key must be rejected after reading only its leading header bytes,
-    /// never allocating or reading the full file into memory
+    /// A multi-gigabyte sparse foreign `.ptx` or `.cubin` file at a cache key must be rejected
+    /// after reading only its leading header bytes, never allocating or reading the full file into
+    /// memory
     #[test]
     fn read_cached_rejects_huge_sparse_foreign_kernel_without_reading_body() {
         use std::io::Write;

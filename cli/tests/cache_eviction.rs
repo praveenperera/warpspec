@@ -1641,11 +1641,10 @@ fn a_module_in_a_mixed_legacy_target_is_the_one_a_check_loads() {
     }
 }
 
-/// Regression for PR #149 r4 P0 (`foreign-tree.sh`): a user's `Bounds.tla` inside
-/// `$cache/targets/<16-hex>/` (used via `--lib`), or inside any other hex-named cache directory
-/// (`targets/`, `target-oxide/`, `runtime/`, `bundled/`, `models/`, `tmp/`, `spill/`), must
-/// never be deleted by session-end trim (under either the default 128 MiB cap or `--cache-max 0`),
-/// `cache prune`, or `cache clean`
+/// A user's `Bounds.tla` inside `$cache/targets/<16-hex>/` (used via `--lib`), or inside any other
+/// hex-named cache directory (`targets/`, `target-oxide/`, `runtime/`, `bundled/`, `models/`,
+/// `tmp/`, `spill/`), must never be deleted by session-end trim (under either the default 128 MiB
+/// cap or `--cache-max 0`), `cache prune`, or `cache clean`
 #[test]
 fn foreign_tree_in_targets_and_other_cache_areas_survives_trim_prune_and_clean() {
     let t = tempfile::tempdir().unwrap();
@@ -1755,12 +1754,11 @@ fn plant_legacy_release(cache: &Path) -> Vec<PathBuf> {
     ]
 }
 
-/// Regression for PR #149 r5 P1 (`legacy_activity.py`): a release before the layout (0.2.1)
-/// takes no `cache.lock` and reads a warm `bundled/`, `runtime/`, `models/` or `targets/` tree
-/// with no lock and no timestamp update, so no age or lock proves it has stopped reading one.
-/// Everything it wrote sits outside the layout, which no trim or prune looks at, under the
-/// default cap or `--cache-max 0`, aged or not; only `cache clean` removes it, once none of the
-/// locks such a release builds under is held
+/// A release before the layout (0.2.1) takes no `cache.lock` and reads a warm `bundled/`,
+/// `runtime/`, `models/` or `targets/` tree with no lock and no timestamp update, so no age or
+/// lock proves it has stopped reading one. Everything it wrote sits outside the layout, which no
+/// trim or prune looks at, under the default cap or `--cache-max 0`, aged or not; only `cache
+/// clean` removes it, once none of the locks such a release builds under is held
 #[test]
 fn legacy_entries_outside_the_layout_are_never_trimmed_or_pruned() {
     let t = tempfile::tempdir().unwrap();
@@ -1894,11 +1892,10 @@ fn legacy_entries_outside_the_layout_are_never_trimmed_or_pruned() {
     assert_eq!(status_json(&cache, None)["legacy_bytes"], 0);
 }
 
-/// Regression for PR #149 r5 P2 (`foreign_code_area.py`): a `code/` that is a symlink to a
-/// directory outside the cache, in the layout or where releases before it wrote, is a foreign
-/// entry, not an I/O error: `cache status`, `cache prune`, `cache clean --models`, `cache clean
-/// --legacy` and the trim at the end of a check all carry on with the other areas and leave the
-/// symlink and everything behind it untouched
+/// A `code/` that is a symlink to a directory outside the cache, in the layout or where releases
+/// before it wrote, is a foreign entry, not an I/O error: `cache status`, `cache prune`, `cache
+/// clean --models`, `cache clean --legacy` and the trim at the end of a check all carry on with
+/// the other areas and leave the symlink and everything behind it untouched
 #[cfg(unix)]
 #[test]
 fn a_symlinked_code_area_is_skipped_by_status_prune_clean_and_trim() {
@@ -1991,9 +1988,8 @@ fn a_symlinked_code_area_is_skipped_by_status_prune_clean_and_trim() {
     }
 }
 
-/// Regression for PR #149 r4 P2 (`symlink-probe`): symlinked intermediate cache directories
-/// (`models/`, `inputs/`, `digests/`, `code/`, `ptx/`, `cuda/`) never let warpspec read, touch,
-/// write or delete files outside the cache
+/// Symlinked intermediate cache directories (`models/`, `inputs/`, `digests/`, `code/`, `ptx/`,
+/// `cuda/`) never let warpspec read, touch, write or delete files outside the cache
 #[cfg(unix)]
 #[test]
 fn symlinked_cache_area_directories_never_read_touch_or_mutate_outside_files() {
@@ -2060,11 +2056,10 @@ fn symlinked_cache_area_directories_never_read_touch_or_mutate_outside_files() {
     }
 }
 
-/// Regression for PR #149 r6 P0-1 (`foreign-build`): a hand-crafted `v1/targets/<hash>/` without
-/// warpspec's `.warpspec-target` marker (even with `CACHEDIR.TAG` and `release/tla-gpu-host`), or
-/// any target directory holding a foreign file such as `release/build/<crate>/out/notes.txt`, is
-/// classified as `other` and survives `--cache-max 0`, `cache prune --max-bytes 0`, and
-/// `cache clean --all`
+/// A hand-crafted `v1/targets/<hash>/` without warpspec's `.warpspec-target` marker (even with
+/// `CACHEDIR.TAG` and `release/tla-gpu-host`), or any target directory holding a foreign file such
+/// as `release/build/<crate>/out/notes.txt`, is classified as `other` and survives `--cache-max
+/// 0`, `cache prune --max-bytes 0`, and `cache clean --all`
 #[test]
 fn foreign_build_without_marker_or_with_foreign_out_file_survives_trim_prune_and_clean() {
     let t = tempfile::tempdir().unwrap();
@@ -2133,9 +2128,8 @@ fn foreign_build_without_marker_or_with_foreign_out_file_survives_trim_prune_and
     );
 }
 
-/// Regression for PR #149 r6 P0-2 (`symlink-model`): replacing `<model_dir>/source.txt` with a
-/// symlink to an external file must never follow the symlink or overwrite the external file on a
-/// warm `warpspec check`
+/// Replacing `<model_dir>/source.txt` with a symlink to an external file must never follow the
+/// symlink or overwrite the external file on a warm `warpspec check`
 #[cfg(unix)]
 #[test]
 fn symlinked_model_source_txt_never_overwrites_outside_file_on_warm_check() {
@@ -2176,9 +2170,9 @@ fn symlinked_model_source_txt_never_overwrites_outside_file_on_warm_check() {
     );
 }
 
-/// Regression for PR #149 r6 P0-3 (`incomplete-bundled`): removing `.complete` inside
-/// `v1/bundled/<hash>/` and placing a foreign file `notes.txt` must cause a subsequent
-/// `warpspec check` to refuse replacing that directory and preserve `notes.txt` untouched
+/// Removing `.complete` inside `v1/bundled/<hash>/` and placing a foreign file `notes.txt` must
+/// cause a subsequent `warpspec check` to refuse replacing that directory and preserve `notes.txt`
+/// untouched
 #[test]
 fn incomplete_bundled_with_foreign_file_is_refused_and_preserved() {
     let t = tempfile::tempdir().unwrap();
@@ -2235,13 +2229,13 @@ fn area_bytes(status: &Value, name: &str) -> u64 {
         .map_or(0, |a| a["bytes"].as_u64().unwrap())
 }
 
-/// Regression for PR #149 r9 P1 (`retained-target`): a real cargo build directory is larger than
-/// the default 128 MiB cap by itself, and the trim after the build that used it once removed every
-/// other compiled runner to make room for it. Checking A, B, A, B with the rustc backend under the
-/// default cap now builds A, then B in the same build directory, and reuses both runners after.
-/// The build directory is stamped and classified as managed `build`; a later session that does
-/// not build there removes it first when it alone exceeds the cap, keeping the runners that fit,
-/// and `cache prune --max-bytes 0` removes it
+/// A real cargo build directory is larger than the default 128 MiB cap by itself, and the trim
+/// after the build that used it once removed every other compiled runner to make room for it.
+/// Checking A, B, A, B with the rustc backend under the default cap now builds A, then B in the
+/// same build directory, and reuses both runners after. The build directory is stamped and
+/// classified as managed `build`; a later session that does not build there removes it first when
+/// it alone exceeds the cap, keeping the runners that fit, and `cache prune --max-bytes 0` removes
+/// it
 #[test]
 fn real_rustc_runners_survive_their_build_directory_and_are_reused_in_turn() {
     let t = tempfile::tempdir().unwrap();
@@ -2332,11 +2326,10 @@ fn cache_json(cache: &Path, args: &[&str]) -> Value {
     json(&run_ok(&mut cmd))
 }
 
-/// Regression for PR #149 r7 P0 (`foreign-model`): a directory named like a model under
-/// `v1/models/` that warpspec never stamped, or a file in `inputs/`, `digests/`, `code/` or
-/// `ptx/` named as warpspec names one but not in its format, is a user's: `cache status` counts
-/// none of it as managed, and the trim after `check --cache-max 0`, `cache prune --max-bytes 0`
-/// and `cache clean --all` all leave it byte for byte
+/// A directory named like a model under `v1/models/` that warpspec never stamped, or a file in
+/// `inputs/`, `digests/`, `code/` or `ptx/` named as warpspec names one but not in its format, is
+/// a user's: `cache status` counts none of it as managed, and the trim after `check --cache-max
+/// 0`, `cache prune --max-bytes 0` and `cache clean --all` all leave it byte for byte
 #[test]
 fn unstamped_model_dirs_and_foreign_format_files_are_never_counted_or_deleted() {
     let t = tempfile::tempdir().unwrap();
@@ -2416,11 +2409,11 @@ fn files_in(v1: &Path, top: &str, suffix: &str) -> Vec<PathBuf> {
 
 const NOTES: &str = "My own notes\n";
 
-/// Regression for PR #149 r9 P1 (`foreign-write`): a file at the exact name the next check writes
-/// in `inputs/`, `code/` or (on Unix, which remembers digests) `digests/`, but not in the format
-/// warpspec writes there, is a user's. Maintenance already keeps it as foreign; the writers now
-/// hold to the same rule, so the next checks keep it byte for byte, still give the right answer,
-/// and `cache status` still counts it as other
+/// A file at the exact name the next check writes in `inputs/`, `code/` or (on Unix, which
+/// remembers digests) `digests/`, but not in the format warpspec writes there, is a user's.
+/// Maintenance already keeps it as foreign; the writers now hold to the same rule, so the next
+/// checks keep it byte for byte, still give the right answer, and `cache status` still counts it
+/// as other
 #[test]
 fn a_foreign_file_at_the_next_write_key_is_never_replaced() {
     let t = tempfile::tempdir().unwrap();
@@ -2537,10 +2530,9 @@ fn lists_removed(clean: &Value, path: &Path) -> bool {
         .any(|r| r["path"] == path.to_str().unwrap())
 }
 
-/// Regression for PR #149 r7 P0 (`foreign-scratch`): a user's file in a directory named like
-/// warpspec's scratch (`v1/tmp/`), spill (`v1/spill/`) or NVRTC install (`nvrtc/`) entry is
-/// never deleted by `cache clean --all`, while the scratch directory warpspec stamped, the spill
-/// files a killed search left and a whole NVRTC install are
+/// A user's file in a directory named like warpspec's scratch (`v1/tmp/`), spill (`v1/spill/`) or
+/// NVRTC install (`nvrtc/`) entry is never deleted by `cache clean --all`, while the scratch
+/// directory warpspec stamped, the spill files a killed search left and a whole NVRTC install are
 #[test]
 fn clean_all_keeps_foreign_files_in_scratch_spill_and_nvrtc_entries() {
     let t = tempfile::tempdir().unwrap();
@@ -2586,10 +2578,9 @@ fn clean_all_keeps_foreign_files_in_scratch_spill_and_nvrtc_entries() {
     }
 }
 
-/// Regression for PR #149 r7 P1 (`bundled-symlink`): a module planted in the finished
-/// `v1/bundled/<hash>/gen/modules/`, as a symlink to one outside the cache or as a file, is
-/// never handed to the generator: the check refuses the tree, leaves what is there, and never
-/// checks a spec against the planted module
+/// A module planted in the finished `v1/bundled/<hash>/gen/modules/`, as a symlink to one outside
+/// the cache or as a file, is never handed to the generator: the check refuses the tree, leaves
+/// what is there, and never checks a spec against the planted module
 #[test]
 fn a_module_planted_in_a_ready_bundled_tree_is_never_loaded() {
     let t = tempfile::tempdir().unwrap();
@@ -2649,10 +2640,9 @@ fn a_module_planted_in_a_ready_bundled_tree_is_never_loaded() {
     assert_eq!(counts(&again).0, 3, "{again}");
 }
 
-/// Regression for PR #149 r8 P0 (`claim`): a pre-existing unstamped `v1/models/<hex>/`
-/// directory holding a user's `model.rs` must never be adopted or stamped with
-/// `.warpspec-model` by `warpspec check`, so neither `check` nor `cache clean --models` can
-/// mutate or delete the user's file
+/// A pre-existing unstamped `v1/models/<hex>/` directory holding a user's `model.rs` must never be
+/// adopted or stamped with `.warpspec-model` by `warpspec check`, so neither `check` nor `cache
+/// clean --models` can mutate or delete the user's file
 #[test]
 fn unstamped_model_dir_is_refused_and_user_source_preserved() {
     let t = tempfile::tempdir().unwrap();
@@ -2719,9 +2709,9 @@ fn unstamped_model_dir_is_refused_and_user_source_preserved() {
     );
 }
 
-/// Regression for PR #149 r8 P0 (`spill-link`): a symlink at `v1/spill` pointing outside the
-/// cache must never be followed by `warpspec check` or orphan spill cleanup, and an exterior
-/// `warpspec-spill-<pid>-*` folder holding user data must stay untouched
+/// A symlink at `v1/spill` pointing outside the cache must never be followed by `warpspec check` or
+/// orphan spill cleanup, and an exterior `warpspec-spill-<pid>-*` folder holding user data must
+/// stay untouched
 #[cfg(unix)]
 #[test]
 fn symlinked_v1_spill_never_deletes_external_folder_with_user_data() {
@@ -2777,9 +2767,9 @@ fn symlinked_v1_spill_never_deletes_external_folder_with_user_data() {
     assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "keep");
 }
 
-/// Regression for PR #149 r8 P1 (`bundled-edit`): editing a bundled module in place under
-/// `v1/bundled/<hash>/gen/modules/` must cause `warpspec check` to refuse the tampered tree and
-/// preserve the user's edited file untouched (and `cache clean` must keep it as `other`)
+/// Editing a bundled module in place under `v1/bundled/<hash>/gen/modules/` must cause `warpspec
+/// check` to refuse the tampered tree and preserve the user's edited file untouched (and `cache
+/// clean` must keep it as `other`)
 #[test]
 fn edited_bundled_module_is_refused_and_preserved_untouched() {
     let t = tempfile::tempdir().unwrap();
@@ -2816,9 +2806,9 @@ fn edited_bundled_module_is_refused_and_preserved_untouched() {
     );
 }
 
-/// Regression for PR #149 r8 P2 (`warm-mtime`): a warm input + code hit must not replace
-/// `v1/models/<hex>/source.txt` or advance its mtime within the 1-hour touch throttle, while a
-/// stale (>1h) `source.txt` is refreshed in place without changing its inode
+/// A warm input + code hit must not replace `v1/models/<hex>/source.txt` or advance its mtime
+/// within the 1-hour touch throttle, while a stale (>1h) `source.txt` is refreshed in place
+/// without changing its inode
 #[test]
 fn warm_hit_keeps_source_txt_inode_and_respects_hourly_touch_throttle() {
     let t = tempfile::tempdir().unwrap();
@@ -2867,8 +2857,8 @@ fn warm_hit_keeps_source_txt_inode_and_respects_hourly_touch_throttle() {
         "stale warm hit replaced source.txt inode instead of touching in place"
     );
 
-    // regression for PR #149 r11 P2 (`repro-ownership`): a warm hit leaves a `source.txt` that
-    // no longer names this spec as it is, rather than writing it again
+    // a warm hit leaves a `source.txt` that no longer names this spec as it is, rather than
+    // writing it again
     std::fs::write(&source, "Local source notes\n").unwrap();
     let fourth = json(&run_ok(&mut check_cmd(&tla, &cache)));
     assert_eq!(fourth["cache"]["inputs_hit"], true, "{fourth}");
@@ -2878,11 +2868,10 @@ fn warm_hit_keeps_source_txt_inode_and_respects_hourly_touch_throttle() {
     );
 }
 
-/// Regression for PR #149 r10 P0/P1 (`repro-foreign-json`): a foreign JSON object at the exact
-/// `v1/inputs/<hash>.json` key (and foreign partial JSON, foreign un-headed digest, foreign
-/// valid PTX, foreign raw ELF cubin) is never overwritten by `check`, never counted as managed
-/// by `cache status`, and never deleted by `cache prune --max-bytes 0`, `cache clean --all`,
-/// or `check --cache-max 0` auto-eviction
+/// A foreign JSON object at the exact `v1/inputs/<hash>.json` key (and foreign partial JSON,
+/// foreign un-headed digest, foreign valid PTX, foreign raw ELF cubin) is never overwritten by
+/// `check`, never counted as managed by `cache status`, and never deleted by `cache prune
+/// --max-bytes 0`, `cache clean --all`, or `check --cache-max 0` auto-eviction
 #[test]
 fn foreign_json_and_unheaded_files_across_areas_survive_check_prune_clean_and_eviction() {
     let t = tempfile::tempdir().unwrap();
@@ -3008,11 +2997,11 @@ fn foreign_json_and_unheaded_files_across_areas_survive_check_prune_clean_and_ev
     assert_eq!(final_status["managed_bytes"], 0, "{final_status}");
 }
 
-/// Regression for PR #149 r10 P0/P1 (`repro-runtime-clean`): adding an unexpected user file
-/// (such as `host/src/experiment.rs`) or editing an embedded file in place inside an active or
-/// stale `v1/runtime/<hash>/` or `v1/bundled/<hash>/` (or `v1/models/<key>/gpu-src/` or
-/// `v1/targets/<hash>/`) makes `doctor`, `cache status`, `cache prune`, `cache clean`, and
-/// auto-eviction agree: the tree is refused as foreign (`other`) and never deleted
+/// Adding an unexpected user file (such as `host/src/experiment.rs`) or editing an embedded file
+/// in place inside an active or stale `v1/runtime/<hash>/` or `v1/bundled/<hash>/` (or
+/// `v1/models/<key>/gpu-src/` or `v1/targets/<hash>/`) makes `doctor`, `cache status`, `cache
+/// prune`, `cache clean`, and auto-eviction agree: the tree is refused as foreign (`other`) and
+/// never deleted
 #[test]
 fn unexpected_user_files_in_runtime_bundled_models_and_targets_survive_clean_prune_and_eviction() {
     let t = tempfile::tempdir().unwrap();
@@ -3195,10 +3184,10 @@ fn race(cmd: impl Fn() -> Command, workers: usize) -> Vec<Output> {
     runs.into_iter().map(|r| r.join().unwrap()).collect()
 }
 
-/// Regression for PR #149 r11 P1 (`repro-race`): checks building the same new spec at once all
-/// race to create its `v1/models/<key>/`, and none takes another's directory for a foreign one
-/// because it saw the directory before the stamp it carries; a directory a user made at that
-/// key is still refused by every one of them and left as it was
+/// Checks building the same new spec at once all race to create its `v1/models/<key>/`, and none
+/// takes another's directory for a foreign one because it saw the directory before the stamp it
+/// carries; a directory a user made at that key is still refused by every one of them and left as
+/// it was
 #[test]
 fn concurrent_checks_creating_one_new_model_never_refuse_each_other() {
     const WORKERS: usize = 6;
@@ -3259,13 +3248,12 @@ fn concurrent_checks_creating_one_new_model_never_refuse_each_other() {
     );
 }
 
-/// Regression for PR #149 r11 P1 (`repro-nvrtc-clean`): only an NVRTC install whose
-/// `.warpspec-nvrtc` manifest names it and lists exactly what it holds, or a staging directory
-/// an install stamped, is warpspec's under `nvrtc/`. A foreign directory named like an
-/// install, an install with no manifest, one with a file added, edited or relinked since its
-/// manifest, one carrying another install's manifest and an unstamped staging directory are
-/// all `other`: `cache status` counts none of them as NVRTC, and `cache clean --nvrtc`,
-/// `cache clean --all` and `cache prune --max-bytes 0` leave them byte for byte
+/// Only an NVRTC install whose `.warpspec-nvrtc` manifest names it and lists exactly what it
+/// holds, or a staging directory an install stamped, is warpspec's under `nvrtc/`. A foreign
+/// directory named like an install, an install with no manifest, one with a file added, edited or
+/// relinked since its manifest, one carrying another install's manifest and an unstamped staging
+/// directory are all `other`: `cache status` counts none of them as NVRTC, and `cache clean
+/// --nvrtc`, `cache clean --all` and `cache prune --max-bytes 0` leave them byte for byte
 #[test]
 fn only_nvrtc_installs_with_their_manifest_are_cleaned() {
     let t = tempfile::tempdir().unwrap();
@@ -3396,10 +3384,9 @@ fn only_nvrtc_installs_with_their_manifest_are_cleaned() {
     assert_kept("cache clean --all");
 }
 
-/// Regression for PR #149 r11 P2 (`repro-prune`): `cache prune` removes the `.partial-*` files
-/// dead writers left in `digests/`, `inputs/`, `code/` and `ptx/` whatever its limit, as the
-/// trim after a check does, while keeping a foreign file named like one and every entry that
-/// fits the limit
+/// `cache prune` removes the `.partial-*` files dead writers left in `digests/`, `inputs/`,
+/// `code/` and `ptx/` whatever its limit, as the trim after a check does, while keeping a foreign
+/// file named like one and every entry that fits the limit
 #[test]
 fn prune_below_its_limit_still_sweeps_partial_files_dead_writers_left() {
     let t = tempfile::tempdir().unwrap();
@@ -3479,9 +3466,9 @@ fn concurrent_cold_bundled_extraction_succeeds_across_many_processes() {
     assert!(bundled_dir.join("gen/modules/Bags.tla").is_file());
 }
 
-/// Regression for PR #149 r12 (`corrupted_lowering`): a malformed non-ASCII `generated.lowered`
-/// hash in `v1/inputs/*.json` (where byte index 20 falls inside a multibyte UTF-8 character)
-/// must never panic when slicing; it is rejected as a cache miss/foreign record and kept
+/// A malformed non-ASCII `generated.lowered` hash in `v1/inputs/*.json` (where byte index 20 falls
+/// inside a multibyte UTF-8 character) must never panic when slicing; it is rejected as a cache
+/// miss/foreign record and kept
 #[test]
 fn malformed_lowered_hash_in_inputs_record_does_not_panic() {
     let t = tempfile::tempdir().unwrap();
@@ -3516,9 +3503,9 @@ fn malformed_lowered_hash_in_inputs_record_does_not_panic() {
     );
 }
 
-/// Regression for PR #149 r12 (`target`): a symlink `v1/targets/<hash>/release -> external`
-/// inside an otherwise stamped target directory must be refused before invoking `cargo`, so no
-/// rustc build artifact can escape the cache directory
+/// A symlink `v1/targets/<hash>/release -> external` inside an otherwise stamped target directory
+/// must be refused before invoking `cargo`, so no rustc build artifact can escape the cache
+/// directory
 #[cfg(unix)]
 #[test]
 fn symlinked_release_in_stamped_target_dir_is_refused_before_cargo() {
@@ -3578,10 +3565,9 @@ fn symlinked_release_in_stamped_target_dir_is_refused_before_cargo() {
     );
 }
 
-/// Regression for PR #149 r12 (`ownership`): a foreign `.ptx` file inside
-/// `v1/models/<key>/ptx-out/`, a foreign `notes.md` inside a stamped `v1/tmp/gen-*` scratch dir,
-/// and a user `tmp/export-42-500-4/report.csv` directory must all be classified as `other` and
-/// survive both `cache prune --max-bytes 0` and `cache clean --all`
+/// A foreign `.ptx` file inside `v1/models/<key>/ptx-out/`, a foreign `notes.md` inside a stamped
+/// `v1/tmp/gen-*` scratch dir, and a user `tmp/export-42-500-4/report.csv` directory must all be
+/// classified as `other` and survive both `cache prune --max-bytes 0` and `cache clean --all`
 #[test]
 fn foreign_ptx_out_and_scratch_files_survive_prune_and_clean() {
     let t = tempfile::tempdir().unwrap();
