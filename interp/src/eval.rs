@@ -286,9 +286,23 @@ pub(crate) struct Machine<'p> {
     /// The step of TLC's startup being computed ([`crate::load::Startup`]), where a
     /// definition may make a new string, or `None` outside startup
     pub(crate) startup_at: Cell<Option<u32>>,
+    /// Whether TLC is still computing what it computes once at startup, where a file write
+    /// or a process runs once, or searching, where it would run for each state
+    pub stage: Cell<Stage>,
+    /// The model values `TLCModelValue` made, which CBOR's decoder reads back
+    pub made_models: RefCell<std::collections::HashSet<String>>,
     /// Whether evaluation read a variable where it has no state since this was last cleared,
     /// which tells a formula that short-circuits before reading one from one that reads one
     pub read_stateless: Cell<bool>,
+}
+
+/// What TLC is computing
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// The constant definitions, constant checks and ASSUMEs, each evaluated once
+    Startup,
+    /// The states, from the initial predicate on
+    Search,
 }
 
 /// Whether a builtin with an effect or a varying value (`Print`, `PrintT`, `TLCSet`,
@@ -383,6 +397,8 @@ impl<'p> Machine<'p> {
             effects: Cell::new(Effects::Run),
             shared_cups: RefCell::default(),
             startup_at: Cell::new(None),
+            stage: Cell::new(Stage::Startup),
+            made_models: RefCell::new(std::collections::HashSet::new()),
             read_stateless: Cell::new(false),
         }
     }
@@ -756,7 +772,16 @@ impl<'p> Machine<'p> {
                 apply(&fv, &k, self.budget())
             }
             Expr::Field(r, a) => {
-                let rv = self.eval(r, env, cx)?;
+                let rv = match &**r {
+                    // one field of a record the Java builds, whose order it then never shows
+                    Expr::Builtin(crate::ir::Bi::Java(op), args)
+                        if op.gives_result_record()
+                            && matches!(a.as_str(), "exitValue" | "stdout" | "stderr") =>
+                    {
+                        self.java_gated(*op, args, env, cx, crate::java::Taken::OneField)?
+                    }
+                    _ => self.eval(r, env, cx)?,
+                };
                 match &rv {
                     Value::Rec(_) | Value::Fun(..) | Value::Seq(..) => {
                         match rv.apply(&Value::Str(a.clone()), self.budget())? {

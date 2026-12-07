@@ -325,6 +325,17 @@ impl Effects {
         matches!(self, Effects::Reported(es) if es.is_empty())
     }
 
+    /// Whether the run may have written a file or started a process, which another run over
+    /// the same inputs would do again
+    pub fn changed_world(&self) -> bool {
+        match self {
+            Effects::Reported(es) => es
+                .iter()
+                .any(|e| !matches!(e, Effect::Prints | Effect::Reads(_))),
+            Effects::Unknown => true,
+        }
+    }
+
     /// Whether a run with [`EffectMode::Skip`] may have left out something a run that
     /// performs the effects does, so its outcome cannot stand for that run's
     pub fn any_skipped(&self) -> bool {

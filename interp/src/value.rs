@@ -259,6 +259,11 @@ struct AtomData {
 }
 
 impl Atom {
+    /// How many strings were interned before it
+    pub(crate) fn rank(&self) -> usize {
+        self.0.rank as usize
+    }
+
     /// The text
     pub fn as_str(&self) -> &str {
         &self.0.text
@@ -316,6 +321,11 @@ impl Interner {
     /// How many atoms are ranked so far
     pub(crate) fn ranked(&self) -> usize {
         self.map.borrow().len()
+    }
+
+    /// The atom of `s` when it is interned already, without interning it
+    pub fn get(&self, s: &str) -> Option<Atom> {
+        self.map.borrow().get(s).cloned()
     }
 
     /// The atom of `s`, ranked after every atom before it when new

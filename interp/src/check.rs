@@ -800,6 +800,8 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         Some(e) => permutations(m, e).map_err(stop)?,
         None => Vec::new(),
     };
+    // what TLC computes once at startup is done; what follows it computes for each state
+    m.stage.set(crate::eval::Stage::Search);
     let mut s = Search {
         m,
         prog,

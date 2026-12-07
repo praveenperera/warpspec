@@ -143,6 +143,8 @@ pub(crate) fn pure(bi: Bi) -> bool {
         | Bi::Any => false,
         // operators that may intern a new string, which ranks the strings interned after it
         Bi::ToString | Bi::Concat | Bi::Tail | Bi::SubSeq => false,
+        // the Java operators, by what they do beyond their value
+        Bi::Java(j) => j.same_everywhere(),
         Bi::Plus
         | Bi::Minus
         | Bi::Times
