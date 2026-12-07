@@ -493,8 +493,12 @@ impl Generator {
     }
 }
 
-/// Whether `exe` on disk still names the binary running this process (checked by device and
-/// inode against `/proc/self/exe` on Linux)
+/// Whether `exe` on disk still names the binary mapped into this running process:
+/// - Linux compares `(dev, ino)` against `/proc/self/exe`
+/// - macOS queries `PROC_PIDREGIONPATHINFO` for this executable's mapped text vnode `(dev, ino)`
+/// - Windows compares the mapped section's live NT path (`K32GetMappedFileNameW`) against the
+///   normalized NT path of `exe` on disk (`GetFinalPathNameByHandleW`)
+/// - Other platforms fail closed rather than trusting an unverified path
 pub fn matches_running_exe(exe: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -506,9 +510,148 @@ pub fn matches_running_exe(exe: &Path) -> bool {
             _ => false,
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        exe.is_file()
+        use std::ffi::{c_int, c_void};
+        use std::os::unix::fs::MetadataExt;
+
+        // mirrors `struct proc_regioninfo` and `struct proc_regionwithpathinfo` in <sys/proc_info.h>
+        const PROC_PIDREGIONPATHINFO: c_int = 8;
+        #[repr(C)]
+        struct ProcRegionInfo {
+            _pri_protection: u32,
+            _pri_max_protection: u32,
+            _pri_inheritance: u32,
+            _pri_flags: u32,
+            _pri_offset: u64,
+            _pri_behavior: u32,
+            _pri_user_wired_count: u32,
+            _pri_user_tag: u32,
+            _pri_pages_resident: u32,
+            _pri_pages_shared_now_private: u32,
+            _pri_pages_swapped_out: u32,
+            _pri_pages_dirtied: u32,
+            _pri_ref_count: u32,
+            _pri_shadow_depth: u32,
+            _pri_share_mode: u32,
+            _pri_private_pages_resident: u32,
+            _pri_shared_pages_resident: u32,
+            _pri_obj_id: u32,
+            _pri_depth: u32,
+            pri_address: u64,
+            pri_size: u64,
+        }
+        #[repr(C)]
+        struct ProcRegionWithPathInfo {
+            prp_prinfo: ProcRegionInfo,
+            prp_vip: libc::vnode_info_path,
+        }
+        const _: () = assert!(std::mem::size_of::<ProcRegionInfo>() == 96);
+
+        let Ok(installed) = std::fs::metadata(exe) else {
+            return false;
+        };
+        let addr = matches_running_exe as *const () as usize as u64;
+        let mut info = std::mem::MaybeUninit::<ProcRegionWithPathInfo>::zeroed();
+        let size = std::mem::size_of::<ProcRegionWithPathInfo>() as c_int;
+        // SAFETY: info is a zeroed buffer of size `size` matching PROC_PIDREGIONPATHINFO
+        let n = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                PROC_PIDREGIONPATHINFO,
+                addr,
+                info.as_mut_ptr().cast::<c_void>(),
+                size,
+            )
+        };
+        if n < size {
+            return false;
+        }
+        // SAFETY: proc_pidinfo populated the full ProcRegionWithPathInfo struct
+        let info = unsafe { info.assume_init() };
+        let start = info.prp_prinfo.pri_address;
+        let end = start.saturating_add(info.prp_prinfo.pri_size);
+        if addr < start || addr >= end {
+            return false;
+        }
+        let stat = info.prp_vip.vip_vi.vi_stat;
+        stat.vst_ino != 0
+            && stat.vst_dev == installed.dev() as u32
+            && stat.vst_ino == installed.ino()
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_NT,
+        };
+        use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let mapped = {
+            let mut cap = 512usize;
+            let addr = matches_running_exe as *const () as *const c_void;
+            loop {
+                let mut buf = vec![0u16; cap];
+                // SAFETY: GetCurrentProcess returns the current-process pseudo-handle, addr points
+                // into this executable's mapped text section, and buf holds cap UTF-16 code units
+                let len = unsafe {
+                    K32GetMappedFileNameW(
+                        GetCurrentProcess(),
+                        addr,
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                    )
+                } as usize;
+                if len == 0 {
+                    return false;
+                }
+                if len < buf.len() - 1 {
+                    buf.truncate(len);
+                    break buf;
+                }
+                if cap >= 32_768 {
+                    return false;
+                }
+                cap *= 2;
+            }
+        };
+
+        let Ok(file) = std::fs::File::open(exe) else {
+            return false;
+        };
+        let installed = {
+            let handle = file.as_raw_handle() as HANDLE;
+            let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_NT;
+            let mut buf = vec![0u16; 512];
+            loop {
+                // SAFETY: handle belongs to the open file and buf holds buf.len() UTF-16 code units
+                let len = unsafe {
+                    GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, flags)
+                } as usize;
+                if len == 0 {
+                    return false;
+                }
+                if len < buf.len() {
+                    buf.truncate(len);
+                    break buf;
+                }
+                if len > 32_768 {
+                    return false;
+                }
+                buf.resize(len + 1, 0);
+            }
+        };
+
+        mapped == installed
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = exe;
+        false
     }
 }
 
@@ -1268,7 +1411,7 @@ fn hash_sized(h: &mut Sha256, file: std::fs::File) -> std::io::Result<()> {
 mod tests {
     use sha2::{Digest, Sha256};
 
-    use super::{hex, lowering_hash};
+    use super::{hex, lowering_hash, matches_running_exe};
 
     /// The digest of reading both files whole: each length, then its bytes, the IR's after a
     /// `lir` tag
@@ -1309,5 +1452,17 @@ mod tests {
 
         assert_ne!(with_ir, without_ir);
         assert_ne!(empty_ir, without_ir);
+    }
+
+    #[test]
+    fn matches_running_exe_distinguishes_running_binary_from_other_file() {
+        let running = std::env::current_exe().expect("current_exe");
+        assert!(matches_running_exe(&running));
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let other = dir.path().join("other-exe");
+        std::fs::write(&other, b"not the running binary").expect("write other file");
+        assert!(!matches_running_exe(&other));
+        assert!(!matches_running_exe(&dir.path().join("missing")));
     }
 }

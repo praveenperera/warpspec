@@ -5,8 +5,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Mutex;
 
 use serde_json::Value;
+
+/// Serializes copying the test executable against concurrent child `spawn` calls in the same test
+/// binary so a forked sibling never inherits the open writable fd and triggers Linux `ETXTBSY`
+static COPY_SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 struct Isolated {
     _dir: tempfile::TempDir,
@@ -25,7 +30,10 @@ impl Isolated {
         std::fs::create_dir_all(&work).expect("create work dir");
 
         let bin = bin_dir.join(format!("warpspec{}", std::env::consts::EXE_SUFFIX));
-        std::fs::copy(env!("CARGO_BIN_EXE_warpspec"), &bin).expect("copy warpspec binary");
+        {
+            let _guard = COPY_SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::fs::copy(env!("CARGO_BIN_EXE_warpspec"), &bin).expect("copy warpspec binary");
+        }
         // prove no companion tla-gpu-gen exists beside the copied binary
         assert!(
             !bin_dir
@@ -281,11 +289,13 @@ fn sigterm_during_ioexec_kills_child_process() {
                 out_rs.to_str().expect("utf-8"),
             ]);
         }
-        let mut child = cmd
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn warpspec");
+        let mut child = {
+            let _guard = COPY_SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            cmd.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn warpspec")
+        };
 
         let deadline = Instant::now() + Duration::from_secs(15);
         let sleep_pid: i32 = loop {
