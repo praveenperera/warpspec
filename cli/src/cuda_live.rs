@@ -238,7 +238,7 @@ pub fn run(
         Verdict::Stopped(stop) => {
             ran.stderr = format!("Error: {}", meta.stop_message(&stop));
             ran.stopped = Some(json!({"extra": summary["extra"]}));
-            ran.stopped_bfs = crate::outcome::StoppedBfs::of_stop(meta, &stop);
+            ran.stopped_bfs = crate::outcome::BfsTotals::of_stop(meta, &stop);
             // the same failure the safety search's kernels stop on, so the GPU can trace it
             ran.stop = Some(stop);
         }
@@ -270,7 +270,7 @@ pub fn run(
         Verdict::AtomError(e) => {
             ran.stderr = format!("Error: {}", crate::outcome::liveness_atom_error(&e));
             if let warpspec_lir::meta::AtomPhase::Init(cut) = e.phase {
-                ran.stopped_bfs = Some(crate::outcome::StoppedBfs::of_init_cutoff(cut));
+                ran.stopped_bfs = Some(crate::outcome::BfsTotals::of_init_cutoff(cut));
             }
         }
         Verdict::InitialViolated(property) => {

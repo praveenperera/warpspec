@@ -1266,6 +1266,7 @@ impl<'a> Loader<'a> {
         }
         for (what, set) in [
             ("POSTCONDITION", !cfg.postconditions.is_empty()),
+            ("_POSSIBLE", !cfg.possible.is_empty()),
             ("_PERIODIC", cfg.periodic.is_some()),
         ] {
             if set {

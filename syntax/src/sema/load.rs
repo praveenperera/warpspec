@@ -110,7 +110,8 @@ pub(crate) fn load_for_tlc(
     load_with(path, library, Some(TLC_TRACE))
 }
 
-/// `load`, with the root module extending `extra` after the modules it lists
+/// `load`, with the root module extending the library's root extensions and then `extra`
+/// after the modules it lists
 fn load_with(
     path: &Path,
     library: &Library,
@@ -151,7 +152,9 @@ fn load_with(
         by_name: HashMap::new(),
         mods: Vec::new(),
     };
-    spec.load(&stem, path, root_src, extra)
+    let beside: Vec<&str> = library.beside_root().iter().map(String::as_str).collect();
+    let extra: Vec<&str> = extra.into_iter().collect();
+    spec.load(&stem, path, root_src, &extra, &beside)
         .map_err(|error| vec![error])
 }
 
@@ -222,15 +225,34 @@ impl Spec {
         root: &str,
         path: &Path,
         root_src: String,
-        extra: Option<&str>,
+        extra: &[&str],
+        beside: &[&str],
     ) -> Result<Vec<SourceFile>, Diagnostic> {
         let root_unit = self.parse_unit(root, Cow::Owned(root_src), false, Some(path.into()))?;
         let root_mod = self.units[root_unit].root;
-        if let Some(extra) = extra
-            && root != extra
-            && !self.mods[root_mod].extends.iter().any(|e| **e == *extra)
-        {
+        // a module loaded beside the root is a dependency, so it loads first and a cycle
+        // through it is refused, the root module itself named so included, as TLC refuses
+        // them, while the root module does not extend it
+        for &name in beside {
+            if !self.mods[root_mod].extends.iter().any(|e| **e == *name) {
+                self.mods[root_mod].extends.push(Rc::from(name));
+            }
+        }
+        for &extra in extra {
+            // the root module named again extends itself, which the circularity test refuses
+            // as SANY does
+            if self.mods[root_mod].extends.iter().any(|e| **e == *extra) {
+                continue;
+            }
             self.mods[root_mod].extends.push(Rc::from(extra));
+            // the semantic pass and the lowering read the EXTENDS from the module itself, which
+            // names the extension where it names the module
+            let module = Rc::make_mut(&mut self.units[root_unit].file.module);
+            let range = module.name.range;
+            module.extends.push(ast::Ident {
+                name: Rc::from(extra),
+                range,
+            });
         }
         loop {
             let (name, extender, next) = if let Some((name, extender)) =

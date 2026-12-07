@@ -61,6 +61,9 @@ mod symmetry_sets;
 #[path = "soundness_audit/fixed_table.rs"]
 mod fixed_table;
 
+#[path = "soundness_audit/after_run.rs"]
+mod after_run;
+
 #[path = "soundness_audit/first_failure.rs"]
 mod first_failure;
 #[path = "soundness_audit/jvm_properties.rs"]
@@ -110,6 +113,21 @@ mod tlc_module_errors;
 
 #[path = "soundness_audit/domain_forms.rs"]
 mod domain_forms;
+
+#[path = "soundness_audit/first_stop.rs"]
+mod first_stop;
+
+#[path = "soundness_audit/sim_stats.rs"]
+mod sim_stats;
+
+#[path = "soundness_audit/stop_totals.rs"]
+mod stop_totals;
+
+#[path = "soundness_audit/sim_order.rs"]
+mod sim_order;
+
+#[path = "soundness_audit/view.rs"]
+mod view;
 
 #[path = "soundness_audit/lazy_union.rs"]
 mod lazy_union;
@@ -180,6 +198,18 @@ mod primed_split;
 #[path = "soundness_audit/record_order.rs"]
 mod record_order;
 
+#[path = "soundness_audit/tlc_seed.rs"]
+mod tlc_seed;
+
+#[path = "soundness_audit/sim_effects.rs"]
+mod sim_effects;
+
+#[path = "soundness_audit/possible_dump.rs"]
+mod possible_dump;
+
+#[path = "soundness_audit/trace_rebuild.rs"]
+mod trace_rebuild;
+
 #[path = "soundness_audit/pruned_invariant.rs"]
 mod pruned_invariant;
 
@@ -198,9 +228,6 @@ mod effect_order;
 #[path = "soundness_audit/init_tlc_order.rs"]
 mod init_tlc_order;
 
-#[path = "soundness_audit/stop_totals.rs"]
-mod stop_totals;
-
 #[path = "soundness_audit/lazy_sets.rs"]
 mod lazy_sets;
 
@@ -215,3 +242,6 @@ mod invariant_replay;
 
 #[path = "soundness_audit/java_folds.rs"]
 mod java_folds;
+
+#[path = "soundness_audit/emitted_stop.rs"]
+mod emitted_stop;

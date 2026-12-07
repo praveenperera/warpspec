@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use crate::alias::AliasReport;
 use crate::eligibility::Ineligible;
 use crate::outcome::{
-    Diagnostics, EvalError, Failure, Found, InitReported, IntError, OverflowAt, OverflowSite,
-    Raised, SimRun, Stats, StoppedBfs, Verdict,
+    CheckStage, Diagnostics, EvalError, Failure, Found, InitReported, IntError, OverflowAt,
+    OverflowSite, Raised, SimRun, Stats, Verdict,
 };
 use crate::postcondition::PostconditionReport;
 use crate::runner::Simulate;
@@ -41,6 +41,26 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// The mode of a check with these options: `--simulate`, else `--dfid`, else a full search
+    pub fn of(simulate: bool, dfid: bool) -> Self {
+        match (simulate, dfid) {
+            (true, _) => Self::Simulate,
+            (false, true) => Self::Dfid,
+            (false, false) => Self::Exhaustive,
+        }
+    }
+
+    /// Whether TLC checks its postconditions once a run in this mode ends: the cfg's
+    /// POSTCONDITIONs and `_POSSIBLE` predicates, `-postCondition` and `-dumpTrace`. Its
+    /// depth-first search (`DFIDModelChecker`) never calls `checkPostCondition`, so a false
+    /// one, or one naming an operator its module lacks, still completes there
+    pub fn checks_postconditions(self) -> bool {
+        match self {
+            Self::Exhaustive | Self::Simulate => true,
+            Self::Dfid => false,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Exhaustive => "exhaustive",
@@ -85,6 +105,63 @@ pub struct Timings {
     pub total_s: f64,
 }
 
+/// A counterexample state whose VIEW fails to evaluate under `-view`, where TLC stops
+/// printing the trace with that error
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewError {
+    /// The state's place in the trace, from 0, after at least one state that prints
+    pub state: std::num::NonZeroUsize,
+    /// TLC's error
+    pub message: String,
+}
+
+/// The error TLC raises (or may raise) as it prints a counterexample, rebuilding its last step
+/// from the state before it action by action: TLC keeps its verdict, prints the states before
+/// that step, then stops with the error, before its postconditions and `-dumpTrace` files
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rebuild {
+    pub kind: crate::outcome::TraceRebuild,
+    /// The Java exception class TLC names for this rebuild error
+    pub exception: &'static str,
+    /// TLC's error, or how warpspec describes it where it does not know TLC's text
+    pub message: String,
+}
+
+impl Rebuild {
+    /// The failure the runner names, described in warpspec's words until TLC's are known
+    pub fn of(kind: crate::outcome::TraceRebuild) -> Self {
+        let (exception, message) = match kind {
+            crate::outcome::TraceRebuild::Raised(crate::outcome::Raised::Assert) => (
+                "tlc2.tool.EvalException",
+                "The first argument of Assert evaluated to FALSE rebuilding the trace's last step.",
+            ),
+            crate::outcome::TraceRebuild::Raised(
+                crate::outcome::Raised::Error | crate::outcome::Raised::Module,
+            ) => (
+                "tlc2.tool.EvalException",
+                "Evaluating the action of the trace's last step failed rebuilding that step.",
+            ),
+            crate::outcome::TraceRebuild::TooManyNextStates => (
+                "java.lang.RuntimeException",
+                "Too many possible next states for the last state in the trace.",
+            ),
+            crate::outcome::TraceRebuild::Unknown => (
+                "tlc2.tool.EvalException",
+                "Whether TLC fails rebuilding the trace's last step is not known.",
+            ),
+            crate::outcome::TraceRebuild::RecoverUnknown => (
+                "tlc2.tool.EvalException",
+                "Whether TLC recovers the trace's earlier states by fingerprint is not known.",
+            ),
+        };
+        Self {
+            kind,
+            exception,
+            message: message.to_string(),
+        }
+    }
+}
+
 /// Everything known about a check before its verdict
 #[derive(Debug)]
 pub struct Draft {
@@ -117,13 +194,22 @@ pub struct Draft {
     pub lasso_trace: Option<Value>,
     /// TLC-formatted counterexample trace text for human output
     pub trace_text: Option<String>,
+    /// The last state of `trace_text` prints with no newline after it, as TLC's `-view`
+    /// prints a VIEW value that is no tuple of the variables, so TLC prints the next line, or
+    /// closes the message, right after it
+    pub trace_bare_end: bool,
+    /// Where `-view` stops printing `trace_text`: the first state whose VIEW fails to
+    /// evaluate, as TLC stops printing there with that error
+    pub view_error: Option<ViewError>,
+    /// The error TLC raises printing the counterexample, after the states before its last
+    pub rebuild: Option<Rebuild>,
     /// The check ran with `--continue`, so the JSON report lists every failure
     pub continue_search: bool,
     /// What a `--dfid` search counted before a failure stopped it, which TLC reports
     pub stopped_dfid: Option<Stats>,
-    /// Where a breadth-first search was when a failure stopped it: tier 0's totals at the
-    /// failure, which TLC reports, or a compiled search's earlier snapshot
-    pub stopped_bfs: Option<StoppedBfs>,
+    /// TLC's totals where a failure stopped a breadth-first search: tier 0's at the failure,
+    /// a compiled search's, or why warpspec cannot give them
+    pub stopped_bfs: Option<crate::outcome::StopTotals>,
     /// Generated initial states reported by the runner's summary, when present
     pub init_generated: Option<u64>,
     /// What `--coverage` and `--dump-dot` reported
@@ -136,14 +222,14 @@ pub struct Draft {
     pub trace_dumps: Vec<crate::trace_dump::Written>,
     /// What the cfg's POSTCONDITIONs came to, when TLC evaluates them after this check
     pub postcondition: Option<PostconditionReport>,
+    /// Where a `_POSSIBLE` predicate replayed after the search stopped TLC before the check's
+    /// own answer, which decides what TLC wrote to `-dump`
+    pub possible_stop: Option<crate::postcondition::PossibleStop>,
     /// How the liveness pass decides the temporal PROPERTIES of a cfg with a SYMMETRY, for a
     /// check that has both
     pub symmetry_liveness: Option<SymmetryRun>,
     /// The overflow sites of the model the check ran, from its generation
     pub overflow_sites: Vec<crate::widen::Site>,
-    /// Whether the model's CONSTRAINT or ACTION_CONSTRAINT may raise TLC's error on a
-    /// successor, which the runner reports as Next's, from its generation
-    pub constraint_raises: bool,
     /// A successor overflowed in the level where the reported invariant failed
     pub level_overflow: bool,
     /// The model's SPECIFICATION has no `[][Next]_v`, from its generation
@@ -185,6 +271,9 @@ impl Draft {
             trace: None,
             lasso_trace: None,
             trace_text: None,
+            trace_bare_end: false,
+            view_error: None,
+            rebuild: None,
             continue_search: false,
             stopped_dfid: None,
             stopped_bfs: None,
@@ -194,9 +283,9 @@ impl Draft {
             tier0: None,
             trace_dumps: Vec::new(),
             postcondition: None,
+            possible_stop: None,
             symmetry_liveness: None,
             overflow_sites: Vec::new(),
-            constraint_raises: false,
             level_overflow: false,
             no_next_action: false,
             effects: false,
@@ -211,17 +300,54 @@ impl Draft {
         self.trace_text = None;
     }
 
-    /// Drops the public verdict-derived outputs (traces, stop totals, alias and postcondition
-    /// reports) while keeping any raw compiled output in `runner` and `runner_log` as diagnostics
+    /// Drops the public verdict-derived outputs (traces, the rebuild and VIEW errors, stop
+    /// totals, alias and postcondition reports, trace dumps) while keeping any raw compiled output in `runner` and `runner_log` as diagnostics
     pub fn clear_verdict_outputs(&mut self) {
         self.clear_trace();
+        self.trace_bare_end = false;
+        self.rebuild = None;
+        self.view_error = None;
         self.stopped_bfs = None;
         self.alias = None;
         self.postcondition = None;
+        self.trace_dumps.clear();
     }
 }
 
 impl Report {
+    /// TLC's exit code for this report, accounting for search mode (DFID and simulation exit
+    /// 255 on Next/constraint assertions and constraint errors, and simulation exits 151 on a
+    /// constant cfg POSTCONDITION)
+    pub fn exit_code(&self) -> u8 {
+        if matches!(self.draft.mode, Mode::Dfid | Mode::Simulate)
+            && matches!(
+                self.verdict,
+                Verdict::Error(
+                    EvalError::Next {
+                        raised: Raised::Assert,
+                        ..
+                    } | EvalError::Next {
+                        stage: CheckStage::Constraint | CheckStage::ActionConstraint,
+                        ..
+                    }
+                )
+            )
+        {
+            return 255;
+        }
+        if self.draft.mode == Mode::Simulate
+            && self
+                .draft
+                .postcondition
+                .as_ref()
+                .and_then(|p| p.constant_error())
+                .is_some()
+        {
+            return 151;
+        }
+        self.verdict.exit_code()
+    }
+
     pub fn to_json(&self) -> Value {
         // a --continue run reports its first failure as the default run reports its only one
         let primary = match &self.verdict {
@@ -245,8 +371,12 @@ impl Report {
                 json!({ "kind": "temporal", "property": property, "lasso": lasso }),
                 Value::Null,
             ),
-            Verdict::PostconditionFailed { postcondition, .. } => (
-                json!({ "kind": "postcondition", "property": postcondition }),
+            Verdict::PostconditionFailed {
+                kind,
+                postcondition,
+                ..
+            } => (
+                json!({ "kind": kind.name(), "property": postcondition }),
                 Value::Null,
             ),
             Verdict::Error(e) => {
@@ -282,6 +412,7 @@ impl Report {
                         ..
                     } => ("action_property_evaluation", None),
                     EvalError::Init(_) | EvalError::InitIncomplete(_) => ("init_evaluation", None),
+                    EvalError::InitPossible { .. } => ("possible_evaluation", None),
                     EvalError::InitView => ("view_evaluation", None),
                     EvalError::NoNextAction => ("no_next_action", None),
                     EvalError::InvariantLevel(n) => ("invariant_level", Some(n.clone())),
@@ -373,7 +504,7 @@ impl Report {
             "schema_version": SCHEMA_VERSION,
             "version": env!("CARGO_PKG_VERSION"),
             "result": self.verdict.label(),
-            "exit_code": self.verdict.exit_code(),
+            "exit_code": self.exit_code(),
             "mode": self.draft.mode.name(),
             "spec": path(&self.draft.spec).or_else(|| path(&self.draft.spec_arg)),
             "cfg": path(&self.draft.cfg),
@@ -382,8 +513,8 @@ impl Report {
             "threads": self.draft.threads,
             "device": self.draft.device,
             "stats": stats,
-            "stopped_bfs": self.draft.stopped_bfs.and_then(|b| b.at_failure()),
-            "compiled_bfs": self.draft.stopped_bfs.and_then(|b| b.compiled()),
+            "stopped_bfs": self.draft.stopped_bfs.as_ref().and_then(crate::outcome::StopTotals::tier0),
+            "compiled_bfs": self.draft.stopped_bfs.as_ref().and_then(crate::outcome::StopTotals::compiled),
             "simulation": self.draft.simulation.as_ref().map(Simulation::to_json),
             "violation": violation,
             "trace": self.draft.trace,
@@ -582,7 +713,7 @@ impl Report {
                     println!("hint: {h}");
                 }
             }
-            Verdict::Violations { found, stats } => {
+            Verdict::Violations { found, stats, .. } => {
                 for f in found.all() {
                     match &f.trace_text {
                         Some(t) => println!("{t}\n"),
@@ -775,16 +906,34 @@ fn found_line(f: &Found) -> String {
             "A successor overflows the state encoding, or an action fails to evaluate, in"
                 .to_string()
         }
-        Failure::Next { action, raised } => {
+        Failure::Next {
+            action,
+            raised,
+            stage,
+        } => {
             let with = action
                 .as_ref()
                 .map(|a| format!(" with action {a}"))
                 .unwrap_or_default();
-            match raised {
-                Raised::Assert => format!(
+            match (raised, stage) {
+                (Raised::Assert, CheckStage::Next) => format!(
                     "The first argument of Assert evaluated to FALSE computing a successor{with} in"
                 ),
-                Raised::Error | Raised::Module => format!("Evaluating a successor{with} failed in"),
+                (Raised::Assert, CheckStage::Constraint) => format!(
+                    "The first argument of Assert evaluated to FALSE evaluating the CONSTRAINT on a successor{with} in"
+                ),
+                (Raised::Assert, CheckStage::ActionConstraint) => format!(
+                    "The first argument of Assert evaluated to FALSE evaluating the ACTION_CONSTRAINT on a successor{with} in"
+                ),
+                (Raised::Error | Raised::Module, CheckStage::Next) => {
+                    format!("Evaluating a successor{with} failed in")
+                }
+                (Raised::Error | Raised::Module, CheckStage::Constraint) => {
+                    format!("Evaluating the CONSTRAINT on a successor{with} failed in")
+                }
+                (Raised::Error | Raised::Module, CheckStage::ActionConstraint) => {
+                    format!("Evaluating the ACTION_CONSTRAINT on a successor{with} failed in")
+                }
             }
         }
         Failure::Composed { action } => format!(
@@ -1041,11 +1190,34 @@ pub fn describe(v: &Verdict) -> String {
             };
             format!("Error: Evaluating the temporal property's state predicate {atom} failed on an initial state{then}.")
         }
-        Verdict::Error(EvalError::Next { action, raised }) => {
-            let with = action.as_ref().map(|a| format!(" with action {a}")).unwrap_or_default();
-            match raised {
-                Raised::Assert => format!("Error: The first argument of Assert evaluated to FALSE computing a successor{with}."),
-                Raised::Error | Raised::Module => format!("Error: Evaluating Next failed computing a successor{with}."),
+        Verdict::Error(EvalError::Next {
+            action,
+            raised,
+            stage,
+        }) => {
+            let with = action
+                .as_ref()
+                .map(|a| format!(" with action {a}"))
+                .unwrap_or_default();
+            match (raised, stage) {
+                (Raised::Assert, CheckStage::Next) => format!(
+                    "Error: The first argument of Assert evaluated to FALSE computing a successor{with}."
+                ),
+                (Raised::Assert, CheckStage::Constraint) => format!(
+                    "Error: The first argument of Assert evaluated to FALSE evaluating the CONSTRAINT on a successor{with}."
+                ),
+                (Raised::Assert, CheckStage::ActionConstraint) => format!(
+                    "Error: The first argument of Assert evaluated to FALSE evaluating the ACTION_CONSTRAINT on a successor{with}."
+                ),
+                (Raised::Error | Raised::Module, CheckStage::Next) => {
+                    format!("Error: Evaluating Next failed computing a successor{with}.")
+                }
+                (Raised::Error | Raised::Module, CheckStage::Constraint) => {
+                    format!("Error: Evaluating the CONSTRAINT failed on a successor{with}.")
+                }
+                (Raised::Error | Raised::Module, CheckStage::ActionConstraint) => format!(
+                    "Error: Evaluating the ACTION_CONSTRAINT failed on a successor{with}."
+                ),
             }
         }
         Verdict::Error(EvalError::Composed { action }) => format!("Error: Evaluating an action composition (\\cdot) failed computing a successor{}.", with_action(action.as_deref())),
@@ -1062,6 +1234,9 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Error(EvalError::Temporal { property, failure }) => format!("Error: Evaluating a constant part of the temporal property {property} failed as TLC builds its tableau: {}", failure.message()),
         Verdict::Error(EvalError::Init(m)) => format!("Error: {m}."),
         Verdict::Error(EvalError::InitIncomplete(m)) => format!("Error: {m}"),
+        Verdict::Error(EvalError::InitPossible { predicate, message }) => {
+            format!("Error: Evaluating _POSSIBLE {predicate} on an initial state failed: {message}.")
+        }
         Verdict::Error(EvalError::LivenessAtom { atom, raised }) => match raised {
             Some(Raised::Assert) => format!("Error: Evaluating the liveness check {atom} failed: the first argument of Assert evaluated to FALSE."),
             Some(Raised::Error | Raised::Module) | None => format!("Error: Evaluating the liveness check {atom} failed."),
@@ -1137,6 +1312,9 @@ pub fn eval_hint(
         ),
         (EvalError::Init(_) | EvalError::InitIncomplete(_), _) => Some(
             "TLC stops computing the initial states with this error too; fix the expression Init evaluates".to_string(),
+        ),
+        (EvalError::InitPossible { .. }, _) => Some(
+            "TLC evaluates the _POSSIBLE predicates on each initial state and stops computing them with this error too, before anything its search would find; fix the predicate".to_string(),
         ),
         (EvalError::Incomplete { .. }, _) => Some(
             "TLC stops with this error too: each branch of the action must assign every variable, such as with `UNCHANGED y`".to_string(),

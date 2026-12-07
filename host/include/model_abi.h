@@ -1,4 +1,4 @@
-/* The warpspec model ABI, version 13, for C99 (host/src/model_abi.rs is the reference)
+/* The warpspec model ABI, version 14, for C99 (host/src/model_abi.rs is the reference)
  *
  * A model library exports `warpspec_model_vtable`, returning a table that stays valid while
  * the library is loaded. A state is `words` 64-bit words. Every callback may run on many
@@ -26,7 +26,10 @@
  * state and pruned failure, numbers each effect runtime.start does by the place it follows,
  * and adds prints to ws_model_runtime so read-only runtime queries are not treated as printing.
  * Version 13 appends live_solutions, which gives TLC's liveness solutions in evaluation order
- * (checkAction, checkState, and ordered tableau node predicates). A runner reads all thirteen
+ * (checkAction, checkState, and ordered tableau node predicates). Version 14 lets
+ * overflow_fault flag WS_FAULT_CONSTRAINT or WS_FAULT_ACTION_CONSTRAINT, a failed check of the
+ * CONSTRAINT or ACTION_CONSTRAINT on the successor Next built, and appends
+ * decode_overflow_var and overflow_next. A runner reads all fourteen
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -35,7 +38,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 13u
+#define WS_ABI_VERSION 14u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -48,6 +51,12 @@
 /* flags in a pruned state's code, beside an invariants_hold code or 1 + a property's index */
 #define WS_PRUNED_PROPERTY (1u << 28)
 #define WS_PRUNED_TRUNCATED (1u << 27)
+
+/* version 14: flags in an overflow_fault code whose check is the CONSTRAINT's or
+   ACTION_CONSTRAINT's, on the successor Next built, which TLC counts as generated */
+#define WS_FAULT_CONSTRAINT 4u
+#define WS_FAULT_ACTION_CONSTRAINT 8u
+#define WS_FAULT_PRUNING (WS_FAULT_CONSTRAINT | WS_FAULT_ACTION_CONSTRAINT)
 
 /* flags in an invariants_hold code, beside 1 + the failing invariant's index */
 #define WS_INV_EVAL_ERROR (1u << 30)
@@ -253,7 +262,9 @@ typedef struct {
     /* version 7: for a model whose states hold interned handles, else NULL */
     const ws_model_intern *intern;
     /* version 8, optional: what stopped the slot overflow_slot names from state, 1 an encoding
-       overflow, 2 an evaluation error, 3 a false Assert, or 0 when the model cannot tell */
+       overflow, 2 an evaluation error, 3 a false Assert, or 0 when the model cannot tell; from
+       version 14 with WS_FAULT_CONSTRAINT or WS_FAULT_ACTION_CONSTRAINT set when the check was
+       the CONSTRAINT's or ACTION_CONSTRAINT's */
     uint32_t (*overflow_fault)(void *ctx, const uint64_t *state);
     /* version 8, optional: the code, as overflow_fault's, of the first check that fails among
        the PROPERTY's [][A]_v conjuncts on s -> t, or 0 when none does or the model cannot tell */
@@ -263,7 +274,9 @@ typedef struct {
     ws_str init_error;
     /* version 9, optional: what successors would emit, in one call; out points into buffers of
        the model's own, unchanged until it is next called on this thread. NULL with a runtime
-       table */
+       table. From version 14 it may report a successor the CONSTRAINT pruned after kept ones
+       Next generated after it (ws_successor_batch), so a runner that places them among the
+       kept ones calls successors */
     uint32_t (*successors_batch)(void *ctx, const uint64_t *state, ws_successor_batch *out);
     /* version 10, optional: 1 + the overflow site overflow_slot's failed check left (0 for an
        error TLC raises too, UINT64_MAX - 1 for a sequence a pruned successor's capacity cut
@@ -286,6 +299,18 @@ typedef struct {
        node predicates (first init_nodes initial, each literal atom << 1 | positive). NULL reads
        as every non-initial state atom found on admission */
     const ws_live_solutions *live_solutions;
+    /* version 14, optional: variable var of the successor Next built from state whose
+       CONSTRAINT or ACTION_CONSTRAINT check stopped the slot overflow_slot names (overflow_fault
+       flags WS_FAULT_CONSTRAINT or WS_FAULT_ACTION_CONSTRAINT), visited as decode_var visits a
+       state's; nonzero when the model cannot decode it or the check was Next's */
+    uint32_t (*decode_overflow_var)(void *ctx, const uint64_t *state, size_t var, const ws_value_visitor *v, void *user);
+    /* version 14, optional: the first build from state that fails in Next itself (skipping
+       CONSTRAINT and ACTION_CONSTRAINT checks, which TLC does not run when rebuilding a trace's
+       last step), returning its fault code (1 an encoding overflow, 2 an evaluation error, 3 a
+       false Assert) and writing its slot to *slot_out, or 0 when every failing build from state
+       was a pruning check. When omitted and overflow_fault reports a pruning fault after a
+       stop, whether Next itself fails during trace rebuild is unknown */
+    uint32_t (*overflow_next)(void *ctx, const uint64_t *state, uint32_t *slot_out);
 } ws_model_vtable;
 
 #endif

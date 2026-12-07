@@ -98,6 +98,14 @@ fn scalar(v: &Value) -> u64 {
 
 mod trace_sim;
 
+/// One sink event recorded by [`Rec`] in emission order, paired with `Rec::generated`
+#[derive(Clone, Copy)]
+enum RecEvent {
+    Emit { idx: usize, at_gen: u64 },
+    Pruned { code: u32, at_gen: u64 },
+    Overflow { at_gen: u64 },
+}
+
 /// What `successors` reports, as the interpreter runs it
 #[derive(Default)]
 struct Rec {
@@ -107,6 +115,10 @@ struct Rec {
     /// The codes of the failed checks on pruned successors, which only a module lowered with
     /// those checks reports
     pruned: Vec<u32>,
+    /// Each pruned check code paired with how many kept successors were emitted before it
+    pruned_at: Vec<(usize, u32)>,
+    /// All events in emission order
+    events: Vec<RecEvent>,
 }
 
 impl interp::Sink for Rec {
@@ -115,13 +127,26 @@ impl interp::Sink for Rec {
     }
     fn overflow(&mut self) {
         self.overflow = true;
+        self.events.push(RecEvent::Overflow {
+            at_gen: self.generated,
+        });
     }
     fn emit(&mut self, s: Value) {
+        let idx = self.emitted.len();
         self.emitted.push(words(&s));
+        self.events.push(RecEvent::Emit {
+            idx,
+            at_gen: self.generated,
+        });
     }
 
     fn pruned(&mut self, code: u32) {
+        self.pruned_at.push((self.emitted.len(), code));
         self.pruned.push(code);
+        self.events.push(RecEvent::Pruned {
+            code,
+            at_gen: self.generated,
+        });
     }
 }
 

@@ -1124,6 +1124,11 @@ struct GatedProbe {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 impl GatedProbe {
+    /// The probe's `--threads`: TLC's workers are part of the input record's key, as
+    /// `TLCGet("config").worker` reports them, so a warm-up the probe should hit runs with
+    /// them too
+    const THREADS: &str = "2";
+
     fn spawn(t: &Path, cache: &Path, tla: &Path) -> Self {
         let marker = t.join("probe-marker");
         let go = t.join("probe-go");
@@ -1132,7 +1137,7 @@ impl GatedProbe {
             "--cpu-backend",
             "jit",
             "--threads",
-            "2",
+            GatedProbe::THREADS,
             "--json",
             "--cache-dir",
         ])
@@ -1273,7 +1278,7 @@ fn a_speculative_lookup_refreshes_nothing_until_it_is_adopted() {
     let cache = t.path().join("cache");
     let v1 = layout(&cache);
     let tla = spec(t.path(), "SpecMemo", 3);
-    run_ok(&mut check_cmd(&tla, &cache));
+    run_ok(check_cmd(&tla, &cache).args(["--threads", GatedProbe::THREADS]));
     let memo = only_file(&v1.join("digests"));
     let record = only_file(&v1.join("inputs"));
     set_age(&memo, 2 * DAY);

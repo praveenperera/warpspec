@@ -30,7 +30,7 @@ pub mod conform;
 mod continue_check;
 mod coverage;
 mod dfid;
-mod dump;
+pub mod dump;
 mod explore;
 mod fair;
 pub mod generated;
@@ -45,8 +45,11 @@ mod simulate;
 pub mod model_abi;
 mod spill;
 pub mod trace;
+mod witness;
 
 pub use color_eyre::eyre::Result as ModelResult;
+/// The error a generated model's decoders give
+pub use color_eyre::eyre::Report as ModelError;
 pub use generated::{Registry, WithModel};
 
 // model/cset.rs asks cuda-oxide to unroll its scan; nothing to do on the CPU
@@ -927,13 +930,17 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                 if let (Some(o), Some(ps)) = (out.as_object_mut(), stop.pruned_state.as_ref()) {
                     o.insert("pruned_state".into(), ps.clone());
                 }
-                // a breadth-first search reports no summary, so TLC's totals at the stop come
-                // from what it counted inside Init, or past it in one worker's order, when an
-                // error stopped it there; otherwise its counts as the failing level started
-                // stand in for them
-                let at = stop.cutoff.map(generated::Cutoff::stopped_bfs).or_else(progress::last_level);
+                // the error TLC raises printing the trace, after the states before its last
+                if let (Some(o), Some(r)) = (out.as_object_mut(), stop.rebuild) {
+                    o.insert("trace_rebuild".into(), r.name().into());
+                }
+                // a breadth-first search reports no summary when it stopped inside Init, or past
+                // it where the one-worker replay placed the stop, which gives TLC's totals there;
+                // the counts its failing level started from are not TLC's at the stop, so it
+                // gives none else
+                let placed = || progress::stop_placed().then(progress::last_level).flatten();
                 if stop.summary.is_none()
-                    && let (Some(o), Some(at)) = (out.as_object_mut(), at)
+                    && let (Some(o), Some(at)) = (out.as_object_mut(), stop.cutoff.map(generated::Cutoff::stopped_bfs).or_else(placed))
                 {
                     o.insert("stopped_bfs".into(), at);
                 }

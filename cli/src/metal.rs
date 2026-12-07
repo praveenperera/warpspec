@@ -138,7 +138,7 @@ pub struct Ran {
     /// when one is
     pub initial_violation: Option<warpspec_lir::meta::InitItem>,
     /// TLC's counts when an error stopped the search inside Init
-    pub stopped_bfs: Option<crate::outcome::StoppedBfs>,
+    pub stopped_bfs: Option<crate::outcome::BfsTotals>,
 }
 
 impl Ran {
@@ -231,7 +231,7 @@ pub fn run(
     }
     if let Some(stop) = out.stop {
         ran.stderr = format!("Error: {}", model.meta.stop_message(&stop));
-        ran.stopped_bfs = crate::outcome::StoppedBfs::of_stop(&model.meta, &stop);
+        ran.stopped_bfs = crate::outcome::BfsTotals::of_stop(&model.meta, &stop);
         ran.stop = Some(stop);
         return Ok(Searched::Ran(ran));
     }
@@ -509,7 +509,7 @@ fn live(
         }
         live::Verdict::Stopped(stop) => {
             ran.stderr = format!("Error: {}", model.meta.stop_message(&stop));
-            ran.stopped_bfs = crate::outcome::StoppedBfs::of_stop(&model.meta, &stop);
+            ran.stopped_bfs = crate::outcome::BfsTotals::of_stop(&model.meta, &stop);
             ran.stop = Some(stop);
         }
         // TLC follows a temporal atom's error on an initial state with a second pass over
@@ -540,7 +540,7 @@ fn live(
         live::Verdict::AtomError(e) => {
             ran.stderr = format!("Error: {}", crate::outcome::liveness_atom_error(&e));
             if let warpspec_lir::meta::AtomPhase::Init(cut) = e.phase {
-                ran.stopped_bfs = Some(crate::outcome::StoppedBfs::of_init_cutoff(cut));
+                ran.stopped_bfs = Some(crate::outcome::BfsTotals::of_init_cutoff(cut));
             }
         }
         live::Verdict::InitialViolated { property, at } => {
@@ -773,7 +773,7 @@ pub fn run_compact(
             success: false,
             stdout: String::new(),
             stderr: format!("Error: {}", model.meta.stop_message(&stop)),
-            stopped_bfs: crate::outcome::StoppedBfs::of_stop(&model.meta, &stop),
+            stopped_bfs: crate::outcome::BfsTotals::of_stop(&model.meta, &stop),
             stop: Some(stop),
             compile_s,
             run_s,
@@ -991,8 +991,8 @@ pub enum Stage {
 }
 
 /// The shortest counterexample to `failure`, found and decoded on the GPU with no rustc, a
-/// pruned state it ends in decoded from the generated Rust model at `rs`; or the note saying
-/// why there is none and what to do about it
+/// pruned state it ends in decoded from the generated Rust model at `rs`; returns [`NoTrace`]
+/// when the GPU cannot trace it so the caller can hand off to the CPU runner
 fn trace(
     model: &Model,
     layout: &TraceLayout,
@@ -1259,30 +1259,37 @@ pub fn stage(
     let parsed = parse_runner(ran.success, &ran.stdout, &ran.stderr);
     // the stop names an overflow beside the invariant its level failed, as the CPU runner's
     // does, so the check settles it with a wider layout
-    report.level_overflow = crate::outcome::level_overflowed(&ran.stderr);
+    let level_overflow = crate::outcome::level_overflowed(&ran.stderr);
     if let Some(stats) = parsed.verdict.stats() {
         report.timings.search_s = stats.search.seconds;
     }
     report.runner_log = parsed.log;
     report.runner = parsed.raw;
-    report.stopped_bfs = parsed.stopped_bfs.or(ran.stopped_bfs);
+    report.stopped_bfs = parsed
+        .stopped_bfs
+        .or(ran.stopped_bfs.map(crate::outcome::StopTotals::Compiled));
     report.init_generated = parsed.init_generated;
     let mut verdict = parsed.verdict;
     let stop_err = ran.stop.as_ref().map_or(0, |s| s.err);
-    let ambiguous = ran
-        .stop
-        .as_ref()
-        .is_some_and(|stop| crate::cuda::ambiguous_gpu_stop(&model.meta, stop.err));
-    if ambiguous {
+    // the CPU runner, rerun for the trace, settles the failure among those the GPU's last
+    // level found, in TLC's order
+    let to_cpu_trace = |report: &mut Draft, verdict: Verdict| {
         describe(report, opts, &Backend::Cpu);
-        return Ok(Stage::Trace(crate::cuda::Found {
+        Stage::Trace(crate::cuda::Found {
             gpu: crate::eligibility::Gpu::Metal,
             level: crate::cuda::level_verdicts(&model.meta, &ran.stderr, stop_err),
             verdict,
             replay: None,
             view: model.meta.view,
             level_overflow: report.level_overflow,
-        }));
+        })
+    };
+    let ambiguous = ran
+        .stop
+        .as_ref()
+        .is_some_and(|stop| crate::cuda::ambiguous_gpu_stop(&model.meta, stop.err));
+    if ambiguous {
+        return Ok(to_cpu_trace(report, verdict));
     }
     let failed = ran
         .stop
@@ -1299,15 +1306,7 @@ pub fn stage(
              overflowed the encoding, which only the CPU runner's trace does; checking on the CPU"
                 .to_string(),
         );
-        describe(report, opts, &Backend::Cpu);
-        return Ok(Stage::Trace(crate::cuda::Found {
-            gpu: crate::eligibility::Gpu::Metal,
-            level: crate::cuda::level_verdicts(&model.meta, &ran.stderr, stop_err),
-            verdict,
-            replay: None,
-            view: model.meta.view,
-            level_overflow: report.level_overflow,
-        }));
+        return Ok(to_cpu_trace(report, verdict));
     }
     if let Some(f) = failed {
         let start = std::time::Instant::now();
@@ -1329,23 +1328,28 @@ pub fn stage(
                 report.trace = r.json.get("trace").cloned();
                 report.trace_text = Some(r.text.trim_end().to_string());
             }
-            // the trace search passed its limit or could not run, so the CPU runner's search,
-            // which settles the failure past any trace limit, does, as CUDA's check does
-            Err(NoTrace::Final(why) | NoTrace::Gpu(why))
+            // only a search in TLC's order tells which failed invariant TLC meets first, and
+            // so the verdict and its exit code, which the CPU runner's settles past any trace
+            // limit, as CUDA's check does
+            Err(NoTrace::Final(note))
                 if gpu_trace::first_failure_unsettled(&model.meta, &verdict) =>
             {
-                note_to(report, opts, gpu_trace::settled_on_cpu(&why));
-                describe(report, opts, &Backend::Cpu);
-                return Ok(Stage::Trace(crate::cuda::Found {
-                    gpu: crate::eligibility::Gpu::Metal,
-                    level: vec![verdict.clone()],
-                    verdict,
-                    replay: None,
-                    view: model.meta.view,
-                    level_overflow: report.level_overflow,
-                }));
+                note_to(report, opts, gpu_trace::settled_on_cpu(&note));
+                return Ok(to_cpu_trace(report, verdict));
             }
-            Err(e) => note_to(report, opts, e.note()),
+            Err(NoTrace::Final(note)) => note_to(report, opts, note),
+            Err(NoTrace::Gpu(why)) => {
+                // a CONSTRAINT or ACTION_CONSTRAINT fault on a successor (or any other GPU
+                // trace failure) is traced and classified by the CPU runner, matching CUDA
+                note_to(
+                    report,
+                    opts,
+                    format!(
+                        "the GPU could not trace the violation ({why}); the CPU runner traces it"
+                    ),
+                );
+                return Ok(to_cpu_trace(report, verdict));
+            }
         }
     }
     if let (Verdict::PropertyViolated { property, .. }, Some(item)) =
@@ -1377,6 +1381,7 @@ pub fn stage(
         }
         report.timings.run_s += start.elapsed().as_secs_f64();
     }
+    report.level_overflow = level_overflow;
     Ok(Stage::Done(verdict))
 }
 
@@ -1436,7 +1441,7 @@ fn simulate(
     let o = SimOptions {
         traces: plan.traces,
         depth: plan.depth,
-        seed: plan.seed,
+        seed: plan.seed.bits(),
         deadlock: gpu_sim::deadlock(opts, &model.meta),
         chunk: CHUNK,
         group: GROUP,
@@ -1503,14 +1508,47 @@ fn simulate(
     }
     let mut verdict = parsed.verdict;
     if let Some(cause) = ran.cause.filter(|c| opts.traces(*c == Cause::Overflow)) {
-        // the trace is extra: the verdict stands without it, as the CPU runner's does
         match sim_trace(&sim, model, layout, &o, ended, cause, rs) {
             Ok(r) => {
                 gpu_trace::name_overflow(&mut verdict, &r);
                 report.trace = r.json.get("trace").cloned();
                 report.trace_text = Some(r.text.trim_end().to_string());
             }
-            Err(note) => note_to(report, opts, note),
+            Err(NoTrace::Final(note)) => note_to(report, opts, note),
+            Err(NoTrace::Gpu(why)) => {
+                let behavior = match ended {
+                    Ended::Passed => None,
+                    Ended::Init { .. } => Some(0),
+                    Ended::Failed { id, .. } => Some(id),
+                };
+                if let Some(b) = behavior {
+                    report.timings.run_s = start.elapsed().as_secs_f64();
+                    note_to(
+                        report,
+                        opts,
+                        format!(
+                            "the GPU could not trace the violation ({why}); the CPU runner traces it"
+                        ),
+                    );
+                    describe(report, opts, &Backend::Cpu);
+                    return Ok(Stage::Trace(crate::cuda::Found {
+                        gpu: crate::eligibility::Gpu::Metal,
+                        level: vec![verdict.clone()],
+                        verdict,
+                        replay: Some(b),
+                        view: model.meta.view,
+                        // a simulation stops at its behavior's first failure
+                        level_overflow: false,
+                    }));
+                }
+                note_to(
+                    report,
+                    opts,
+                    format!(
+                        "no counterexample trace: {why}; rerun with --cpu for the CPU runner's trace"
+                    ),
+                );
+            }
         }
     }
     report.timings.run_s = start.elapsed().as_secs_f64();
@@ -1543,8 +1581,7 @@ fn sim_off_gpu(
 }
 
 /// The counterexample of a simulation that `ended` on `cause`: the failing behavior walked
-/// again alone on the GPU, each step's action named by the trace kernels, or the note saying
-/// why there is none
+/// again alone on the GPU, each step's action named by the trace kernels, or [`NoTrace`]
 fn sim_trace(
     sim: &Simulator,
     model: &Model,
@@ -1553,8 +1590,8 @@ fn sim_trace(
     ended: Ended,
     cause: Cause,
     rs: &Path,
-) -> Result<Rendered, String> {
-    let traced = gpu_trace::ready(layout).and_then(|layout| {
+) -> Result<Rendered, NoTrace> {
+    gpu_trace::ready(layout).and_then(|layout| {
         let failure = gpu_trace::of_cause(&model.meta, cause)?;
         let w = model.meta.words;
         match ended {
@@ -1594,8 +1631,7 @@ fn sim_trace(
                 gpu_trace::walk(&mut tracer, layout, &failure, states, rs)
             }
         }
-    });
-    traced.map_err(|e| e.note())
+    })
 }
 
 #[cfg(test)]

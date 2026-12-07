@@ -38,7 +38,7 @@ use crate::generated::{
     first_failure, init_error, node_reaches, summary,
 };
 use crate::init_order::{Cutoff, Live, LiveFail, LiveInit};
-use crate::trace::{self, Lasso, PrunedChecks, PropertyKind, render_action, render_initial_property, render_lasso, render_step_failure};
+use crate::trace::{self, Lasso, PrunedChecks, PropertyKind, render_initial_property, render_lasso, render_step_failure};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
 use index::{FpMap, FpSet, Index};
 use store::{Arr, Column, Mem};
@@ -146,15 +146,92 @@ impl Halt {
 }
 
 /// How a step failed a PROPERTY's `[][A]_v` conjunct, by index into `LIVE_ACTION`
-#[derive(Clone, Copy)]
-enum ActionFail {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ActionFail {
     Violated(usize),
     Error(usize),
 }
 
+impl ActionFail {
+    /// The first `[][A]_v` conjunct the step to `t` fails, from the code and step atom `bits`
+    /// `live_step` gave it: the model evaluates the conjuncts in order and stops at an error,
+    /// so this is the one TLC reports
+    pub(crate) fn first<P: Spec>(e: u32, bits: &[u64]) -> Option<Self> {
+        P::meta().live.action.iter().enumerate().find_map(|(k, &(_, a))| {
+            if e == a + 1 {
+                Some(Self::Error(k))
+            } else if bits[a as usize / 64] >> (a % 64) & 1 == 0 {
+                Some(Self::Violated(k))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// The failure of a step to a pruned successor whose check failed with `code`, when that
+    /// check is a `[][A]_v` conjunct's
+    pub(crate) fn pruned<P: Spec>(code: u32) -> Option<(Self, StepTo<P::St>)> {
+        match PrunedFail::parse::<P>(code) {
+            PrunedFail::Property { k, error } => {
+                let fail = if error.is_some() { Self::Error(k) } else { Self::Violated(k) };
+                Some((fail, StepTo::Pruned { code, error }))
+            }
+            PrunedFail::Invariant(_) | PrunedFail::Truncated => None,
+        }
+    }
+
+    /// The conjunct's PROPERTY
+    pub(crate) fn property<P: Spec>(self) -> &'static str {
+        match self {
+            Self::Violated(k) | Self::Error(k) => P::meta().live.action[k].0,
+        }
+    }
+
+    /// TLC's verdict on the step as the run's status fields, and the head of the message its
+    /// trace follows; `fault` gives how evaluating the conjunct failed, read only for an error.
+    /// A check the encoding failed, such as an Append past its cap, is no error TLC raises,
+    /// and stops the run as an atom that could not be evaluated
+    pub(crate) fn verdict<P: Spec>(self, fault: impl FnOnce() -> Option<Fault>) -> Result<(Value, String)> {
+        let property = self.property::<P>();
+        match self {
+            Self::Violated(_) => Ok((
+                json!({"status": "property_violated", "kind": "action", "property": property}),
+                format!("Error: Action property {property} is violated."),
+            )),
+            Self::Error(k) => {
+                // TLC stops with its error and the behavior up to the step, exiting 14 for a
+                // false Assert and 255 for any other error
+                let fault = fault();
+                let raised = match fault {
+                    Some(Fault::Assert) => "assert",
+                    Some(Fault::Eval) => "error",
+                    Some(Fault::Overflow) | None => {
+                        atom_error::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1, false)?;
+                        unreachable!("a nonzero code is an error")
+                    }
+                };
+                let mut head = format!("Error: Evaluating action property {property} failed.");
+                if fault == Some(Fault::Assert) {
+                    head.push_str("\nThe first argument of Assert evaluated to FALSE.");
+                }
+                Ok((
+                    json!({
+                        "status": "property_error",
+                        "kind": "action",
+                        "property": property,
+                        "raised": raised,
+                        "violation": {"kind": "action property error", "name": property},
+                    }),
+                    head,
+                ))
+            }
+        }
+    }
+}
+
 /// The successor a step that failed a `[][A]_v` conjunct leads to
-#[derive(Clone, Copy)]
-enum StepTo<St> {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StepTo<St> {
     /// A successor the search keeps
     Kept(St),
     /// A successor CONSTRAINT prunes, which the graph does not hold: its pruned-check `code`,
@@ -320,18 +397,7 @@ impl<P: Spec> EdgeSink<'_, P> {
             self.out.chash.push(state_fp(t.as_ref()));
         }
         if real && self.out.action.is_none() {
-            // the model evaluates the conjuncts first and in order, stopping at an error, so
-            // the first conjunct that errs or fails is the one TLC reports
-            let bits = &self.out.ebits[at..];
-            let fail = P::meta().live.action.iter().enumerate().find_map(|(k, &(_, a))| {
-                if e == a + 1 {
-                    Some(ActionFail::Error(k))
-                } else if bits[a as usize / 64] >> (a % 64) & 1 == 0 {
-                    Some(ActionFail::Violated(k))
-                } else {
-                    None
-                }
-            });
+            let fail = ActionFail::first::<P>(e, &self.out.ebits[at..]);
             self.out.action = fail.map(|f| (f, self.cur_id, StepTo::Kept(*t)));
             if self.out.action.is_some() {
                 self.halt_on(0, ordered_added);
@@ -376,6 +442,7 @@ impl<P: Spec> EdgeSink<'_, P> {
 }
 
 impl<P: Spec> GenSink<P::St> for EdgeSink<'_, P> {
+
     fn generated(&mut self) {
         // an ordered search that halted generates nothing more, as TLC stops there
         if self.ordered && crate::rt::halted() {
@@ -412,18 +479,13 @@ impl<P: Spec> GenSink<P::St> for EdgeSink<'_, P> {
         }
         // TLC checks a pruned successor's invariants and the [][A]_v conjuncts on the step to
         // it, though the step joins no behavior
-        match PrunedFail::parse::<P>(code) {
-            PrunedFail::Property { k, error } => {
+        match ActionFail::pruned::<P>(code) {
+            Some((fail, to)) => {
                 if self.out.action.is_none() {
-                    let fail = if error.is_some() {
-                        ActionFail::Error(k)
-                    } else {
-                        ActionFail::Violated(k)
-                    };
-                    self.out.action = Some((fail, self.cur_id, StepTo::Pruned { code, error }));
+                    self.out.action = Some((fail, self.cur_id, to));
                 }
             }
-            f => f.fold_safety(&mut self.out.err, &mut self.out.inv),
+            None => PrunedFail::parse::<P>(code).fold_safety(&mut self.out.err, &mut self.out.inv),
         }
         // each code is a failure
         self.fail(0);
@@ -1728,84 +1790,32 @@ fn explore<P: Spec>(
         }
         // TLC checks a [][A]_v conjunct on each transition as it generates it, before it
         // evaluates any liveness predicate on the states reached
-        match action.filter(|_| safety) {
-            Some((ActionFail::Violated(k), from, to)) => {
-                let property = P::meta().live.action[k].0;
-                let v = Violation {
-                    status: "property_violated",
-                    kind: "action",
-                    property,
-                    lasso: None,
-                };
-                // keep `tot.depth` at the expanded level for `run_counted`'s caller (`explore`),
-                // while reporting TLC's state-graph depth at the stop
-                let reported = Totals { depth: action_depth.unwrap_or(tot.depth), ..*tot };
-                let mut out = report::<P>(&reported, (g.states(), g.edges()), start, v.json(), None, mem);
-                if let Some(at) = action_stop {
-                    out["stopped_bfs"] = at;
-                }
-                if let Some(text) = text {
-                    // the trace goes to stderr as TLC prints it and into the JSON
-                    let g = g.finish(mem)?;
-                    match step_path::<P>(&g, property, from, to, mem).and_then(|b| render_action::<P>(property, &b)) {
-                        Ok(r) => {
-                            *text = Some(r.text);
-                            out["trace"] = r.json;
-                        }
-                        Err(e) => eprintln!("no counterexample trace: {e}"),
-                    }
-                }
-                return Ok(out);
+        if let Some((fail, from, to)) = action.filter(|_| safety) {
+            let counts = (g.states(), g.edges());
+            let g = g.finish(mem)?;
+            let (status, head) = fail.verdict::<P>(|| match to {
+                StepTo::Kept(t) => Fault::from_code(P::step_fault(&g.state::<P>(from), &t)),
+                // the pruned step's code says which error the conjunct raised
+                StepTo::Pruned { error, .. } => error,
+            })?;
+            // keep `tot.depth` at the expanded level for `run_counted`'s caller (`explore`),
+            // while reporting TLC's state-graph depth at the stop
+            let reported = Totals { depth: action_depth.unwrap_or(tot.depth), ..*tot };
+            let mut out = report::<P>(&reported, counts, start, status, None, mem);
+            if let Some(at) = action_stop {
+                out["stopped_bfs"] = at;
             }
-            Some((ActionFail::Error(k), from, to)) => {
-                // TLC stops with its error and the behavior up to the step, exiting 14 for a
-                // false Assert and 255 for any other error
-                let property = P::meta().live.action[k].0;
-                let counts = (g.states(), g.edges());
-                let g = g.finish(mem)?;
-                let fault = match to {
-                    StepTo::Kept(t) => Fault::from_code(P::step_fault(&g.state::<P>(from), &t)),
-                    // the pruned step's code says which error the conjunct raised
-                    StepTo::Pruned { error, .. } => error,
-                };
-                // a check the encoding failed, such as an Append past its cap, is no error
-                // TLC raises, and stops the run as an atom that could not be evaluated
-                let raised = match fault {
-                    Some(Fault::Assert) => "assert",
-                    Some(Fault::Eval) => "error",
-                    Some(Fault::Overflow) | None => {
-                        return atom_error::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1, false).map(|()| unreachable!("a nonzero code is an error"));
+            if let Some(text) = text {
+                // the trace goes to stderr as TLC prints it and into the JSON
+                match step_path::<P>(&g, fail.property::<P>(), from, to, mem).and_then(|b| render_step_failure::<P>(&head, &b)) {
+                    Ok(r) => {
+                        *text = Some(r.text);
+                        out["trace"] = r.json;
                     }
-                };
-                let reported = Totals { depth: action_depth.unwrap_or(tot.depth), ..*tot };
-                let mut out = report::<P>(
-                    &reported,
-                    counts,
-                    start,
-                    json!({"status": "property_error", "kind": "action", "property": property, "raised": raised}),
-                    None,
-                    mem,
-                );
-                if let Some(at) = action_stop {
-                    out["stopped_bfs"] = at;
+                    Err(e) => eprintln!("no counterexample trace: {e}"),
                 }
-                out["violation"] = json!({"kind": "action property error", "name": property});
-                if let Some(text) = text {
-                    let mut head = format!("Error: Evaluating action property {property} failed.");
-                    if fault == Some(Fault::Assert) {
-                        head.push_str("\nThe first argument of Assert evaluated to FALSE.");
-                    }
-                    match step_path::<P>(&g, property, from, to, mem).and_then(|b| render_step_failure::<P>(&head, &b)) {
-                        Ok(r) => {
-                            *text = Some(r.text);
-                            out["trace"] = r.json;
-                        }
-                        Err(e) => eprintln!("no counterexample trace: {e}"),
-                    }
-                }
-                return Ok(out);
             }
-            None => {}
+            return Ok(out);
         }
         if let Some((raised, src)) = ordered_atom {
             let reported = Totals { depth: halt_depth.unwrap_or(tot.depth), ..*tot };

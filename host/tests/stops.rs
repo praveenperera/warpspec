@@ -96,6 +96,7 @@ fn error_in_next_prints_its_trace() {
         let (ok, stdout, stderr) = run("trace_overflow", &mode, &[]);
         assert!(!ok, "{name}");
         assert_eq!(error(&stderr).as_deref(), Some("encoding overflow"), "{name}: {stderr}");
+        // dividing by zero is TLC's evaluation error, which the stop's model names
         assert!(stderr.contains("Error: Evaluating action Div failed computing a successor of state 3.\nError: The behavior up to this point is:\n"), "{name}: {stderr}");
         let t = trace(&stdout);
         assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": "Div", "site": 0}), "{name}");
@@ -103,12 +104,13 @@ fn error_in_next_prints_its_trace() {
         assert_eq!(xs, [0, 1, 2], "{name}");
 
         // without a trace the stop still names the failure's kind, but no action, which only
-        // the trace search finds
+        // the trace search finds, and still reports TLC's totals there
         let (ok, stdout, _) = run("trace_overflow", &mode, &["--no-trace"]);
         assert!(!ok, "{name}");
         let t = trace(&stdout);
         assert!(t["trace"].is_null(), "{name}: {stdout}");
         assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": null, "site": 0}), "{name}: {stdout}");
+        assert_eq!(t["stopped_bfs"]["generated"], 6, "{name}: {stdout}");
     }
 }
 

@@ -29,9 +29,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# warpspec suites too slow for one job, and how many shards each runs in (about 16 and 17
-# minutes whole on a hosted runner)
-SHARDED = {"check": 2, "soundness_audit": 3}
+# warpspec suites too slow for one job, and how many shards each runs in (soundness_audit
+# reached 38 to 46 minutes per shard on a hosted runner when it ran in 3)
+SHARDED = {"check": 3, "soundness_audit": 6}
 
 # xtask's suites that run TLC, which needs java and tla2tools.jar (fuzztla-nightly.yml runs
 # fuzz_diff.rs)

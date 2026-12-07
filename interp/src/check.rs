@@ -247,51 +247,63 @@ pub enum NextCause {
     Incomplete,
     /// A CONSTRAINT or ACTION_CONSTRAINT whose value on a successor is not a Boolean (exit 75),
     /// traced up to that successor
-    ConstraintNotBoolean,
+    ConstraintNotBoolean(Pruner),
     /// A false Assert evaluating a CONSTRAINT or ACTION_CONSTRAINT on a successor (exit 14),
     /// traced up to that successor
-    ConstraintAssert,
+    ConstraintAssert(Pruner),
     /// An error evaluating a CONSTRAINT or ACTION_CONSTRAINT on a successor that TLC raises as
     /// a `RuntimeException` (exit 75), traced up to that successor
-    ConstraintEval,
+    ConstraintEval(Pruner),
     /// A standard-module `EvalException` evaluating a CONSTRAINT or ACTION_CONSTRAINT on a
     /// successor (exit 255), traced up to that successor
-    ConstraintModule,
+    ConstraintModule(Pruner),
     /// [`NextCause::ConstraintModule`] for a result outside TLC's 32-bit integers, which only
     /// `--tlc-ints` reports with TLC's exit code
-    ConstraintOverflow,
+    ConstraintOverflow(Pruner),
+}
+
+/// Which of the cfg's checks on a successor raised an error, CONSTRAINT or ACTION_CONSTRAINT
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pruner {
+    Constraint,
+    ActionConstraint,
 }
 
 impl NextCause {
     /// Whether a false Assert raised it, which TLC exits 14 for rather than 75
     pub fn assert(self) -> bool {
-        matches!(self, Self::Assert | Self::ConstraintAssert)
+        matches!(self, Self::Assert | Self::ConstraintAssert(_))
     }
 
     /// Whether a standard-module `EvalException` raised it, which TLC exits 255 for
     pub fn module(self) -> bool {
         matches!(
             self,
-            Self::Module | Self::Overflow | Self::ConstraintModule | Self::ConstraintOverflow
+            Self::Module | Self::Overflow | Self::ConstraintModule(_) | Self::ConstraintOverflow(_)
         )
     }
 
     /// Whether leaving TLC's 32-bit integers raised it
     pub fn overflow(self) -> bool {
-        matches!(self, Self::Overflow | Self::ConstraintOverflow)
+        matches!(self, Self::Overflow | Self::ConstraintOverflow(_))
     }
 
-    /// Whether a CONSTRAINT or ACTION_CONSTRAINT raised it on a successor, which TLC traces
-    /// up to that successor where the compiled runners cannot
+    /// The CONSTRAINT or ACTION_CONSTRAINT that raised it on a successor, which TLC traces up
+    /// to that successor; none for an error computing the successor itself
+    pub fn pruner(self) -> Option<Pruner> {
+        match self {
+            Self::ConstraintNotBoolean(p)
+            | Self::ConstraintAssert(p)
+            | Self::ConstraintEval(p)
+            | Self::ConstraintModule(p)
+            | Self::ConstraintOverflow(p) => Some(p),
+            Self::Eval | Self::Module | Self::Overflow | Self::Assert | Self::Incomplete => None,
+        }
+    }
+
+    /// Whether a CONSTRAINT or ACTION_CONSTRAINT raised it on a successor
     pub fn constraint(self) -> bool {
-        matches!(
-            self,
-            Self::ConstraintNotBoolean
-                | Self::ConstraintAssert
-                | Self::ConstraintEval
-                | Self::ConstraintModule
-                | Self::ConstraintOverflow
-        )
+        self.pruner().is_some()
     }
 }
 
@@ -376,7 +388,9 @@ impl Stop {
 
 /// A state of a trace, the action into it, and whether the constraints pruned it
 type Step = (Rc<[Value]>, Option<Label>, bool);
-type PartialStep = (Rc<[Option<Value>]>, Option<Label>);
+/// A state computing which failed, with the action into it and whether a CONSTRAINT or
+/// ACTION_CONSTRAINT raised on it, which a trace marks as it marks a state they prune
+type PartialStep = (Rc<[Option<Value>]>, Option<Label>, bool);
 
 /// One state of a rendered trace, `None` for a variable Next left unassigned
 struct Row<'a> {
@@ -884,7 +898,7 @@ enum InModel {
     Kept,
     Pruned,
     /// One is not a Boolean, with TLC's words for it
-    NotBoolean(String),
+    NotBoolean(Pruner, String),
 }
 
 impl<'m, 'p> Search<'m, 'p> {
@@ -1002,19 +1016,33 @@ impl<'m, 'p> Search<'m, 'p> {
     /// Whether `t`, a state at TLC level `level`, passes the CONSTRAINTs and, from `s`, the
     /// ACTION_CONSTRAINTs
     fn in_model(&self, s: Option<&[Value]>, t: &[Value], level: u64) -> R<InModel> {
-        let holds = |c: &'p Expr, cx: &Ctx| -> R<Option<InModel>> {
-            Ok(match self.m.eval(c, &None, cx)? {
-                Value::Bool(true) => None,
-                Value::Bool(false) => Some(InModel::Pruned),
-                v => Some(InModel::NotBoolean(format!(
-                    "A non-boolean expression ({}) was used as a formula",
-                    v.describe()
-                ))),
-            })
-        };
+        self.judge(s, t, level).map_err(|(_, f)| f)
+    }
+
+    /// [`Self::in_model`], with the check that raised an error
+    fn judge(
+        &self,
+        s: Option<&[Value]>,
+        t: &[Value],
+        level: u64,
+    ) -> Result<InModel, (Pruner, Fault)> {
+        let holds =
+            |c: &'p Expr, cx: &Ctx, by: Pruner| -> Result<Option<InModel>, (Pruner, Fault)> {
+                Ok(match self.m.eval(c, &None, cx).map_err(|f| (by, f))? {
+                    Value::Bool(true) => None,
+                    Value::Bool(false) => Some(InModel::Pruned),
+                    v => Some(InModel::NotBoolean(
+                        by,
+                        format!(
+                            "A non-boolean expression ({}) was used as a formula",
+                            v.describe()
+                        ),
+                    )),
+                })
+            };
         self.m.level.set(level);
         for c in &self.prog.constraints {
-            if let Some(out) = holds(c, &Ctx::state(t))? {
+            if let Some(out) = holds(c, &Ctx::state(t), Pruner::Constraint)? {
                 return Ok(out);
             }
         }
@@ -1023,7 +1051,7 @@ impl<'m, 'p> Search<'m, 'p> {
             // as it evaluates Next
             self.m.level.set(level.saturating_sub(1));
             for c in &self.prog.action_constraints {
-                if let Some(out) = holds(c, &Ctx::step(s, t))? {
+                if let Some(out) = holds(c, &Ctx::step(s, t), Pruner::ActionConstraint)? {
                     return Ok(out);
                 }
             }
@@ -1231,7 +1259,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 // Init's own error stops TLC's first pass, before a second one could place it
                 Fault::Eval(message) | Fault::Sourced(message) if f.partial.is_some() => {
                     let partial = f.partial.unwrap();
-                    let last = (Rc::from(partial.vars), None);
+                    let last = (Rc::from(partial.vars), None, false);
                     let t = self.render_with(&[], Some(&last), Head::InitIncomplete);
                     return Ok((
                         Verdict::InitError {
@@ -1362,7 +1390,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let kept = match self.in_model(None, &t, 1)? {
             InModel::Kept => Some(self.key(&t, 1)?),
             InModel::Pruned => None,
-            InModel::NotBoolean(why) => return Ok(Initial::Raised(why, Raised::NotBoolean)),
+            InModel::NotBoolean(_, why) => return Ok(Initial::Raised(why, Raised::NotBoolean)),
         };
         let at = match kept {
             Some(key) => {
@@ -1421,17 +1449,21 @@ impl<'m, 'p> Search<'m, 'p> {
                 successor: Some((t.iter().cloned().map(Some).collect(), act.label())),
             })))
         };
-        let kept = match self.in_model(Some(s), &t, depth) {
+        let kept = match self.judge(Some(s), &t, depth) {
             Ok(InModel::Kept) => true,
             Ok(InModel::Pruned) => false,
-            Ok(InModel::NotBoolean(why)) => return broken(why, NextCause::ConstraintNotBoolean),
-            Err(Fault::Assert(why)) => return broken(why, NextCause::ConstraintAssert),
-            Err(Fault::Eval(why) | Fault::Sourced(why)) => {
-                return broken(why, NextCause::ConstraintEval);
+            Ok(InModel::NotBoolean(by, why)) => {
+                return broken(why, NextCause::ConstraintNotBoolean(by));
             }
-            Err(Fault::Module(why)) => return broken(why, NextCause::ConstraintModule),
-            Err(Fault::Overflow(why)) => return broken(why, NextCause::ConstraintOverflow),
-            Err(u) => return Err(u),
+            Err((by, Fault::Assert(why))) => return broken(why, NextCause::ConstraintAssert(by)),
+            Err((by, Fault::Eval(why) | Fault::Sourced(why))) => {
+                return broken(why, NextCause::ConstraintEval(by));
+            }
+            Err((by, Fault::Module(why))) => return broken(why, NextCause::ConstraintModule(by)),
+            Err((by, Fault::Overflow(why))) => {
+                return broken(why, NextCause::ConstraintOverflow(by));
+            }
+            Err((_, u)) => return Err(u),
         };
         if kept {
             self.room(Some(next_level))?;
@@ -1566,7 +1598,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let kept = match self.in_model(Some(s), &t, depth + 1).map_err(placed)? {
             InModel::Kept => true,
             InModel::Pruned => false,
-            InModel::NotBoolean(_) => {
+            InModel::NotBoolean(..) => {
                 return Err(Fault::unsupported(
                     "a CONSTRAINT that is not a Boolean in TLC's replay of the step an \
                      invariant failed to evaluate on",
@@ -1619,6 +1651,16 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// [`Self::failed`], where TLC's replay of the failing step met `replay`
     fn failed_after(&self, f: Failure, replay: Replay) -> R<(Verdict, Option<Trace>)> {
+        // TLC prints a failure on an initial state from the state it holds, and recovers
+        // every state of any other trace from its fingerprint
+        let (recovered, held) = match &f {
+            Failure::Deadlock(i) => (self.path(&At::Kept(*i)), false),
+            Failure::Next(b) => (self.path(&At::Kept(b.from)), false),
+            Failure::Invariant(_, at, _) | Failure::Property(_, _, at) => (self.path(at), true),
+        };
+        if !(held && recovered.len() == 1) {
+            self.recovered(&recovered)?;
+        }
         Ok(match f {
             Failure::Deadlock(i) => {
                 let path = self.path(&At::Kept(i));
@@ -1664,7 +1706,10 @@ impl<'m, 'p> Search<'m, 'p> {
                 let path = self.path(&At::Kept(b.from));
                 let action = b.action.map(|a| a.to_string());
                 let head = Head::Next(action.as_deref(), b.cause);
-                let last = b.successor.map(|(vars, label)| (vars, Some(label)));
+                let constraint = b.cause.constraint();
+                let last = b
+                    .successor
+                    .map(|(vars, label)| (vars, Some(label), constraint));
                 let t = self.render_with(&path, last.as_ref(), head);
                 (
                     Verdict::NextError {
@@ -1709,6 +1754,143 @@ impl<'m, 'p> Search<'m, 'p> {
         out
     }
 
+    /// Refuses a trace `path` whose states TLC does not recover as the search found them.
+    /// TLC prints a counterexample's states by recovering each from its fingerprint: the
+    /// first among Init's states, each later one among the successors of the state before
+    /// it, generated with no CONSTRAINT action by action, each action's in full, until one
+    /// fingerprints alike. It fails where an action reached generates more than
+    /// `-maxSetSize`, where generating one raises an error, or where fingerprinting a
+    /// successor before the match raises one (a VIEW on a pruned successor), and it prints
+    /// another state where an earlier successor fingerprints alike under VIEW or SYMMETRY.
+    /// Those are refused. The recovery's register writes carry from step to step as TLC's
+    /// do, then are undone, as are its prints, which TLC makes again where the search's own
+    /// trace leaves them out
+    fn recovered(&self, path: &[Step]) -> R<()> {
+        let m = self.m;
+        let (prints, regs, level) = (
+            m.prints.borrow().len(),
+            m.regs.borrow().clone(),
+            m.level.get(),
+        );
+        let res = self.recover(path);
+        m.level.set(level);
+        m.prints.borrow_mut().truncate(prints);
+        *m.regs.borrow_mut() = regs;
+        res
+    }
+
+    /// [`Self::recovered`]'s walk over `path`
+    fn recover(&self, path: &[Step]) -> R<()> {
+        let (m, prog) = (self.m, self.prog);
+        let Some((first, _)) = path.split_first() else {
+            return Ok(());
+        };
+        let mut buf = vec![None; prog.vars.len()];
+        let want = self.key(&first.0, 1).map_err(recovered_fault)?;
+        let mut problem: Option<&'static str> = None;
+        let mut found = false;
+        m.level.set(0);
+        let res = {
+            let (problem, found) = (&mut problem, &mut found);
+            let mut emit = |t: &[Value], _: &crate::action::Act| -> R<bool> {
+                let t: Rc<[Value]> = Rc::from(t);
+                let key = self.key(&t, 1)?;
+                m.level.set(0);
+                if key != want {
+                    return Ok(true);
+                }
+                if t != first.0 {
+                    *problem = Some("an earlier initial state that fingerprints alike");
+                }
+                *found = true;
+                Ok(false)
+            };
+            let mut sink = Sink::new(&mut emit);
+            enumerate_init(m, self.init, &mut buf, &mut sink)
+        };
+        if let Err(f) = res {
+            return Err(recovered_fault(f.fault));
+        }
+        if let Some(p) = problem {
+            return Err(recovery(p));
+        }
+        if !found {
+            return Err(recovery("an initial state Init does not give again"));
+        }
+        let start: Rc<str> = Rc::from("Next");
+        let cap = prog.max_set_size;
+        for (j, pair) in path.windows(2).enumerate() {
+            let ((from, ..), (to, label, _)) = (&pair[0], &pair[1]);
+            let depth = j as u64 + 1;
+            let want = self.key(to, depth + 1).map_err(recovered_fault)?;
+            // the action the match is in, once found
+            let mut matched: Option<u64> = None;
+            let mut action: Option<(u64, u64)> = None;
+            let mut problem: Option<&'static str> = None;
+            m.level.set(depth);
+            let res = {
+                let (matched, action, problem) = (&mut matched, &mut action, &mut problem);
+                let mut emit = |t: &[Value], act: &crate::action::Act| -> R<bool> {
+                    let split = act.split();
+                    if matched.is_some_and(|s| s != split) {
+                        return Ok(false);
+                    }
+                    let count = match action {
+                        Some((s, n)) if *s == split => {
+                            *n += 1;
+                            *n
+                        }
+                        _ => {
+                            *action = Some((split, 1));
+                            1
+                        }
+                    };
+                    if count > cap {
+                        *problem = Some("an action generating more than -maxSetSize successors");
+                        return Ok(false);
+                    }
+                    if matched.is_some() {
+                        return Ok(true);
+                    }
+                    let t: Rc<[Value]> = Rc::from(t);
+                    let key = self.key(&t, depth + 1)?;
+                    m.level.set(depth);
+                    if key == want {
+                        let named = label
+                            .as_ref()
+                            .is_some_and(|l| l.name == act.name && l.args == act.label().args);
+                        if t != *to || !named {
+                            *problem = Some("an earlier successor that fingerprints alike");
+                            return Ok(false);
+                        }
+                        *matched = Some(split);
+                    }
+                    Ok(true)
+                };
+                let mut sink = Sink::new(&mut emit);
+                enumerate_named(m, &prog.next, &None, from, &mut buf, &start, &mut sink)
+            };
+            buf.iter_mut().for_each(|x| *x = None);
+            match res {
+                Ok(()) => {}
+                // TLC never generates an action after the match's
+                Err(f) if matched.is_some() && f.split.is_some() && f.split != matched => {
+                    if matches!(f.fault, Fault::Unsupported(_) | Fault::MaybeEval(_)) {
+                        return Err(f.fault);
+                    }
+                }
+                Err(f) => return Err(recovered_fault(f.fault)),
+            }
+            if let Some(p) = problem {
+                return Err(recovery(p));
+            }
+            if matched.is_none() {
+                return Err(recovery("a successor Next does not give again"));
+            }
+        }
+        Ok(())
+    }
+
     fn render(&self, path: &[Step], head: Head<'_>) -> Trace {
         self.render_with(path, None, head)
     }
@@ -1723,10 +1905,10 @@ impl<'m, 'p> Search<'m, 'p> {
                 label: label.as_ref(),
                 pruned: *pruned,
             })
-            .chain(last.map(|(vars, label)| Row {
+            .chain(last.map(|(vars, label, pruned)| Row {
                 vars: vars.iter().map(Option::as_ref).collect(),
                 label: label.as_ref(),
-                pruned: false,
+                pruned: *pruned,
             }))
             .collect();
         let n = path.len();
@@ -1865,6 +2047,21 @@ enum Head<'a> {
 }
 
 /// `v` with every object's keys sorted, as the runner writes its JSON
+/// The refusal of a trace whose recovery from fingerprints meets `what`, as TLC's does
+fn recovery(what: &str) -> Fault {
+    Fault::unsupported(format!(
+        "{what} where TLC recovers the counterexample's states from their fingerprints"
+    ))
+}
+
+/// The refusal of a trace whose recovery raised `f`, which TLC raises recovering it too
+fn recovered_fault(f: Fault) -> Fault {
+    match f {
+        u @ (Fault::Unsupported(_) | Fault::MaybeEval(_)) => u,
+        _ => recovery("an error"),
+    }
+}
+
 fn sorted(v: Json) -> Json {
     match v {
         Json::Object(m) => {

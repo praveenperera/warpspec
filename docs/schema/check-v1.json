@@ -19,7 +19,7 @@
     "version": { "type": "string", "description": "warpspec's version" },
     "result": {
       "enum": ["ok", "violation", "deadlock", "error", "stopped", "built", "paused"],
-      "description": "ok: no error (or a simulation found none); violation: an invariant or PROPERTY failed, or a POSTCONDITION does not hold; deadlock; error: evaluating an ASSUME, invariant or action failed; stopped: the check could not run (see `error.kind`); built: --build-only; paused: saved to a checkpoint"
+      "description": "ok: no error (or a simulation found none); violation: an invariant or PROPERTY failed, a POSTCONDITION does not hold, or a _POSSIBLE predicate was never witnessed; deadlock; error: evaluating an ASSUME, invariant or action failed; stopped: the check could not run (see `error.kind`); built: --build-only; paused: saved to a checkpoint"
     },
     "exit_code": {
       "type": "integer",
@@ -170,21 +170,25 @@
     },
     "postcondition": {
       "type": "object",
-      "description": "The cfg's POSTCONDITIONs, evaluated once the check is done; present only when the cfg names one",
+      "description": "The cfg's _POSSIBLE predicates and POSTCONDITIONs, checked once the check is done; present only when the cfg names one",
       "required": ["checked", "printed", "error"],
       "properties": {
         "checked": {
           "type": "array",
-          "description": "Each POSTCONDITION evaluated, in cfg order, up to the first that does not hold",
+          "description": "Each _POSSIBLE predicate checked, then each POSTCONDITION evaluated, in cfg order, up to the first that does not hold, as TLC checks them",
           "items": {
             "type": "object",
             "required": ["name", "location", "outcome", "message"],
             "properties": {
+              "kind": {
+                "enum": ["possible", "postcondition"],
+                "description": "possible: a _POSSIBLE predicate, whose outcome is true when the search witnessed it at least once; postcondition: a POSTCONDITION. Reports from before warpspec checked _POSSIBLE leave it out, which means postcondition"
+              },
               "name": { "type": "string" },
               "location": { "type": "string", "description": "Where its definition is, as TLC names it" },
               "outcome": {
-                "enum": ["true", "false", "failed", "refused"],
-                "description": "failed: evaluating it raised an error, as TLC's would; refused: warpspec cannot evaluate it"
+                "enum": ["true", "false", "failed", "failed_at_init", "refused", "unknown"],
+                "description": "failed: evaluating it raised an error, as TLC's would (for a _POSSIBLE predicate, on a state the search met, where TLC stops its search with that error); failed_at_init: a _POSSIBLE predicate's evaluation raised an error on an initial state, which is the check's error (possible_evaluation); refused: warpspec cannot evaluate it; unknown: for a _POSSIBLE predicate, whether TLC's evaluation of it succeeded up to where the check stopped is not known, so the check stops"
               },
               "message": { "type": ["string", "null"], "description": "Why it failed or was refused" }
             }
@@ -193,11 +197,11 @@
         "printed": {
           "type": "array",
           "items": { "type": "string" },
-          "description": "What Print and PrintT printed while the POSTCONDITIONs were evaluated"
+          "description": "What Print and PrintT printed while the POSTCONDITIONs were evaluated, and the counts TLC prints for a _POSSIBLE predicate never witnessed"
         },
         "error": {
           "type": ["string", "null"],
-          "description": "Why the POSTCONDITIONs could not be evaluated at all"
+          "description": "Why the _POSSIBLE predicates and POSTCONDITIONs could not be checked at all"
         }
       }
     },
@@ -336,7 +340,7 @@
           "type": "object",
           "required": ["kind", "property"],
           "properties": {
-            "kind": { "type": "string", "not": { "enum": ["temporal", "postcondition"] } },
+            "kind": { "type": "string", "not": { "enum": ["temporal", "postcondition", "possible"] } },
             "property": { "type": "string" }
           }
         },
@@ -346,6 +350,15 @@
           "required": ["kind", "property"],
           "properties": {
             "kind": { "const": "postcondition" },
+            "property": { "type": "string" }
+          }
+        },
+        {
+          "description": "A _POSSIBLE predicate the search never witnessed (exit 10)",
+          "type": "object",
+          "required": ["kind", "property"],
+          "properties": {
+            "kind": { "const": "possible" },
             "property": { "type": "string" }
           }
         },
@@ -414,7 +427,7 @@
       }
     },
     "eval_error": {
-      "description": "An error evaluating an ASSUME, a constant part of a temporal PROPERTY as the liveness checks are set up, a temporal PROPERTY or fairness condition on a state or step, the initial states, an invariant, a successor, a `[][A]_v` property, a PROPERTY's predicate on an initial state, the VIEW or a specification with no next-state action, or an INVARIANT or PROPERTY TLC refuses before it computes a state",
+      "description": "An error evaluating an ASSUME, a constant part of a temporal PROPERTY as the liveness checks are set up, a temporal PROPERTY or fairness condition on a state or step, the initial states, a _POSSIBLE predicate on an initial state, an invariant, a successor, a `[][A]_v` property, a PROPERTY's predicate on an initial state, the VIEW or a specification with no next-state action, or an INVARIANT or PROPERTY TLC refuses before it computes a state",
       "type": "object",
       "required": ["kind", "invariant", "message", "hint"],
       "properties": {
@@ -423,9 +436,9 @@
             "assumption", "evaluation", "encoding_overflow", "view_evaluation",
             "int_overflow", "int_error", "number_too_big",
             "assert", "next_evaluation", "composed_evaluation", "incomplete_successor",
-            "init_evaluation", "no_next_action", "action_property_assert", "action_property_evaluation",
-            "liveness_evaluation", "property_evaluation", "temporal_evaluation",
-            "invariant_level", "tautology"
+            "init_evaluation", "possible_evaluation", "no_next_action", "action_property_assert",
+            "action_property_evaluation", "liveness_evaluation", "property_evaluation",
+            "temporal_evaluation", "invariant_level", "tautology"
           ]
         },
         "invariant": { "type": ["string", "null"], "description": "evaluation, encoding_overflow and int errors in an invariant, and invariant_level: the INVARIANT; temporal_evaluation on an initial state: the predicate that raised" },

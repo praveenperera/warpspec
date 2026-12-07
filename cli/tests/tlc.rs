@@ -1591,6 +1591,143 @@ const CASES: &[Case] = &[
         ],
         10,
     ),
+    // _POSSIBLE: exit 10 for a predicate never witnessed when the search found nothing else,
+    // the violation's code after one, and TLC's cfg and SANY codes for a name it cannot track
+    case(
+        &[
+            "-config",
+            "PossibleWitnessed.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleState.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        10,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleMixed.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        10,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleNoSteps.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        11,
+    ),
+    case(
+        &[
+            "-deadlock",
+            "-config",
+            "PossibleNoSteps.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        10,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleConstraint.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        10,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleActionConstraint.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        10,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleViolated.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleUndefined.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleArgs.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleTemporal.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleDuplicate.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        150,
+    ),
+    // TLC replaces a constant definition by its value at startup and rejects a value, but a
+    // `<-` binds the name to the definition, and the module TLC generates for the predicates
+    // does not see the root module's LOCAL definitions
+    case(
+        &[
+            "-config",
+            "PossibleConstant.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleAssigned.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleAliased.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleLocal.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        150,
+    ),
+    // a CONSTRAINT that keeps none of Init's states leaves the depth at 1, as TLC's
+    // TLCGet("diameter") in the POSTCONDITION says (issue #35)
+    case(&["cli/tests/specs/tlc/AllPruned"], 0),
     // the evaluation errors TLC gives codes apart: a false Assert in Next or in a [][A]_v
     // conjunct exits 14, an error computing an initial state 75, any other error in a [][A]_v
     // conjunct 255
@@ -1630,6 +1767,8 @@ const CASES: &[Case] = &[
         ],
         255,
     ),
+    case(&["cli/tests/specs/tlc/BeforeInitInv"], 75),
+    case(&["cli/tests/specs/tlc/MultiStop"], 12),
     // an unscoped value beats a module-scoped override of one declaration
     case(
         &[
@@ -1962,8 +2101,7 @@ fn tlc_continue_exits_as_tlc_does() {
 }
 
 /// A false Assert in a CONSTRAINT or ACTION_CONSTRAINT on a successor exits 14 with that
-/// successor in the trace, as TLC traces it: the generator refuses the model, and the default
-/// backend checks it on tier 0
+/// successor in the trace, as TLC traces it, on tier 0 and on the compiled tier alone
 #[test]
 fn a_false_assert_in_a_constraint_traces_the_successor() {
     const DIR: &str = "cli/tests/specs/tlc";
@@ -2011,12 +2149,18 @@ fn a_false_assert_in_a_constraint_traces_the_successor() {
             .collect();
         assert_eq!(xs, trace, "{cfg}: {v}");
 
-        // the compiled tier alone refuses it rather than trace only the states before
+        // the compiled tier alone traces the successor too
         let c = format!("{cfg}.cfg");
         let out = check(&["-config", &c, &format!("{DIR}/{spec}")]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "{cfg}: {v}");
-        assert_eq!(v["error"]["kind"], "generation", "{cfg}: {v}");
+        assert_eq!(out.status.code(), Some(14), "{cfg}: {v}");
+        let xs: Vec<&str> = v["trace"]
+            .as_array()
+            .expect("a trace")
+            .iter()
+            .map(|t| t["tla"]["x"].as_str().expect("x"))
+            .collect();
+        assert_eq!(xs, trace, "{cfg}: {v}");
     }
 }
 
@@ -2031,7 +2175,9 @@ fn continue_reports_violations_before_an_init_error() {
 /// A simulated step that writes a register and then fails replays its fault from the
 /// registers the step read, and each step of its trace from the registers the walk read there,
 /// with a trace and without one; TLC's simulator reports the same Assert, under its exit code
-/// for any error there, 255
+/// for any error there, 255, whatever its seed, as every step has one successor. `warpspec
+/// tlc` walks without `-seed`, which it refuses where Next's two slots meet effects, as it
+/// cannot tell TLC's actions apart within them
 #[test]
 fn simulation_replays_a_fault_from_the_registers_before_its_step() {
     for spec in [
@@ -2040,15 +2186,18 @@ fn simulation_replays_a_fault_from_the_registers_before_its_step() {
     ] {
         let args = ["-simulate", "num=5", "-depth", "5", "-seed", "1", spec];
         let out = tlc(&args);
+        assert_eq!(out.status.code(), Some(1), "{spec}: {}", stdout(&out));
+        let out = tlc(&["-simulate", "num=5", "-depth", "5", spec]);
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(14), "{spec}: {text}");
+        assert_eq!(out.status.code(), Some(255), "{spec}: {text}");
         assert!(
-            text.contains("The first argument of Assert evaluated to FALSE"),
+            text.contains("TLC threw an unexpected exception.")
+                && text.contains("The first argument of Assert evaluated to FALSE"),
             "{spec}: {text}"
         );
 
         let out = check(&args);
-        assert_eq!(out.status.code(), Some(14), "{spec}: {}", stdout(&out));
+        assert_eq!(out.status.code(), Some(255), "{spec}: {}", stdout(&out));
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args([
                 "check",
@@ -2067,7 +2216,7 @@ fn simulation_replays_a_fault_from_the_registers_before_its_step() {
             .output()
             .expect("run warpspec check");
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(14), "{spec}: {text}");
+        assert_eq!(out.status.code(), Some(255), "{spec}: {text}");
         assert!(text.contains("Assert evaluated to FALSE"), "{spec}: {text}");
     }
 }
@@ -2154,6 +2303,1853 @@ fn a_box_of_a_box_is_refused_where_tlc_checks_it_through_its_tableau() {
         let m = v["error"]["message"].as_str().unwrap_or_default();
         assert!(m.contains("[]Q with Q a [] formula"), "{:?}: {m}", c.args);
     }
+}
+
+/// The text between `Computing initial states...` and `Finished in`, without the line that
+/// ends Init, which carries the time
+fn verdict_text(text: &str) -> String {
+    let tail = text
+        .split_once("Computing initial states...\n")
+        .map_or(text, |(_, t)| t);
+    let tail = tail.rsplit_once("Finished in ").map_or(tail, |(t, _)| t);
+    tail.lines()
+        .filter(|l| !l.starts_with("Finished computing initial states"))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// The cfg's `_POSSIBLE` predicates: the counts and the error TLC prints for the first never
+/// witnessed, after a deadlock or an invariant's counterexample too, as `java tlc2.TLC
+/// -workers 1` prints them on each cfg
+#[test]
+fn possible_reads_as_tlcs() {
+    let unwitnessed = |name: &str, at: &str| {
+        format!(
+            "Error: The _POSSIBLE predicate {name} at {at} of module Possible was never witnessed.\n\
+             Others may be unwitnessed too; only witnessed predicates appear with a\n\
+             non-zero count in the record printed above.\n\
+             See https://explain.tlapl.us/possible-conditions for additional details.\n"
+        )
+    };
+    let never = unwitnessed("Never", "line 14, col 10 to line 14, col 14");
+    let cases = [
+        (
+            &["-config", "PossibleMixed.cfg"][..],
+            10,
+            format!(
+                "[AtOne |-> 1, AtTwo |-> 1, Never |-> 0, Wrap |-> 1, Jump |-> 0]\n{never}\
+                 4 states generated, 3 distinct states found, 0 states left on queue.\n\
+                 The depth of the complete state graph search is 3.\n"
+            ),
+        ),
+        // the CONSTRAINT prunes x = 2 before TLC evaluates AtTwo there
+        (
+            &["-config", "PossibleConstraint.cfg"][..],
+            10,
+            format!(
+                "[AtOne |-> 1, AtTwo |-> 0]\n{}\
+                 3 states generated, 2 distinct states found, 0 states left on queue.\n\
+                 The depth of the complete state graph search is 2.\n",
+                unwitnessed("AtTwo", "line 13, col 10 to line 13, col 14")
+            ),
+        ),
+        // the ACTION_CONSTRAINT prunes the only step Wrap holds on
+        (
+            &["-config", "PossibleActionConstraint.cfg"][..],
+            10,
+            format!(
+                "[Wrap |-> 0]\n{}\
+                 4 states generated, 3 distinct states found, 0 states left on queue.\n\
+                 The depth of the complete state graph search is 3.\n",
+                unwitnessed("Wrap", "line 17, col 9 to line 17, col 23")
+            ),
+        ),
+        // no step evaluates the action, so the record is empty
+        (
+            &["-deadlock", "-config", "PossibleNoSteps.cfg"][..],
+            10,
+            format!(
+                "<<>>\n{}\
+                 1 states generated, 1 distinct states found, 0 states left on queue.\n\
+                 The depth of the complete state graph search is 1.\n",
+                unwitnessed("Jump", "line 18, col 9 to line 18, col 18")
+            ),
+        ),
+        (
+            &["-config", "PossibleWitnessed.cfg"][..],
+            0,
+            "Model checking completed. No error has been found.\n\
+             4 states generated, 3 distinct states found, 0 states left on queue.\n\
+             The depth of the complete state graph search is 3.\n"
+                .to_string(),
+        ),
+    ];
+    for (args, exit, want) in cases {
+        let args = [
+            &["-workers", "1"][..],
+            args,
+            &["cli/tests/specs/tlc/Possible"],
+        ]
+        .concat();
+        let out = tlc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(exit), "{args:?}: {text}");
+        assert_eq!(verdict_text(&text), want, "{args:?}");
+    }
+
+    // after an invariant's counterexample, the counts so far
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-config",
+        "PossibleViolated.cfg",
+        "cli/tests/specs/tlc/Possible",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(12), "{text}");
+    assert!(
+        text.contains(&format!("x = 2\n\n[AtOne |-> 1, Never |-> 0]\n{never}")),
+        "{text}"
+    );
+
+    // the deadlock's trace, then the counts
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-config",
+        "PossibleNoSteps.cfg",
+        "cli/tests/specs/tlc/Possible",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(11), "{text}");
+    assert!(
+        text.contains("Error: Deadlock reached.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\n<<>>\nError: The _POSSIBLE predicate Jump"),
+        "{text}"
+    );
+}
+
+/// `-tool` frames the unwitnessed predicate, an undefined name and a name given twice under
+/// TLC's codes, with TLC's text
+#[test]
+fn tool_frames_possible_as_tlc_does() {
+    let run = |cfg: &str| {
+        let out = tlc(&[
+            "-tool",
+            "-workers",
+            "1",
+            "-config",
+            cfg,
+            "cli/tests/specs/tlc/Possible",
+        ]);
+        // the counts PrintT prints are outside any frame, as TLC's are
+        framed(&stdout(&out))
+    };
+    let mixed = run("PossibleMixed.cfg");
+    assert!(
+        mixed.iter().any(|(c, k, t)| *c == 2780
+            && *k == 1
+            && t.starts_with("The _POSSIBLE predicate Never at line 14, col 10")),
+        "{mixed:?}"
+    );
+    let undefined = run("PossibleUndefined.cfg");
+    assert!(
+        undefined.contains(&(
+            2229,
+            1,
+            "The possible Nope specified in the configuration file\nis not defined in the specification.".to_string()
+        )),
+        "{undefined:?}"
+    );
+    for cfg in ["PossibleDuplicate.cfg", "PossibleLocal.cfg"] {
+        let frames = run(cfg);
+        assert!(
+            frames.contains(&(
+                2171,
+                1,
+                "Parsing or semantic analysis failed._POSSIBLE: semantic analysis of generated module failed".to_string()
+            )),
+            "{cfg}: {frames:?}"
+        );
+    }
+    for (cfg, code, text) in [
+        (
+            "PossibleConstant.cfg",
+            2233,
+            "The possible Constant cannot be a constant.",
+        ),
+        (
+            "PossibleArgs.cfg",
+            2228,
+            "TLC requires possible not to take any argument, but one was given: Twice",
+        ),
+        (
+            "PossibleTemporal.cfg",
+            2230,
+            "The possible of Live is equal to a temporal formula; only state- and action-level predicates are supported",
+        ),
+    ] {
+        let frames = run(cfg);
+        assert!(
+            frames.contains(&(code, 1, text.to_string())),
+            "{cfg}: {frames:?}"
+        );
+    }
+}
+
+/// What warpspec cannot count as TLC does it refuses: a search other than the CPU's
+/// breadth-first one, and a state predicate beside an ACTION_CONSTRAINT, which TLC counts on
+/// the successors the ACTION_CONSTRAINT prunes
+#[test]
+fn possible_refuses_what_it_cannot_count() {
+    for (args, why) in [
+        (
+            &["-simulate", "num=2", "-config", "PossibleMixed.cfg"][..],
+            "does not combine with --simulate",
+        ),
+        (
+            &["-continue", "-config", "PossibleMixed.cfg"][..],
+            "does not combine with --continue",
+        ),
+        (
+            &["-config", "PossibleStateAction.cfg"][..],
+            "is a state predicate beside an ACTION_CONSTRAINT",
+        ),
+    ] {
+        let args = [args, &["cli/tests/specs/tlc/Possible"]].concat();
+        let out = tlc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {text}");
+        assert!(text.contains(why), "{args:?}: {text}");
+    }
+}
+
+/// `_POSSIBLE` counts what TLC evaluates it on: each copy of every initial state, those a VIEW
+/// merges and those Init repeats included, and each step between states a VIEW merges, as
+/// `java tlc2.TLC -workers 1` counts them
+#[test]
+fn possible_counts_every_state_and_step_tlc_evaluates() {
+    let run = |spec: &str| {
+        let out = tlc(&["-workers", "1", &format!("cli/tests/specs/tlc/{spec}")]);
+        (out.status.code(), stdout(&out))
+    };
+    // VIEW V == 0 merges x = 0 and x = 1, but the step between them is no stutter
+    let (code, text) = run("PossibleViewEdge");
+    assert_eq!(code, Some(10), "{text}");
+    assert_eq!(
+        verdict_text(&text),
+        "[Stay |-> 0]\n\
+         Error: The _POSSIBLE predicate Stay at line 6, col 9 to line 6, col 14 of module PossibleViewEdge was never witnessed.\n\
+         Others may be unwitnessed too; only witnessed predicates appear with a\n\
+         non-zero count in the record printed above.\n\
+         See https://explain.tlapl.us/possible-conditions for additional details.\n\
+         2 states generated, 1 distinct states found, 0 states left on queue.\n\
+         The depth of the complete state graph search is 1.\n"
+    );
+    // x = 1 is an initial state TLC evaluates One on before the VIEW merges it with x = 0
+    let (code, text) = run("PossibleViewInit");
+    assert_eq!(code, Some(0), "{text}");
+    // Init gives x = 0 twice, and TLC counts Zero on both copies and the self-loop
+    let (code, text) = run("PossibleInitCopies");
+    assert_eq!(code, Some(10), "{text}");
+    assert!(
+        text.contains("Error: Postcondition Count at line 7, col 10 to line 7, col 28 of module PossibleInitCopies is false.\n"),
+        "{text}"
+    );
+}
+
+/// A `_POSSIBLE` predicate that fails to evaluate on a state the search meets stops TLC's
+/// search there, before that state's invariants (TLC exits 14 on PossibleBadWitness's false
+/// Assert, not 12 on its invariant), and one that prints prints as TLC explores (PossiblePrint
+/// prints `0`, `1`, `0`); warpspec reproduces neither, so it refuses both rather than report
+/// another verdict or drop the prints
+#[test]
+fn possible_refuses_what_tlc_does_as_it_explores() {
+    for (spec, why) in [
+        (
+            "PossibleBadWitness",
+            "_POSSIBLE Can: evaluating it on a state the search met fails",
+        ),
+        (
+            "PossiblePrint",
+            "_POSSIBLE PrintWitnessed: it prints or sets TLC's registers as the search evaluates it",
+        ),
+    ] {
+        let out = tlc(&["-workers", "1", &format!("cli/tests/specs/tlc/{spec}")]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{spec}: {text}");
+        assert!(text.contains(why), "{spec}: {text}");
+    }
+}
+
+/// `_POSSIBLE` predicates read TLC's settings as the run has them, `_Counts` sums the
+/// counts each of TLC's workers keeps (every worker holds each initial state's), and
+/// `TLCGet("all:named")` holds `_POSSIBLE`'s register once a predicate was evaluated, as
+/// `java tlc2.TLC` gives them
+#[test]
+fn possible_reads_the_run_as_tlc_does() {
+    let run = |args: &[&str], spec: &str| {
+        let spec = format!("cli/tests/specs/tlc/{spec}");
+        let args = [args, &[spec.as_str()][..]].concat();
+        let out = tlc(&args);
+        (out.status.code(), stdout(&out))
+    };
+    for (args, unwitnessed) in [
+        (
+            &[
+                "-workers",
+                "1",
+                "-deadlock",
+                "-config",
+                "PossibleConfigDeadlock.cfg",
+            ][..],
+            "[Deadlock |-> 0]\nError: The _POSSIBLE predicate Deadlock at line 7, col 13 to line 7, col 46 of module PossibleConfig was never witnessed.\n",
+        ),
+        (
+            &["-workers", "2", "-config", "PossibleConfigWorkers.cfg"][..],
+            "[OneWorker |-> 0]\nError: The _POSSIBLE predicate OneWorker at line 8, col 14 to line 8, col 49 of module PossibleConfig was never witnessed.\n",
+        ),
+    ] {
+        let (code, text) = run(args, "PossibleConfig");
+        assert_eq!(code, Some(10), "{args:?}: {text}");
+        assert!(text.contains(unwitnessed), "{args:?}: {text}");
+    }
+    for args in [
+        &["-workers", "1", "-config", "PossibleConfigDeadlock.cfg"][..],
+        &["-workers", "1", "-config", "PossibleConfigWorkers.cfg"][..],
+    ] {
+        let (code, text) = run(args, "PossibleConfig");
+        assert_eq!(code, Some(0), "{args:?}: {text}");
+    }
+    for (workers, counts) in [
+        ("1", "[Zero |-> 1, Step |-> 6]\n"),
+        ("2", "[Zero |-> 2, Step |-> 6]\n"),
+        ("3", "[Zero |-> 3, Step |-> 6]\n"),
+    ] {
+        let (code, text) = run(
+            &["-workers", workers, "-config", "PossibleCountsSum.cfg"],
+            "PossibleCounts",
+        );
+        assert_eq!(code, Some(0), "{workers}: {text}");
+        assert!(text.contains(counts), "{workers}: {text}");
+    }
+    let named = |workers: &str, cfg: &str| {
+        run(
+            &[
+                "-workers",
+                workers,
+                "-config",
+                cfg,
+                "-postCondition",
+                "PossibleShow!Named",
+            ],
+            "PossibleCounts",
+        )
+    };
+    let (code, text) = named("1", "PossibleCountsNamed.cfg");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("(\"s:_possible\" :> <<[Zero |-> 1, Step |-> 6]>>)\n"),
+        "{text}"
+    );
+    // an action never evaluated leaves the register unset, and the counts empty
+    let (code, text) = named("1", "PossibleCountsStuck.cfg");
+    assert_eq!(code, Some(10), "{text}");
+    assert!(
+        text.contains("<<>>\n<<>>\nError: The _POSSIBLE predicate Step at line 10, col 9 to line 10, col 18 of module PossibleCounts was never witnessed.\n"),
+        "{text}"
+    );
+    // TLC gives each worker's counts, which split the successors as the workers happened to
+    // explore them
+    let (code, text) = named("2", "PossibleCountsNamed.cfg");
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("each of TLC's 2 workers keeps its own _POSSIBLE counts"),
+        "{text}"
+    );
+}
+
+/// The _POSSIBLE predicates are evaluated on the states and steps of the INIT and NEXT the
+/// cfg's overrides make, on the run's -seed, and on an initial state that fails an
+/// invariant, as TLC evaluates them
+#[test]
+fn possible_reads_what_the_run_evaluated() {
+    let run = |args: &[&str], spec: &str| {
+        let spec = format!("cli/tests/specs/tlc/{spec}");
+        let args = [&["-workers", "1"][..], args, &[spec.as_str()][..]].concat();
+        let out = tlc(&args);
+        (out.status.code(), stdout(&out))
+    };
+    // Init <- OtherInit starts at x = 1, so Zero is never witnessed
+    let (code, text) = run(&["-config", "PossibleOverrideInit.cfg"], "PossibleOverride");
+    assert_eq!(code, Some(10), "{text}");
+    assert!(
+        text.contains("[Zero |-> 0]\nError: The _POSSIBLE predicate Zero at line 10, col 9 to line 10, col 13 of module PossibleOverride was never witnessed.\n"),
+        "{text}"
+    );
+    // Next <- OtherNext reaches x = 2
+    let (code, text) = run(&["-config", "PossibleOverrideNext.cfg"], "PossibleOverride");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("never witnessed"), "{text}");
+
+    // the seed a search was given, as the Java long TLC parsed
+    let (code, text) = run(&["-seed", "123"], "PossibleSeed");
+    assert_eq!(code, Some(10), "{text}");
+    assert!(
+        text.contains("[Unseeded |-> 0]\nError: The _POSSIBLE predicate Unseeded at line 7, col 13 to line 7, col 50 of module PossibleSeed was never witnessed.\n"),
+        "{text}"
+    );
+    let (code, text) = run(&["-seed", "5"], "PossibleSeed");
+    assert_eq!(code, Some(0), "{text}");
+    for args in [
+        &["-seed", "-7", "-config", "PossibleSeedShow.cfg"][..],
+        &[
+            "-simulate",
+            "num=1",
+            "-seed",
+            "-7",
+            "-config",
+            "PossibleSeedShow.cfg",
+        ],
+    ] {
+        let (code, text) = run(args, "PossibleSeed");
+        assert_eq!(code, Some(0), "{args:?}: {text}");
+        assert!(text.contains("\"-7\"\n"), "{args:?}: {text}");
+    }
+
+    // TLC evaluated One on the initial state before its invariant failed
+    let (code, text) = run(&[], "PossibleInitInv");
+    assert_eq!(code, Some(12), "{text}");
+    assert!(
+        text.contains("Error: Invariant Inv is violated by the initial state:\nx = 0\n\n[One |-> 0]\nError: The _POSSIBLE predicate One at line 8, col 8 to line 8, col 12 of module PossibleInitInv was never witnessed.\n"),
+        "{text}"
+    );
+    // TLC stops computing the initial states with Fails's error, before the invariant
+    let (code, text) = run(&["-config", "PossibleInitInvFails.cfg"], "PossibleInitInv");
+    assert_eq!(code, Some(75), "{text}");
+    assert!(
+        text.contains("Error: Evaluating _POSSIBLE Fails on an initial state failed: the first argument of Assert evaluated to FALSE.\n"),
+        "{text}"
+    );
+    assert!(!text.contains("Invariant Inv is violated"), "{text}");
+}
+
+/// A `_POSSIBLE` predicate that fails on an initial state is TLC's error computing them
+/// (exit 75), before the Assert a later successor fails (TLC 2026.11.28)
+#[test]
+fn possible_fails_on_an_initial_state_before_the_search_errs() {
+    for backend in BACKENDS {
+        let args = ["-workers", "1", "cli/tests/specs/tlc/CompetingFaults"];
+        let out = tlc_on(backend, &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(75), "{backend}: {text}");
+        assert!(
+            text.contains("Computing initial states...\nError: Evaluating _POSSIBLE Witness on an initial state failed: the first argument of Assert evaluated to FALSE.\n"),
+            "{backend}: {text}"
+        );
+        assert!(!text.contains("NEXT ERROR"), "{backend}: {text}");
+        assert!(!text.contains("State 1:"), "{backend}: {text}");
+    }
+}
+
+/// A CONSTRAINT that keeps none of Init's states still counts their level, as TLC does
+/// (issue #35): depth 1 in the totals, the JSON report and TLCGet("diameter")
+#[test]
+fn init_states_the_constraint_prunes_count_a_level() {
+    let out = tlc(&["-workers", "1", "cli/tests/specs/tlc/AllPruned"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert_eq!(
+        verdict_text(&text),
+        "1\nModel checking completed. No error has been found.\n\
+         4 states generated, 0 distinct states found, 0 states left on queue.\n\
+         The depth of the complete state graph search is 1.\n"
+    );
+    let v = json(&check(&["cli/tests/specs/tlc/AllPruned"]));
+    assert_eq!(v["stats"]["depth"], 1, "{v}");
+    assert_eq!(v["stats"]["distinct"], 0, "{v}");
+}
+
+/// `-postCondition Mod!Op` evaluates Op of module Mod, which TLC adds to the spec's EXTENDS,
+/// before the cfg's `_POSSIBLE` predicates and POSTCONDITIONs, stopping at the first that
+/// fails; a malformed one is a bad command line, with TLC's message. As `java tlc2.TLC
+/// -workers 1` prints them
+#[test]
+fn command_line_postconditions_read_as_tlcs() {
+    let run = |args: &[&str]| {
+        let args = [
+            &["-workers", "1"][..],
+            args,
+            &["cli/tests/specs/tlc/PostOp"],
+        ]
+        .concat();
+        let out = tlc(&args);
+        (out.status.code(), stdout(&out))
+    };
+    // PostChecks's constant-level Says prints as TLC evaluates it at startup
+    let (code, text) = run(&[
+        "-postCondition",
+        "PostChecks!Says",
+        "-postCondition",
+        "PostChecks!Fails",
+    ]);
+    assert_eq!(code, Some(10), "{text}");
+    assert!(
+        text.contains("\"checks\"\nComputing initial states...\n"),
+        "{text}"
+    );
+    assert_eq!(
+        verdict_text(&text),
+        "\"checks\"\n3\n\
+         Error: Postcondition Fails at line 4, col 10 to line 4, col 44 of module PostChecks is false.\n\
+         3 states generated, 3 distinct states found, 0 states left on queue.\n\
+         The depth of the complete state graph search is 3.\n"
+    );
+    // the command line's, then the cfg's _POSSIBLE Two, then its POSTCONDITION
+    let (code, text) = run(&["-postCondition", "PostChecks!Says"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        verdict_text(&text),
+        "\"checks\"\n\"cfg\"\nModel checking completed. No error has been found.\n\
+         3 states generated, 3 distinct states found, 0 states left on queue.\n\
+         The depth of the complete state graph search is 3.\n"
+    );
+    for (value, message) in [
+        (
+            "PostChecks",
+            "Module!Operator for postCondition required. Encountered: PostChecks",
+        ),
+        (
+            "!Says",
+            "Module name for postCondition required. Encountered: !Says",
+        ),
+        (
+            "A.B!Says",
+            "Module name for postCondition must not contain a dot. Encountered: A.B",
+        ),
+        (
+            "PostChecks!A.b",
+            "Operator name for postCondition must not contain a dot. Encountered: A.b",
+        ),
+    ] {
+        let (code, text) = run(&["-postCondition", value]);
+        assert_eq!(code, Some(1), "{value}: {text}");
+        assert!(
+            text.contains(&format!("Error: {message}\n")),
+            "{value}: {text}"
+        );
+    }
+    let out = tlc(&["-postCondition"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).contains("Error: Error: Module!Operator for postCondition required.\n"),
+        "{}",
+        stdout(&out)
+    );
+    // TLC stops with a runtime error once the search is done, which warpspec says up front
+    let (code, text) = run(&["-postCondition", "PostChecks!Nope"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("Could not find operator: Nope in module: PostChecks"),
+        "{text}"
+    );
+}
+
+/// `-postCondition MOD!OP` evaluates the body module MOD gives OP, past a cfg substitution
+/// for OP, and `TLCGet("all:named")` holds the named registers the ASSUMEs set and
+/// `_POSSIBLE`'s, as `java tlc2.TLC -workers 1` gives them
+#[test]
+fn postconditions_read_what_tlc_reads() {
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-postCondition",
+        "PostDefs!Good",
+        "cli/tests/specs/tlc/PostOverride",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(10), "{text}");
+    assert!(
+        text.contains(
+            "Error: Postcondition Good at line 2, col 9 to line 2, col 13 of module PostDefs is false.\n"
+        ),
+        "{text}"
+    );
+
+    let run = |cfg: &str| {
+        let out = tlc(&[
+            "-workers",
+            "1",
+            "-config",
+            cfg,
+            "cli/tests/specs/tlc/PostNamed",
+        ]);
+        (out.status.code(), stdout(&out))
+    };
+    let (code, text) = run("PostNamed.cfg");
+    assert_eq!(code, Some(10), "{text}");
+    assert!(
+        text.contains("Error: Postcondition NoRegisters at line 8, col 16 to line 8, col 46 of module PostNamed is false.\n"),
+        "{text}"
+    );
+    let (code, text) = run("PostNamedPossible.cfg");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("(\"s:demo\" :> <<17>> @@ \"s:_possible\" :> <<[One |-> 1]>>)\n"),
+        "{text}"
+    );
+    // TLC gives the register Step sets as it explores, which warpspec does not keep
+    let (code, text) = run("PostNamedSearch.cfg");
+    assert_eq!(code, Some(1), "{text}");
+
+    // the ASSUMEs' writes through a helper and an INSTANCE, on every worker, and none that a
+    // constant definition made as TLC computed it at startup
+    for (workers, named) in [
+        ("1", "(\"s:helper\" :> <<17>> @@ \"s:instance\" :> <<2>>)\n"),
+        (
+            "2",
+            "(\"s:helper\" :> <<17, 17>> @@ \"s:instance\" :> <<2, 2>>)\n",
+        ),
+    ] {
+        let out = tlc(&["-workers", workers, "cli/tests/specs/tlc/PostNamedHelper"]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{workers}: {text}");
+        assert!(text.contains(named), "{workers}: {text}");
+    }
+
+    // an operator MOD inherits through EXTENDS, which TLC names where it is written
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-postCondition",
+        "PostInherited!Good",
+        "cli/tests/specs/tlc/PostOverride",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(10), "{text}");
+    assert!(
+        text.contains(
+            "Error: Postcondition Good at line 2, col 9 to line 2, col 13 of module PostDefs is false.\n"
+        ),
+        "{text}"
+    );
+    // the root module named again extends itself, which SANY refuses
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-postCondition",
+        "PostOverride!Next",
+        "cli/tests/specs/tlc/PostOverride",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(150), "{text}");
+    assert!(
+        text.contains("Error: Parsing or semantic analysis failed.\n"),
+        "{text}"
+    );
+
+    // TLC evaluates the body MOD wrote, past a module-scoped override of OP itself
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-config",
+        "PostOverrideScoped.cfg",
+        "-postCondition",
+        "PostDefs!Good",
+        "cli/tests/specs/tlc/PostOverride",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(10), "{text}");
+    assert!(
+        text.contains(
+            "Error: Postcondition Good at line 2, col 9 to line 2, col 13 of module PostDefs is false.\n"
+        ),
+        "{text}"
+    );
+
+    // a constant definition that reads a register is computed at its use, where its named
+    // write lands, and one that only writes at startup, where it goes nowhere
+    let out = tlc(&["-workers", "1", "cli/tests/specs/tlc/PostNamedRead"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains(
+            "(\"s:w\" :> <<1>> @@ \"s:o\" :> <<1>> @@ \"s:l\" :> <<4>> @@ \"s:n\" :> <<2>>)\n"
+        ),
+        "{text}"
+    );
+
+    // TLC evaluates an operator's body with its parameters unbound, and finds MOD's own
+    // LOCAL definition whatever another module defines LOCAL by the same name
+    let post = |op: &str| {
+        let out = tlc(&[
+            "-workers",
+            "1",
+            "-postCondition",
+            op,
+            "cli/tests/specs/tlc/PostArg",
+        ]);
+        (out.status.code(), stdout(&out))
+    };
+    for (op, code, error) in [
+        ("PostArgDefs!WithArg", 0, None),
+        (
+            "PostArgDefs!FalseArg",
+            10,
+            Some(
+                "Error: Postcondition FalseArg at line 4, col 19 to line 4, col 23 of module PostArgDefs is false.\n",
+            ),
+        ),
+        (
+            "PostArgDefs!Only",
+            10,
+            Some(
+                "Error: Postcondition Only at line 6, col 15 to line 6, col 19 of module PostArgDefs is false.\n",
+            ),
+        ),
+        ("PostArgOther!Only", 0, None),
+        // TLC fails where the body reads a parameter, a place warpspec does not name
+        (
+            "PostArgDefs!UsesArg",
+            1,
+            Some("the postcondition UsesArg reads its parameter, which TLC evaluates unbound"),
+        ),
+    ] {
+        let (got, text) = post(op);
+        assert_eq!(got, Some(code), "{op}: {text}");
+        match error {
+            Some(e) => assert!(text.contains(e), "{op}: {text}"),
+            None => assert!(!text.contains("Error:"), "{op}: {text}"),
+        }
+    }
+}
+
+/// An ASSUME's process runs once, as TLC runs it, though a POSTCONDITION reads the named
+/// register it set
+#[cfg(unix)]
+#[test]
+fn assumes_run_their_processes_once() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    for f in ["PostNamedExec.tla", "PostNamedExec.cfg"] {
+        std::fs::copy(repo().join(DIR).join(f), work.path().join(f)).expect("copy the spec");
+    }
+    let out = tlc_in(work.path(), &["-workers", "1", "PostNamedExec"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("runs.txt")).expect("the process's file"),
+        "ran\n"
+    );
+}
+
+/// TLC writes each -dumpTrace file as a POSTCONDITION of its own, among the command line's
+/// -postConditions, so one that fails before it leaves the file unwritten
+#[test]
+fn dumps_follow_the_postconditions_before_them() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let (json, tla) = (work.path().join("t.json"), work.path().join("t.tla"));
+    let (json_s, tla_s) = (json.to_str().expect("UTF-8"), tla.to_str().expect("UTF-8"));
+    for (args, written) in [
+        (
+            &[
+                "-postCondition",
+                "PostDefs!Good",
+                "-dumpTrace",
+                "json",
+                json_s,
+            ][..],
+            [false, false],
+        ),
+        (
+            &[
+                "-dumpTrace",
+                "json",
+                json_s,
+                "-postCondition",
+                "PostDefs!Good",
+                "-dumpTrace",
+                "tla",
+                tla_s,
+            ],
+            [true, false],
+        ),
+        (
+            &[
+                "-postCondition",
+                "PostDefs!Bad",
+                "-dumpTrace",
+                "json",
+                json_s,
+                "-dumpTrace",
+                "tla",
+                tla_s,
+            ],
+            [true, true],
+        ),
+    ] {
+        let _ = std::fs::remove_file(&json);
+        let _ = std::fs::remove_file(&tla);
+        let args = [
+            &["-workers", "1"][..],
+            args,
+            &["cli/tests/specs/tlc/PostDump"],
+        ]
+        .concat();
+        let out = tlc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{args:?}: {text}");
+        assert_eq!([json.exists(), tla.exists()], written, "{args:?}: {text}");
+    }
+}
+
+/// The CPU backends the regressions against TLC run on
+const BACKENDS: [&str; 2] = ["jit", "rustc"];
+
+/// `warpspec tlc` with `args` on the CPU backend `backend`, run in `dir`
+fn tlc_on(backend: &str, dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .arg("tlc")
+        .args(args)
+        .env("WARPSPEC_GEN", generator())
+        .env("WARPSPEC_CACHE_DIR", cache_dir())
+        .env("WARPSPEC_NO_GPU", "1")
+        .env("WARPSPEC_CPU_BACKEND", backend)
+        .current_dir(dir)
+        .output()
+        .expect("run warpspec tlc")
+}
+
+/// A working directory holding copies of the specs' `files`
+fn workdir(files: &[&str]) -> tempfile::TempDir {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    for f in files {
+        std::fs::copy(repo().join(DIR).join(f), work.path().join(f)).expect("copy the spec");
+    }
+    work
+}
+
+/// TLC computes a constant definition once, at startup, so a `_POSSIBLE` predicate or a
+/// POSTCONDITION reads the file it read then, before an ASSUME wrote it (TLC 2026.11.28)
+#[test]
+fn checks_after_the_run_read_the_startup_values() {
+    for backend in BACKENDS {
+        let work = workdir(&[
+            "PossibleSnapshot.tla",
+            "PossibleSnapshot.cfg",
+            "PostSnapshot.tla",
+            "PostSnapshot.cfg",
+            "SnapshotOps.tla",
+        ]);
+        let value = work.path().join("value.json");
+        std::fs::write(&value, "[false]\n").expect("write the startup value");
+        let out = tlc_on(backend, work.path(), &["-workers", "1", "PossibleSnapshot"]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("[P |-> 0]\nError: The _POSSIBLE predicate P at line 8, col 6 to line 8, col 25 of module PossibleSnapshot was never witnessed.\n"),
+            "{backend}: {text}"
+        );
+        // the ASSUME wrote the file all the same
+        assert_eq!(
+            std::fs::read_to_string(&value).expect("the written value"),
+            "[true]"
+        );
+
+        std::fs::write(&value, "[false]\n").expect("write the startup value");
+        let args = ["-workers", "1", "-postCondition", "SnapshotOps!P"];
+        let out = tlc_on(
+            backend,
+            work.path(),
+            &[&args[..], &["PostSnapshot"]].concat(),
+        );
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Postcondition P at line 4, col 6 to line 4, col 43 of module SnapshotOps is false.\n"),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// `TLCGet("config")` reports the run's `-seed` and `-fp` alike as the model is generated,
+/// searched and checked after the run, as TLC does (TLC 2026.11.28)
+#[test]
+fn the_config_record_is_the_runs() {
+    let spec = |s: &str| format!("{DIR}/{s}");
+    for backend in BACKENDS {
+        let run = |args: &[&str]| {
+            let out = tlc_on(backend, &repo(), &[&["-workers", "1"][..], args].concat());
+            (out.status.code(), stdout(&out))
+        };
+        // Init reads the seed, so x = 1 and P is never witnessed
+        let (code, text) = run(&["-seed", "42", &spec("SearchSeed")]);
+        assert_eq!(code, Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("[P |-> 0]\nError: The _POSSIBLE predicate P at line 6, col 6 to line 6, col 10 of module SearchSeed was never witnessed.\n"),
+            "{backend}: {text}"
+        );
+        // -fp 1's polynomial is no "0"
+        let (code, text) = run(&["-fp", "1", &spec("Fingerprint")]);
+        assert_eq!(code, Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("[P |-> 0]\nError: The _POSSIBLE predicate P at line 6, col 6 to line 6, col 48 of module Fingerprint was never witnessed.\n"),
+            "{backend}: {text}"
+        );
+        // Init reads -workers 2, so x = 2 and P is never witnessed
+        let (code, text) = run(&["-workers", "2", &spec("WorkerInit")]);
+        assert_eq!(code, Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("[P |-> 0]\nError: The _POSSIBLE predicate P at line 8, col 6 to line 8, col 10 of module WorkerInit was never witnessed.\n"),
+            "{backend}: {text}"
+        );
+        let (code, text) = run(&[&spec("WorkerInit")]);
+        assert_eq!(code, Some(0), "{backend}: {text}");
+        // without -workers TLC runs one worker, whatever threads warpspec runs
+        let out = tlc_on(backend, &repo(), &[&spec("WorkerDefault")]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("[P |-> 0]\nError: The _POSSIBLE predicate P at line 8, col 6 to line 8, col 41 of module WorkerDefault was never witnessed.\n"),
+            "{backend}: {text}"
+        );
+        let (code, text) = run(&["-workers", "2", &spec("WorkerDefault")]);
+        assert_eq!(code, Some(0), "{backend}: {text}");
+        for (fp, poly) in [
+            ("1", "-2699332217222594175"),
+            ("130", "-7929249073132661339"),
+        ] {
+            let args = ["-fp", fp, "-config", "FingerprintShow.cfg"];
+            let (code, text) = run(&[&args[..], &[spec("Fingerprint").as_str()]].concat());
+            assert_eq!(code, Some(0), "{backend} -fp {fp}: {text}");
+            assert!(
+                text.contains(&format!("\"{poly}\"\n")),
+                "{backend} -fp {fp}: {text}"
+            );
+        }
+    }
+}
+
+/// The POSTCONDITIONs' replay of the ASSUMEs reads the processes they ran with the run's
+/// seed, which the generation that ran them had too (TLC 2026.11.28)
+#[cfg(unix)]
+#[test]
+fn the_assumes_replay_reads_the_runs_seed() {
+    for backend in BACKENDS {
+        let work = workdir(&["SeedReplayExec.tla", "SeedReplayExec.cfg"]);
+        let out = tlc_on(
+            backend,
+            work.path(),
+            &["-workers", "1", "-seed", "42", "SeedReplayExec"],
+        );
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {text}");
+        assert!(text.contains("(\"s:run\" :> <<0>>)\n"), "{backend}: {text}");
+    }
+}
+
+/// TLC's -continue searches past a violated invariant to the end, where a false
+/// POSTCONDITION exits 10 (TLC 2026.11.28)
+#[test]
+fn continue_exits_as_its_postconditions() {
+    for backend in BACKENDS {
+        let args = [
+            "-workers",
+            "1",
+            "-continue",
+            "-postCondition",
+            "ContinueOps!Fail",
+            "cli/tests/specs/tlc/ContinuePost",
+        ];
+        let out = tlc_on(backend, &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("x = 1\n\nError: Postcondition Fail at line 2, col 9 to line 2, col 13 of module ContinueOps is false.\n"),
+            "{backend}: {text}"
+        );
+        assert!(
+            text.contains("Invariant Inv is violated."),
+            "{backend}: {text}"
+        );
+        assert!(
+            !text.contains("No error has been found"),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// TLC counts `_POSSIBLE` from what an ASSUME left in its register, summing a worker's
+/// value only while it is a function, which warpspec's values cannot tell from a record;
+/// TLC exits 10 here, and warpspec refuses rather than guess
+#[test]
+fn possible_refuses_a_register_an_assume_set() {
+    for backend in BACKENDS {
+        let args = ["-workers", "1", "cli/tests/specs/tlc/ReservedCounts"];
+        let out = tlc_on(backend, &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("_POSSIBLE P: an ASSUME sets _POSSIBLE's register \"s:_possible\""),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// TLC writes a -dumpTrace file as a POSTCONDITION of its own, so one after it reads the
+/// file and its line comes between theirs (TLC 2026.11.28)
+#[test]
+fn dumps_are_written_among_the_postconditions() {
+    for backend in BACKENDS {
+        let work = workdir(&["DumpRead.tla", "DumpRead.cfg", "DumpOps.tla"]);
+        let args = [
+            "-workers",
+            "1",
+            "-postCondition",
+            "DumpOps!Pre",
+            "-dumpTrace",
+            "json",
+            "trace.json",
+            "-postCondition",
+            "DumpOps!ReadDump",
+            "-postCondition",
+            "DumpOps!Post",
+            "DumpRead",
+        ];
+        let out = tlc_on(backend, work.path(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {text}");
+        assert!(
+            text.contains("x = 1\n\n\"BEFORE TRACE\"\n\"CounterExample written: trace.json\"\n<<\"x\">>\n\"AFTER TRACE\"\n"),
+            "{backend}: {text}"
+        );
+        assert_eq!(
+            text.matches("CounterExample written").count(),
+            1,
+            "{backend}: {text}"
+        );
+        assert!(work.path().join("trace.json").is_file(), "{backend}");
+    }
+}
+
+/// A POSTCONDITION reads a file as the ASSUME that wrote it left it on disk, and a
+/// `_POSSIBLE` predicate reads a definition TLC computed at startup without printing again
+/// (TLC 2026.11.28)
+#[test]
+fn checks_after_the_run_read_the_disk_and_startup_as_tlc() {
+    for backend in BACKENDS {
+        let work = workdir(&["PostFresh.tla", "PostFresh.cfg"]);
+        std::fs::write(work.path().join("value.json"), "[true]\n").expect("write the value");
+        let out = tlc_on(backend, work.path(), &["-workers", "1", "PostFresh"]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Postcondition Check at line 8, col 10 to line 8, col 68 of module PostFresh is false.\n"),
+            "{backend}: {text}"
+        );
+        let args = ["-workers", "1", "cli/tests/specs/tlc/PossibleStartupPrint"];
+        let out = tlc_on(backend, &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {text}");
+        assert_eq!(text.matches("\"once\"").count(), 1, "{backend}: {text}");
+    }
+}
+
+/// A `_POSSIBLE` predicate that fails where TLC evaluates it stops TLC before what the search
+/// finds after it: on the initial state, before a PROPERTY that state breaks (TLC's exit 75);
+/// on a successor, before Next fails expanding it, which warpspec refuses rather than report
+/// Next's error (TLC 2026.11.28 stops with WITNESS ERROR, exit 14)
+#[test]
+fn possible_failures_come_before_what_the_search_finds_after() {
+    for backend in BACKENDS {
+        let run = |spec: &str| {
+            let spec = format!("cli/tests/specs/tlc/{spec}");
+            let out = tlc_on(backend, &repo(), &["-workers", "1", &spec]);
+            (out.status.code(), stdout(&out))
+        };
+        let (code, text) = run("BeforeProperty");
+        assert_eq!(code, Some(75), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Evaluating _POSSIBLE Witness on an initial state failed: the first argument of Assert evaluated to FALSE.\n"),
+            "{backend}: {text}"
+        );
+        assert!(
+            !text.contains("Property P is violated"),
+            "{backend}: {text}"
+        );
+        let (code, text) = run("BeforeNext");
+        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("Error: _POSSIBLE Witness: evaluating it on a state the search met fails (the first argument of Assert evaluated to FALSE)"),
+            "{backend}: {text}"
+        );
+        assert!(!text.contains("computing a successor"), "{backend}: {text}");
+    }
+}
+
+/// A `_POSSIBLE` predicate TLC may have failed on before what the search found, where the
+/// witness log cannot say, or did fail on with an error warpspec does not give, stops the
+/// check rather than giving a verdict TLC does not give.
+/// TLC 2026.11.28: HiddenWitness's W fails on x = 1 before the pruned x = 2 (exit 14);
+/// UnknownNext's P fails on x = 1 before Next's Assert (exit 75); EarlyInit's P fails on the
+/// initial x = 0 before Inv on x = 1 (exit 75)
+#[test]
+fn an_unknown_possible_replay_stops_before_the_search_verdict() {
+    let cases = [
+        (
+            "HiddenWitness",
+            "Error: _POSSIBLE W: evaluating it on a state the search met fails (the first argument of Assert evaluated to FALSE), where TLC stops its search with that error, before the state's invariants, which warpspec does not reproduce\n",
+            "Invariant Good is violated",
+        ),
+        // the generator raises TLC's error on membership in a non-set, so P fails on x = 1
+        // as TLC's does, and on EarlyInit's two initial states with two errors, of which TLC
+        // computes one first
+        (
+            "UnknownNext",
+            "Error: _POSSIBLE P: evaluating it on a state the search met fails (membership in a non-set 1), where TLC stops its search with that error, before the state's invariants, which warpspec does not reproduce\n",
+            "LATE",
+        ),
+        (
+            "EarlyInit",
+            "Error: _POSSIBLE P: the _POSSIBLE predicates fail to evaluate on initial states with different errors, and which of them TLC computes first is not known, so whether TLC stopped evaluating it before what the check found is not known\n",
+            "Invariant Inv is violated",
+        ),
+    ];
+    for backend in BACKENDS {
+        for (spec, stop, hidden) in cases {
+            let spec = format!("{DIR}/{spec}");
+            let out = tlc_on(backend, &repo(), &["-workers", "1", &spec]);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(1), "{backend} {spec}: {text}");
+            assert!(text.contains(stop), "{backend} {spec}: {text}");
+            assert!(!text.contains(hidden), "{backend} {spec}: {text}");
+        }
+    }
+}
+
+/// An unknown `_POSSIBLE` replay stops the check before the command line's postconditions
+/// and its -dumpTrace files, which TLC reaches only when no predicate stopped it first, and
+/// a run that stopped on an initial state leaves unknown which of Init's copies TLC
+/// computed. TLC 2026.12.01: ReplayMasked stops on P's Assert at x = 1 (exit 14), with no
+/// postcondition evaluated and no dump written; InitOrdering stops on Inv at x = 0 (exit 12)
+/// before P fails on x = 1
+#[test]
+fn an_unknown_possible_replay_comes_before_the_postconditions_and_dumps() {
+    let unknown = "so whether TLC stopped evaluating it before what the check found is not known\n";
+    for backend in BACKENDS {
+        let work = workdir(&["ReplayMasked.tla", "ReplayMasked.cfg", "AlwaysFalse.tla"]);
+        for extra in [
+            &["-postCondition", "AlwaysFalse!Fail"][..],
+            &["-dumpTrace", "json", "trace.json"],
+        ] {
+            let args = [&["-workers", "1"][..], extra, &["ReplayMasked"]].concat();
+            let out = tlc_on(backend, work.path(), &args);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(1), "{backend} {extra:?}: {text}");
+            assert!(
+                text.contains(
+                    "Error: _POSSIBLE P: it cannot be evaluated: TLCGet(\"config\").fingerprint"
+                ),
+                "{backend} {extra:?}: {text}"
+            );
+            assert!(text.contains(unknown), "{backend} {extra:?}: {text}");
+            assert!(
+                !text.contains("Postcondition Fail"),
+                "{backend} {extra:?}: {text}"
+            );
+            assert!(
+                !text.contains("CounterExample written"),
+                "{backend} {extra:?}: {text}"
+            );
+            assert!(
+                !work.path().join("trace.json").exists(),
+                "{backend} {extra:?}: {text}"
+            );
+        }
+        let out = tlc_on(
+            backend,
+            &repo(),
+            &["-workers", "1", &format!("{DIR}/InitOrdering")],
+        );
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
+        assert!(
+            text.contains(&format!("Error: _POSSIBLE P: an initial state fails an invariant, and which initial states TLC computed before it is not known, {unknown}")),
+            "{backend}: {text}"
+        );
+        assert!(!text.contains("later initial state"), "{backend}: {text}");
+    }
+}
+
+/// Without -seed a search's seed is TLC's random pick, so a spec that reads it is refused;
+/// with -seed it reads as TLC's (TLC 2026.12.01: SeedUnset exits 0 under -seed 0, 10 under
+/// -seed 5 and, its seed picked at random, 10 without)
+#[test]
+fn a_seed_tlc_picks_at_random_is_refused() {
+    for backend in BACKENDS {
+        let run = |args: &[&str]| {
+            let spec = format!("{DIR}/SeedUnset");
+            let out = tlc_on(
+                backend,
+                &repo(),
+                &[&["-workers", "1"][..], args, &[spec.as_str()]].concat(),
+            );
+            (out.status.code(), stdout(&out))
+        };
+        let (code, text) = run(&[]);
+        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"),
+            "{backend}: {text}"
+        );
+        let (code, text) = run(&["-seed", "0"]);
+        assert_eq!(code, Some(0), "{backend}: {text}");
+        let (code, text) = run(&["-seed", "5"]);
+        assert_eq!(code, Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("Error: The _POSSIBLE predicate P at line 8, col 6 to line 8, col 41 of module SeedUnset was never witnessed.\n"),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// Without -fp TLC picks its fingerprint polynomial at random, so a spec that reads it is
+/// refused, while the config record's other fields still read (TLC 2026.11.28: FpDefault
+/// exits 0 under -fp 0, 12 under -fp 1 and either without; FpMode exits 0)
+#[test]
+fn a_fingerprint_tlc_picks_at_random_is_refused() {
+    for backend in BACKENDS {
+        let run = |args: &[&str], spec: &str| {
+            let spec = format!("{DIR}/{spec}");
+            let out = tlc_on(
+                backend,
+                &repo(),
+                &[&["-workers", "1"][..], args, &[spec.as_str()]].concat(),
+            );
+            (out.status.code(), stdout(&out))
+        };
+        let (code, text) = run(&[], "FpDefault");
+        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("TLCGet(\"config\").fingerprint: TLC picks its fingerprint polynomial at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -fp N (0 to 130)"),
+            "{backend}: {text}"
+        );
+        let (code, text) = run(&["-fp", "0"], "FpDefault");
+        assert_eq!(code, Some(0), "{backend}: {text}");
+        let (code, text) = run(&["-fp", "1"], "FpDefault");
+        assert_eq!(code, Some(12), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Invariant Inv is violated by the initial state:\nx = \"-2699332217222594175\"\n"),
+            "{backend}: {text}"
+        );
+        let (code, text) = run(&[], "FpMode");
+        assert_eq!(code, Some(0), "{backend}: {text}");
+    }
+}
+
+/// -view stops printing the trace at the first state whose VIEW fails to evaluate, with that
+/// error, and the violation's exit code stands (TLC 2026.11.28 prints state 1 as `1`, then
+/// `The second argument of \div is 0.`, exit 12). The JIT does not run a VIEW, so the
+/// default backend, the rustc runner, checks it
+#[test]
+fn view_printing_stops_at_a_state_whose_view_fails() {
+    for backend in [None, Some("rustc")] {
+        let spec = format!("{DIR}/BadView");
+        let args = ["-workers", "1", "-view", spec.as_str()];
+        let out = match backend {
+            Some(b) => tlc_on(b, &repo(), &args),
+            None => tlc(&args),
+        };
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend:?}: {text}");
+        assert!(
+            text.contains("Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n1\nError: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: integer overflow or division by zero in 1 \\div 0\n"),
+            "{backend:?}: {text}"
+        );
+        assert!(!text.contains("State 2:"), "{backend:?}: {text}");
+        assert!(!text.contains("x = 0"), "{backend:?}: {text}");
+    }
+}
+
+/// A -dumpTrace whose file Java cannot open is TLC's POSTCONDITION that writes it failing,
+/// which stops the dumps and POSTCONDITIONs after it; the json dump makes the directories
+/// its path names, the tla one does not (TLC 2026.11.28)
+#[test]
+fn a_dump_that_cannot_be_written_stops_the_rest() {
+    let json_failed = "\n\nError: Evaluating postcondition _JsonTrace at line 11, col 5 to line 15, col 63 of module _JsonTrace failed.\nAttempted to apply the operator overridden by the Java method\npublic static synchronized tlc2.value.impl.BoolValue tlc2.overrides.Json.serialize(tlc2.value.impl.StringValue,tlc2.value.impl.Value) throws java.io.IOException,\nbut it produced the following error:\n";
+    let tla_false = "\n\nError: Postcondition _TLAPlusCounterExample at line 19, col 5 to line 28, col 75 of module _TLAPlusCounterExample is false.\n";
+    for backend in BACKENDS {
+        // the dumps, TLC's error for the first, and what is left unwritten
+        let cases: [(&[&str], String, &[&str]); 4] = [
+            (
+                &["json", "blocked/trace.json", "tla", "next.tla"],
+                format!("{json_failed}blocked/trace.json (Not a directory)\n"),
+                &["next.tla"],
+            ),
+            (
+                &["tla", "blocked/trace.tla", "json", "next.json"],
+                tla_false.to_string(),
+                &["next.json"],
+            ),
+            (
+                &["json", "adir"],
+                format!("{json_failed}adir (Is a directory)\n"),
+                &[],
+            ),
+            (
+                &["tla", "missing/trace.tla"],
+                tla_false.to_string(),
+                &["missing"],
+            ),
+        ];
+        for (dumps, error, unwritten) in cases {
+            let work = workdir(&["DumpStops.tla", "DumpStops.cfg", "DumpStopsOps.tla"]);
+            std::fs::write(work.path().join("blocked"), "").expect("write a file");
+            std::fs::create_dir(work.path().join("adir")).expect("make a directory");
+            let mut args = vec!["-workers", "1"];
+            for d in dumps.chunks(2) {
+                args.extend(["-dumpTrace", d[0], d[1]]);
+            }
+            args.extend(["-postCondition", "DumpStopsOps!Later", "DumpStops"]);
+            let out = tlc_on(backend, work.path(), &args);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(12), "{backend} {dumps:?}: {text}");
+            assert!(
+                text.contains(&format!("x = 1{error}")),
+                "{backend} {dumps:?}: {text}"
+            );
+            assert!(
+                !text.contains("LATER POSTCONDITION"),
+                "{backend} {dumps:?}: {text}"
+            );
+            assert!(
+                !text.contains("CounterExample written"),
+                "{backend} {dumps:?}: {text}"
+            );
+            for f in unwritten {
+                assert!(!work.path().join(f).exists(), "{backend} {dumps:?}: {f}");
+            }
+        }
+        // the json dump makes its directory
+        let work = workdir(&["DumpStops.tla", "DumpStops.cfg", "DumpStopsOps.tla"]);
+        let args = [
+            "-workers",
+            "1",
+            "-dumpTrace",
+            "json",
+            "missing/trace.json",
+            "-postCondition",
+            "DumpStopsOps!Later",
+            "DumpStops",
+        ];
+        let out = tlc_on(backend, work.path(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {text}");
+        assert!(
+            text.contains(
+                "x = 1\n\n\"CounterExample written: missing/trace.json\"\n\"LATER POSTCONDITION\"\n"
+            ),
+            "{backend}: {text}"
+        );
+        assert!(
+            work.path().join("missing/trace.json").is_file(),
+            "{backend}"
+        );
+    }
+}
+
+/// TLC holds each format's file in one CONSTANT, so a format given twice writes its last
+/// file at each place, and announces it each time (TLC 2026.11.28)
+#[test]
+fn a_format_dumped_twice_writes_its_last_file_at_each_place() {
+    for backend in BACKENDS {
+        // the arguments, the lines announcing the files, and the files written and not
+        type Case<'a> = (&'a [&'a str], &'a str, &'a [&'a str], &'a [&'a str]);
+        let cases: [Case; 2] = [
+            (
+                &[
+                    "-dumpTrace",
+                    "json",
+                    "first.json",
+                    "-postCondition",
+                    "DumpStopsOps!Later",
+                    "-dumpTrace",
+                    "json",
+                    "last.json",
+                ],
+                "\"CounterExample written: last.json\"\n\"LATER POSTCONDITION\"\n\"CounterExample written: last.json\"\n",
+                &["last.json"],
+                &["first.json"],
+            ),
+            (
+                &[
+                    "-dumpTrace",
+                    "json",
+                    "a.json",
+                    "-dumpTrace",
+                    "tla",
+                    "b.tla",
+                    "-dumpTrace",
+                    "json",
+                    "c.json",
+                ],
+                "\"CounterExample written: c.json\"\n\"CounterExample written: b.tla\"\n\"CounterExample written: c.json\"\n",
+                &["c.json", "b.tla"],
+                &["a.json"],
+            ),
+        ];
+        for (dumps, lines, written, unwritten) in cases {
+            let work = workdir(&["DumpStops.tla", "DumpStops.cfg", "DumpStopsOps.tla"]);
+            let args = [&["-workers", "1"][..], dumps, &["DumpStops"]].concat();
+            let out = tlc_on(backend, work.path(), &args);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(12), "{backend} {dumps:?}: {text}");
+            assert!(
+                text.contains(&format!("x = 1\n\n{lines}")),
+                "{backend} {dumps:?}: {text}"
+            );
+            assert_eq!(
+                text.matches("CounterExample written").count(),
+                lines.matches("CounterExample written").count(),
+                "{backend} {dumps:?}: {text}"
+            );
+            for f in written {
+                assert!(work.path().join(f).is_file(), "{backend} {dumps:?}: {f}");
+            }
+            for f in unwritten {
+                assert!(!work.path().join(f).exists(), "{backend} {dumps:?}: {f}");
+            }
+        }
+    }
+}
+
+/// After a breadth-first search whose liveness check failed, the POSTCONDITIONs read the
+/// finished search's counts (TLC 2026.11.28)
+#[test]
+fn postconditions_read_the_counts_after_a_liveness_violation() {
+    for backend in BACKENDS {
+        let args = ["-workers", "1", "cli/tests/specs/tlc/PostLiveStats"];
+        let out = tlc_on(backend, &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(13), "{backend}: {text}");
+        let after = text.split_once("Back to state").map(|(_, t)| t);
+        assert!(
+            after.is_some_and(|t| t.contains("\n\n3\n2\n")),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// `-view` prints a record built through an operator with parameters in the order the
+/// operator builds it (TLC 2026.11.28)
+#[test]
+fn view_prints_through_operators_with_parameters() {
+    let args = ["-workers", "1", "-view", "cli/tests/specs/tlc/ParamView"];
+    for backend in BACKENDS {
+        let out = tlc_on(backend, &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {text}");
+        for line in [
+            "1: <Initial predicate>\n[z |-> 0, a |-> 1]\n",
+            ">\n[z |-> 1, a |-> 1]\n",
+            ">\n[z |-> 2, a |-> 1]\n",
+        ] {
+            assert!(text.contains(line), "{backend} {line}: {text}");
+        }
+    }
+}
+
+/// `-view` prints each element of a VIEW's tuple as the IF, CASE or LET branch TLC evaluated
+/// builds it, a record's fields in the order it lists them (TLC 2026.11.28)
+#[test]
+fn view_prints_the_branch_the_view_took() {
+    for (cfg, states) in [
+        (
+            "ViewBranchesByIf.cfg",
+            [
+                "[z |-> 0, a |-> 0]",
+                "[z |-> 1, a |-> 1]",
+                "[z |-> 1, a |-> 2]",
+            ],
+        ),
+        (
+            "ViewBranchesByCase.cfg",
+            [
+                "[z |-> 0, a |-> 0]",
+                "[y |-> 1, b |-> 1]",
+                "[y |-> 2, b |-> 1]",
+            ],
+        ),
+        (
+            "ViewBranchesByLet.cfg",
+            [
+                "[q |-> 0, c |-> [z |-> 0, a |-> 0]]",
+                "[z |-> 1, a |-> 1]",
+                "[z |-> 2, a |-> 2]",
+            ],
+        ),
+    ] {
+        let args = [
+            "-workers",
+            "1",
+            "-view",
+            "-config",
+            cfg,
+            "cli/tests/specs/tlc/ViewBranches",
+        ];
+        let out = tlc_on("rustc", &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{cfg}: {text}");
+        let expected = format!(
+            "State 1: <Initial predicate>\n/\\ x = {}\n\nState 2: <Next>\n/\\ x = {}\n\nState 3: <Next>\n/\\ x = {}\n\n",
+            states[0], states[1], states[2]
+        );
+        assert!(text.contains(&expected), "{cfg}: {text}");
+    }
+}
+
+/// TLC evaluates a -postCondition operator with its parameters unbound, which fails only
+/// where it reads one (TLC 2026.11.28)
+#[test]
+fn postcondition_parameters_fail_only_when_read() {
+    for backend in BACKENDS {
+        let args = [
+            "-workers",
+            "1",
+            "-postCondition",
+            "ArgOps!P",
+            "cli/tests/specs/tlc/ArgUnused",
+        ];
+        let out = tlc_on(backend, &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {text}");
+    }
+}
+
+/// `-userFile` writes what Print and PrintT print to the file, startup's included, and
+/// nothing of it to stdout, as TLC does
+#[test]
+fn user_file_takes_the_prints() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let file = work.path().join("user.txt");
+    std::fs::write(&file, "stale\n").expect("write the stale file");
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-userFile",
+        file.to_str().expect("a UTF-8 path"),
+        "-postCondition",
+        "PostChecks!Says",
+        "cli/tests/specs/tlc/PostOp",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        !text.contains("\"checks\"") && !text.contains("\"cfg\""),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("the user file"),
+        "\"checks\"\n\"checks\"\n\"cfg\"\n"
+    );
+    let out = tlc(&["-userFile"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).contains("Error: Error: need to specify the full qualified file.\n"),
+        "{}",
+        stdout(&out)
+    );
+    // TLC creates, and so truncates, every -userFile, and prints to the last
+    let (first, last) = (work.path().join("first.txt"), work.path().join("last.txt"));
+    std::fs::write(&first, "stale\n").expect("write the stale file");
+    std::fs::write(&last, "stale\n").expect("write the stale file");
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-userFile",
+        first.to_str().expect("a UTF-8 path"),
+        "-userFile",
+        last.to_str().expect("a UTF-8 path"),
+        "-postCondition",
+        "PostChecks!Says",
+        "cli/tests/specs/tlc/PostOp",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(std::fs::read_to_string(&first).expect("the first file"), "");
+    assert_eq!(
+        std::fs::read_to_string(&last).expect("the last file"),
+        "\"checks\"\n\"checks\"\n\"cfg\"\n"
+    );
+    // TLC truncates the file as it reads the option, so before an option after it fails
+    for (args, left) in [
+        (&["-userFile", "FILE", "-bogus"][..], ""),
+        (&["-bogus", "-userFile", "FILE"][..], "stale\n"),
+    ] {
+        std::fs::write(&first, "stale\n").expect("write the stale file");
+        let path = first.to_str().expect("a UTF-8 path");
+        let args: Vec<&str> = args
+            .iter()
+            .map(|a| if *a == "FILE" { path } else { a })
+            .chain(["cli/tests/specs/tlc/PostOp"])
+            .collect();
+        let out = tlc(&args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stdout(&out));
+        assert_eq!(
+            std::fs::read_to_string(&first).expect("the user file"),
+            left,
+            "{args:?}"
+        );
+    }
+    let missing = work.path().join("no/such/dir/user.txt");
+    let out = tlc(&[
+        "-userFile",
+        missing.to_str().expect("a UTF-8 path"),
+        "cli/tests/specs/tlc/PostOp",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).contains("Error: Failed to create user output log file.\n"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+/// The counterexample's states, from `The behavior up to this point is:` to the totals,
+/// without the action's location TLC gives and warpspec does not
+fn behavior(text: &str) -> String {
+    let tail = text
+        .split_once("The behavior up to this point is:\n")
+        .map_or(text, |(_, t)| t);
+    let states = tail.split(" states generated").next().unwrap_or(tail);
+    // up to the line of the totals, keeping the newline that ends the states
+    let states = states.rfind('\n').map_or("", |i| &states[..=i]);
+    states
+        .lines()
+        .map(|l| match (l.find(" line "), l.rfind('>')) {
+            (Some(at), Some(end)) if at < end => format!("{}{}\n", &l[..at], &l[end..]),
+            _ => format!("{l}\n"),
+        })
+        .collect()
+}
+
+/// `-view` prints a record the VIEW builds with its fields in the VIEW's order, as `java
+/// tlc2.TLC -workers 1` prints them, and stops rather than guess which constant TLC names
+#[test]
+fn view_prints_constants_and_records_as_tlc_does() {
+    let args = |cfg: &str| {
+        tlc(&[
+            "-workers",
+            "1",
+            "-view",
+            "-config",
+            cfg,
+            "cli/tests/specs/tlc/ViewConsts",
+        ])
+    };
+    let run = |cfg: &str| {
+        let out = args(cfg);
+        assert_eq!(out.status.code(), Some(12), "{cfg}: {}", stdout(&out));
+        behavior(&stdout(&out))
+    };
+    // Tuple is <<B, A, y, x>>: TLC names one of B and A on its first line, picked by SANY's
+    // internal node ids, so the counterexample is not printed
+    let out = args("ViewConstsTuple.cfg");
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("VIEW Tuple reads the constants B, A") && !text.contains("State 1:"),
+        "{text}"
+    );
+    assert_eq!(
+        run("ViewConstsRec.cfg"),
+        "State 1: <Initial predicate>\n[yCopy |-> 17, xCopy |-> 0, const |-> 6, nested |-> [z |-> 1, a |-> 7]]\n\
+         State 2: <Next>\n[yCopy |-> 17, xCopy |-> 1, const |-> 6, nested |-> [z |-> 1, a |-> 7]]\n\
+         State 3: <Next>\n[yCopy |-> 17, xCopy |-> 2, const |-> 6, nested |-> [z |-> 1, a |-> 7]]\n"
+    );
+    // a LET's tuple prints as itself, and each record as the branch TLC took builds it
+    assert_eq!(
+        run("ViewConstsLet.cfg"),
+        "State 1: <Initial predicate>\n<<7, 6, 17, 0>>\n\
+         State 2: <Next>\n<<7, 6, 17, 1>>\n\
+         State 3: <Next>\n<<7, 6, 17, 2>>\n"
+    );
+    assert_eq!(
+        run("ViewConstsBranch.cfg"),
+        "State 1: <Initial predicate>\n[z |-> 0, a |-> 7]\n\
+         State 2: <Next>\n[q |-> 1, b |-> 17]\n\
+         State 3: <Next>\n[q |-> 2, b |-> 17]\n"
+    );
+    assert_eq!(
+        run("ViewConstsArms.cfg"),
+        "State 1: <Initial predicate>\n[y |-> 0, b |-> 7]\n\
+         State 2: <Next>\n[z |-> 1, a |-> 6]\n\
+         State 3: <Next>\n[y |-> 2, b |-> 7]\n"
+    );
+}
+
+/// `-view` prints each state of a counterexample as the cfg's VIEW of it: a tuple of as many
+/// values as the VIEW names variables as those variables, in the order the spec declares
+/// them, and any other value bare, with no blank line after it; an ALIAS prints them instead,
+/// and `-difftrace` diffs the states it does not print whole over their variables. As `java
+/// tlc2.TLC -workers 1` prints them
+#[test]
+fn view_prints_the_states_as_tlc_does() {
+    let run = |args: &[&str]| {
+        let args = [
+            &["-workers", "1", "-view"][..],
+            args,
+            &["cli/tests/specs/tlc/ViewTrace"],
+        ]
+        .concat();
+        let out = tlc(&args);
+        assert_eq!(out.status.code(), Some(12), "{args:?}: {}", stdout(&out));
+        stdout(&out)
+    };
+    assert_eq!(
+        behavior(&run(&["-config", "ViewTraceRec.cfg"])),
+        "State 1: <Initial predicate>\n[a |-> 0, b |-> 1]\n\
+         State 2: <Next>\n[a |-> 1, b |-> 1]\n\
+         State 3: <Next>\n[a |-> 2, b |-> 1]\n"
+    );
+    // Swapped is <<y, x>>, whose values TLC names x and y in their declared order
+    assert_eq!(
+        behavior(&run(&["-config", "ViewTraceSwapped.cfg"])),
+        "State 1: <Initial predicate>\n/\\ x = 1\n/\\ y = 0\n\n\
+         State 2: <Next>\n/\\ x = 1\n/\\ y = 1\n\n\
+         State 3: <Next>\n/\\ x = 1\n/\\ y = 2\n\n"
+    );
+    assert_eq!(
+        behavior(&run(&["-config", "ViewTraceAlias.cfg"])),
+        "State 1: <Initial predicate>\n/\\ x = 0\n/\\ sum = 1\n\n\
+         State 2: <Next>\n/\\ x = 1\n/\\ sum = 2\n\n\
+         State 3: <Next>\n/\\ x = 2\n/\\ sum = 3\n\n"
+    );
+    assert_eq!(
+        behavior(&run(&["-difftrace", "-config", "ViewTraceRec.cfg"])),
+        "State 1: <Initial predicate>\n[a |-> 0, b |-> 1]\n\
+         State 2: <Next>\n/\\ x = 1\n\n\
+         State 3: <Next>\n[a |-> 2, b |-> 1]\n"
+    );
+    let frames = framed(&run(&["-tool", "-config", "ViewTraceRec.cfg"]));
+    assert_eq!(
+        steps(&frames),
+        [
+            "1: <Initial predicate>\n[a |-> 0, b |-> 1]",
+            "2: <Next>\n[a |-> 1, b |-> 1]",
+            "3: <Next>\n[a |-> 2, b |-> 1]",
+        ]
+    );
+    // a violating initial state prints inside TLC's message, as bare as in a trace
+    let init = |args: &[&str]| {
+        let args = [
+            &["-workers", "1", "-view"][..],
+            args,
+            &[
+                "-config",
+                "ViewTraceInit.cfg",
+                "cli/tests/specs/tlc/ViewTrace",
+            ],
+        ]
+        .concat();
+        let out = tlc(&args);
+        assert_eq!(out.status.code(), Some(12), "{args:?}: {}", stdout(&out));
+        stdout(&out)
+    };
+    assert!(
+        init(&[]).contains(
+            "Error: Invariant Low is violated by the initial state:\n[a |-> 0, b |-> 1]\nFinished in "
+        ),
+        "{}",
+        init(&[])
+    );
+    assert!(
+        framed(&init(&["-tool"])).contains(&(
+            2107,
+            1,
+            "Invariant Low is violated by the initial state:\n[a |-> 0, b |-> 1]".to_string()
+        )),
+        "{}",
+        init(&["-tool"])
+    );
+    // without -view the trace prints the variables
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-config",
+        "ViewTraceRec.cfg",
+        "cli/tests/specs/tlc/ViewTrace",
+    ]);
+    assert!(
+        behavior(&stdout(&out))
+            .starts_with("State 1: <Initial predicate>\n/\\ x = 0\n/\\ y = 1\n\n"),
+        "{}",
+        stdout(&out)
+    );
+
+    // a function constructor over `1..n` is not a TLC TupleValue, so `-view` prints it on
+    // one line (`<<0, 1>>`) rather than per-variable lines (`/\ x = 0`); mixed IF branches
+    // keep the distinction per state (TLC 2026.11.28, exit 12)
+    let work = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        work.path().join("ViewBadHead.tla"),
+        "---- MODULE ViewBadHead ----\n\
+         EXTENDS Naturals\n\
+         VARIABLES x, y\n\
+         Init == /\\ x = 0 /\\ y = 1\n\
+         Next == /\\ x' = x + 1 /\\ UNCHANGED y\n\
+         Inv == x < 2\n\
+         V == [k \\in {1, 2} |-> IF k = 1 THEN x ELSE y]\n\
+         Mixed == IF x = 0 THEN <<x, y>> ELSE [k \\in {1, 2} |-> IF k = 1 THEN x ELSE y]\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        work.path().join("ViewBadHead.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW V\n",
+    )
+    .unwrap();
+    std::fs::write(
+        work.path().join("Mixed.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW Mixed\n",
+    )
+    .unwrap();
+    let out = tlc_in(
+        work.path(),
+        &["-workers", "1", "-coverage", "1", "-view", "ViewBadHead"],
+    );
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(12), "{text}");
+    assert!(
+        behavior(&text).starts_with(
+            "State 1: <Initial predicate>\n<<0, 1>>\n\
+             State 2: <Next>\n<<1, 1>>\n\
+             State 3: <Next>\n<<2, 1>>\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("/\\ x = 0"), "{text}");
+    assert!(
+        text.contains("3 states generated, 3 distinct states found, 0 states left on queue.\n"),
+        "{text}"
+    );
+    let out = tlc_in(
+        work.path(),
+        &[
+            "-workers",
+            "1",
+            "-view",
+            "-config",
+            "Mixed.cfg",
+            "ViewBadHead",
+        ],
+    );
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(12), "{text}");
+    assert_eq!(
+        behavior(&text),
+        "State 1: <Initial predicate>\n/\\ x = 0\n/\\ y = 1\n\n\
+         State 2: <Next>\n<<1, 1>>\n\
+         State 3: <Next>\n<<2, 1>>\n",
+        "{text}"
+    );
 }
 
 /// Specs TLC stops on, or checks, in a way warpspec cannot reproduce, which it refuses as
@@ -4307,6 +6303,984 @@ fn incomplete_initial_state_formats_as_tlc_2102_without_totals() {
             assert!(
                 !c.contains(&absent),
                 "{backend}: unexpected {absent} in {f:#?}"
+            );
+        }
+    }
+}
+
+/// `tla-gpu-gen --eval-alias` names the ALIAS it printed each state through in its top-level
+/// `alias` field, as the release before `-view` gave it
+#[test]
+fn eval_alias_names_the_alias() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let (input, out) = (work.path().join("in.json"), work.path().join("out.json"));
+    std::fs::write(&input, r#"{"states":[{"x":"0","y":"1"}],"steps":[[0,0]]}"#)
+        .expect("write the request");
+    let specs = repo().join("cli/tests/specs/tlc");
+    let run = Command::new(generator())
+        .arg(specs.join("ViewTrace.tla"))
+        .arg(specs.join("ViewTraceAlias.cfg"))
+        .arg(&out)
+        .arg("--eval-alias")
+        .arg(&input)
+        .current_dir(&specs)
+        .output()
+        .expect("run tla-gpu-gen --eval-alias");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let got: Value = serde_json::from_str(&std::fs::read_to_string(&out).expect("the output"))
+        .expect("JSON output");
+    assert_eq!(got["alias"], "Al", "{got}");
+    assert_eq!(got["steps"].as_array().map(Vec::len), Some(1), "{got}");
+}
+
+/// `warpspec tlc -workers 1 ARGS SPEC` on `backend`, from the repository: its exit code and
+/// stdout
+fn one_worker(backend: &str, spec: &str, args: &[&str]) -> (Option<i32>, String) {
+    let spec = format!("{DIR}/{spec}");
+    let out = tlc_on(
+        backend,
+        &repo(),
+        &[&["-workers", "1"][..], args, &[spec.as_str()]].concat(),
+    );
+    (out.status.code(), stdout(&out))
+}
+
+/// Under -seed N TLC draws from its own Java sequence for N, which warpspec's draws do not
+/// reproduce, so a draw is refused there; without -seed TLC's draw is random, and warpspec's
+/// is one it could make (TLC 2026.11.28: SeedVerdict draws 731 under -seed 1 and exits 12)
+#[test]
+fn a_draw_under_a_given_seed_is_refused() {
+    for backend in BACKENDS {
+        let (code, text) = one_worker(backend, "SeedVerdict", &["-seed", "1", "-fp", "0"]);
+        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("RandomElement under -seed 1: TLC draws from its own random sequence for that seed, which warpspec's draws do not reproduce"),
+            "{backend}: {text}"
+        );
+        assert!(!text.contains("Invariant Inv"), "{backend}: {text}");
+        let (code, text) = one_worker(backend, "SeedVerdict", &[]);
+        assert_eq!(code, Some(12), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Invariant Inv is violated by the initial state:\nx = "),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// TLC reports where it is installed as `TLCGet("config").install`, which warpspec does not
+/// know, so reading it is refused rather than read as "" (TLC 2026.11.28: InstallPossible
+/// exits 10, its `_POSSIBLE` never witnessed)
+#[test]
+fn the_install_path_is_not_known() {
+    for backend in BACKENDS {
+        let (code, text) = one_worker(backend, "InstallPossible", &["-fp", "0", "-seed", "1"]);
+        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("TLCGet(\"config\").install: TLC reports the directory its own installation runs from, which warpspec does not know"),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// A simulation's mode is "simulate" wherever TLC reads it: in an ASSUME at startup, which a
+/// POSTCONDITION reads back from its register, and in Init as the model is generated
+/// (TLC 2026.11.28: PostMode exits 10, ModeSim 12 with x = "simulate")
+#[test]
+fn a_simulation_reads_its_mode_from_startup() {
+    let sim = [
+        "-simulate",
+        "num=1",
+        "-seed",
+        "1",
+        "-fp",
+        "0",
+        "-depth",
+        "2",
+    ];
+    for backend in BACKENDS {
+        let (code, text) = one_worker(backend, "PostMode", &sim);
+        assert_eq!(code, Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Postcondition After at line 7, col 10 to line 7, col 50 of module PostMode is false.\n"),
+            "{backend}: {text}"
+        );
+        let (code, text) = one_worker(backend, "ModeSim", &sim);
+        assert_eq!(code, Some(12), "{backend}: {text}");
+        assert!(
+            text.contains(
+                "Error: Invariant Inv is violated by the initial state:\nx = \"simulate\"\n"
+            ),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// TLC evaluates the `_POSSIBLE` predicates on each initial state as it computes it, before
+/// that state's invariants and VIEW, so a predicate that fails there is TLC's error, with no
+/// counterexample; an Init that fails after its first states leaves which ones TLC computed
+/// unknown (TLC 2026.11.28: BeforeInitInv, BeforeInitView and InitErrOrder all report the
+/// predicate's failed Assert and exit 75)
+#[test]
+fn an_initial_state_s_possible_failure_comes_before_its_checks() {
+    for backend in BACKENDS {
+        let (code, text) = one_worker(backend, "BeforeInitInv", &[]);
+        assert_eq!(code, Some(75), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Evaluating _POSSIBLE Seen on an initial state failed: the first argument of Assert evaluated to FALSE."),
+            "{backend}: {text}"
+        );
+        assert!(
+            text.contains("1 states generated, 0 distinct states found, 0 states left on queue.")
+                && text.contains("The depth of the complete state graph search is 1.")
+                && !text.contains("Finished computing initial states"),
+            "{backend}: {text}"
+        );
+        assert!(
+            !text.contains("The behavior up to this point"),
+            "{backend}: {text}"
+        );
+        assert!(!text.contains("Invariant Inv"), "{backend}: {text}");
+
+        // `-tool` emits Progress(1) plus the same 1 generated / 0 distinct / 0 queued totals
+        let (code, tool_text) = one_worker(backend, "BeforeInitInv", &["-tool"]);
+        assert_eq!(code, Some(75), "{backend} tool: {tool_text}");
+        assert!(
+            tool_text.contains("@!@!@STARTMSG 2200:0 @!@!@\nProgress(1) at ")
+                && tool_text.contains("1 states generated (")
+                && tool_text.contains("0 distinct states found (")
+                && tool_text.contains("0 states left on queue.")
+                && tool_text.contains("@!@!@STARTMSG 2199:0 @!@!@\n1 states generated, 0 distinct states found, 0 states left on queue.\n@!@!@ENDMSG 2199 @!@!@")
+                && tool_text.contains("@!@!@STARTMSG 2194:0 @!@!@\nThe depth of the complete state graph search is 1.\n@!@!@ENDMSG 2194 @!@!@"),
+            "{backend} tool: {tool_text}"
+        );
+
+        let (code, text) = one_worker(backend, "InitErrOrder", &[]);
+        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("_POSSIBLE Seen: which of Init's states TLC computed is not known"),
+            "{backend}: {text}"
+        );
+
+        // when only one of multiple initial states fails _POSSIBLE, TLC's init order and
+        // generated/distinct counts at the stop are unknown, so warpspec refuses
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join("PartialInitPossible.tla"),
+            "\
+---- MODULE PartialInitPossible ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \\in 0..1
+Next == UNCHANGED x
+Seen == IF x = 1 THEN Assert(FALSE, \"second-init\") ELSE TRUE
+====
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("PartialInitPossible.cfg"),
+            "INIT Init\nNEXT Next\n_POSSIBLE Seen\n",
+        )
+        .unwrap();
+        let out = tlc_on(
+            backend,
+            dir.path(),
+            &["-workers", "1", "PartialInitPossible"],
+        );
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend} partial: {text}");
+        assert!(
+            text.contains("which initial states TLC computed before it is not known"),
+            "{backend} partial: {text}"
+        );
+    }
+    for backend in BACKENDS {
+        let (code, text) = one_worker(backend, "BeforeInitView", &[]);
+        assert_eq!(code, Some(75), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Evaluating _POSSIBLE Seen on an initial state failed: the first argument of Assert evaluated to FALSE."),
+            "{backend}: {text}"
+        );
+        assert!(!text.contains("VIEW"), "{backend}: {text}");
+    }
+}
+
+/// Under -view TLC prints a state whose ALIAS is no record through the VIEW, and one whose
+/// ALIAS fails as its variables and `_ALIASEvalError`, state by state (TLC 2026.11.28:
+/// AliasFallback prints its second state as 11, AliasFailView as x = 1 and the error)
+#[test]
+fn view_prints_the_states_an_alias_gives_no_record_for() {
+    for backend in BACKENDS {
+        let (code, text) = one_worker(backend, "AliasFallback", &["-view"]);
+        assert_eq!(code, Some(12), "{backend}: {text}");
+        assert!(
+            text.contains("State 1: <Initial predicate>\nalias = 0\n\nState 2: <Next>\n11\n"),
+            "{backend}: {text}"
+        );
+        let (code, text) = one_worker(backend, "AliasFailView", &["-view"]);
+        assert_eq!(code, Some(12), "{backend}: {text}");
+        assert!(
+            text.contains("State 1: <Initial predicate>\nalias = 0\n\nState 2: <Next>\n/\\ x = 1\n/\\ _ALIASEvalError = "),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// The search that writes `_POSSIBLE`'s witness log meets the states in one-worker TLC's
+/// order, so it closes with TLC's totals where TLC stopped (TLC 2026.11.28: MultiStop
+/// generates 3 states, finds 3 distinct and leaves 1 queued, at depth 2)
+#[test]
+fn a_witness_search_closes_with_tlcs_totals_at_the_stop() {
+    for backend in BACKENDS {
+        let (code, text) = one_worker(backend, "MultiStop", &[]);
+        assert_eq!(code, Some(12), "{backend}: {text}");
+        assert!(
+            text.contains("State 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 2\n"),
+            "{backend}: {text}"
+        );
+        assert!(
+            text.contains("[Seen |-> 1, Late |-> 0]"),
+            "{backend}: {text}"
+        );
+        assert!(
+            text.contains("3 states generated, 3 distinct states found, 1 states left on queue.\nThe depth of the complete state graph search is 2.\n"),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// The search that writes `_POSSIBLE`'s witness log reports the failure one-worker TLC
+/// stops at, with its trace, totals and witnesses, though a deadlock or an invariant earlier
+/// in the cfg fails later in the same level (TLC 2026.11.28: InvBeforeDeadlock reports Inv,
+/// InvOrder reports B, DeadlockStop the deadlock at x = 2 before x = 13 fails Inv)
+#[test]
+fn a_witness_search_reports_the_failure_tlc_stops_at() {
+    let cases = [
+        (
+            "InvBeforeDeadlock",
+            12,
+            "Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 2\n",
+            "[Seen |-> 1, Never |-> 0]",
+            "3 states generated, 3 distinct states found, 1 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ),
+        (
+            "InvOrder",
+            12,
+            "Error: Invariant B is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n",
+            "[Seen |-> 1, Late |-> 0]",
+            "2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ),
+        (
+            "DeadlockStop",
+            11,
+            "Error: Deadlock reached.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 2\n",
+            "[Seen |-> 1, Late |-> 0]",
+            "5 states generated, 5 distinct states found, 2 states left on queue.\nThe depth of the complete state graph search is 3.\n",
+        ),
+    ];
+    for backend in BACKENDS {
+        for (spec, exit, trace, witnesses, totals) in cases {
+            let (code, text) = one_worker(backend, spec, &[]);
+            assert_eq!(code, Some(exit), "{backend} {spec}: {text}");
+            assert!(text.contains(trace), "{backend} {spec}: {text}");
+            assert!(text.contains(witnesses), "{backend} {spec}: {text}");
+            assert!(text.contains(totals), "{backend} {spec}: {text}");
+        }
+    }
+}
+
+/// `TLCGet("config").traces` is TLC's `-simulate num` times its workers as a Java int, read
+/// in Init and in a POSTCONDITION alike, with Long.MAX_VALUE for a run with no num (TLC
+/// 2026.11.28: SimWorkers starts at x = 2, -2, 2 and -2147483648 below; SimTraces prints
+/// 15)
+#[test]
+fn a_simulation_reports_tlcs_trace_count() {
+    let sim = |workers: &'static str, num: Option<&'static str>| {
+        let mut args = vec!["-workers", workers, "-simulate"];
+        args.extend(num);
+        args.extend(["-depth", "1", "-seed", "1"]);
+        args
+    };
+    let cases = [
+        (sim("2", Some("num=1")), "x = 2\n"),
+        (sim("2", None), "x = -2\n"),
+        (sim("2", Some("num=4611686018427387905")), "x = 2\n"),
+        (sim("1", Some("num=2147483648")), "x = -2147483648\n"),
+    ];
+    for backend in BACKENDS {
+        for (args, state) in &cases {
+            let spec = format!("{DIR}/SimWorkers");
+            let out = tlc_on(backend, &repo(), &[&args[..], &[spec.as_str()]].concat());
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(12), "{backend} {args:?}: {text}");
+            assert!(
+                text.contains(&format!(
+                    "Error: Invariant Inv is violated by the initial state:\n{state}"
+                )),
+                "{backend} {args:?}: {text}"
+            );
+        }
+        let spec = format!("{DIR}/SimTraces");
+        let args = [&sim("3", Some("num=5"))[..], &[spec.as_str()]].concat();
+        let out = tlc_on(backend, &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {text}");
+        assert!(text.contains("<<\"traces\", 15>>\n"), "{backend}: {text}");
+    }
+}
+
+/// TLC reads `-workers` as a Java int of at least 1, `-simulate num` as a Java long and
+/// `-depth` as a Java int, and stops with exit 1 on anything else before it checks a state;
+/// a count it takes but cannot build the workers' register copies for is refused (TLC
+/// 2026.11.28 runs out of memory under -workers 2147483647)
+#[test]
+fn worker_and_simulation_counts_are_read_as_tlc_reads_them() {
+    let spec = format!("{DIR}/NamedWorkerRange");
+    let cases: [(&[&str], &str); 5] = [
+        (
+            &["-workers", "2147483648"],
+            "Error: worker number or 'auto' required. But encountered 2147483648",
+        ),
+        (&["-workers", "0"], "Error: at least one worker required."),
+        (
+            &["-workers", "zero"],
+            "Error: worker number or 'auto' required. But encountered zero",
+        ),
+        (
+            &["-simulate", "num=9223372036854775808", "-depth", "1"],
+            "bad value \"9223372036854775808\" for -simulate num",
+        ),
+        (
+            &["-simulate", "-depth", "3000000000"],
+            "Error: An integer for trace length required. But encountered 3000000000",
+        ),
+    ];
+    for backend in BACKENDS {
+        for (args, why) in cases {
+            let out = tlc_on(backend, &repo(), &[args, &[spec.as_str()]].concat());
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(1), "{backend} {args:?}: {text}");
+            assert!(text.contains(why), "{backend} {args:?}: {text}");
+            assert!(
+                !text.contains("states generated"),
+                "{backend} {args:?}: {text}"
+            );
+        }
+        let out = tlc_on(backend, &repo(), &["-workers", "2147483647", &spec]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("it holds a copy of each of the 1 named registers for each of TLC's 2147483647 workers, more than the 1048576 copies warpspec builds"),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// One run TLC and warpspec answer alike: the fixtures copied into a fresh directory, a file
+/// written there first, TLC's options, its exit code, text it prints and does not print once
+/// each state's action location is dropped, and a file the run leaves behind
+struct Agree {
+    files: &'static [&'static str],
+    seed: Option<(&'static str, &'static str)>,
+    args: &'static [&'static str],
+    exit: i32,
+    says: &'static [&'static str],
+    lacks: &'static [&'static str],
+    leaves: Option<(&'static str, &'static str)>,
+    backends: &'static [&'static str],
+}
+
+/// What TLC and both CPU backends agree on where warpspec once answered differently: Init's
+/// Boolean disjunctions, the stop a witness search meets first and its totals, an error
+/// among pruned successors or in a CONSTRAINT or ACTION_CONSTRAINT, the startup
+/// values a VIEW and an ALIAS read, the simulator's behaviors per worker, a `-postCondition`
+/// module's scope and a `-userFile`'s offset (TLC 2026.11.28)
+const AGREE: &[Agree] = &[
+    // Init's disjunction after x is assigned is one Boolean, not two initial states
+    Agree {
+        files: &["IniFalsePass.tla", "IniFalsePass.cfg"],
+        seed: None,
+        args: &["IniFalsePass"],
+        exit: 10,
+        says: &[
+            "[P |-> 2]\nError: Postcondition Show at line 7, col 9 to line 7, col 43 of module IniFalsePass is false.\n",
+            "4 states generated, 2 distinct states found, 0 states left on queue.\n",
+        ],
+        lacks: &[],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    Agree {
+        files: &["IniNested.tla", "IniNested.cfg"],
+        seed: None,
+        args: &["IniNested"],
+        exit: 0,
+        says: &[
+            "[P |-> 2]\n",
+            "4 states generated, 2 distinct states found, 0 states left on queue.\n",
+        ],
+        lacks: &[],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // x = 1 breaks I before Next's Assert fails on x = 2, which TLC meets again rebuilding
+    // the step to x = 1: it prints x = 0, then the error, and no _POSSIBLE counts
+    Agree {
+        files: &["NextAfterInvariant.tla", "NextAfterInvariant.cfg"],
+        seed: None,
+        args: &["NextAfterInvariant"],
+        exit: 12,
+        says: &[
+            "Error: Invariant I is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nError: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: ",
+            "2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ],
+        lacks: &["State 2", "[Seen |->"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // x = 1 breaks the action property before x = 2 breaks the invariant
+    Agree {
+        files: &["ActionFirst.tla", "ActionFirst.cfg"],
+        seed: None,
+        args: &["ActionFirst"],
+        exit: 13,
+        says: &[
+            "Error: Action property A is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n[Seen |-> 1, Late |-> 0]\nError: The _POSSIBLE predicate Late at line 9, col 9 to line 9, col 13 of module ActionFirst was never witnessed.\n",
+            "2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ],
+        lacks: &["Invariant I"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the CONSTRAINT's pruned x = 1 counts as generated before x = 2 breaks I
+    Agree {
+        files: &["PrunedBeforeStop.tla", "PrunedBeforeStop.cfg"],
+        seed: None,
+        args: &["PrunedBeforeStop"],
+        exit: 12,
+        says: &[
+            "Error: Invariant I is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 2\n\n3 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ],
+        lacks: &[],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // Div's error comes after Big's x = 2 in an action TLC does not rebuild the trace from
+    Agree {
+        files: &["LaterAction.tla", "LaterAction.cfg"],
+        seed: None,
+        args: &["LaterAction"],
+        exit: 12,
+        says: &[
+            "Error: Invariant Small is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Big>\nx = 2\n\n[Seen |-> 1, Never |-> 0]\n",
+            "2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ],
+        lacks: &[],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // Snapshot is read at startup, before the ASSUME rewrites value.json
+    Agree {
+        files: &["AliasSnapshot.tla", "AliasSnapshot.cfg"],
+        seed: Some(("value.json", "[5]\n")),
+        args: &["AliasSnapshot"],
+        exit: 12,
+        says: &[
+            "State 1: <Initial predicate>\nz = 5\n\nState 2: <Next>\nz = 6\n\nState 3: <Next>\nz = 7\n\n",
+        ],
+        lacks: &[],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the JIT refuses a VIEW (see the refusals below)
+    Agree {
+        files: &["ViewSnapshot.tla", "ViewSnapshot.cfg"],
+        seed: Some(("value.json", "[5]\n")),
+        args: &["-view", "ViewSnapshot"],
+        exit: 12,
+        says: &["State 1: <Initial predicate>\n5\nState 2: <Next>\n6\nState 3: <Next>\n7\n"],
+        lacks: &[],
+        leaves: None,
+        backends: &["rustc"],
+    },
+    // each of the 3 workers walks num = 2 behaviors
+    Agree {
+        files: &["SimWorkerActual.tla", "SimWorkerActual.cfg"],
+        seed: None,
+        args: &[
+            "-workers",
+            "3",
+            "-simulate",
+            "num=2",
+            "-depth",
+            "2",
+            "-seed",
+            "3",
+            "SimWorkerActual",
+        ],
+        exit: 0,
+        says: &["6\n6\n", "The number of states generated: 13\n"],
+        lacks: &[],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the option module's P, not the root's false P or the constant it overrides
+    Agree {
+        files: &[
+            "PostOnCliDuplicate.tla",
+            "PostOnCliDuplicate.cfg",
+            "PostDupOps.tla",
+        ],
+        seed: None,
+        args: &["-postCondition", "PostDupOps!P", "PostOnCliDuplicate"],
+        exit: 0,
+        says: &["2 states generated, 1 distinct states found, 0 states left on queue.\n"],
+        lacks: &["Postcondition"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    Agree {
+        files: &["PostScope.tla", "PostScope.cfg", "PostScopeOps.tla"],
+        seed: None,
+        args: &["-postCondition", "PostScopeOps!P", "PostScope"],
+        exit: 0,
+        says: &["2 states generated, 1 distinct states found, 0 states left on queue.\n"],
+        lacks: &["Postcondition"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the option module's ASSUMEs are not checked; its constant P is computed at startup
+    // and evaluated again after the run
+    Agree {
+        files: &["PostApart.tla", "PostApart.cfg", "PostApartAssume.tla"],
+        seed: None,
+        args: &["-postCondition", "PostApartAssume!P", "PostApart"],
+        exit: 0,
+        says: &[
+            "\"checked\"\nComputing initial states...\n",
+            "Finished computing initial states: 1 distinct state generated",
+            "\"checked\"\nModel checking completed. No error has been found.\n",
+        ],
+        lacks: &["\"assumed\""],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the option module does not see the root's names, nor the root the option module's,
+    // and it cannot extend the root
+    Agree {
+        files: &["PostApart.tla", "PostApart.cfg", "PostApartVar.tla"],
+        seed: None,
+        args: &["-postCondition", "PostApartVar!P", "PostApart"],
+        exit: 150,
+        says: &["Unknown operator: `x'."],
+        lacks: &["states generated"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    Agree {
+        files: &["PostLeak.tla", "PostLeak.cfg", "PostLeakOps.tla"],
+        seed: None,
+        args: &["-postCondition", "PostLeakOps!P", "PostLeak"],
+        exit: 150,
+        says: &["Unknown operator: `Helper'."],
+        lacks: &["states generated"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    Agree {
+        files: &["PostApart.tla", "PostApart.cfg", "PostApartCycle.tla"],
+        seed: None,
+        args: &["-postCondition", "PostApartCycle!P", "PostApart"],
+        exit: 150,
+        says: &["ircular dependency among .tla files; dependency cycle is:"],
+        lacks: &["states generated"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the print goes after the bytes JsonSerialize wrote through the same open file
+    Agree {
+        files: &["LogOverwrite.tla", "LogOverwrite.cfg"],
+        seed: None,
+        args: &["-userFile", "user.json", "LogOverwrite"],
+        exit: 0,
+        says: &["2 states generated, 1 distinct states found, 0 states left on queue.\n"],
+        lacks: &[],
+        leaves: Some(("user.json", "2\n]")),
+        backends: &BACKENDS,
+    },
+    // Next keeps x = 1 and builds x = 2 for the CONSTRAINT to prune before its Assert fails,
+    // then x = 3 after it: TLC counts x = 2 and not x = 3, and the error's trace ends at x = 0
+    Agree {
+        files: &["FaultBetween.tla", "FaultBetween.cfg"],
+        seed: None,
+        args: &["FaultBetween"],
+        exit: 14,
+        says: &[
+            "Error: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\n",
+            "3 states generated, 2 distinct states found, 1 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ],
+        lacks: &["State 2", "[Witness |->"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the CONSTRAINT's Assert fails on the x = 1 Next built, which TLC counts as generated and
+    // ends its trace at, before the _POSSIBLE predicate's own Assert reads the step
+    Agree {
+        files: &["ConstraintFault.tla", "ConstraintFault.cfg"],
+        seed: None,
+        args: &["ConstraintFault"],
+        exit: 14,
+        says: &[
+            "Error: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n",
+            "2 states generated, 1 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 1.\n",
+        ],
+        lacks: &["action possible", "State 3"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the same for the ACTION_CONSTRAINT's Assert on the step to x = 1
+    Agree {
+        files: &["ConstraintFault.tla", "ActionConstraintFault.cfg"],
+        seed: None,
+        args: &["-config", "ActionConstraintFault.cfg", "ConstraintFault"],
+        exit: 14,
+        says: &[
+            "Error: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n",
+            "2 states generated, 1 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 1.\n",
+        ],
+        lacks: &["action possible", "State 3"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // x = 1 fails Inv before x = 2's state CONSTRAINT raises Assert: TLC skips CONSTRAINT
+    // while rebuilding the trace, prints x = 0 -> x = 1, runs POSTCONDITION, and exits 12
+    Agree {
+        files: &["RebuildPrune.tla", "RebuildPrune.cfg"],
+        seed: None,
+        args: &["RebuildPrune"],
+        exit: 12,
+        says: &[
+            "Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n<<\"REBUILD-POST\", 0>>\n",
+            "2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ],
+        lacks: &["unexpected exception", "rebuilding the trace"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the same when the later error is in ACTION_CONSTRAINT
+    Agree {
+        files: &["RebuildPrune.tla", "RebuildPruneAction.cfg"],
+        seed: None,
+        args: &["-config", "RebuildPruneAction.cfg", "RebuildPrune"],
+        exit: 12,
+        says: &[
+            "Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n<<\"REBUILD-POST\", 0>>\n",
+            "2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ],
+        lacks: &["unexpected exception", "rebuilding the trace"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // state CONSTRAINT overflows on x = 1 (2147483647+1); Next from x = 1 would overflow
+    // 2147483647*2, which TLC never reaches
+    Agree {
+        files: &["ConstraintIntOverflow.tla", "ConstraintIntOverflow.cfg"],
+        seed: None,
+        args: &["ConstraintIntOverflow"],
+        exit: 255,
+        says: &[
+            "Error: Overflow when computing 2147483647+1\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n",
+            "2 states generated, 1 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 1.\n",
+        ],
+        lacks: &["2147483647*2"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the same for ACTION_CONSTRAINT overflowing on x = 0 -> x' = 1
+    Agree {
+        files: &[
+            "ConstraintIntOverflow.tla",
+            "ActionConstraintIntOverflow.cfg",
+        ],
+        seed: None,
+        args: &[
+            "-config",
+            "ActionConstraintIntOverflow.cfg",
+            "ConstraintIntOverflow",
+        ],
+        exit: 255,
+        says: &[
+            "Error: Overflow when computing 2147483647+1\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n",
+            "2 states generated, 1 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 1.\n",
+        ],
+        lacks: &["2147483647*2"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // state CONSTRAINT overflows with a safe Next that has no overflow of its own
+    Agree {
+        files: &["ConstraintIntSafe.tla", "ConstraintIntSafe.cfg"],
+        seed: None,
+        args: &["ConstraintIntSafe"],
+        exit: 255,
+        says: &[
+            "Error: Overflow when computing 2147483647+1\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n",
+            "2 states generated, 1 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 1.\n",
+        ],
+        lacks: &["Evaluating Next failed"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // ACTION_CONSTRAINT overflows with a safe Next that has no overflow of its own
+    Agree {
+        files: &["ConstraintIntSafe.tla", "ActionConstraintIntSafe.cfg"],
+        seed: None,
+        args: &[
+            "-config",
+            "ActionConstraintIntSafe.cfg",
+            "ConstraintIntSafe",
+        ],
+        exit: 255,
+        says: &[
+            "Error: Overflow when computing 2147483647+1\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n",
+            "2 states generated, 1 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 1.\n",
+        ],
+        lacks: &["Evaluating Next failed"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+];
+
+/// `text` with the location TLC gives each state's action, which warpspec does not, dropped
+fn unlocated(text: &str) -> String {
+    text.lines()
+        .map(|l| match (l.find(" line "), l.rfind('>')) {
+            (Some(at), Some(end)) if l.starts_with("State ") && at < end => {
+                format!("{}{}\n", &l[..at], &l[end..])
+            }
+            _ => format!("{l}\n"),
+        })
+        .collect()
+}
+
+/// That a run of `c`, by `who` in `dir`, gave TLC's answer
+fn assert_agrees(c: &Agree, who: &str, dir: &Path, out: &Output) {
+    let text = unlocated(&stdout(out));
+    let at = format!("{who} {:?}", c.args);
+    assert_eq!(out.status.code(), Some(c.exit), "{at}: {text}");
+    for s in c.says {
+        assert!(text.contains(s), "{at} should say {s:?}: {text}");
+    }
+    for s in c.lacks {
+        assert!(!text.contains(s), "{at} should not say {s:?}: {text}");
+    }
+    if let Some((file, bytes)) = c.leaves {
+        let left = std::fs::read_to_string(dir.join(file)).expect("the file the run leaves");
+        assert_eq!(left, bytes, "{at}");
+    }
+}
+
+/// A fresh directory holding `c`'s fixtures and the file it starts from
+fn agree_dir(c: &Agree) -> tempfile::TempDir {
+    let work = workdir(c.files);
+    if let Some((file, bytes)) = c.seed {
+        std::fs::write(work.path().join(file), bytes).expect("write the starting file");
+    }
+    work
+}
+
+/// Each run of [`AGREE`] gives TLC's answer on every CPU backend it names
+#[test]
+fn answers_where_it_once_differed_as_tlc_does() {
+    for c in AGREE {
+        for backend in c.backends {
+            let work = agree_dir(c);
+            let args = [&["-workers", "1"][..], c.args].concat();
+            let out = tlc_on(backend, work.path(), &args);
+            assert_agrees(c, backend, work.path(), &out);
+        }
+    }
+}
+
+/// The answers above are TLC's own, where TLC and the CommunityModules jar are at hand
+#[test]
+fn the_agreed_answers_are_tlcs() {
+    let Some(cp) = tlc_with_community_modules() else {
+        eprintln!("skipped: no TLC with CommunityModules-deps.jar beside it, or no java");
+        return;
+    };
+    std::thread::scope(|s| {
+        let runs: Vec<_> = AGREE
+            .iter()
+            .map(|c| {
+                let cp = &cp;
+                s.spawn(move || {
+                    let work = agree_dir(c);
+                    let meta = work.path().join("meta");
+                    let out = tlc_from(cp, work.path(), &meta, c.args);
+                    assert_agrees(c, "TLC", work.path(), &out);
+                })
+            })
+            .collect();
+        for run in runs {
+            run.join().expect("TLC agreed");
+        }
+    });
+}
+
+/// Where warpspec cannot know TLC's answer it stops with an error: two initial states break
+/// an invariant and a `_POSSIBLE` needs the one TLC checks first (TLC exits 12 with B)
+#[test]
+fn what_tlc_would_answer_unknowably_is_refused() {
+    type Refusal = (
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static [&'static str],
+        i32,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let cases: [Refusal; 1] = [(
+        &["InitFirst.tla", "InitFirst.cfg"],
+        &["InitFirst"],
+        &BACKENDS,
+        1,
+        &["Error: _POSSIBLE Never: more than one initial state fails an invariant"],
+        &["is violated", "[Never |->"],
+    )];
+    for (files, args, backends, exit, says, lacks) in cases {
+        for backend in backends {
+            let work = workdir(files);
+            let args = [&["-workers", "1"][..], args].concat();
+            let out = tlc_on(backend, work.path(), &args);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(exit), "{backend} {args:?}: {text}");
+            for s in says {
+                assert!(text.contains(s), "{backend} {args:?}: {text}");
+            }
+            for s in lacks {
+                assert!(!text.contains(s), "{backend} {args:?}: {text}");
+            }
+        }
+    }
+}
+
+/// A simulation whose POSTCONDITION reads what TLC's own walks counted: its files, the command
+/// line, and TLC's exit code and words for it
+struct WalkRead {
+    files: &'static [&'static str],
+    args: &'static [&'static str],
+    field: &'static str,
+    tlc_exit: i32,
+    tlc_says: &'static [&'static str],
+}
+
+/// TLC picks an action and then a successor with its own generator, so on one worker with the
+/// same seed it walks other behaviors than warpspec and counts other states: its levels vary
+/// where warpspec's happen not to (TLC exits 10 on VarianceZero), and it counts 3 states where
+/// warpspec's walk of both actions counts 4 (TLC exits 0)
+const WALK_READS: [WalkRead; 2] = [
+    WalkRead {
+        files: &["SimWalkStats.tla", "SimWalkStats.cfg"],
+        args: &[
+            "-simulate",
+            "num=10",
+            "-depth",
+            "3",
+            "-seed",
+            "1",
+            "-deadlock",
+            "SimWalkStats",
+        ],
+        field: "generated",
+        tlc_exit: 10,
+        tlc_says: &[
+            "<<14, 10, 3, 1>>\n",
+            "Error: Postcondition VarianceZero at line 9, col 17 to line 9, col 49 of module SimWalkStats is false.\n",
+        ],
+    },
+    WalkRead {
+        files: &[
+            "SimTwoActions.tla",
+            "SimTwoActions.cfg",
+            "SimTwoActionsOps.tla",
+        ],
+        args: &[
+            "-simulate",
+            "num=1",
+            "-depth",
+            "2",
+            "-seed",
+            "5",
+            "-postCondition",
+            "SimTwoActionsOps!OnlyThree",
+            "SimTwoActions",
+        ],
+        field: "generated",
+        tlc_exit: 0,
+        tlc_says: &["The number of states generated: 3\n"],
+    },
+];
+
+/// Each of [`WALK_READS`] stops on both CPU backends rather than answer from warpspec's walks:
+/// under TLC's `-seed` at the walk's first draw, and on warpspec's own walk at the read
+#[test]
+fn a_simulation_s_walk_counts_are_not_tlcs() {
+    for c in &WALK_READS {
+        for backend in BACKENDS {
+            let work = workdir(c.files);
+            let args = [&["-workers", "1"][..], c.args].concat();
+            let out = tlc_on(backend, work.path(), &args);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(1), "{backend} {args:?}: {text}");
+            assert!(
+                text.contains("warpspec does not reproduce the draws of TLC's simulator for -seed"),
+                "{backend} {args:?}: {text}"
+            );
+            let seed = args.iter().position(|&a| a == "-seed").expect("a -seed");
+            let args = [&args[..seed], &args[seed + 2..]].concat();
+            let out = tlc_on(backend, work.path(), &args);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(1), "{backend} {args:?}: {text}");
+            assert!(
+                text.contains(&format!(
+                    "TLCGet(\"stats\").{} in a POSTCONDITION: ",
+                    c.field
+                )) && text.contains("which warpspec's walks do not reproduce")
+                    && !text.contains("is false"),
+                "{backend} {args:?}: {text}"
+            );
+        }
+    }
+}
+
+/// TLC answers [`WALK_READS`] as they say, where TLC is at hand
+#[test]
+fn the_walk_counts_tlc_reads_are_its_own() {
+    let Some(cp) = tlc_with_community_modules() else {
+        eprintln!("skipped: no TLC with CommunityModules-deps.jar beside it, or no java");
+        return;
+    };
+    for c in &WALK_READS {
+        let work = workdir(c.files);
+        let meta = work.path().join("meta");
+        let out = tlc_from(&cp, work.path(), &meta, c.args);
+        let text = stdout(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(c.tlc_exit),
+            "TLC {:?}: {text}",
+            c.args
+        );
+        for s in c.tlc_says {
+            assert!(
+                text.contains(s),
+                "TLC {:?} should say {s:?}: {text}",
+                c.args
             );
         }
     }

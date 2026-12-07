@@ -211,6 +211,15 @@ fn level_params_of(graph: &Graph, id: NodeId) -> &BTreeSet<NodeId> {
         .level_params
 }
 
+/// The names of the parameters `getAllParams()` holds for a node: the constants, variables and
+/// formal parameters that appear in it, directly or through the definitions it uses
+pub fn exported_all_params(graph: &Graph, id: NodeId) -> Vec<&str> {
+    all_params_of(graph, id)
+        .iter()
+        .map(|&p| name_of(graph, p))
+        .collect()
+}
+
 /// `getAllParams()`
 fn all_params_of(graph: &Graph, id: NodeId) -> &BTreeSet<NodeId> {
     &graph[owner(graph, id, Field::AllParams)].level.all_params

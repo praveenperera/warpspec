@@ -20,13 +20,20 @@ use crate::stage::TlcOrder;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 /// What `TLCGet("config")` reports and where file operators resolve relative paths
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// The seed `RandomElement` draws from, which `TLCGet("config").seed` reports
-    pub seed: u64,
+    /// The run's seed, which `TLCGet("config").seed` reports and `RandomElement` draws from
+    pub seed: Seed,
+    /// The polynomial TLC fingerprints states with, which `TLCGet("config").fingerprint`
+    /// reports; None when the run did not give it, where TLC picks one at random
+    pub fingerprint: Option<i64>,
+    /// TLC's workers, which `TLCGet("config").worker` reports and each keep a copy of every
+    /// register
+    pub workers: Workers,
     /// The cfg's CHECK_DEADLOCK
     pub deadlock: bool,
     /// The directory relative file names are resolved against, TLC's working directory
@@ -46,6 +53,9 @@ pub struct Config {
     pub effects: Effects,
     /// TLC's `-maxSetSize` bound on the sets it builds or lists (`TLCGlobals.setBound`)
     pub max_set_size: u64,
+    /// How TLC runs the spec, which `TLCGet("config")` reports to every evaluation alike: at
+    /// startup, as the model is generated, and after the run
+    pub mode: RunMode,
     /// The Java system properties `TLCGet("-D...")` reads
     pub jvm: JvmProperties,
 }
@@ -61,10 +71,78 @@ pub enum Effects {
     Withhold,
 }
 
+/// How many workers TLC runs: a Java int, from 1 to 2^31 - 1, as TLC's `-workers` takes it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Workers(NonZeroU32);
+
+impl Workers {
+    /// TLC's default
+    pub const ONE: Self = Self(NonZeroU32::MIN);
+
+    /// `n` workers, when TLC can run that many
+    pub fn new(n: u64) -> Option<Self> {
+        u32::try_from(n)
+            .ok()
+            .filter(|&n| i32::try_from(n).is_ok())
+            .and_then(NonZeroU32::new)
+            .map(Self)
+    }
+
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+/// How TLC runs the spec, `TLCGet("config").mode` with the settings that mode reports
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RunMode {
+    /// TLC's breadth-first search, `bfs`
+    #[default]
+    Bfs,
+    /// TLC's random simulation, `simulate`, of up to `depth` steps a behavior; `num` is its
+    /// `-simulate num`, the Java long it parsed, or Long.MAX_VALUE when not given, and None
+    /// when no TLC run walks the run's behaviors on its workers
+    Simulate { num: Option<i64>, depth: u64 },
+}
+
+/// Where the run's seed comes from, which decides what `TLCGet("config").seed` reports and
+/// whether a draw on constants is one TLC could make
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Seed {
+    /// None was given, so TLC picks one at random: `TLCGet("config").seed` is not known,
+    /// and a draw, from seed 0's stream, is one TLC's random seed could give
+    #[default]
+    Random,
+    /// warpspec picked it, for a simulation whose command line gave none, as TLC picks its
+    /// own: it is reported, and a draw is one TLC's random seed could give
+    Picked(u64),
+    /// The command line gave TLC's seed: it is reported, but TLC's draws are its own Java
+    /// sequence for it, which warpspec's do not reproduce, so a draw is refused
+    Given(u64),
+}
+
+impl Seed {
+    /// What `TLCGet("config").seed` reports
+    fn reported(self) -> Option<u64> {
+        match self {
+            Seed::Random => None,
+            Seed::Picked(s) | Seed::Given(s) => Some(s),
+        }
+    }
+
+    /// The stream draws come from, so the generator's runs over the same inputs draw the same
+    /// values
+    fn stream(self) -> u64 {
+        self.reported().unwrap_or(0)
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
-            seed: 0,
+            seed: Seed::Random,
+            fingerprint: None,
+            workers: Workers::ONE,
             deadlock: true,
             io_dir: PathBuf::from("."),
             replay: None,
@@ -72,7 +150,55 @@ impl Default for Config {
             models: BTreeSet::new(),
             effects: Effects::Perform,
             max_set_size: crate::cv::DEFAULT_MAX_SET_SIZE,
+            mode: RunMode::Bfs,
             jvm: JvmProperties::default(),
+        }
+    }
+}
+
+/// When TLC evaluates a `TLCGet`, which decides what each of its keys reads
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GetPhase {
+    /// A POSTCONDITION, which reads the finished run
+    Post,
+    /// A definition a cfg substitution names, which TLC computes while it reads the spec,
+    /// before its checker exists
+    Parse,
+    /// An ASSUME, a definition TLC computes before it, or the search
+    Run,
+}
+
+/// A field of `TLCGet("config")` whose value TLC reports but warpspec does not know
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unknown {
+    /// TLC picks its seed at random unless the command line gives one
+    Seed,
+    /// TLC picks its fingerprint polynomial at random unless the command line gives one
+    Fingerprint,
+    /// TLC reports where it is installed, which only the Java process knows
+    Install,
+    /// A simulation whose behaviors in all no TLC run walks on its workers, each of which
+    /// walks `-simulate num`
+    Traces,
+}
+
+impl Unknown {
+    /// Why reading the field is refused
+    fn why(self) -> String {
+        let picked = |field: &str, what: &str, option: String| {
+            format!(
+                "TLCGet(\"config\").{field}: TLC picks its {what} at random unless the command line gives one, so the value it reports is not known; give warpspec tlc {option}"
+            )
+        };
+        match self {
+            Unknown::Seed => picked("seed", "seed", "-seed N".into()),
+            Unknown::Fingerprint => picked(
+                "fingerprint",
+                "fingerprint polynomial",
+                format!("-fp N (0 to {})", crate::fp64::POLYS.len() - 1),
+            ),
+            Unknown::Install => "TLCGet(\"config\").install: TLC reports the directory its own installation runs from, which warpspec does not know".into(),
+            Unknown::Traces => "TLCGet(\"config\").traces: TLC reports -simulate num times its workers, each of which walks num behaviors, and no num gives the behaviors this run walks on its threads; give --num-traces a multiple of --threads".into(),
         }
     }
 }
@@ -104,20 +230,73 @@ pub struct Behavior {
 /// What a finished run tells its POSTCONDITIONs (TLC's `Tool.checkPostConditions`)
 #[derive(Clone, Debug)]
 pub struct Finished {
-    /// TLC's mode, `TLCGet("config").mode`: `bfs` or `simulate`
-    pub mode: String,
     /// The counters `TLCGet` reads by name (`distinct`, `diameter`, ...); one missing is
     /// undefined, as TLC's simulator leaves `distinct` undefined
     pub counters: BTreeMap<String, CV>,
     /// `TLCGet("stats")`, when the run counted it
-    pub stats: Option<CV>,
+    pub stats: Option<StatsRecord>,
     /// Why the run's counts are not known, which a read of one reports
     pub missing: Option<String>,
-    /// `TLCGet("config")`'s fields the run sets, such as its seed and workers, over the
-    /// generator's own
-    pub config: Vec<(String, CV)>,
     /// `CounterExample`: `[state |-> {<<i, s>>}, action |-> {<<<<i, s>>, a, <<j, t>>>>}]`
     pub counter_example: CV,
+    /// The `_POSSIBLE` witness counts as TLC's `_Possible!_Counts` gives them, a record from
+    /// each predicate's name to its count; None when the cfg names no `_POSSIBLE`, and why
+    /// they are unknown when the run did not count them as TLC does
+    pub possible: Option<Result<CV, String>>,
+    /// Why the named registers the search wrote are not known, when the spec may write one
+    /// outside its ASSUMEs, which `TLCGet("all:named")` would read
+    pub named_unknown: Option<String>,
+}
+
+/// `TLCGet("stats")` of a finished run: each field of TLC's record, in no order, with its
+/// value or why warpspec cannot give TLC's. A record with an unknown field is never read
+/// whole, as its domain or a printed copy would show the field missing, but its known
+/// fields still read one at a time (`TLCGet("stats").levelmean`)
+#[derive(Clone, Debug, Default)]
+pub struct StatsRecord(Vec<(String, Result<CV, String>)>);
+
+impl StatsRecord {
+    /// The record of `fields`
+    pub fn new(fields: Vec<(String, Result<CV, String>)>) -> Self {
+        Self(fields)
+    }
+
+    /// The whole record, when every field is known
+    fn whole(&self) -> R<CV> {
+        let mut known = Vec::with_capacity(self.0.len());
+        for (name, v) in &self.0 {
+            match v {
+                Ok(v) => known.push((name.clone(), v.clone())),
+                Err(why) => {
+                    return Err(format!(
+                        "TLCGet(\"stats\") in a POSTCONDITION: its field {name} is not known: {why}"
+                    ));
+                }
+            }
+        }
+        Ok(CV::rec(known))
+    }
+
+    /// Field `name`, or None when TLC's record has no such field
+    fn field(&self, name: &str) -> Option<R<CV>> {
+        let (_, v) = self.0.iter().find(|(k, _)| k == name)?;
+        Some(
+            v.clone()
+                .map_err(|why| format!("TLCGet(\"stats\").{name} in a POSTCONDITION: {why}")),
+        )
+    }
+}
+
+impl Finished {
+    /// `_Possible!_Counts`: the witness counts, or the empty function when the cfg names no
+    /// `_POSSIBLE`, as TLC's Java gives them
+    fn possible_counts(&self) -> R<CV> {
+        match &self.possible {
+            None => Ok(CV::Tup(Vec::new())),
+            Some(Ok(c)) => Ok(c.clone()),
+            Some(Err(why)) => Err(format!("the _POSSIBLE counts in a POSTCONDITION: {why}")),
+        }
+    }
 }
 
 /// One evaluation that TLC performs once when its value is constant
@@ -139,6 +318,10 @@ struct Frame {
     /// The operator behind a value read inside the frame that a definition drew once, which
     /// a definition the cfg substitutes for a constant draws again for itself
     via: Option<&'static str>,
+    /// Whether TLC's computation of the frame at startup, before any checker holds a
+    /// register, fails, as reading a register or writing a numbered one does there: TLC
+    /// then computes the definition at each use, where its named writes land
+    startup_fails: bool,
 }
 
 /// What a frame left behind, which the caller turns into a memo decision
@@ -172,6 +355,28 @@ pub enum FileWas {
     Bytes(Vec<u8>),
     /// A file reading gave this error for
     Unreadable(String),
+}
+
+/// Why Java cannot open a file to write, as `FileOutputStream` says it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unwritable {
+    /// A file where the path needs a directory
+    FileOnPath,
+    /// A directory where the file is
+    DirAtPath,
+    /// No directory where the file is, which nothing makes
+    MissingParent,
+}
+
+impl Unwritable {
+    /// The reason Java's exception gives, after the path
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::FileOnPath => "Not a directory",
+            Self::DirAtPath => "Is a directory",
+            Self::MissingParent => "No such file or directory",
+        }
+    }
 }
 
 /// What each file a run wrote held before it
@@ -341,6 +546,12 @@ thread_local! {
 /// rounds of one generation share
 pub fn begin_generation() {
     FAILED_IO.with(|f| f.borrow_mut().take());
+    forget_disk();
+}
+
+/// Forgets what the processes gave and what the files and lookups held so far, so what is
+/// evaluated next runs and reads them anew
+fn forget_disk() {
     RAN.with(|r| r.borrow_mut().clear());
     FLUSHED.with(|f| *f.borrow_mut() = (0, Snapshot::new()));
     SEEN.with(|s| s.borrow_mut().clear());
@@ -396,6 +607,10 @@ pub fn failed_io() -> Option<Io> {
 #[derive(Default)]
 pub struct Builtins {
     config: Config,
+    /// Replay record overriding `config.replay` during startup replay
+    replay: RefCell<Option<Record>>,
+    /// Effect mode overriding `config.effects` during startup replay
+    effects: Cell<Effects>,
     /// SplitMix64 state
     rng: Cell<u64>,
     frames: RefCell<Vec<Frame>>,
@@ -414,6 +629,8 @@ pub struct Builtins {
     substituting: Cell<bool>,
     /// Whether a builtin failed the way TLC's Java fails, since the last `take_failed`
     failed: Cell<bool>,
+    /// How many prints were evaluated where nothing is printed, such as for each state
+    skipped_prints: Cell<u64>,
     /// Memoized definitions whose value came from a draw, with the operator that drew
     drawn: RefCell<BTreeMap<String, &'static str>>,
     /// How many register reads and writes and draws there have been, which TLC performs at
@@ -488,10 +705,14 @@ pub const TLC_OPS: &[&str] = &[
 ];
 
 impl Builtins {
-    pub fn new(config: Config, order: TlcOrder) -> Self {
+    pub fn new(mut config: Config, order: TlcOrder) -> Self {
+        let replay = RefCell::new(config.replay.take());
+        let effects = Cell::new(config.effects);
         Self {
-            rng: Cell::new(config.seed),
+            rng: Cell::new(config.seed.stream()),
             config,
+            replay,
+            effects,
             order,
             ..Default::default()
         }
@@ -603,7 +824,7 @@ impl Builtins {
     /// definition draws does not depend on which definition the generator evaluates first
     pub fn enter(&self, kind: FrameKind, name: &str) {
         let outer_rng = self.rng.get();
-        let mut h = self.config.seed ^ 0xcbf2_9ce4_8422_2325;
+        let mut h = self.config.seed.stream() ^ 0xcbf2_9ce4_8422_2325;
         for b in name.bytes() {
             h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
         }
@@ -616,6 +837,7 @@ impl Builtins {
             writes: Vec::new(),
             volatile: false,
             via: None,
+            startup_fails: false,
         });
     }
 
@@ -625,7 +847,12 @@ impl Builtins {
     /// draw again for each state
     pub fn leave(&self, constant: bool, name: &str) -> R<Leave> {
         let mut frames = self.frames.borrow_mut();
-        let f = frames.pop().expect("leave without enter");
+        let mut f = frames.pop().expect("leave without enter");
+        // TLC computed the definition at startup, where its named writes went nowhere, and
+        // each use reads the value it computed then
+        if f.kind == FrameKind::Def && !f.startup_fails {
+            f.writes.clear();
+        }
         self.rng.set(f.outer_rng);
         let settled = f.kind != FrameKind::Def || (constant && !f.volatile);
         // a constant frame that only read a count, inside an ASSUME, settles with the ASSUME
@@ -703,6 +930,11 @@ impl Builtins {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The named register `k` as the ASSUMEs left it, if they set it
+    pub fn named_register(&self, k: &str) -> Option<CV> {
+        self.registers.borrow().get(&CV::Str(k.into())).cloned()
     }
 
     /// Whether an ASSUME encloses the current evaluation, which TLC evaluates with constant
@@ -917,9 +1149,34 @@ impl Builtins {
         }
     }
 
+    /// Evaluates from here on over `seen`, an earlier run's record, performing nothing, as a
+    /// replay of what that run already did; gives back what [`Builtins::replayed`] restores
+    pub fn replaying(&self, seen: Option<Record>) -> (Option<Record>, Effects) {
+        self.runs.borrow_mut().clear();
+        self.last_run.set(None);
+        let replay = std::mem::replace(&mut *self.replay.borrow_mut(), seen);
+        (replay, self.effects.replace(Effects::Withhold))
+    }
+
+    /// Ends [`Builtins::replaying`], restoring the record and effects it gave back. What is
+    /// evaluated after the replay reads the disk as the run left it, and runs its processes
+    /// again, as TLC does, rather than what the replayed run saw
+    pub fn replayed(&self, (replay, effects): (Option<Record>, Effects)) {
+        self.runs.borrow_mut().clear();
+        self.last_run.set(None);
+        forget_disk();
+        *self.replay.borrow_mut() = replay;
+        self.effects.set(effects);
+    }
+
     /// What the constants printed, wrote and read so far, emptied
     pub fn take_io(&self) -> Io {
         std::mem::take(&mut self.io.borrow_mut())
+    }
+
+    /// Puts `io` in place of what has been printed and written, and gives that back
+    pub fn replace_io(&self, io: Io) -> Io {
+        std::mem::replace(&mut self.io.borrow_mut(), io)
     }
 
     fn effect(&self, e: String) {
@@ -958,6 +1215,66 @@ impl Builtins {
         }
     }
 
+    /// TLC's `-dumpTrace`, a POSTCONDITION of its own: writes `text` to `path`, creating the
+    /// directories it names when `mkdirs`, and prints that it wrote the file it names
+    /// `shown`. `Ok(Err(why))` when Java cannot open the file, with its reason, where TLC's
+    /// POSTCONDITION fails and nothing is written
+    pub fn dump_trace(
+        &self,
+        path: &str,
+        shown: &str,
+        text: &str,
+        mkdirs: bool,
+    ) -> R<Result<(), Unwritable>> {
+        const OP: &str = "-dumpTrace";
+        if let Some(why) = self.unwritable(path, mkdirs, OP)? {
+            return Ok(Err(why));
+        }
+        let name = format!("{OP} {shown}");
+        self.enter(FrameKind::Postcondition, &name);
+        let written = self.write_file(path, text.as_bytes(), false, mkdirs, OP);
+        if written.is_ok() {
+            let line = CV::Str(format!("CounterExample written: {shown}"));
+            self.print(self.tlc_string(&line), OP);
+        }
+        self.leave(true, &name)?;
+        written.map(Ok)
+    }
+
+    /// Why Java cannot open file `path` to write, once the directories it makes when
+    /// `mkdirs` are made, as the disk and this round's writes leave them: a file where a
+    /// directory must be, a directory where the file is, or for one it does not make, no
+    /// directory
+    fn unwritable(&self, path: &str, mkdirs: bool, op: &str) -> R<Option<Unwritable>> {
+        let p = self.path(path, op)?;
+        // what a directory the path names is, once this round's earlier writes are made
+        #[derive(PartialEq)]
+        enum At {
+            Dir,
+            Nothing,
+            File,
+        }
+        let at = |a: &Path| match self.view(a) {
+            FileWas::Dir => At::Dir,
+            FileWas::Missing if self.made_dir(a) => At::Dir,
+            FileWas::Missing => At::Nothing,
+            FileWas::Bytes(_) | FileWas::Unreadable(_) => At::File,
+        };
+        let mut ancestors = p.ancestors().skip(1).filter(|a| !a.as_os_str().is_empty());
+        let parent = ancestors.next();
+        for a in parent.into_iter().chain(ancestors) {
+            match at(a) {
+                At::Dir => break,
+                At::Nothing => {}
+                At::File => return Ok(Some(Unwritable::FileOnPath)),
+            }
+        }
+        if !mkdirs && parent.is_some_and(|d| at(d) == At::Nothing) {
+            return Ok(Some(Unwritable::MissingParent));
+        }
+        Ok((self.view(&p) == FileWas::Dir).then_some(Unwritable::DirAtPath))
+    }
+
     /// `PrintT(v)`, TRUE
     pub fn print_t(&self, v: &CV) -> CV {
         self.print(self.tlc_string(v), "PrintT");
@@ -976,11 +1293,17 @@ impl Builtins {
     /// Notes that a print outside every frame, whose value is known only for each state, is
     /// not shown
     pub fn print_skipped(&self, op: &str) {
+        self.skipped_prints.set(self.skipped_prints.get() + 1);
         if !self.in_frame() {
             self.note(format!(
                 "{op} evaluated for each state is not printed: the generator prints only what the ASSUMEs and constant definitions print"
             ));
         }
+    }
+
+    /// How many prints have been evaluated where nothing is printed
+    pub fn skipped_prints(&self) -> u64 {
+        self.skipped_prints.get()
     }
 
     /// Whether `PrintT` and `Print` should evaluate and print their argument here
@@ -1078,6 +1401,7 @@ impl Builtins {
                 "a new value each time TLC evaluates it, for each state",
             ));
         }
+        self.seeded("RandomElement")?;
         let v = self.draw(s)?;
         self.mark_drawn("RandomElement");
         Ok(v)
@@ -1145,13 +1469,29 @@ impl Builtins {
         }
     }
 
-    fn tlc_get(&self, k: &CV) -> R<CV> {
+    /// When TLC evaluates the current `TLCGet`, which decides what each key reads; the field
+    /// shortcuts take it from here too, so a read of one field never answers where the
+    /// whole record would not
+    fn get_phase(&self) -> GetPhase {
         if self.in_post() {
-            return self.post_get(k);
+            GetPhase::Post
+        } else if self.substituting.get() && !self.in_assume() {
+            GetPhase::Parse
+        } else {
+            GetPhase::Run
         }
-        if self.substituting.get() && !self.in_assume() {
-            return self.parse_time_get(k);
+    }
+
+    fn tlc_get(&self, k: &CV) -> R<CV> {
+        match self.get_phase() {
+            GetPhase::Post => self.post_get(k),
+            GetPhase::Parse => self.parse_time_get(k),
+            GetPhase::Run => self.run_get(k),
         }
+    }
+
+    /// `TLCGet(k)` in an ASSUME, a definition TLC computes before it, or a state's evaluation
+    fn run_get(&self, k: &CV) -> R<CV> {
         match k {
             CV::Int(i) if *i >= 0 => {
                 if !self.in_assume() {
@@ -1161,11 +1501,12 @@ impl Builtins {
                     ));
                 }
                 self.volatile();
+                self.fails_at_startup();
                 self.register(k)
                     .ok_or_else(|| eval_error(format!("TLCGet({i}) of a register never set")))
             }
             CV::Str(s) => match s.as_str() {
-                "config" => Ok(self.config()),
+                "config" => self.config(),
                 // an ALIAS evaluated on a trace's state reads that state's level, its place in
                 // the behavior from its initial state, as TLC numbers the states it prints
                 "level" if self.trace.borrow().is_some() && !self.in_assume() => {
@@ -1192,6 +1533,7 @@ impl Builtins {
                         ));
                     }
                     self.volatile();
+                    self.fails_at_startup();
                     self.register(k).ok_or_else(|| {
                         eval_error(format!("TLCGet(\"{s}\") of a register never set"))
                     })
@@ -1217,7 +1559,8 @@ impl Builtins {
             CV::Int(i) if *i >= 0 => undefined(&i.to_string()),
             CV::Str(s) => match s.as_str() {
                 "level" | "duration" => Ok(CV::Int(0)),
-                _ if s.starts_with("-D") => Ok(CV::Str(s.clone())),
+                // the JVM's properties are set before TLC reads the spec
+                _ if s.starts_with("-D") => self.config.jvm.get(s),
                 "action" => Ok(unnamed_action()),
                 // TLC answers it before its checker exists, with its build, which warpspec
                 // does not know
@@ -1245,20 +1588,60 @@ impl Builtins {
             ));
         };
         match s.as_str() {
-            "config" => {
-                let mut fields = self.config_fields(&run.mode);
-                for (k, v) in &run.config {
-                    match fields.iter_mut().find(|(n, _)| n == k) {
-                        Some(f) => f.1 = v.clone(),
-                        None => fields.push((k.clone(), v.clone())),
-                    }
-                }
-                Ok(CV::rec(fields))
-            }
+            "config" => self.config(),
             // TLC evaluates a POSTCONDITION outside any state
             "level" => Ok(CV::Int(0)),
+            // the named registers, each a tuple of its value on each of TLC's workers: those
+            // the ASSUMEs set, which TLC sets on every worker, then `_POSSIBLE`'s, once a
+            // predicate was evaluated
+            "all:named" => {
+                let unknown =
+                    |why: &str| format!("TLCGet(\"all:named\") in a POSTCONDITION: {why}");
+                if let Some(why) = &run.named_unknown {
+                    return Err(unknown(why));
+                }
+                let workers = self.workers().get();
+                let registers = self.registers.borrow();
+                let named_regs: Vec<_> = registers
+                    .iter()
+                    .filter(|(k, _)| matches!(k, CV::Str(s) if s.starts_with("s:")))
+                    .collect();
+                // a copy of each register for each worker, which a run with TLC's largest
+                // worker counts cannot hold, where TLC runs out of memory too
+                let copies = u64::try_from(named_regs.len())
+                    .ok()
+                    .and_then(|n| n.checked_mul(u64::from(workers)))
+                    .filter(|&n| n <= MAX_NAMED_COPIES);
+                if copies.is_none() {
+                    return Err(unknown(&format!(
+                        "it holds a copy of each of the {} named registers for each of TLC's {workers} workers, more than the {MAX_NAMED_COPIES} copies warpspec builds",
+                        named_regs.len()
+                    )));
+                }
+                let mut named: Vec<(CV, CV)> = named_regs
+                    .into_iter()
+                    .map(|(k, v)| (k.clone(), CV::Tup(vec![v.clone(); workers as usize])))
+                    .collect();
+                drop(registers);
+                let counts = match run.possible {
+                    Some(_) => run.possible_counts()?,
+                    None => CV::Tup(Vec::new()),
+                };
+                if counts != CV::Tup(Vec::new()) {
+                    if workers > 1 {
+                        return Err(unknown(&format!(
+                            "each of TLC's {workers} workers keeps its own _POSSIBLE counts, of the successors it happened to explore, which warpspec does not reproduce; run with -workers 1"
+                        )));
+                    }
+                    named.push((CV::Str(POSSIBLE_REGISTER.into()), CV::Tup(vec![counts])));
+                }
+                Ok(match named.is_empty() {
+                    true => CV::Tup(Vec::new()),
+                    false => CV::fun(named),
+                })
+            }
             "stats" => match (&run.stats, &run.missing) {
-                (Some(v), _) => Ok(v.clone()),
+                (Some(v), _) => v.whole(),
                 (None, Some(why)) => Err(format!("TLCGet(\"stats\") in a POSTCONDITION: {why}")),
                 (None, None) => Err(eval_error(format!("TLCGet({s}) was undefined."))),
             },
@@ -1283,6 +1666,10 @@ impl Builtins {
             ("TLCExt!CounterExample", []) if self.in_post() => match &*self.finished.borrow() {
                 Some(run) => Ok(run.counter_example.clone()),
                 None => Err("CounterExample in a POSTCONDITION evaluated with no finished run".into()),
+            },
+            ("_Possible!_Counts", []) if self.in_post() => match &*self.finished.borrow() {
+                Some(run) => run.possible_counts(),
+                None => Err("_Counts in a POSTCONDITION evaluated with no finished run".into()),
             },
             ("TLCExt!ToTrace", [ce]) => to_trace(ce),
             ("TLCExt!Trace", []) => match &*self.trace.borrow() {
@@ -1313,6 +1700,14 @@ impl Builtins {
         pending.or_else(|| self.registers.borrow().get(k).cloned())
     }
 
+    /// Marks the frames enclosing this evaluation as failing when TLC computes them at
+    /// startup, which it then computes at each use instead
+    fn fails_at_startup(&self) {
+        for f in self.frames.borrow_mut().iter_mut() {
+            f.startup_fails = true;
+        }
+    }
+
     /// Marks the frames enclosing this evaluation as reading something TLC computes per
     /// evaluation, so none of them is memoized
     fn volatile(&self) {
@@ -1334,10 +1729,26 @@ impl Builtins {
                 "a register TLC writes for each worker as it explores",
             ));
         }
-        // TLC computes a definition that sets a register at each use, as TLCSet is not constant
-        self.volatile();
+        // TLC computes each definition without parameters at startup, before a checker exists
+        // to hold a named register, so the write goes nowhere and each use reads the TRUE it
+        // computed then, unless that computation fails (see `leave`); an integer register's
+        // write fails there, which TLC swallows, computing the definition at each use instead
+        let named = matches!(k, CV::Str(s) if s.starts_with("s:"));
+        let in_def = self
+            .frames
+            .borrow()
+            .iter()
+            .any(|f| f.kind == FrameKind::Def);
+        if matches!(k, CV::Int(_)) {
+            self.fails_at_startup();
+        }
+        // TLC computes a definition that sets a register at each use, as TLCSet is not
+        // constant, unless it computed the definition at startup
+        if !(named && in_def) {
+            self.volatile();
+        }
         // TLCSet("exit", TRUE) stops a search, and there is none yet
-        if matches!(k, CV::Int(_)) || matches!(k, CV::Str(s) if s.starts_with("s:")) {
+        if matches!(k, CV::Int(_)) || named {
             self.frames
                 .borrow_mut()
                 .last_mut()
@@ -1348,27 +1759,93 @@ impl Builtins {
         Ok(CV::Bool(true))
     }
 
-    /// `TLCGet("config")`: TLC's breadth-first search, as the generated model runs it
-    fn config(&self) -> CV {
-        self.config_of("bfs")
+    /// `TLCGet("config")`, refused when a field's value is not known
+    fn config(&self) -> R<CV> {
+        let mut fields = Vec::new();
+        for (k, v) in self.config_fields() {
+            fields.push((k.to_string(), v.map_err(Unknown::why)?));
+        }
+        Ok(CV::rec(fields))
     }
 
-    /// `TLCGet("config")` of a run in TLC's `mode`
-    fn config_of(&self, mode: &str) -> CV {
-        CV::rec(self.config_fields(mode))
+    /// Field `name` of `TLCGet("stats")` in a POSTCONDITION, which reads when the record's
+    /// other fields are unknown; None outside one, or for a field TLC's record lacks, which
+    /// the whole record's access then reports
+    pub fn stats_field(&self, name: &str) -> Option<R<CV>> {
+        if self.get_phase() != GetPhase::Post {
+            return None;
+        }
+        let run = self.finished.borrow();
+        run.as_ref()?.stats.as_ref()?.field(name)
     }
 
-    /// The fields of `TLCGet("config")` in TLC's `mode`; the simulator's has no fingerprint
-    fn config_fields(&self, mode: &str) -> Vec<(String, CV)> {
+    /// `TLCGet("config").name`, read on its own, so that a field whose value is not known
+    /// leaves the others readable; None when the record has no such field. Where the whole
+    /// record is undefined, as in a cfg substitution, so is each field
+    pub fn config_field(&self, name: &str) -> Option<R<CV>> {
+        match self.get_phase() {
+            GetPhase::Parse => return Some(self.parse_time_get(&CV::Str("config".into()))),
+            GetPhase::Post | GetPhase::Run => {}
+        }
+        let (_, v) = self.config_fields().into_iter().find(|(k, _)| *k == name)?;
+        Some(v.map_err(Unknown::why))
+    }
+
+    /// The workers the run had, which TLC keeps a copy of each register for
+    pub fn workers(&self) -> Workers {
+        self.config.workers
+    }
+
+    /// The fields of `TLCGet("config")` in the run's mode, each its value or why it is not
+    /// known; the simulator's has no fingerprint, and the search's no trace count or depth
+    fn config_fields(&self) -> Vec<(&'static str, Result<CV, Unknown>)> {
+        // TLC reports its seed and polynomial as the Java longs they are
+        let long = |v: i64| CV::Str(v.to_string());
         let mut f = vec![
-            ("mode".into(), CV::Str(mode.into())),
-            ("deadlock".into(), CV::Bool(self.config.deadlock)),
-            ("worker".into(), CV::Int(1)),
-            ("seed".into(), CV::Str(self.config.seed.to_string())),
-            ("install".into(), CV::Str(String::new())),
+            ("deadlock", Ok(CV::Bool(self.config.deadlock))),
+            ("worker", Ok(CV::Int(i64::from(self.workers().get())))),
+            (
+                "seed",
+                self.config
+                    .seed
+                    .reported()
+                    .map(|s| long(s as i64))
+                    .ok_or(Unknown::Seed),
+            ),
+            ("install", Err(Unknown::Install)),
         ];
-        if mode != "simulate" {
-            f.push(("fingerprint".into(), CV::Str("0".into())));
+        match self.config.mode {
+            RunMode::Bfs => f.extend([
+                ("mode", Ok(CV::Str("bfs".into()))),
+                (
+                    "fingerprint",
+                    self.config
+                        .fingerprint
+                        .map(long)
+                        .ok_or(Unknown::Fingerprint),
+                ),
+            ]),
+            RunMode::Simulate { num, depth } => {
+                // TLC reports `num` times the workers as a Java int, the long product cut to
+                // its low 32 bits, so a run with no `num` reports -1 on one worker
+                let traces = num
+                    .map(|n| {
+                        CV::Int(i64::from(
+                            n.wrapping_mul(i64::from(self.workers().get())) as i32
+                        ))
+                    })
+                    .ok_or(Unknown::Traces);
+                f.extend([
+                    ("mode", Ok(CV::Str("simulate".into()))),
+                    ("traces", traces),
+                    (
+                        "depth",
+                        Ok(CV::Int(i64::try_from(depth).unwrap_or(i64::MAX))),
+                    ),
+                    ("aril", Ok(long(0))),
+                    ("sched", Ok(CV::Str("random".into()))),
+                ])
+            }
         }
         f
     }
@@ -1601,7 +2078,7 @@ impl Builtins {
     fn probe(&self, kind: &str, p: &Path, live: impl FnOnce() -> Probe) -> Probe {
         let count = self.last_run.get().map_or(0, |l| l.count);
         let key = format!("{count}:{kind}:{}", p.display());
-        let found = (self.config.replay.as_ref())
+        let found = (self.replay.borrow().as_ref())
             .and_then(|r| r.probed.get(&key).cloned())
             .or_else(|| PROBED.with(|s| s.borrow().get(&key).cloned()))
             .unwrap_or_else(live);
@@ -1717,9 +2194,9 @@ impl Builtins {
             // a written file as it was before this run's writes, which the disk no longer
             // holds once a process run performed them
             let flushed = FLUSHED.with(|f| f.borrow().1.get(p).cloned());
-            flushed.or_else(|| self.config.replay.as_ref()?.files.get(p).cloned())
+            flushed.or_else(|| self.replay.borrow().as_ref()?.files.get(p).cloned())
         };
-        let was = (self.config.replay.as_ref())
+        let was = (self.replay.borrow().as_ref())
             .and_then(|r| r.seen.get(&key).cloned())
             .or_else(|| SEEN.with(|s| s.borrow().get(&key).cloned()))
             .or_else(|| if count == 0 { before_writes() } else { None })
@@ -2076,14 +2553,14 @@ impl Builtins {
         self.volatile();
         self.effect(format!("runs {}", argv.join(" ")));
         let known = (self
-            .config
             .replay
+            .borrow()
             .as_ref()
             .and_then(|r| r.ran.get(&key).cloned()))
         .or_else(|| RAN.with(|r| r.borrow().get(&key).cloned()));
         let ran = match known {
             Some(r) => r,
-            None if self.config.effects == Effects::Withhold => {
+            None if self.effects.get() == Effects::Withhold => {
                 return Err(format!(
                     "{op} runs {}, which --no-effects forbids and no --io-replay record holds",
                     argv.join(" ")
@@ -2135,7 +2612,7 @@ impl Builtins {
     /// Performs the file writes recorded so far that no process run has performed, as TLC
     /// has written them before it starts the next process
     fn flush_writes(&self) -> R<()> {
-        if self.config.effects == Effects::Withhold {
+        if self.effects.get() == Effects::Withhold {
             return Err("a file write before a process, which --no-effects forbids".into());
         }
         let io = self.io.borrow();
@@ -2438,8 +2915,21 @@ impl Builtins {
                 "a new value each time TLC evaluates it, for each state",
             ));
         }
+        self.seeded(op)?;
         self.mark_drawn(op);
         Ok(())
+    }
+
+    /// Refuses a draw under a seed the command line gave, whose values TLC draws from its own
+    /// Java sequence, which warpspec's draws do not reproduce
+    fn seeded(&self, op: &str) -> R<()> {
+        match self.config.seed {
+            Seed::Given(s) => Err(format!(
+                "{op} under -seed {}: TLC draws from its own random sequence for that seed, which warpspec's draws do not reproduce; without -seed TLC draws at random too",
+                s as i64
+            )),
+            Seed::Random | Seed::Picked(_) => Ok(()),
+        }
     }
 
     /// TLCGetOrDefault(k, d): register `k` as the ASSUMEs left it, or `d` when it was never
@@ -3018,6 +3508,14 @@ fn java_split(line: &str, delim: &str) -> R<Vec<String>> {
 pub const PER_STATE: &str = "the generated model does not track it yet";
 
 /// The counters of a run `TLCGet` reads by name
+/// The named register TLC's `_Possible` module counts each `_POSSIBLE` predicate's
+/// witnesses in
+pub const POSSIBLE_REGISTER: &str = "s:_possible";
+
+/// The most register copies `TLCGet("all:named")` builds, a copy of each named register for
+/// each worker
+const MAX_NAMED_COPIES: u64 = 1 << 20;
+
 const COUNTERS: &[&str] = &["distinct", "generated", "diameter", "queue", "duration"];
 
 /// TLCExt's `ToTrace(CE)`: the states of counterexample `CE`, a record whose `state` is a set
@@ -3334,6 +3832,20 @@ fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>) {
             Some(sorted) => list(o, &sorted, "{", "}"),
             None => list(o, xs, "{", "}"),
         },
+        // TLC prints a function from strings as a record only when every string is a name
+        CV::Rec(fs) if !fs.iter().all(|(n, _)| is_field_name(n)) => {
+            let fs = record_in_order(v, fs, ord);
+            o.push('(');
+            for (i, (n, x)) in fs.iter().enumerate() {
+                if i > 0 {
+                    o.push_str(" @@ ");
+                }
+                write_tlc(o, &CV::Str(n.clone()), ord);
+                o.push_str(" :> ");
+                write_tlc(o, x, ord);
+            }
+            o.push(')');
+        }
         CV::Rec(fs) => {
             let fs = record_in_order(v, fs, ord);
             o.push('[');
@@ -3370,6 +3882,13 @@ fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>) {
             Err(_) => write_sym(o, s, ord),
         },
     }
+}
+
+/// Whether `s` is a TLA+ name, which TLC prints a record's field as: letters, digits and
+/// underscores, at least one a letter
+fn is_field_name(s: &str) -> bool {
+    s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.chars().any(|c| c.is_ascii_alphabetic())
 }
 
 /// Record `v`'s fields `fs` in the order TLC prints them: as its Java listed them for a
@@ -3996,8 +4515,23 @@ mod tests {
             b.leave(true, "ASSUME").unwrap();
             v
         };
-        assert_eq!(draw(7), draw(7));
-        assert_ne!(draw(7), draw(8));
+        assert_eq!(draw(Seed::Picked(7)), draw(Seed::Picked(7)));
+        assert_ne!(draw(Seed::Picked(7)), draw(Seed::Picked(8)));
+
+        // TLC's draws under a seed the command line gave are its own, so they are refused
+        let b = Builtins::new(
+            Config {
+                seed: Seed::Given(7),
+                ..Config::default()
+            },
+            TlcOrder::default(),
+        );
+        b.enter(FrameKind::Assume, "ASSUME");
+        let err = b
+            .tlc("RandomElement", &[CV::set(vec![CV::Int(1), CV::Int(2)])])
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("RandomElement under -seed 7"), "{err}");
 
         let b = Builtins::default();
         let err = b

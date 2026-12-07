@@ -8536,11 +8536,10 @@ fn simulate_checks_each_behaviors_properties() {
     assert_eq!(skipped.status.code(), Some(0), "{}", stdout(&skipped));
 }
 
-/// TLC's simulator never checks an initial-state PROPERTY (it exits 0 on this cfg), where its
-/// breadth-first search does; warpspec's simulation checks it on each initial state it walks
-/// from, and reports it as TLC's breadth-first search does
+/// TLC's simulator skips initial-state PROPERTY predicates (it exits 0 on this cfg), where its
+/// breadth-first search checks them; warpspec's simulation matches TLC and exits 0
 #[test]
-fn simulate_checks_initial_state_properties() {
+fn simulate_skips_initial_state_properties() {
     let args = [
         "check",
         "cli/tests/specs/tlc/Counter.tla",
@@ -8551,16 +8550,9 @@ fn simulate_checks_initial_state_properties() {
         "--cpu",
     ];
     let out = run(&[&args[..], &["--json"]].concat());
-    assert_eq!(out.status.code(), Some(13), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     let v = json(&out);
-    assert_eq!(v["violation"]["kind"], "initial", "{v}");
-    assert_eq!(v["violation"]["property"], "StartsAtOne", "{v}");
-    let text = stdout(&run(&args));
-    // TLC's breadth-first search, word for word
-    assert!(
-        text.contains("Error: Property StartsAtOne is violated by the initial state:\nx = 0"),
-        "{text}"
-    );
+    assert_eq!(v["result"], "ok", "{v}");
 }
 
 /// Fair behaviors satisfy every PROPERTY of the cfg, temporal and action alike
@@ -8729,7 +8721,7 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
         run(&[&base[..], if json { &["--json"][..] } else { &[] }].concat())
     };
     let out = error(true);
-    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(255), "{}", stdout(&out));
     let v = json(&out);
     assert_eq!(v["result"], "error");
     assert_eq!(v["error"]["kind"], "next_evaluation");
@@ -8743,7 +8735,9 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
     let text = stdout(&error(false));
     assert!(!text.contains("Deadlock"), "{text}");
     assert!(
-        text.contains("Error: Evaluating action Next failed computing a successor of state 1."),
+        text.contains(
+            "Error: Evaluating the CONSTRAINT failed on the successor of state 1 that action Next built."
+        ),
         "{text}"
     );
 
@@ -9075,7 +9069,7 @@ fn assume_effects_run_on_every_check_and_a_reached_write_stops_the_search() {
     write(
         "Effects.tla",
         "---- MODULE Effects ----\nEXTENDS Naturals, TLC, Json\nVARIABLE x\n\
-         ASSUME PrintT(<<\"seed\", TLCGet(\"config\").seed>>)\n\
+         ASSUME PrintT(<<\"mode\", TLCGet(\"config\").mode>>)\n\
          ASSUME JsonSerialize(\"out.json\", <<1, 2>>)\n\
          ASSUME JsonDeserialize(\"out.json\") = <<1, 2>>\n\
          Init == x = 0\nNext == x' = (x + 1) % 4\n\
@@ -9103,7 +9097,7 @@ fn assume_effects_run_on_every_check_and_a_reached_write_stops_the_search() {
         assert_eq!(v["cache"]["inputs_hit"], false, "{v}");
         assert_eq!(
             v["prints"],
-            serde_json::json!(["<<\"seed\", \"0\">>"]),
+            serde_json::json!(["<<\"mode\", \"bfs\">>"]),
             "{v}"
         );
         assert_eq!(
@@ -12055,6 +12049,20 @@ mod runtime_builtins {
                 (&1.into(), &2.into()),
                 "{backend}: {v}"
             );
+            // TLC (2026.11.28) stops at 8 generated, 8 distinct, 0 queued, depth 8, which the
+            // search placing the stop finds again from level 0, not the level the first left
+            let at = &v["runner"]["stopped_bfs"];
+            let totals = (
+                &at["generated"],
+                &at["distinct"],
+                &at["queue"],
+                &at["depth"],
+            );
+            assert_eq!(
+                totals,
+                (&8.into(), &8.into(), &0.into(), &8.into()),
+                "{backend}: {v}"
+            );
 
             let cfg = "specs/regress/RuntimeLevelBoundCon.cfg";
             let (_, v) = check(
@@ -12666,9 +12674,10 @@ mod runtime_builtins {
 
 /// `--dump-dot` and `--coverage` under every CPU backend: the zero-rustc backend runs the
 /// labeled search through the model ABI, so each writes the dump and counts rustc does and
-/// reaches the plain search's verdict, with deadlock checked and under `--no-deadlock`, and
-/// each places a successor that fails to evaluate where `successors` met it and labels each
-/// copy of a successor with the action that built it
+/// reaches the plain search's verdict, with deadlock checked and under `--no-deadlock`, or
+/// TLC's where the plain search ranks a level's failures and stops on one TLC never meets,
+/// and each places a successor that fails to evaluate where `successors` met it and labels
+/// each copy of a successor with the action that built it
 #[test]
 fn dump_dot_and_coverage_agree_across_cpu_backends() {
     let cases: [(&str, &[&str], &str, i32); 8] = [
@@ -12725,7 +12734,12 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
             let at = format!("{spec} {flags:?} {backend}");
             assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
             assert_eq!(out.status.code(), Some(code), "{at}: {v}");
-            assert_eq!(verdict(&v), verdict(&plain), "{at}");
+            if plain["exit_code"] == code {
+                assert_eq!(verdict(&v), verdict(&plain), "{at}");
+            } else {
+                assert_eq!(v["violation"]["property"], "Small", "{at}: {v}");
+                assert_eq!(v["trace"][1]["vars"]["x"], 2, "{at}: {v}");
+            }
             let text = std::fs::read_to_string(&dot).expect("the dump");
             seen.push((backend, text, coverage_rows(&v)));
         }
@@ -13018,7 +13032,7 @@ fn trace_validation_reads_the_diameter() {
 }
 
 /// What a POSTCONDITION reads of the run beyond its counts, each as TLC 2026.12.01 prints it
-/// for the same command line (TLC's own `install` and `fingerprint` aside)
+/// for the same command line
 #[test]
 fn postconditions_read_the_run_s_settings_and_counterexample() {
     let printed = |spec: &str, cfg: &str, extra: &[&str]| {
@@ -13031,35 +13045,44 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
     };
 
     // TLCGet("config") is the run's: -simulate num=4 -depth 7 -seed 42 on one worker
-    let (code, p, v) = printed(
-        "Post",
-        "PostConfig",
-        &[
-            "--simulate",
-            "--traces",
-            "4",
-            "--depth",
-            "7",
-            "--seed",
-            "42",
-            "--threads",
-            "1",
-        ],
-    );
+    let sim = [
+        "--simulate",
+        "--traces",
+        "4",
+        "--depth",
+        "7",
+        "--seed",
+        "42",
+        "--threads",
+        "1",
+    ];
+    let (code, p, v) = printed("Post", "PostSimFields", &sim);
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(
-        p[0],
-        "[aril |-> \"0\", deadlock |-> FALSE, depth |-> 7, install |-> \"\", mode |-> \"simulate\", sched |-> \"random\", seed |-> \"42\", traces |-> 4, worker |-> 1]",
+        p[0], "<<\"simulate\", 4, 7, \"0\", \"random\", \"42\", 1, FALSE>>",
         "{v}"
     );
-    let (_, p, v) = printed("Post", "PostConfig", &["--threads", "2"]);
-    let bfs = p[0].as_str().expect("a line");
+    // the whole record holds where TLC is installed, which warpspec does not know
+    let (code, _, v) = printed("Post", "PostConfig", &sim);
+    assert_eq!(code, Some(1), "{v}");
     assert!(
-        bfs.contains("mode |-> \"bfs\"")
-            && bfs.contains("worker |-> 2")
-            && bfs.contains("deadlock |-> FALSE"),
+        v.to_string().contains(
+            "TLCGet(\\\"config\\\").install: TLC reports the directory its own installation runs from"
+        ),
         "{v}"
     );
+    // a search's record holds the seed and the fingerprint polynomial, which TLC picks at
+    // random without -seed and -fp, so it is refused, while its other fields read
+    let (code, _, v) = printed("Post", "PostConfig", &["--threads", "2"]);
+    assert_eq!(code, Some(1), "{v}");
+    assert!(
+        v.to_string()
+            .contains("TLC picks its seed at random unless the command line gives one"),
+        "{v}"
+    );
+    let (code, p, v) = printed("Post", "PostConfigFields", &["--threads", "2"]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(p[0], "<<\"bfs\", 2, FALSE>>", "{v}");
 
     // a lasso's CounterExample has the step closing its cycle, back to a state or stuttering
     let sim = ["--simulate", "--traces", "2", "--depth", "6", "--seed", "1"];
@@ -13541,5 +13564,34 @@ fn review_rejections_exit_as_tlc_does() {
             .output()
             .expect("run warpspec");
         assert_eq!(out.status.code(), Some(10), "{assume}: {}", stdout(&out));
+    }
+}
+
+/// `warpspec check --simulate --seed N` passes explicit seed provenance to the generator, so a
+/// fixed-seed `RandomElement` draw is refused identically to `warpspec tlc -simulate -seed N`
+#[test]
+fn check_simulate_seed_refuses_fixed_seed_random_element() {
+    for backend in ["jit", "rustc"] {
+        let out = run(&[
+            "check",
+            "cli/tests/specs/tlc/SeedVerdict.tla",
+            "--simulate",
+            "--seed",
+            "1",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("RandomElement under -seed 1"),
+            "{backend}: {v}"
+        );
     }
 }

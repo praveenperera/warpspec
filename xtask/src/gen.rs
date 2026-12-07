@@ -535,6 +535,13 @@ pub const GEN_MODELS: &[GenModel] = &[
         &[],
     ),
     m(
+        "trace_constraint_fault",
+        "regress",
+        "TraceConstraintFault.tla",
+        "TraceConstraintFault.cfg",
+        &[],
+    ),
+    m(
         "pruned_seq_prop",
         "regress",
         "PrunedSeqProp.tla",

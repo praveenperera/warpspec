@@ -25,9 +25,11 @@ use warpspec_lir::ir::{Intern, Meta};
 use crate::image::{Image, Reader, put_bytes, put_u32};
 use crate::{LiveImage, ModelImage};
 
-/// The version of the layout below; a change to it, or to how an image's code reaches its data
-/// and imports, takes a new one
-pub const FORMAT: u32 = 4;
+/// The version of the layout below; a change to it, or to how an image's code reaches its data,
+/// imports and sink, takes a new one. 7: the sink records each successor event in Next's order
+/// (`fast_gen`, `sync_emit`, `on_overflow`); 4 to 6 named other sink layouts, so an image
+/// written with any of them is rebuilt
+pub const FORMAT: u32 = 7;
 
 /// The bytes every `.wscode` file starts with, which tell a compiled model apart from a file
 /// warpspec did not write

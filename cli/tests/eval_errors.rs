@@ -77,7 +77,14 @@ fn trace_settings_leave_the_failure_as_it_is() {
             .concat());
             let v = json(&out);
             let at = format!("{flags:?} {backend}");
-            assert_eq!(out.status.code(), Some(14), "{at}: {v}");
+            // TLC's -dfid and -simulate exit 255 for Next/constraint assertions (EC.GENERAL),
+            // whereas BFS exits 14
+            let want = if flags.contains(&"--dfid") || flags.contains(&"--simulate") {
+                255
+            } else {
+                14
+            };
+            assert_eq!(out.status.code(), Some(want), "{at}: {v}");
             assert_eq!(v["error"]["kind"], "assert", "{at}: {v}");
             assert_eq!(v["error"]["hint"], Value::Null, "{at}: {v}");
         }

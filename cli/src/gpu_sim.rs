@@ -11,7 +11,7 @@ use warpspec_lir::meta::{
 };
 
 use crate::check::CheckOptions;
-use crate::runner::Simulate;
+use crate::runner::{SimSeed, Simulate};
 
 /// The kernels' error bits, as host/src/generated.rs numbers them
 const ERR_INVARIANT: u64 = 1;
@@ -148,9 +148,10 @@ pub fn property_blockers(opts: &CheckOptions, meta: &ModelMeta) -> Vec<Blocker> 
 }
 
 /// The blockers the generator gave a check, with each liveness one restated for a
-/// simulation, which checks the PROPERTIES on each behavior rather than in a liveness pass
-pub fn for_simulation(blockers: Vec<Blocker>) -> Vec<Blocker> {
-    blockers
+/// simulation, which checks the PROPERTIES on each behavior rather than in a liveness pass,
+/// and one for TLC's `seed`, whose draws only the CPU walk refuses
+pub fn for_simulation(blockers: Vec<Blocker>, seed: SimSeed) -> Vec<Blocker> {
+    let mut out: Vec<Blocker> = blockers
         .into_iter()
         .map(|b| match (&b.kind, &b.subject) {
             (Kind::Liveness, Some(s)) if s.kind == SubjectKind::Property => {
@@ -158,7 +159,22 @@ pub fn for_simulation(blockers: Vec<Blocker>) -> Vec<Blocker> {
             }
             _ => b,
         })
-        .collect()
+        .collect();
+    if seed.refuses_draws() {
+        out.push(tlc_seed_blocker());
+    }
+    out
+}
+
+/// The blocker for a simulation from TLC's `-seed`: only the CPU walk can tell a choice whose
+/// outcome depends on TLC's draws, which warpspec does not reproduce, and refuse it
+fn tlc_seed_blocker() -> Blocker {
+    Blocker::new(
+        Kind::Mode,
+        "-seed asks for the behaviors TLC's simulator draws, which only the CPU walk checks it does not need to reproduce",
+        "drop -seed to simulate on the GPU with warpspec's own random seed",
+    )
+    .about(SubjectKind::Flag, "-seed")
 }
 
 /// The blocker for a CUDA build whose kernels have no simulation: cuda-oxide's
@@ -301,8 +317,26 @@ mod tests {
         Simulate {
             traces: 2000,
             depth: 30,
-            seed: 7,
+            seed: SimSeed::Own(7),
+            num: Some(2000),
         }
+    }
+
+    /// TLC's seed keeps a simulation off the GPU, whose walk cannot refuse a draw, and
+    /// warpspec's own seed leaves the generator's blockers as they were
+    #[test]
+    fn a_tlc_seed_walks_on_the_cpu() {
+        let blocked = for_simulation(Vec::new(), SimSeed::Tlc(-3));
+        assert_eq!(blocked.len(), 1);
+        assert!(matches!(blocked[0].kind, Kind::Mode));
+        assert_eq!(
+            blocked[0]
+                .subject
+                .as_ref()
+                .map(|s| (s.kind, s.name.as_str())),
+            Some((SubjectKind::Flag, "-seed"))
+        );
+        assert!(for_simulation(Vec::new(), SimSeed::Own(7)).is_empty());
     }
 
     /// A failed behavior reads as the CPU runner's: the verdict, and the counts before it

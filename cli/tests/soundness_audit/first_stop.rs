@@ -1,0 +1,1195 @@
+//! The search that writes `_POSSIBLE`'s witness log met every failure of a level and then
+//! reported the one it ranked first, a deadlock or the invariant earliest in the cfg, while
+//! its witnesses and totals stopped at the first failure one-worker TLC meets; the verdict,
+//! its trace and the witnesses now all come from that first failure. An action property's
+//! failure is placed among the invariants' by its successor, the totals count the successors
+//! a CONSTRAINT prunes up to the stop rather than falling back to the level's start, and a
+//! stop whose place TLC alone knows is refused. An error Next raises on a successor counts in
+//! that order too, ahead of a later deadlock, and one in the stop's own action after the
+//! failing successor is the error TLC raises rebuilding the trace's last step: it keeps the
+//! verdict, prints the states before that step and checks no postcondition. Copies a
+//! CONSTRAINT prunes between two traced successors split them, so each witness is counted
+//! where TLC counts it
+
+use serde_json::{Value, json};
+
+use crate::harness::{json, run};
+use crate::support::{BACKENDS, arg, write_spec};
+
+/// TLC (2026.11.28): x = 0 expands first, so Inv fails at x = 2 before the deadlock at x = 1,
+/// exit 12, `[Seen |-> 1, Never |-> 0]`
+const INV_BEFORE_DEADLOCK: &str = "---- MODULE InvBeforeDeadlock ----
+EXTENDS Naturals, _Possible
+VARIABLE x
+Init == x \\in {0, 1}
+Next == x = 0 /\\ x' = 2
+Inv == x # 2
+Seen == x = 2
+Never == x = 3
+====
+";
+
+/// TLC (2026.11.28): x = 1 comes first among x = 0's successors, so B fails before A, exit
+/// 12, `[Seen |-> 1, Late |-> 0]`
+const INV_ORDER: &str = "---- MODULE InvOrder ----
+EXTENDS Naturals, _Possible
+VARIABLE x
+Init == x = 0
+Next == (x' = 1) \\/ (x' = 2)
+A == x # 2
+B == x # 1
+Seen == x = 1
+Late == x = 2
+====
+";
+
+/// TLC (2026.11.28): x = 1 breaks the action property A before x = 2 breaks I, exit 13,
+/// `[Seen |-> 1, Late |-> 0]`, 2 / 2 / 0 at depth 2
+const ACTION_FIRST: &str = "---- MODULE ActionFirst ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == IF x = 0 THEN (x' = 1) \\/ (x' = 2) ELSE UNCHANGED x
+A == [][x' # 1]_x
+I == x # 2
+Seen == x = 1
+Late == x = 2
+====
+";
+
+/// TLC (2026.11.28): Keep prunes x = 1, which counts as generated before x = 2 breaks I,
+/// exit 12, 3 / 2 / 0 at depth 2
+const PRUNED_BEFORE_STOP: &str = "---- MODULE PrunedBeforeStop ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == (x' = 1) \\/ (x' = 2)
+Keep == x # 1
+I == x # 2
+P == x = 2
+====
+";
+
+/// TLC (2026.11.28): both initial states break an invariant and TLC reports B at x = 0,
+/// exit 12; which state it checks first is not something warpspec knows
+const INIT_FIRST: &str = "---- MODULE InitFirst ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \\in {0, 1}
+Next == UNCHANGED x
+A == x # 1
+B == x # 0
+Never == x = 2
+====
+";
+
+/// TLC (2026.11.28): x = 0 and x = 1 both break Inv while x = 2 raises an Assert in P; TLC
+/// evaluates P on x = 0, stops on Inv (exit 12) and never reaches x = 2. Because warpspec
+/// does not know TLC's initial-state enumeration order when >1 initial state fails, it must
+/// refuse cleanly (exit 1) and never report P's unreached error on x = 2 (exit 75)
+const UNKNOWN_INIT_STOP: &str = "---- MODULE UnknownInitStop ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \\in {0, 1, 2}
+Next == UNCHANGED x
+Inv == x = 2
+P == IF x = 2 THEN Assert(FALSE, \"later witness fault\") ELSE x = 2
+====
+";
+
+/// TLC (2026.11.28): only x = 1 breaks Inv and P never holds or fails, so exit 12 with
+/// `[P |-> 0]` regardless of initial-state order
+const ORDER_INIT_STOP: &str = "---- MODULE OrderInitStop ----
+EXTENDS Naturals, TLC, _Possible
+VARIABLE x
+Init == x \\in 0..3
+Next == UNCHANGED x
+Inv == x # 1
+P == x = 9
+====
+";
+
+/// TLC (2026.12.04): x = 1 breaks I before Next's Assert fails on x = 2, exit 12 with
+/// 2 / 2 / 0 at depth 2; rebuilding the step to x = 1 raises the Assert, so TLC prints only
+/// x = 0 and then the error
+const NEXT_AFTER_INVARIANT: &str = "---- MODULE NextAfterInvariant ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' \\in {1, 2} /\\ IF x' = 1 THEN TRUE ELSE Assert(FALSE, \"late\")
+I == x # 1
+Seen == x = 1
+Late == x = 2
+====
+";
+
+/// TLC (2026.11.28): Big's x = 2 breaks Small before Div divides by zero, exit 12 with the
+/// whole trace, since TLC rebuilds the step from Big alone, `[Seen |-> 1, Never |-> 0]`,
+/// 2 / 2 / 0 at depth 2
+const LATER_ACTION: &str = "---- MODULE LaterAction ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Big == x' = 2
+Div == x' = 1 \\div x
+Next == Big \\/ Div
+Small == x < 2
+Seen == x = 2
+Never == x = 3
+====
+";
+
+/// TLC (2026.12.04): x = 0's successor x = 1 \div 0 fails before x = 1 deadlocks, exit 255
+/// with the trace x = 0 and 2 / 2 / 1 at depth 1
+const HEAD_FAULT: &str = "---- MODULE WitnessHeadFault ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \\in {0, 1}
+Next == x = 0 /\\ x' = 1 \\div x
+P == x = 0
+====
+";
+
+/// TLC (2026.12.04): x = 1 breaks I, then rebuilding that step meets the Assert on x = 2:
+/// exit 12, x = 0 and the error printed, 2 / 2 / 0 at depth 2, and no `_Counts` printed
+const FAULT_ORDER: &str = "---- MODULE WitnessFaultOrder ----
+EXTENDS Naturals, TLC, TLCExt, _Possible
+VARIABLE x
+Init == x = 0
+Next == x' \\in {1, 2} /\\ (x' = 1 \\/ Assert(FALSE, \"Next fault\"))
+I == x # 1
+P == x >= 0
+Post == PrintT(_Counts)
+====
+";
+
+/// TLC (2026.12.05): on x = 1, P raises Assert("first witness fault") BEFORE TLC checks I or
+/// rebuilds the step (where the late Next fault lives): exit 14, 2 / 1 / 0; warpspec must
+/// replay P even when the trace cannot be rebuilt and refuse cleanly (exit 1) rather than
+/// reporting I + rebuild error
+const WITNESS_BEFORE_REBUILD: &str = "---- MODULE WitnessBeforeRebuild ----
+EXTENDS Naturals, TLC, _Possible
+VARIABLE x
+Init == x = 0
+Next == x' \\in {1, 2} /\\ (x' = 1 \\/ Assert(FALSE, \"late Next fault\"))
+I == x # 1
+P == x = 0 \\/ Assert(FALSE, \"first witness fault\")
+Post == PrintT(_Counts)
+====
+";
+
+/// TLC (2026.12.05): P raises an Assert on the initial state x = 0 BEFORE the search ever
+/// reaches x = 1 (which violates I and fails rebuilding the step): exit 75
+const WITNESS_INIT_BEFORE_REBUILD: &str = "---- MODULE WitnessInitBeforeRebuild ----
+EXTENDS Naturals, TLC, _Possible
+VARIABLE x
+Init == x = 0
+Next == x' \\in {1, 2} /\\ (x' = 1 \\/ Assert(FALSE, \"late Next fault\"))
+I == x # 1
+P == Assert(FALSE, \"init witness fault\")
+Post == PrintT(_Counts)
+====
+";
+
+/// TLC (2026.12.04): exit 12 at x = 0 from n = 3, 4 / 3 / 2 at depth 2, `[Seen |-> 1]`; the
+/// successors Keep prunes sit between those the witness search traces, so pairing them by
+/// position alone counts a witness where TLC does not
+const CURSOR_GAP: &str = "---- MODULE WitnessCursorGap ----
+EXTENDS Naturals, TLC, TLCExt, _Possible
+VARIABLE x, n
+Init == x = 2 /\\ n \\in {3, 4}
+Next == \\E i \\in 1..n: x' = i % 2 /\\ UNCHANGED n
+Keep == x # 0
+I == x # 0
+Seen == x = 1
+Post == PrintT(_Counts)
+====
+";
+
+/// The exit code and report of checking `tla` with `cfg` on `backend`, one thread
+fn check(
+    dir: &std::path::Path,
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    backend: &str,
+) -> (Option<i32>, Value) {
+    check_with(dir, name, tla, cfg, backend, &[])
+}
+
+/// As [`check`], with the further options `more`
+fn check_with(
+    dir: &std::path::Path,
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    backend: &str,
+    more: &[&str],
+) -> (Option<i32>, Value) {
+    let (spec, conf) = write_spec(dir, name, tla, cfg);
+    let mut args = vec![
+        "check",
+        arg(&spec),
+        arg(&conf),
+        "--cpu",
+        "--cpu-backend",
+        backend,
+        "--threads",
+        "1",
+        "--json",
+    ];
+    args.extend_from_slice(more);
+    let out = run(&args);
+    (out.status.code(), json(&out))
+}
+
+/// The search's totals where it stopped, as TLC prints them
+fn stopped(v: &Value) -> Value {
+    let s = &v["runner"]["stopped_bfs"];
+    json!([s["generated"], s["distinct"], s["queue"], s["depth"]])
+}
+
+/// The trace's states, as the values of `x`
+fn xs(v: &Value) -> Vec<Value> {
+    v["trace"]
+        .as_array()
+        .map(|t| t.iter().map(|s| s["vars"]["x"].clone()).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_witness_search_reports_the_failure_tlc_meets_first() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for b in BACKENDS {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE Seen Never\n";
+        let (code, v) = check(dir.path(), "InvBeforeDeadlock", INV_BEFORE_DEADLOCK, cfg, b);
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["result"], "violation", "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+        assert_eq!(xs(&v), [json!(0), json!(2)], "{b}: {v}");
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!(["[Seen |-> 1, Never |-> 0]"]),
+            "{b}: {v}"
+        );
+
+        let cfg = "INIT Init\nNEXT Next\nINVARIANTS A B\n_POSSIBLE Seen Late\n";
+        let (code, v) = check(dir.path(), "InvOrder", INV_ORDER, cfg, b);
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "B", "{b}: {v}");
+        assert_eq!(xs(&v), [json!(0), json!(1)], "{b}: {v}");
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!(["[Seen |-> 1, Late |-> 0]"]),
+            "{b}: {v}"
+        );
+    }
+}
+
+#[test]
+fn a_witness_search_stops_where_tlc_does_with_its_totals() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill).to_string();
+    for b in BACKENDS {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT I\nPROPERTY A\n_POSSIBLE Seen Late\n";
+        let (code, v) = check(dir.path(), "ActionFirst", ACTION_FIRST, cfg, b);
+        assert_eq!(code, Some(13), "{b}: {v}");
+        assert_eq!(
+            v["violation"],
+            json!({"kind": "action", "property": "A"}),
+            "{b}: {v}"
+        );
+        assert_eq!(xs(&v), [json!(0), json!(1)], "{b}: {v}");
+        assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b}: {v}");
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!(["[Seen |-> 1, Late |-> 0]"]),
+            "{b}: {v}"
+        );
+
+        let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT I\n_POSSIBLE P\n";
+        let (code, v) = check(dir.path(), "PrunedBeforeStop", PRUNED_BEFORE_STOP, cfg, b);
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "I", "{b}: {v}");
+        assert_eq!(xs(&v), [json!(0), json!(2)], "{b}: {v}");
+        assert_eq!(stopped(&v), json!([3, 2, 0, 2]), "{b}: {v}");
+
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Small\n_POSSIBLE Seen Never\n";
+        let (code, v) = check(dir.path(), "LaterAction", LATER_ACTION, cfg, b);
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Small", "{b}: {v}");
+        assert_eq!(xs(&v), [json!(0), json!(2)], "{b}: {v}");
+        assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b}: {v}");
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!(["[Seen |-> 1, Never |-> 0]"]),
+            "{b}: {v}"
+        );
+
+        // the witness search keeps every state, so the compact and spilling stores refuse it
+        let _ = std::fs::remove_dir_all(&spill);
+        let modes: [&[&str]; 2] = [
+            &["--compact", "16", "--skip-liveness"],
+            &[
+                "--compact",
+                "16",
+                "--slots",
+                "64",
+                "--spill",
+                &spill,
+                "--spill-ram",
+                "0",
+                "--skip-liveness",
+            ],
+        ];
+        for mode in modes {
+            let (code, v) = check_with(
+                dir.path(),
+                "PrunedBeforeStop",
+                PRUNED_BEFORE_STOP,
+                cfg,
+                b,
+                mode,
+            );
+            assert_eq!(code, Some(1), "{b} {mode:?}: {v}");
+            assert_eq!(v["error"]["kind"], "usage", "{b} {mode:?}: {v}");
+            assert_eq!(v["violation"], Value::Null, "{b} {mode:?}: {v}");
+        }
+    }
+}
+
+#[test]
+fn a_stop_only_tlc_can_place_is_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for b in BACKENDS {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANTS A B\n_POSSIBLE Never\n";
+        let (code, v) = check(dir.path(), "InitFirst", INIT_FIRST, cfg, b);
+        assert_eq!(code, Some(1), "{b}: {v}");
+        assert_eq!(v["violation"], Value::Null, "{b}: {v}");
+        assert_eq!(
+            v["postcondition"]["checked"][0]["outcome"], "unknown",
+            "{b}: {v}"
+        );
+        assert_eq!(v["postcondition"]["printed"], json!([]), "{b}: {v}");
+
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE P\n";
+        let (code, v) = check(dir.path(), "UnknownInitStop", UNKNOWN_INIT_STOP, cfg, b);
+        assert_eq!(code, Some(1), "{b} UnknownInitStop: {v}");
+        assert_eq!(v["violation"], Value::Null, "{b} UnknownInitStop: {v}");
+        assert_eq!(
+            v["postcondition"]["checked"][0]["outcome"], "unknown",
+            "{b} UnknownInitStop: {v}"
+        );
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!([]),
+            "{b} UnknownInitStop: {v}"
+        );
+
+        let (code, v) = check(dir.path(), "OrderInitStop", ORDER_INIT_STOP, cfg, b);
+        assert_eq!(code, Some(12), "{b} OrderInitStop: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b} OrderInitStop: {v}");
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!(["[P |-> 0]"]),
+            "{b} OrderInitStop: {v}"
+        );
+    }
+}
+
+#[test]
+fn an_error_in_next_counts_where_tlc_meets_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    for b in BACKENDS {
+        // TLC exits 255 for this division by zero; warpspec reports every error evaluating
+        // Next as 75, as it does without _POSSIBLE
+        let cfg = "INIT Init\nNEXT Next\n_POSSIBLE P\n";
+        let (code, v) = check(d, "WitnessHeadFault", HEAD_FAULT, cfg, b);
+        assert_eq!(code, Some(75), "{b}: {v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{b}: {v}");
+        assert_eq!(v["violation"], Value::Null, "{b}: {v}");
+        assert_eq!(xs(&v), [json!(0)], "{b}: {v}");
+        assert_eq!(stopped(&v), json!([2, 2, 1, 1]), "{b}: {v}");
+
+        let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT I\n_POSSIBLE Seen\nPOSTCONDITION Post\n";
+        let (code, v) = check(d, "WitnessCursorGap", CURSOR_GAP, cfg, b);
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "I", "{b}: {v}");
+        assert_eq!(xs(&v), [json!(2), json!(0)], "{b}: {v}");
+        assert_eq!(v["trace"][1]["vars"]["n"], 3, "{b}: {v}");
+        assert_eq!(stopped(&v), json!([4, 3, 2, 2]), "{b}: {v}");
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!(["[Seen |-> 1]"]),
+            "{b}: {v}"
+        );
+    }
+}
+
+#[test]
+fn an_error_rebuilding_the_last_step_keeps_the_verdict() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    for (name, tla, cfg) in [
+        (
+            "WitnessFaultOrder",
+            FAULT_ORDER,
+            "INIT Init\nNEXT Next\nINVARIANT I\n_POSSIBLE P\nPOSTCONDITION Post\n",
+        ),
+        (
+            "NextAfterInvariant",
+            NEXT_AFTER_INVARIANT,
+            "INIT Init\nNEXT Next\nINVARIANT I\n_POSSIBLE Seen Late\n",
+        ),
+    ] {
+        for b in BACKENDS {
+            let (code, v) = check(d, name, tla, cfg, b);
+            assert_eq!(code, Some(12), "{b} {name}: {v}");
+            assert_eq!(v["violation"]["property"], "I", "{b} {name}: {v}");
+            assert_eq!(xs(&v), [json!(0), json!(1)], "{b} {name}: {v}");
+            assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b} {name}: {v}");
+            assert_eq!(v["postcondition"], Value::Null, "{b} {name}: {v}");
+
+            let dump = d.join(format!("{name}.{b}.trace.json"));
+            let _ = std::fs::remove_file(&dump);
+            let (code, text) = crate::support::tlc(d, b, &["-dumpTrace", "json", arg(&dump), name]);
+            assert_eq!(code, Some(12), "{b} {name}: {text}");
+            assert!(
+                !dump.exists(),
+                "{b} {name}: dump written despite rebuild error"
+            );
+            assert_eq!(
+                crate::support::between(
+                    &text,
+                    "Error: Invariant I is violated.",
+                    "2 states generated"
+                ),
+                "Error: Invariant I is violated.\nError: The behavior up to this point is:\n\
+                 State 1: <Initial predicate>\nx = 0\n\n\
+                 Error: TLC threw an unexpected exception.\n\
+                 This was probably caused by an error in the spec or model.\n\
+                 See the User Output or TLC Console for clues to what happened.\n\
+                 The exception was a tlc2.tool.EvalException\n\
+                 : The first argument of Assert evaluated to FALSE rebuilding the trace's last step.",
+                "{b} {name}: {text}"
+            );
+            assert!(
+                text.contains(
+                    "2 states generated, 2 distinct states found, 0 states left on queue."
+                ) && !text.contains("[P |->")
+                    && !text.contains("[Seen |->"),
+                "{b} {name}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT I\n_POSSIBLE P\nPOSTCONDITION Post\n";
+    for b in BACKENDS {
+        let (code, v) = check(d, "WitnessBeforeRebuild", WITNESS_BEFORE_REBUILD, cfg, b);
+        assert_eq!(code, Some(1), "{b} WitnessBeforeRebuild: {v}");
+        assert_eq!(v["result"], "stopped", "{b} WitnessBeforeRebuild: {v}");
+        assert_eq!(v["violation"], Value::Null, "{b} WitnessBeforeRebuild: {v}");
+        assert_eq!(v["trace"], Value::Null, "{b} WitnessBeforeRebuild: {v}");
+        assert_eq!(
+            v["postcondition"]["checked"][0]["outcome"], "failed",
+            "{b} WitnessBeforeRebuild: {v}"
+        );
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!([]),
+            "{b} WitnessBeforeRebuild: {v}"
+        );
+        assert!(
+            !v["notes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|n| n.as_str().is_some_and(|s| s.contains("rebuilding"))),
+            "{b} WitnessBeforeRebuild: stale rebuild note in {v}"
+        );
+
+        let dump = d.join(format!("WitnessBeforeRebuild.{b}.trace.json"));
+        let _ = std::fs::remove_file(&dump);
+        let (code, text) = crate::support::tlc(
+            d,
+            b,
+            &["-dumpTrace", "json", arg(&dump), "WitnessBeforeRebuild"],
+        );
+        assert_eq!(code, Some(1), "{b} WitnessBeforeRebuild tlc: {text}");
+        assert!(!dump.exists(), "{b} WitnessBeforeRebuild: dump written");
+        assert!(
+            text.contains("_POSSIBLE P:"),
+            "{b} WitnessBeforeRebuild tlc: {text}"
+        );
+        assert!(
+            !text.contains("Invariant I is violated.")
+                && !text.contains("rebuilding the trace's last step")
+                && !text.contains("2 states generated")
+                && !text.contains("[P |->"),
+            "{b} WitnessBeforeRebuild tlc: {text}"
+        );
+
+        let (code, v) = check(
+            d,
+            "WitnessInitBeforeRebuild",
+            WITNESS_INIT_BEFORE_REBUILD,
+            cfg,
+            b,
+        );
+        assert_eq!(code, Some(75), "{b} WitnessInitBeforeRebuild: {v}");
+        assert_eq!(
+            v["error"]["kind"], "possible_evaluation",
+            "{b} WitnessInitBeforeRebuild: {v}"
+        );
+        assert_eq!(
+            v["violation"],
+            Value::Null,
+            "{b} WitnessInitBeforeRebuild: {v}"
+        );
+        assert_eq!(v["trace"], Value::Null, "{b} WitnessInitBeforeRebuild: {v}");
+
+        let (code, text) = crate::support::tlc(d, b, &["WitnessInitBeforeRebuild"]);
+        assert_eq!(code, Some(75), "{b} WitnessInitBeforeRebuild tlc: {text}");
+        assert!(
+            !text.contains("Invariant I is violated.")
+                && !text.contains("rebuilding the trace's last step")
+                && !text.contains("2 states generated")
+                && !text.contains("[P |->"),
+            "{b} WitnessInitBeforeRebuild tlc: {text}"
+        );
+    }
+}
+
+/// A later CONSTRAINT or ACTION_CONSTRAINT fault does not run during TLC's trace rebuild, so
+/// the counterexample trace stays whole and POSTCONDITION runs; a subsequent Next-stage fault
+/// in the same action after a CONSTRAINT fault still triggers trace rebuild failure
+#[test]
+fn a_later_constraint_fault_does_not_truncate_the_trace_rebuild() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let spec = |name: &str| {
+        format!(
+            "\
+---- MODULE {name} ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' \\in {{1, 2, 3}}
+NextWithThird == x' \\in {{1, 2, 3}} /\\ (x' = 3 => Assert(FALSE, \"THIRD-NEXT\"))
+Inv == x # 1
+C == IF x \\in {{2, 3}} THEN Assert(FALSE, \"LATER-STATE-CONSTRAINT\") ELSE TRUE
+A == IF x' \\in {{2, 3}} THEN Assert(FALSE, \"LATER-ACTION-CONSTRAINT\") ELSE TRUE
+P == x' > 0
+Post == PrintT(<<\"REBUILD-POST\", TLCGet(\"level\")>>)
+====
+"
+        )
+    };
+    let clean_cfgs = [
+        (
+            "RebuildPruneState",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT C\n_POSSIBLE P\nPOSTCONDITION Post\n",
+        ),
+        (
+            "RebuildPruneAction",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nACTION_CONSTRAINT A\n_POSSIBLE P\nPOSTCONDITION Post\n",
+        ),
+    ];
+    for (name, cfg) in clean_cfgs {
+        let src = spec(name);
+        for b in BACKENDS {
+            let (code, v) = check(d, name, &src, cfg, b);
+            assert_eq!(code, Some(12), "{b} {name}: {v}");
+            assert_eq!(v["result"], "violation", "{b} {name}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{b} {name}: {v}");
+            assert_eq!(
+                v["trace"].as_array().map(Vec::len),
+                Some(2),
+                "{b} {name}: {v}"
+            );
+            assert_eq!(v["trace"][1]["vars"]["x"], 1, "{b} {name}: {v}");
+            assert_eq!(
+                v["postcondition"]["printed"],
+                json!(["<<\"REBUILD-POST\", 0>>"]),
+                "{b} {name}: {v}"
+            );
+            let (code, text) = crate::support::tlc(d, b, &[name]);
+            assert_eq!(code, Some(12), "{b} {name} tlc: {text}");
+            assert!(
+                text.contains("State 2: <Next>\nx = 1")
+                    && text.contains("<<\"REBUILD-POST\", 0>>")
+                    && text.contains(
+                        "2 states generated, 2 distinct states found, 0 states left on queue."
+                    )
+                    && !text.contains("unexpected exception"),
+                "{b} {name} tlc: {text}"
+            );
+        }
+    }
+    // x = 2 fails CONSTRAINT, then x = 3 fails in Next of the same action: TLC hits x = 3's
+    // Next Assert during trace rebuild, truncating to x = 0 and skipping POSTCONDITION
+    let mixed_cfg = "INIT Init\nNEXT NextWithThird\nINVARIANT Inv\nCONSTRAINT C\n_POSSIBLE P\nPOSTCONDITION Post\n";
+    let mixed_src = spec("RebuildPruneThenNext");
+    for b in BACKENDS {
+        let (code, v) = check(d, "RebuildPruneThenNext", &mixed_src, mixed_cfg, b);
+        assert_eq!(code, Some(12), "{b} RebuildPruneThenNext: {v}");
+        assert_eq!(v["result"], "violation", "{b} RebuildPruneThenNext: {v}");
+        assert_eq!(
+            v["runner"]["trace_rebuild"], "assert",
+            "{b} RebuildPruneThenNext: {v}"
+        );
+        assert_eq!(
+            v["postcondition"],
+            Value::Null,
+            "{b} RebuildPruneThenNext: {v}"
+        );
+        let (code, text) = crate::support::tlc(d, b, &["RebuildPruneThenNext"]);
+        assert_eq!(code, Some(12), "{b} RebuildPruneThenNext tlc: {text}");
+        assert!(
+            text.contains("rebuilding the trace's last step")
+                && !text.contains("State 2")
+                && !text.contains("REBUILD-POST"),
+            "{b} RebuildPruneThenNext tlc: {text}"
+        );
+    }
+}
+
+/// `--tlc-ints` replays a CONSTRAINT overflow on the generated successor and an
+/// ACTION_CONSTRAINT overflow on `(source, successor)` in exact, compact, spill, labeled and
+/// simulate modes, never evaluating an unreached expression in Next from the successor
+#[test]
+fn constraint_int_overflow_explains_the_constraint_across_modes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let spec = |name: &str| {
+        format!(
+            "\
+---- MODULE {name} ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = (IF x = 0 THEN 1 ELSE (2147483647 * (x + 1)))
+SafeNext == x' = 1 - x
+C == x = 0 \\/ 2147483647 + x > 0
+A == x' = 0 \\/ 2147483647 + x' > 0
+P == x' = 0
+====
+"
+        )
+    };
+    let cases = [
+        ("StateOnly", "INIT Init\nNEXT Next\nCONSTRAINT C\n", false),
+        (
+            "StatePossible",
+            "INIT Init\nNEXT Next\nCONSTRAINT C\n_POSSIBLE P\n",
+            true,
+        ),
+        (
+            "ActionOnly",
+            "INIT Init\nNEXT Next\nACTION_CONSTRAINT A\n",
+            false,
+        ),
+        (
+            "ActionPossible",
+            "INIT Init\nNEXT Next\nACTION_CONSTRAINT A\n_POSSIBLE P\n",
+            true,
+        ),
+        (
+            "SafeStatePossible",
+            "INIT Init\nNEXT SafeNext\nCONSTRAINT C\n_POSSIBLE P\n",
+            true,
+        ),
+        (
+            "SafeActionPossible",
+            "INIT Init\nNEXT SafeNext\nACTION_CONSTRAINT A\n_POSSIBLE P\n",
+            true,
+        ),
+    ];
+    for (name, cfg, labeled) in cases {
+        let tla = d.join(format!("{name}.tla"));
+        let cfg_p = d.join(format!("{name}.cfg"));
+        std::fs::write(&tla, spec(name)).expect("write spec");
+        std::fs::write(&cfg_p, cfg).expect("write cfg");
+        for b in BACKENDS {
+            let modes: &[(&str, &[&str])] = if labeled {
+                &[("exact", &[])]
+            } else {
+                &[
+                    ("exact", &[]),
+                    ("compact", &["--compact", "64"]),
+                    ("spill", &["--compact", "64", "--spill-ram", "0"]),
+                ]
+            };
+            for (mode, extra) in modes {
+                let spill_dir = d.join(format!("spill-{name}-{b}-{mode}"));
+                let mut args = vec![
+                    "check",
+                    "--json",
+                    "--tlc-ints",
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    b,
+                ];
+                let tla_s = arg(&tla);
+                let cfg_s = arg(&cfg_p);
+                args.push(tla_s);
+                args.push(cfg_s);
+                args.extend_from_slice(extra);
+                let spill_s = arg(&spill_dir);
+                if *mode == "spill" {
+                    args.push("--spill");
+                    args.push(spill_s);
+                }
+                let out = run(&args);
+                assert_eq!(
+                    out.status.code(),
+                    Some(255),
+                    "{name} {b} {mode}: {}",
+                    crate::harness::stdout(&out)
+                );
+                let v = json(&out);
+                assert_eq!(v["error"]["kind"], "int_overflow", "{name} {b} {mode}: {v}");
+                assert_eq!(
+                    v["error"]["computing"], "2147483647+1",
+                    "{name} {b} {mode}: {v}"
+                );
+                assert_eq!(
+                    v["trace"].as_array().map(Vec::len),
+                    Some(2),
+                    "{name} {b} {mode}: {v}"
+                );
+                assert_eq!(v["trace"][1]["vars"]["x"], 1, "{name} {b} {mode}: {v}");
+            }
+        }
+    }
+    // simulate mode ends the trace at State 1 (matching TLC -simulate) while still explaining
+    // the CONSTRAINT and ACTION_CONSTRAINT integer overflow
+    for name in ["StateOnly", "ActionOnly"] {
+        let tla = d.join(format!("{name}.tla"));
+        let cfg_p = d.join(format!("{name}.cfg"));
+        for b in BACKENDS {
+            let out = run(&[
+                "check",
+                "--json",
+                "--tlc-ints",
+                "--simulate",
+                "--seed",
+                "1",
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                b,
+                arg(&tla),
+                arg(&cfg_p),
+            ]);
+            assert_eq!(
+                out.status.code(),
+                Some(255),
+                "sim {name} {b}: {}",
+                crate::harness::stdout(&out)
+            );
+            let v = json(&out);
+            assert_eq!(v["error"]["kind"], "int_overflow", "sim {name} {b}: {v}");
+            assert_eq!(
+                v["error"]["computing"], "2147483647+1",
+                "sim {name} {b}: {v}"
+            );
+            assert_eq!(
+                v["trace"].as_array().map(Vec::len),
+                Some(1),
+                "sim {name} {b}: {v}"
+            );
+            assert_eq!(v["trace"][0]["vars"]["x"], 0, "sim {name} {b}: {v}");
+        }
+    }
+}
+
+/// `warpspec check --simulate --seed 1` preserves explicit seed provenance and refuses fixed-seed
+/// `RandomElement` draws identically to `warpspec tlc -simulate -seed 1` (TLC 2026.11.28:
+/// `SeedVerdict` with `-seed 1` draws 731 and exits 12)
+#[test]
+fn check_simulate_preserves_explicit_seed_provenance() {
+    let spec = "cli/tests/specs/tlc/SeedVerdict.tla";
+    for b in BACKENDS {
+        let out = run(&[
+            "check",
+            "--json",
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--simulate",
+            "--seed",
+            "1",
+            "--threads",
+            "1",
+            spec,
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{b}: {v}");
+        assert_eq!(v["result"], "stopped", "{b}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("RandomElement under -seed 1"),
+            "{b}: {v}"
+        );
+        // without --seed, warpspec picks a random seed and is not refused
+        let out = run(&[
+            "check",
+            "--json",
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--simulate",
+            "--threads",
+            "1",
+            spec,
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+    }
+}
+
+/// When both a kept initial state and a CONSTRAINT-pruned one fail an invariant, simulation
+/// stops at the one Init generates first (`init_at`), as TLC 2026.11.28 checks `x = 0` first
+/// and reports `IA` on it
+#[test]
+fn simulation_stops_at_the_first_failing_initial_state_kept_or_pruned() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let tla = d.join("ReviewSimInit.tla");
+    let cfg = d.join("ReviewSimInit.cfg");
+    std::fs::write(
+        &tla,
+        "\
+---- MODULE ReviewSimInit ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \\in 0..1
+Next == x' = x
+C == x = 1
+IA == x # 0
+IB == x # 1
+====
+",
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANTS IA IB\n",
+    )
+    .unwrap();
+    for b in BACKENDS {
+        let out = run(&[
+            "check",
+            "--json",
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--simulate",
+            "--seed",
+            "1",
+            "--threads",
+            "1",
+            arg(&tla),
+            arg(&cfg),
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "check {b}: {v}");
+        assert_eq!(v["violation"]["property"], "IA", "check {b}: {v}");
+        assert_eq!(
+            v["trace"].as_array().map(Vec::len),
+            Some(1),
+            "check {b}: {v}"
+        );
+        assert_eq!(v["trace"][0]["vars"]["x"], 0, "check {b}: {v}");
+        assert_eq!(v["trace"][0]["pruned"], true, "check {b}: {v}");
+
+        let (code, text) =
+            crate::support::tlc(d, b, &["-simulate", "num=1", "-seed", "1", "ReviewSimInit"]);
+        assert_eq!(code, Some(12), "tlc {b}: {text}");
+        assert!(
+            text.contains("Invariant IA is violated") && !text.contains("Invariant IB is violated"),
+            "tlc {b}: {text}"
+        );
+    }
+}
+
+/// Simulation checks invariants and `[][A]_v` action properties per successor in generation order
+/// (TLC 2026.11.28: `ReviewOrder` reports `Prop` on `x = 1`, exit 13, 2 generated; `SimAssert`
+/// exits 255 with 2 generated and `State 1: x = 0`)
+#[test]
+fn simulation_checks_successors_in_generation_order_and_constraint_assert_exits_255() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let tla = d.join("ReviewOrder.tla");
+    let order_cfg = d.join("ReviewOrder.cfg");
+    let assert_cfg = d.join("SimAssert.cfg");
+    std::fs::write(
+        &tla,
+        "\
+---- MODULE ReviewOrder ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' \\in 1..2
+Inv == x # 2
+Prop == [][x' # 1]_x
+C == IF x = 1 THEN Assert(FALSE, \"constraint fails\") ELSE TRUE
+====
+",
+    )
+    .unwrap();
+    std::fs::write(
+        &order_cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n",
+    )
+    .unwrap();
+    std::fs::write(&assert_cfg, "INIT Init\nNEXT Next\nCONSTRAINT C\n").unwrap();
+
+    for b in BACKENDS {
+        // ReviewOrder: Prop on x = 1 precedes Inv on x = 2 -> exit 13, 2 generated
+        let out = run(&[
+            "check",
+            "--json",
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--simulate",
+            "--seed",
+            "1",
+            "--threads",
+            "1",
+            arg(&tla),
+            arg(&order_cfg),
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(13), "order check {b}: {v}");
+        assert_eq!(v["result"], "violation", "order check {b}: {v}");
+        assert_eq!(v["violation"]["kind"], "action", "order check {b}: {v}");
+        assert_eq!(v["violation"]["property"], "Prop", "order check {b}: {v}");
+        assert_eq!(v["trace"][1]["vars"]["x"], 1, "order check {b}: {v}");
+        assert_eq!(
+            v["simulation"]["states_generated"], 2,
+            "order check {b}: {v}"
+        );
+
+        // TLC's answer holds for any seed, as the first successor fails; under -seed warpspec
+        // refuses the step's two slots, which it cannot tell from two of TLC's actions
+        let (code, text) =
+            crate::support::tlc(d, b, &["-simulate", "num=1", "-seed", "1", "ReviewOrder"]);
+        assert_eq!(code, Some(1), "order tlc seeded {b}: {text}");
+        let (code, text) = crate::support::tlc(d, b, &["-simulate", "num=1", "ReviewOrder"]);
+        assert_eq!(code, Some(13), "order tlc {b}: {text}");
+        assert!(
+            text.contains("Action property Prop is violated.")
+                && text.contains("x = 1")
+                && text.contains("The number of states generated: 2"),
+            "order tlc {b}: {text}"
+        );
+
+        // SimAssert: constraint Assert with no successor invariants/properties -> exit 255, 2 gen
+        let out = run(&[
+            "check",
+            "--json",
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--simulate",
+            "--seed",
+            "1",
+            "--threads",
+            "1",
+            arg(&tla),
+            arg(&assert_cfg),
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(255), "assert check {b}: {v}");
+        assert_eq!(
+            v["simulation"]["states_generated"], 2,
+            "assert check {b}: {v}"
+        );
+        assert_eq!(
+            v["trace"].as_array().map(Vec::len),
+            Some(1),
+            "assert check {b}: {v}"
+        );
+        assert_eq!(v["trace"][0]["vars"]["x"], 0, "assert check {b}: {v}");
+
+        let seeded = [
+            "-simulate",
+            "num=1",
+            "-seed",
+            "1",
+            "-config",
+            "SimAssert.cfg",
+            "ReviewOrder",
+        ];
+        let (code, text) = crate::support::tlc(d, b, &seeded);
+        assert_eq!(code, Some(1), "assert tlc seeded {b}: {text}");
+        let unseeded = [&seeded[..2], &seeded[4..]].concat();
+        let (code, text) = crate::support::tlc(d, b, &unseeded);
+        assert_eq!(code, Some(255), "assert tlc {b}: {text}");
+        assert!(
+            text.contains("TLC threw an unexpected exception.")
+                && text.contains("The number of states generated: 2")
+                && !text.contains("State 2:"),
+            "assert tlc {b}: {text}"
+        );
+    }
+}
+
+/// An action generating > 1,000,000 copies of a successor hits TLC's `StateVec` trace-rebuild
+/// cap (`Too many possible next states for the last state in the trace.`), printing only the
+/// states before that step and skipping `POSTCONDITION` and `-dumpTrace`; 1,000,000 copies stays
+/// clean (TLC 2026.11.28: `ReviewTraceCap` with `N = 1024` vs `N = 1000`)
+#[test]
+fn wide_action_hitting_tlc_trace_rebuild_cap_skips_finalizers() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let tla = d.join("ReviewTraceCap.tla");
+    let cfg_over = d.join("ReviewTraceCap1024.cfg");
+    let cfg_exact = d.join("ReviewTraceCap1000.cfg");
+    std::fs::write(
+        &tla,
+        "\
+---- MODULE ReviewTraceCap ----
+EXTENDS Naturals, TLC
+CONSTANT N
+VARIABLE x
+Init == x = 0
+Next == /\\ x = 0
+        /\\ \\E i \\in 1..N : TRUE
+        /\\ \\E j \\in 1..N : TRUE
+        /\\ x' = 1
+Inv == x = 0
+After == PrintT(<<\"POST-AFTER-FAILED-TRACE\", TLCGet(\"level\")>>)
+====
+",
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg_over,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT N = 1024\nPOSTCONDITION After\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg_exact,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT N = 1000\nPOSTCONDITION After\n",
+    )
+    .unwrap();
+
+    for b in BACKENDS {
+        let dump_over = d.join(format!("cap-over-{b}.json"));
+        let (code, text) = crate::support::tlc(
+            d,
+            b,
+            &[
+                "-config",
+                "ReviewTraceCap1024.cfg",
+                "-dumpTrace",
+                "json",
+                arg(&dump_over),
+                "ReviewTraceCap",
+            ],
+        );
+        assert_eq!(code, Some(12), "over tlc {b}: {text}");
+        assert!(
+            text.contains("State 1: <Initial predicate>\nx = 0")
+                && !text.contains("State 2:")
+                && text.contains("The exception was a java.lang.RuntimeException\n: Too many possible next states for the last state in the trace.")
+                && text.contains("2 states generated, 2 distinct states found, 0 states left on queue.")
+                && !text.contains("POST-AFTER-FAILED-TRACE"),
+            "over tlc {b}: {text}"
+        );
+        assert!(!dump_over.exists(), "over tlc {b} must not write dump");
+
+        let dump_check = d.join(format!("cap-check-{b}.json"));
+        let out = run(&[
+            "check",
+            "--json",
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--threads",
+            "1",
+            "--dump-trace-json",
+            arg(&dump_check),
+            arg(&tla),
+            arg(&cfg_over),
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "over check {b}: {v}");
+        assert_eq!(
+            v["runner"]["trace_rebuild"], "too_many_next_states",
+            "over check {b}: {v}"
+        );
+        assert_eq!(v["postcondition"], Value::Null, "over check {b}: {v}");
+        assert!(!dump_check.exists(), "over check {b} must not write dump");
+
+        // right at the 1,000,000 cap (1000 * 1000), TLC rebuilds cleanly and runs finalizers
+        let dump_exact = d.join(format!("cap-exact-{b}.json"));
+        let (code, text) = crate::support::tlc(
+            d,
+            b,
+            &[
+                "-config",
+                "ReviewTraceCap1000.cfg",
+                "-dumpTrace",
+                "json",
+                arg(&dump_exact),
+                "ReviewTraceCap",
+            ],
+        );
+        assert_eq!(code, Some(12), "exact tlc {b}: {text}");
+        assert!(
+            text.contains("State 2: <Next>\nx = 1")
+                && text.contains("POST-AFTER-FAILED-TRACE")
+                && !text.contains("Too many possible next states"),
+            "exact tlc {b}: {text}"
+        );
+        assert!(dump_exact.exists(), "exact tlc {b} must write dump");
+    }
+
+    // verify --compact and --spill storage-mode parity on the 1,048,576-copy cap case
+    for (mode, extra) in [
+        ("compact", vec!["--compact", "64"]),
+        (
+            "spill",
+            vec!["--compact", "64", "--spill", arg(d), "--spill-ram", "16M"],
+        ),
+    ] {
+        let mut args = vec![
+            "check",
+            "--json",
+            "--cpu",
+            "--cpu-backend",
+            "rustc",
+            "--threads",
+            "1",
+        ];
+        args.extend(extra);
+        args.push(arg(&tla));
+        args.push(arg(&cfg_over));
+        let out = run(&args);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{mode}: {v}");
+        assert_eq!(
+            v["runner"]["trace_rebuild"], "too_many_next_states",
+            "{mode}: {v}"
+        );
+        assert_eq!(v["postcondition"], Value::Null, "{mode}: {v}");
+    }
+}

@@ -1,0 +1,3 @@
+---- MODULE PostScopeOps ----
+P == TRUE
+====

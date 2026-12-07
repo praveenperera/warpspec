@@ -158,6 +158,7 @@ mod tests {
             view: None,
             alias: None,
             postconditions: Vec::new(),
+            possible: Vec::new(),
             check_deadlock: true,
         }
     }

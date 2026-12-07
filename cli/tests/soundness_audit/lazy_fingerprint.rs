@@ -8,9 +8,7 @@
 //! overflowing the generator's stack and growing its memory a thousandfold
 
 use crate::harness::counts;
-use crate::support::{
-    BACKENDS, check, modes, stopped_counts, tier0_answers, tier0_stops, write_spec,
-};
+use crate::support::{BACKENDS, check, modes, stopped_counts, tier0_stops, write_spec};
 
 /// A spec over `x` and `y` with the definitions `defs`
 fn spec(name: &str, defs: &str) -> String {
@@ -134,13 +132,6 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
                         assert_eq!(code, Some(0), "{what}");
                         let (d, g, _) = counts(&v);
                         assert_eq!((d, g), (distinct, generated), "{what}");
-                    }
-                    // the compiled model stops where its CONSTRAINT may have raised, since
-                    // it cannot trace the successor TLC does, and tier 0, which lists the
-                    // lazy `\cap` as it builds it, declines the spec; TLC exits 75
-                    Want::Raises(_) if name == "ConstraintReadsCap" => {
-                        assert_eq!(code, Some(1), "{what}");
-                        assert_eq!(v["error"]["kind"], "generation", "{what}");
                     }
                     Want::Raises(kind) => {
                         assert_eq!(code, Some(75), "{what}");
@@ -452,11 +443,11 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         {
             let (code, v) = check(&kept_tla, &kept_cfg, backend, mode);
             let what = format!("RuntimeConstraintKept mode {i} {backend}: {v}");
-            // TLC exits 75 (next_evaluation), but the compiled model cannot tell the
-            // CONSTRAINT's register read from the fingerprint's error, so it stops, and tier 0,
-            // which lists the lazy `\cap` as it builds it, declines the spec
-            assert_eq!(code, Some(1), "{what}");
-            assert_eq!(v["error"]["kind"], "generation", "{what}");
+            if tier0_stops(backend, code, &v) {
+                continue;
+            }
+            assert_eq!(code, Some(75), "{what}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
         }
         let (code, v) = check(&reads_tla, &reads_cfg, backend, &[]);
         let what = format!("RuntimeConstraintReadsLazy {backend}: {v}");
@@ -679,7 +670,6 @@ fn an_error_past_building_a_successor_counts_it_and_comes_in_tlcs_order() {
             Some(&["0", "1"][..]),
         ),
     ];
-    let constraint_raises = ["ConstraintError", "ActionError"];
     for (name, defs, cfg, extra, want, xs) in cases {
         let (tla, cfg) = write_spec(
             dir.path(),
@@ -698,13 +688,6 @@ fn an_error_past_building_a_successor_counts_it_and_comes_in_tlcs_order() {
                     .collect();
                 let (code, v) = check(&tla, &cfg, backend, &mode);
                 let what = format!("{name} {backend} {mode:?}: {v}");
-                // a CONSTRAINT or ACTION_CONSTRAINT that raises stops the compiled model, which
-                // cannot trace the successor TLC does, so only tier 0 gives TLC's answer
-                if constraint_raises.contains(&name) && !tier0_answers(backend, &mode) {
-                    assert_eq!(code, Some(1), "{what}");
-                    assert_eq!(v["error"]["kind"], "generation", "{what}");
-                    continue;
-                }
                 assert_eq!(code, Some(75), "{what}");
                 assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
                 assert_eq!(stopped_counts(&v), want, "{what}");

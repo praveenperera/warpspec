@@ -28,7 +28,7 @@ use crate::kernels::{
     INVARIANTS_FN, Kernels, entry, entry_addr, entry_points, func_n, load_state, mov, params,
     shfl64, store_state, tid, update,
 };
-use crate::lower::{DataSet, ModuleCx, PrunedCodes, R, Sink, Val, fold_first_failure, translate};
+use crate::lower::{DataSet, ModuleCx, PrunedCodes, R, Sink, Val, translate};
 use crate::wide;
 
 const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -142,26 +142,51 @@ struct SimSink {
     rng: Reg,
     kept: Reg,
     generated: Reg,
-    kcode: Reg,
-    pcode: Reg,
+    stop_gen: Reg,
+    code: Reg,
     ovf: Reg,
+    /// Set while the pruned calls since the failing one are the rest of its branch's copies
+    tail: Reg,
     pruned: PrunedCodes,
+}
+
+impl SimSink {
+    /// Predicate true while no earlier successor in this step has failed an invariant or
+    /// overflowed
+    fn clear(&self, b: &mut Body) -> Reg {
+        let no_code = b.setp(Cmp::Eq, It::U32, self.code, 0);
+        let no_ovf = b.pnot(self.ovf);
+        b.plogic(PLogic::And, no_code, no_ovf)
+    }
 }
 
 impl Sink for SimSink {
     fn generated(&self, b: &mut Body) {
         update(b, Op2::Add, It::U32, self.generated, 1);
+        mov(b, self.tail, 0);
     }
 
     fn overflow(&self, b: &mut Body) {
-        mov(b, self.ovf, 1);
+        mov(b, self.tail, 0);
+        let clear = self.clear(b);
+        let sg = b.selp(It::U32, self.generated, self.stop_gen, clear);
+        mov(b, self.stop_gen, sg);
+        let ovf = b.plogic(PLogic::Or, self.ovf, clear);
+        mov(b, self.ovf, ovf);
     }
 
     fn emit(&self, b: &mut Body, state: Vec<Reg>) {
+        mov(b, self.tail, 0);
+        let clear = self.clear(b);
         let c = b
             .call(INVARIANTS_FN, Some(Class::B32), state.clone())
             .expect("a return register");
-        fold_first_failure(b, self.kcode, c);
+        let hit = b.setp(Cmp::Ne, It::U32, c, 0);
+        let take_inv = b.plogic(PLogic::And, clear, hit);
+        let next = b.selp(It::U32, c, self.code, take_inv);
+        mov(b, self.code, next);
+        let sg = b.selp(It::U32, self.generated, self.stop_gen, take_inv);
+        mov(b, self.stop_gen, sg);
         update(b, Op2::Add, It::U32, self.kept, 1);
         let (take, done) = (b.label(), b.label());
         let first = b.setp(Cmp::Eq, It::U32, self.kept, 1);
@@ -178,12 +203,27 @@ impl Sink for SimSink {
         b.place(done);
     }
 
+    // a branch of `m` copies calls generated() `m` times before its `m` pruned() calls, so each
+    // pruned() after the failing one moves the stop back to an earlier copy
     fn pruned(&self, b: &mut Body, code: Reg) {
+        let earlier = b.op2(Op2::Sub, It::U32, self.stop_gen, 1);
+        let back = b.selp(It::U32, earlier, self.stop_gen, self.tail);
+        mov(b, self.stop_gen, back);
+        let open = self.clear(b);
+        let head = b.pnot(self.tail);
+        let clear = b.plogic(PLogic::And, open, head);
         let (truncated, inv) = self.pruned.classify(b, code);
-        let ovf = b.plogic(PLogic::Or, self.ovf, truncated);
+        let take_ovf = b.plogic(PLogic::And, clear, truncated);
+        let ovf = b.plogic(PLogic::Or, self.ovf, take_ovf);
         mov(b, self.ovf, ovf);
-        let c = b.selp(It::U32, code, 0, inv);
-        fold_first_failure(b, self.pcode, c);
+        let take_inv = b.plogic(PLogic::And, clear, inv);
+        let next = b.selp(It::U32, code, self.code, take_inv);
+        mov(b, self.code, next);
+        let hit = b.plogic(PLogic::Or, take_ovf, take_inv);
+        let sg = b.selp(It::U32, self.generated, self.stop_gen, hit);
+        mov(b, self.stop_gen, sg);
+        let tail = b.plogic(PLogic::Or, self.tail, hit);
+        mov(b, self.tail, tail);
     }
 }
 
@@ -208,9 +248,10 @@ fn step_fn(k: &Kernels, data: &mut DataSet) -> R<Function> {
         rng: b.copy(rng),
         kept: b.imm(Class::B32, 0),
         generated: b.imm(Class::B32, 0),
-        kcode: b.imm(Class::B32, 0),
-        pcode: b.imm(Class::B32, 0),
+        stop_gen: b.imm(Class::B32, 0),
+        code: b.imm(Class::B32, 0),
         ovf: b.imm(Class::Pred, 0),
+        tail: b.imm(Class::Pred, 0),
         pruned: k.pruned,
     };
     let state = Val::Agg(s.iter().map(|&x| Val::S(x)).collect());
@@ -219,20 +260,15 @@ fn step_fn(k: &Kernels, data: &mut DataSet) -> R<Function> {
         Val::S(n) => n,
         _ => return Err("successors returns no count".into()),
     };
-    let gen64 = b.cvt(It::U64, It::U32, sink.generated);
+    let code = sink.code;
+    let inv_failed = b.setp(Cmp::Ne, It::U32, code, 0);
+    let any_fail = b.plogic(PLogic::Or, sink.ovf, inv_failed);
+    let step_gen = b.selp(It::U32, sink.stop_gen, sink.generated, any_fail);
+    let gen64 = b.cvt(It::U64, It::U32, step_gen);
     let generated = b.op2(Op2::Add, It::U64, generated, gen64);
-    let code = b.copy(sink.kcode);
-    fold_first_failure(b, code, sink.pcode);
-    // the step reports a pruned successor's failure when its code is the lowest
-    let some_p = b.setp(Cmp::Ne, It::U32, sink.pcode, 0);
-    let no_k = b.setp(Cmp::Eq, It::U32, sink.kcode, 0);
-    let lower = b.setp(Cmp::Lt, It::U32, sink.pcode, sink.kcode);
-    let either = b.plogic(PLogic::Or, no_k, lower);
-    let pruned_bad = b.plogic(PLogic::And, some_p, either);
 
     let err = b.selp(It::U64, ERR_ENCODING, 0, sink.ovf);
-    let failed = b.setp(Cmp::Ne, It::U32, code, 0);
-    let e = b.selp(It::U64, ERR_INVARIANT, 0, failed);
+    let e = b.selp(It::U64, ERR_INVARIANT, 0, inv_failed);
     update(b, Op2::Or, It::U64, err, e);
     // a successor that failed to evaluate leaves the expansion unknown, so no successor kept
     // is no deadlock then; TLC's simulator reports one where the CONSTRAINT prunes them all,
@@ -242,7 +278,7 @@ fn step_fn(k: &Kernels, data: &mut DataSet) -> R<Function> {
     let stuck = b.plogic(PLogic::Or, none, none_kept);
     let known = b.pnot(sink.ovf);
     let stuck = b.plogic(PLogic::And, stuck, known);
-    let not_bad = b.pnot(pruned_bad);
+    let not_bad = b.pnot(inv_failed);
     let stuck = b.plogic(PLogic::And, stuck, not_bad);
     let check = b.setp(Cmp::Ne, It::U64, deadlock, 0);
     let dead = b.plogic(PLogic::And, stuck, check);

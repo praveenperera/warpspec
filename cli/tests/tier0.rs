@@ -955,14 +955,16 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
             Config("the INVARIANT Hidden named in the cfg is not defined in the spec"),
         ),
         // a CONSTRAINT error, whose exit code TLC takes from the kind of error (255 for
-        // `\div` by 0), and a non-Boolean one, both of which TLC traces into the successor;
-        // the compiled tiers, which cannot, stop
+        // `\div` by 0), and a non-Boolean one, both of which TLC traces into the successor.
+        // The JIT traces the error too but, as for an error in Next, cannot tell a standard
+        // module's from another without `--tlc-ints` and exits 75, and stops on the
+        // non-Boolean one
         (
             "ConstraintError",
             &[],
             Error(255, &["0", "1"]),
             Error(255, &["0", "1"]),
-            Refused,
+            Error(75, &["0", "1"]),
         ),
         (
             "ConstraintFlag",

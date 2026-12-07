@@ -26,7 +26,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 
 /// What a driver reads about a model that runs TLC's runtime operators
 #[derive(Clone, Copy, Debug)]
@@ -37,6 +37,12 @@ pub struct RuntimeMeta {
     pub prints: bool,
     /// Replays what Init printed and set, which the generator evaluated
     pub start: fn(),
+}
+
+/// How many prints and register writes have happened, so a driver can tell whether a state's
+/// expansion did any
+pub fn effects() -> u64 {
+    EFFECTS.load(Ordering::Relaxed)
 }
 
 /// The highest recorded Init effect number a search may replay before checking an initial state,
@@ -62,6 +68,8 @@ static MUTED: AtomicU8 = AtomicU8::new(Mute::Off as u8);
 static REGS: Mutex<BTreeMap<i64, i64>> = Mutex::new(BTreeMap::new());
 /// The registers as the search started, once Init had set them
 static START: Mutex<BTreeMap<i64, i64>> = Mutex::new(BTreeMap::new());
+/// Prints and register writes done so far, which a walk compares around a state's expansion
+static EFFECTS: AtomicU64 = AtomicU64::new(0);
 /// Init's effects [`record_start`] kept, preserved so a replay from Init can step through them
 /// again in Init's order even when Init halted on a failure
 static INIT_EFFECTS: Mutex<Vec<(u64, Effect)>> = Mutex::new(Vec::new());
@@ -389,6 +397,7 @@ pub fn start_rest() {
 /// `TLCSet(i, v)` where `on`
 pub fn reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64 {
     if on && record(fx, Effect::Set(i, v)).is_some() && muted() != Mute::All && fresh(fx) {
+        EFFECTS.fetch_add(1, Ordering::Relaxed);
         regs().insert(i, v);
     }
     0
@@ -399,6 +408,10 @@ pub fn pr_begin(on: bool, fx: u64) -> u64 {
     // checked last, as `fresh` records the effect done; the model's start keeps every print
     // it reaches, muted or not, as the search does them later
     let on = on && (recording() || (muted() == Mute::Off && fresh(fx)));
+    // a print the start keeps is done later, with Init's other effects
+    if on && !recording() {
+        EFFECTS.fetch_add(1, Ordering::Relaxed);
+    }
     PRINT.with(|p| {
         let mut p = p.borrow_mut();
         p.on = on;

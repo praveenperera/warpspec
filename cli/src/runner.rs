@@ -438,17 +438,29 @@ pub struct Checkpoint {
     pub recover: Option<PathBuf>,
 }
 
-/// `--dump-dot PATH`, `--dump-states PATH` and `--coverage`, which the CPU driver alone
-/// reports
+/// `--dump-dot PATH`, `--dump-states PATH`, `--coverage` and the witness log of a cfg's
+/// `_POSSIBLE` predicates, which the CPU driver's labeled search alone writes
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Diagnostics {
     pub dump: Option<StateDump>,
     pub coverage: bool,
+    /// Where the search writes what TLC evaluates the cfg's `_POSSIBLE` predicates on
+    pub possible_log: Option<PathBuf>,
+    /// Where the runner writes `dump` until the check knows whether TLC wrote it: a
+    /// `_POSSIBLE` predicate replayed after the search may stop TLC before it wrote a state
+    pub dump_stage: Option<PathBuf>,
 }
 
 impl Diagnostics {
     pub fn any(&self) -> bool {
-        self.dump.is_some() || self.coverage
+        self.dump.is_some() || self.coverage || self.possible_log.is_some()
+    }
+
+    /// The file the runner writes the state dump to: its stage, or the dump's own path
+    fn runner_dump(&self) -> Option<(&std::path::Path, DumpFormat)> {
+        self.dump
+            .as_ref()
+            .map(|d| (self.dump_stage.as_deref().unwrap_or(&d.path), d.format))
     }
 }
 
@@ -531,6 +543,8 @@ pub struct Bfs {
     pub checkpoint: Option<Checkpoint>,
     pub gpu: bool,
     pub trace_limit: Option<u64>,
+    /// TLC's `-maxSetSize`, which caps one action's successors as TLC rebuilds a trace step
+    pub max_set_size: Option<u64>,
     /// `--continue`, which only the CPU driver takes
     pub continue_search: bool,
     pub diagnostics: Diagnostics,
@@ -539,16 +553,119 @@ pub struct Bfs {
     pub symmetry_liveness: crate::symmetry_liveness::SymmetryLiveness,
 }
 
+/// Where a simulation's seed comes from, which decides whose draws the walk makes and how the
+/// seed prints
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimSeed {
+    /// `warpspec tlc -seed N`, TLC's Java long. warpspec does not draw as TLC's simulator
+    /// does, so the CPU walk stops with an error at the first choice whose outcome depends on
+    /// a draw (`--refuse-draws`), and the GPU's walk, which cannot tell, is not used
+    Tlc(i64),
+    /// warpspec's own seed, given with `--seed` or picked at random, whose draws are its own
+    Own(u64),
+}
+
+impl SimSeed {
+    /// The bits the walk's generator is seeded with
+    pub fn bits(self) -> u64 {
+        match self {
+            Self::Tlc(s) => s as u64,
+            Self::Own(s) => s,
+        }
+    }
+
+    /// Whether the walk must refuse a choice whose outcome depends on TLC's draws
+    pub fn refuses_draws(self) -> bool {
+        matches!(self, Self::Tlc(_))
+    }
+}
+
+impl std::fmt::Display for SimSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // TLC prints its seed as the Java long it parsed
+        match self {
+            Self::Tlc(s) => write!(f, "{s}"),
+            Self::Own(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+impl serde::Serialize for SimSeed {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Tlc(v) => s.serialize_i64(*v),
+            Self::Own(v) => s.serialize_u64(*v),
+        }
+    }
+}
+
 /// `--simulate`: how many random behaviors to walk, how far, and the seed they derive from
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Simulate {
     pub traces: u64,
     /// The most steps a behavior takes after its initial state
     pub depth: u64,
-    pub seed: u64,
+    pub seed: SimSeed,
+    /// TLC's `-simulate num`, the behaviors each of its workers walks, which
+    /// `TLCGet("config").traces` reports times the workers: Long.MAX_VALUE when `warpspec tlc`
+    /// was given none, as TLC then walks until it is stopped, and None when no TLC run walks
+    /// `traces` behaviors on the run's workers
+    pub num: Option<i64>,
 }
 
 impl Simulate {
+    /// TLC's `-simulate num=N` (`num`, None when not given) on `workers` workers, each of
+    /// which walks N behaviors, or one when N is 0 or less, as a TLC worker checks its count
+    /// only after each behavior; an error when warpspec cannot count them all
+    pub fn tlc(
+        num: Option<i64>,
+        workers: crate::generator::TlcWorkers,
+        depth: u64,
+        seed: SimSeed,
+    ) -> Result<Self, String> {
+        let traces = match num {
+            // without num TLC walks until it is stopped, and warpspec walks its default
+            None => Self::DEFAULT_TRACES,
+            Some(n) => n
+                .max(1)
+                .unsigned_abs()
+                .checked_mul(u64::from(workers.get()))
+                .ok_or_else(|| {
+                    format!(
+                        "each of TLC's {} workers walks {n} behaviors, more in all than warpspec counts",
+                        workers.get()
+                    )
+                })?,
+        };
+        Ok(Self {
+            traces,
+            depth,
+            seed,
+            num: Some(num.unwrap_or(i64::MAX)),
+        })
+    }
+
+    /// warpspec's own simulation of `traces` behaviors in all on `workers` TLC workers, which
+    /// a TLC run gives only when each walks as many
+    pub fn total(
+        traces: u64,
+        workers: crate::generator::TlcWorkers,
+        depth: u64,
+        seed: SimSeed,
+    ) -> Self {
+        let w = u64::from(workers.get());
+        let num = traces
+            .is_multiple_of(w)
+            .then(|| i64::try_from(traces / w).ok())
+            .flatten();
+        Self {
+            traces,
+            depth,
+            seed,
+            num,
+        }
+    }
+
     pub const DEFAULT_TRACES: u64 = 10_000;
     /// TLC's default `-depth`
     pub const DEFAULT_DEPTH: u64 = 100;
@@ -879,7 +996,10 @@ pub fn command_for(exe: &Exe, plan: &RunPlan) -> Command {
                 .args(["--threads", &threads]);
             cmd.arg("--num-traces").arg(sim.traces.to_string());
             cmd.arg("--depth").arg(sim.depth.to_string());
-            cmd.arg("--seed").arg(sim.seed.to_string());
+            cmd.arg("--seed").arg(sim.seed.bits().to_string());
+            if sim.seed.refuses_draws() {
+                cmd.arg("--refuse-draws");
+            }
             if let Search::Replay { behavior, .. } = &plan.search {
                 cmd.arg("--replay").arg(behavior.to_string());
             }
@@ -954,33 +1074,33 @@ pub fn command_for(exe: &Exe, plan: &RunPlan) -> Command {
             if let Some(limit) = bfs.trace_limit {
                 cmd.arg("--trace-limit").arg(limit.to_string());
             }
+            if let Some(n) = bfs.max_set_size {
+                cmd.arg("--max-set-size").arg(n.to_string());
+            }
             if bfs.continue_search {
                 cmd.arg("--continue");
             }
             if !bfs.gpu {
-                match &bfs.diagnostics.dump {
-                    Some(StateDump {
-                        path,
-                        format: DumpFormat::Dot { labels, colorize },
-                    }) => {
+                match bfs.diagnostics.runner_dump() {
+                    Some((path, DumpFormat::Dot { labels, colorize })) => {
                         cmd.arg("--dump-dot").arg(path);
                         if !labels {
                             cmd.arg("--dump-dot-unlabeled");
                         }
-                        if *colorize {
+                        if colorize {
                             cmd.arg("--dump-dot-colorize");
                         }
                     }
-                    Some(StateDump {
-                        path,
-                        format: DumpFormat::States,
-                    }) => {
+                    Some((path, DumpFormat::States)) => {
                         cmd.arg("--dump-states").arg(path);
                     }
                     None => {}
                 }
                 if bfs.diagnostics.coverage {
                     cmd.arg("--coverage");
+                }
+                if let Some(path) = &bfs.diagnostics.possible_log {
+                    cmd.arg("--possible-log").arg(path);
                 }
             }
         }
@@ -1197,6 +1317,7 @@ mod tests {
                     }),
                     gpu,
                     trace_limit: None,
+                    max_set_size: None,
                     continue_search: false,
                     symmetry_liveness: SymmetryLiveness::Orbits,
                     diagnostics: Diagnostics {
@@ -1208,6 +1329,8 @@ mod tests {
                             },
                         }),
                         coverage: true,
+                        possible_log: None,
+                        dump_stage: None,
                     },
                 })),
             };
@@ -1279,6 +1402,7 @@ mod tests {
                     checkpoint,
                     gpu,
                     trace_limit: None,
+                    max_set_size: None,
                     continue_search,
                     diagnostics,
                     symmetry_liveness: SymmetryLiveness::Unreduced,
@@ -1309,6 +1433,8 @@ mod tests {
                 Diagnostics {
                     dump: None,
                     coverage: true,
+                    possible_log: None,
+                    dump_stage: None,
                 }
             ),
             "gen-cpu-bfs --model user_spec --threads 4 --live-spill-dir /c/spill --coverage"
@@ -1341,6 +1467,49 @@ mod tests {
     }
 
     #[test]
+    fn a_staged_dump_and_tlcs_set_size_reach_the_cpu_driver() {
+        let plan = RunPlan {
+            threads: 1,
+            skip_liveness: false,
+            no_deadlock: false,
+            no_trace: false,
+            search: Search::Bfs(Box::new(Bfs {
+                slots: None,
+                compact: None,
+                frontier: None,
+                spill: None,
+                auto_spill_dir: None,
+                checkpoint: None,
+                gpu: false,
+                trace_limit: None,
+                max_set_size: Some(4),
+                continue_search: false,
+                symmetry_liveness: SymmetryLiveness::Orbits,
+                diagnostics: Diagnostics {
+                    dump: Some(StateDump {
+                        path: "/out/result.dump".into(),
+                        format: DumpFormat::States,
+                    }),
+                    coverage: false,
+                    possible_log: Some("/w/possible".into()),
+                    dump_stage: Some("/w/dump".into()),
+                },
+            })),
+        };
+        let args: Vec<String> = command_for(&Exe::Built("/r".into()), &plan)
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let args = args.join(" ");
+        // the runner writes the stage, which the check moves to the dump's path
+        assert!(
+            args.contains("--dump-states /w/dump") && !args.contains("/out/result.dump"),
+            "{args}"
+        );
+        assert!(args.contains("--max-set-size 4"), "{args}");
+    }
+
+    #[test]
     fn dfid_runs_the_depth_first_driver_without_the_bfs_sizes() {
         let plan = RunPlan {
             threads: 8,
@@ -1369,7 +1538,8 @@ mod tests {
             search: Search::Simulate(Simulate {
                 traces: 500,
                 depth: 40,
-                seed: 9,
+                seed: SimSeed::Own(9),
+                num: Some(500),
             }),
         };
         let args: Vec<String> = command_for(&Exe::Built("/r".into()), &plan)
@@ -1381,6 +1551,26 @@ mod tests {
             "gen-cpu-simulate --model user_spec --threads 3 --num-traces 500 --depth 40 --seed 9 --no-trace"
         );
 
+        // TLC's seed passes its bit pattern and refuses any draw, which TLC makes its own way
+        let tlc = RunPlan {
+            search: Search::Simulate(Simulate {
+                traces: 1,
+                depth: 2,
+                seed: SimSeed::Tlc(-3),
+                num: Some(1),
+            }),
+            ..plan
+        };
+        let args: Vec<String> = command_for(&Exe::Built("/r".into()), &tlc)
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args.join(" "),
+            "gen-cpu-simulate --model user_spec --threads 3 --num-traces 1 --depth 2 --seed 18446744073709551613 --refuse-draws --no-trace"
+        );
+        assert_eq!(SimSeed::Tlc(-3).to_string(), "-3");
+
         // the replay of one behavior keeps the run's plan, so it draws what the run drew
         let replay = RunPlan {
             threads: 1,
@@ -1391,7 +1581,8 @@ mod tests {
                 sim: Simulate {
                     traces: 500,
                     depth: 40,
-                    seed: 9,
+                    seed: SimSeed::Own(9),
+                    num: Some(500),
                 },
                 behavior: 141,
             },

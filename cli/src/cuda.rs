@@ -778,7 +778,9 @@ fn search(
     }
     report.runner_log = parsed.log;
     report.runner = parsed.raw.or(ran.stopped);
-    report.stopped_bfs = parsed.stopped_bfs.or(ran.stopped_bfs);
+    report.stopped_bfs = parsed
+        .stopped_bfs
+        .or(ran.stopped_bfs.map(crate::outcome::StopTotals::Compiled));
     report.init_generated = parsed.init_generated;
     let violation = matches!(
         parsed.verdict,
@@ -907,7 +909,7 @@ fn simulate(
     let o = SimOptions {
         traces: plan.traces,
         depth: plan.depth,
-        seed: plan.seed,
+        seed: plan.seed.bits(),
         deadlock: gpu_sim::deadlock(opts, &model.meta),
         chunk: CHUNK,
     };
@@ -1074,7 +1076,7 @@ pub struct Ran {
     /// Why the kernels stopped the search, when they did
     pub stop: Option<warpspec_cuda::Stop>,
     /// TLC's counts when an error stopped the search inside Init
-    pub stopped_bfs: Option<crate::outcome::StoppedBfs>,
+    pub stopped_bfs: Option<crate::outcome::BfsTotals>,
 }
 
 impl Ran {
@@ -1097,7 +1099,7 @@ impl Ran {
                 stderr: format!("Error: {}", meta.stop_message(&stop)),
                 seconds,
                 stopped: Some(json!({ "extra": extra })),
-                stopped_bfs: crate::outcome::StoppedBfs::of_stop(meta, &stop),
+                stopped_bfs: crate::outcome::BfsTotals::of_stop(meta, &stop),
                 stop: Some(stop),
             };
         }
@@ -1268,15 +1270,13 @@ mod tests {
         );
         assert_eq!(
             ran.stopped_bfs,
-            Some(crate::outcome::StoppedBfs::Compiled(
-                crate::outcome::BfsTotals {
-                    depth: 1,
-                    generated: 2,
-                    distinct: 2,
-                    queue: 2,
-                    init: None,
-                }
-            ))
+            Some(crate::outcome::BfsTotals {
+                depth: 1,
+                generated: 2,
+                distinct: 2,
+                queue: 2,
+                init: None,
+            })
         );
     }
 

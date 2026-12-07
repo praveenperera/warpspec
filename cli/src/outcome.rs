@@ -8,6 +8,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tla_gpu_host::generated::{COMPOSED_SITE, INCOMPLETE_SITE};
 
+/// What TLC checks once the search is done, in this order: the command line's
+/// postconditions (`-postcondition`), the cfg's `_POSSIBLE` predicates, then its
+/// `POSTCONDITION`s
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AfterKind {
+    /// A `POSTCONDITION`, from the cfg or the command line
+    Postcondition,
+    /// A `_POSSIBLE` predicate, which fails when the search never witnessed it
+    Possible,
+}
+
+impl AfterKind {
+    /// The kind's name in `--json`'s `violation.kind` and `postcondition.checked[].kind`
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Postcondition => "postcondition",
+            Self::Possible => "possible",
+        }
+    }
+}
+
 /// The search's totals, as TLC reports them
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Stats {
@@ -138,15 +160,23 @@ pub enum Verdict {
     },
     /// A reachable state has no successor and the cfg checks deadlock
     Deadlock,
-    /// The check found nothing else, but a `POSTCONDITION` is FALSE or failed to evaluate
-    /// after it, which TLC exits 10 for; `message` is TLC's error, the stats the run's
+    /// The check found nothing else, but a `POSTCONDITION` is FALSE, constant, or failed to
+    /// evaluate after it, or a `_POSSIBLE` predicate was never witnessed; TLC exits 10 unless
+    /// `constant`, which exits 255 in BFS; `message` is TLC's error, the stats the run's
     PostconditionFailed {
+        kind: AfterKind,
         postcondition: String,
         message: String,
+        constant: bool,
         stats: Option<Box<Stats>>,
     },
-    /// `--continue` searched every reachable state and found these failures
-    Violations { found: Violations, stats: Stats },
+    /// `--continue` searched every reachable state and found these failures, then checked
+    /// the POSTCONDITIONs and `_POSSIBLE` predicates as `after` says
+    Violations {
+        found: Violations,
+        stats: Stats,
+        after: AfterContinue,
+    },
     /// TLC would stop with an error here too
     Error(EvalError),
     /// The check could not run to an answer
@@ -157,6 +187,9 @@ pub enum Verdict {
     /// whose checkpoint `--recover` resumes; the stats count the search so far
     Paused { stats: Stats, checkpoint: String },
 }
+
+/// Where the check that stopped a successor ran (`Next`, `CONSTRAINT`, or `ACTION_CONSTRAINT`)
+pub use tla_gpu_host::generated::Stage as CheckStage;
 
 #[derive(Clone, Debug)]
 pub enum EvalError {
@@ -187,10 +220,11 @@ pub enum EvalError {
     /// action's evaluation failed
     EncodingOverflow(OverflowSite),
     /// Computing a successor raised an error TLC raises too, with the action the
-    /// counterexample trace names
+    /// counterexample trace names and the check stage where it ran
     Next {
         action: Option<String>,
         raised: Raised,
+        stage: CheckStage,
     },
     /// Computing a successor raised an error inside an action composition `A \cdot B`,
     /// which TLC raises as its general error (exit 255), with the action the trace names
@@ -230,6 +264,10 @@ pub enum EvalError {
     /// EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_INITIAL (2102), the partial state (`null`
     /// where unassigned), no closing totals, and exit 255
     InitIncomplete(String),
+    /// Evaluating the cfg's `_POSSIBLE` predicate on an initial state failed with `message`,
+    /// which TLC raises while it still computes the initial states, before its invariants
+    /// and anything its search would find (TLC's exit 75)
+    InitPossible { predicate: String, message: String },
     /// `--tlc-ints`: an error of TLC's 32-bit integer arithmetic, such as an overflow
     Int { at: OverflowAt, error: IntError },
     /// `--tlc-ints`: a numeral outside TLC's 32-bit integers, which TLC fails on before it
@@ -302,6 +340,64 @@ pub enum InitReported {
     Invariant(String),
     /// The named PROPERTY's initial-state conjunct
     Property(String),
+}
+
+/// Which of the `_POSSIBLE` predicates' evaluations TLC made before it raised an error
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PossibleBefore {
+    /// None that can be replayed: it raised the error before any state (an ASSUME, a
+    /// numeral), on a predicate itself, or the error is warpspec's encoding limit on an
+    /// invariant, which TLC does not have
+    Nothing,
+    /// Those on the initial states it computed before the error, which it raised computing
+    /// them or checking one, in an order warpspec does not know
+    InitialStates,
+    /// Those on every initial state and on each successor its search met before the state or
+    /// step the error was raised on
+    Search,
+}
+
+impl EvalError {
+    /// Which `_POSSIBLE` evaluations TLC made before it raised this error
+    pub fn possible_before(&self) -> PossibleBefore {
+        match self {
+            // the search raised these on a state or step it met, or, without a next-state
+            // action, on the first initial state it would expand
+            Self::Next { .. }
+            | Self::Composed { .. }
+            | Self::Incomplete { .. }
+            | Self::ActionProperty { .. }
+            | Self::LivenessAtom { .. }
+            | Self::NoNextAction
+            | Self::Invariant(_)
+            | Self::InvariantReplayed(_)
+            | Self::PrunedInvariant { .. }
+            | Self::EncodingOverflow(OverflowSite::Next { .. }) => PossibleBefore::Search,
+            Self::Int { at, .. } => match at {
+                OverflowAt::Next { .. } | OverflowAt::Invariant { initial: false, .. } => {
+                    PossibleBefore::Search
+                }
+                OverflowAt::Init | OverflowAt::Invariant { initial: true, .. } => {
+                    PossibleBefore::InitialStates
+                }
+            },
+            Self::InitInvariant(_)
+            | Self::SimInitInvariant(_)
+            | Self::InitAtom(_)
+            | Self::InitTemporal { .. }
+            | Self::InitView
+            | Self::Init(_)
+            | Self::InitIncomplete(_) => PossibleBefore::InitialStates,
+            // TLC refuses these before it computes a state
+            Self::Assumption(_)
+            | Self::EncodingOverflow(OverflowSite::Invariant(_))
+            | Self::InitPossible { .. }
+            | Self::NumberTooBig { .. }
+            | Self::InvariantLevel(_)
+            | Self::Tautology
+            | Self::Temporal { .. } => PossibleBefore::Nothing,
+        }
+    }
 }
 
 /// One of TLC's errors in its 32-bit integer arithmetic, each with TLC's message
@@ -400,6 +496,49 @@ pub enum Raised {
     Error,
 }
 
+impl Raised {
+    /// The runner's name for it
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "assert" => Some(Self::Assert),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+/// Why TLC fails (or may fail) rebuilding the counterexample trace's last step
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceRebuild {
+    /// A later successor in the stop's action raises an error TLC raises too
+    Raised(Raised),
+    /// An action reached rebuilding the trace's last step passes TLC's `StateVec` cap
+    TooManyNextStates,
+    /// Whether TLC can rebuild the trace's last step cleanly is not known
+    Unknown,
+    /// Whether TLC recovers an earlier state of the trace by its fingerprint is not known
+    RecoverUnknown,
+}
+
+impl TraceRebuild {
+    /// Whether warpspec cannot tell what TLC meets, so the check stops with no verdict
+    pub fn unknown(self) -> bool {
+        matches!(self, Self::Unknown | Self::RecoverUnknown)
+    }
+}
+
+impl TraceRebuild {
+    /// Parses the runner's `trace_rebuild` JSON string
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "too_many_next_states" => Some(Self::TooManyNextStates),
+            "unknown" => Some(Self::Unknown),
+            "recover_unknown" => Some(Self::RecoverUnknown),
+            other => Raised::parse(other).map(Self::Raised),
+        }
+    }
+}
+
 /// Where an encoding overflow happened
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverflowSite {
@@ -439,6 +578,7 @@ pub enum Failure {
     Next {
         action: Option<String>,
         raised: Raised,
+        stage: CheckStage,
     },
     /// Computing a successor with the named action raised an error inside an action
     /// composition, worded as [`EvalError::Composed`]
@@ -482,9 +622,14 @@ impl Failure {
                     site: None,
                 },
             })),
-            Self::Next { action, raised } => Verdict::Error(EvalError::Next {
+            Self::Next {
+                action,
+                raised,
+                stage,
+            } => Verdict::Error(EvalError::Next {
                 action: action.clone(),
                 raised: *raised,
+                stage: *stage,
             }),
             Self::Composed { action } => Verdict::Error(EvalError::Composed {
                 action: action.clone(),
@@ -645,6 +790,21 @@ impl Found {
         };
         level.then(place)
     }
+}
+
+/// How the POSTCONDITIONs and `_POSSIBLE` predicates came out once a `--continue` search ran
+/// past its violations to its end, as TLC checks them then
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AfterContinue {
+    /// Each held, or there were none
+    #[default]
+    Held,
+    /// One failed, which TLC exits 10 for
+    Failed,
+    /// A cfg POSTCONDITION is a constant, which TLC exits 255 for in BFS
+    Constant,
+    /// warpspec cannot evaluate one, which TLC would
+    Refused,
 }
 
 /// The failures of a `--continue` search, never empty, the one that sets the exit code
@@ -881,7 +1041,9 @@ impl Verdict {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Passed(_) | Self::Simulated | Self::Built => 0,
-            Self::Error(EvalError::Assumption(_)) | Self::PostconditionFailed { .. } => 10,
+            Self::Error(EvalError::Assumption(_)) => 10,
+            Self::PostconditionFailed { constant: true, .. } => 255,
+            Self::PostconditionFailed { .. } => 10,
             Self::Deadlock => 11,
             Self::Violated { .. } => 12,
             // TLC files a violated initial-state or action property with liveness
@@ -923,6 +1085,7 @@ impl Verdict {
                 }
                 | EvalError::Incomplete { .. }
                 | EvalError::Init(_)
+                | EvalError::InitPossible { .. }
                 | EvalError::InitInvariant(_)
                 | EvalError::InvariantReplayed(_)
                 | EvalError::InitAtom(_)
@@ -972,12 +1135,19 @@ impl Verdict {
     }
 
     /// TLC's exit code under `-continue`, which searches past a violated invariant and exits
-    /// 0 when nothing else failed; any other failure stops TLC's search with its own code
+    /// 0 when nothing else failed, a POSTCONDITION after the search included; any other
+    /// failure stops TLC's search with its own code
     pub fn continued_exit_code(&self) -> u8 {
         match self {
-            Self::Violations { found, .. } => found
-                .tlc_stop()
-                .map_or(0, |f| f.failure.verdict().exit_code()),
+            // a search TLC stopped exits as that failure, and one that ran to its end as the
+            // POSTCONDITIONs checked after it
+            Self::Violations { found, after, .. } => match (found.tlc_stop(), after) {
+                (Some(f), _) => f.failure.verdict().exit_code(),
+                (None, AfterContinue::Held) => 0,
+                (None, AfterContinue::Failed) => 10,
+                (None, AfterContinue::Constant) => 255,
+                (None, AfterContinue::Refused) => StopKind::Generation.exit_code(),
+            },
             v => v.exit_code(),
         }
     }
@@ -1236,47 +1406,64 @@ pub struct RunnerOutcome {
     /// What a depth-first search counted before a failure stopped it; no other search
     /// reports its counts with a failure
     pub stopped_dfid: Option<Stats>,
-    /// Where a breadth-first search was when a failure stopped it
-    pub stopped_bfs: Option<StoppedBfs>,
+    /// TLC's totals where a failure stopped a breadth-first search
+    pub stopped_bfs: Option<StopTotals>,
     /// Generated initial states reported by the runner's summary, when present
     pub init_generated: Option<u64>,
     /// What Print and PrintT printed as the search ran, one line each
     pub prints: Vec<String>,
+    /// Why TLC fails (or may fail) rebuilding the trace's last step, after the states before it
+    pub trace_rebuild: Option<TraceRebuild>,
 }
 
-/// Breadth-first counts from a search a failure stopped, typed by where they were measured,
-/// so a compiled search's earlier snapshot is never taken for TLC's closing totals
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StoppedBfs {
-    /// TLC's closing totals, counted at the failure as TLC counts them (tier 0): the failing
-    /// successor generated and distinct but not queued, the rest of the level queued
-    AtFailure(BfsTotals),
-    /// A compiled search's own counts from before the failure, as the failing level started
-    /// or as its property check kept them, which TLC's closing totals need not match
+/// TLC's totals where a failure stopped a breadth-first search, typed by who counted them,
+/// so the JSON report keeps tier 0's apart from a compiled search's
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StopTotals {
+    /// Tier 0's, counted at the failure as TLC counts them: the failing successor generated
+    /// and distinct but not queued, the rest of the level queued
+    Tier0(BfsTotals),
+    /// The compiled runner's: one-worker TLC's where it placed the stop, or, for a GPU search
+    /// that traces its own stop, the counts as the failing level started
     Compiled(BfsTotals),
+    /// warpspec cannot give them, for this reason; never the counts the failing level started
+    /// from, which are not TLC's
+    Unknown(String),
 }
 
-impl StoppedBfs {
-    /// The counts, wherever they were measured
-    pub fn totals(&self) -> BfsTotals {
-        match *self {
-            StoppedBfs::AtFailure(t) | StoppedBfs::Compiled(t) => t,
+impl StopTotals {
+    /// The runner's `stopped_bfs` object, or its `stopped_bfs_unknown` reason
+    fn of(v: &Value) -> Option<Self> {
+        match v.get("stopped_bfs_unknown").and_then(Value::as_str) {
+            Some(why) => Some(Self::Unknown(why.to_string())),
+            None => v
+                .get("stopped_bfs")
+                .and_then(BfsTotals::of)
+                .map(Self::Compiled),
         }
     }
 
-    /// TLC's closing totals, when these are they
-    pub fn at_failure(&self) -> Option<BfsTotals> {
-        match *self {
-            StoppedBfs::AtFailure(t) => Some(t),
-            StoppedBfs::Compiled(_) => None,
+    /// The totals, when warpspec knows them, whichever tier counted them
+    pub fn exact(&self) -> Option<BfsTotals> {
+        match self {
+            Self::Tier0(t) | Self::Compiled(t) => Some(*t),
+            Self::Unknown(_) => None,
         }
     }
 
-    /// A compiled search's snapshot, when these are one
+    /// Tier 0's totals at the failure, when these are they
+    pub fn tier0(&self) -> Option<BfsTotals> {
+        match self {
+            Self::Tier0(t) => Some(*t),
+            Self::Compiled(_) | Self::Unknown(_) => None,
+        }
+    }
+
+    /// A compiled search's totals, when these are they
     pub fn compiled(&self) -> Option<BfsTotals> {
-        match *self {
-            StoppedBfs::Compiled(t) => Some(t),
-            StoppedBfs::AtFailure(_) => None,
+        match self {
+            Self::Compiled(t) => Some(*t),
+            Self::Tier0(_) | Self::Unknown(_) => None,
         }
     }
 }
@@ -1310,18 +1497,17 @@ impl Serialize for BfsTotals {
     }
 }
 
-impl StoppedBfs {
+impl BfsTotals {
     /// TLC's totals after an error inside Init, at depth 1 with the distinct states on the
-    /// queue and no count of initial states, as Init never finished; a compiled search's
-    /// counts, as every runner's `stopped_bfs` is
+    /// queue and no count of initial states, as Init never finished
     pub fn of_init_cutoff(c: warpspec_lir::meta::InitCutoff) -> Self {
-        StoppedBfs::Compiled(BfsTotals {
+        BfsTotals {
             depth: 1,
             generated: c.generated,
             distinct: c.distinct,
             queue: c.distinct,
             init: None,
-        })
+        }
     }
 
     /// TLC's totals when a GPU search's `stop` ended it inside Init with an error TLC reports
@@ -1401,6 +1587,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             stopped_bfs: None,
             init_generated,
             prints,
+            trace_rebuild: None,
         };
     }
 
@@ -1502,25 +1689,24 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         let lasso_trace = v.get("counterexample").cloned();
         // a [][A]_v property's trace is a safety trace through the step that violates it
         let trace = v.get("trace").cloned();
-        // the runner's snapshot at the stop where it gave one, such as a mid-level
-        // action-property stop; otherwise an error verdict carries no totals, so the search's
-        // stand in for TLC's closing ones, its depth the level of the step that failed, where
-        // the behavior ends. Either is a compiled search's count, never typed as TLC's own
+        // a search that placed the stop exactly (a mid-level action-property stop, or a step
+        // placed among the level's successors) gives TLC's totals at it, or why it cannot; an
+        // error verdict carries no totals otherwise, so TLC's closing ones come from the
+        // search's, its depth the level of the step that failed, where the behavior ends
         let steps = trace.as_ref().and_then(Value::as_array).map_or(0, Vec::len) as u64;
-        let stopped_bfs = v
-            .get("stopped_bfs")
-            .and_then(BfsTotals::of)
-            .map(StoppedBfs::Compiled)
-            .or_else(|| match (&verdict, stats_of(v)) {
-                (Verdict::Error(_), Some(s)) => Some(StoppedBfs::Compiled(BfsTotals {
-                    depth: s.depth.max(steps),
-                    generated: s.generated,
-                    distinct: s.distinct,
-                    queue: 0,
-                    init: Some(s.search.init),
-                })),
-                _ => None,
-            });
+        let stopped_bfs = match (&verdict, stats_of(v)) {
+            _ if v.get("stopped_bfs").is_some() || v.get("stopped_bfs_unknown").is_some() => {
+                StopTotals::of(v)
+            }
+            (Verdict::Error(_), Some(s)) => Some(StopTotals::Compiled(BfsTotals {
+                depth: s.depth.max(steps),
+                generated: s.generated,
+                distinct: s.distinct,
+                queue: 0,
+                init: Some(s.search.init),
+            })),
+            _ => None,
+        };
         return RunnerOutcome {
             verdict,
             raw,
@@ -1533,6 +1719,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             stopped_bfs,
             init_generated,
             prints,
+            trace_rebuild: None,
         };
     }
 
@@ -1586,11 +1773,11 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         ),
     };
     let stopped_dfid = raw.as_ref().and_then(stats_of).filter(|s| s.dfid.is_some());
-    let stopped_bfs = raw
+    let stopped_bfs = raw.as_ref().and_then(StopTotals::of);
+    let trace_rebuild = raw
         .as_ref()
-        .and_then(|v| v.get("stopped_bfs"))
-        .and_then(BfsTotals::of)
-        .map(StoppedBfs::Compiled);
+        .and_then(|v| v["trace_rebuild"].as_str())
+        .and_then(TraceRebuild::parse);
     RunnerOutcome {
         verdict,
         raw,
@@ -1603,6 +1790,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         stopped_bfs,
         init_generated,
         prints,
+        trace_rebuild,
     }
 }
 
@@ -1617,6 +1805,12 @@ pub(crate) fn next_failure(raw: Option<&Value>) -> EvalError {
             .and_then(|v| v["name"].as_str())
             .map(str::to_string)
     };
+    let stage = || {
+        violation
+            .and_then(|v| v["stage"].as_str())
+            .and_then(CheckStage::parse)
+            .unwrap_or(CheckStage::Next)
+    };
     let site = violation.and_then(|v| v["site"].as_u64());
     match (kind, site) {
         // the model's sites for errors TLC words apart from the rest of Next's, which no
@@ -1628,10 +1822,12 @@ pub(crate) fn next_failure(raw: Option<&Value>) -> EvalError {
         (Some("assert"), _) => EvalError::Next {
             action: action(),
             raised: Raised::Assert,
+            stage: stage(),
         },
         (Some("evaluation error"), _) => EvalError::Next {
             action: action(),
             raised: Raised::Error,
+            stage: stage(),
         },
         (Some("encoding overflow"), site) => EvalError::EncodingOverflow(OverflowSite::Next {
             action: action(),
@@ -1681,6 +1877,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         EvalError::Assumption(_)
         | EvalError::Init(_)
         | EvalError::InitIncomplete(_)
+        | EvalError::InitPossible { .. }
         | EvalError::InitView
         | EvalError::NoNextAction
         | EvalError::InitAtom(_)
@@ -1714,6 +1911,7 @@ fn continued(
         stopped_bfs: None,
         init_generated: v.get("init_generated").and_then(Value::as_u64),
         prints,
+        trace_rebuild: None,
     };
     let Some(stats) = stats else {
         return bad(
@@ -1753,7 +1951,11 @@ fn continued(
     };
     let trace = found.primary().trace.clone();
     RunnerOutcome {
-        verdict: Verdict::Violations { found, stats },
+        verdict: Verdict::Violations {
+            found,
+            stats,
+            after: AfterContinue::Held,
+        },
         raw,
         trace,
         lasso_trace: None,
@@ -1764,6 +1966,7 @@ fn continued(
         stopped_bfs: None,
         init_generated: v.get("init_generated").and_then(Value::as_u64),
         prints,
+        trace_rebuild: None,
     }
 }
 
@@ -1786,7 +1989,15 @@ fn found_of(v: &Value) -> Option<Found> {
         // the trace of a failure computing a successor tells an error TLC raises from an
         // overflow
         ("encoding_overflow", None) => match next_failure(Some(v)) {
-            EvalError::Next { action, raised } => Failure::Next { action, raised },
+            EvalError::Next {
+                action,
+                raised,
+                stage,
+            } => Failure::Next {
+                action,
+                raised,
+                stage,
+            },
             EvalError::Composed { action } => Failure::Composed { action },
             EvalError::Incomplete { action } => Failure::Incomplete { action },
             _ => Failure::EncodingOverflow(None),
@@ -1842,11 +2053,18 @@ fn split_trace_text(before: Vec<String>) -> (Vec<String>, Option<String>) {
 fn stats_of(v: &Value) -> Option<Stats> {
     let u = |k: &str| v.get(k).and_then(Value::as_u64);
     let f = |k: &str| v.get(k).and_then(Value::as_f64);
+    let generated = u("generated_all")?;
     let init = u("init")?;
     Some(Stats {
         distinct: u("distinct")?,
-        generated: u("generated_all")?,
-        depth: u("depth")?,
+        generated,
+        // TLC's depth counts the level of the initial states Init generated even when the
+        // CONSTRAINT pruned them all, which no search expands: only Init generates states
+        // before the first level, so states generated at depth 0 are those (issue #35)
+        depth: match u("depth")? {
+            0 if generated > 0 => 1,
+            d => d,
+        },
         search: SearchStats {
             init: InitTotals {
                 distinct: init,
@@ -2210,6 +2428,7 @@ mod tests {
                 Failure::Next {
                     action: Some("Boom".into()),
                     raised: Raised::Assert,
+                    stage: CheckStage::Next,
                 },
                 2,
                 first,
@@ -2340,6 +2559,7 @@ mod tests {
         let Verdict::Violations {
             ref found,
             ref stats,
+            ..
         } = out.verdict
         else {
             panic!("violations: {:?}", out.verdict)

@@ -37,6 +37,13 @@ pub enum Format {
     States,
 }
 
+/// Writes to `path` the dump of a search that met no state, as TLC leaves it when it stops
+/// before writing one: an empty file, or a DOT graph with no node
+pub fn empty(path: &Path, format: Format) -> Result<()> {
+    DumpWriter::create(path, format)?.finish().map(|_| ())
+}
+
+/// Writes the states a search meets to a file as TLC's `-dump` does
 pub struct DumpWriter {
     out: BufWriter<File>,
     path: PathBuf,

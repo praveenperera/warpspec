@@ -227,20 +227,6 @@ pub enum NoTrace {
     Final(String),
 }
 
-impl NoTrace {
-    /// The note for a check that keeps the GPU's verdict without a trace, as Metal's does; a
-    /// CUDA check has the CPU runner trace it instead
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    pub fn note(&self) -> String {
-        match self {
-            NoTrace::Gpu(why) => format!(
-                "no counterexample trace: {why}; rerun with --cpu for the CPU runner's trace"
-            ),
-            NoTrace::Final(note) => note.clone(),
-        }
-    }
-}
-
 /// The trace search's failure `e` as the reason there is no trace; `run` names what ran,
 /// for a bug's note, and `view` whether the model fingerprints its states by the cfg's VIEW
 fn no_trace<E: std::fmt::Display>(e: SearchError<E>, run: &str, view: bool) -> NoTrace {
@@ -362,9 +348,22 @@ pub fn finish(
         (Failure::Overflow, End::Overflow(_, site), Some(last))
             if *site != Some(tla_gpu_host::generated::TRUNCATED_SITE) =>
         {
-            match cpu_fault(rs, last) {
-                Some(warpspec_trace::FAULT_ASSERT) => Some(Failure::Raised { assert: true }),
-                Some(warpspec_trace::FAULT_EVAL) => Some(Failure::Raised { assert: false }),
+            let pruning = tla_gpu_host::generated::FAULT_PRUNING;
+            match cpu_fault(rs, last).map(|c| (c & !pruning, c & pruning != 0)) {
+                // TLC generated the successor whose CONSTRAINT or ACTION_CONSTRAINT check
+                // raised the error, and its trace ends there, at a state the GPU trace does not
+                // decode
+                Some((warpspec_trace::FAULT_ASSERT | warpspec_trace::FAULT_EVAL, true)) => {
+                    return Err(NoTrace::Gpu(
+                        "the error came from a CONSTRAINT or ACTION_CONSTRAINT check on a successor, which the GPU trace does not show".into(),
+                    ));
+                }
+                Some((warpspec_trace::FAULT_ASSERT, false)) => {
+                    Some(Failure::Raised { assert: true })
+                }
+                Some((warpspec_trace::FAULT_EVAL, false)) => {
+                    Some(Failure::Raised { assert: false })
+                }
                 _ => None,
             }
         }
@@ -682,5 +681,51 @@ mod tests {
         };
         let vals = decode_pruned(&read("trace_pruned_init"), &["x"], &init, end).unwrap();
         assert_eq!(vals, [Val::Int(3)]);
+    }
+
+    #[test]
+    fn pruning_fault_triggers_gpu_trace_fallback_for_both_constraint_stages() {
+        let rs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ptx/fixtures/pruning_fault.rs");
+        let layout = Layout::new(
+            1,
+            vec![warpspec_trace::layout::Var {
+                name: "x".into(),
+                lay: warpspec_trace::layout::Lay::Leaf {
+                    at: warpspec_trace::layout::Pos {
+                        word: 0,
+                        off: 0,
+                        width: 5,
+                    },
+                    ty: warpspec_trace::layout::Ty::Int { lo: 0 },
+                },
+            }],
+            vec!["Next".into(); 4],
+            vec![],
+        )
+        .expect("layout builds");
+        // x = 0 hits state CONSTRAINT Assert (FAULT_ASSERT | FAULT_CONSTRAINT = 7), and x = 1
+        // hits ACTION_CONSTRAINT div-by-zero (FAULT_EVAL | FAULT_ACTION_CONSTRAINT = 10)
+        for (x, slot, want_code) in [
+            (
+                0u64,
+                1u32,
+                warpspec_trace::FAULT_ASSERT | tla_gpu_host::generated::FAULT_CONSTRAINT,
+            ),
+            (
+                1u64,
+                2u32,
+                warpspec_trace::FAULT_EVAL | tla_gpu_host::generated::FAULT_ACTION_CONSTRAINT,
+            ),
+        ] {
+            assert_eq!(cpu_fault(&rs, &[x]), Some(want_code), "x = {x}");
+            let path = TracePath {
+                states: vec![vec![x]],
+                slots: vec![],
+                end: End::Overflow(slot, Some(0)),
+            };
+            let err = finish(&layout, &path, &Failure::Overflow, &rs)
+                .expect_err("pruning fault hands off to CPU");
+            assert!(matches!(err, NoTrace::Gpu(_)), "x = {x}: {err:?}");
+        }
     }
 }

@@ -33,22 +33,25 @@ const FORK_SITE: u64 = u64::MAX - 2;
 
 /// The first build of a state that stops the search, as [`TracedModel::first_failure`] finds
 /// it
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FirstFailure {
     /// The build left the state encoding or raised an error: the `FAULT_*` code the model's
-    /// `fault` gives (None for a model without it) and the overflow site its failed check left
+    /// `fault` gives (None for a model without it), the overflow site its failed check left,
+    /// and the cursor its slot started from (empty for a slot without one), from which the
+    /// model's `pruned_var` decodes the successor a `FAULT_PRUNING` check stopped on
     Overflow {
         slot: u32,
         fault: Option<u32>,
         site: u64,
+        it: Vec<u64>,
     },
     /// The build's successor was pruned, and its checks failed with the code asked for
     Pruned { slot: u32 },
 }
 
 impl FirstFailure {
-    pub fn slot(self) -> u32 {
-        match self {
+    pub fn slot(&self) -> u32 {
+        match *self {
             Self::Overflow { slot, .. } | Self::Pruned { slot } => slot,
         }
     }
@@ -293,6 +296,18 @@ impl TracedModel {
     /// its checks with `pruned_code` when one is given: an earlier copy of a slot stops the
     /// search before a later one of the same slot, as it does any later slot's
     pub fn first_failure(&self, s: &[u64], pruned_code: Option<u32>) -> Option<FirstFailure> {
+        self.first_failure_skipping(s, pruned_code, 0)
+    }
+
+    /// As [`Self::first_failure`], skipping any build whose `fault` code carries a bit in
+    /// `skip_fault_mask` (such as `FAULT_PRUNING`, for checks TLC does not run when
+    /// rebuilding a trace's last step)
+    pub fn first_failure_skipping(
+        &self,
+        s: &[u64],
+        pruned_code: Option<u32>,
+        skip_fault_mask: u32,
+    ) -> Option<FirstFailure> {
         assert_eq!(s.len(), self.words, "a state of the model's width");
         let mut t = vec![0u64; self.words];
         // the cursor a family's build starts from, which `fault` and `pruned` start from too
@@ -319,6 +334,9 @@ impl TracedModel {
                         },
                     }
                 });
+                if skip_fault_mask != 0 && fault.is_some_and(|c| c & skip_fault_mask != 0) {
+                    return None;
+                }
                 // a count past `MULT_MAX` on a build no check of which failed leaves the
                 // successor, not a site, in t[0]
                 let site = if r & 3 == self.overflow {
@@ -330,6 +348,7 @@ impl TracedModel {
                     slot: k,
                     fault,
                     site,
+                    it: from.to_vec(),
                 });
             }
             if r >> 2 == 0 {

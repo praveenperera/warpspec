@@ -6,7 +6,7 @@
 //! |---|---|
 //! | `CONSTANT`, `CONSTANTS` | `X = v`, `X = [M] v`, `X <- Y`, `X <- [M] Y`, `F(a, b) = v`, `F(a, b) = [M] v` |
 //! | `INIT`, `NEXT`, `SPECIFICATION`, `SYMMETRY`, `VIEW`, `ALIAS`, `_PERIODIC` | one name |
-//! | `INVARIANT(S)`, `PROPERTY`/`PROPERTIES`, `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, `POSTCONDITION(S)` | names |
+//! | `INVARIANT(S)`, `PROPERTY`/`PROPERTIES`, `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, `POSTCONDITION(S)`, `_POSSIBLE` | names |
 //! | `CHECK_DEADLOCK` | `TRUE` or `FALSE` |
 //!
 //! A value `v` is an integer from -2147483648 to 2147483647, a string without escape
@@ -59,6 +59,9 @@ pub struct Config {
     pub postconditions: Vec<Name>,
     /// `_PERIODIC`: the operator TLC evaluates periodically during the search
     pub periodic: Option<Name>,
+    /// `_POSSIBLE`: state and action predicates the search must witness at least once, in
+    /// order
+    pub possible: Vec<Name>,
     /// `CHECK_DEADLOCK`, when given; see [`Config::check_deadlock`]
     pub deadlock: Option<bool>,
 }
@@ -306,6 +309,11 @@ impl From<Error> for Diagnostic {
         e.diagnostic
     }
 }
+
+/// What TLC reports, after `Parsing or semantic analysis failed.`, when SANY rejects the module
+/// it generates for the `_POSSIBLE` predicates, as it does for a name given twice
+pub const POSSIBLE_ANALYSIS_FAILED: &str =
+    "_POSSIBLE: semantic analysis of generated module failed";
 
 /// Parses the config text `src`; `file` names it in errors
 pub fn parse(file: &str, src: &str) -> Result<Config, Error> {
@@ -599,6 +607,7 @@ enum Section {
     Alias,
     Postcondition,
     Periodic,
+    Possible,
     CheckDeadlock,
 }
 
@@ -634,6 +643,7 @@ fn section(keyword: &str) -> Option<Section> {
         "ALIAS" => Section::Alias,
         "POSTCONDITION" | "POSTCONDITIONS" => Section::Postcondition,
         "_PERIODIC" => Section::Periodic,
+        "_POSSIBLE" => Section::Possible,
         "CHECK_DEADLOCK" => Section::CheckDeadlock,
         _ => return None,
     })
@@ -768,6 +778,7 @@ impl Parser {
                             Section::Constraints => config.constraints.push(name),
                             Section::ActionConstraints => config.action_constraints.push(name),
                             Section::Postcondition => config.postconditions.push(name),
+                            Section::Possible => config.possible.push(name),
                             _ => unreachable!("a single-name section is read whole"),
                         }
                     }

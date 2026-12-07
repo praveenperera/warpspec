@@ -28,6 +28,10 @@ pub(crate) struct Act {
     pub name: Rc<str>,
     args: Option<Rc<[Value]>>,
     fixed: bool,
+    /// Which of TLC's actions it is: a hash of the disjuncts and constant `\E` bindings
+    /// taken to reach it, so two actions of one name and arguments differ. A collision only
+    /// joins two actions
+    split: u64,
 }
 
 /// A step's action as a trace names it: the operator, and the arguments TLC lists as its
@@ -53,7 +57,25 @@ impl Act {
             name: Rc::from(name),
             args: None,
             fixed: false,
+            split: 0,
         }
+    }
+
+    /// Which of TLC's actions this is, among those Next splits into
+    pub fn split(&self) -> u64 {
+        self.split
+    }
+
+    /// The action of branch `i` of a disjunction or a constant `\E`, which TLC splits into
+    /// an action of its own unless the split has ended
+    fn branch(&self, i: usize) -> Act {
+        let mut act = self.clone();
+        if !act.fixed {
+            act.split = (act.split ^ (i as u64 + 1))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .rotate_left(29);
+        }
+        act
     }
 
     /// The label a successor from this action is traced under
@@ -72,6 +94,7 @@ impl Act {
                 name: Rc::from(n),
                 args: None,
                 fixed: false,
+                split: self.split,
             }
         }
     }
@@ -147,6 +170,7 @@ struct Enum<'m, 'p, 's, 'k> {
     init: bool,
     /// The action being evaluated where an error was raised, innermost first
     failed_in: Option<Rc<str>>,
+    failed_split: Option<u64>,
     /// Testing ENABLED: an action that completes is a witness, whatever it left unassigned,
     /// as TLC's `enabled` takes it
     witness: bool,
@@ -168,6 +192,8 @@ pub(crate) struct NextFault {
     pub fault: Fault,
     /// The action it was raised in, innermost first
     pub action: Option<Rc<str>>,
+    /// Which of TLC's actions it was raised in ([`Act::split`])
+    pub split: Option<u64>,
     /// The successor left incomplete, when that is what raised it
     pub partial: Option<Partial>,
 }
@@ -191,6 +217,7 @@ pub(crate) fn enumerate_named<'p>(
         sink,
         init: false,
         failed_in: None,
+        failed_split: None,
         witness: false,
         partial: None,
     };
@@ -199,6 +226,7 @@ pub(crate) fn enumerate_named<'p>(
         Err(fault) => Err(NextFault {
             fault,
             action: e.failed_in.take(),
+            split: e.failed_split.take(),
             partial: e.partial.take(),
         }),
     }
@@ -219,6 +247,7 @@ pub(crate) fn enumerate_init<'p>(
         sink,
         init: true,
         failed_in: None,
+        failed_split: None,
         witness: false,
         partial: None,
     };
@@ -227,6 +256,7 @@ pub(crate) fn enumerate_init<'p>(
         Err(fault) => Err(NextFault {
             fault,
             action: e.failed_in.take(),
+            split: e.failed_split.take(),
             partial: e.partial.take(),
         }),
     }
@@ -249,6 +279,7 @@ pub(crate) fn witnesses<'p>(
         sink,
         init: false,
         failed_in: None,
+        failed_split: None,
         witness: true,
         partial: None,
     };
@@ -495,6 +526,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         let r = self.step(e, env, k, act);
         if r.is_err() && self.failed_in.is_none() {
             self.failed_in = Some(act.name.clone());
+            self.failed_split = Some(act.split);
         }
         r
     }
@@ -530,8 +562,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 }
             }
             Expr::Or(xs) => {
-                for x in xs {
-                    if !self.go(x, env, k, act)? {
+                for (i, x) in xs.iter().enumerate() {
+                    if !self.go(x, env, k, &act.branch(i))? {
                         return Ok(false);
                     }
                 }
@@ -603,8 +635,10 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 };
                 let m = self.m;
                 let mut cont = true;
+                let mut i = 0;
                 m.each_binding(binds, &sets, env, &mut |env| {
-                    cont = self.go(body, env, k, &act)?;
+                    cont = self.go(body, env, k, &act.branch(i))?;
+                    i += 1;
                     Ok(cont)
                 })?;
                 Ok(cont)

@@ -8,7 +8,7 @@ use serde_json::{Value as Json, json};
 
 use warpspec_interp::{
     AfterAssigned, InitCount, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, Options,
-    PropertyKind, Replay, Report, Stop, Verdict, check,
+    PropertyKind, Pruner, Replay, Report, Stop, Verdict, check,
 };
 
 fn spec(name: &str) -> PathBuf {
@@ -870,9 +870,21 @@ fn a_successor_error_traces_the_successor_tlc_traces() {
     // EvalException), a CONSTRAINT that is no Boolean on x = 1 (exit 75), a false Assert in
     // one (exit 14), each tracing 0 -> 1
     for (name, cause, last) in [
-        ("ConstraintError", NextCause::ConstraintModule, "x=1"),
-        ("ConstraintFlag", NextCause::ConstraintNotBoolean, "x=1"),
-        ("ConstraintAssert", NextCause::ConstraintAssert, "x=1 y=0"),
+        (
+            "ConstraintError",
+            NextCause::ConstraintModule(Pruner::Constraint),
+            "x=1",
+        ),
+        (
+            "ConstraintFlag",
+            NextCause::ConstraintNotBoolean(Pruner::Constraint),
+            "x=1",
+        ),
+        (
+            "ConstraintAssert",
+            NextCause::ConstraintAssert(Pruner::Constraint),
+            "x=1 y=0",
+        ),
     ] {
         let r = run(name).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
         match &r.verdict {

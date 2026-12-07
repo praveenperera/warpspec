@@ -24,7 +24,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
-use tla_gpu_host::generated::{Fault, ModelCode, TRUNCATED_SITE};
+use tla_gpu_host::generated::{FAULT_PRUNING, Fault, ModelCode, TRUNCATED_SITE};
 use tla_gpu_host::model_abi::{
     self, ABI_VERSION, EmitPruned, EmitState, EmitSuccessor, EmitTraced, Fairness, INV_EVAL_ERROR,
     INV_OVERFLOW, KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, LiveSolutionAbi, LiveSolutions,
@@ -102,9 +102,17 @@ impl JitModel {
         self.pruned_trace.get_or_init(|| match self.module() {
             // the decoders clone the module's functions, which recurses as deeply as compiling
             // them, on a search or trace thread
-            Some(module) => {
+            Some(module) if module.pruned_trace.is_some() => {
                 on_big_stack(|| Ok(Decoder::new(module))).unwrap_or_else(|e| Err(format!("{e:#}")))
             }
+            // a model that checks no pruned state lowers without the decoders, which a
+            // successor its CONSTRAINT raised an error on still needs
+            Some(_) => on_big_stack(|| {
+                let m = warpspec_lir::rust::lower_checking_pruned(self.src)
+                    .map_err(|b| eyre!("lower the model: {b}"))?;
+                Ok(Decoder::new(&m))
+            })
+            .unwrap_or_else(|e| Err(format!("{e:#}"))),
             None => Err("the model's IR did not lower again for the trace".into()),
         })
     }
@@ -587,6 +595,8 @@ fn install_ready(ready: Ready) -> Result<()> {
             _ => std::ptr::null(),
         },
         init_at,
+        decode_overflow_var: Some(decode_overflow_var),
+        overflow_next: Some(overflow_next),
     }));
     // a checkpoint is the generated model's, whichever backend compiled it
     let code = ModelCode::Generated(src.as_bytes());
@@ -948,6 +958,28 @@ unsafe extern "C" fn overflow_fault(ctx: *mut c_void, s: *const u64) -> u32 {
         .unwrap_or(0)
 }
 
+unsafe extern "C" fn overflow_next(ctx: *mut c_void, s: *const u64, slot_out: *mut u32) -> u32 {
+    let m = model(ctx);
+    let Some(traced) = m.traced() else {
+        return 0;
+    };
+    // SAFETY: the ABI passes one state and a writable slot_out
+    let st = unsafe { state(m, s) };
+    match traced.first_failure_skipping(st, Some(PRUNED_TRUNCATED), FAULT_PRUNING) {
+        Some(FirstFailure::Overflow { slot, fault, .. }) => {
+            // SAFETY: the ABI's overflow_next contract
+            unsafe { *slot_out = slot };
+            fault.unwrap_or(Fault::Overflow.code())
+        }
+        Some(FirstFailure::Pruned { slot }) => {
+            // SAFETY: the ABI's overflow_next contract
+            unsafe { *slot_out = slot };
+            Fault::Overflow.code()
+        }
+        None => 0,
+    }
+}
+
 unsafe extern "C" fn traced_pruned(
     ctx: *mut c_void,
     s: *const u64,
@@ -1028,6 +1060,45 @@ unsafe extern "C" fn decode_pruned_var(
     }
 }
 
+unsafe extern "C" fn decode_overflow_var(
+    ctx: *mut c_void,
+    s: *const u64,
+    var: usize,
+    v: *const ValueVisitor,
+    user: *mut c_void,
+) -> u32 {
+    let m = model(ctx);
+    let (Some(traced), Ok(decoder)) = (m.traced(), m.pruned_trace()) else {
+        return 1;
+    };
+    // SAFETY: the ABI passes one state and a valid visitor
+    let (st, v) = unsafe { (state(m, s), &*v) };
+    // the build `overflow_slot` names, which `overflow_fault` flags FAULT_PRUNING when its
+    // check ran on the successor Next built
+    let Some(FirstFailure::Overflow {
+        slot,
+        fault: Some(code),
+        it,
+        ..
+    }) = traced.first_failure(st, Some(PRUNED_TRUNCATED))
+    else {
+        return 1;
+    };
+    if code & FAULT_PRUNING == 0 {
+        return 1;
+    }
+    let arena = m.hosts.arena.as_deref().map(JitArena);
+    let host = arena.as_ref().map(|a| a as &dyn ArenaHost);
+    match decoder.successor_var_in(st, slot, &it, var, host) {
+        Ok(ops) => {
+            let sink = VisitSink { v, user };
+            ops.iter().for_each(|op| sink.op(op));
+            0
+        }
+        Err(_) => 1,
+    }
+}
+
 unsafe extern "C" fn decode_init_pruned_var(
     ctx: *mut c_void,
     j: usize,
@@ -1070,7 +1141,9 @@ unsafe extern "C" fn overflow_site(ctx: *mut c_void, s: *const u64) -> u64 {
 /// what stopped it as a `FAULT_*` code, and the site its failed check names
 fn first_overflow(traced: &TracedModel, st: &[u64]) -> Option<(u32, Option<u32>, Option<u64>)> {
     Some(match traced.first_failure(st, Some(PRUNED_TRUNCATED))? {
-        FirstFailure::Overflow { slot, fault, site } => (slot, fault, Some(site)),
+        FirstFailure::Overflow {
+            slot, fault, site, ..
+        } => (slot, fault, Some(site)),
         // a cut is a value the encoding cannot hold, whatever error a later build raises
         FirstFailure::Pruned { slot } => (slot, Some(Fault::Overflow.code()), Some(TRUNCATED_SITE)),
     })

@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 
 pub use check::{
     InitCount, InitStep, InitTotals, InvariantErrorAt, Limits, MemoryLimit, NextCause,
-    PropertyKind, Replay, Report, Stats, Stop, Trace, Verdict,
+    PropertyKind, Pruner, Replay, Report, Stats, Stop, Trace, Verdict,
 };
 pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, Options};
 

@@ -32,8 +32,8 @@ use crate::check::{CheckOptions, Inputs};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::generator::{self, AfterCheck, GenFlags, Ints, Lowering};
 use crate::outcome::{
-    BfsTotals, EvalError, InitTotals, Raised, SearchStats, Stats, Stop, StopKind, StoppedBfs,
-    Verdict,
+    BfsTotals, CheckStage, EvalError, InitTotals, Raised, SearchStats, Stats, Stop, StopKind,
+    StopTotals, Verdict,
 };
 use crate::report::Draft;
 use crate::runtime;
@@ -157,6 +157,13 @@ fn unfit(opts: &CheckOptions) -> Option<&'static str> {
         "--checkpoint and --recover"
     } else if opts.diagnostics.any() {
         "--coverage and --dump-dot"
+    } else if opts.diagnostics.possible_log.is_some() {
+        // the compiled search writes the log TLC counts the _POSSIBLE predicates over
+        "_POSSIBLE"
+    } else if !opts.generator.postconditions.is_empty() || !opts.generator.parsed_modules.is_empty()
+    {
+        // TLC adds each -postCondition's module to the spec's EXTENDS, which tier 0 does not
+        "-postCondition"
     } else if opts.build_only {
         "--build-only"
     } else if opts.generator.init == crate::generator::InitStates::All {
@@ -280,9 +287,14 @@ fn after_check(
     trace: bool,
     verdict: &Verdict,
 ) -> Result<Option<AfterCheck>, Stop> {
+    // `-view` prints the trace as the cfg's VIEW of it, which the generator evaluates
+    let view = || {
+        opts.trace_output.view
+            && warpspec_syntax::cfg::parse_file(&inputs.cfg).is_ok_and(|c| c.view.is_some())
+    };
     let needed = crate::explain::applies(verdict, opts.generator.ints == Ints::Tlc)
-        || (trace && crate::alias::configured(&inputs.cfg).is_some())
-        || !crate::postcondition::configured(&inputs.cfg).is_empty();
+        || (trace && (crate::alias::configured(&inputs.cfg).is_some() || view()))
+        || crate::postcondition::Configured::read(&inputs.cfg).any();
     if !needed {
         return Ok(None);
     }
@@ -298,6 +310,7 @@ fn after_check(
         flags: opts.generator.clone(),
         bundled,
         cache,
+        assumed_io: None,
     }))
 }
 
@@ -607,7 +620,7 @@ pub(crate) fn agree(report: &mut Draft, after: &mut Option<AfterCheck>, v: Verdi
             // tier 0 stopped where TLC stops, so its totals are TLC's closing ones, where the
             // compiled search's are a snapshot from before the failing level
             if let Some(t) = *totals {
-                report.stopped_bfs = Some(StoppedBfs::AtFailure(t));
+                report.stopped_bfs = Some(StopTotals::Tier0(t));
             }
             return Agreement::Agrees(v);
         }
@@ -828,7 +841,7 @@ fn run(
             "it met an evaluation error, which the compiled pipeline reports".to_string(),
         )?;
         let exit = verdict(r.verdict.clone(), &r.stats, opts.generator.ints).exit_code();
-        let totals = stopped(&r.verdict, &r.stats).and_then(|b| b.at_failure());
+        let totals = stopped(&r.verdict, &r.stats);
         if let Some(t) = report.tier0.as_mut() {
             t.handed = Some(Handed {
                 message: error_message(&r.verdict),
@@ -891,7 +904,7 @@ fn run(
     {
         crate::check::note_to(report, opts, format!("TLC's error: {message}"));
     }
-    report.stopped_bfs = stopped(&r.verdict, &r.stats);
+    report.stopped_bfs = stopped(&r.verdict, &r.stats).map(StopTotals::Tier0);
     let v = verdict(r.verdict, &r.stats, opts.generator.ints);
     *after = after_check(opts, generator, inputs, report.trace.is_some(), &v)?;
     // the trace's heading is the verdict's, which the JSON and the exit code read too
@@ -950,6 +963,11 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats, ints: Ints) 
             } else {
                 Raised::Error
             },
+            stage: match cause.pruner() {
+                None => CheckStage::Next,
+                Some(warpspec_interp::Pruner::Constraint) => CheckStage::Constraint,
+                Some(warpspec_interp::Pruner::ActionConstraint) => CheckStage::ActionConstraint,
+            },
         }),
         // TLC's error for an initial state that leaves a variable unassigned (exit 255, 2102)
         V::InitError {
@@ -970,16 +988,16 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats, ints: Ints) 
 /// error checking an initial state, TLC computes the initial states again and closes with
 /// the count of that second pass ([`InitTotals`]), and the interpreter publishes none where
 /// it cannot tell that count, as the compiled pipeline does
-fn stopped(v: &warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Option<StoppedBfs> {
+fn stopped(v: &warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Option<BfsTotals> {
     use warpspec_interp::{InitStep, InitTotals, Verdict as V};
     let totals = |generated| {
-        Some(StoppedBfs::AtFailure(BfsTotals {
+        Some(BfsTotals {
             depth: s.depth,
             generated,
             distinct: s.distinct,
             queue: s.queue,
             init: s.init.map(init_totals),
-        }))
+        })
     };
     let at_init = match v {
         V::Passed | V::Assumption { .. } => return None,
@@ -1087,7 +1105,7 @@ mod tests {
         draft.trace = Some(serde_json::json!([{"state": 1, "vars": {"x": 0}}]));
         draft.lasso_trace = Some(serde_json::json!({"stem": [], "cycle": []}));
         draft.trace_text = Some("Error: Invariant Inv is violated.\nState 1:\nx = 0".into());
-        draft.stopped_bfs = Some(StoppedBfs::Compiled(BfsTotals {
+        draft.stopped_bfs = Some(StopTotals::Compiled(BfsTotals {
             depth: 1,
             generated: 1,
             distinct: 1,

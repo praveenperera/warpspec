@@ -162,6 +162,32 @@ const EMPTY_LIVE_ITEMS: [&[&[u8]]; 3] = [
     &[b"    pub const SOLUTIONS: &[(&[u32], &[u32], usize, &[&[u32]])] = &[", b"    ];"],
 ];
 
+/// The fault-stage flags every model declares since the generator told a CONSTRAINT's or an
+/// ACTION_CONSTRAINT's error from Next's (generator contract 7), which `source_hash` leaves out
+/// so that a model that raises neither keeps the identity it had before them
+const FAULT_STAGE_LINES: [&[u8]; 3] = [
+    b"pub const FAULT_CONSTRAINT: u32 = 4;",
+    b"pub const FAULT_ACTION_CONSTRAINT: u32 = 8;",
+    b"pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;",
+];
+
+/// The trace module's `overflows` lines that gained the cursor a slot started from (generator
+/// contract 7), each with the line the generator wrote before; `source_hash` hashes the older
+/// line in its place, as the cursor feeds only the trace's decoding of a pruned successor
+const OVERFLOW_CURSOR_LINES: [(&[u8], &[u8]); 5] = [
+    (
+        b"    pub fn overflows<F: FnMut(u32, u32, u64, &[u64])>(s: &State, cuts: bool, mut f: F) {",
+        b"    pub fn overflows<F: FnMut(u32, u32, u64)>(s: &State, cuts: bool, mut f: F) {",
+    ),
+    (b"                    f(k, super::fault(s, &mut t, k), site, &[]);", b"                    f(k, super::fault(s, &mut t, k), site);"),
+    (b"                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &[]);", b"                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE);"),
+    (
+        b"                        f(k, super::fault(s, &mut t, k, &mut at), site, &from);",
+        b"                        f(k, super::fault(s, &mut t, k, &mut at), site);",
+    ),
+    (b"                        f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &from);", b"                        f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE);"),
+];
+
 /// The `INIT_AT` declaration `source_hash` leaves out of a model whose places `at` rise:
 /// its kept states, then its pruned failures, come in the order a model without places lists
 /// them, and the places count only the initial states Init generated between them that the
@@ -178,7 +204,11 @@ fn skipped_only_init_at(at: &[u32]) -> Option<String> {
 fn source_hash(src: &[u8], init_at: &[u32]) -> u64 {
     let skipped = skipped_only_init_at(init_at);
     let legacy = |l: &[u8]| l == EMPTY_INIT_AT || INV_ONE_CODE_LINES.contains(&l) || skipped.as_deref().is_some_and(|d| l == d.as_bytes());
-    let lines: Vec<&[u8]> = src.split(|&b| b == b'\n').filter(|l| !l.trim_ascii_start().starts_with(b"//") && !NO_VIEW_LINES.contains(l)).collect();
+    let lines: Vec<&[u8]> = src
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.trim_ascii_start().starts_with(b"//") && !NO_VIEW_LINES.contains(l) && !FAULT_STAGE_LINES.contains(l))
+        .map(|l| OVERFLOW_CURSOR_LINES.iter().find(|(new, _)| *new == l).map_or(l, |(_, old)| *old))
+        .collect();
     let mut code: Vec<&[u8]> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -1165,6 +1195,26 @@ mod tests {
         }
         let raised = src.replace("pub const INIT_EVAL_ERROR: &str = \"\";", "pub const INIT_EVAL_ERROR: &str = \"boom\";");
         assert_ne!(source_hash(raised.as_bytes(), &[]), source_hash(src.as_bytes(), &[]), "INIT_EVAL_ERROR");
+    }
+
+    /// A model keeps the identity it had before generator contract 7 added the fault-stage flags
+    /// and the cursor `overflows` hands on, so a checkpoint an older warpspec saved resumes,
+    /// while another change to those lines counts
+    #[test]
+    fn a_model_hashes_as_before_fault_stages() {
+        let src = include_str!("../../model/gen/trace_diehard.rs");
+        let mut before = src.split('\n').filter(|l| !FAULT_STAGE_LINES.contains(&l.as_bytes())).collect::<Vec<_>>().join("\n");
+        assert_eq!(src.len() - before.len(), FAULT_STAGE_LINES.iter().map(|l| l.len() + 1).sum::<usize>(), "every flag is declared once");
+        let mut mapped = 0;
+        for (new, old) in OVERFLOW_CURSOR_LINES {
+            let (new, old) = (std::str::from_utf8(new).unwrap(), std::str::from_utf8(old).unwrap());
+            mapped += before.matches(&format!("{new}\n")).count();
+            before = before.replace(&format!("{new}\n"), &format!("{old}\n"));
+        }
+        assert_eq!(mapped, 3, "the signature and a slot's two calls, as a model without families has them");
+        assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+        let other = src.replace("pub const FAULT_CONSTRAINT: u32 = 4;", "pub const FAULT_CONSTRAINT: u32 = 16;");
+        assert_ne!(source_hash(other.as_bytes(), &[]), source_hash(src.as_bytes(), &[]));
     }
 
     /// A model whose `live` items check nothing keeps the identity it had before the generator

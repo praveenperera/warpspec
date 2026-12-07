@@ -28,6 +28,8 @@ pub const QUALIFIED_NATIVE: &str = "!qualified-native";
 /// name, wherever the module's source comes from, so these are refused for a module of
 /// that name read from disk as well
 const REFUSED: &[(&str, &[&str])] = &[
+    // the sum of the counts each of TLC's workers keeps, which the run's count stands for
+    ("_Possible", &["_Counts"]),
     (
         "TLCExt",
         &[
@@ -263,6 +265,9 @@ fn refusal_reason(op: &str) -> &'static str {
             "and evaluates its argument once TLC has generated the successor state, which the generated model does not"
         }
         "TLCExt!PickSuccessor" => "and asks TLC's user which successor to explore",
+        "_Possible!_Counts" => {
+            "and sums the _POSSIBLE counts TLC's workers keep, which the generator knows only in a POSTCONDITION"
+        }
         "TLCExt!TLCCache" => {
             "and reuses the value it cached for an equal closure, which may differ from the expression's"
         }
@@ -391,7 +396,12 @@ mod tests {
     #[test]
     fn every_refused_operator_is_defined_in_its_bundled_module() {
         for (m, ops) in REFUSED {
-            let src = source(m).unwrap_or_else(|| panic!("{m} is not bundled"));
+            // _Possible is a standard module of SANY's, which the syntax crate holds
+            let src = source(m)
+                .or_else(|| {
+                    (*m == "_Possible").then_some(include_str!("../../syntax/stdlib/_Possible.tla"))
+                })
+                .unwrap_or_else(|| panic!("{m} is not bundled"));
             for op in *ops {
                 assert!(
                     src.lines().any(|l| l.trim_start().starts_with(op)

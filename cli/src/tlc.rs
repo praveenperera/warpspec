@@ -11,7 +11,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::io::Write;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,17 +22,17 @@ use warpspec_interp::AfterAssigned;
 use crate::backend::BackendChoice;
 use crate::check::{self, CheckOptions, Threads, ViewOrder};
 use crate::cpu_backend::{self, CpuBackendChoice};
-use crate::generator::{GenFlags, Ints, JvmProperties};
+use crate::generator::{FpIndex, GenFlags, Ints, JvmProperties, TlcWorkers};
 use crate::java::ModulePath;
 use crate::outcome::{
     self, BfsTotals, EvalError, Found, InitReported, InitTotals, IntError, OverflowAt,
-    OverflowSite, Raised, Stop, StopKind, TemporalFailure, Verdict,
+    OverflowSite, Raised, Stop, StopKind, StopTotals, TemporalFailure, Verdict,
 };
 use crate::progress;
-use crate::report::{self, Draft, Mode, Report};
+use crate::report::{self, Draft, Mode, Report, ViewError};
 use crate::runner::{self, DumpFormat, StateDump};
 use crate::symmetry_liveness::SymmetryRequest;
-use crate::trace_dump::{ModuleName, TraceDump, TraceFormat, TraceOutput};
+use crate::trace_dump::{ModuleName, TraceFormat, TraceOutput};
 
 /// How TLC's general error reports an EvalException it did not expect, before the
 /// exception's message
@@ -49,6 +49,34 @@ const CODE_INCOMPLETE: u16 = 2109;
 const CODE_NUMBER_TOO_BIG: u16 = 2265;
 /// TLC's code for a cfg it cannot read (`EC.CFG_ERROR_READING_FILE`)
 const CODE_CFG_UNREADABLE: u16 = 5001;
+/// TLC's code for a name the cfg gives that the spec does not define
+/// (`EC.TLC_CONFIG_SPECIFIED_NOT_DEFINED`), whose text ends [`CFG_NOT_DEFINED`]
+const CODE_CFG_NOT_DEFINED: u16 = 2229;
+/// The end of the generator's text for [`CODE_CFG_NOT_DEFINED`], TLC's word for word but for
+/// its line break, which the generator's error report joins with a space
+const CFG_NOT_DEFINED: (&str, &str) = (
+    " specified in the configuration file is not defined in the specification.",
+    " specified in the configuration file\nis not defined in the specification.",
+);
+/// TLC's code for a cfg error the generator words as TLC does, by its wording: a name the cfg
+/// gives that takes arguments (`EC.TLC_CONFIG_ID_REQUIRES_NO_ARG`), whose value is not what the
+/// section takes (`EC.TLC_CONFIG_ID_HAS_VALUE`), or that is a constant
+/// (`EC.TLC_CONFIG_ID_MUST_NOT_BE_CONSTANT`)
+fn cfg_error_code(message: &str) -> u16 {
+    if message.starts_with("TLC requires ") && message.contains(" not to take any argument") {
+        2228
+    } else if message.starts_with("The ") && message.ends_with(" cannot be a constant.") {
+        2233
+    } else if message.starts_with("The ") && message.contains(" is equal to ") {
+        2230
+    } else {
+        CODE_GENERAL
+    }
+}
+
+/// TLC's code for `Parsing or semantic analysis failed.` with what failed after it
+/// (`EC.TLC_PARSING_FAILED2`)
+const CODE_PARSING_FAILED_WITH: u16 = 2171;
 /// TLC's code for its warning that symmetry during liveness checking may miss violations,
 /// whose text is [`SYMMETRY_LIVENESS_WARNING`]
 const CODE_SYMMETRY_LIVENESS: u16 = 2279;
@@ -78,7 +106,13 @@ Options:
   -dfid N             depth-first iterative deepening to behaviors of at most N states
   -simulate [num=N]   walk N random behaviors [default: 10000, where TLC's is unbounded]
   -depth N            with -simulate, the most steps a behavior takes [default: 100]
-  -seed N             with -simulate, the seed of every random choice
+  -seed N             with -simulate, TLC's seed: a walk that reaches a random choice
+                      is refused, as TLC draws its own; a search reports it as the
+                      config record's seed, and without -seed refuses to read it, as
+                      TLC picks one at random
+  -fp N               which of TLC's 131 fingerprint polynomials the config record's
+                      fingerprint reports; warpspec fingerprints states its own way, and
+                      without -fp refuses to read it, as TLC picks one at random
   -checkpoint MIN     save the search every MIN minutes into -metadir; 0 saves none
                       [default: 0, where TLC's is 30]
   -recover DIR        resume the search a checkpoint in DIR saved
@@ -96,13 +130,21 @@ Options:
                       given once per format
   -difftrace          print each counterexample state after the first with only the
                       variables that changed
-  -maxSetSize N       maximum size of a constructed enumerated set [default: 1000000]
-  -cleanup, -terse, -gzip, -fp N, -fpbits N, -fpmem X, -noGenerateSpecTE,
-  -teSpecOutDir DIR, -lncheck WHEN, -aril N, -view
+  -view               print each counterexample state as the cfg's VIEW of it, unless the
+                      cfg names an ALIAS
+  -postCondition MOD!OP
+                      once the check is done, check operator OP of module MOD, which is
+                      added to the spec's EXTENDS, before the cfg's _POSSIBLE predicates and
+                      POSTCONDITIONs; may be given more than once
+  -userFile FILE      write what Print and PrintT print to FILE instead of stdout
+  -maxSetSize N       maximum size of a constructed enumerated set, and the most
+                      successors one action may generate as TLC recovers a
+                      counterexample's earlier states [default: 1000000]
+  -cleanup, -terse, -gzip, -fpbits N, -fpmem X, -noGenerateSpecTE,
+  -teSpecOutDir DIR, -lncheck WHEN, -aril N
                       accepted and ignored with a warning: they tune TLC itself
-  -generateSpecTE, -userFile, -debugger, -postcondition
-                      refused: warpspec has no counterpart yet; the cfg's POSTCONDITION names
-                      what -postcondition would
+  -generateSpecTE, -debugger
+                      refused: warpspec has no counterpart yet
 
 warpspec's own options, which TLC does not have:
   --sound-symmetry-liveness
@@ -150,17 +192,6 @@ const IGNORED: &[(&str, Takes, &str)] = &[
         "warpspec writes no trace-exploration spec",
     ),
     (
-        "-view",
-        Takes::Nothing,
-        "warpspec prints states without the cfg's VIEW",
-    ),
-    (
-        "-fp",
-        // the index of one of TLC's 131 irreducible polynomials
-        Takes::Integer { min: 0, max: 130 },
-        "warpspec chooses its own fingerprint function",
-    ),
-    (
         "-fpbits",
         Takes::Integer { min: 0, max: 30 },
         "warpspec sizes its fingerprint table itself",
@@ -197,15 +228,7 @@ const UNSUPPORTED: &[(&str, &str)] = &[
         "-generateSpecTE",
         "warpspec writes no trace-exploration spec",
     ),
-    (
-        "-userFile",
-        "warpspec writes Print output only to the standard output",
-    ),
     ("-debugger", "warpspec has no TLA+ debugger"),
-    (
-        "-postcondition",
-        "warpspec reads the POSTCONDITIONs only from the cfg",
-    ),
 ];
 
 /// A TLC command line, parsed
@@ -233,8 +256,24 @@ pub struct Invocation {
     pub dump: Option<StateDump>,
     /// `-difftrace` and `-dumpTrace`
     pub trace_output: TraceOutput,
-    /// `-maxSetSize N`: maximum size of a constructed enumerated set (default 1,000,000)
+    /// `-postCondition Mod!Op`, in order
+    pub postconditions: Vec<crate::postcondition::Operator>,
+    /// `-seed N`, which `TLCGet("config").seed` reports and a simulation draws from; TLC's
+    /// draws on constants for it are its own, so they are refused
+    pub seed: Option<u64>,
+    /// `-fp N`: warpspec fingerprints the states its own way, but
+    /// `TLCGet("config").fingerprint` reports TLC's polynomial N; without it TLC picks one at
+    /// random, so reading it is refused
+    pub fp: Option<FpIndex>,
+    /// `-maxSetSize N` (TLC's `setBound`, default 1,000,000): the largest enumerated set TLC
+    /// constructs or lists, which tier 0 and the generator enforce, and the most successors
+    /// one action may generate as TLC rebuilds a step of a counterexample, past which it
+    /// stops printing it (its `StateVec` cap)
     pub max_set_size: Option<u64>,
+    /// The last `-userFile FILE`, where what Print and PrintT print goes instead of the
+    /// standard output; reading the command line created, and so truncated, each one given,
+    /// as TLC does, before it reads the options after it
+    pub user_file: Option<UserFile>,
     /// The options accepted with no effect, with why, which a warning names
     pub ignored: Vec<(String, &'static str)>,
     /// Directories searched for EXTENDS and INSTANCE modules before the spec's own, as TLC
@@ -276,6 +315,8 @@ pub enum ArgError {
         flag: &'static str,
         with: &'static str,
     },
+    /// A value TLC rejects, with TLC's message
+    Tlc(String),
 }
 
 impl fmt::Display for ArgError {
@@ -295,6 +336,7 @@ impl fmt::Display for ArgError {
             Self::Conflict { flag, with } => {
                 write!(f, "warpspec does not run {flag} together with {with}")
             }
+            Self::Tlc(m) => f.write_str(m),
         }
     }
 }
@@ -322,7 +364,11 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         coverage: false,
         dump: None,
         trace_output: TraceOutput::default(),
+        postconditions: Vec::new(),
+        seed: None,
+        fp: None,
         max_set_size: None,
+        user_file: None,
         ignored: Vec::new(),
         lib_first: Vec::new(),
         libs: Vec::new(),
@@ -349,11 +395,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 }));
             }
             "-deadlock" => inv.no_deadlock = true,
-            "-workers" => {
-                let v = value("-workers")?;
-                inv.workers =
-                    Some(check::parse_threads(&v).map_err(|why| bad("-workers", &v, why))?);
-            }
+            "-workers" => inv.workers = Some(workers(&value("-workers")?)?),
             "-continue" => inv.continue_search = true,
             "-dfid" => {
                 let v = value("-dfid")?;
@@ -364,14 +406,39 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 // TLC's sub-options follow as one argument, `num=10,file=t`
                 sim_options = args.next_if(|n| n.contains('=') && !n.starts_with('-'));
             }
-            "-depth" => depth = Some(count("-depth", &value("-depth")?)?),
+            "-depth" => depth = Some(sim_depth(&value("-depth")?)?),
             "-seed" => {
                 let v = value("-seed")?;
                 // TLC's seed is a Java long
                 let n: i64 = v
                     .parse()
                     .map_err(|_| bad("-seed", &v, "expected an integer".into()))?;
-                seed = Some(n as u64);
+                seed = Some(n);
+            }
+            "-fp" => {
+                let v = value("-fp")?;
+                inv.fp = Some(v.parse().ok().and_then(FpIndex::new).ok_or_else(|| {
+                    bad(
+                        "-fp",
+                        &v,
+                        format!("expected an integer from 0 to {}", FpIndex::MAX),
+                    )
+                })?);
+            }
+            "-maxSetSize" => {
+                let v = value("-maxSetSize")?;
+                inv.max_set_size = Some(
+                    v.parse::<u64>()
+                        .ok()
+                        .filter(|n| (1..=i32::MAX as u64).contains(n))
+                        .ok_or_else(|| {
+                            bad(
+                                "-maxSetSize",
+                                &v,
+                                format!("expected an integer from 1 to {}", i32::MAX),
+                            )
+                        })?,
+                );
             }
             "-checkpoint" => {
                 let v = value("-checkpoint")?;
@@ -381,27 +448,26 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 inv.checkpoint_minutes = (minutes > 0).then_some(minutes);
             }
             "-recover" => inv.recover = Some(PathBuf::from(value("-recover")?)),
+            "-userFile" => {
+                // TLC's message names its own error twice
+                let v = args.next().ok_or_else(|| {
+                    ArgError::Tlc("Error: need to specify the full qualified file.".into())
+                })?;
+                let file = std::fs::File::create(&v).map_err(|_| {
+                    ArgError::Tlc("Error: Failed to create user output log file.".into())
+                })?;
+                inv.user_file = Some(UserFile {
+                    path: PathBuf::from(v),
+                    file: Arc::new(Mutex::new(file)),
+                });
+            }
             "-metadir" => inv.metadir = Some(PathBuf::from(value("-metadir")?)),
             "-tool" => inv.tool = true,
             "-nowarning" => inv.no_warning = true,
             // double-dashed, as no TLC option is, so it cannot collide with one TLC adds
             "--sound-symmetry-liveness" => inv.sound_symmetry_liveness = true,
             "-difftrace" => inv.trace_output.diff = true,
-            "-maxSetSize" => {
-                let v = value("-maxSetSize")?;
-                let n = v
-                    .parse::<i64>()
-                    .ok()
-                    .filter(|n| (1..=i32::MAX as i64).contains(n))
-                    .ok_or_else(|| {
-                        bad(
-                            "-maxSetSize",
-                            &v,
-                            format!("expected an integer from 1 to {}", i32::MAX),
-                        )
-                    })?;
-                inv.max_set_size = Some(n as u64);
-            }
+            "-view" => inv.trace_output.view = true,
             "-coverage" => {
                 // TLC reports every MIN minutes and once more at the end; warpspec at the end
                 let v = value("-coverage")?;
@@ -436,6 +502,15 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 });
             }
             // TLC reads this option's name in any case
+            flag if flag.eq_ignore_ascii_case("-postCondition") => {
+                // TLC's message names its own error twice
+                let v = args.next().ok_or_else(|| {
+                    ArgError::Tlc("Error: Module!Operator for postCondition required.".into())
+                })?;
+                let op = crate::postcondition::Operator::parse(&v).map_err(ArgError::Tlc)?;
+                inv.postconditions.push(op);
+            }
+            // TLC reads this option's name in any case
             flag if flag.eq_ignore_ascii_case("-dumpTrace") => {
                 let format = value("-dumpTrace")?;
                 let file = value("-dumpTrace")?;
@@ -445,11 +520,12 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                         why: "warpspec writes the trace as json or tla",
                     });
                 };
-                inv.trace_output.dumps.push(TraceDump {
+                inv.trace_output.add(
                     format,
-                    path: PathBuf::from(file),
-                    module: ModuleName::AsTlc,
-                });
+                    PathBuf::from(file),
+                    ModuleName::AsTlc,
+                    inv.postconditions.len(),
+                );
             }
             flag if flag.starts_with('-') && flag.len() > 1 => {
                 if let Some(&(name, takes, why)) = IGNORED.iter().find(|(name, ..)| *name == flag) {
@@ -506,7 +582,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
     if let Some(options) = sim_options {
         for option in options.split(',') {
             match option.split_once('=') {
-                Some(("num", n)) => traces = Some(count("-simulate num", n)?),
+                Some(("num", n)) => traces = Some(sim_num(n)?),
                 _ => {
                     return Err(ArgError::Unsupported {
                         flag: format!("-simulate {option}"),
@@ -517,39 +593,55 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         }
     }
     if simulate {
-        inv.simulate = Some(runner::Simulate {
-            traces: traces.unwrap_or(runner::Simulate::DEFAULT_TRACES),
-            depth: depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
-            seed: seed.unwrap_or_else(check::random_seed),
-        });
+        // TLC's workers each walk num behaviors
+        let workers = inv.workers.map_or_else(TlcWorkers::default, TlcWorkers::of);
+        inv.simulate = Some(
+            runner::Simulate::tlc(
+                traces,
+                workers,
+                depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
+                seed.map_or_else(
+                    || runner::SimSeed::Own(check::random_seed()),
+                    runner::SimSeed::Tlc,
+                ),
+            )
+            .map_err(|why| {
+                bad(
+                    "-simulate num",
+                    &traces.unwrap_or_default().to_string(),
+                    why,
+                )
+            })?,
+        );
     } else {
         // TLC reads them only to simulate
         if depth.is_some() {
             inv.ignored
                 .push(("-depth".into(), "it applies only to -simulate"));
         }
-        if seed.is_some() {
-            inv.ignored
-                .push(("-seed".into(), "it applies only to -simulate"));
-        }
     }
+    // TLCGet("config").seed reads the long's bits back as TLC's
+    inv.seed = seed.map(|n| n as u64);
     // TLC writes no counterexample file under either
-    if (inv.continue_search || inv.dfid.is_some()) && !inv.trace_output.dumps.is_empty() {
-        inv.trace_output.dumps.clear();
+    if (inv.continue_search || inv.dfid.is_some()) && !inv.trace_output.no_dumps() {
+        inv.trace_output.clear_dumps();
         inv.ignored.push((
             "-dumpTrace".into(),
             "TLC writes no counterexample file under -continue or -dfid",
+        ));
+    }
+    if inv.dfid.is_some() && !inv.postconditions.is_empty() {
+        inv.ignored.push((
+            "-postCondition".into(),
+            "TLC's depth-first search parses its module but checks no postcondition",
         ));
     }
     let state_dump = inv.dump.as_ref().map(|d| d.path.as_path());
     if let Some(why) = inv.trace_output.collision(state_dump) {
         return Err(ArgError::BadValue {
             flag: "-dumpTrace".into(),
-            value: inv
-                .trace_output
-                .dumps
-                .last()
-                .map_or_else(String::new, |d| d.path.display().to_string()),
+            value: (inv.trace_output.last_path())
+                .map_or_else(String::new, |p| p.display().to_string()),
             why: format!("{why}; TLC would overwrite one with the other"),
         });
     }
@@ -614,8 +706,50 @@ fn bad(flag: &str, value: &str, why: String) -> ArgError {
     }
 }
 
-fn count(flag: &str, v: &str) -> Result<u64, ArgError> {
-    check::parse_count(v).map_err(|why| bad(flag, v, why))
+/// `-workers N|auto` as TLC parses it: a Java int, of at least 1
+fn workers(v: &str) -> Result<Threads, ArgError> {
+    if v == "auto" {
+        return Ok(Threads::Auto);
+    }
+    let n: i32 = v.parse().map_err(|_| {
+        ArgError::Tlc(format!(
+            "Error: worker number or 'auto' required. But encountered {v}"
+        ))
+    })?;
+    usize::try_from(n)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .map(Threads::Fixed)
+        .ok_or_else(|| ArgError::Tlc("Error: at least one worker required.".into()))
+}
+
+/// `-simulate num=N` as TLC parses it, any Java long: a worker checks its count only after
+/// each behavior, so with N of 0 or less each walks one ([`runner::Simulate::tlc`])
+fn sim_num(v: &str) -> Result<i64, ArgError> {
+    v.parse().map_err(|_| {
+        bad(
+            "-simulate num",
+            v,
+            "TLC reads it as a Java long, and stops on any other value".into(),
+        )
+    })
+}
+
+/// `-depth N` as TLC parses it, a Java int, of which warpspec walks only a positive number of
+/// steps
+fn sim_depth(v: &str) -> Result<u64, ArgError> {
+    let n: i32 = v.parse().map_err(|_| {
+        ArgError::Tlc(format!(
+            "Error: An integer for trace length required. But encountered {v}"
+        ))
+    })?;
+    u64::try_from(n).ok().filter(|&n| n > 0).ok_or_else(|| {
+        bad(
+            "-depth",
+            v,
+            "warpspec walks a positive number of steps".into(),
+        )
+    })
 }
 
 /// The options `warpspec check` refuses together, refused here before any check runs
@@ -705,6 +839,7 @@ impl Invocation {
             cpu_backend,
             simulate: self.simulate,
             replay: None,
+            seed: self.seed,
             threads: self.workers.unwrap_or(Threads::Auto),
             // TLC's default is one worker, whose order decides the state kept for each view
             view_order: self.workers.map_or(ViewOrder::Queue, ViewOrder::of),
@@ -726,6 +861,26 @@ impl Invocation {
                     false => AfterAssigned::Test,
                 },
                 max_set_size: self.max_set_size,
+                // TLC's depth-first search parses each -postCondition's module but never
+                // evaluates its operator, nor looks it up
+                postconditions: match self.dfid {
+                    Some(_) => Vec::new(),
+                    None => self.postconditions.clone(),
+                },
+                parsed_modules: match self.dfid {
+                    Some(_) => self
+                        .postconditions
+                        .iter()
+                        .map(|p| p.module.clone())
+                        .collect(),
+                    None => Vec::new(),
+                },
+                fp: self.fp,
+                // TLC's workers, one unless -workers says otherwise, whatever threads warpspec
+                // runs
+                workers: self
+                    .workers
+                    .map_or_else(TlcWorkers::default, TlcWorkers::of),
                 jvm_properties: self.jvm_properties.clone(),
                 ..GenFlags::default()
             },
@@ -733,6 +888,7 @@ impl Invocation {
             no_deadlock: self.no_deadlock,
             no_trace: false,
             trace_limit: None,
+            max_set_size: self.max_set_size,
             continue_search: self.continue_search,
             // TLC's own integers and sequences need no layout, so an overflow of the inferred
             // one widens it as `warpspec check` does
@@ -747,6 +903,8 @@ impl Invocation {
             diagnostics: runner::Diagnostics {
                 dump: self.dump.clone(),
                 coverage: self.coverage,
+                possible_log: None,
+                dump_stage: None,
             },
             trace_output: self.trace_output.clone(),
             symmetry_liveness: Some(SymmetryRequest::tlc(
@@ -796,17 +954,11 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
             println!("{HELP}");
             return ExitCode::SUCCESS;
         }
-        Err(e) => {
-            let tool = args.iter().any(|a| a == "-tool");
-            // TLC names its version before it reads the command line
-            let msgs = [
-                version().into(),
-                Msg::new(CODE_BAD_COMMAND_LINE, Class::Error, format!("{e}\n{USAGE}")).into(),
-            ];
-            print!("{}", render(&msgs, tool));
-            return ExitCode::from(1);
-        }
+        Err(e) => return bad_command_line(args, &e),
     };
+    // the prints go through the handle reading the command line opened, at its offset, as
+    // TLC's stream writes them, whatever the spec wrote to the file since
+    let prints = Prints(inv.user_file.as_ref().map(|u| Arc::clone(&u.file)));
     let env = std::env::var(cpu_backend::ENV).ok();
     let live = Arc::new(Mutex::new(Live::default()));
     let report = match CpuBackendChoice::resolve(None, env.as_deref()) {
@@ -814,6 +966,7 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
             let _reporter = progress::Reporter::start(
                 Box::new(Progress {
                     inv: inv.clone(),
+                    prints: prints.clone(),
                     started,
                     live: Arc::clone(&live),
                 }),
@@ -823,12 +976,18 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
                 }),
             );
             let mut report = check::run(inv.check_options(choice, started));
-            // an in-process GPU search counts its levels only through the progress hook; a
-            // level past the replay limit started at counts that are not TLC's at the failure
+            // an in-process GPU search that traced its own stop counts its levels only through
+            // the progress hook, as the failing level started; a CPU search always says what
+            // its totals are, and a level past the replay limit started at counts that are not
+            // TLC's at the failure
             let recount =
                 matches!(&report.verdict, Verdict::Stopped(s) if s.kind == StopKind::RecountLimit);
-            if report.draft.stopped_bfs.is_none() && report.verdict.stats().is_none() && !recount {
-                report.draft.stopped_bfs = progress::last_level();
+            if report.draft.stopped_bfs.is_none()
+                && report.verdict.stats().is_none()
+                && report.draft.backend.is_some_and(|b| b != "cpu")
+                && !recount
+            {
+                report.draft.stopped_bfs = progress::last_level().map(StopTotals::Compiled);
             }
             report
         }
@@ -843,15 +1002,71 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
         finished: SystemTime::now(),
     };
     let live = live.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    print!(
-        "{}",
-        render(&messages(&report, &inv, &clock, &live), inv.tool)
-    );
+    let lines = prints.divert(messages(&report, &inv, &clock, &live));
+    print!("{}", render(&lines, inv.tool));
     ExitCode::from(if inv.continue_search {
         report.verdict.continued_exit_code()
     } else {
-        report.verdict.exit_code()
+        report.exit_code()
     })
+}
+
+/// TLC's message for a command line it cannot run, after its version, and its exit code
+fn bad_command_line(args: &[OsString], e: &ArgError) -> ExitCode {
+    let tool = args.iter().any(|a| a == "-tool");
+    // TLC names its version before it reads the command line
+    let msgs = [
+        version().into(),
+        Msg::new(CODE_BAD_COMMAND_LINE, Class::Error, format!("{e}\n{USAGE}")).into(),
+    ];
+    print!("{}", render(&msgs, tool));
+    ExitCode::from(1)
+}
+
+/// The file `-userFile` names, with the handle that created it, which TLC keeps open and
+/// writes through
+#[derive(Clone)]
+pub struct UserFile {
+    pub path: PathBuf,
+    file: Arc<Mutex<std::fs::File>>,
+}
+
+impl std::fmt::Debug for UserFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UserFile({})", self.path.display())
+    }
+}
+
+impl PartialEq for UserFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+/// Where the lines Print and PrintT print go: the standard output, with TLC's messages, or
+/// the file `-userFile` names
+#[derive(Clone, Default)]
+struct Prints(Option<Arc<Mutex<std::fs::File>>>);
+
+impl Prints {
+    /// `lines` without what Print and PrintT printed, once that went to the file, if any
+    fn divert(&self, lines: Vec<Line>) -> Vec<Line> {
+        let Some(file) = &self.0 else {
+            return lines;
+        };
+        let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
+        lines
+            .into_iter()
+            .filter(|line| match line {
+                // TLC writes on as it can, as its PrintStream does
+                Line::Output(text) => {
+                    let _ = writeln!(file, "{text}");
+                    false
+                }
+                Line::Msg(_) => true,
+            })
+            .collect()
+    }
 }
 
 /// `report`, or under `-continue` a stop when the search's order cannot settle which failure
@@ -941,6 +1156,7 @@ fn dfid_init_done(init: u64) -> Msg {
 /// first
 struct Progress {
     inv: Invocation,
+    prints: Prints,
     started: SystemTime,
     live: Arc<Mutex<Live>>,
 }
@@ -991,9 +1207,10 @@ impl progress::Render for Progress {
             (tick.prev_generated, tick.prev_distinct),
             self.inv.tool,
         ));
+        let lines = self.prints.divert(out.0);
         // drivers running in this process hold descriptor 1 meanwhile
         let mut stdout = crate::zero_rustc::inproc::own_stdout();
-        let _ = stdout.write_all(render(&out.0, self.inv.tool).as_bytes());
+        let _ = stdout.write_all(render(&lines, self.inv.tool).as_bytes());
         let _ = stdout.flush();
     }
 }
@@ -1350,6 +1567,18 @@ fn head_until_search(out: &mut Lines, report: &Report, inv: &Invocation, clock: 
     if let Verdict::Stopped(s) = verdict
         && s.kind == StopKind::Spec
     {
+        // TLC reports SANY rejecting the module it generates for the _POSSIBLE predicates in
+        // one message, with no detail
+        let possible = warpspec_syntax::cfg::POSSIBLE_ANALYSIS_FAILED;
+        if s.message.starts_with(possible) {
+            out.push(Msg::new(
+                CODE_PARSING_FAILED_WITH,
+                Class::Error,
+                format!("Parsing or semantic analysis failed.{possible}"),
+            ));
+            finish(out, clock);
+            return false;
+        }
         out.push(Msg::new(CODE_GENERAL, Class::Error, s.message.clone()));
         out.push(Msg::new(
             3002,
@@ -1415,7 +1644,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         // -continue reports an initial state's failure as Init finds it, before its total
         if let Verdict::Violations { found, .. } = verdict {
             for f in found.tlc_reported().into_iter().filter(|f| at_init(f)) {
-                found_failure(out, f, dfid, report.overflow_cause(), &draft.notes);
+                found_failure(out, f, draft.mode, report.overflow_cause(), &draft.notes);
             }
         }
         let closed = closing(verdict, draft, searched);
@@ -1440,7 +1669,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         Verdict::Passed(_) | Verdict::Simulated | Verdict::PostconditionFailed { .. }
     );
     if post_first {
-        postcondition(out, draft);
+        postcondition(out, draft, verdict);
     }
     match verdict {
         // its error is the POSTCONDITION's, already out
@@ -1486,7 +1715,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         Verdict::Violations { found, .. } => {
             let init = searched && !dfid && draft.mode != Mode::Simulate;
             for f in found.tlc_reported().into_iter().filter(|f| !(init && at_init(f))) {
-                found_failure(out, f, dfid, report.overflow_cause(), &draft.notes);
+                found_failure(out, f, draft.mode, report.overflow_cause(), &draft.notes);
             }
             // TLC's -continue claims no error once the search ends past its violations
             if verdict.continued_exit_code() == 0 && draft.mode != Mode::Simulate {
@@ -1498,11 +1727,21 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             }
         }
         Verdict::Stopped(s) => {
-            let mut text = s.message.clone();
+            let undefined = s
+                .message
+                .strip_suffix(CFG_NOT_DEFINED.0)
+                .filter(|_| s.kind == StopKind::Config);
+            let (code, mut text) = match undefined {
+                Some(head) => (CODE_CFG_NOT_DEFINED, format!("{head}{}", CFG_NOT_DEFINED.1)),
+                None if s.kind == StopKind::Config => {
+                    (cfg_error_code(&s.message), s.message.clone())
+                }
+                None => (CODE_GENERAL, s.message.clone()),
+            };
             if let Some(h) = &s.hint {
                 text.push_str(&format!("\nhint: {h}"));
             }
-            out.push(Msg::new(CODE_GENERAL, Class::Error, text));
+            out.push(Msg::new(code, Class::Error, text));
         }
         Verdict::Paused { checkpoint, .. } => out.push(Msg::new(
             CODE_GENERAL,
@@ -1520,15 +1759,21 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         v => failure(
             out,
             v,
-            draft.trace_text.as_deref(),
-            draft.trace.as_ref(),
-            dfid,
+            Trace {
+                text: draft.trace_text.as_deref(),
+                json: draft.trace.as_ref(),
+                bare_end: draft.trace_bare_end,
+                view_error: draft.view_error.as_ref(),
+                rebuild: draft.rebuild.as_ref(),
+            },
+            draft.mode,
             report.overflow_cause(),
             &draft.notes,
         ),
     }
-    // TLC prints its own PrintT line for each counterexample file it wrote
-    for w in &draft.trace_dumps {
+    // TLC prints its own PrintT line for each counterexample file it wrote, which the
+    // POSTCONDITIONs' output holds for those written among them
+    for w in draft.trace_dumps.iter().filter(|w| !w.announced) {
         out.push(match &w.error {
             None => Line::Output(format!("\"CounterExample written: {}\"", w.path.display())),
             Some(e) => Msg::new(
@@ -1542,7 +1787,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
     // TLC's -dumpTrace is a POSTCONDITION of its own, evaluated before the cfg's; a refused
     // POSTCONDITION is the stop's own message
     if !post_first && !matches!(verdict, Verdict::Stopped(_)) {
-        postcondition(out, draft);
+        postcondition(out, draft, verdict);
     }
     coverage(out, draft, clock);
     if let Some(sim) = &draft.simulation
@@ -1661,10 +1906,11 @@ fn coverage(out: &mut Lines, draft: &Draft, clock: &Clock) {
 }
 
 /// The breadth-first totals TLC closes with: tier 0's at a failure that stopped the search,
-/// else the search's, or a compiled search's counts as the failing level started
+/// else the search's, or, when a failure stopped a compiled search, TLC's totals at the stop
 fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<BfsTotals> {
     // TLC stops inside Init on a PROPERTY an initial state breaks, as on such an INVARIANT,
-    // so it prints neither Init's total nor the search's
+    // so it prints neither Init's total nor the search's; on a _POSSIBLE predicate that fails
+    // at a placed Init stop, `draft.stopped_bfs` carries TLC's exact totals (1 gen, 0 distinct)
     if matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "initial") {
         return None;
     }
@@ -1672,15 +1918,17 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<BfsTotals
     // which a property violation's statistics do not count
     if searched
         && draft.mode == Mode::Exhaustive
-        && let Some(t) = draft.stopped_bfs.and_then(|b| b.at_failure())
+        && let Some(t) = draft.stopped_bfs.as_ref().and_then(StopTotals::tier0)
     {
         return Some(t);
     }
-    // an action-property stop ends BFS mid-level with states still left on the queue
-    if matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "action")
-        && let Some(stopped) = draft.stopped_bfs
+    // the labeled search gives TLC's totals at a [][A]_v step it placed, which ends the BFS
+    // mid-level with states still left on the queue
+    if let Verdict::PropertyViolated { kind, .. } = verdict
+        && kind == "action"
+        && let Some(at) = draft.stopped_bfs.as_ref().and_then(StopTotals::exact)
     {
-        return Some(stopped.totals());
+        return Some(at);
     }
     // -continue stops at its first error, so its totals are the ones there, which
     // `unordered_stops` made sure the runner gave
@@ -1707,29 +1955,50 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<BfsTotals
                 init: (!in_init).then_some(s.search.init),
             })
         }
-        None if searched && draft.mode == Mode::Exhaustive => draft.stopped_bfs.map(|b| b.totals()),
+        None if searched && draft.mode == Mode::Exhaustive => {
+            draft.stopped_bfs.as_ref().and_then(StopTotals::exact)
+        }
         None => None,
     }
 }
 
-/// What the POSTCONDITIONs printed, then TLC's error for one that does not hold
-/// (`EC.TLC_POSTCONDITION_FALSE`, `EC.TLC_POSTCONDITION_EVALUATION_ERROR`) or warpspec's for
-/// one it could not evaluate
-fn postcondition(out: &mut Lines, draft: &crate::report::Draft) {
+/// What the `_POSSIBLE` checks and POSTCONDITIONs printed, then TLC's error for one that does
+/// not hold (`EC.TLC_POSSIBLE_UNWITNESSED`, `EC.TLC_POSTCONDITION_FALSE`,
+/// `EC.TLC_POSTCONDITION_EVALUATION_ERROR`) or warpspec's for one it could not evaluate
+fn postcondition(out: &mut Lines, draft: &crate::report::Draft, verdict: &Verdict) {
     let Some(p) = &draft.postcondition else {
         return;
     };
     for line in &p.printed {
         out.push(Line::Output(line.clone()));
     }
+    if let Some(c) = p.constant_error()
+        && let crate::postcondition::Holds::Constant(msg) = &c.holds
+    {
+        if draft.mode == Mode::Simulate {
+            out.push(Msg::new(cfg_error_code(msg), Class::Error, msg.clone()));
+        } else if matches!(
+            verdict,
+            Verdict::PostconditionFailed { constant: true, .. }
+                | Verdict::Violations {
+                    after: crate::outcome::AfterContinue::Constant,
+                    ..
+                }
+        ) {
+            out.push(Msg::new(
+                CODE_GENERAL,
+                Class::Error,
+                format!(
+                    "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.RuntimeException\n: {msg}"
+                ),
+            ));
+        }
+        return;
+    }
     match p.failed() {
         Some(c) => {
-            let code = match c.holds {
-                crate::postcondition::Holds::False => 2404,
-                _ => 2405,
-            };
             if let Some(e) = c.tlc_error() {
-                out.push(Msg::new(code, Class::Error, e));
+                out.push(Msg::new(c.tlc_code(), Class::Error, e));
             }
         }
         None => {
@@ -1796,7 +2065,7 @@ fn at_init(f: &Found) -> bool {
     matches!(f.failure, outcome::Failure::Invariant(_))
         && f.trace_text.as_deref().is_some_and(|t| {
             t.contains(" by the initial state:\n")
-                || matches!(steps(t).as_slice(), [Step::State { .. }])
+                || matches!(steps(t, false).as_slice(), [Step::State { .. }])
         })
 }
 
@@ -1804,16 +2073,22 @@ fn at_init(f: &Found) -> bool {
 fn found_failure(
     out: &mut Lines,
     f: &Found,
-    dfid: bool,
+    mode: Mode,
     cause: Option<&crate::widen::Cause>,
     notes: &[String],
 ) {
     failure(
         out,
         &f.failure.verdict(),
-        f.trace_text.as_deref(),
-        f.trace.as_ref(),
-        dfid,
+        // -view never applies: -continue is refused under a VIEW
+        Trace {
+            text: f.trace_text.as_deref(),
+            json: f.trace.as_ref(),
+            bare_end: false,
+            view_error: None,
+            rebuild: None,
+        },
+        mode,
         cause,
         notes,
     );
@@ -1826,18 +2101,42 @@ fn found_failure(
     }
 }
 
-/// TLC's messages for one failure: what failed, then the counterexample in `trace_text`, the
-/// runner's TLC-format trace, when there is one
+/// A failure's counterexample as TLC prints it
+struct Trace<'a> {
+    /// The runner's TLC-format trace, when there is one
+    text: Option<&'a str>,
+    /// The JSON trace, whose steps record a parameterized action's call
+    json: Option<&'a serde_json::Value>,
+    /// Its last state prints with no newline after it
+    bare_end: bool,
+    /// Where `-view` stops printing it, with TLC's error
+    view_error: Option<&'a ViewError>,
+    /// The error TLC raises rebuilding its last step, which it prints instead of that state
+    rebuild: Option<&'a crate::report::Rebuild>,
+}
+
+/// TLC's messages for one failure: what failed, with the layout overflow `cause` behind it,
+/// then its counterexample
 fn failure(
     out: &mut Lines,
     v: &Verdict,
-    trace_text: Option<&str>,
-    trace: Option<&serde_json::Value>,
-    dfid: bool,
+    trace: Trace,
+    mode: Mode,
     cause: Option<&crate::widen::Cause>,
     notes: &[String],
 ) {
-    let steps = trace_text.map(steps).unwrap_or_default();
+    let dfid = mode == Mode::Dfid;
+    let unexpected_next = matches!(mode, Mode::Dfid | Mode::Simulate);
+    let Trace {
+        text: trace_text,
+        json: trace,
+        bare_end,
+        view_error,
+        rebuild,
+    } = trace;
+    let mut steps = trace_text.map(|t| steps(t, bare_end)).unwrap_or_default();
+    // the newline that ends a violating initial state's text, unless it prints bare
+    let end = if bare_end { "" } else { "\n" };
     // the state a runner prints inside its message when an initial state fails
     let initial = trace_text
         .and_then(|t| t.split_once(" by the initial state:\n"))
@@ -1852,7 +2151,7 @@ fn failure(
         }) {
             Some(vars) => out.push(error(
                 2107,
-                format!("Invariant {property} is violated by the initial state:\n{vars}\n"),
+                format!("Invariant {property} is violated by the initial state:\n{vars}{end}"),
             )),
             _ => {
                 out.push(error(2110, format!("Invariant {property} is violated.")));
@@ -1871,7 +2170,7 @@ fn failure(
             2108,
             match initial {
                 Some(vars) => {
-                    format!("Property {property} is violated by the initial state:\n{vars}\n")
+                    format!("Property {property} is violated by the initial state:\n{vars}{end}")
                 }
                 None => format!("Property {property} is violated by the initial state."),
             },
@@ -2031,6 +2330,28 @@ fn failure(
                         "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.NumberFormatException\n: For input string: \"{numeral}\""
                     ),
                 ),
+                // TLC's DFIDWorker and Simulator report Next/constraint assertions and
+                // constraint errors as an unexpected exception (exit 255, EC.GENERAL) rather
+                // than BFS's exit 14
+                EvalError::Next {
+                    raised: Raised::Assert,
+                    ..
+                }
+                | EvalError::Next {
+                    stage:
+                        crate::outcome::CheckStage::Constraint
+                        | crate::outcome::CheckStage::ActionConstraint,
+                    ..
+                } if unexpected_next => {
+                    let text = report::describe(v);
+                    let detail = text.strip_prefix("Error: ").unwrap_or(&text);
+                    error(
+                        CODE_GENERAL,
+                        format!(
+                            "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nThe error occurred when TLC was computing the set of next states.\n{detail}"
+                        ),
+                    )
+                }
                 // TLC's "The first argument of Assert evaluated to FALSE", whose second
                 // argument the model does not keep
                 EvalError::Next {
@@ -2105,6 +2426,7 @@ fn failure(
                 | EvalError::EncodingOverflow(OverflowSite::Next { .. })
                 | EvalError::Next { .. }
                 | EvalError::Init(_)
+                | EvalError::InitPossible { .. }
                 | EvalError::InitInvariant(_)
                 | EvalError::SimInitInvariant(_)
                 | EvalError::InitAtom(_)
@@ -2143,13 +2465,31 @@ fn failure(
     {
         return;
     }
+    // TLC chose its message over the whole trace, then stops printing it at the state whose
+    // VIEW fails to evaluate, with that error
+    if let Some(e) = view_error {
+        steps.truncate(e.state.get());
+    }
+    // TLC fails rebuilding the last step, so it prints the states before it
+    if rebuild.is_some() {
+        steps.truncate(steps.len().saturating_sub(1));
+    }
     for step in steps {
         out.push(match step {
             // TLC's depth-first search prints a deadlocked behavior's states without actions
-            Step::State { n, vars, .. } if dfid && matches!(v, Verdict::Deadlock) => {
-                Msg::new(2216, Class::State, format!("{n}:\n{vars}\n"))
-            }
-            Step::State { n, label, vars } => {
+            Step::State {
+                n, vars, newline, ..
+            } if dfid && matches!(v, Verdict::Deadlock) => Msg::new(
+                2216,
+                Class::State,
+                format!("{n}:\n{vars}{}", if newline { "\n" } else { "" }),
+            ),
+            Step::State {
+                n,
+                label,
+                vars,
+                newline,
+            } => {
                 let label = if label.starts_with('<')
                     && label.ends_with('>')
                     && label != "<Initial predicate>"
@@ -2160,7 +2500,11 @@ fn failure(
                 } else {
                     label
                 };
-                Msg::new(2217, Class::State, format!("{n}: {label}\n{vars}\n"))
+                Msg::new(
+                    2217,
+                    Class::State,
+                    format!("{n}: {label}\n{vars}{}", if newline { "\n" } else { "" }),
+                )
             }
             Step::Stuttering { n } => Msg::new(2218, Class::State, format!("{n}: Stuttering")),
             Step::BackTo { n, label } => Msg {
@@ -2168,6 +2512,18 @@ fn failure(
                 ..Msg::new(2122, Class::State, format!("{n}: Back to state: {label}\n"))
             },
         });
+    }
+    let thrown = view_error
+        .map(|e| ("tlc2.tool.EvalException", e.message.as_str()))
+        .or(rebuild.map(|r| (r.exception, r.message.as_str())));
+    if let Some((exception, message)) = thrown {
+        out.push(Msg::new(
+            CODE_GENERAL,
+            Class::Error,
+            format!(
+                "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a {exception}\n: {message}"
+            ),
+        ));
     }
 }
 
@@ -2184,8 +2540,15 @@ fn step_call(trace: Option<&serde_json::Value>, state: u64) -> Option<&str> {
 /// One step of a TLC-format trace
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Step {
-    /// `State n: <label>` and its variables, one per line
-    State { n: u64, label: String, vars: String },
+    /// `State n: <label>` and its variables, one per line, and whether a blank line ends
+    /// them, as it does unless `-view` or an ALIAS's `_format` prints the state without the
+    /// newline a state's text ends in
+    State {
+        n: u64,
+        label: String,
+        vars: String,
+        newline: bool,
+    },
     /// A lasso closing by stuttering after its last state
     Stuttering { n: u64 },
     /// A lasso closing back to its state n
@@ -2193,9 +2556,15 @@ enum Step {
 }
 
 /// The steps of a TLC-format trace such as the runner prints, skipping its `Error:` lines
-fn steps(text: &str) -> Vec<Step> {
+fn steps(text: &str, bare_end: bool) -> Vec<Step> {
     let mut out = Vec::new();
     let mut lines = text.lines().peekable();
+    let header = |l: &str| {
+        l.starts_with("Back to state ")
+            || l.strip_prefix("State ")
+                .and_then(|rest| rest.split_once(": "))
+                .is_some_and(|(n, _)| n.parse::<u64>().is_ok())
+    };
     while let Some(line) = lines.next() {
         if let Some(rest) = line.strip_prefix("Back to state ")
             && let Some((n, label)) = rest.split_once(": ")
@@ -2219,14 +2588,24 @@ fn steps(text: &str) -> Vec<Step> {
             continue;
         }
         let mut vars = Vec::new();
-        while let Some(l) = lines.next_if(|l| !l.trim().is_empty()) {
+        while let Some(l) = lines.next_if(|l| !l.trim().is_empty() && !header(l)) {
             vars.push(l);
         }
         out.push(Step::State {
             n,
             label: label.to_string(),
             vars: vars.join("\n"),
+            newline: lines.peek().is_none_or(|l| l.trim().is_empty()),
         });
+    }
+    // the text ends after the last state's lines, whose newline the trace says
+    if bare_end
+        && let Some(Step::State { newline, .. }) = out
+            .iter_mut()
+            .rev()
+            .find(|s| matches!(s, Step::State { .. }))
+    {
+        *newline = false;
     }
     out
 }
@@ -2311,6 +2690,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::trace_dump::TraceDump;
 
     fn args(argv: &[&str]) -> Vec<OsString> {
         argv.iter().map(OsString::from).collect()
@@ -2401,7 +2781,7 @@ mod tests {
         // TLC writes no counterexample file under -continue
         let cont = parsed(&["-continue", "-dumpTrace", "json", "t.json", "S"])
             .expect("-continue with -dumpTrace parses");
-        assert!(cont.trace_output.dumps.is_empty());
+        assert!(cont.trace_output.no_dumps());
         assert_eq!(cont.ignored[0].0, "-dumpTrace");
         let traces = parsed(&[
             "-difftrace",
@@ -2417,17 +2797,19 @@ mod tests {
         .trace_output;
         assert!(traces.diff);
         assert_eq!(
-            traces.dumps,
+            traces.dumps(),
             [
                 TraceDump {
                     format: TraceFormat::Json,
                     path: "t.json".into(),
                     module: ModuleName::AsTlc,
+                    after_postconditions: 0,
                 },
                 TraceDump {
                     format: TraceFormat::Tla,
                     path: "t.tla".into(),
                     module: ModuleName::AsTlc,
+                    after_postconditions: 0,
                 }
             ]
         );
@@ -2436,16 +2818,43 @@ mod tests {
             .expect("a simulation parses")
             .simulate
             .expect("a simulation");
-        assert_eq!((sim.traces, sim.depth, sim.seed), (7, 9, -3i64 as u64));
+        assert_eq!(
+            (sim.traces, sim.depth, sim.seed, sim.num),
+            (7, 9, runner::SimSeed::Tlc(-3), Some(7))
+        );
+        // each of TLC's workers walks num behaviors
+        let sim = parsed(&["-workers", "3", "-simulate", "num=2", "S"]).expect("parses");
+        assert_eq!(sim.simulate.map(|s| (s.traces, s.num)), Some((6, Some(2))));
+        // and at least one, as a worker checks its count after each, while
+        // TLCGet("config").traces still reports num times the workers
+        let zero = parsed(&["-workers", "2", "-simulate", "num=0", "S"]).expect("parses");
+        assert_eq!(zero.simulate.map(|s| (s.traces, s.num)), Some((2, Some(0))));
+        let negative = parsed(&["-workers", "2", "-simulate", "num=-3", "S"]).expect("parses");
+        assert_eq!(
+            negative.simulate.map(|s| (s.traces, s.num)),
+            Some((2, Some(-3)))
+        );
+        let bad = parsed(&["-workers", "4", "-simulate", "num=9223372036854775807", "S"])
+            .expect_err("more behaviors than warpspec counts");
+        assert!(
+            matches!(&bad, ArgError::BadValue { flag, .. } if flag == "-simulate num"),
+            "{bad:?}"
+        );
         // -simulate without sub-options leaves the next argument alone
         let bare = parsed(&["-simulate", "S"]).expect("a bare -simulate parses");
         assert_eq!(bare.spec, PathBuf::from("S.tla"));
-        assert_eq!(bare.simulate.map(|s| s.traces), Some(10_000));
+        // without num TLC walks until stopped and reports Long.MAX_VALUE, where warpspec
+        // walks its default
+        assert_eq!(
+            bare.simulate.map(|s| (s.traces, s.num)),
+            Some((10_000, Some(i64::MAX)))
+        );
 
-        let inv = parsed(&["-depth", "5", "-seed", "1", "-dfid", "6", "S"]).expect("parses");
+        let inv = parsed(&["-depth", "5", "-seed", "-1", "-dfid", "6", "S"]).expect("parses");
         assert_eq!(inv.dfid, NonZeroU32::new(6));
+        assert_eq!(inv.seed, Some(-1i64 as u64));
         let ignored: Vec<&str> = inv.ignored.iter().map(|(f, _)| f.as_str()).collect();
-        assert_eq!(ignored, ["-depth", "-seed"]);
+        assert_eq!(ignored, ["-depth"]);
 
         let cp = parsed(&["-checkpoint", "0", "S"]).expect("parses");
         assert_eq!(cp.checkpoint_minutes, None);
@@ -2525,10 +2934,21 @@ mod tests {
         for (argv, want) in cases {
             assert_eq!(parsed(argv).as_ref().err(), Some(want), "{argv:?}");
         }
+        // TLC's own words for a count it does not take
         let bad = parsed(&["-workers", "zero", "S"]).expect_err("a bad count");
-        assert!(
-            matches!(&bad, ArgError::BadValue { flag, value, .. } if flag == "-workers" && value == "zero"),
-            "{bad:?}"
+        assert_eq!(
+            bad,
+            ArgError::Tlc("Error: worker number or 'auto' required. But encountered zero".into())
+        );
+        let bad = parsed(&["-workers", "-1", "S"]).expect_err("no worker");
+        assert_eq!(
+            bad,
+            ArgError::Tlc("Error: at least one worker required.".into())
+        );
+        let workers = parsed(&["-workers", "+2147483647", "S"]).expect("TLC's largest count");
+        assert_eq!(
+            workers.workers,
+            Some(Threads::Fixed(NonZeroUsize::new(2147483647).unwrap()))
         );
         assert_eq!(
             ArgError::Unknown("-bogus".into()).to_string(),
@@ -2542,7 +2962,6 @@ mod tests {
         let accepted = [
             ("-fpbits", "0"),
             ("-fpbits", "30"),
-            ("-fp", "130"),
             ("-aril", "-1"),
             ("-aril", "2147483648"),
             ("-fpmem", "0"),
@@ -2552,11 +2971,19 @@ mod tests {
             let inv = parsed(&[flag, v, "S"]).unwrap_or_else(|e| panic!("{flag} {v}: {e}"));
             assert_eq!(inv.ignored[0].0, flag);
         }
-        for (v, expected) in [("1", 1), ("2147483647", i32::MAX as u64)] {
+        // -maxSetSize bounds the sets TLC builds and caps the trace's rebuild
+        for v in ["1", "2147483647"] {
             let inv = parsed(&["-maxSetSize", v, "S"]).unwrap_or_else(|e| panic!("{v}: {e}"));
-            assert_eq!(inv.max_set_size, Some(expected));
+            assert_eq!(inv.max_set_size.map(|n| n.to_string()).as_deref(), Some(v));
             assert!(inv.ignored.is_empty(), "{:?}", inv.ignored);
         }
+        // -fp is parsed, for the config record's fingerprint, which TLC picks at random
+        // without it
+        for v in ["0", "130"] {
+            let inv = parsed(&["-fp", v, "S"]).unwrap_or_else(|e| panic!("-fp {v}: {e}"));
+            assert_eq!(inv.fp.map(|f| f.get().to_string()).as_deref(), Some(v));
+        }
+        assert_eq!(parsed(&["S"]).expect("no -fp").fp, None);
         for v in ["0", "2147483647"] {
             assert!(
                 parsed(&["-coverage", v, "S"]).is_ok_and(|inv| inv.coverage),
@@ -2569,6 +2996,7 @@ mod tests {
             ("-coverage", "-1"),
             ("-coverage", "2147483648"),
             ("-fp", "131"),
+            ("-fp", "-1"),
             ("-maxSetSize", "0"),
             ("-maxSetSize", "2147483648"),
             ("-aril", "9223372036854775808"),
@@ -2617,17 +3045,19 @@ mod tests {
     fn reads_the_runners_trace() {
         let text = "Error: Temporal property P was violated.\n\nError: The following behavior constitutes a counter-example:\n\nState 1: <Initial predicate>\n/\\ x = 0\n/\\ y = 1\n\nState 2: <Next>\n/\\ x = 1\n/\\ y = 1\n\nBack to state 1: <Reset>\n";
         assert_eq!(
-            steps(text),
+            steps(text, false),
             [
                 Step::State {
                     n: 1,
                     label: "<Initial predicate>".into(),
-                    vars: "/\\ x = 0\n/\\ y = 1".into()
+                    vars: "/\\ x = 0\n/\\ y = 1".into(),
+                    newline: true,
                 },
                 Step::State {
                     n: 2,
                     label: "<Next>".into(),
-                    vars: "/\\ x = 1\n/\\ y = 1".into()
+                    vars: "/\\ x = 1\n/\\ y = 1".into(),
+                    newline: true,
                 },
                 Step::BackTo {
                     n: 1,
@@ -2636,14 +3066,39 @@ mod tests {
             ]
         );
         assert_eq!(
-            steps("State 1: <Initial predicate>\nx = 0\n\nState 2: Stuttering\n"),
+            steps(
+                "State 1: <Initial predicate>\nx = 0\n\nState 2: Stuttering\n",
+                false
+            ),
             [
                 Step::State {
                     n: 1,
                     label: "<Initial predicate>".into(),
-                    vars: "x = 0".into()
+                    vars: "x = 0".into(),
+                    newline: true,
                 },
                 Step::Stuttering { n: 2 },
+            ]
+        );
+        // -view prints a value that is no tuple of the variables with no blank line after it
+        assert_eq!(
+            steps(
+                "State 1: <Initial predicate>\n[a |-> 0]\nState 2: <Next>\n[a |-> 1]",
+                true
+            ),
+            [
+                Step::State {
+                    n: 1,
+                    label: "<Initial predicate>".into(),
+                    vars: "[a |-> 0]".into(),
+                    newline: false,
+                },
+                Step::State {
+                    n: 2,
+                    label: "<Next>".into(),
+                    vars: "[a |-> 1]".into(),
+                    newline: false,
+                },
             ]
         );
     }

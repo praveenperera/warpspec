@@ -72,9 +72,12 @@ struct Latest {
     /// The counts of the level a breadth-first search last started, which `stopped` may
     /// replace in `snapshot` with where the search stopped in it
     started: Option<Snapshot>,
+    /// Whether `snapshot` is TLC's totals where the search stopped, which `stopped` placed in
+    /// the level, rather than counts the level started from or a search's running counts
+    placed: bool,
 }
 
-static LATEST: Mutex<Latest> = Mutex::new(Latest { snapshot: None, dirty: false, init: None, init_generated: None, started: None });
+static LATEST: Mutex<Latest> = Mutex::new(Latest { snapshot: None, dirty: false, init: None, init_generated: None, started: None, placed: false });
 
 /// What takes the events in place of progress lines, while it is set
 static HOOK: Mutex<Option<fn(Event)>> = Mutex::new(None);
@@ -90,9 +93,25 @@ pub fn set_hook(hook: Option<fn(Event)>) {
     *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
 }
 
+/// Runs `f`, a search run again to settle what an earlier one found, without publishing its
+/// counts: no progress line or hook sees them, and the earlier search's stay the latest
+pub fn quiet<T>(f: impl FnOnce() -> T) -> T {
+    fn ignore(_: Event) {}
+    let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner).replace(ignore as fn(Event));
+    let earlier = {
+        let l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
+        (l.snapshot, l.init, l.placed)
+    };
+    let out = f();
+    *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+    let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
+    (l.snapshot, l.init, l.placed, l.dirty) = (earlier.0, earlier.1, earlier.2, false);
+    out
+}
+
 /// Forgets the counts of an earlier search, for a process that runs the drivers more than once
 pub fn reset() {
-    *LATEST.lock().unwrap_or_else(PoisonError::into_inner) = Latest { snapshot: None, dirty: false, init: None, init_generated: None, started: None };
+    *LATEST.lock().unwrap_or_else(PoisonError::into_inner) = Latest { snapshot: None, dirty: false, init: None, init_generated: None, started: None, placed: false };
 }
 
 fn hook() -> Option<fn(Event)> {
@@ -154,7 +173,10 @@ pub fn pause() {
 /// Records `snapshot` as the search's latest counts
 pub fn publish(snapshot: Snapshot) {
     if let Some(h) = hook() {
-        LATEST.lock().unwrap_or_else(PoisonError::into_inner).snapshot = Some(snapshot);
+        let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
+        l.snapshot = Some(snapshot);
+        l.placed = false;
+        drop(l);
         h(Event::Count(snapshot));
         return;
     }
@@ -163,6 +185,7 @@ pub fn publish(snapshot: Snapshot) {
     }
     let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
     l.snapshot = Some(snapshot);
+    l.placed = false;
     l.dirty = true;
 }
 
@@ -183,6 +206,7 @@ pub fn level(depth: u64, generated: u64, distinct: u64, queue: u64) {
         let s = Snapshot::Bfs { depth, generated, distinct, queue, init: l.init, init_generated: l.init_generated };
         l.snapshot = Some(s);
         l.started = Some(s);
+        l.placed = false;
         l.dirty = on;
         s
     };
@@ -218,12 +242,13 @@ pub fn stopped(at: Option<Stop>) {
     let snapshot = {
         let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(level @ Snapshot::Bfs { depth: d, generated: g, distinct: x, init, init_generated, .. }) = l.started else { return };
-        let s = match at {
+        let (s, placed) = match at {
             Some(at) if at.start != (d, g, x) => return,
-            Some(Stop { depth, generated, distinct, queue, .. }) => Snapshot::Bfs { depth, generated, distinct, queue, init, init_generated },
-            None => level,
+            Some(Stop { depth, generated, distinct, queue, .. }) => (Snapshot::Bfs { depth, generated, distinct, queue, init, init_generated }, true),
+            None => (level, false),
         };
         l.snapshot = Some(s);
+        l.placed = placed;
         l.dirty = on;
         s
     };
@@ -242,11 +267,18 @@ pub fn stopped_in_init(generated: u64, distinct: u64) {
     {
         let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
         l.snapshot = Some(snapshot);
+        l.placed = true;
         l.dirty = on;
     }
     if let Some(h) = hook {
         h(Event::Count(snapshot));
     }
+}
+
+/// Whether [`last_level`] is TLC's totals where the search stopped, which [`stopped`] or
+/// [`stopped_in_init`] placed, rather than the counts the failing level started from
+pub fn stop_placed() -> bool {
+    LATEST.lock().unwrap_or_else(PoisonError::into_inner).placed
 }
 
 /// The counts of the last level a breadth-first search started, as JSON: what TLC reports as
@@ -274,6 +306,7 @@ pub fn simulated(generated: u64, traces: u64) {
         };
         let s = Snapshot::Simulate { generated: g + generated, traces: t + traces };
         l.snapshot = Some(s);
+        l.placed = false;
         l.dirty = hook.is_none();
         s
     };

@@ -62,12 +62,19 @@ fn cuda_tu(code: &str, meta: &ModelMeta) -> String {
     )
 }
 
-/// The CUDA translation unit of cuda/cu/sim.cuh's walks over model/gen/`name`, built for the
-/// host, which walks `traces` behaviors of at most `depth` steps from `seed`
-fn sim_tu(name: &str, traces: u64, depth: u64, seed: u64) -> (String, ModelMeta) {
+/// The translation unit of `d`'s walks (cuda/cu/sim.cuh, or metal/msl/sim.metal's behind the
+/// MSL shim) over the model `src`, built for the host, which walks `traces` behaviors of at
+/// most `depth` steps from `seed`
+fn sim_tu(
+    src: &str,
+    name: &str,
+    d: Dialect,
+    traces: u64,
+    depth: u64,
+    seed: u64,
+) -> (String, ModelMeta) {
     // the walks check the states the CONSTRAINT prunes, as the CPU's do
-    let low =
-        lower_model(&model(name), name, Dialect::Cuda).unwrap_or_else(|b| panic!("{name}: {b}"));
+    let low = lower_model(src, name, d).unwrap_or_else(|b| panic!("{name}: {b}"));
     let meta = low.meta;
     let words = meta.words as u64;
     let init: Vec<String> = meta.init.iter().map(|w| format!("{w}ull")).collect();
@@ -76,8 +83,31 @@ fn sim_tu(name: &str, traces: u64, depth: u64, seed: u64) -> (String, ModelMeta)
         .codes()
         .map_or_else(Vec::new, |c| c.init.clone());
     let pruned_words: Vec<String> = pruned.iter().chain(&[0]).map(|c| format!("{c}u")).collect();
+    let (head, driver) = match d {
+        Dialect::Cuda => (
+            format!(
+                "#define WS_HOST\n#define WS_W {words}\n#include \"{prelude}\"\n{code}\n#include \"{sim}\"\n",
+                prelude = root().join("cuda/cu/prelude.cuh").display(),
+                code = low.code,
+                sim = root().join("cuda/cu/sim.cuh").display(),
+            ),
+            "sim.h",
+        ),
+        Dialect::Msl => {
+            // the kernels need Metal; the step and its sink before them are plain functions
+            let sim =
+                std::fs::read_to_string(root().join("metal/msl/sim.metal")).expect("the MSL walks");
+            let cut = sim
+                .find("/// The generator of behavior `id`")
+                .expect("ws_sim_begin in sim.metal");
+            (
+                format!("{}{}\n", msl_head(&low.code, &meta), &sim[..cut]),
+                "msl_sim.h",
+            )
+        }
+    };
     let tu = format!(
-        "#define WS_HOST\n#define WS_W {words}\n#include \"{prelude}\"\n{code}\n#include \"{sim}\"\n\
+        "{head}\
          #define WS_NINIT {n}ull\n#define WS_SIM_TRACES {traces}ull\n#define WS_SIM_DEPTH {depth}ull\n\
          #define WS_SIM_SEED {seed}ull\n#define WS_SIM_DEADLOCK {deadlock}\n\
          #define WS_NINIT_PRUNED {np}ull\n\
@@ -85,13 +115,10 @@ fn sim_tu(name: &str, traces: u64, depth: u64, seed: u64) -> (String, ModelMeta)
          static const unsigned long long ws_init_words[] = {{{init}}};\n#include \"{driver}\"\n",
         np = pruned.len(),
         pruned_words = pruned_words.join(", "),
-        prelude = root().join("cuda/cu/prelude.cuh").display(),
-        code = low.code,
-        sim = root().join("cuda/cu/sim.cuh").display(),
         n = meta.init.len() as u64 / words,
         deadlock = meta.check_deadlock,
         init = init.join(", "),
-        driver = host_dir().join("sim.h").display(),
+        driver = host_dir().join(driver).display(),
     );
     (tu, meta)
 }
@@ -99,6 +126,11 @@ fn sim_tu(name: &str, traces: u64, depth: u64, seed: u64) -> (String, ModelMeta)
 /// The MSL translation unit, as tests/lower.rs builds it: metal/msl/prelude.metal behind the
 /// MSL shim
 fn msl_tu(code: &str, meta: &ModelMeta) -> String {
+    format!("{}{}", msl_head(code, meta), driver(meta))
+}
+
+/// metal/msl/prelude.metal behind the MSL shim, then the model
+fn msl_head(code: &str, meta: &ModelMeta) -> String {
     let prelude: String = std::fs::read_to_string(root().join("metal/msl/prelude.metal"))
         .expect("the MSL prelude")
         .lines()
@@ -106,10 +138,9 @@ fn msl_tu(code: &str, meta: &ModelMeta) -> String {
         .map(|l| format!("{l}\n"))
         .collect();
     format!(
-        "#include <cstdio>\n#include \"{shim}\"\n#define WS_W {words}\n{prelude}\n{code}\n{driver}",
+        "#include <cstdio>\n#include \"{shim}\"\n#define WS_W {words}\n{prelude}\n{code}\n",
         shim = host_dir().join("msl_shim.h").display(),
         words = meta.words,
-        driver = driver(meta),
     )
 }
 
@@ -265,7 +296,7 @@ fn pruned_states_fail_their_checks_on_the_host() {
 fn cuda_simulates_the_cpu_s_behaviors_on_the_host() {
     let sanitize = ["-fsanitize=undefined,address", "-fno-sanitize-recover=all"];
     let run = |name: &str, traces, depth, seed| {
-        let (tu, meta) = sim_tu(name, traces, depth, seed);
+        let (tu, meta) = sim_tu(&model(name), name, Dialect::Cuda, traces, depth, seed);
         let out =
             build_run(&format!("{name}.sim"), &tu, &sanitize).unwrap_or_else(|e| panic!("{e}"));
         let v: serde_json::Value =
@@ -328,6 +359,55 @@ fn cuda_simulates_the_cpu_s_behaviors_on_the_host() {
         (Some(0), Some(1)),
         "{v}"
     );
+}
+
+/// Both dialects' walks stop where TLC's simulator does on the first of a pruned branch's
+/// copies: SimPrunedCopies (ptx/fixtures) generates `x = 1` eight times from Init, the
+/// CONSTRAINT prunes each and each fails Inv, and TLC -simulate stops on the first with 2
+/// states generated, Init's included (tlc2 -simulate -depth 2 -seed 1). The MSL walks also
+/// match the CUDA walks on the CPU's seeded counts
+#[test]
+fn simulation_stops_on_a_pruned_branch_s_first_copy_on_the_host() {
+    let src = std::fs::read_to_string(root().join("ptx/fixtures/sim_pruned_copies.rs"))
+        .expect("the fixture");
+    for d in [Dialect::Cuda, Dialect::Msl] {
+        let (tu, meta) = sim_tu(&src, "sim_pruned_copies", d, 1, 2, 1);
+        let flags: &[&str] = match d {
+            Dialect::Cuda => &[],
+            Dialect::Msl => &["-fsigned-char"],
+        };
+        let out = build_run(&format!("sim_pruned_copies.{d:?}.sim"), &tu, flags)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let v: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("{out}: {e}"));
+        assert_eq!(
+            (
+                v["err"].as_u64(),
+                v["code"].as_u64(),
+                v["failing_steps"].as_u64()
+            ),
+            (Some(1), Some(1), Some(0)),
+            "{d:?}: {v}"
+        );
+        assert_eq!(
+            v["generated"].as_u64().unwrap() + meta.init_generated,
+            2,
+            "{d:?}: {v}"
+        );
+    }
+    for (name, traces, depth, seed) in [("trace_diehard", 2000, 30, 7), ("trace_pruned", 50, 10, 7)]
+    {
+        let walk = |d| {
+            let (tu, _) = sim_tu(&model(name), name, d, traces, depth, seed);
+            let flags: &[&str] = if d == Dialect::Msl {
+                &["-fsigned-char"]
+            } else {
+                &[]
+            };
+            build_run(&format!("{name}.{d:?}.sim"), &tu, flags).unwrap_or_else(|e| panic!("{e}"))
+        };
+        assert_eq!(walk(Dialect::Cuda), walk(Dialect::Msl), "{name}");
+    }
 }
 
 /// Checked-in models whose search takes more than about two seconds on the host (most for
