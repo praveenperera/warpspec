@@ -228,7 +228,7 @@
                 "required": ["cause", "action", "from", "to"],
                 "properties": {
                   "cause": { "$ref": "#/$defs/widen_cause" },
-                  "action": { "type": ["string", "null"], "description": "The action whose successor overflowed, when the trace names it" },
+                  "action": { "type": ["string", "null"], "description": "The action whose successor overflowed, when the trace names it; null for an overflow in an invariant or a liveness atom" },
                   "from": { "$ref": "#/$defs/room" },
                   "to": { "$ref": "#/$defs/room" }
                 }
@@ -404,7 +404,7 @@
         "invariant": { "type": ["string", "null"], "description": "evaluation, encoding_overflow and int errors in an invariant, and invariant_level: the INVARIANT; temporal_evaluation on an initial state: the predicate that raised" },
         "action": { "type": ["string", "null"], "description": "encoding_overflow, int_overflow and int_error at next, assert, next_evaluation, composed_evaluation and incomplete_successor: the action whose successor failed, when known" },
         "property": { "type": "string", "description": "action_property_assert and action_property_evaluation: the PROPERTY whose `[][A]_v` conjunct failed; property_evaluation: the predicate that raised, such as `P: initial predicate` or `Q: state predicate 1`; temporal_evaluation without an initial state: the PROPERTY whose constant part failed to evaluate as TLC built its tableau" },
-        "atom": { "type": "string", "description": "liveness_evaluation only: the temporal PROPERTY's or fairness condition's part whose evaluation failed, such as `Live: state predicate 0`" },
+        "atom": { "type": "string", "description": "liveness_evaluation, and encoding_overflow in a liveness check: the temporal PROPERTY's or fairness condition's part whose evaluation failed, such as `Live: state predicate 0`" },
         "computing": { "type": "string", "description": "int_overflow only: the operation TLC names, such as `2147483647+1`" },
         "numeral": { "type": "string", "description": "number_too_big only: the numeral outside TLC's integers" },
         "site": {
@@ -420,7 +420,7 @@
       }
     },
     "widen_cause": {
-      "description": "Why a successor left the state encoding: int, seq_len, limit, cut and value name the overflow site the generator lists, with the variable or operator (`at`) and what the encoding holds there (`detail`); evaluation_error is an error TLC raises too; fork is an action that forked one successor into more copies than a check counts; unknown is an overflow the run did not name; same_level is an overflow beside the invariant its level failed",
+      "description": "Why a successor, invariant or liveness atom left the state encoding: int, seq_len, limit, cut and value name the overflow site the generator lists, with the variable or operator (`at`) and what the encoding holds there (`detail`); evaluation_error is an error TLC raises too; fork is an action that forked one successor into more copies than a check counts; unknown is an overflow the run did not name; same_level is an overflow beside the invariant its level failed",
       "type": "object",
       "required": ["kind"],
       "properties": {

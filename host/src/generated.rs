@@ -1057,6 +1057,10 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
+/// What a checker error naming a liveness atom starts with when evaluating the atom failed a
+/// check of the state encoding, which TLC never raises, so a wider layout may hold it
+pub const ATOM_OVERFLOW_PREFIX: &str = "encoding overflow in liveness atom ";
+
 /// What a checker error naming an invariant's evaluation error ends with when an initial
 /// state raised it
 pub const INIT_SUFFIX: &str = " on an initial state";

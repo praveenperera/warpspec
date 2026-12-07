@@ -2385,7 +2385,9 @@ fn failure(
                 // TLC raises these while it computes a state as a general error
                 EvalError::LivenessAtom { .. }
                 | EvalError::Composed { .. }
-                | EvalError::EncodingOverflow(OverflowSite::Next { .. })
+                | EvalError::EncodingOverflow(
+                    OverflowSite::Next { .. } | OverflowSite::LivenessAtom(_),
+                )
                 | EvalError::Next { .. }
                 | EvalError::Init(_)
                 | EvalError::InitPossible { .. }

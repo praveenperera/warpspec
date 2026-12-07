@@ -363,9 +363,9 @@ impl Report {
                     EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => {
                         ("encoding_overflow", Some(n.clone()))
                     }
-                    EvalError::EncodingOverflow(OverflowSite::Next { .. }) => {
-                        ("encoding_overflow", None)
-                    }
+                    EvalError::EncodingOverflow(
+                        OverflowSite::Next { .. } | OverflowSite::LivenessAtom(_),
+                    ) => ("encoding_overflow", None),
                     EvalError::Next {
                         raised: Raised::Assert,
                         ..
@@ -417,6 +417,13 @@ impl Report {
                 match e {
                     EvalError::EncodingOverflow(OverflowSite::Next { action, .. }) => {
                         error["action"] = json!(action);
+                        error["cause"] = cause.map_or(Value::Null, crate::widen::Cause::to_json);
+                    }
+                    EvalError::EncodingOverflow(OverflowSite::Invariant(_)) => {
+                        error["cause"] = cause.map_or(Value::Null, crate::widen::Cause::to_json);
+                    }
+                    EvalError::EncodingOverflow(OverflowSite::LivenessAtom(atom)) => {
+                        error["atom"] = json!(atom);
                         error["cause"] = cause.map_or(Value::Null, crate::widen::Cause::to_json);
                     }
                     EvalError::Int {
@@ -747,7 +754,7 @@ impl Report {
                 ""
             };
             println!(
-                "A successor outgrew the state encoding, so the check ran again from the start with a wider one {} time{}, ending at --int-bits {} and --seq-words {words}{cap_room}.",
+                "A value outgrew the state encoding, so the check ran again from the start with a wider one {} time{}, ending at --int-bits {} and --seq-words {words}{cap_room}.",
                 log.steps.len(),
                 plural(log.steps.len() as u64),
                 room.int_bits
@@ -1143,6 +1150,7 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Error(EvalError::InitInvariant(n) | EvalError::SimInitInvariant(n)) => format!("Error: Evaluating invariant {n} failed on an initial state."),
         Verdict::Error(EvalError::PrunedInvariant { name: n, .. }) => format!("Error: Evaluating invariant {n} failed on a successor CONSTRAINT or ACTION_CONSTRAINT prunes."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(n))) => format!("Error: Encoding overflow while evaluating invariant {n}."),
+        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::LivenessAtom(atom))) => format!("Error: Encoding overflow while evaluating the liveness check {atom}."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: None, .. })) => "Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action or the cfg's VIEW failed.".to_string(),
         Verdict::Error(EvalError::InitView) => "Error: Evaluating the cfg's VIEW on an initial state failed.".to_string(),
         Verdict::Error(EvalError::InitAtom(atom)) => format!("Error: Evaluating the property's predicate {atom} failed on an initial state."),
@@ -1254,12 +1262,15 @@ pub fn eval_hint(
         ),
         (
             EvalError::LivenessAtom {
-                raised: Some(Raised::Error) | None,
+                raised: Some(Raised::Error),
                 ..
             },
             _,
         ) => Some(
             "TLC stops with this error too as it checks the temporal PROPERTY or fairness condition on a state or step, such as a division by zero".to_string(),
+        ),
+        (EvalError::LivenessAtom { raised: None, .. }, _) => Some(
+            "the model cannot tell an error TLC raises too as it checks the temporal PROPERTY or fairness condition, such as a division by zero, from a value outside the state encoding".to_string(),
         ),
         (EvalError::InitView, _) => Some(
             "TLC stops with this error too, such as a function the view applies outside its domain".to_string(),

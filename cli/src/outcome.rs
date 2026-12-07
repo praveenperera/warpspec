@@ -327,7 +327,9 @@ impl EvalError {
             | Self::NoNextAction
             | Self::Invariant(_)
             | Self::PrunedInvariant { .. }
-            | Self::EncodingOverflow(OverflowSite::Next { .. }) => PossibleBefore::Search,
+            | Self::EncodingOverflow(OverflowSite::Next { .. } | OverflowSite::LivenessAtom(_)) => {
+                PossibleBefore::Search
+            }
             Self::Int { at, .. } => match at {
                 OverflowAt::Next { .. } | OverflowAt::Invariant { initial: false, .. } => {
                     PossibleBefore::Search
@@ -496,6 +498,10 @@ impl TraceRebuild {
 pub enum OverflowSite {
     /// Evaluating the named invariant (TLC's exit 76)
     Invariant(String),
+    /// Evaluating the named atom of a temporal PROPERTY or fairness condition as the liveness
+    /// checks met it on a state or step, which TLC would report as its general error (exit
+    /// 255) had it raised one there
+    LivenessAtom(String),
     /// Computing a successor (TLC's exit 75), with the action that overflowed and the
     /// overflow site its failed check left when the counterexample trace names them: 0 for
     /// an error TLC raises too, else an entry of the generator's site table, from 1
@@ -1064,6 +1070,7 @@ impl Verdict {
                     raised: Some(Raised::Error) | None,
                     ..
                 }
+                | EvalError::EncodingOverflow(OverflowSite::LivenessAtom(_))
                 | EvalError::Temporal { .. }
                 | EvalError::InitTemporal { .. }
                 | EvalError::SimInitInvariant(_),
@@ -1760,6 +1767,8 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         EvalError::EncodingOverflow(OverflowSite::Next { .. }) | EvalError::Incomplete { .. } => {
             field("kind") == Some("encoding overflow")
         }
+        // the liveness checks stop on it with no behavior
+        EvalError::EncodingOverflow(OverflowSite::LivenessAtom(_)) => false,
         EvalError::Composed { .. } => field("kind") == Some("evaluation error"),
         EvalError::Next { raised, .. } => {
             field("kind")
@@ -2140,6 +2149,8 @@ fn parse_errors(errs: &str) -> Vec<CheckerError> {
                 Some(n) => CheckerError::InitAtomError(n.to_string()),
                 None => CheckerError::LivenessAtom(n.to_string()),
             }
+        } else if let Some(n) = part.strip_prefix(tla_gpu_host::generated::ATOM_OVERFLOW_PREFIX) {
+            CheckerError::Overflow(OverflowSite::LivenessAtom(n.to_string()))
         } else if let Some(n) = part.strip_prefix("encoding overflow in invariant ") {
             CheckerError::Overflow(OverflowSite::Invariant(n.to_string()))
         } else if part == tla_gpu_host::generated::INIT_VIEW_ERROR {

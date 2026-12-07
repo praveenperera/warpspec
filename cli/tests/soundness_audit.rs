@@ -161,3 +161,6 @@ mod init_tlc_order;
 
 #[path = "soundness_audit/emitted_stop.rs"]
 mod emitted_stop;
+
+#[path = "soundness_audit/enabled_overflow.rs"]
+mod enabled_overflow;
