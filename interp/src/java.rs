@@ -252,14 +252,24 @@ fn java_program(name: &str) -> Option<PathBuf> {
         } else {
             dir.join(name)
         };
-        let executable = std::fs::metadata(&f).is_ok_and(|m| {
-            m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
-        });
-        if executable {
+        if std::fs::metadata(&f).is_ok_and(|m| executable(&m)) {
             return Some(f);
         }
     }
     None
+}
+
+/// Whether a file Java's launcher finds on `PATH` is one it runs: a file with an execute bit
+#[cfg(unix)]
+fn executable(m: &std::fs::Metadata) -> bool {
+    m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
+}
+
+/// Whether a file Java's launcher finds on `PATH` is one it runs, which elsewhere than Unix
+/// the process operators refuse before they look
+#[cfg(not(unix))]
+fn executable(m: &std::fs::Metadata) -> bool {
+    m.is_file()
 }
 
 /// How much of a Java operator's value its caller takes
@@ -1294,6 +1304,14 @@ impl<'p> Machine<'p> {
         };
         if argv.is_empty() {
             return Err(Fault::eval(format!("{short} of an empty command")));
+        }
+        if cfg!(not(unix)) {
+            // Java's launcher finds and starts a program its own way there (`PATHEXT`, `cmd`
+            // for a script, names whose case it ignores), which this does not reproduce
+            return Err(Fault::unsupported(format!(
+                "{short} running {} on this system, where Java's launcher finds and starts programs otherwise than on Unix",
+                argv[0]
+            )));
         }
         self.changes_world(op, &format!("runs {}", argv.join(" ")))?;
         let Some(program) = java_program(&argv[0]) else {

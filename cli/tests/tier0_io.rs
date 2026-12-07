@@ -6,6 +6,12 @@
 //!
 //! Each check runs in a directory of its own, as the specs write and read files relative to
 //! it. The counts and files are TLC 1.8.0's with CommunityModules (2026.12.04)
+//!
+//! The fixtures make links, file modes and named pipes, start programs found on `PATH`, and
+//! compare against TLC's output on Unix, whose line separator the CSV operators write, so the
+//! suite runs on Unix alone; elsewhere tier 0 refuses the process operators outright
+
+#![cfg(unix)]
 
 #[path = "support/harness.rs"]
 mod harness;
