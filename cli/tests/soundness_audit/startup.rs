@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::harness::{counts, json, run};
+use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{
     BACKENDS, Verdict, arg, assert_verdict, assert_verdicts, check_modes, write_spec,
 };
@@ -275,8 +275,9 @@ fn constant_subseteq_stops_at_a_missing_element() {
     }
 }
 
-/// A diamond of 39 modules, each extending the two before it, is scoped once per module, so
-/// the check finishes as TLC's does (exit 0, 1 distinct, 2 generated)
+/// A diamond of 39 modules, each extending the two before it, is scoped and ordered once per
+/// module, so the check finishes as TLC's does (exit 0, 1 distinct, 2 generated); tier 0 has no
+/// compile to pay for, so a walk of the diamond's paths shows on it first
 #[test]
 fn a_diamond_of_extends_is_scoped_once_per_module() {
     let mut modules: Vec<(String, String)> = Vec::new();
@@ -300,7 +301,12 @@ fn a_diamond_of_extends_is_scoped_once_per_module() {
     for b in BACKENDS {
         let start = std::time::Instant::now();
         assert_ok(check_beside(tla, cfg, &others, b), 1, 2, b);
-        assert!(start.elapsed().as_secs() < 60, "{b}: {:?}", start.elapsed());
+        let limit = if b == AUTO_COLD { 10 } else { 60 };
+        assert!(
+            start.elapsed().as_secs() < limit,
+            "{b}: {:?}",
+            start.elapsed()
+        );
     }
 }
 

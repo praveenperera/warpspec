@@ -290,8 +290,7 @@ impl Spec {
                 }
             }
         }
-        let mut order = Vec::new();
-        self.dependencies(root_unit, &mut order);
+        let order = self.dependencies(root_unit);
         let mut units: Vec<Option<ParseUnit>> = std::mem::take(&mut self.units)
             .into_iter()
             .map(Some)
@@ -606,17 +605,27 @@ impl Spec {
         Ok(())
     }
 
-    /// `calculateDependencies`: the order SANY analyzes files in
-    fn dependencies(&self, unit: usize, order: &mut Vec<usize>) {
-        for &extendee in &self.units[unit].extendees {
-            self.dependencies(extendee, order);
-        }
-        for &instancee in &self.units[unit].instancees {
-            self.dependencies(instancee, order);
-        }
-        if !order.contains(&unit) {
+    /// `calculateDependencies`: the order SANY analyzes files in, each file after those it
+    /// extends or instantiates
+    fn dependencies(&self, root: usize) -> Vec<usize> {
+        fn visit(spec: &Spec, unit: usize, placed: &mut [bool], order: &mut Vec<usize>) {
+            // a file is placed only after every file below it, and the dependencies have no
+            // cycle, so a placed file's files are placed too: visiting it again adds nothing,
+            // and on a diamond of EXTENDS would take exponentially many visits
+            if placed[unit] {
+                return;
+            }
+            let unit_ref = &spec.units[unit];
+            for &next in unit_ref.extendees.iter().chain(&unit_ref.instancees) {
+                visit(spec, next, placed, order);
+            }
+            placed[unit] = true;
             order.push(unit);
         }
+        let mut placed = vec![false; self.units.len()];
+        let mut order = Vec::new();
+        visit(self, root, &mut placed, &mut order);
+        order
     }
 }
 
