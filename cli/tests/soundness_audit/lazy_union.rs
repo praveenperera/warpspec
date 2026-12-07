@@ -66,7 +66,8 @@ fn an_unbuilt_union_counts_its_repeats_as_tlc_does() {
 /// set), unions with a state variable (whose `Reducible` class is known only at run time,
 /// even beside a built literal such as `s \cup {<<1,1>>}`), and opaque set expressions
 /// (fresh function application or non-built recursive calls) are refused with exit 1
-/// rather than silently dropping repeats or changing operand order
+/// rather than silently dropping repeats or changing operand order. The default check's
+/// tier 0 walks the unshared ones as TLC does and gives TLC's answer
 #[test]
 fn a_shared_or_ambiguous_unbuilt_union_is_refused() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -128,7 +129,8 @@ fn a_shared_or_ambiguous_unbuilt_union_is_refused() {
             ),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         ),
-        // even beside a built literal, a state variable may hold a non-Reducible set at run time
+        // even beside a built literal, a state variable may hold a non-Reducible set at run
+        // time, so the compiled check refuses it while tier 0 walks the value it holds
         (
             "CupVarBesideBuilt",
             spec(
@@ -212,6 +214,8 @@ fn a_shared_or_ambiguous_unbuilt_union_is_refused() {
     let tier0_passes = [
         ("EnCupLazyUnknown", 2, 1),
         ("CupVar", 4, 3),
+        ("CupVarBesideBuilt", 4, 3),
+        ("CupVarDynamic", 7, 6),
         ("FcnUnion", 3, 2),
         ("RecurUnion", 3, 2),
     ];
