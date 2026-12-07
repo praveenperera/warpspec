@@ -100,13 +100,8 @@ pub struct Program {
     pub(crate) symmetry: Option<Expr>,
     /// Each ASSUME, with where it is (`line l, col c to ... of module M`)
     pub(crate) assumes: Vec<(String, Expr)>,
-    /// The constant definitions TLC evaluates at startup for what they print or set, or for
-    /// the strings they make, which TLC ranks as it makes them
-    pub(crate) startup: Vec<OpId>,
-    /// Each definition the cfg substitutes for a declared constant (`C <- D`), which TLC
-    /// computes as it reads the cfg and refuses the cfg where that fails: the constant and the
-    /// definition by name, and the definition
-    pub(crate) substitutes: Vec<(String, String, OpId)>,
+    /// TLC's startup, the definitions it computes before the cfg's checks in its order
+    pub(crate) startup: Startup,
     pub(crate) check_deadlock: bool,
     /// The fixed fingerprint table the compiled checker would fill (`--slots`)
     pub(crate) slots: Option<SlotBound>,
@@ -153,6 +148,54 @@ fn calls_runtime(e: &Expr) -> bool {
     let mut any = false;
     e.each_child(&mut |c| any = any || calls_runtime(c));
     any
+}
+
+/// TLC's startup (`SpecProcessor.processConstantDefns`) as the interpreter follows it. TLC
+/// walks the modules in the order they load: for each, it computes the definition the cfg
+/// substitutes for each of its constants (`C <- D`), then each of the module's definitions
+/// without parameters at constant level, through the cfg's override of it. A definition
+/// replaced by another (`F <- G`) computes `G` in `F`'s place, and one the cfg gives a value
+/// (`F = v`) computes nothing. TLC keeps the value of the definition it computes at a step,
+/// and computes any other it reaches there that it has not kept yet anew, so a substitution
+/// computed before a definition's step leaves it to be computed again there
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Startup {
+    /// The steps the interpreter computes: every substitution, which TLC refuses the cfg
+    /// over where it fails, and each definition that prints, sets a register or makes a
+    /// string, which TLC ranks as it makes it
+    pub(crate) steps: Vec<StartupStep>,
+    /// For each operator, the step of TLC's whole walk at which TLC keeps its value, `u32::MAX`
+    /// where startup never does; numbered with the steps the interpreter skips too
+    pub(crate) keeps_at: Vec<u32>,
+}
+
+impl Startup {
+    /// Whether startup keeps the value of `id` once it computes it at step `at`: its own step
+    /// has come
+    pub(crate) fn keeps(&self, id: OpId, at: u32) -> bool {
+        self.keeps_at.get(id as usize).is_some_and(|&k| k <= at)
+    }
+}
+
+/// One step of [`Startup`], with its place in TLC's whole walk
+#[derive(Clone, Debug)]
+pub(crate) struct StartupStep {
+    pub(crate) at: u32,
+    pub(crate) kind: StartupKind,
+}
+
+/// What a [`StartupStep`] computes
+#[derive(Clone, Debug)]
+pub(crate) enum StartupKind {
+    /// The definition `by`, which the cfg substitutes for the declared constant `constant`
+    /// and TLC computes as it reads the cfg, refusing the cfg where that fails
+    Substitute {
+        constant: String,
+        by: String,
+        op: OpId,
+    },
+    /// A constant definition, the one the cfg replaces it by where it does
+    Define(OpId),
 }
 
 /// A conjunct of the SPECIFICATION that names a constant, which TLC evaluates as it reads the
@@ -793,6 +836,19 @@ fn has_enabled(a: &Ast) -> bool {
     matches!(a, Ast::Temporal("ENABLED", _)) || lower::children(a).into_iter().any(has_enabled)
 }
 
+/// The definition a cfg substitution (`C <- D`) makes for the declared constant `C`: a copy
+/// of `D`, which TLC computes anew at each use of `C`
+struct Substitution {
+    /// The constant, `C`
+    constant: String,
+    /// The definition substituted for it, `D`, by name
+    by: String,
+    /// The copy, which `C` names
+    copy: OpId,
+    /// `D` itself
+    of: OpId,
+}
+
 /// The definitions of every loaded module in one namespace, and the cfg's bindings
 struct Loader<'a> {
     modules: &'a [Module],
@@ -802,6 +858,9 @@ struct Loader<'a> {
     /// Whether each definition is an INSTANCE's copy, which TLC keeps once computed whatever
     /// module it came from
     copied: Vec<bool>,
+    /// The loaded module each definition is first defined in, by its place in `modules`,
+    /// where TLC's startup reaches it; `None` for a copy a substitution makes
+    homes: Vec<Option<usize>>,
     index: HashMap<String, OpId>,
     ambiguous: HashMap<String, String>,
     vars: HashMap<String, u32>,
@@ -834,6 +893,7 @@ impl<'a> Loader<'a> {
             defs: Vec::new(),
             origins: Vec::new(),
             copied: Vec::new(),
+            homes: Vec::new(),
             index: HashMap::new(),
             ambiguous: HashMap::new(),
             vars: HashMap::new(),
@@ -846,7 +906,7 @@ impl<'a> Loader<'a> {
             proof: false,
             interner,
         };
-        for m in modules {
+        for (mi, m) in modules.iter().enumerate() {
             // an INSTANCE copies a definition apart from the one a module extending the
             // instantiated module reads, and TLC's cfg reaches only some of the copies
             for (om, on) in m.origins.values() {
@@ -881,6 +941,7 @@ impl<'a> Loader<'a> {
                         l.defs.push(d.clone());
                         l.origins.push(origin);
                         l.copied.push(m.origins.contains_key(&d.name));
+                        l.homes.push(Some(mi));
                     }
                 }
             }
@@ -1165,6 +1226,93 @@ impl<'a> Loader<'a> {
         a
     }
 
+    /// TLC's startup over `ops` (see [`Startup`]), where `copies` are the cfg's substitutions
+    /// for declared constants. TLC computes a module's substitutions in the order of SANY's
+    /// table of names, which neither the spec nor the cfg sets, so two of a module's that
+    /// print, set a register or make a string are refused, as their order shows. It computes
+    /// one for a constant an extended module declares again for each module extending it, so
+    /// one that prints or sets a register there is refused too
+    fn startup(&self, ops: &[OpDef], copies: &[Substitution]) -> L<Startup> {
+        let effects = op_effects(ops);
+        let makes_strings = op_makes_strings(ops);
+        let shows = |id: OpId| effects[id as usize] || makes_strings[id as usize];
+        let mut startup = Startup {
+            steps: Vec::new(),
+            keeps_at: vec![u32::MAX; ops.len()],
+        };
+        let mut at = 0u32;
+        let root = self.modules.len().saturating_sub(1);
+        for (mi, m) in self.modules.iter().enumerate() {
+            let subs: Vec<&Substitution> = copies
+                .iter()
+                .filter(|c| {
+                    self.modules
+                        .iter()
+                        .position(|m| m.constants.contains(&c.constant))
+                        == Some(mi)
+                })
+                .collect();
+            if let [a, b, ..] = subs
+                .iter()
+                .filter(|c| shows(c.of))
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                return Err(unsupported(format!(
+                    "the cfg substitutes {} for the constant {} and {} for {}, which print, set TLC's registers or make strings, and which TLC computes in the order of SANY's table of names rather than the spec's or the cfg's",
+                    a.by, a.constant, b.by, b.constant
+                )));
+            }
+            for c in subs {
+                if mi != root && effects[c.of as usize] {
+                    return Err(unsupported(format!(
+                        "the cfg substitutes {}, which prints or sets TLC's registers, for the constant {} of the extended module {}, which TLC computes again for each module extending it",
+                        c.by, c.constant, m.name
+                    )));
+                }
+                let keep = &mut startup.keeps_at[c.of as usize];
+                *keep = (*keep).min(at);
+                startup.steps.push(StartupStep {
+                    at,
+                    kind: StartupKind::Substitute {
+                        constant: c.constant.clone(),
+                        by: c.by.clone(),
+                        op: c.of,
+                    },
+                });
+                at += 1;
+            }
+            for (id, d) in self.defs.iter().enumerate() {
+                if self.homes[id] != Some(mi) || !d.params.is_empty() {
+                    continue;
+                }
+                // a value the cfg gives the definition is what TLC holds for it, and a
+                // replacement is computed in its place
+                let effective = match self.replace.get(&d.name) {
+                    _ if self.consts.contains_key(&d.name) => None,
+                    Some(by) => self
+                        .index
+                        .get(by)
+                        .copied()
+                        .filter(|&b| self.defs[b as usize].params.is_empty()),
+                    None => Some(id as OpId),
+                };
+                if let Some(e) = effective.filter(|&e| ops[e as usize].kept) {
+                    let keep = &mut startup.keeps_at[e as usize];
+                    *keep = (*keep).min(at);
+                    if shows(e) {
+                        startup.steps.push(StartupStep {
+                            at,
+                            kind: StartupKind::Define(e),
+                        });
+                    }
+                }
+                at += 1;
+            }
+        }
+        Ok(startup)
+    }
+
     fn finish(mut self, cfg: &Config, opts: &Options, fresh: &HashSet<String>) -> L<Program> {
         // TLC computes a definition the cfg substitutes for a constant (`C <- D`) anew at each
         // use of the constant, keeping its value on `D` alone, so a use of `C` reads a value of
@@ -1181,7 +1329,7 @@ impl<'a> Loader<'a> {
             .map(|(x, y)| (x.clone(), y.clone()))
             .collect();
         substituted.sort();
-        let mut copies: Vec<(String, String, OpId)> = Vec::new();
+        let mut copies: Vec<Substitution> = Vec::new();
         for (x, y) in substituted {
             let by = self.index[y.as_str()];
             let id = self.defs.len() as OpId;
@@ -1196,9 +1344,15 @@ impl<'a> Loader<'a> {
             let origin = self.origins[by as usize].clone();
             self.origins.push(origin);
             self.copied.push(false);
+            self.homes.push(None);
             self.index.insert(x.clone(), id);
             self.replace.remove(&x);
-            copies.push((x, y, id));
+            copies.push(Substitution {
+                constant: x,
+                by: y,
+                copy: id,
+                of: by,
+            });
         }
         let op_params: Vec<Vec<u32>> = self
             .defs
@@ -1249,7 +1403,7 @@ impl<'a> Loader<'a> {
             .collect();
         let levels = op_levels(&ops);
         let volatile = op_volatile(&ops);
-        let copy_ids: HashSet<OpId> = copies.iter().map(|&(_, _, id)| id).collect();
+        let copy_ids: HashSet<OpId> = copies.iter().map(|c| c.copy).collect();
         for (i, ((op, &l), &v)) in ops.iter_mut().zip(&levels).zip(&volatile).enumerate() {
             op.constant = l == 0;
             op.kept = op.constant
@@ -1636,27 +1790,19 @@ impl<'a> Loader<'a> {
                 assumes.push((format!("{} of module {}", a.range, m.name), top(&a.expr)));
             }
         }
-        let effects = op_effects(&ops);
-        let makes_strings = op_makes_strings(&ops);
-        let startup = ops
-            .iter()
-            .enumerate()
-            .filter(|&(i, op)| op.kept && op.params.is_empty() && (effects[i] || makes_strings[i]))
-            .map(|(i, _)| i as OpId)
-            .collect();
         // TLC computes a definition the cfg substitutes for a constant before its checker
         // exists, refusing the cfg where it reads the state or a register, or fails, whether
         // the spec uses the constant or not; the interpreter computes the constant ones and
         // leaves the rest to the compiled pipeline, which follows TLC there
-        let mut substitutes = Vec::new();
-        for (x, y, id) in copies {
-            if levels[id as usize] > 0 || volatile[id as usize] {
+        for c in &copies {
+            if levels[c.copy as usize] > 0 || volatile[c.copy as usize] {
                 return Err(unsupported(format!(
-                    "the cfg substitutes {y}, which reads the state or TLC's registers, for the constant {x}, which TLC computes before its checker exists"
+                    "the cfg substitutes {}, which reads the state or TLC's registers, for the constant {}, which TLC computes before its checker exists",
+                    c.by, c.constant
                 )));
             }
-            substitutes.push((x, y, id));
         }
+        let startup = self.startup(&ops, &copies)?;
 
         let Loader {
             interner,
@@ -1697,7 +1843,6 @@ impl<'a> Loader<'a> {
             symmetry,
             assumes,
             startup,
-            substitutes,
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,
             slots,
             after_assigned: opts.after_assigned,

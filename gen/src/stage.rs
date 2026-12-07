@@ -2605,6 +2605,10 @@ pub struct Gen<'a> {
     /// (`startup_defs`), in module order: a use reads the value computed then, so an
     /// invariant, constraint or action never inlines one and prints again for each state
     pub startup: Vec<String>,
+    /// While TLC's startup runs (`run_startup`), the definitions it has yet to reach, whose
+    /// values TLC does not keep when an earlier substitution or replacement computes them:
+    /// it computes them again at their own place. Empty outside startup
+    pub startup_pending: RefCell<HashSet<String>>,
     /// `--tlc-ints`: an integer overflow TLC raises in an action is its error wherever it is
     /// reached, so one no guard precedes is checked as the model runs instead of stopping
     /// generation
@@ -14885,8 +14889,15 @@ impl<'a> Gen<'a> {
             let before = self.state_reads.get();
             let raised = (cx.raised, cx.unlogged);
             // TLC computes a constant definition once, so what its Java operators draw,
-            // print or set is kept only when the value is memoized for the whole model
-            self.builtins.enter(crate::const_eval::FrameKind::Def, n);
+            // print or set is kept only when the value is memoized for the whole model. One
+            // its startup has yet to reach is computed again there, drawing again
+            let pending = self.startup_pending.borrow().contains(n);
+            let frame = match pending {
+                true => self.builtins.redraw_name(n),
+                false => n.to_string(),
+            };
+            self.builtins
+                .enter(crate::const_eval::FrameKind::Def, &frame);
             // only a substituted definition's own body draws again, so the value memoized for
             // any other definition is the one TLC computes for it
             let was = self.builtins.redraw(self.subst.values().any(|r| r == n));
@@ -14900,10 +14911,11 @@ impl<'a> Gen<'a> {
             let constant = matches!(v, Ok(V::C(_)))
                 && self.state_reads.get() == before
                 && (cx.raised, cx.unlogged) == raised;
-            let left = self.builtins.leave(constant, n)?;
+            let left = self.builtins.leave(constant, &frame)?;
             let v = v?;
             if let V::C(c) = &v
                 && left.memoize
+                && !pending
             {
                 if let Some(ld) = &cx.lazy_dom {
                     self.memo_lazy

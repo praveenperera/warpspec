@@ -2655,53 +2655,202 @@ fn constant_value(g: &Gen, what: &str, n: &str, body: &Ast) -> Result<bool> {
 /// the cfg's INVARIANTs and long before the ASSUMEs, so what they print, draw and write comes
 /// first; one it cannot compute is computed at its use instead. TLC's order is the spec's
 /// extended modules, then each external `-postCondition` option module (appended to the root
-/// module's EXTENDS list), then the root module's own definitions. It also computes each
-/// definition that makes strings (`makes_strings`), so they take TLC's intern order before
-/// `Gen::close_startup` fixes the model's order of names
+/// module's EXTENDS list), then the root module's own definitions; within each module, the
+/// definitions the cfg substitutes for its constants come before its own (`startup_plan`).
+/// It also computes each definition that makes strings (`makes_strings`), so they take TLC's
+/// intern order before `Gen::close_startup` fixes the model's order of names
 fn run_startup<'a>(
     g: &Gen<'a>,
     modules: &'a [Module],
     option_scopes: &'a [OptionScope],
     opt_gens: &mut [Gen<'a>],
-) {
+) -> Result<()> {
     let split = modules.len().saturating_sub(1);
     let (ext_modules, root_modules) = modules.split_at(split);
-    let evaluate = |names: Vec<&str>| {
+    let ext = startup_plan(g, modules, ext_modules).map_err(|m| eyre!(m))?;
+    let root = startup_plan(g, modules, root_modules).map_err(|m| eyre!(m))?;
+    *g.startup_pending.borrow_mut() = g
+        .defs
+        .iter()
+        .filter(|(_, d)| d.params.is_empty())
+        .map(|(n, _)| n.clone())
+        .collect();
+    let evaluate = |n: &str, substituting: bool| {
         g.builtins.set_startup(true);
-        for n in names {
-            let mut cx = Cx::default();
-            if g.ev(&mut cx, &None, &Ast::Ident(n.to_string())).is_ok() {
-                g.promote_unconditional_fn_norms(&cx);
-            }
+        g.builtins.set_substituting(substituting);
+        let mut cx = Cx::default();
+        if g.ev(&mut cx, &None, &Ast::Ident(n.to_string())).is_ok() {
+            g.promote_unconditional_fn_norms(&cx);
         }
+        g.builtins.set_substituting(false);
         g.builtins.set_startup(false);
     };
-    evaluate(startup_evaluated(ext_modules, g));
+    let run = |steps: &[StartupStep<'_>]| {
+        for step in steps {
+            let (n, compute, substituting) = match *step {
+                StartupStep::Substitute { by } => (by, true, true),
+                StartupStep::Define { name, compute } => (name, compute, false),
+            };
+            // TLC keeps the value of the definition it computes here from now on
+            g.startup_pending.borrow_mut().remove(n);
+            if compute {
+                evaluate(n, substituting);
+            }
+        }
+    };
+    run(&ext);
     if !option_scopes.is_empty() {
         run_option_startup(g, option_scopes, opt_gens);
     }
-    evaluate(startup_evaluated(root_modules, g));
+    run(&root);
+    g.startup_pending.borrow_mut().clear();
+    Ok(())
 }
 
-/// The definitions the generator computes as TLC's startup does, in module order: those
-/// `startup_defs` lists, and those at constant level that make a string, which TLC interns
-/// as it makes it, so the strings take their place in TLC's order of names (`TlcOrder`)
-/// rather than the place a later first use would give them
-fn startup_evaluated<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
-    let effects: HashSet<&str> = startup_defs(modules, g).into_iter().collect();
+/// One step of TLC's startup (`SpecProcessor.processConstantDefns`)
+#[derive(Clone, Copy, Debug)]
+enum StartupStep<'a> {
+    /// The definition `by`, which the cfg substitutes for a constant: TLC computes it, and
+    /// keeps its value, before the definitions of the module declaring the constant, whether
+    /// or not the spec reads the constant
+    Substitute { by: &'a str },
+    /// The definition TLC computes in the place of one of a module's own: that one, or the
+    /// definition the cfg replaces it by (`F <- G`). `compute` says whether the generator
+    /// computes it now, as it prints, draws, touches a file or makes a string
+    Define { name: &'a str, compute: bool },
+}
+
+/// TLC's startup over `of`, the modules of `modules` it reaches in turn: for each, the
+/// definitions the cfg substitutes for the constants it declares, then its definitions
+/// without parameters, through any cfg override of each, a value (`F = v`) leaving nothing
+/// to compute. TLC computes a module's substitutions in the order of SANY's table of names,
+/// which neither the spec nor the cfg sets, so two of a module's whose effects or strings
+/// show their order are refused; it computes one for a constant an extended module declares
+/// again for each module extending it, so one with effects there is refused too. A
+/// substitution that reads, writes or prints is refused where the spec reads its constant:
+/// TLC computes the constant anew at each use while keeping the definition's first value,
+/// which the generator, keeping one value for both, does not follow
+fn startup_plan<'g>(
+    g: &'g Gen<'_>,
+    modules: &'g [Module],
+    of: &'g [Module],
+) -> Result<Vec<StartupStep<'g>>, String> {
     let (mut seen, mut strings) = (HashMap::new(), HashMap::new());
-    modules
-        .iter()
-        .flat_map(|m| &m.defs)
-        .filter(|d| d.params.is_empty())
-        .filter(|d| g.defs.get(&d.name).is_some_and(|x| std::ptr::eq(*x, &***d)))
-        .filter(|d| {
-            effects.contains(d.name.as_str())
-                || reach(&d.name, g, &mut seen) == (false, false)
-                    && makes_strings(&d.name, g, &mut strings)
-        })
-        .map(|d| d.name.as_str())
-        .collect()
+    let mut io = HashMap::new();
+    let mut steps = Vec::new();
+    let root = modules.last().map(|m| m.name.as_str());
+    let mut used: Option<BTreeSet<&str>> = None;
+    for m in of {
+        let mut subs = Vec::new();
+        for c in &m.constants {
+            let first = modules.iter().find(|x| x.constants.contains(c));
+            let Some(by) = g.subst.get(c.as_str()) else {
+                continue;
+            };
+            // a replacement the cfg gives a value is that value, whatever its body
+            if !first.is_some_and(|x| x.name == m.name)
+                || g.consts.contains_key(by.as_str())
+                || !g.defs.get(by.as_str()).is_some_and(|d| d.params.is_empty())
+            {
+                continue;
+            }
+            // TLC refuses a substitution above constant level as it computes it, which
+            // `check_substitutes` reports, before anything else of it could show
+            if g.defs
+                .get(by.as_str())
+                .is_some_and(|d| above_constant(g, &d.body, &mut HashSet::new()))
+            {
+                continue;
+            }
+            let effects = reach(by, g, &mut seen).0;
+            let shows = effects || makes_strings(by, g, &mut strings);
+            if effects && Some(m.name.as_str()) != root {
+                return Err(format!(
+                    "the cfg substitutes {by}, which prints, draws or touches a file, for the constant {c} of the extended module {}, which TLC computes again for each module extending it",
+                    m.name
+                ));
+            }
+            if touches_io(by, g, &mut io) {
+                let used = used.get_or_insert_with(|| names_read(modules));
+                if used.contains(c.as_str()) {
+                    return Err(format!(
+                        "the cfg substitutes {by}, which prints or touches a file, for the constant {c}, which TLC computes anew at each use while it keeps {by}'s first value"
+                    ));
+                }
+            }
+            subs.push((c.as_str(), by.as_str(), shows));
+        }
+        if let [(a, x, _), (b, y, _), ..] = subs
+            .iter()
+            .filter(|s| s.2)
+            .copied()
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            return Err(format!(
+                "the cfg substitutes {x} for the constant {a} and {y} for {b}, which print, draw, touch a file or make strings, and which TLC computes in the order of SANY's table of names rather than the spec's or the cfg's"
+            ));
+        }
+        steps.extend(
+            subs.iter()
+                .map(|&(_, by, _)| StartupStep::Substitute { by }),
+        );
+        for d in &m.defs {
+            // a definition a later module overrides is not the one TLC computes under its name
+            if !d.params.is_empty() || !g.defs.get(&d.name).is_some_and(|x| std::ptr::eq(*x, &**d))
+            {
+                continue;
+            }
+            let name = match g.subst.get(&d.name) {
+                _ if g.consts.contains_key(&d.name) => continue,
+                Some(by) if g.defs.get(by.as_str()).is_some_and(|x| x.params.is_empty()) => {
+                    by.as_str()
+                }
+                Some(_) => continue,
+                None => d.name.as_str(),
+            };
+            let (effects, state) = reach(name, g, &mut seen);
+            let compute = !state && (effects || makes_strings(name, g, &mut strings));
+            steps.push(StartupStep::Define { name, compute });
+        }
+    }
+    Ok(steps)
+}
+
+/// The names the definitions and ASSUMEs of `modules` read
+fn names_read(modules: &[Module]) -> BTreeSet<&str> {
+    let mut names = BTreeSet::new();
+    for m in modules {
+        for d in &m.defs {
+            idents(&d.body, &mut names);
+        }
+        for a in &m.assumes {
+            idents(&a.expr, &mut names);
+        }
+    }
+    names
+}
+
+/// Whether the definition named `n` may print or read or write a file as it is computed,
+/// through every name its body uses: one of `ACTS` but the draws
+fn touches_io(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
+    if let Some(&r) = seen.get(n) {
+        return r;
+    }
+    // TLC's own operator, as `reach` reads it
+    let tlcs = !(STANDARD_OPS.contains(&n) && g.defs.contains_key(n));
+    if tlcs && ACTS.contains(&n) {
+        return !n.contains("Random");
+    }
+    let Some(d) = g.defs.get(n) else {
+        return false;
+    };
+    seen.insert(n.to_string(), false);
+    let mut names = BTreeSet::new();
+    idents(&d.body, &mut names);
+    let r = names.iter().any(|m| touches_io(m, g, seen));
+    seen.insert(n.to_string(), r);
+    r
 }
 
 /// The operators TLC's Java implements that make a string value, which TLC interns
@@ -2717,6 +2866,16 @@ const STRING_JAVA: &[&str] = &[
 fn makes_strings(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
     if let Some(&r) = seen.get(n) {
         return r;
+    }
+    // TLC holds the value the cfg gives a name, and computes the replacement it names
+    if g.consts.contains_key(n) {
+        return false;
+    }
+    if let Some(r) = g.subst.get(n).filter(|r| *r != n) {
+        seen.insert(n.to_string(), false);
+        let made = makes_strings(r, g, seen);
+        seen.insert(n.to_string(), made);
+        return made;
     }
     let Some(d) = g.defs.get(n) else {
         return n == "ToString";
@@ -2753,7 +2912,7 @@ fn check_assumes<'a>(
     option_scopes: &'a [OptionScope],
     opt_gens: &mut [Gen<'a>],
 ) -> Result<()> {
-    run_startup(g, modules, option_scopes, opt_gens);
+    run_startup(g, modules, option_scopes, opt_gens)?;
     check_assumes_only(g, modules)
 }
 
@@ -2858,6 +3017,16 @@ fn startup_constant<'a>(g: &Gen<'a>, levels: &HashMap<String, Level>, r: &str) -
 fn reach(n: &str, g: &Gen, seen: &mut HashMap<String, (bool, bool)>) -> (bool, bool) {
     if let Some(r) = seen.get(n) {
         return *r;
+    }
+    // TLC holds the value the cfg gives a name, and computes the replacement it names
+    if g.consts.contains_key(n) && !g.vars.iter().any(|v| v == n) {
+        return (false, false);
+    }
+    if let Some(r) = g.subst.get(n).filter(|r| *r != n) {
+        seen.insert(n.to_string(), (false, false));
+        let to = reach(r, g, seen);
+        seen.insert(n.to_string(), to);
+        return to;
     }
     // a standard module is never lowered, so its operator is TLC's own only where no
     // definition of that name is in scope: without EXTENDS TLC, a spec may define TLCGet
@@ -4498,6 +4667,7 @@ fn new_gen<'a>(
         seeds,
         sparse: Default::default(),
         startup: Vec::new(),
+        startup_pending: RefCell::default(),
         tlc_ints: false,
         has_view: cfg.view.is_some(),
         view_flat_vars: Default::default(),
@@ -4678,6 +4848,7 @@ pub(crate) fn new_option_gen<'a>(
         seeds,
         sparse: Default::default(),
         startup: Vec::new(),
+        startup_pending: RefCell::default(),
         tlc_ints: false,
         // the root scope's Java-method and skipped-module names are the root's own
         java_methods: Default::default(),
@@ -4972,9 +5143,8 @@ fn compile_staged(
     // TLC's startup, in its order: the constant definitions and the substitutions for
     // constants as it computes them, the cfg's INVARIANTs, its other names, its PROPERTYs,
     // its `_POSSIBLE` names, the liveness tableau, and last the ASSUMEs. The substitutions
-    // are checked after the definitions' writes, as a constant the generator memoizes would
-    // otherwise keep what a file held before them, where TLC computes it again
-    run_startup(&g, &modules, &option_scopes, &mut opt_gens);
+    // are computed in their place in startup; whether TLC refuses one is checked after it
+    run_startup(&g, &modules, &option_scopes, &mut opt_gens)?;
     check_substitutes(&g, &cfg.substitutions, &root_constants)?;
     let startup = StartupScope {
         held: root_constants
@@ -11407,8 +11577,8 @@ mod tests {
         )
         .expect("Old reads [1]");
 
-        // the cfg's substitution check evaluates after the startup writes, so the constant it
-        // reads, which the generator memoizes, holds what they wrote
+        // TLC computes Rep, the substitution, before the module's definitions but keeps only
+        // Rep's value then: Get is computed again in its own place, after Update wrote
         let file = at("substituted.json");
         std::fs::write(&file, "[1]").unwrap();
         compile_main(

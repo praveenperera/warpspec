@@ -291,9 +291,9 @@ pub(crate) struct Machine<'p> {
     /// by definition: TLC shares one such value and builds it in place on the first
     /// operation that needs it built, such as `Cardinality`, after which it walks no repeat
     shared_cups: RefCell<Vec<(Rc<Lazy>, String)>>,
-    /// Whether the constant definitions TLC computes at startup are being computed, in TLC's
-    /// order ([`crate::load::Program::startup`]), where a definition may make a new string
-    pub(crate) in_startup: Cell<bool>,
+    /// The step of TLC's startup being computed ([`crate::load::Startup`]), where a
+    /// definition may make a new string, or `None` outside startup
+    pub(crate) startup_at: Cell<Option<u32>>,
 }
 
 /// Whether a builtin with an effect or a varying value (`Print`, `PrintT`, `TLCSet`,
@@ -381,7 +381,7 @@ impl<'p> Machine<'p> {
             memory: Gate::new(memory),
             effects: Cell::new(Effects::Run),
             shared_cups: RefCell::default(),
-            in_startup: Cell::new(false),
+            startup_at: Cell::new(None),
         }
     }
 
@@ -1148,11 +1148,18 @@ impl<'p> Machine<'p> {
                 // TLC computes every such definition at startup, in their order, and interns a
                 // string one makes then; the startup pass computes each that may make one, so
                 // a new string here is one that pass missed, whose rank may not be TLC's
-                if !self.in_startup.get() && self.prog.interner.ranked() != ranked {
+                let at = self.startup_at.get();
+                if at.is_none() && self.prog.interner.ranked() != ranked {
                     return Err(Fault::unsupported(format!(
                         "the constant definition {}, which makes a string TLC interns as it computes the definitions at startup",
                         op.name
                     )));
+                }
+                // TLC keeps a definition's value from its own step of startup on; a
+                // substitution or replacement computing it earlier leaves it to be computed
+                // again there
+                if at.is_some_and(|at| !self.prog.startup.keeps(id, at)) {
+                    return Ok(v);
                 }
                 if let Value::Lazy(l) = &v
                     && self.shared_repeat(&v)?

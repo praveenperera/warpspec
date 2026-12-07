@@ -13,7 +13,7 @@ use crate::action::{Label, Sink, enumerate_init, enumerate_named};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine};
 use crate::ir::Expr;
-use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant};
+use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant, StartupKind};
 use crate::value::{self, Atom, Budget, Items, Lazy, Value};
 
 /// When the interpreter gives a search up for the compiled pipeline
@@ -567,33 +567,33 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
 
 fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, Stop> {
     let start = Instant::now();
-    // TLC evaluates the constant definitions before the ASSUMEs, so what they print comes
-    // first and the strings they make take TLC's ranks; one it cannot evaluate is evaluated
-    // at its use instead
-    m.in_startup.set(true);
-    let startup = prog.startup.iter().try_for_each(|&id| {
-        match m.call_global(id, &[], &None, &Ctx::CONSTANT) {
-            Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
-            Err(Fault::MaybeEval(w)) => Err(Stop::MaybeEval(w)),
-            _ => Ok(()),
-        }
-    });
-    m.in_startup.set(false);
-    startup?;
-    // TLC refuses the cfg where computing a definition it substitutes for a constant fails;
-    // the compiled pipeline reports that in TLC's words
-    for (x, y, id) in &prog.substitutes {
-        match m.call_global(*id, &[], &None, &Ctx::CONSTANT) {
-            Ok(_) => {}
-            Err(Fault::Unsupported(w)) => return Err(Stop::Unsupported(w)),
-            Err(f) => {
-                return Err(Stop::Unsupported(format!(
-                    "the cfg substitutes {y} for the constant {x}, and computing {y} fails, which TLC reports as it reads the cfg: {}",
-                    f.message()
-                )));
+    // TLC computes the cfg's substitutions and the constant definitions before the ASSUMEs,
+    // module by module (`load::Startup`), so what they print comes first and the strings they
+    // make take TLC's ranks; a definition it cannot compute is computed at its use instead
+    let startup = prog.startup.steps.iter().try_for_each(|step| {
+        m.startup_at.set(Some(step.at));
+        match &step.kind {
+            StartupKind::Define(id) => match m.call_global(*id, &[], &None, &Ctx::CONSTANT) {
+                Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
+                Err(Fault::MaybeEval(w)) => Err(Stop::MaybeEval(w)),
+                _ => Ok(()),
+            },
+            // TLC refuses the cfg where computing a definition it substitutes for a constant
+            // fails; the compiled pipeline reports that in TLC's words
+            StartupKind::Substitute { constant, by, op } => {
+                match m.call_global(*op, &[], &None, &Ctx::CONSTANT) {
+                    Ok(_) => Ok(()),
+                    Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
+                    Err(f) => Err(Stop::Unsupported(format!(
+                        "the cfg substitutes {by} for the constant {constant}, and computing {by} fails, which TLC reports as it reads the cfg: {}",
+                        f.message()
+                    ))),
+                }
             }
         }
-    }
+    });
+    m.startup_at.set(None);
+    startup?;
     // TLC reads the cfg in `SpecProcessor.processConfig`'s order: the value each constant
     // invariant computed to, the SPECIFICATION's constant conjuncts, the value each constant
     // property computed to, then whether there is an initial predicate, all before the
