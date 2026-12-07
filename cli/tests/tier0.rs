@@ -56,6 +56,9 @@ const PASSING: &[(&str, (u64, u64, u64))] = &[
     ("LazyFilter", (2, 3, 2)),
     // DyadicRationals!Reduce as TLC's Java computes it, Half(Zero) included (TLC 2026.12.07)
     ("Dyadic", (4, 5, 4)),
+    // UndirectedGraphs!ConnectedComponents as TLC's Java computes it, whose definition
+    // quantifies over Seq(S) (TLC 2026.12.07)
+    ("Components", (4, 9, 3)),
 ];
 
 #[test]

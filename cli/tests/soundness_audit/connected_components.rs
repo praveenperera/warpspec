@@ -11,6 +11,7 @@
 //! so such a graph is refused too. Every verdict was checked against TLC 2026.11.28 with
 //! CommunityModules
 
+use crate::harness::AUTO_COLD;
 use crate::support::{BACKENDS, Verdict, assert_verdict, assert_verdicts, check_modes};
 
 /// The module `M` checking `Inv == inv` on one state, with the model values `m1` and `m2`
@@ -200,12 +201,35 @@ fn compound_or_mixed_edges_states_hold_are_refused() {
             "\\E e \\in {{1, 2}, {m1}} : e \\notin es /\\ es' = es \\cup {e}",
             "ConnectedComponents([node |-> {1, 2}, edge |-> es]) # {}",
         ),
-        (
-            "\\E e \\in {{1, 2}} : e \\notin es /\\ es' = es \\cup {e}",
-            "ConnectedComponents([node |-> {1, 2}, edge |-> es \\cup {3}]) # {}",
-        ),
     ] {
         assert_refused(inv, &dynamic("", next, inv), DYNAMIC_CFG);
+    }
+    // TLC lists `es \cup {3}` for the Java and stops comparing 3 with {1, 2} on the second
+    // state (exit 76, both states in the trace), which tier 0 meets first; the compiled
+    // models refuse it
+    let inv = "ConnectedComponents([node |-> {1, 2}, edge |-> es \\cup {3}]) # {}";
+    let tla = dynamic(
+        "",
+        "\\E e \\in {{1, 2}} : e \\notin es /\\ es' = es \\cup {e}",
+        inv,
+    );
+    for b in BACKENDS {
+        for (at, (code, v)) in check_modes(&tla, DYNAMIC_CFG, &[], b) {
+            if b != AUTO_COLD {
+                assert_eq!(code, Some(1), "{inv} on {at}: {v}");
+                assert_eq!(v["error"]["kind"], "generation", "{inv} on {at}: {v}");
+                continue;
+            }
+            assert_eq!(code, Some(76), "{inv} on {at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{inv} on {at}: {v}");
+            let trace: Vec<&str> = v["trace"]
+                .as_array()
+                .expect("a trace")
+                .iter()
+                .map(|s| s["tla"]["es"].as_str().unwrap_or_default())
+                .collect();
+            assert_eq!(trace, ["{}", "{{1, 2}}"], "{inv} on {at}: {v}");
+        }
     }
 }
 

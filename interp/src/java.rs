@@ -18,6 +18,7 @@
 //! Java hash map's order, a value the Java holds as a function where an equal tuple or
 //! record would pass) the operator is refused with the reason
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Fault, R};
@@ -89,6 +90,9 @@ pub enum Java {
     /// DyadicRationals' LOCAL Reduce, whose Java divides by `gcd(num, den)` from Apache
     /// Commons Math, where its definition fails on a numerator of 0
     DyadicReduce,
+    /// UndirectedGraphs' ConnectedComponents, which TLC's Java computes by union-find where
+    /// its definition quantifies over `Seq(S)`
+    ConnectedComponents,
 }
 
 /// What evaluating an operator does beyond computing its value
@@ -142,6 +146,12 @@ const TABLE: &[(&str, &str, Java, usize)] = &[
     ("SequencesExt", "SetToSeq", Java::SetToSeq, 1),
     ("SequencesExt", "SetToSeqs", Java::SetToSeqs, 1),
     ("DyadicRationals", "Reduce", Java::DyadicReduce, 1),
+    (
+        "UndirectedGraphs",
+        "ConnectedComponents",
+        Java::ConnectedComponents,
+        1,
+    ),
 ];
 
 impl Java {
@@ -182,7 +192,7 @@ impl Java {
         use Java::*;
         match self {
             Atoi | ToCbor | ChiSquare | SetToSeq | SetToSeqs | NodeOfRingNetwork | PointOnLine
-            | DyadicReduce => true,
+            | DyadicReduce | ConnectedComponents => true,
             // these build strings the check may not have interned yet
             ToJson | ToJsonArray | ToJsonObject | FromCbor | SvgElemToString | TlcModelValue => {
                 false
@@ -206,9 +216,8 @@ impl Java {
             TlcModelValue => Reach::Names,
             TlcGetOrDefault => Reach::Registers,
             Atoi | ToJson | ToJsonArray | ToJsonObject | ToCbor | FromCbor | SvgElemToString
-            | NodeOfRingNetwork | PointOnLine | ChiSquare | SetToSeq | SetToSeqs | DyadicReduce => {
-                Reach::Pure
-            }
+            | NodeOfRingNetwork | PointOnLine | ChiSquare | SetToSeq | SetToSeqs | DyadicReduce
+            | ConnectedComponents => Reach::Pure,
         }
     }
 }
@@ -461,6 +470,7 @@ impl<'p> Machine<'p> {
                 .map_err(|_| Fault::eval(format!("atoi of \"{}\"", s.as_str()))),
             (Java::Atoi, [v]) => Err(Fault::eval(format!("atoi of a non-string {v}"))),
             (Java::DyadicReduce, [p]) => self.dyadic_reduce(p),
+            (Java::ConnectedComponents, [g]) => self.connected_components(g),
             (Java::CsvWrite, [Value::Str(t), v, Value::Str(p)]) => {
                 self.csv_write(t.as_str(), v, p.as_str())
             }
@@ -698,6 +708,109 @@ impl<'p> Machine<'p> {
             vec![(den, Value::Int(d / g)), (num, Value::Int(n / g))],
             self.budget(),
         )
+    }
+
+    /// UndirectedGraphs!ConnectedComponents as its Java computes it: the nodes of `g.node`,
+    /// each merged with the other end of every edge of `g.edge`, a set of one or two nodes,
+    /// whose ends are both nodes; any other edge joins nothing. TLC reports a graph that is
+    /// no record of node and edge sets in words tier 0 does not give, and compares values
+    /// of different kinds by rules tier 0 does not follow, so it declines both
+    fn connected_components(&self, g: &Value) -> R<Value> {
+        let decline = |why: &str| {
+            Err(Fault::unsupported(format!(
+                "UndirectedGraphs!ConnectedComponents of {g}, {why}"
+            )))
+        };
+        let budget = self.budget();
+        let i = &self.prog.interner;
+        let Value::Rec(fs) = g else {
+            return decline("which is no record");
+        };
+        let field = |n: &str| {
+            let a = i.get(n)?;
+            fs.iter().find(|(k, _)| *k == a).map(|(_, v)| v)
+        };
+        let (Some(nodes), Some(edges)) = (field("node"), field("edge")) else {
+            return decline("a record without node and edge fields");
+        };
+        let listed = |v: &Value| match v {
+            Value::Set(_) | Value::Lazy(_) => v.members(budget).ok(),
+            _ => None,
+        };
+        let (Some(nodes), Some(edges)) = (listed(nodes), listed(edges)) else {
+            return decline("whose node or edge field is no set tier 0 lists");
+        };
+        // one kind of node, integers or strings, which compare as TLC compares them
+        let kind = |v: &Value| match v {
+            Value::Int(_) => Some(0),
+            Value::Str(_) => Some(1),
+            _ => None,
+        };
+        let first = nodes.iter().next().and_then(kind);
+        if nodes.iter().any(|n| kind(n).is_none() || kind(n) != first) {
+            return decline("whose nodes are not all integers or all strings");
+        }
+        let at = |v: &Value| nodes.iter().position(|n| n == v);
+        let mut parent: Vec<usize> = (0..nodes.len()).collect();
+        fn root(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        // the Java sorts the edges and each edge's elements, so a value of another kind than
+        // the nodes anywhere among them is a comparison TLC may or may not stop on, by its
+        // direction and TLC's intern order: edges are all sets, or all scalars of the nodes'
+        // kind, which are no edge
+        let sets = edges
+            .iter()
+            .filter(|e| matches!(e, Value::Set(_) | Value::Lazy(_)))
+            .count();
+        if sets == 0 && edges.iter().any(|e| kind(e) != first) {
+            return decline("whose edges are scalars of another kind than its nodes");
+        }
+        if sets != 0 && sets != edges.len() {
+            return decline("whose edges are sets beside values that are no set");
+        }
+        for e in edges.iter() {
+            budget.tick()?;
+            if sets == 0 {
+                break;
+            }
+            let Ok(ends) = e.members(budget) else {
+                return decline("whose edge field holds a set tier 0 does not list");
+            };
+            if ends.iter().any(|x| kind(x) != first) {
+                return decline("whose edges hold values of another kind than its nodes");
+            }
+            // the Java's PAIR: a set of one or two values, the ends of the edge
+            let ends: Vec<&Value> = ends.iter().collect();
+            let (a, b) = match ends.as_slice() {
+                [a] => (*a, *a),
+                [a, b] => (*a, *b),
+                _ => continue,
+            };
+            if let (Some(x), Some(y)) = (at(a), at(b)) {
+                let (rx, ry) = (root(&mut parent, x), root(&mut parent, y));
+                parent[ry] = rx;
+            }
+        }
+        let mut comps: Vec<Vec<Value>> = Vec::new();
+        let mut of_root: HashMap<usize, usize> = HashMap::new();
+        for (k, n) in nodes.iter().enumerate() {
+            let r = root(&mut parent, k);
+            let c = *of_root.entry(r).or_insert_with(|| {
+                comps.push(Vec::new());
+                comps.len() - 1
+            });
+            comps[c].push(n.clone());
+        }
+        let comps = comps
+            .into_iter()
+            .map(|c| Value::set(c, budget, true))
+            .collect::<R<Vec<_>>>()?;
+        Value::set(comps, budget, true)
     }
 
     /// Whether the environment sets `name`, which interns nothing: TLC's record holds every
