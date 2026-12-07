@@ -147,11 +147,12 @@ const CASES: &[Want] = &[
         has: &["10 states generated, 5 distinct states found, 0 states left on queue."],
         tlc: 0,
     },
-    // membership in a filter over the lazy union compares nothing, so x = 1 deadlocks
+    // membership in a filter over the lazy union compares nothing, so x = 1 deadlocks; tier 0
+    // tests 1 against the union and then the predicate, as TLC does
     Want {
         spec: "LazyMixedCupFilter",
         max_set_size: "1000000",
-        exits: [1, 11, 11, 11],
+        exits: [11, 11, 11, 11],
         has: &[
             "Error: Deadlock reached.",
             "x = 1",
@@ -184,12 +185,12 @@ const CASES: &[Want] = &[
     },
     // TLC tests `<<1, "a">>` against the sets a lazy filter, `\cap` or `\` was built from,
     // reaching `"a" \in 1..2`, never against its listing, which holds no member like it.
-    // The intersection and difference test their operands as TLC does; tier 0 declines
-    // the filter, whose test TLC changes once it lists it, and the compiled tier answers
+    // The filter, intersection and difference test their operands as TLC does: tier 0 tests
+    // a filter written in place against its set first, which fails on `"a"` as TLC's does
     Want {
         spec: "LazyFiltProdMemErr",
         max_set_size: "1000000",
-        exits: [1, 75, 75, 75],
+        exits: [75, 75, 75, 75],
         has: STOPPED_IN_NEXT,
         tlc: 75,
     },
@@ -210,39 +211,44 @@ const CASES: &[Want] = &[
     Want {
         spec: "LazyFiltRecMemErr",
         max_set_size: "1000000",
-        exits: [1, 75, 75, 75],
+        exits: [75, 75, 75, 75],
         has: STOPPED_IN_NEXT,
         tlc: 75,
     },
     Want {
         spec: "LazyFiltFunMemErr",
         max_set_size: "1000000",
-        exits: [1, 75, 75, 75],
+        exits: [75, 75, 75, 75],
         has: STOPPED_IN_NEXT,
         tlc: 75,
     },
     Want {
         spec: "LazyFiltSubsetMemErr",
         max_set_size: "1000000",
-        exits: [1, 75, 75, 75],
+        exits: [75, 75, 75, 75],
         has: STOPPED_IN_NEXT,
         tlc: 75,
     },
-    // in Init, where tier 0 once passed with "No error has been found"
+    // in Init, where tier 0 once passed with "No error has been found"; it words the error
+    // as TLC does, the compiled tier as an evaluation failure
     Want {
         spec: "LazyFiltProdInitErr",
         max_set_size: "1000000",
-        exits: [1, 75, 75, 75],
-        has: &["Error: Evaluating Init failed"],
+        exits: [75, 75, 75, 75],
+        has: &["hint: TLC stops computing the initial states with this error too"],
         tlc: 75,
     },
-    // the compiled tier refuses `x' \subseteq`, so no backend answers, where tier 0 once
-    // passed
+    // the compiled tier refuses `x' \subseteq`, where tier 0 once passed and now tests the
+    // filter as TLC does
     Want {
         spec: "LazySubEqFiltMemErr",
         max_set_size: "1000000",
-        exits: [1, 1, 1, 1],
-        has: &[],
+        exits: [75, 75, 1, 1],
+        has: &[
+            "Error: Evaluating Next failed computing a successor with action Next.",
+            "x = {}",
+            "1 states generated, 1 distinct states found, 0 states left on queue.",
+        ],
         tlc: 75,
     },
     // a filter kept in a state is one TLC listed to fingerprint the state, so it tests

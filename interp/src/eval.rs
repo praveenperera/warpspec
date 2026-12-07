@@ -199,19 +199,11 @@ impl<'a> Ctx<'a> {
         enabled: false,
     };
 
-    pub fn state(s: &'a [Value]) -> Self {
+    /// A successor `t` read where the enumeration holds it, alone or as the step from `s`
+    pub fn succ(s: Option<&'a [Value]>, t: St<'a>) -> Self {
         Ctx {
-            cur: St::Full(s),
-            next: St::None,
-            primed: false,
-            enabled: false,
-        }
-    }
-
-    pub fn step(s: &'a [Value], t: &'a [Value]) -> Self {
-        Ctx {
-            cur: St::Full(s),
-            next: St::Full(t),
+            cur: s.map_or(t, St::Full),
+            next: if s.is_some() { t } else { St::None },
             primed: false,
             enabled: false,
         }
@@ -294,6 +286,26 @@ pub(crate) struct Machine<'p> {
     /// The step of TLC's startup being computed ([`crate::load::Startup`]), where a
     /// definition may make a new string, or `None` outside startup
     pub(crate) startup_at: Cell<Option<u32>>,
+    /// Whether TLC is still computing what it computes once at startup, where a file write
+    /// or a process runs once, or searching, where it would run for each state
+    pub stage: Cell<Stage>,
+    /// The model values `TLCModelValue` made, which CBOR's decoder reads back
+    pub made_models: RefCell<std::collections::HashSet<String>>,
+    /// Whether evaluation read a variable where it has no state since this was last cleared,
+    /// which tells a formula that short-circuits before reading one from one that reads one
+    pub read_stateless: Cell<bool>,
+    /// Whether the check wrote a file or started a process, which an evaluation after it
+    /// would read past
+    pub changed_world: Cell<bool>,
+}
+
+/// What TLC is computing
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// The constant definitions, constant checks and ASSUMEs, each evaluated once
+    Startup,
+    /// The states, from the initial predicate on
+    Search,
 }
 
 /// Whether a builtin with an effect or a varying value (`Print`, `PrintT`, `TLCSet`,
@@ -319,6 +331,9 @@ pub enum Deferral {
     /// list), which TLC tests only on the members a later walk or membership test reaches,
     /// in that walk's order
     FilterPredicate,
+    /// A liveness atom or a constant part of a temporal formula, which TLC evaluates as it
+    /// builds the behavior graph and its tableau, at times the interpreter does not follow
+    Liveness,
 }
 
 impl Deferral {
@@ -330,6 +345,9 @@ impl Deferral {
             }
             Deferral::FilterPredicate => {
                 "the predicate of a filter TLC keeps lazy, which TLC tests only on the members a later use reaches"
+            }
+            Deferral::Liveness => {
+                "a liveness atom or temporal formula, which TLC evaluates as it builds the behavior graph"
             }
         }
     }
@@ -382,6 +400,10 @@ impl<'p> Machine<'p> {
             effects: Cell::new(Effects::Run),
             shared_cups: RefCell::default(),
             startup_at: Cell::new(None),
+            stage: Cell::new(Stage::Startup),
+            made_models: RefCell::new(std::collections::HashSet::new()),
+            read_stateless: Cell::new(false),
+            changed_world: Cell::new(false),
         }
     }
 
@@ -443,10 +465,13 @@ impl<'p> Machine<'p> {
                     name()
                 ))
             }),
-            St::None => Err(Fault::eval(format!(
-                "In evaluation, the identifier {} is either undefined or not an operator",
-                name()
-            ))),
+            St::None => {
+                self.read_stateless.set(true);
+                Err(Fault::eval(format!(
+                    "In evaluation, the identifier {} is either undefined or not an operator",
+                    name()
+                )))
+            }
         }
     }
 
@@ -603,36 +628,7 @@ impl<'p> Machine<'p> {
             }
             Expr::SetFilter(b, body) => {
                 let set = self.eval(&b.set, env, cx)?;
-                let budget = self.budget();
-                // TLC lists the members of a set enumeration or interval that pass into a
-                // ValueVec, which -maxSetSize bounds, and keeps a filter of any other set as
-                // a lazy SetPredValue
-                let reducible = value::is_reducible(&set);
-                // the interpreter lists a filter TLC keeps lazy, and a base it cannot list
-                // (SUBSET of a set whose members do not compare) TLC may never list: TLC
-                // tests a member against the base and P alone, a rule the interpreter lacks
-                let members = match Members::of(&set, budget) {
-                    Err(Fault::MaybeEval(why)) if !reducible => {
-                        return Err(Fault::unsupported(format!(
-                            "a filter TLC keeps lazy over a set it lists only where it must: {why}"
-                        )));
-                    }
-                    r => r?,
-                };
-                let mut out = Vec::new();
-                // an outer label or build keeps its own, stricter mode
-                let was = self.effects.get();
-                if !reducible && was == Effects::Run {
-                    self.effects
-                        .set(Effects::Deferred(Deferral::FilterPredicate));
-                }
-                let walked = self.filter_members((b, body), &members, reducible, env, cx, &mut out);
-                self.effects.set(was);
-                walked?;
-                if reducible {
-                    return members.subset(out, budget);
-                }
-                members.unreduced(out, Origin::Filter(set, Listed::default()), budget)
+                self.filter((b, body), set, env, cx)
             }
             Expr::SetMap(body, binds) => {
                 let sets = self.bind_sets(binds, env, cx)?;
@@ -751,7 +747,16 @@ impl<'p> Machine<'p> {
                 apply(&fv, &k, self.budget())
             }
             Expr::Field(r, a) => {
-                let rv = self.eval(r, env, cx)?;
+                let rv = match &**r {
+                    // one field of a record the Java builds, whose order it then never shows
+                    Expr::Builtin(crate::ir::Bi::Java(op), args)
+                        if op.gives_result_record()
+                            && matches!(a.as_str(), "exitValue" | "stdout" | "stderr") =>
+                    {
+                        self.java_gated(*op, args, env, cx, crate::java::Taken::OneField)?
+                    }
+                    _ => self.eval(r, env, cx)?,
+                };
                 match &rv {
                     Value::Rec(_) | Value::Fun(..) | Value::Seq(..) => {
                         match rv.apply(&Value::Str(a.clone()), self.budget())? {
@@ -805,18 +810,118 @@ impl<'p> Machine<'p> {
                 self.unchanged_value(v, env, cx).map(|b| Value::Bool(!b))
             }
             Expr::Enabled(a) => {
-                let St::Full(s) = cx.cur else {
-                    return Err(Fault::unsupported("ENABLED outside a state"));
-                };
                 if cx.primed {
                     return Err(Fault::unsupported("ENABLED inside a prime"));
                 }
-                self.enabled(a, env, s).map(Value::Bool)
+                match cx.cur {
+                    St::Full(s) => self.enabled(a, env, s).map(Value::Bool),
+                    // a successor checked where the enumeration holds it
+                    St::Partial(p) if p.iter().all(Option::is_some) => {
+                        let s: Vec<Value> = p.iter().flatten().cloned().collect();
+                        self.enabled(a, env, &s).map(Value::Bool)
+                    }
+                    _ => Err(Fault::unsupported("ENABLED outside a state")),
+                }
             }
             Expr::Temporal(t, _) => Err(Fault::unsupported(format!(
                 "the temporal formula {t:?} evaluated as a value"
             ))),
         }
+    }
+
+    /// `{x \in S : P}` over the set `set` that `S` evaluated to
+    fn filter(
+        &self,
+        (b, body): (&'p Bind, &'p Expr),
+        set: Value,
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Value> {
+        let budget = self.budget();
+        // TLC lists the members of a set enumeration or interval that pass into a
+        // ValueVec, which -maxSetSize bounds, and keeps a filter of any other set as
+        // a lazy SetPredValue
+        let reducible = value::is_reducible(&set);
+        // the interpreter lists a filter TLC keeps lazy, and a base it cannot list
+        // (SUBSET of a set whose members do not compare) TLC may never list: TLC
+        // tests a member against the base and P alone, a rule the interpreter lacks
+        let members = match Members::of(&set, budget) {
+            Err(Fault::MaybeEval(why)) if !reducible => {
+                return Err(Fault::unsupported(format!(
+                    "a filter TLC keeps lazy over a set it lists only where it must: {why}"
+                )));
+            }
+            r => r?,
+        };
+        let mut out = Vec::new();
+        // an outer label or build keeps its own, stricter mode
+        let was = self.effects.get();
+        if !reducible && was == Effects::Run {
+            self.effects
+                .set(Effects::Deferred(Deferral::FilterPredicate));
+        }
+        let walked = self.filter_members((b, body), &members, reducible, env, cx, &mut out);
+        self.effects.set(was);
+        walked?;
+        if reducible {
+            return members.subset(out, budget);
+        }
+        members.unreduced(out, Origin::Filter(set, Listed::default()), budget)
+    }
+
+    /// The filter `{x \in S : P}` that `set` builds afresh at this use, written there or as
+    /// the body of a definition of no arguments TLC does not keep, with the environment and
+    /// context its body evaluates in
+    fn fresh_filter<'e>(
+        &self,
+        set: &'p Expr,
+        env: &'e Env<'p>,
+    ) -> Option<((&'p Bind, &'p Expr), Option<&'e Env<'p>>)> {
+        match set {
+            Expr::SetFilter(b, body) => Some(((b, body), Some(env))),
+            Expr::Call(id, args) if args.is_empty() => {
+                let op = &self.prog.ops[*id as usize];
+                match &op.body {
+                    Expr::SetFilter(b, body) if op.params.is_empty() && !op.kept => {
+                        Some(((b, body), None))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// `x \in {y \in S : P}` for a filter built at this use. TLC keeps a filter of a set
+    /// other than an enumeration or interval as a SetPredValue, whose `member` tests `x \in S`
+    /// and then `P(x)` and lists nothing, so the interpreter does not list it either; an error
+    /// in `P(x)` is one TLC wraps as the listing would not, which tier 0 declines
+    fn filter_member(
+        &self,
+        x: &Value,
+        (b, body): (&'p Bind, &'p Expr),
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<bool> {
+        let set = self.eval(&b.set, env, cx)?;
+        if value::is_reducible(&set) {
+            let built = self.filter((b, body), set, env, cx)?;
+            return value::member(x, &built, self.budget());
+        }
+        let budget = self.budget();
+        // TLC's lazy sets wrap an error a member test raises in a FingerprintException
+        if !value::member(x, &set, budget).map_err(Fault::demote_module)? {
+            return Ok(false);
+        }
+        let env2 = push(env, bind_slots(b, x)?);
+        let was = self.effects.get();
+        if was == Effects::Run {
+            self.effects
+                .set(Effects::Deferred(Deferral::FilterPredicate));
+        }
+        let holds = self.bool(body, &env2, cx);
+        self.effects.set(was);
+        lazily(holds, "{x \\in S : P}'s P")
     }
 
     /// Whether `x` is a member of the set `set` evaluates to. TLC tests a set it has just
@@ -828,6 +933,10 @@ impl<'p> Machine<'p> {
     /// (`SpecProcessor.evalConstantDefn`'s `deepNormalize`), evaluating it again at each use
     /// otherwise
     fn member_of(&self, x: &Value, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<bool> {
+        if let Some((filter, fenv)) = self.fresh_filter(set, env) {
+            let none = None;
+            return self.filter_member(x, filter, fenv.unwrap_or(&none), cx);
+        }
         let budget = self.budget();
         let Some(written) = self.written_set(set, env, cx, budget) else {
             let s = self.eval(set, env, cx)?;
@@ -1504,18 +1613,10 @@ impl<'p> Machine<'p> {
     /// Whether action `a` has a successor from state `s`
     pub(crate) fn enabled(&self, a: &'p Expr, env: &Env<'p>, s: &[Value]) -> R<bool> {
         let mut found = false;
-        let mut next = vec![None; self.prog.vars.len()];
-        crate::action::witnesses(
-            self,
-            a,
-            env,
-            s,
-            &mut next,
-            &mut crate::action::Sink::new(&mut |_, _| {
-                found = true;
-                Ok(false)
-            }),
-        )?;
+        crate::action::witnesses(self, a, env, s, &mut |_| {
+            found = true;
+            Ok(false)
+        })?;
         Ok(found)
     }
 }

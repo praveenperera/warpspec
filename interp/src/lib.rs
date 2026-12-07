@@ -23,11 +23,17 @@
 mod action;
 mod builtins;
 mod bundled;
+mod cbor;
 mod check;
 mod compile;
+mod early;
 mod error;
 mod eval;
+mod formats;
 mod ir;
+mod java;
+mod list;
+mod live;
 mod load;
 mod memory;
 mod value;
@@ -35,9 +41,10 @@ mod value;
 use std::path::{Path, PathBuf};
 
 pub use check::{
-    InitCount, InitStep, InitTotals, InvariantErrorAt, Limits, MemoryLimit, NextCause,
+    InitCount, InitStep, InitTotals, InvariantErrorAt, Lasso, Limits, MemoryLimit, NextCause,
     PropertyKind, Pruner, Replay, Report, Stats, Stop, Trace, Verdict,
 };
+pub use java::EffectPolicy;
 pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, Options};
 
 /// Loads and checks the spec `spec` under the cfg `cfg`, on a thread of its own with a stack

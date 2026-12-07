@@ -4,8 +4,9 @@
 //! instantiates with parameters anew at each use. A filter one use lists, as fingerprinting a
 //! state holding it does, is so not the filter another use tests, and a member TLC cannot
 //! compare against the unlisted filter stops TLC. Tier 0 once shared one value between the
-//! uses and passed; it now gives each use its own, which it never takes for listed, so it
-//! leaves the test to the compiled pipeline
+//! uses and passed; it now gives each use its own, which it never takes for listed: a use
+//! that is the filter itself it tests unlisted, as TLC does, member against the set and then
+//! the predicate
 
 use crate::harness::run;
 use crate::support::{Verdict, arg, assert_verdict, write_spec};
@@ -43,7 +44,7 @@ fn interp(tla: &str, cfg: &str, others: &[(&str, &str)]) -> Option<i32> {
 /// TLC 2026.11.28 (`-workers 1`): `x` holds a use of `C` (or of `G` from `MG`), listed as the
 /// initial state is fingerprinted, and `Inv` tests the member against a use of its own, which
 /// TLC holds unlisted and stops on: exit 76 on the second state, 2 distinct of 2 generated.
-/// `--cpu-backend interp` stops as unsupported (exit 1) there
+/// `--cpu-backend interp` stops as TLC does on both, whose uses are the filter itself
 #[test]
 fn a_use_tlc_computes_anew_is_tested_unlisted() {
     let subst = format!(
@@ -55,7 +56,7 @@ fn a_use_tlc_computes_anew_is_tested_unlisted() {
     assert_verdict("SubstFreshInv2", &subst, cfg, &[], want);
     assert_eq!(
         interp(&subst, cfg, &[]),
-        Some(1),
+        Some(76),
         "SubstFreshInv2 on interp"
     );
 
@@ -68,7 +69,7 @@ fn a_use_tlc_computes_anew_is_tested_unlisted() {
     assert_verdict("ExtInstInv2", &ext_inst, cfg, &[("MG", &mg)], want);
     assert_eq!(
         interp(&ext_inst, cfg, &[("MG", &mg)]),
-        Some(1),
+        Some(76),
         "ExtInstInv2 on interp"
     );
 }

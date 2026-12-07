@@ -1373,9 +1373,11 @@ pub(crate) fn prepare(
         Err(f) => {
             refuse_init_cut(opts, f.init_cut)?;
             report.prints = f.prints;
+            report.generator_effects = Some(f.effects);
             return Ok(Prep::Done(*f.verdict));
         }
     };
+    report.generator_effects = Some(generated.effects.clone());
     report.timings.generate_s = generated.seconds;
     // TLC ran the ASSUMEs' processes once, so the evaluations after the check replay what
     // this generation saw them give; a record that cannot be read would run them again

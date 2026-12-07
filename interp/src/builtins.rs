@@ -142,6 +142,9 @@ impl<'p> Machine<'p> {
     }
 
     pub(crate) fn builtin(&self, bi: Bi, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        if let Bi::Java(op) = bi {
+            return self.java_gated(op, args, env, cx, crate::java::Taken::Whole);
+        }
         if matches!(
             bi,
             Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime
@@ -712,6 +715,7 @@ impl<'p> Machine<'p> {
             Bi::JavaTime | Bi::RandomElement | Bi::Any => Err(Fault::unsupported(format!(
                 "{bi:?}, which TLC computes from the clock or randomness"
             ))),
+            Bi::Java(_) => unreachable!("dispatched above"),
             Bi::FoldSet
             | Bi::FoldFunction
             | Bi::FoldSeq
@@ -1075,7 +1079,11 @@ fn floor_div(a: i64, b: i64) -> i64 {
     }
 }
 
-fn permute(idx: &mut Vec<usize>, k: usize, f: &mut dyn FnMut(&[usize]) -> R<()>) -> R<()> {
+pub(crate) fn permute(
+    idx: &mut Vec<usize>,
+    k: usize,
+    f: &mut dyn FnMut(&[usize]) -> R<()>,
+) -> R<()> {
     if k == idx.len() {
         return f(idx);
     }

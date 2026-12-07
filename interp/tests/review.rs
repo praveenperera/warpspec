@@ -81,8 +81,9 @@ fn a_boxed_property_is_named_as_tlc_names_it() {
 
 #[test]
 fn skipping_liveness_keeps_the_boxed_conjuncts_of_a_mixed_property() {
-    // with liveness on the interpreter leaves `[]Safe /\ <>(x = 1)` to the compiled tier
-    assert!(matches!(run("MixedProp"), Err(Stop::Unsupported(_))));
+    // with liveness on, `[]Safe` fails before the temporal conjunct's verdict, as TLC
+    // reports it (exit 12)
+    assert_eq!(violated(run("MixedProp")), "Safe");
     let opts = Options {
         skip_liveness: true,
         ..Options::default()
@@ -1370,13 +1371,9 @@ fn membership_of_a_value_of_another_kind_is_tlcs_error() {
     ] {
         inv_error_on_init(name);
     }
-    // the empty interval holds nothing, whatever the value, which TLC answers by how it
-    // built the set, so the interpreter refuses it rather than guess
-    assert!(
-        matches!(run("EmptyIntervalKind"), Err(Stop::Unsupported(_))),
-        "{:?}",
-        run("EmptyIntervalKind")
-    );
+    // IntervalValue.member answers FALSE for an empty interval before it asks what the
+    // value is (TLC 2026.11.28: 2 distinct, 4 generated, depth 1)
+    assert_eq!(passed("EmptyIntervalKind"), (2, 4, 1));
 }
 
 #[test]
@@ -1775,5 +1772,69 @@ fn an_invariant_error_on_a_successor_follows_tlcs_replay_of_the_step() {
             (2, 3, queue),
             "{module}"
         );
+    }
+}
+
+/// The verdict, distinct and generated states and trace text of `LazyCup` under `config`
+fn lazy_cup(config: &str) -> (Verdict, u64, u64, String) {
+    let r = run_with("LazyCup", config, &Options::default())
+        .unwrap_or_else(|e| panic!("{config}: {e:?}"));
+    let trace = r.trace.map(|t| t.text).unwrap_or_default();
+    (r.verdict, r.stats.distinct, r.stats.generated, trace)
+}
+
+#[test]
+fn a_union_tlc_keeps_unbuilt_is_assigned_operand_by_operand() {
+    // <<1, 1>> is in both operands and assigned twice from each state
+    let (v, d, g, _) = lazy_cup("LazyCupL");
+    assert_eq!((v, d, g), (Verdict::Passed, 4, 17));
+    let (v, d, g, _) = lazy_cup("LazyCupP");
+    assert_eq!((v, d, g), (Verdict::Passed, 4, 17));
+    // an empty set written out gives the product alone
+    let (v, d, g, _) = lazy_cup("LazyCupE");
+    assert_eq!((v, d, g), (Verdict::Passed, 3, 7));
+    // <<2, 1>> comes after <<1, 1>>, <<3, 3>> and <<1, 1>> again
+    let (v, d, g, trace) = lazy_cup("LazyCupTwo");
+    assert_eq!(
+        v,
+        Verdict::Violated {
+            invariant: "NoTwoOne".into()
+        }
+    );
+    assert_eq!((d, g), (4, 5));
+    assert!(
+        trace.ends_with("/\\ x = <<2, 1>>\n/\\ s = {<<5, 5>>}"),
+        "{trace}"
+    );
+    // the set written out comes first though the product is written first
+    let (v, d, g, _) = lazy_cup("LazyCupSwap");
+    assert_eq!(
+        v,
+        Verdict::Violated {
+            invariant: "NoThree".into()
+        }
+    );
+    assert_eq!((d, g), (3, 3));
+    // Init assigns in the same order
+    let (v, _, _, trace) = lazy_cup("LazyCupInitTwo");
+    assert_eq!(
+        v,
+        Verdict::Violated {
+            invariant: "NoTwoOne".into()
+        }
+    );
+    assert!(trace.contains("/\\ x = <<2, 1>>"), "{trace}");
+    // and so does ENABLED's search for a witness, which meets <<3, 3>> first
+    let (v, d, g, _) = lazy_cup("LazyCupWitness");
+    assert_eq!((v, d, g), (Verdict::Passed, 4, 17));
+    // a union a LET or a kept definition names, and one with a variable, as TLC 2026.11.28
+    // walks them
+    for (config, d, g) in [
+        ("LazyCupLet", 3, 10),
+        ("LazyCupKept", 3, 10),
+        ("LazyCupVar", 3, 7),
+    ] {
+        let (v, dd, gg, _) = lazy_cup(config);
+        assert_eq!((v, dd, gg), (Verdict::Passed, d, g), "{config}");
     }
 }

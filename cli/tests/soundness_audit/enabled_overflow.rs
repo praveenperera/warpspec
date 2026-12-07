@@ -4,6 +4,7 @@
 //! successor, so such a check stopped with exit 76 or 255 where TLC passes (the corpus's
 //! SDP_Attack_New_Solution_Spec, whose `WF_v(A)` built a successor past `--int-bits 5`)
 
+use crate::harness::{AUTO_COLD, counts};
 use crate::support::{BACKENDS, Verdict, assert_verdict, check, write_spec};
 
 /// A spec whose Next counts `c` to 3 while `B`, an action outside Next, appends a record
@@ -54,7 +55,7 @@ fn an_overflow_in_enabled_widens_as_one_in_a_successor_does() {
 }
 
 /// Without widening the run stops on the overflow it met, naming where, with no hint that
-/// TLC raises it too
+/// TLC raises it too; tier 0, which has no encoding to outgrow, gives TLC's verdict
 #[test]
 fn an_unwidened_enabled_overflow_names_its_atom() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -70,6 +71,12 @@ fn an_unwidened_enabled_overflow_names_its_atom() {
     );
     for b in BACKENDS {
         let (code, v) = check(&p, &c, b, &["--no-auto-widen".to_string()]);
+        if b == AUTO_COLD {
+            assert_eq!(code, Some(0), "{b}: {v}");
+            assert_eq!((counts(&v).0, counts(&v).1), (4, 4), "{b}: {v}");
+            assert_eq!(v["cpu_backend"], "interp", "{b}: {v}");
+            continue;
+        }
         assert_eq!(code, Some(1), "{b}: {v}");
         assert_eq!(v["result"], "stopped", "{b}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{b}: {v}");

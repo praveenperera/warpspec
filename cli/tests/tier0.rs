@@ -49,6 +49,19 @@ const PASSING: &[(&str, (u64, u64, u64))] = &[
     ("Messages", (4, 13, 2)),
     // SYMMETRY over a union of Permutations sets, which TLC closes into a group
     ("SymUnion", (4, 7, 3)),
+    // the cfg's `Seq <- Short` and `Nat <- Small`, which bound the sequences
+    ("StandardReplace", (13, 22, 3)),
+    // membership in a filter of a function set, whose P divides by zero on members TLC never
+    // tests (TLC 2026.12.07)
+    ("LazyFilter", (2, 3, 2)),
+    // DyadicRationals!Reduce as TLC's Java computes it, Half(Zero) included (TLC 2026.12.07)
+    ("Dyadic", (4, 5, 4)),
+    // UndirectedGraphs!ConnectedComponents as TLC's Java computes it, whose definition
+    // quantifies over Seq(S) (TLC 2026.12.07)
+    ("Components", (4, 9, 3)),
+    // a record in no empty domain, an empty bag's, BagRemove's, <<>>'s or 1..0 (TLC
+    // 2026.12.07)
+    ("EmptyDomain", (2, 3, 2)),
 ];
 
 #[test]
@@ -216,14 +229,17 @@ fn a_search_past_the_limit_is_promoted_to_the_compiled_model() {
 
 #[test]
 fn forcing_the_interpreter_stops_on_what_it_does_not_evaluate() {
-    let s = spec("Eventually");
-    // auto leaves the liveness property to the compiled model
-    let v = json(&cold("Eventually", &[]));
+    // a liveness property under SYMMETRY, which auto leaves to the compiled model
+    let s = "cli/tests/specs/tier0_liveness/SymLive.tla";
+    let out = tier0(&["check", s, "--cpu", "--no-cache", "--json"])
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
     assert_eq!(outcome(&v), "declined", "{v}");
     assert_eq!(v["result"], "ok", "{v}");
-    assert_eq!(counts(&v), (3, 3, 3));
+    assert_eq!(counts(&v), (3, 4, 3));
 
-    let out = tier0(&["check", &s, "--cpu-backend", "interp", "--json"])
+    let out = tier0(&["check", s, "--cpu-backend", "interp", "--json"])
         .output()
         .expect("run warpspec");
     let v = json(&out);
@@ -299,6 +315,46 @@ fn a_cfg_the_interpreter_does_not_model_is_unsupported_not_a_cfg_error() {
         let v = json(&out);
         assert_eq!(out.status.code(), Some(tlc), "{cfg} cold: {v}");
         assert_eq!(outcome(&v), "declined", "{cfg} cold: {v}");
+    }
+}
+
+/// A cfg replacing a standard operator that a library module's definition reads (`Nat`, which
+/// Bags' IsABag and SubBag read) is refused: TLC computes such operators in Java, past the
+/// replacement, where the interpreter may evaluate the definition. A cold check gives the
+/// compiled pipeline's answer, TLC's 3 distinct and 4 generated states (2026.12.07)
+#[test]
+fn a_replaced_standard_operator_a_library_module_reads_is_declined() {
+    let s = spec("StandardReplaceBags");
+    let out = tier0(&["check", &s, "--cpu-backend", "interp", "--json"])
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let msg = v["error"]["message"].as_str().expect("a message");
+    assert!(
+        msg.contains("the cfg replaces the standard operator Nat, which Bags!"),
+        "{msg}"
+    );
+    let v = json(&cold("StandardReplaceBags", &[]));
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(outcome(&v), "declined", "{v}");
+    assert_eq!(counts(&v), (3, 4, 3));
+}
+
+/// A cfg value scoped to a module, `X = [M] 5`, reaches M's X and every INSTANCE copy of it
+/// whatever the copy substitutes, as TLC gives it (2026.12.07: both cfgs pass, 2 distinct and
+/// 3 generated states, where each invariant fails on the other's values)
+#[test]
+fn a_module_scoped_cfg_value_reaches_every_copy_of_the_definition() {
+    let s = format!("{DIR}/Scoped/Scoped.tla");
+    for cfg in ["Scoped", "Unscoped"] {
+        let c = format!("{DIR}/Scoped/{cfg}.cfg");
+        let out = tier0(&["check", &s, &c, "--cpu-backend", "interp", "--json"])
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{cfg}: {v}");
+        assert_eq!(counts(&v), (2, 3, 2), "{cfg}");
     }
 }
 

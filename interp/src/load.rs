@@ -6,7 +6,9 @@
 //! [`Fault::Unsupported`] rather than guessed: a spec SANY rejects, a cfg it cannot read or
 //! that names what the spec does not define, a parameterized or unexpandable INSTANCE that is
 //! used, two definitions of one name that mean different things, scoped and point overrides,
-//! temporal PROPERTIES, and the operators TLC computes in Java
+//! and the operators TLC computes in Java. A PROPERTY's temporal conjuncts and the
+//! SPECIFICATION's fairness are kept as written for the liveness pass (`live.rs`), which
+//! refuses what it does not check as TLC does
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -24,7 +26,8 @@ use crate::compile::{Compiler, Globals};
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Env, lookup};
 use crate::ir::{Bi, Expr, OpDef, OpId, PathEl, Slot};
-use crate::value::{Budget, Interner, Items, Value};
+use crate::java::{EffectPolicy, Java, Reach};
+use crate::value::{Atom, Budget, Interner, Items, Value};
 
 /// Modules TLC builds in, whose operators are evaluated natively and never read from source
 const STANDARD: &[&str] = &[
@@ -66,7 +69,6 @@ const JAVA_DIFFERS: &[(&str, &str)] = &[
     ("Bitwise", "shiftR"),
     ("Bitwise", "Not"),
     ("SequencesExt", "LongestCommonPrefix"),
-    ("DyadicRationals", "Reduce"),
 ];
 
 /// A spec and its cfg, ready to check
@@ -94,7 +96,14 @@ pub struct Program {
     /// Each `[][A]_v` of a PROPERTY as `[A]_v`, which TLC checks on every step it generates,
     /// with the PROPERTY's name
     pub(crate) action_props: Vec<(String, Expr)>,
+    /// Each conjunct of a PROPERTY that only the liveness pass decides, in the cfg's order
+    pub(crate) temporal: Vec<TemporalPart>,
+    /// The SPECIFICATION's fairness conjuncts, which the liveness pass reads; none for INIT and
+    /// NEXT
+    pub(crate) fairness: Vec<Expr>,
     pub(crate) constraints: Vec<Expr>,
+    /// The CONSTRAINTs' conjuncts, in the order TLC asks them
+    pub(crate) conjuncts: Vec<crate::early::Conjunct>,
     pub(crate) action_constraints: Vec<Expr>,
     pub(crate) view: Option<Expr>,
     pub(crate) symmetry: Option<Expr>,
@@ -102,6 +111,15 @@ pub struct Program {
     pub(crate) assumes: Vec<(String, Expr)>,
     /// TLC's startup, the definitions it computes before the cfg's checks in its order
     pub(crate) startup: Startup,
+    /// Whether the check writes files and starts processes
+    pub(crate) effects: EffectPolicy,
+    /// The model values the cfg defines, which CBOR's decoder reads back
+    pub(crate) model_values: HashSet<String>,
+    /// How many strings and names were interned when the spec loaded, before evaluation
+    /// made any
+    pub(crate) interned_at_load: usize,
+    /// Whether a record TLC prints unnormalized may show another order than tier 0's
+    pub(crate) record_order: RecordOrder,
     pub(crate) check_deadlock: bool,
     /// The fixed fingerprint table the compiled checker would fill (`--slots`)
     pub(crate) slots: Option<SlotBound>,
@@ -266,6 +284,16 @@ fn spec_bind<'b>(up: SpecScope<'b>, bound: SpecBound<'b>) -> SpecScope<'b> {
     Some(Rc::new(SpecFrame { bound, up }))
 }
 
+/// A conjunct of a PROPERTY beyond `[]P`, `[][A]_v` and state predicates
+pub(crate) struct TemporalPart {
+    /// The PROPERTY's name, which a violation reports
+    pub(crate) property: String,
+    /// Whether it is the PROPERTY's whole formula, through definitions without parameters,
+    /// rather than one of the conjuncts a conjunction holds
+    pub(crate) whole: bool,
+    pub(crate) expr: Expr,
+}
+
 /// An INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT that TLC checks at startup as it
 /// reads the cfg (`SpecProcessor.processConfig`)
 pub(crate) struct ConstantCheck {
@@ -326,12 +354,14 @@ enum Part<'a> {
     Init(&'a str, &'a Ast),
     /// `[A]_v` of a `[][A]_v`, which TLC checks on every step it generates
     Action(&'a str, &'a Ast),
-    /// A temporal conjunct beyond these, which only a liveness check decides
-    Live,
+    /// A temporal conjunct beyond these, which only a liveness check decides, and whether it
+    /// is the PROPERTY's whole formula
+    Live(bool, &'a Ast),
     /// A conjunct under a quantifier, an operator's application, a LET or another form the
     /// split does not see through, which may hold a `[]P` TLC checks as an invariant even
-    /// with liveness skipped
-    Opaque,
+    /// with liveness skipped; with liveness on, the liveness pass reads it, and refuses a
+    /// `[]P`, `[][A]_v` or state predicate it finds inside, and whether it is the whole formula
+    Opaque(bool, &'a Ast),
 }
 
 /// TLC's default `-maxSetSize` limit (`TLCGlobals.setBound`) on constructed sets
@@ -357,6 +387,9 @@ pub struct Options {
     pub after_assigned: AfterAssigned,
     /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
     pub max_set_size: u64,
+    /// Whether the check writes files and starts processes as TLC does, or refuses the spec
+    /// at the first operator that would
+    pub effects: EffectPolicy,
 }
 
 impl Default for Options {
@@ -369,6 +402,7 @@ impl Default for Options {
             slots: None,
             after_assigned: AfterAssigned::default(),
             max_set_size: DEFAULT_MAX_SET_SIZE,
+            effects: EffectPolicy::default(),
         }
     }
 }
@@ -388,6 +422,9 @@ pub enum AfterAssigned {
 
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it
 type L<T> = Result<T, Stop>;
+
+/// A SPECIFICATION's initial predicates, next-state action and fairness conjuncts
+type SpecParts<'b> = (Vec<&'b Ast>, &'b Ast, Vec<&'b Ast>);
 
 fn unsupported(why: impl Into<String>) -> Stop {
     Stop::Unsupported(why.into())
@@ -536,7 +573,32 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
         )));
     }
     let fresh = unkept_modules(&sources);
-    let mut loader = Loader::new(&cfg, &out, skipped, &locals, hidden, interner)?;
+    let standard = StandardScope {
+        // the standard operators SANY has in scope in some loaded module, which TLC's cfg
+        // may replace and does not find otherwise
+        ops: checked
+            .spec()
+            .into_iter()
+            .flat_map(|s| s.modules().collect::<Vec<_>>())
+            .flat_map(|m| {
+                m.definitions()
+                    .map(|d| d.name().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|n| is_standard_op(n))
+            .collect(),
+        library: checked
+            .sources()
+            .iter()
+            .map(|f| f.name.to_string())
+            .filter(|n| {
+                !STANDARD.contains(&n.as_str())
+                    && !PROOF.contains(&n.as_str())
+                    && bundled::source(n).is_some()
+            })
+            .collect(),
+    };
+    let mut loader = Loader::new(&cfg, &out, skipped, &locals, hidden, standard, interner)?;
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.finish(&cfg, opts, &fresh)
 }
@@ -818,9 +880,10 @@ fn load_module(
     Ok(())
 }
 
-/// Whether instance `inst` of the modules `group` evaluates an ENABLED that TLC takes over
-/// the instantiated module's own variables, which a substitution making two of them one, or
-/// one an expression, primes apart (`specs/regress/EnabledLetScope.tla`); the interpreter
+/// Whether instance `inst` of the modules `group` evaluates an ENABLED, stated or implied by
+/// a `WF` or `SF`, that TLC takes over the instantiated module's own variables, which a
+/// substitution making two of them one, or one an expression, primes apart
+/// (`specs/regress/EnabledLetScope.tla`, `specs/regress/FairScope.tla`); the interpreter
 /// does not model that, so it refuses such an instance's uses
 fn primes_apart(inst: &lower::Instance, group: &[Module]) -> bool {
     let vars: HashSet<&String> = group.iter().flat_map(|g| &g.variables).collect();
@@ -846,7 +909,8 @@ fn primes_apart(inst: &lower::Instance, group: &[Module]) -> bool {
 }
 
 fn has_enabled(a: &Ast) -> bool {
-    matches!(a, Ast::Temporal("ENABLED", _)) || lower::children(a).into_iter().any(has_enabled)
+    matches!(a, Ast::Temporal("ENABLED" | "WF" | "SF", _))
+        || lower::children(a).into_iter().any(has_enabled)
 }
 
 /// The definition a cfg substitution (`C <- D`) makes for the declared constant `C`: a copy
@@ -889,7 +953,18 @@ struct Loader<'a> {
     /// Whether a standard module the interpreter skips is loaded, whose definitions a cfg
     /// name the spec does not define may be
     proof: bool,
+    standard: StandardScope,
     interner: Interner,
+}
+
+/// What a cfg replacement of a standard operator, `Seq <- LimitedSeq`, may reach
+struct StandardScope {
+    /// The standard operators some loaded module has in scope
+    ops: HashSet<String>,
+    /// The loaded library modules beyond the standard ones: TLC computes some of their
+    /// operators in Java, past a replacement of a standard operator their definitions read,
+    /// where the interpreter may evaluate the definition
+    library: HashSet<String>,
 }
 
 impl<'a> Loader<'a> {
@@ -899,6 +974,7 @@ impl<'a> Loader<'a> {
         skipped: HashSet<String>,
         locals: &HashSet<String>,
         hidden: HashSet<String>,
+        standard: StandardScope,
         interner: Interner,
     ) -> L<Self> {
         let mut l = Loader {
@@ -917,6 +993,7 @@ impl<'a> Loader<'a> {
             hidden,
             shared: HashMap::new(),
             proof: false,
+            standard,
             interner,
         };
         for (mi, m) in modules.iter().enumerate() {
@@ -1006,6 +1083,16 @@ impl<'a> Loader<'a> {
             .collect();
         for c in &cfg.constants {
             let n = c.name().name.as_str();
+            // a value scoped to a module reaches every copy, as `scoped_defs` finds them
+            if matches!(
+                c,
+                Constant::Value {
+                    module: Some(_),
+                    ..
+                }
+            ) {
+                continue;
+            }
             if let Some(why) = self.shared.get(n).filter(|_| !declared.contains(n)) {
                 return Err(unsupported(format!(
                     "the cfg's entry for {why}, which TLC gives to some of its declarations alone"
@@ -1021,6 +1108,35 @@ impl<'a> Loader<'a> {
                 } => {
                     let v = self.cfg_value(value)?;
                     self.consts.insert(name.name.clone(), v);
+                }
+                // TLC gives the value to module M's definition X, which every INSTANCE copy of
+                // it reads too, whatever the copy substitutes
+                Constant::Value {
+                    name,
+                    module: Some(m),
+                    value,
+                } if !declared.contains(name.name.as_str()) => {
+                    let targets = self.scoped_defs(&m.name, &name.name);
+                    // TLC still gives each definition reading X the level of X's own body, as
+                    // it does not for an unscoped value, which the interpreter tells apart
+                    // only for a body of constant level, where the two agree
+                    if targets.iter().any(|t| {
+                        let body = &self.defs[self.index[t] as usize].body;
+                        self.above_constant(body, &mut HashSet::new())
+                    }) {
+                        return Err(unsupported(format!(
+                            "the cfg entry for {name}, scoped to the module {m}, whose definition is above constant level, which TLC still checks it at"
+                        )));
+                    }
+                    if targets.is_empty() {
+                        return Err(unsupported(format!(
+                            "the cfg entry for {name}, scoped to the module {m}, which defines no {name} of no arguments that the interpreter loads alone"
+                        )));
+                    }
+                    let v = self.cfg_value(value)?;
+                    for t in targets {
+                        self.consts.insert(t, v.clone());
+                    }
                 }
                 Constant::Replace {
                     name,
@@ -1121,12 +1237,25 @@ impl<'a> Loader<'a> {
         // come as `v = v`), but not a replacement of one
         for n in self.replace.keys() {
             let declared = self.modules.iter().any(|m| m.constants.contains(n));
-            // TLC replaces a standard module's operator, `+` or `Len`, which the interpreter
-            // evaluates natively
+            // TLC points a standard operator, `Seq` or `Nat`, at the replacement everywhere
+            // the spec names it, as each use resolves through `replace` before the built-in
+            // one. An operator symbol may also be one the interpreter reads by its syntax,
+            // and one out of scope is TLC's own error, which tier 0 does not reproduce
             if !declared && !self.index.contains_key(n) && (is_symbol(n) || is_standard_op(n)) {
-                return Err(unsupported(format!(
-                    "the cfg replaces the standard operator {n}"
-                )));
+                if is_symbol(n) || !self.standard.ops.contains(n) {
+                    return Err(unsupported(format!(
+                        "the cfg replaces the standard operator {n}"
+                    )));
+                }
+                if let Some((m, d)) = self.defs.iter().zip(&self.origins).find_map(|(d, (m, _))| {
+                    (self.standard.library.contains(m) && mentions(&d.body, n)).then_some((m, d))
+                }) {
+                    return Err(unsupported(format!(
+                        "the cfg replaces the standard operator {n}, which {m}!{} reads, an operator TLC may compute in Java without the replacement",
+                        d.name
+                    )));
+                }
+                continue;
             }
             if !declared && !self.index.contains_key(n) {
                 return Err(config(format!(
@@ -1175,6 +1304,27 @@ impl<'a> Loader<'a> {
             return Some(m.constant_arity.get(n).copied().unwrap_or(0));
         }
         crate::compile::builtin(n).map(|(_, k)| k)
+    }
+
+    /// The names of module `m`'s definition `x` and of each INSTANCE copy of it, or none when
+    /// one of them takes arguments or shares its name with another definition
+    fn scoped_defs(&self, m: &str, x: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (n, &id) in &self.index {
+            let (om, on) = &self.origins[id as usize];
+            if om != m || on != x {
+                continue;
+            }
+            if !self.defs[id as usize].params.is_empty()
+                || self.hidden.contains(n)
+                || self.ambiguous.contains_key(n)
+            {
+                return Vec::new();
+            }
+            out.push(n.clone());
+        }
+        out.sort();
+        out
     }
 
     /// The definition the cfg names `n`, which is never another module's LOCAL one
@@ -1428,6 +1578,24 @@ impl<'a> Loader<'a> {
             .iter()
             .map(|d| d.op_arity.iter().map(|&a| a as u32).collect())
             .collect();
+        // TLC binds a Java override by the module and name of the definition, wherever the
+        // module's source comes from, and a cfg replacement `Op <- R` calls R, as TLC does.
+        // Each is inlined where applied, as TLC calls the method there rather than keep a
+        // value at startup, and a copy the cfg substitutes for a constant is not one
+        let natives: HashMap<String, (Bi, Vec<u32>)> = self
+            .index
+            .iter()
+            .filter(|(name, _)| !self.replace.contains_key(*name))
+            .filter_map(|(name, &id)| {
+                let (om, on) = &self.origins[id as usize];
+                if crate::compile::unqualified(name) != on.as_str() {
+                    return None;
+                }
+                let (op, n) = Java::of(om, on)?;
+                (n == op_params[id as usize].len())
+                    .then(|| (name.clone(), (Bi::Java(op), vec![0; n])))
+            })
+            .collect();
         let g = Globals {
             vars: &self.vars,
             consts: &self.consts,
@@ -1435,6 +1603,7 @@ impl<'a> Loader<'a> {
             ops: &self.index,
             op_params: &op_params,
             ambiguous: &self.ambiguous,
+            natives: &natives,
             skipped: &self.skipped,
             interner: &self.interner,
         };
@@ -1447,6 +1616,11 @@ impl<'a> Loader<'a> {
                 let java = bundled::refused(om, on)
                     || JAVA_DIFFERS.iter().any(|(m, o)| m == om && o == on);
                 let body = match crate::compile::java_override(om, on) {
+                    // an operator computed natively runs where it is applied; its definition,
+                    // which says something else, is never evaluated, even passed as an argument
+                    _ if Java::of(om, on).is_some() => Expr::Unsupported(Rc::from(format!(
+                        "{om}!{on} passed as an operator, which tier 0 computes only where it is applied"
+                    ))),
                     _ if java => Expr::Unsupported(Rc::from(format!(
                         "{om}!{on}, which TLC computes in Java"
                     ))),
@@ -1508,6 +1682,7 @@ impl<'a> Loader<'a> {
             }
         };
         let mut spec_checks = Vec::new();
+        let mut fairness = Vec::new();
         let (init, next) = match (&cfg.specification, &cfg.init, &cfg.next) {
             (Some(s), _, _) => {
                 let (_, d) = self
@@ -1521,7 +1696,8 @@ impl<'a> Loader<'a> {
                             "the SPECIFICATION {s} named in the cfg, which the spec does not define"
                         ))
                     })?;
-                let (conjuncts, next) = self.spec_parts(&d.body)?;
+                let (conjuncts, next, fair) = self.spec_parts(&d.body)?;
+                fairness = fair.into_iter().map(top).collect();
                 let mut inits = Vec::new();
                 for a in conjuncts {
                     let c = self.spec_conjunct(a, &ops)?;
@@ -1686,6 +1862,7 @@ impl<'a> Loader<'a> {
         let mut notes = Vec::new();
         let mut unchecked = Vec::new();
         let (mut init_props, mut action_props) = (Vec::new(), Vec::new());
+        let mut temporal = Vec::new();
         for n in &cfg.properties {
             if let Some(check) = valued_check(CheckKind::Property, n) {
                 constant_checks.extend(check);
@@ -1715,8 +1892,8 @@ impl<'a> Loader<'a> {
                 ))
             };
             let mut parts = Vec::new();
-            self.safety_parts(n.as_str(), &d.body, &mut parts, 0)?;
-            if parts.iter().any(|p| matches!(p, Part::Opaque)) {
+            self.safety_parts(n.as_str(), &d.body, true, &mut parts, 0)?;
+            if opts.skip_liveness && parts.iter().any(|p| matches!(p, Part::Opaque(..))) {
                 return Err(unsupported(format!(
                     "the PROPERTY {n}, which conjoins a temporal formula under a quantifier, \
                      an operator's arguments or a LET, whose invariants TLC checks scoped as \
@@ -1745,16 +1922,23 @@ impl<'a> Loader<'a> {
                 if parts.is_empty() {
                     continue;
                 }
-            } else if parts.iter().any(|p| matches!(p, Part::Live)) {
-                return Err(liveness());
             }
             let (mut always, mut inits, mut actions) = (Vec::new(), Vec::new(), Vec::new());
+            let mut temporal_here = 0;
             for part in parts {
                 let (name, e, most, out) = match part {
                     Part::Always(name, p) => (name, top(p), 1, &mut always),
                     Part::Init(name, p) => (name, top(p), 1, &mut inits),
                     Part::Action(name, a) => (name, top(a), 2, &mut actions),
-                    Part::Live | Part::Opaque => return Err(liveness()),
+                    Part::Live(whole, a) | Part::Opaque(whole, a) => {
+                        temporal.push(TemporalPart {
+                            property: n.name.clone(),
+                            whole,
+                            expr: top(a),
+                        });
+                        temporal_here += 1;
+                        continue;
+                    }
                 };
                 if level(&e) > most {
                     return Err(liveness());
@@ -1770,6 +1954,9 @@ impl<'a> Loader<'a> {
             }
             if !actions.is_empty() {
                 how.push("[][A]_v checked on every step");
+            }
+            if temporal_here > 0 {
+                how.push("temporal formula checked over the state graph");
             }
             notes.push(format!("PROPERTY {n}: {}", how.join(", ")));
             invariants.extend(always);
@@ -1871,6 +2058,72 @@ impl<'a> Loader<'a> {
             }
         }
         let startup = self.startup(&ops, &copies, &overrides)?;
+        // TLC computes a cfg substitution's definition once for it, then each definition
+        // of each module in its own order, so a write happens once more, or in another
+        // order, than the root module's order tier 0 follows
+        let writes = ops_reaching(
+            &ops,
+            |bi| matches!(bi, Bi::Java(j) if j.reach() == Reach::Writes),
+        );
+        if let Some(root) = self.modules.last() {
+            for step in &startup.steps {
+                let id = match &step.kind {
+                    StartupKind::Define(id) | StartupKind::Substitute { op: id, .. } => *id,
+                };
+                let (om, on) = &self.origins[id as usize];
+                if writes[id as usize] && *om != root.name {
+                    return Err(unsupported(format!(
+                        "{om}!{on}, a definition of another module than the root that writes a file at startup, which TLC computes in an order tier 0 does not reproduce"
+                    )));
+                }
+            }
+        }
+        for (name, by) in &self.replace {
+            if self.index.get(by).is_some_and(|&id| writes[id as usize]) {
+                return Err(unsupported(format!(
+                    "the cfg's {name} <- {by}, where {by} writes a file, which TLC does once for the substitution and again for the definition"
+                )));
+            }
+        }
+        if let Some(n) = &cfg.symmetry
+            && self
+                .index
+                .get(&n.name)
+                .is_some_and(|&id| writes[id as usize])
+        {
+            return Err(unsupported(format!(
+                "the SYMMETRY {}, which writes a file, and which TLC computes again for the symmetry after startup",
+                n.name
+            )));
+        }
+        let mut model_values = HashSet::new();
+        for c in &cfg.constants {
+            match c {
+                Constant::Value { value, .. } => model_names(value, &mut model_values),
+                Constant::Point { args, value, .. } => {
+                    args.iter().for_each(|a| model_names(a, &mut model_values));
+                    model_names(value, &mut model_values);
+                }
+                Constant::Replace { .. } => {}
+            }
+        }
+
+        let record_order = {
+            let mut all: Vec<&Expr> = ops
+                .iter()
+                .zip(&self.origins)
+                .filter(|(_, (om, on))| !MERGED_LITERALS.contains(&(om.as_str(), on.as_str())))
+                .map(|(op, _)| &op.body)
+                .collect();
+            all.extend(init.iter().chain([&next]));
+            for list in [&invariants, &init_props, &action_props, &assumes] {
+                all.extend(list.iter().map(|(_, e)| e));
+            }
+            all.extend(constraints.iter().chain(&action_constraints));
+            all.extend(view.iter().chain(&symmetry));
+            record_order(&all, &self.interner)
+        };
+        let conjuncts = crate::early::conjuncts(&ops, &constraints);
 
         let Loader {
             interner,
@@ -1894,7 +2147,12 @@ impl<'a> Loader<'a> {
             .then_some(opts.slots)
             .flatten()
             .map(|max| SlotBound { max, on_full });
+        let interned_at_load = interner.ranked();
         Ok(Program {
+            record_order,
+            effects: opts.effects,
+            model_values,
+            interned_at_load,
             interner,
             vars: var_names,
             ops,
@@ -1905,7 +2163,10 @@ impl<'a> Loader<'a> {
             constant_checks,
             init_props,
             action_props,
+            temporal,
+            fairness,
             constraints,
+            conjuncts,
             action_constraints,
             view,
             symmetry,
@@ -1919,34 +2180,34 @@ impl<'a> Loader<'a> {
         })
     }
 
-    /// The initial predicates and the next-state action of a SPECIFICATION
-    /// `Init /\ [][Next]_v /\ fairness`, through definitions without parameters; fairness is
-    /// left out, as only liveness reads it
-    fn spec_parts<'b>(&'b self, body: &'b Ast) -> L<(Vec<&'b Ast>, &'b Ast)> {
-        let mut inits = Vec::new();
-        let mut next = None;
-        self.walk_spec(body, &mut inits, &mut next, 0)?;
+    /// The initial predicates, the next-state action and the fairness conjuncts of a
+    /// SPECIFICATION `Init /\ [][Next]_v /\ fairness`, through definitions without parameters
+    fn spec_parts<'b>(&'b self, body: &'b Ast) -> L<SpecParts<'b>> {
+        let mut parts = (Vec::new(), None, Vec::new());
+        self.walk_spec(body, &mut parts, 0)?;
+        let (inits, next, fair) = parts;
         let next = next.ok_or_else(|| unsupported("a SPECIFICATION with no [][Next]_vars"))?;
-        Ok((inits, next))
+        Ok((inits, next, fair))
     }
 
     fn walk_spec<'b>(
         &'b self,
         a: &'b Ast,
-        inits: &mut Vec<&'b Ast>,
-        next: &mut Option<&'b Ast>,
+        parts: &mut (Vec<&'b Ast>, Option<&'b Ast>, Vec<&'b Ast>),
         depth: u32,
     ) -> L<()> {
         if depth > UNFOLD_DEPTH {
             return Err(cyclic("SPECIFICATION"));
         }
         if self.fairness(a, 0) {
+            parts.2.push(a);
             return Ok(());
         }
+        let (inits, next, _) = parts;
         match a {
             Ast::And(xs) => xs
                 .iter()
-                .try_for_each(|x| self.walk_spec(x, inits, next, depth + 1)),
+                .try_for_each(|x| self.walk_spec(x, parts, depth + 1)),
             Ast::Temporal("[]", xs) => match xs.as_slice() {
                 [Ast::BoxAction(n, _)] => {
                     if next.is_some() {
@@ -1968,7 +2229,7 @@ impl<'a> Loader<'a> {
                     .is_some_and(|d| self.has_temporal(&d.body, 0)) =>
             {
                 let d = self.spec_def(n).expect("checked just above");
-                self.walk_spec(&d.body, inits, next, depth + 1)
+                self.walk_spec(&d.body, parts, depth + 1)
             }
             _ => {
                 inits.push(a);
@@ -2258,11 +2519,13 @@ impl<'a> Loader<'a> {
     /// The conjuncts of `a`, through definitions without parameters, as TLC checks them: `[]P`
     /// and state predicates P, free of temporal operators and primes, `[][A]_v`, [`Part::Live`]
     /// for each other temporal conjunct, which only a liveness check decides, and
-    /// [`Part::Opaque`] for a form the split does not see through
+    /// [`Part::Opaque`] for a form the split does not see through; `whole` when no conjunction
+    /// holds `a`
     fn safety_parts<'b>(
         &'b self,
         name: &'b str,
         a: &'b Ast,
+        whole: bool,
         out: &mut Vec<Part<'b>>,
         depth: u32,
     ) -> L<()> {
@@ -2272,16 +2535,18 @@ impl<'a> Loader<'a> {
         match a {
             Ast::And(xs) => xs
                 .iter()
-                .try_for_each(|x| self.safety_parts(name, x, out, depth + 1))?,
+                .try_for_each(|x| self.safety_parts(name, x, false, out, depth + 1))?,
             Ast::Temporal("[]", xs) if xs.len() == 1 => {
                 // the name of the definition `[]` is applied to, through any others
                 let (inner, x) = self.unfold_named(name, &xs[0]);
                 match x {
                     // TLC checks `[][]P` through its tableau as it expands each state, so a
                     // deadlock or an error there comes first; it is not the invariant `[]P`
-                    Ast::Temporal("[]", _) => out.push(Part::Live),
+                    Ast::Temporal("[]", _) => out.push(Part::Live(whole, a)),
                     Ast::BoxAction(..) => out.push(Part::Action(inner, x)),
-                    _ if self.primeless(&xs[0]) => {
+                    // TLC checks `[]P` as an invariant wherever P is of state level, an
+                    // ENABLED in it too (`Spec.getLevel` below 2)
+                    _ if self.state_level(&xs[0]) => {
                         // TLC names a violated []P by P when P is a bare name, one step only,
                         // be it a definition, variable, constant or TRUE and FALSE, and
                         // otherwise by the definition holding the `[]`
@@ -2293,20 +2558,55 @@ impl<'a> Loader<'a> {
                         };
                         out.push(Part::Always(by, &xs[0]));
                     }
-                    _ => out.push(Part::Live),
+                    _ => out.push(Part::Live(whole, a)),
                 }
             }
             Ast::Ident(_) if !std::ptr::eq(self.unfold(a), a) => {
                 let (inner, x) = self.unfold_named(name, a);
-                self.safety_parts(inner, x, out, depth + 1)?
+                self.safety_parts(inner, x, whole, out, depth + 1)?
             }
-            Ast::Temporal(..) | Ast::BoxAction(..) => out.push(Part::Live),
+            Ast::Temporal(..) | Ast::BoxAction(..) => out.push(Part::Live(whole, a)),
+            // TLC splits a conjunction an applied operator holds into conjuncts, through its
+            // arguments, and stops on one it holds as FALSE ("The spec is trivially false"),
+            // which checking the application as one predicate would not
+            Ast::Apply(..) if self.applies_a_conjunction(a, 0) => out.push(Part::Opaque(whole, a)),
             _ if self.primeless(a) => out.push(Part::Init(name, a)),
             // TLC expands `\A k \in S: [](x # k)`, `Check(0)` and `LET P == .. IN []P`
             // into the invariants they hold, scoped as written, which the split does not
-            _ => out.push(Part::Opaque),
+            _ => out.push(Part::Opaque(whole, a)),
         }
         Ok(())
+    }
+
+    /// Whether the application `a` stands for a conjunction or a LET TLC may split: its
+    /// operator's body is one, or is a parameter whose argument is one, through the
+    /// definitions and applications it names
+    fn applies_a_conjunction(&self, a: &Ast, depth: u32) -> bool {
+        if depth > UNFOLD_DEPTH {
+            return true;
+        }
+        match a {
+            Ast::And(_) | Ast::Let(..) => true,
+            Ast::Ident(n) if !self.vars.contains_key(n) => match self.def_named(n) {
+                Some((_, d)) if d.params.is_empty() => {
+                    self.applies_a_conjunction(&d.body, depth + 1)
+                }
+                _ => false,
+            },
+            Ast::Apply(n, args) => match self.def_named(n) {
+                Some((_, d)) => match &d.body {
+                    Ast::Ident(p) => match d.params.iter().position(|q| q == p) {
+                        Some(i) => args
+                            .get(i)
+                            .is_some_and(|x| self.applies_a_conjunction(x, depth + 1)),
+                        None => self.applies_a_conjunction(&d.body, depth + 1),
+                    },
+                    body => self.applies_a_conjunction(body, depth + 1),
+                },
+                None => false,
+            },
+            _ => false,
+        }
     }
 
     /// [`Self::unfold`], with the name of the last definition it unfolded, else `name`
@@ -2327,28 +2627,45 @@ impl<'a> Loader<'a> {
     /// Whether `a` holds no prime, action or temporal operator, through the definitions it
     /// names or applies; the compiled predicate's level is checked again after
     fn primeless(&self, a: &Ast) -> bool {
-        self.primeless_in(a, &mut HashSet::new(), 0)
+        self.primeless_in(a, false, &mut HashSet::new(), 0)
     }
 
-    /// [`Self::primeless`], where a definition in `seen` was or is being checked already
-    fn primeless_in<'b>(&'b self, a: &'b Ast, seen: &mut HashSet<&'b str>, depth: u32) -> bool {
+    /// Whether `a` is of state level at most: [`Self::primeless`], save that an ENABLED,
+    /// whose action it closes over the next state, is of state level as SANY gives it
+    fn state_level(&self, a: &Ast) -> bool {
+        self.primeless_in(a, true, &mut HashSet::new(), 0)
+    }
+
+    /// [`Self::primeless`], or [`Self::state_level`] where `enabled`, where a definition in
+    /// `seen` was or is being checked already
+    fn primeless_in<'b>(
+        &'b self,
+        a: &'b Ast,
+        enabled: bool,
+        seen: &mut HashSet<&'b str>,
+        depth: u32,
+    ) -> bool {
         if depth > 256 {
             return false;
         }
         let def = |n: &'b str, seen: &mut HashSet<&'b str>| match self.def_named(n) {
-            Some((_, d)) if seen.insert(n) => self.primeless_in(&d.body, seen, depth + 1),
+            Some((_, d)) if seen.insert(n) => self.primeless_in(&d.body, enabled, seen, depth + 1),
             _ => true,
         };
         match a {
+            Ast::Temporal("ENABLED", _) if enabled => true,
             Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal(..) => false,
             Ast::Ident(n) if !self.vars.contains_key(n) => def(n, seen),
             // `Check(0)` with `Check(k) == [](x # k)` is as temporal as its body
             Ast::Apply(n, args) => {
-                def(n, seen) && args.iter().all(|c| self.primeless_in(c, seen, depth + 1))
+                def(n, seen)
+                    && args
+                        .iter()
+                        .all(|c| self.primeless_in(c, enabled, seen, depth + 1))
             }
             _ => lower::children(a)
                 .into_iter()
-                .all(|c| self.primeless_in(c, seen, depth + 1)),
+                .all(|c| self.primeless_in(c, enabled, seen, depth + 1)),
         }
     }
 }
@@ -2366,6 +2683,14 @@ fn literal(n: &str) -> Option<R<Value>> {
     }
 }
 
+/// Whether `a` names `n` anywhere, applied or not
+fn mentions(a: &Ast, n: &str) -> bool {
+    match a {
+        Ast::Ident(x) | Ast::Apply(x, _) if x == n => true,
+        _ => lower::children(a).into_iter().any(|c| mentions(c, n)),
+    }
+}
+
 /// Whether `n` is an operator symbol, such as `+` or `\ominus`, rather than an identifier
 fn is_symbol(n: &str) -> bool {
     n.starts_with('\\') || !n.chars().all(|c| c.is_alphanumeric() || c == '_')
@@ -2376,10 +2701,11 @@ fn is_standard_op(n: &str) -> bool {
     crate::compile::builtin(n).is_some()
 }
 
-/// Whether evaluating `e` itself may print or set TLC's registers, not counting what the
-/// operators it calls do ([`op_effects`])
+/// Whether `e` itself, apart from the operators it calls, may print, set TLC's registers,
+/// read or write a file, start a process or make a model value, not counting
+/// what the operators it calls do ([`op_effects`])
 fn has_effects(e: &Expr) -> bool {
-    if matches!(e, Expr::Builtin(Bi::Print | Bi::PrintT | Bi::TlcSet, _)) {
+    if is_effect(e) {
         return true;
     }
     let mut any = false;
@@ -2387,11 +2713,155 @@ fn has_effects(e: &Expr) -> bool {
     any
 }
 
-/// Which operators may print or set TLC's registers when evaluated, directly or through an
-/// operator they call or pass on, so a constant definition that prints through a helper is
-/// evaluated at startup as one that prints directly
+/// Which operators may print, set TLC's registers, read or write a file, start a process or
+/// make a model value when evaluated, directly or through an operator they call or pass on,
+/// so a constant definition that prints through a helper is evaluated at startup as one that
+/// prints directly
 fn op_effects(ops: &[OpDef]) -> Vec<bool> {
-    ops_reaching(ops, |bi| matches!(bi, Bi::Print | Bi::PrintT | Bi::TlcSet))
+    ops_reaching(ops, |bi| match bi {
+        Bi::Print | Bi::PrintT | Bi::TlcSet => true,
+        Bi::Java(j) => j.reach() != Reach::Pure,
+        _ => false,
+    })
+}
+
+/// Whether `e` is an operator with an effect [`has_effects`] looks for
+fn is_effect(e: &Expr) -> bool {
+    match e {
+        Expr::Builtin(Bi::Print | Bi::PrintT | Bi::TlcSet, _) => true,
+        Expr::Builtin(Bi::Java(op), _) => op.reach() != Reach::Pure,
+        _ => false,
+    }
+}
+
+/// The model values a cfg value names
+fn model_names(v: &cfg::Value, out: &mut HashSet<String>) {
+    match v {
+        cfg::Value::Model(m) => {
+            out.insert(m.clone());
+        }
+        cfg::Value::Set(xs) | cfg::Value::Tuple(xs) => xs.iter().for_each(|x| model_names(x, out)),
+        cfg::Value::Int(_) | cfg::Value::Bool(_) | cfg::Value::Str(_) => {}
+    }
+}
+
+/// Whether TLC holds every record of a spec with its fields in its order of their names,
+/// the only order tier 0 holds. TLC keeps a record as it was built until something
+/// normalizes it (Print, equality, a set of records, a state), and ToString, the JSON
+/// writers, CSVWrite and SVGElemToString print it as it is
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RecordOrder {
+    Interned,
+    /// A record literal or a Java operator may build one in another order, as named
+    MayDiffer(String),
+}
+
+/// Bundled definitions whose records reach no caller as they were built: SVG's shapes pass
+/// their literals and `@@` chains to its Merge, which builds a function TLC holds normalized
+const MERGED_LITERALS: &[(&str, &str)] = &[
+    ("SVG", "Line"),
+    ("SVG", "Circle"),
+    ("SVG", "Rect"),
+    ("SVG", "Text"),
+    ("SVG", "Image"),
+    ("SVG", "SVGDoc"),
+];
+
+/// The [`RecordOrder`] of a spec whose expressions are `all`
+fn record_order(all: &[&Expr], interner: &Interner) -> RecordOrder {
+    // `seen_whole` is false for a record literal its parent only compares, reads a field
+    // of, or gives a Java operator that normalizes it first, so its order never shows
+    fn find(
+        e: &Expr,
+        seen_whole: bool,
+        xy_reversed: bool,
+        den_num_reversed: bool,
+    ) -> Option<String> {
+        let ascending = |xs: &[Expr]| {
+            let atoms: Option<Vec<&Atom>> = xs
+                .iter()
+                .map(|x| match x {
+                    Expr::Lit(Value::Str(a)) => Some(a),
+                    _ => None,
+                })
+                .collect();
+            atoms.is_some_and(|a| a.windows(2).all(|w| w[0] < w[1]))
+        };
+        match e {
+            Expr::Record(fs) if seen_whole && fs.windows(2).any(|w| w[0].0 >= w[1].0) => {
+                let names: Vec<&str> = fs.iter().map(|(a, _)| a.as_str()).collect();
+                return Some(format!(
+                    "the record [{} |-> ...] written out of that order",
+                    names.join(" |-> ..., ")
+                ));
+            }
+            // TLC's f @@ g lists f's fields, then g's others
+            Expr::Builtin(Bi::AtAt, _) if seen_whole => {
+                return Some("@@, whose record TLC lists with the left side's fields first".into());
+            }
+            // the Java builds these records in its own order of their fields: CSVRead's
+            // in the order of the columns it is given
+            Expr::Builtin(Bi::Java(Java::CsvRead), args) if matches!(args.first(), Some(Expr::Tuple(cols)) if ascending(cols)) =>
+                {}
+            Expr::Builtin(
+                Bi::Java(j @ (Java::CsvRead | Java::JsonDeserialize | Java::NdJsonDeserialize)),
+                _,
+            ) => {
+                return Some(format!(
+                    "{}, whose records keep the order the Java reads",
+                    j.name()
+                ));
+            }
+            Expr::Builtin(Bi::Java(Java::DyadicReduce), _) if den_num_reversed => {
+                return Some(
+                    "DyadicRationals!Reduce, whose records the Java builds as [den, num]".into(),
+                );
+            }
+            Expr::Builtin(Bi::Java(j @ (Java::PointOnLine | Java::NodeOfRingNetwork)), _)
+                if xy_reversed =>
+            {
+                return Some(format!(
+                    "{}, whose records the Java builds as [x, y]",
+                    j.name()
+                ));
+            }
+            _ => {}
+        }
+        let consumes = matches!(
+            e,
+            Expr::Eq(..)
+                | Expr::Neq(..)
+                | Expr::In(..)
+                | Expr::NotIn(..)
+                | Expr::Field(..)
+                // TLC reads the domains of these normalized
+                | Expr::Builtin(Bi::AtAt | Bi::Domain, _)
+                | Expr::Builtin(
+                    Bi::Java(
+                        Java::ChiSquare | Java::CsvWriteRecord | Java::ToCbor | Java::CborSerialize
+                    ),
+                    _
+                )
+        );
+        let mut found = None;
+        e.each_child(&mut |c| {
+            if found.is_none() {
+                found = find(c, !consumes, xy_reversed, den_num_reversed);
+            }
+        });
+        found
+    }
+    let xy_reversed = matches!(
+        (interner.get("x"), interner.get("y")),
+        (Some(x), Some(y)) if x > y
+    );
+    let den_num_reversed = matches!(
+        (interner.get("den"), interner.get("num")),
+        (Some(d), Some(n)) if d > n
+    );
+    all.iter()
+        .find_map(|e| find(e, true, xy_reversed, den_num_reversed))
+        .map_or(RecordOrder::Interned, RecordOrder::MayDiffer)
 }
 
 /// Why each operator reaches a part the interpreter does not evaluate (`Expr::Unsupported`),
@@ -2430,7 +2900,8 @@ fn op_unevaluated(ops: &[OpDef]) -> Vec<Option<Rc<str>>> {
 }
 
 /// Which operators reach `TLCGet` or `TLCSet`, whose value TLC computes at each use even at
-/// constant level, as it does not keep it at startup
+/// constant level, as it does not keep it at startup. `TLCGetOrDefault` is not one: TLC
+/// computes it at startup, where it gives the default, and keeps that
 fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
     ops_reaching(ops, |bi| matches!(bi, Bi::TlcGet | Bi::TlcSet))
 }
@@ -2440,8 +2911,12 @@ fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
 /// definition as it computes every one at startup, in their order, so a definition that
 /// makes one is evaluated at startup too
 fn op_makes_strings(ops: &[OpDef]) -> Vec<bool> {
+    // a Java operator may build a string or a model value from what it reads or computes
     ops_reaching(ops, |bi| {
-        matches!(bi, Bi::Concat | Bi::Tail | Bi::SubSeq | Bi::ToString)
+        matches!(
+            bi,
+            Bi::Concat | Bi::Tail | Bi::SubSeq | Bi::ToString | Bi::Java(_)
+        )
     })
 }
 
@@ -2474,9 +2949,9 @@ fn ops_reaching(ops: &[OpDef], leaf: impl Fn(&Bi) -> bool + Copy) -> Vec<bool> {
     }
 }
 
-/// Each operator's level, as SANY computes it with its parameters taken as constants: 0 for
-/// a constant, 1 for a state function, 2 for an action, 3 for a temporal formula
-fn op_levels(ops: &[OpDef]) -> Vec<u8> {
+/// Each operator's level, as TLC bounds it with its parameters taken as constants: 0 for a
+/// constant, 1 for a state function, 2 for an action, 3 for a temporal formula
+pub(crate) fn op_levels(ops: &[OpDef]) -> Vec<u8> {
     let mut levels = vec![0u8; ops.len()];
     // levels only rise, and at most three times per operator
     loop {
@@ -2498,6 +2973,9 @@ fn op_levels(ops: &[OpDef]) -> Vec<u8> {
 pub(crate) fn level_of(e: &Expr, levels: &[u8]) -> u8 {
     let own = match e {
         Expr::Var(_) | Expr::Enabled(_) => 1,
+        // TLC's Java for these declares a least level of 1, so a definition reaching one is
+        // not computed at startup or kept, but run at each use
+        Expr::Builtin(Bi::Java(j), _) if j.reach() == Reach::Runs => 1,
         Expr::Primed(_) | Expr::Prime(_) | Expr::Unchanged(_) => 2,
         Expr::SquareAct(..) | Expr::AngleAct(..) => 2,
         Expr::Temporal(..) => 3,

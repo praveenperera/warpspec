@@ -27,6 +27,7 @@ use std::time::Instant;
 use serde_json::{Value as Json, json};
 
 use crate::error::{Fault, R};
+use crate::list::{List, Part, mix};
 use crate::memory::{ADMIT_FROM, Gate};
 
 /// The most members a lazy set may list
@@ -154,14 +155,14 @@ impl<'a> Budget<'a> {
     /// [`Budget::push`] admits a growth
     pub fn items<T>(&self, xs: Vec<T>) -> R<Items<T>> {
         self.admit_items::<T>(xs.len())?;
-        Ok(Items(Rc::from(xs)))
+        Ok(Items(List::from(xs)))
     }
 
     /// A copy of `xs` as the entries a value holds, admitted as [`Budget::items`] admits one,
     /// with no vector between
     pub fn items_of<T: Clone>(&self, xs: &[T]) -> R<Items<T>> {
         self.admit_items::<T>(xs.len())?;
-        Ok(Items(Rc::from(xs)))
+        Ok(Items(List::from(xs)))
     }
 
     /// The `n` entries `xs` yields as the entries a value holds, admitted before any is
@@ -258,6 +259,11 @@ struct AtomData {
 }
 
 impl Atom {
+    /// How many strings were interned before it
+    pub(crate) fn rank(&self) -> usize {
+        self.0.rank as usize
+    }
+
     /// The text
     pub fn as_str(&self) -> &str {
         &self.0.text
@@ -317,6 +323,11 @@ impl Interner {
         self.map.borrow().len()
     }
 
+    /// The atom of `s` when it is interned already, without interning it
+    pub fn get(&self, s: &str) -> Option<Atom> {
+        self.map.borrow().get(s).cloned()
+    }
+
     /// The atom of `s`, ranked after every atom before it when new
     pub fn atom(&self, s: &str) -> Atom {
         let mut map = self.map.borrow_mut();
@@ -333,25 +344,26 @@ impl Interner {
 }
 
 /// The entries of a listed set, a sequence, a record or a function, shared by the values that
-/// hold them. Made only empty or by a [`Budget`] (`items`, `items_of`, `items_from`), which
-/// admits them against the memory the check may hold, so no value's entries are allocated
-/// past the memory gate
-pub struct Items<T>(Rc<[T]>);
+/// hold them, with their structural hash and model flag kept once computed (see
+/// [`crate::list`]). Made only empty or by a [`Budget`] (`items`, `items_of`, `items_from`),
+/// which admits them against the memory the check may hold, so no value's entries are
+/// allocated past the memory gate
+pub struct Items<T>(List<T>);
 
 impl<T> Items<T> {
     /// No entries
     pub fn empty() -> Self {
-        Items(Rc::from(Vec::new()))
+        Items(List::from(Vec::new()))
     }
 
     /// A few entries, which a fixed bound or the spec's text caps far below what the memory
     /// gate admits, such as the members of `BOOLEAN` or a state's variables
     pub(crate) fn small(xs: Vec<T>) -> Self {
-        Self::small_shared(Rc::from(xs))
+        Self::small_shared(List::from(xs))
     }
 
     /// [`Items::small`] of entries already shared, such as a state's variables
-    pub(crate) fn small_shared(xs: Rc<[T]>) -> Self {
+    pub(crate) fn small_shared(xs: List<T>) -> Self {
         assert!(
             (xs.len() as u64).saturating_mul(size_of::<T>() as u64) < ADMIT_FROM,
             "{} entries are too many to skip the memory gate",
@@ -362,7 +374,24 @@ impl<T> Items<T> {
 
     /// Whether `a` and `b` share their entries
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
-        Rc::ptr_eq(&a.0, &b.0)
+        List::ptr_eq(&a.0, &b.0)
+    }
+
+    /// Whether `a` and `b` may hold equal entries: false only when both kept hashes differ
+    pub fn may_equal(&self, other: &Self) -> bool {
+        self.0.may_equal(&other.0)
+    }
+}
+
+impl<T: Part> Items<T> {
+    /// The entries' structural hash, kept once computed
+    pub fn content_hash(&self) -> u64 {
+        self.0.content_hash()
+    }
+
+    /// Whether a model value is among the entries, at any depth, kept once computed
+    pub fn has_model(&self) -> bool {
+        self.0.has_model()
     }
 }
 
@@ -374,7 +403,7 @@ impl<T> Clone for Items<T> {
 
 impl<T: PartialEq> PartialEq for Items<T> {
     fn eq(&self, other: &Self) -> bool {
-        Items::ptr_eq(self, other) || self[..] == other[..]
+        Items::ptr_eq(self, other) || (self.may_equal(other) && self[..] == other[..])
     }
 }
 
@@ -392,6 +421,16 @@ impl<T> std::ops::Deref for Items<T> {
     fn deref(&self) -> &[T] {
         &self.0
     }
+}
+
+thread_local! {
+    /// The empty entries, which every empty set and sequence shares
+    static NO_VALUES: Items<Value> = Items::empty();
+}
+
+/// The empty entries of a value, shared
+fn no_values() -> Items<Value> {
+    NO_VALUES.with(Items::clone)
 }
 
 /// A TLA+ value
@@ -559,12 +598,12 @@ impl Value {
 
     /// The empty set
     pub fn empty_set() -> Value {
-        Value::Set(Items::empty())
+        Value::Set(no_values())
     }
 
     /// The empty sequence
     pub fn empty_seq() -> Value {
-        Value::Seq(Items::empty(), Dom::Interval)
+        Value::Seq(no_values(), Dom::Interval)
     }
 
     /// A tuple, whose domain is the interval `1..n`
@@ -800,6 +839,11 @@ impl Value {
     /// The domain of a function, in the form it was built in
     pub(crate) fn domain(&self, budget: Budget<'_>) -> R<Value> {
         match self {
+            // TLC's domain is the set the function was built on, which may raise an error
+            // testing a member where its listing, empty, does not
+            Value::Seq(xs, Dom::Unbuilt) if xs.is_empty() => Err(Fault::unsupported(
+                "DOMAIN of an empty function built on a set TLC holds unbuilt, which it tests members against",
+            )),
             Value::Seq(xs, Dom::Interval) => {
                 Ok(Value::Lazy(Rc::new(Lazy::Interval(1, xs.len() as i64))))
             }
@@ -1099,7 +1143,7 @@ impl PartialEq for Value {
                 (None, None) => {}
             }
             if let (Some(a), Some(b)) = (self.listed(), other.listed()) {
-                return Items::ptr_eq(a, b) || a[..] == b[..];
+                return a == b;
             }
         }
         match (self, other) {
@@ -1107,11 +1151,9 @@ impl PartialEq for Value {
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Str(a), Value::Str(b)) | (Value::Model(a), Value::Model(b)) => a == b,
             // a function's domain form is how TLC holds it, not part of the value
-            (Value::Set(a), Value::Set(b)) | (Value::Seq(a, _), Value::Seq(b, _)) => {
-                Items::ptr_eq(a, b) || a[..] == b[..]
-            }
-            (Value::Rec(a), Value::Rec(b)) => Items::ptr_eq(a, b) || a[..] == b[..],
-            (Value::Fun(a, _), Value::Fun(b, _)) => Items::ptr_eq(a, b) || a[..] == b[..],
+            (Value::Set(a), Value::Set(b)) | (Value::Seq(a, _), Value::Seq(b, _)) => a == b,
+            (Value::Rec(a), Value::Rec(b)) => a == b,
+            (Value::Fun(a, _), Value::Fun(b, _)) => a == b,
             (Value::Lazy(a), Value::Lazy(b)) => a == b,
             _ => false,
         }
@@ -1122,75 +1164,132 @@ impl Eq for Value {}
 
 impl Hash for Value {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash64());
+    }
+}
+
+/// The kinds' seeds of [`Value::hash64`], which keep a value of one kind from hashing as a
+/// value of another with the same payload
+const H_BOOL: u64 = 0x9e37_79b9_7f4a_7c15;
+const H_INT: u64 = 0x6a09_e667_f3bc_c908;
+const H_STR: u64 = 0xbb67_ae85_84ca_a73b;
+const H_MODEL: u64 = 0x3c6e_f372_fe94_f82b;
+const H_SET: u64 = 0xa54f_f53a_5f1d_36f1;
+const H_SEQ: u64 = 0x510e_527f_ade6_82d1;
+const H_REC: u64 = 0x9b05_688c_2b3e_6c1f;
+const H_FUN: u64 = 0x1f83_d9ab_fb41_bd6b;
+const H_LAZY: u64 = 0x5be0_cd19_137e_2179;
+
+impl Value {
+    /// The structural hash, equal for equal values: an interval and a held set hash as the
+    /// set they list, and a function's domain form is not hashed. A compound value's is
+    /// computed once and kept with its entries
+    pub fn hash64(&self) -> u64 {
         match self {
-            Value::Bool(b) => {
-                state.write_u8(0);
-                b.hash(state);
-            }
-            Value::Int(i) => {
-                state.write_u8(1);
-                i.hash(state);
-            }
-            Value::Str(a) => {
-                state.write_u8(2);
-                a.hash(state);
-            }
-            Value::Model(a) => {
-                state.write_u8(3);
-                a.hash(state);
-            }
-            Value::Set(xs) => {
-                state.write_u8(4);
-                state.write_usize(xs.len());
-                for x in xs.iter() {
-                    x.hash(state);
-                }
-            }
-            Value::Seq(xs, _) => {
-                state.write_u8(5);
-                state.write_usize(xs.len());
-                for x in xs.iter() {
-                    x.hash(state);
-                }
-            }
-            Value::Rec(fs) => {
-                state.write_u8(6);
-                state.write_usize(fs.len());
-                for (a, v) in fs.iter() {
-                    a.hash(state);
-                    v.hash(state);
-                }
-            }
-            Value::Fun(kv, _) => {
-                state.write_u8(7);
-                state.write_usize(kv.len());
-                for (k, v) in kv.iter() {
-                    k.hash(state);
-                    v.hash(state);
-                }
-            }
+            Value::Bool(b) => mix(H_BOOL ^ u64::from(*b)),
+            Value::Int(i) => mix(H_INT ^ *i as u64),
+            Value::Str(a) => mix(H_STR ^ u64::from(a.0.rank)),
+            Value::Model(a) => mix(H_MODEL ^ u64::from(a.0.rank)),
+            Value::Set(xs) => mix(H_SET ^ xs.content_hash()),
+            Value::Seq(xs, _) => mix(H_SEQ ^ xs.content_hash()),
+            Value::Rec(fs) => mix(H_REC ^ fs.content_hash()),
+            Value::Fun(kv, _) => mix(H_FUN ^ kv.content_hash()),
             Value::Lazy(l) => match &**l {
                 // as the set it lists, which equals it
                 &Lazy::Interval(a, b) => {
-                    state.write_u8(4);
-                    state.write_usize(interval_len(a, b) as usize);
-                    for i in a..=b {
-                        Value::Int(i).hash(state);
-                    }
+                    let n = interval_len(a, b);
+                    let ints = (a..=b).map(|i| Value::Int(i).hash64());
+                    mix(H_SET ^ crate::list::hash_part_hashes(n, ints))
                 }
-                Lazy::Held(xs, _) => {
-                    state.write_u8(4);
-                    state.write_usize(xs.len());
-                    for x in xs.iter() {
-                        x.hash(state);
-                    }
-                }
+                Lazy::Held(xs, _) => mix(H_SET ^ xs.content_hash()),
                 _ => {
-                    state.write_u8(8);
-                    l.hash(state);
+                    let mut h = crate::list::Prehashed::default();
+                    l.hash(&mut h);
+                    mix(H_LAZY ^ h.finish())
                 }
             },
         }
+    }
+
+    /// The [`Self::hash64`] of the sequence of `parts`, computed without building it
+    pub fn seq_hash<'a>(parts: impl ExactSizeIterator<Item = &'a Value>) -> u64 {
+        mix(H_SEQ ^ crate::list::hash_parts(parts))
+    }
+
+    /// Whether a model value is in the value, at any depth: a value without one is its own
+    /// image under every SYMMETRY permutation. A lazy set other than an interval is taken to
+    /// hold one
+    pub fn has_model(&self) -> bool {
+        match self {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) => false,
+            Value::Model(_) => true,
+            Value::Lazy(l) => !matches!(**l, Lazy::Interval(..)),
+            Value::Set(xs) | Value::Seq(xs, _) => xs.has_model(),
+            Value::Rec(fs) => fs.has_model(),
+            Value::Fun(kv, _) => kv.has_model(),
+        }
+    }
+}
+
+impl Value {
+    /// Whether two values are equal and built alike: the same kind, the same domain form,
+    /// and a set kept unlisted only as the one same set. A value may stand for another only
+    /// where they are identical, as equal values built differently can differ in what
+    /// `DOMAIN` prints, which keys a function raises on, and which set a member is tested
+    /// against
+    pub fn identical(&self, other: &Value) -> bool {
+        fn all<T>(a: &Items<T>, b: &Items<T>, same: impl Fn(&T, &T) -> bool) -> bool {
+            Items::ptr_eq(a, b)
+                || (a.may_equal(b)
+                    && a.len() == b.len()
+                    && a.iter().zip(b.iter()).all(|(x, y)| same(x, y)))
+        }
+        match (self, other) {
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) | (Value::Model(a), Value::Model(b)) => a == b,
+            (Value::Set(a), Value::Set(b)) => all(a, b, Value::identical),
+            (Value::Seq(a, d), Value::Seq(b, e)) => d == e && all(a, b, Value::identical),
+            (Value::Rec(a), Value::Rec(b)) => all(a, b, |x, y| x.0 == y.0 && x.1.identical(&y.1)),
+            (Value::Fun(a, d), Value::Fun(b, e)) => {
+                d == e && all(a, b, |x, y| x.0.identical(&y.0) && x.1.identical(&y.1))
+            }
+            (Value::Lazy(a), Value::Lazy(b)) => {
+                Rc::ptr_eq(a, b)
+                    || matches!((&**a, &**b), (Lazy::Interval(p, q), Lazy::Interval(r, t)) if p == r && q == t)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Part for Value {
+    fn part_hash(&self) -> u64 {
+        self.hash64()
+    }
+
+    fn part_model(&self) -> bool {
+        self.has_model()
+    }
+}
+
+impl Part for (Atom, Value) {
+    fn part_hash(&self) -> u64 {
+        mix(mix(H_STR ^ u64::from(self.0.0.rank)) ^ self.1.hash64().rotate_left(32))
+    }
+
+    fn part_model(&self) -> bool {
+        self.1.has_model()
+    }
+}
+
+impl Part for (Value, Value) {
+    fn part_hash(&self) -> u64 {
+        mix(self.0.hash64() ^ self.1.hash64().rotate_left(32))
+    }
+
+    fn part_model(&self) -> bool {
+        self.0.has_model() || self.1.has_model()
     }
 }
 
@@ -2245,8 +2344,10 @@ pub(crate) fn try_sort_by<T>(
 /// A function's canonical form from its graph sorted by key, keys distinct, its domain in
 /// form `dom`, which is kept as an interval only when the keys are consecutive integers
 pub(crate) fn fun_sorted(kv: Vec<(Value, Value)>, dom: Dom, budget: Budget<'_>) -> R<Value> {
+    // an empty function keeps the form it was built in, as `DOMAIN` gives TLC's: the
+    // interval it was built on, the empty set it lists, or the set it holds unbuilt
     if kv.is_empty() {
-        return Ok(Value::empty_seq());
+        return Ok(Value::Seq(no_values(), dom));
     }
     let consecutive_from = |lo: i64| {
         kv.iter()
@@ -2817,11 +2918,9 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
     match l {
         Lazy::Interval(a, b) => match x {
             Value::Int(i) => Ok(a <= i && i <= b),
-            // the domain of an empty function, which is 1..0 to TLC only when it holds it as
-            // the tuple <<>>
-            _ if b < a && !untyped(x) => Err(Fault::unsupported(format!(
-                "testing {x} against the empty domain {s}, which TLC decides by how it built it"
-            ))),
+            // IntervalValue.member answers FALSE for an empty interval before it asks what
+            // the value is
+            _ if b < a => Ok(false),
             _ => wrong(),
         },
         Lazy::Nat => match x {

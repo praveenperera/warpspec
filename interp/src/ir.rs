@@ -89,6 +89,8 @@ pub enum Bi {
     SelectLastInSeq,
     SelectLastInSubSeq,
     RemoveFirstMatch,
+    /// An operator TLC computes in Java, as the Java does
+    Java(crate::java::Java),
 }
 
 /// A bound of `\E`, `\A`, `CHOOSE`, a set or function constructor: one name, or a tuple of

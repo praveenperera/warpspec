@@ -1,0 +1,37 @@
+strict digraph DiskGraph {
+node [shape=box,style=rounded]
+nodesep=0.35;
+subgraph cluster_graph {
+color="white";
+227989266990469541 [label="/\\ st = (r1 :> \"w\" @@ r2 :> \"w\")\n/\\ n = 0",style = filled]
+227989266990469541 -> 1157159388586006798 [label="RMPrepare(r1)",color="black",fontcolor="black"];
+1157159388586006798 [label="/\\ st = (r1 :> \"p\" @@ r2 :> \"w\")\n/\\ n = 0",tooltip="/\\ st = (r1 :> \"p\" @@ r2 :> \"w\")\n/\\ n = 0"];
+227989266990469541 -> 9101073239547609404 [label="RMPrepare(r2)",color="black",fontcolor="black"];
+9101073239547609404 [label="/\\ st = (r1 :> \"w\" @@ r2 :> \"p\")\n/\\ n = 0",tooltip="/\\ st = (r1 :> \"w\" @@ r2 :> \"p\")\n/\\ n = 0"];
+227989266990469541 -> -6473598310940095182 [label="Send(r2,r1)",color="black",fontcolor="black"];
+-6473598310940095182 [label="/\\ st = (r1 :> \"w\" @@ r2 :> \"w\")\n/\\ n = 1",tooltip="/\\ st = (r1 :> \"w\" @@ r2 :> \"w\")\n/\\ n = 1"];
+227989266990469541 -> -6473598310940095182 [label="Send(r1,r2)",color="black",fontcolor="black"];
+1157159388586006798 -> 7884523901042051479 [label="RMPrepare(r2)",color="black",fontcolor="black"];
+7884523901042051479 [label="/\\ st = (r1 :> \"p\" @@ r2 :> \"p\")\n/\\ n = 0",tooltip="/\\ st = (r1 :> \"p\" @@ r2 :> \"p\")\n/\\ n = 0"];
+1157159388586006798 -> -5399853405208050279 [label="Send(r2,r1)",color="black",fontcolor="black"];
+-5399853405208050279 [label="/\\ st = (r1 :> \"p\" @@ r2 :> \"w\")\n/\\ n = 1",tooltip="/\\ st = (r1 :> \"p\" @@ r2 :> \"w\")\n/\\ n = 1"];
+1157159388586006798 -> -5399853405208050279 [label="Send(r1,r2)",color="black",fontcolor="black"];
+9101073239547609404 -> 7884523901042051479 [label="RMPrepare(r1)",color="black",fontcolor="black"];
+9101073239547609404 -> -2644366966931464789 [label="Send(r2,r1)",color="black",fontcolor="black"];
+-2644366966931464789 [label="/\\ st = (r1 :> \"w\" @@ r2 :> \"p\")\n/\\ n = 1",tooltip="/\\ st = (r1 :> \"w\" @@ r2 :> \"p\")\n/\\ n = 1"];
+9101073239547609404 -> -2644366966931464789 [label="Send(r1,r2)",color="black",fontcolor="black"];
+-6473598310940095182 -> -5399853405208050279 [label="RMPrepare(r1)",color="black",fontcolor="black"];
+-6473598310940095182 -> -2644366966931464789 [label="RMPrepare(r2)",color="black",fontcolor="black"];
+7884523901042051479 -> -4004923741171018496 [label="Send(r2,r1)",color="black",fontcolor="black"];
+-4004923741171018496 [label="/\\ st = (r1 :> \"p\" @@ r2 :> \"p\")\n/\\ n = 1",tooltip="/\\ st = (r1 :> \"p\" @@ r2 :> \"p\")\n/\\ n = 1"];
+7884523901042051479 -> -4004923741171018496 [label="Send(r1,r2)",color="black",fontcolor="black"];
+-5399853405208050279 -> -4004923741171018496 [label="RMPrepare(r2)",color="black",fontcolor="black"];
+-2644366966931464789 -> -4004923741171018496 [label="RMPrepare(r1)",color="black",fontcolor="black"];
+-4004923741171018496 -> -3260576586168853294 [label="Done",color="black",fontcolor="black"];
+-3260576586168853294 [label="/\\ st = (r1 :> \"p\" @@ r2 :> \"p\")\n/\\ n = 2",tooltip="/\\ st = (r1 :> \"p\" @@ r2 :> \"p\")\n/\\ n = 2"];
+{rank = same; 227989266990469541;}
+{rank = same; -6473598310940095182;1157159388586006798;9101073239547609404;}
+{rank = same; -5399853405208050279;-2644366966931464789;7884523901042051479;}
+{rank = same; -4004923741171018496;}
+}
+}

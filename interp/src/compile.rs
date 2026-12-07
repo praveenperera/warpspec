@@ -11,6 +11,7 @@ use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound, Def, PathEl as LPathEl};
 
 use crate::ir::{Bi, Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot, Temporal};
+use crate::java::{Java, Reach};
 use crate::value::{Interner, Value};
 
 /// What a global name means, apart from the locals in scope
@@ -25,6 +26,10 @@ pub(crate) struct Globals<'a> {
     pub op_params: &'a [Vec<u32>],
     /// Names that resolve to no definition because two modules define them differently
     pub ambiguous: &'a HashMap<String, String>,
+    /// The definitions evaluated natively, by the name in scope, with the arity of each
+    /// parameter: the Java operators whose definition in scope is their module's own,
+    /// inlined where applied
+    pub natives: &'a HashMap<String, (Bi, Vec<u32>)>,
     /// The instances not expanded, by name (a bare one's by its module's), whose qualified
     /// names are refused rather than read as the standard operator of the same name
     pub skipped: &'a std::collections::HashSet<String>,
@@ -53,6 +58,12 @@ pub(crate) struct Compiler<'a> {
 
 fn unsupported(why: impl Into<String>) -> Expr {
     Expr::Unsupported(Rc::from(why.into()))
+}
+
+/// Whether `e` is `DOMAIN IOEnv`, the names of the whole environment
+fn is_env_domain(e: &Expr) -> bool {
+    matches!(e, Expr::Builtin(Bi::Domain, d)
+        if matches!(d.as_slice(), [Expr::Builtin(Bi::Java(Java::IoEnv), a)] if a.is_empty()))
 }
 
 /// The built-in operator a name means, with its arity, when the name is one
@@ -208,10 +219,12 @@ impl<'a> Compiler<'a> {
         Box::new(self.expr(a))
     }
 
-    /// The global operator a name means, past the cfg's replacements, or the refusal of a
-    /// name two loaded modules define differently; every use of a global name, an operator
-    /// argument's too, resolves through here
-    fn global_op(&self, name: &str) -> Result<Option<OpId>, Expr> {
+    /// The name a global name means past the cfg's replacements, or the refusal of a name
+    /// two loaded modules define differently; every use of a global name, an operator
+    /// argument's too, resolves through here before it is dispatched, so a replaced standard
+    /// or Java operator is never computed under its own name, as TLC's replacement takes the
+    /// place of both
+    fn target(&self, name: &str) -> Result<String, Expr> {
         let mut n = name;
         for _ in 0..16 {
             // a name two loaded modules define differently, as a LOCAL definition may, is
@@ -224,7 +237,24 @@ impl<'a> Compiler<'a> {
                 None => break,
             }
         }
-        Ok(self.g.ops.get(n).copied())
+        Ok(n.to_string())
+    }
+
+    /// The global operator a name means, past the cfg's replacements
+    fn global_op(&self, name: &str) -> Result<Option<OpId>, Expr> {
+        Ok(self.g.ops.get(&self.target(name)?).copied())
+    }
+
+    /// The refusal of a standard operator named through an instance, `S!Seq`, that the cfg
+    /// replaces: TLC replaces the one definition every module reads, which the qualified
+    /// name does not resolve to here
+    fn replaced_qualified(&self, name: &str) -> Option<Expr> {
+        let base = unqualified(name);
+        (base != name && self.g.replace.contains_key(base)).then(|| {
+            unsupported(format!(
+                "{name}, a standard operator the cfg replaces, named through an instance"
+            ))
+        })
     }
 
     /// The refusal of a name qualified by an instance that was not expanded
@@ -249,10 +279,16 @@ impl<'a> Compiler<'a> {
         if let Some(v) = self.g.consts.get(name) {
             return Expr::Lit(v.clone());
         }
-        let global = match self.global_op(name) {
-            Ok(g) => g,
+        let target = match self.target(name) {
+            Ok(t) => t,
             Err(refused) => return refused,
         };
+        let global = self.g.ops.get(&target).copied();
+        if let Some((bi, arities)) = self.g.natives.get(&target)
+            && arities.is_empty()
+        {
+            return Expr::Builtin(*bi, Vec::new());
+        }
         if let Some(id) = global {
             return if self.g.op_params[id as usize].is_empty() {
                 Expr::Call(id, Vec::new())
@@ -266,12 +302,10 @@ impl<'a> Compiler<'a> {
         if let Some(why) = self.skipped_instance(name) {
             return why;
         }
-        if let Some((bi, 0)) = builtin(unqualified(name)) {
-            return Expr::Builtin(bi, Vec::new());
+        if let Some(why) = self.replaced_qualified(name) {
+            return why;
         }
-        if let Some(r) = self.g.replace.get(name)
-            && let Some((bi, 0)) = builtin(r)
-        {
+        if let Some((bi, 0)) = builtin(unqualified(&target)) {
             return Expr::Builtin(bi, Vec::new());
         }
         unsupported(format!(
@@ -295,12 +329,20 @@ impl<'a> Compiler<'a> {
                     Ok(None) => {}
                     Err(refused) => return refused,
                 }
-                if let Some((bi, k)) = builtin(unqualified(n)) {
-                    // a built-in operator passed by name: a LAMBDA applying it
+                if let Some(why) = self.replaced_qualified(n) {
+                    return why;
+                }
+                let target = match self.target(n) {
+                    Ok(t) => t,
+                    Err(refused) => return refused,
+                };
+                if let Some((_, k)) = builtin(unqualified(&target)) {
+                    // a built-in operator passed by name: a LAMBDA applying the name, which
+                    // resolves through the cfg's replacements as any application does
                     let ps: Vec<String> = (0..k).map(|i| format!("$p{i}")).collect();
                     let args = ps.iter().map(|p| Ast::Ident(p.clone())).collect();
-                    let _ = bi;
-                    return self.lambda(&ps, &Ast::Apply(unqualified(n).to_string(), args));
+                    let applied = if target == *n { unqualified(n) } else { n };
+                    return self.lambda(&ps, &Ast::Apply(applied.to_string(), args));
                 }
                 unsupported(format!("the operator argument {n}"))
             }
@@ -330,14 +372,25 @@ impl<'a> Compiler<'a> {
             };
             return Expr::CallLocal(slot, args);
         }
-        let global = match self.global_op(name) {
-            Ok(g) => g,
+        let target = match self.target(name) {
+            Ok(t) => t,
             Err(refused) => return refused,
         };
+        let global = self.g.ops.get(&target).copied();
         if self.g.consts.contains_key(name) {
             return unsupported(format!(
                 "the operator constant {name}, which the cfg gives a value"
             ));
+        }
+        if let Some((bi, arities)) = self.g.natives.get(&target)
+            && arities.len() == args.len()
+        {
+            let args = args
+                .iter()
+                .zip(arities)
+                .map(|(a, &k)| self.arg(a, k))
+                .collect();
+            return Expr::Builtin(*bi, args);
         }
         if let Some(id) = global {
             let arities = self.g.op_params[id as usize].clone();
@@ -354,14 +407,10 @@ impl<'a> Compiler<'a> {
         if let Some(why) = self.skipped_instance(name) {
             return why;
         }
-        let base = unqualified(name);
-        if let Some((bi, k)) = builtin(base)
-            && k == args.len()
-        {
-            return Expr::Builtin(bi, self.all(args));
+        if let Some(why) = self.replaced_qualified(name) {
+            return why;
         }
-        if let Some(r) = self.g.replace.get(name)
-            && let Some((bi, k)) = builtin(r)
+        if let Some((bi, k)) = builtin(unqualified(&target))
             && k == args.len()
         {
             return Expr::Builtin(bi, self.all(args));
@@ -450,6 +499,14 @@ impl<'a> Compiler<'a> {
                 match *op {
                     "=" => Expr::Eq(x, y),
                     "#" => Expr::Neq(x, y),
+                    "\\in" | "\\notin" if is_env_domain(&y) => {
+                        let has = Expr::Builtin(Bi::Java(Java::IoEnvHas), vec![*x]);
+                        if *op == "\\in" {
+                            has
+                        } else {
+                            Expr::Not(Box::new(has))
+                        }
+                    }
                     "\\in" => Expr::In(x, y),
                     "\\notin" => Expr::NotIn(x, y),
                     "=>" => Expr::Implies(x, y),
@@ -529,7 +586,17 @@ impl<'a> Compiler<'a> {
                 Expr::Except(f, ups)
             }
             Ast::App(f, args) => Expr::App(self.b(f), self.all(args)),
-            Ast::Field(r, n) => Expr::Field(self.b(r), self.g.interner.atom(n)),
+            Ast::Field(r, n) => {
+                let field = self.g.interner.atom(n);
+                match self.expr(r) {
+                    // one variable of the environment, rather than the whole record
+                    Expr::Builtin(Bi::Java(Java::IoEnv), args) if args.is_empty() => Expr::Builtin(
+                        Bi::Java(Java::IoEnvField),
+                        vec![Expr::Lit(Value::Str(field))],
+                    ),
+                    r => Expr::Field(Box::new(r), field),
+                }
+            }
             Ast::Tuple(v) => Expr::Tuple(self.all(v)),
             Ast::Lambda(ps, body) => self.lambda(ps, body),
             Ast::BoxAction(x, v) => Expr::SquareAct(self.b(x), self.b(v)),
@@ -593,7 +660,7 @@ fn param_entry(arity: usize) -> Entry {
 }
 
 /// The name after the last `!` of a qualified name
-fn unqualified(name: &str) -> &str {
+pub(crate) fn unqualified(name: &str) -> &str {
     name.rsplit('!').next().unwrap_or(name)
 }
 
@@ -613,6 +680,7 @@ fn reads_beyond_values(e: &Expr, depth: u32) -> bool {
             Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime,
             _,
         ) => true,
+        Expr::Builtin(Bi::Java(op), _) if op.reach() != Reach::Pure => true,
         // a local of a frame outside `e` may be a lazy argument, or a LET definition
         Expr::Local(s) | Expr::CallLocal(s, _) if s.depth >= depth => true,
         // a global operator's level is not known here
