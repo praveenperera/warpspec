@@ -261,9 +261,9 @@ fn a_wide_universal_quantifier_walks_in_constant_stack() {
     }
 }
 
-/// P1-1: a pruned initial state holding a deferred lazy set must still assign every state
-/// variable before `CONSTRAINT` runs. Leaving `z` unassigned (`IncompleteInit`) stops cleanly
-/// rather than passing, while assigning `z` allows the pruned lazy branch to pass as in TLC
+/// A pruned initial state holding a deferred lazy set must still assign every state variable
+/// before `CONSTRAINT` runs. Leaving `z` unassigned (`IncompleteInit`) stops cleanly rather than
+/// passing, while assigning `z` allows the pruned lazy branch to pass as in TLC
 #[test]
 fn incomplete_init_with_lazy_set_does_not_bypass_unassigned_check() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -308,8 +308,8 @@ fn incomplete_init_with_lazy_set_does_not_bypass_unassigned_check() {
     }
 }
 
-/// P1-2: fingerprinting an outer lazy `\cap` or `\` must follow TLC's enumerator and
-/// membership short-circuits without eagerly materializing unvisited right-hand operands
+/// Fingerprinting an outer lazy `\cap` or `\` must follow TLC's enumerator and membership
+/// short-circuits without eagerly materializing unvisited right-hand operands
 #[test]
 fn nested_lazy_cap_and_diff_never_force_unvisited_operands() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -384,9 +384,9 @@ fn nested_lazy_cap_and_diff_never_force_unvisited_operands() {
     }
 }
 
-/// P1-3: a runtime `CONSTRAINT` (reading a TLC register) must run on the successor before
-/// deferred lazy-set fingerprint checks fire, and must refuse cleanly when it reads a variable
-/// whose lazy value could not be packed
+/// A runtime `CONSTRAINT` (reading a TLC register) must run on the successor before deferred
+/// lazy-set fingerprint checks fire, and must refuse cleanly when it reads a variable whose lazy
+/// value could not be packed
 #[test]
 fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
     let dir = tempfile::tempdir().expect("a temp dir");

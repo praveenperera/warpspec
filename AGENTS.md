@@ -57,3 +57,12 @@ place left open somewhere else.
 - Audit whole subsystems adversarially, not just the PR diffs: bitfield and counter
   wraps, codegen text scraping, state split between owners that can disagree, effects of
   speculative runs, and saturation on failure paths.
+
+## Code and commit hygiene
+
+- Never put internal planning, roadmap, wave, track, phase, gate, milestone, priority-item, or
+  review-round IDs (such as `Wave <N>`, `Track <N>`, `Phase <N>`, `Gate <N>`, `PR #<N> r<N>`,
+  `P0-<N>`, `(r<N>)`, or `v0<N>-roadmap`) in tracked code, comments, docs, PR titles/bodies, or
+  commit messages. Describe the behavior, regression, or invariant directly instead.
+- CI enforces this with `scripts/check_internal_ids.py` on tracked files and on pull request
+  commits and titles.
