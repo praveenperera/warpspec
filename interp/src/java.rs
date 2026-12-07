@@ -53,6 +53,9 @@ pub enum Java {
     IoEnv,
     /// `IOEnv.name`, which reads one variable without listing the environment
     IoEnvField,
+    /// `name \in DOMAIN IOEnv`, which asks whether one variable is set without listing the
+    /// environment
+    IoEnvHas,
     IoExec,
     IoEnvExec,
     IoExecTemplate,
@@ -149,7 +152,7 @@ impl Java {
 
     /// `Module!Op`, as messages name it
     pub fn name(self) -> String {
-        if self == Java::IoEnvField {
+        if matches!(self, Java::IoEnvField | Java::IoEnvHas) {
             return "IOUtils!IOEnv".into();
         }
         TABLE
@@ -181,10 +184,10 @@ impl Java {
             ToJson | ToJsonArray | ToJsonObject | FromCbor | SvgElemToString | TlcModelValue => {
                 false
             }
-            IoEnv | IoEnvField | IoExec | IoEnvExec | IoExecTemplate | IoEnvExecTemplate
-            | Serialize | Deserialize | CsvWrite | CsvWriteRecord | CsvRead | CsvRecords
-            | JsonSerialize | JsonDeserialize | NdJsonSerialize | NdJsonDeserialize
-            | CborSerialize | CborDeserialize | TlcGetOrDefault => false,
+            IoEnv | IoEnvField | IoEnvHas | IoExec | IoEnvExec | IoExecTemplate
+            | IoEnvExecTemplate | Serialize | Deserialize | CsvWrite | CsvWriteRecord | CsvRead
+            | CsvRecords | JsonSerialize | JsonDeserialize | NdJsonSerialize
+            | NdJsonDeserialize | CborSerialize | CborDeserialize | TlcGetOrDefault => false,
         }
     }
 
@@ -192,8 +195,8 @@ impl Java {
     pub fn reach(self) -> Reach {
         use Java::*;
         match self {
-            IoEnv | IoEnvField | Deserialize | CsvRead | CsvRecords | JsonDeserialize
-            | NdJsonDeserialize | CborDeserialize => Reach::Reads,
+            IoEnv | IoEnvField | IoEnvHas | Deserialize | CsvRead | CsvRecords
+            | JsonDeserialize | NdJsonDeserialize | CborDeserialize => Reach::Reads,
             Serialize | CsvWrite | CsvWriteRecord | JsonSerialize | NdJsonSerialize
             | CborSerialize => Reach::Writes,
             IoExec | IoEnvExec | IoExecTemplate | IoEnvExecTemplate => Reach::Runs,
@@ -425,6 +428,12 @@ impl<'p> Machine<'p> {
                 "IOUtils!IOEnv as a whole record, whose names and values TLC interns in a Java hash map's order (IOEnv.name reads one variable)",
             )),
             (Java::IoEnvField, [Value::Str(name)]) => self.env_var(name),
+            (Java::IoEnvHas, [Value::Str(name)]) => self.env_has(name).map(Value::Bool),
+            // TLC tests another value against the record's string names, which tier 0 does
+            // not compare
+            (Java::IoEnvHas, [v]) => Err(Fault::unsupported(format!(
+                "{v} \\in DOMAIN IOEnv, a value other than a string tested against the environment's names"
+            ))),
             (Java::IoExec, [cmd]) => self.exec(op, None, cmd, &args[0], None, env),
             (Java::IoEnvExec, [vars, cmd]) => self.exec(op, Some(vars), cmd, &args[1], None, env),
             (Java::IoExecTemplate, [cmd, ps]) => {
@@ -644,6 +653,19 @@ impl<'p> Machine<'p> {
             )));
         }
         Ok(Value::Str(i.atom(&v)))
+    }
+
+    /// Whether the environment sets `name`, which interns nothing: TLC's record holds every
+    /// variable, and the name is a string the check has interned already
+    fn env_has(&self, name: &Atom) -> R<bool> {
+        let n = name.as_str();
+        // the environment holds no such name, which TLC's Java parses differently
+        if n.is_empty() || n.contains(['=', '\0']) {
+            return Err(Fault::unsupported(format!(
+                "\"{n}\" \\in DOMAIN IOEnv, a name no environment variable can have"
+            )));
+        }
+        Ok(std::env::var_os(n).is_some())
     }
 
     /// `p` resolved against the working directory as the system resolves it: a `..` steps

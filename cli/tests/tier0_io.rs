@@ -404,3 +404,30 @@ fn java_fixtures_reach_tlcs_exit_code_or_a_named_refusal_under_interp() {
         }
     }
 }
+
+/// `name \in DOMAIN IOEnv` asks whether one variable is set, without the whole record TLC
+/// interns in a Java hash map's order: TLC finds 1 state with `WARPSPEC_ENV_K` unset and 3
+/// with it set to 3 (2026.12.07), and tier 0 alone does too
+#[test]
+fn membership_in_the_environment_s_names_reads_one_variable() {
+    for (k, want) in [(None, (1, 2, 1)), (Some("3"), (3, 4, 3))] {
+        let d = workdir(TIER0, "EnvDomain", |_| {});
+        let mut cmd = tier0(&[
+            "check",
+            "EnvDomain.tla",
+            "--cpu-backend",
+            "interp",
+            "--no-cache",
+            "--json",
+        ]);
+        cmd.current_dir(d.path()).env_remove("WARPSPEC_ENV_UNSET");
+        match k {
+            Some(k) => cmd.env("WARPSPEC_ENV_K", k),
+            None => cmd.env_remove("WARPSPEC_ENV_K"),
+        };
+        let out = cmd.output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "K={k:?}: {v}");
+        assert_eq!(counts(&v), want, "K={k:?}");
+    }
+}

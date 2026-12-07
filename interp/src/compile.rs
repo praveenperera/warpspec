@@ -60,6 +60,12 @@ fn unsupported(why: impl Into<String>) -> Expr {
     Expr::Unsupported(Rc::from(why.into()))
 }
 
+/// Whether `e` is `DOMAIN IOEnv`, the names of the whole environment
+fn is_env_domain(e: &Expr) -> bool {
+    matches!(e, Expr::Builtin(Bi::Domain, d)
+        if matches!(d.as_slice(), [Expr::Builtin(Bi::Java(Java::IoEnv), a)] if a.is_empty()))
+}
+
 /// The built-in operator a name means, with its arity, when the name is one
 pub(crate) fn builtin(name: &str) -> Option<(Bi, usize)> {
     Some(match name {
@@ -491,6 +497,14 @@ impl<'a> Compiler<'a> {
                 match *op {
                     "=" => Expr::Eq(x, y),
                     "#" => Expr::Neq(x, y),
+                    "\\in" | "\\notin" if is_env_domain(&y) => {
+                        let has = Expr::Builtin(Bi::Java(Java::IoEnvHas), vec![*x]);
+                        if *op == "\\in" {
+                            has
+                        } else {
+                            Expr::Not(Box::new(has))
+                        }
+                    }
                     "\\in" => Expr::In(x, y),
                     "\\notin" => Expr::NotIn(x, y),
                     "=>" => Expr::Implies(x, y),
