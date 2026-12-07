@@ -1248,7 +1248,7 @@ pub fn classify_retention(top: &str, name: &str, versions: &ActiveVersions) -> R
 
 /// Whether `target_dir` (`<root>/target`) is provably, as a whole, the shared cargo target
 /// directory runners were built in before `targets/<hash>/`: everything in it has the place and
-/// shape cargo gives a release build of warpspec's `tla-gpu-host`, and one of its artifacts is
+/// shape cargo gives a release build of warpspec's `warpspec-host` (or legacy `tla-gpu-host`), and one of its artifacts is
 /// there. Eviction, `cache prune` and `cache clean --target` remove the tree as one unit, so
 /// anything else in it makes the whole tree foreign (`Area::Other`) and kept:
 ///
@@ -1307,7 +1307,7 @@ fn has_marker_in(dir: &CacheDir, file: &str, text: &str) -> bool {
     f.read_to_string(&mut read).is_ok() && read == text
 }
 
-/// Whether `target_dir` is provably a cargo target directory for warpspec's `tla-gpu-host`
+/// Whether `target_dir` is provably a cargo target directory for warpspec's `warpspec-host` (or legacy `tla-gpu-host`)
 /// release build, with no foreign files, symlinks, special files or `.tla` modules at any depth.
 /// When `expected_hash` is `Some` (every `v1/targets/<hash>/` directory), warpspec's own
 /// [`TARGET_MARKER`] must also be present and match `expected_hash`
@@ -1345,7 +1345,7 @@ fn is_cargo_host_target(target_dir: &Path, expected_hash: Option<&str>) -> bool 
 }
 
 /// Whether `target_dir` is provably a `cargo oxide build` target directory for warpspec's
-/// `tla-gpu-kernels` crate, with no foreign files, symlinks, special files or `.tla` modules.
+/// `warpspec-kernels` (or legacy `tla-gpu-kernels`) crate, with no foreign files, symlinks, special files or `.tla` modules.
 /// When `expected_arch` is `Some` (every `v1/target-oxide/<arch>/` directory), warpspec's own
 /// [`TARGET_MARKER`] must also be present and match `expected_arch`
 fn is_oxide_target(target_dir: &Path, expected_arch: Option<&str>) -> bool {
@@ -1407,7 +1407,7 @@ fn each_child(dir: &Path, mut owned: impl FnMut(FileKind, &str, &Path) -> bool) 
     true
 }
 
-/// A release profile directory of a `tla-gpu-host` build: cargo's lock files, the host's own
+/// A release profile directory of a `warpspec-host` (or legacy `tla-gpu-host`) build: cargo's lock files, the host's own
 /// artifacts, and cargo's per-crate directories, noting in `host` when a host artifact is there
 fn is_host_profile(release: &Path, host: &mut bool) -> bool {
     each_child(release, |kind, name, path| match (kind, name) {
@@ -1444,7 +1444,7 @@ fn is_host_profile(release: &Path, host: &mut bool) -> bool {
     })
 }
 
-/// A release profile directory of a `tla-gpu-kernels` `cargo oxide` build
+/// A release profile directory of a `warpspec-kernels` (or legacy `tla-gpu-kernels`) `cargo oxide` build
 fn is_oxide_profile(release: &Path, kernels: &mut bool) -> bool {
     each_child(release, |kind, name, path| match (kind, name) {
         (FileKind::File, lock) if is_cargo_lock(lock) => true,
@@ -1603,34 +1603,51 @@ fn is_build_out_file(name: &str) -> bool {
 }
 
 fn is_host_crate_dir(name: &str) -> bool {
-    name == "tla-gpu-host"
+    matches!(name, "warpspec-host" | "tla-gpu-host")
+        || (name.starts_with("warpspec-host-") && name != "warpspec-host-")
+        || (name.starts_with("warpspec_host-") && name != "warpspec_host-")
         || (name.starts_with("tla-gpu-host-") && name != "tla-gpu-host-")
         || (name.starts_with("tla_gpu_host-") && name != "tla_gpu_host-")
 }
 
 fn is_host_dep_artifact(name: &str) -> bool {
-    name.starts_with("libtla_gpu_host")
+    name.starts_with("libwarpspec_host")
+        || name.starts_with("warpspec_host")
+        || name.starts_with("warpspec-host")
+        || name.starts_with("libtla_gpu_host")
         || name.starts_with("tla_gpu_host")
         || name.starts_with("tla-gpu-host")
 }
 
 fn is_oxide_crate_dir(name: &str) -> bool {
-    name == "tla-gpu-kernels"
+    matches!(name, "warpspec-kernels" | "tla-gpu-kernels")
+        || (name.starts_with("warpspec-kernels-") && name != "warpspec-kernels-")
+        || (name.starts_with("warpspec_kernels-") && name != "warpspec_kernels-")
         || (name.starts_with("tla-gpu-kernels-") && name != "tla-gpu-kernels-")
         || (name.starts_with("tla_gpu_kernels-") && name != "tla_gpu_kernels-")
 }
 
 fn is_oxide_dep_artifact(name: &str) -> bool {
-    name.starts_with("libtla_gpu_kernels")
+    name.starts_with("libwarpspec_kernels")
+        || name.starts_with("warpspec_kernels")
+        || name.starts_with("warpspec-kernels")
+        || name.starts_with("libtla_gpu_kernels")
         || name.starts_with("tla_gpu_kernels")
         || name.starts_with("tla-gpu-kernels")
 }
 
-/// The release artifacts cargo uplifts for `tla-gpu-kernels` under `cargo oxide build`
+/// The release artifacts cargo uplifts for `warpspec-kernels` (and legacy `tla-gpu-kernels`) under `cargo oxide build`
 fn is_oxide_artifact(name: &str) -> bool {
     matches!(
         name,
-        "libtla_gpu_kernels.rlib"
+        "libwarpspec_kernels.rlib"
+            | "libwarpspec_kernels.d"
+            | "libwarpspec_kernels.a"
+            | "warpspec_kernels.ptx"
+            | "warpspec_kernels.bc"
+            | "warpspec_kernels.ll"
+            | "warpspec-kernels.d"
+            | "libtla_gpu_kernels.rlib"
             | "libtla_gpu_kernels.d"
             | "libtla_gpu_kernels.a"
             | "tla_gpu_kernels.ptx"
@@ -1647,11 +1664,18 @@ fn is_oxide_crate_artifact(name: &str) -> bool {
             .is_some_and(|(stem, ext)| is_crate_output(stem) && matches!(ext, "bc" | "ll" | "ptx"))
 }
 
-/// The release artifacts cargo uplifts for `tla-gpu-host`: its binary, library and dep-info
+/// The release artifacts cargo uplifts for `warpspec-host` (and legacy `tla-gpu-host`): its binary, library and dep-info
 fn is_host_artifact(name: &str) -> bool {
     matches!(
         name,
-        "tla-gpu-host"
+        "warpspec-host"
+            | "warpspec-host.exe"
+            | "warpspec-host.d"
+            | "warpspec-host.pdb"
+            | "warpspec_host.pdb"
+            | "libwarpspec_host.rlib"
+            | "libwarpspec_host.d"
+            | "tla-gpu-host"
             | "tla-gpu-host.exe"
             | "tla-gpu-host.d"
             | "tla-gpu-host.pdb"

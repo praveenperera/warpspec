@@ -90,7 +90,7 @@ fn build_tag() -> Result<&'static str, String> {
         let mut h = Sha256::new();
         for part in [
             FORMAT.to_le_bytes().as_slice(),
-            tla_gpu_host::model_abi::ABI_VERSION
+            warpspec_host::model_abi::ABI_VERSION
                 .to_le_bytes()
                 .as_slice(),
             CODE_BUILD.as_bytes(),

@@ -63,7 +63,7 @@ warpspec-lir = { workspace = true }
   write(
     "gen/Cargo.toml",
     `[package]
-name = "tla-gpu-gen"
+name = "warpspec-gen"
 version.workspace = true
 edition.workspace = true
 

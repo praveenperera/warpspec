@@ -6,7 +6,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -17,37 +16,11 @@ fn repo() -> PathBuf {
         .to_path_buf()
 }
 
-/// The workspace's target directory, where the tests keep their generator build and cache
+/// The workspace's target directory, where the tests keep their cache
 fn target() -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| repo().join("target"))
-}
-
-/// A release `tla-gpu-gen` built from this checkout, in the directory tests/check.rs builds it
-/// in, so the two test binaries share one build
-fn generator() -> &'static Path {
-    static GEN: OnceLock<PathBuf> = OnceLock::new();
-    GEN.get_or_init(|| {
-        let dir = target().join("cli-test-gen");
-        let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-            .args([
-                "build",
-                "--release",
-                "--quiet",
-                "-p",
-                "tla-gpu-gen",
-                "--manifest-path",
-            ])
-            .arg(repo().join("Cargo.toml"))
-            .env("CARGO_TARGET_DIR", &dir)
-            .env("CARGO_BUILD_BUILD_DIR", &dir)
-            .status()
-            .expect("run cargo build for tla-gpu-gen");
-        assert!(status.success(), "building tla-gpu-gen failed");
-        dir.join("release")
-            .join(format!("tla-gpu-gen{}", std::env::consts::EXE_SUFFIX))
-    })
 }
 
 fn cache_dir() -> PathBuf {
@@ -63,7 +36,6 @@ fn run(args: &[&str]) -> Output {
         .args(args)
         .arg("--cache-dir")
         .arg(cache_dir())
-        .env("WARPSPEC_GEN", generator())
         .env_remove("WARPSPEC_CACHE_DIR")
         .current_dir(repo())
         .output()

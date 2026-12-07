@@ -6,7 +6,7 @@
 //! the generator adds the ones only it can see (liveness PROPERTIES, the constraints that
 //! prune checked states) and the checker CLI those of the machine and the command line (no
 //! device, a flag the backend lacks). The JSON form, `{"kind": "liveness", "subject": ...}`, is what
-//! `tla-gpu-gen --gpu-eligibility` writes and `warpspec check --json` reports
+//! `warpspec-gen --gpu-eligibility` writes and `warpspec check --json` reports
 
 use std::fmt;
 

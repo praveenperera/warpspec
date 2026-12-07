@@ -1,7 +1,7 @@
 //! The host driver as a library: drivers for the hand-compiled EWD998 checker (a
 //! multi-threaded CPU BFS and a GPU BFS that share one successor function, model/ewd998.rs)
 //! and a GPU fingerprint-set insert benchmark; `lm-*` commands run hand-compiled
-//! LamportMutex (src/lamport.rs) the same way, and `gen-*` commands run models tla-gpu-gen
+//! LamportMutex (src/lamport.rs) the same way, and `gen-*` commands run models warpspec-gen
 //! wrote (src/generated.rs). Each prints one JSON object; a run paused at a checkpoint
 //! (`--checkpoint`) exits 3.
 //!

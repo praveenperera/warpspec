@@ -681,7 +681,7 @@ fn package_manager_installs_get_their_own_command() {
 
     // the commands name canonical paths, which hold no character a shell needs quoted here
     let root = std::fs::canonicalize(t.path()).unwrap();
-    let git = "--git https://github.com/praveenperera/warpspec warpspec tla-gpu-gen";
+    let git = "--git https://github.com/praveenperera/warpspec warpspec";
     std::fs::create_dir_all(t.path().join("app")).unwrap();
     std::fs::write(t.path().join("app/package.json"), "{}").unwrap();
     // `npm install -g` links prefix/bin/warpspec into the package it installed
@@ -797,12 +797,12 @@ fn package_manager_installs_get_their_own_command() {
     assert_eq!(std::fs::read(&nix).unwrap(), before);
 }
 
-/// `--remove-legacy-gen` on an install at the latest release asks the installed warpspec, not
-/// the release: this build runs tla-gpu-gen, so a same-version release with a built-in
-/// generator never takes it away, and the install still checks a spec
+/// `--remove-legacy-gen` on an install at the latest release asks the installed warpspec:
+/// this build has a built-in generator, so a leftover `tla-gpu-gen` beside it is removed
+/// cleanly and the install still checks a spec
 #[cfg(unix)]
 #[test]
-fn legacy_cleanup_keeps_a_generator_the_install_runs() {
+fn legacy_cleanup_removes_unused_companion_when_builtin() {
     let server = Server::start();
     let t = tmp();
     let tag = format!("v{INSTALLED}");
@@ -811,16 +811,11 @@ fn legacy_cleanup_keeps_a_generator_the_install_runs() {
     let bin = t.path().join("bin");
     let exe = install_alone(&bin);
     let before = std::fs::read(&exe).unwrap();
-    std::fs::copy(harness::generator(), bin.join("tla-gpu-gen")).unwrap();
+    write_exe(&bin.join("tla-gpu-gen"), legacy_generator());
 
     let out = upgrade(&server, &exe, t.path(), &["--remove-legacy-gen"]);
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("the installed warpspec runs it"),
-        "{}",
-        text(&out)
-    );
-    assert!(bin.join("tla-gpu-gen").is_file());
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!bin.join("tla-gpu-gen").exists());
     assert_eq!(std::fs::read(&exe).unwrap(), before);
     check_lock(&exe, t.path());
 }
@@ -943,7 +938,7 @@ fn custom_cargo_roots_are_cargos() {
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     // the printed command names this root, which a bare `cargo install` would not reach
     let want = format!(
-        "upgrade it with: cargo install --locked --force --root {} --git https://github.com/praveenperera/warpspec warpspec tla-gpu-gen",
+        "upgrade it with: cargo install --locked --force --root {} --git https://github.com/praveenperera/warpspec warpspec",
         std::fs::canonicalize(&root).unwrap().display()
     );
     assert!(
@@ -1269,10 +1264,11 @@ fn scratch_stays_private_under_a_group_umask() {
     }
 }
 
-/// The release as release.yml packs it, with the real warpspec and tla-gpu-gen: the upgrade
-/// stages and swaps both (the .zip on Windows) and the installed pair then checks a spec
+/// The release as release.yml packs it, with the single warpspec binary: the upgrade stages
+/// and swaps it (the .zip on Windows), removes any leftover legacy `tla-gpu-gen` when
+/// `--remove-legacy-gen` is passed, and the installed binary then checks a spec
 #[test]
-fn real_release_installs_a_working_pair() {
+fn real_release_installs_a_working_binary() {
     let server = Server::start();
     let t = tmp();
     let tag = format!("v{INSTALLED}");
@@ -1281,21 +1277,25 @@ fn real_release_installs_a_working_pair() {
     let bin_name = format!("warpspec{EXE}");
     let gen_name = format!("tla-gpu-gen{EXE}");
     std::fs::copy(env!("CARGO_BIN_EXE_warpspec"), stage.join(&bin_name)).unwrap();
-    std::fs::copy(harness::generator(), stage.join(&gen_name)).unwrap();
     let archive = t.path().join(archive_name(&tag));
-    pack(&archive, &stage, &[&bin_name, &gen_name]);
+    pack(&archive, &stage, &[&bin_name]);
     serve(&server, &tag, &archive);
 
     let bin = t.path().join("bin");
     let exe = install(&bin);
-    // a generator that cannot run, so only the upgrade makes the install work
-    std::fs::write(bin.join(&gen_name), "not a generator").unwrap();
+    // a legacy generator left over from an earlier release
+    std::fs::write(bin.join(&gen_name), "legacy generator").unwrap();
     // the user's own backups, which the swap (Windows' included) must never take
     let backups = [format!("{bin_name}.old"), format!("{gen_name}.old")];
     for b in &backups {
         std::fs::write(bin.join(b), format!("user's {b}")).unwrap();
     }
-    let out = upgrade(&server, &exe, t.path(), &["--yes", "--version", &tag]);
+    let out = upgrade(
+        &server,
+        &exe,
+        t.path(),
+        &["--yes", "--version", &tag, "--remove-legacy-gen"],
+    );
     assert!(out.status.success(), "{}", text(&out));
     for b in &backups {
         assert_eq!(
@@ -1303,10 +1303,7 @@ fn real_release_installs_a_working_pair() {
             format!("user's {b}")
         );
     }
-    assert_eq!(
-        std::fs::read(bin.join(&gen_name)).unwrap(),
-        std::fs::read(harness::generator()).unwrap()
-    );
+    assert!(!bin.join(&gen_name).exists());
 
     check_lock(&exe, t.path());
 }
@@ -1350,7 +1347,6 @@ fn homebrew_formula_model_checks() {
         .args(["check", "Lock.tla", "--cpu", "--json", "--cache-dir"])
         .arg(harness::cache_dir())
         .current_dir(t.path())
-        .env("WARPSPEC_GEN", harness::generator())
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", text(&out));
@@ -1376,7 +1372,6 @@ fn check_lock(exe: &Path, work: &Path) {
         .args(["check", "Lock.tla", "--cpu", "--json", "--cache-dir"])
         .arg(harness::cache_dir())
         .current_dir(&specs)
-        .env_remove("WARPSPEC_GEN")
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", text(&out));
@@ -1385,353 +1380,9 @@ fn check_lock(exe: &Path, work: &Path) {
     assert_eq!(report["stats"]["distinct"], 20, "{}", text(&out));
 }
 
-/// A stand-in for the installed tla-gpu-gen that runs the real one, then, the first time only,
-/// waits after it for the test to say go on, so the test can act between a check's generation
-/// and the evaluations after its search
-#[cfg(unix)]
-const PAUSING_GENERATOR: &str = r#"#!/bin/sh
-"$TEST_REAL_GEN" "$@"
-status=$?
-if [ ! -e "$TEST_PAUSE/ready" ]; then
-  touch "$TEST_PAUSE/ready"
-  while [ ! -e "$TEST_PAUSE/resume" ]; do sleep 0.05; done
-fi
-exit "$status"
-"#;
-
-/// `warpspec check` of the ALIAS spec that reads TLCExt's Trace, with the generator at `gen`
-/// (beside `exe`, or through WARPSPEC_GEN when `env_gen`) pausing in `pause` after generating
-#[cfg(unix)]
-fn paused_alias_check(
-    exe: &Path,
-    gen_path: &Path,
-    env_gen: bool,
-    pause: &Path,
-    backend: &str,
-) -> std::process::Child {
-    std::fs::create_dir_all(pause).unwrap();
-    let spec = harness::repo().join("cli/tests/specs/AliasTraceLen.tla");
-    let mut cmd = Command::new(exe);
-    cmd.arg("check")
-        .arg(&spec)
-        .args(["--cpu", "--cpu-backend", backend, "--json", "--cache-dir"])
-        .arg(harness::cache_dir())
-        .env("TEST_REAL_GEN", harness::generator())
-        .env("TEST_PAUSE", pause)
-        .env_remove("WARPSPEC_GEN")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    if env_gen {
-        cmd.env("WARPSPEC_GEN", gen_path);
-    }
-    let mut child = cmd.spawn().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !pause.join("ready").exists() {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the check ended before its generation"
-        );
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the generator did not pause"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    child
-}
-
-/// The check's ALIAS trace is TLC's, over all three states, with Trace's length and head
-#[cfg(unix)]
-fn assert_tlc_alias_trace(out: &Output) {
-    assert_eq!(out.status.code(), Some(12), "{}", text(out));
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["violation"]["property"], "Small", "{}", text(out));
-    assert_eq!(
-        report["alias"]["error"],
-        serde_json::Value::Null,
-        "{}",
-        text(out)
-    );
-    let vars: Vec<_> = report["trace"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| s["vars"].clone())
-        .collect();
-    assert_eq!(
-        vars,
-        [
-            serde_json::json!({"first": 0, "len": 1, "x": 0}),
-            serde_json::json!({"first": 0, "len": 2, "x": 1}),
-            serde_json::json!({"first": 0, "len": 3, "x": 2}),
-        ],
-        "{}",
-        text(out)
-    );
-}
-
-/// A check keeps the generator it started with until its last evaluation: an upgrade that
-/// starts once the model is generated waits for the check, whose ALIAS trace stays TLC's on
-/// both CPU backends, and then installs the release. A generator replaced where no upgrade
-/// lock covers it stops the check with an error and no trace
-#[cfg(unix)]
-#[test]
-fn upgrade_during_a_check_never_changes_its_trace() {
-    let server = Server::start();
-    let t = tmp();
-    server.release("v99.0.0");
-    publish(&server, t.path(), "v99.0.0", Gen::Shipped);
-    // the runners both backends build, compiled before any check is timed
-    for backend in ["jit", "rustc"] {
-        let warm = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .arg("check")
-            .arg(harness::repo().join("cli/tests/specs/AliasTraceLen.tla"))
-            .args(["--cpu", "--cpu-backend", backend, "--json", "--cache-dir"])
-            .arg(harness::cache_dir())
-            .env("WARPSPEC_GEN", harness::generator())
-            .output()
-            .unwrap();
-        assert_tlc_alias_trace(&warm);
-    }
-
-    for backend in ["jit", "rustc"] {
-        let bin = t.path().join(format!("bin-{backend}"));
-        let exe = install_alone(&bin);
-        let gen_path = bin.join("tla-gpu-gen");
-        write_exe(&gen_path, PAUSING_GENERATOR);
-        let pause = t.path().join(format!("pause-{backend}"));
-        let check = paused_alias_check(&exe, &gen_path, false, &pause, backend);
-
-        let mut upgrade = upgrade_cmd(&server, &exe, t.path(), &["--yes", "--version", "v99.0.0"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !server.requested(".tar.gz") && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        assert!(
-            upgrade.try_wait().unwrap().is_none(),
-            "the upgrade did not wait for the check"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&gen_path).unwrap(),
-            PAUSING_GENERATOR
-        );
-
-        std::fs::write(pause.join("resume"), "").unwrap();
-        let out = check.wait_with_output().unwrap();
-        assert_tlc_alias_trace(&out);
-        let upgraded = upgrade.wait_with_output().unwrap();
-        assert!(upgraded.status.success(), "{}", text(&upgraded));
-        assert!(
-            String::from_utf8_lossy(&upgraded.stderr).contains("waiting for running checks"),
-            "{}",
-            text(&upgraded)
-        );
-        assert_eq!(
-            std::fs::read_to_string(&gen_path).unwrap(),
-            fake_binary("tla-gpu-gen", "99.0.0")
-        );
-
-        // WARPSPEC_GEN in a directory no upgrade locks, replaced by a copy after generating
-        let external = t.path().join(format!("external-{backend}"));
-        std::fs::create_dir_all(&external).unwrap();
-        let gen_path = external.join("tla-gpu-gen");
-        write_exe(&gen_path, PAUSING_GENERATOR);
-        let pause = t.path().join(format!("pause-external-{backend}"));
-        let check = paused_alias_check(
-            env!("CARGO_BIN_EXE_warpspec").as_ref(),
-            &gen_path,
-            true,
-            &pause,
-            backend,
-        );
-        let replacement = external.join("replacement");
-        write_exe(&replacement, PAUSING_GENERATOR);
-        std::fs::rename(&replacement, &gen_path).unwrap();
-        std::fs::write(pause.join("resume"), "").unwrap();
-        let out = check.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(report["trace"], serde_json::Value::Null, "{}", text(&out));
-        assert!(
-            report.to_string().contains("changed while the check ran"),
-            "{}",
-            text(&out)
-        );
-    }
-}
-
-/// A stable `WARPSPEC_GEN` launcher whose underlying generator binary is swapped between model
-/// generation and ALIAS evaluation stops cleanly (exit 1, no trace) on both CPU backends
-#[cfg(unix)]
-#[test]
-fn launcher_swapped_underlying_generator_stops_check_cleanly() {
-    let t = tmp();
-    let spec = harness::repo().join("cli/tests/specs/AliasTraceLen.tla");
-    let alternate = t.path().join("AliasTraceLen.tla");
-    std::fs::write(
-        &alternate,
-        std::fs::read_to_string(&spec)
-            .unwrap()
-            .replace("Len(Trace)", "Len(Trace) + 100"),
-    )
-    .unwrap();
-    let real_gen = harness::generator();
-
-    for backend in ["jit", "rustc"] {
-        let work = t.path().join(format!("work-{backend}"));
-        let bindir = work.join("bin");
-        std::fs::create_dir_all(&bindir).unwrap();
-        let exe = install_alone(&bindir);
-        let gen_path = bindir.join("tla-gpu-gen");
-        std::fs::copy(real_gen, &gen_path).unwrap();
-
-        let ready = work.join("ready");
-        let resume = work.join("resume");
-        let launcher = work.join("launcher");
-        write_exe(
-            &launcher,
-            &format!(
-                "#!/bin/sh\n\
-                 \"{}\" \"$@\"\n\
-                 result=$?\n\
-                 if [ ! -e \"{}\" ]; then\n\
-                   : > \"{}\"\n\
-                   while [ ! -e \"{}\" ]; do sleep 0.02; done\n\
-                 fi\n\
-                 exit \"$result\"\n",
-                gen_path.display(),
-                ready.display(),
-                ready.display(),
-                resume.display(),
-            ),
-        );
-
-        let check = Command::new(&exe)
-            .arg("check")
-            .arg(&spec)
-            .args([
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--threads",
-                "1",
-                "--json",
-            ])
-            .args(["--cache-dir"])
-            .arg(harness::cache_dir())
-            .env("WARPSPEC_GEN", &launcher)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !ready.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(ready.exists(), "launcher did not reach pause on {backend}");
-
-        // swap the underlying generator in `bindir` while the launcher file itself is untouched
-        let replacement = work.join("replacement-gen");
-        write_exe(
-            &replacement,
-            &format!(
-                "#!/bin/sh\n\
-                 case \" $* \" in\n\
-                   *\" --eval-alias \"*) shift; set -- \"{}\" \"$@\" ;;\n\
-                 esac\n\
-                 exec \"{}\" \"$@\"\n",
-                alternate.display(),
-                real_gen.display(),
-            ),
-        );
-        std::fs::rename(&replacement, &gen_path).unwrap();
-        std::fs::write(&resume, "").unwrap();
-
-        let out = check.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(1), "{backend}: {}", text(&out));
-        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(report["trace"], serde_json::Value::Null, "{}", text(&out));
-        assert!(
-            report.to_string().contains("changed while the check ran"),
-            "{}",
-            text(&out)
-        );
-    }
-}
-
-/// A sibling CLI that starts while an upgrade holds the install lock and replaces both binaries
-/// stops cleanly after acquiring the lock instead of running the new generator
-#[cfg(unix)]
-#[test]
-fn sibling_cli_replaced_before_lock_acquired_stops_cleanly() {
-    let t = tmp();
-    let bindir = t.path().join("bin");
-    std::fs::create_dir_all(&bindir).unwrap();
-    let exe = install_alone(&bindir);
-    let gen_path = bindir.join("tla-gpu-gen");
-    std::fs::copy(harness::generator(), &gen_path).unwrap();
-
-    // hold the exclusive upgrade lock before launching the old sibling CLI
-    let lock_path = bindir.join(".warpspec-upgrade.lock");
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .unwrap();
-    lock_file.lock().unwrap();
-
-    let mut check = Command::new(&exe)
-        .arg("check")
-        .arg(harness::repo().join("cli/tests/specs/AliasTraceLen.tla"))
-        .args(["--cpu", "--cpu-backend", "jit", "--threads", "1", "--json"])
-        .args(["--cache-dir"])
-        .arg(harness::cache_dir())
-        .env_remove("WARPSPEC_GEN")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-
-    // give the child time to block on the shared upgrade lock
-    std::thread::sleep(std::time::Duration::from_millis(250));
-    assert!(
-        check.try_wait().unwrap().is_none(),
-        "sibling CLI did not wait on the upgrade lock"
-    );
-
-    // replace both binaries in `bindir` while holding the exclusive lock, then release it
-    let new_gen = bindir.join("tla-gpu-gen.new");
-    std::fs::copy(harness::generator(), &new_gen).unwrap();
-    std::fs::rename(&new_gen, &gen_path).unwrap();
-    let new_cli = bindir.join("warpspec.new");
-    std::fs::copy(env!("CARGO_BIN_EXE_warpspec"), &new_cli).unwrap();
-    std::fs::rename(&new_cli, &exe).unwrap();
-    drop(lock_file);
-
-    let out = check.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["trace"], serde_json::Value::Null, "{}", text(&out));
-    assert!(
-        report
-            .to_string()
-            .contains("was replaced before this check acquired the upgrade lock"),
-        "{}",
-        text(&out)
-    );
-}
-
-/// A generator reinstalled with the same bytes (a new inode and times) still answers a check
-/// whose model it finds in the cache: the cache key names the generator by its bytes, and the
-/// running file's identity is held only within one check, so the warm retry's ALIAS trace is
-/// the cold run's on both CPU backends
+/// A warpspec binary reinstalled with the same bytes (a new inode and times) still answers a
+/// check whose model it finds in the cache: the cache key names the binary by its bytes, so
+/// the warm retry's ALIAS trace matches the cold run's on both CPU backends
 #[cfg(unix)]
 #[test]
 fn byte_identical_reinstall_keeps_warm_alias_checks() {
@@ -1741,8 +1392,6 @@ fn byte_identical_reinstall_keeps_warm_alias_checks() {
         let work = t.path().join(format!("work-{backend}"));
         let bindir = work.join("bin");
         let exe = install_alone(&bindir);
-        let gen_path = bindir.join(format!("tla-gpu-gen{EXE}"));
-        std::fs::copy(harness::generator(), &gen_path).unwrap();
         let cache = work.join("cache");
         let check = || {
             let out = Command::new(&exe)
@@ -1751,7 +1400,6 @@ fn byte_identical_reinstall_keeps_warm_alias_checks() {
                 .args(["--cpu", "--cpu-backend", backend, "--threads", "1"])
                 .args(["--json", "--cache-dir"])
                 .arg(&cache)
-                .env_remove("WARPSPEC_GEN")
                 .output()
                 .unwrap();
             let report: serde_json::Value = serde_json::from_slice(&out.stdout)
@@ -1769,9 +1417,9 @@ fn byte_identical_reinstall_keeps_warm_alias_checks() {
         assert_ne!(cold["alias"], serde_json::Value::Null, "{backend}: {cold}");
 
         // reinstall the same bytes through a rename, as an installer does
-        let staged = bindir.join("tla-gpu-gen.new");
-        std::fs::copy(harness::generator(), &staged).unwrap();
-        std::fs::rename(&staged, &gen_path).unwrap();
+        let staged = bindir.join("warpspec.new");
+        std::fs::copy(env!("CARGO_BIN_EXE_warpspec"), &staged).unwrap();
+        std::fs::rename(&staged, &exe).unwrap();
 
         for attempt in 0..2 {
             let (out, warm) = check();
@@ -1784,83 +1432,6 @@ fn byte_identical_reinstall_keeps_warm_alias_checks() {
             assert_eq!(warm["cache"]["hit"], true, "{backend}: {warm}");
             for field in ["result", "trace", "alias"] {
                 assert_eq!(warm[field], cold[field], "{backend} {field}: {warm}");
-            }
-        }
-    }
-}
-
-/// Auto-widening generates each wider layout with the generator the narrow one came from, so
-/// a `WARPSPEC_GEN` launcher that runs another generator binary for the wider layout stops
-/// the check (exit 1, no verdict or trace) on both CPU backends, and one that runs the same
-/// binary for both widens to TLC's count
-#[cfg(unix)]
-#[test]
-fn widening_never_switches_generators() {
-    let t = tmp();
-    let specs = harness::repo().join("cli/tests/specs");
-    let gen_a = t.path().join("gen-a");
-    let gen_b = t.path().join("gen-b");
-    std::fs::copy(harness::generator(), &gen_a).unwrap();
-    std::fs::copy(harness::generator(), &gen_b).unwrap();
-    // the wider layout's generator reads a spec that counts to 64 rather than 100
-    let alternate = t.path().join("alternate");
-    std::fs::create_dir_all(&alternate).unwrap();
-    let original = std::fs::read_to_string(specs.join("WidenCount.tla")).unwrap();
-    let edited = original.replace("x < 100", "x < 64");
-    assert_ne!(edited, original, "WidenCount counts to 100");
-    std::fs::write(alternate.join("WidenCount.tla"), edited).unwrap();
-    std::fs::copy(
-        specs.join("WidenCount.cfg"),
-        alternate.join("WidenCount.cfg"),
-    )
-    .unwrap();
-
-    for (wide, code) in [(&gen_b, 1), (&gen_a, 0)] {
-        let launcher = t.path().join("launcher");
-        let wide_args = if wide == &gen_b {
-            format!(
-                "shift 2; exec \"{}\" \"{}\" \"{}\" \"$@\"",
-                wide.display(),
-                alternate.join("WidenCount.tla").display(),
-                alternate.join("WidenCount.cfg").display()
-            )
-        } else {
-            format!("exec \"{}\" \"$@\"", wide.display())
-        };
-        write_exe(
-            &launcher,
-            &format!(
-                "#!/bin/sh\n\
-                 case \" $* \" in\n\
-                   *' --int-bits 10 '*) {wide_args} ;;\n\
-                   *) exec \"{}\" \"$@\" ;;\n\
-                 esac\n",
-                gen_a.display()
-            ),
-        );
-        for backend in ["jit", "rustc"] {
-            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-                .arg("check")
-                .arg(specs.join("WidenCount.tla"))
-                .args(["--cpu", "--cpu-backend", backend, "--threads", "1"])
-                .args(["--json", "--cache-dir"])
-                .arg(t.path().join("cache"))
-                .env("WARPSPEC_GEN", &launcher)
-                .output()
-                .unwrap();
-            let what = format!("{backend} wide={}: {}", wide.display(), text(&out));
-            assert_eq!(out.status.code(), Some(code), "{what}");
-            let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-            if code == 0 {
-                assert_eq!(report["result"], "ok", "{what}");
-                assert_eq!(report["stats"]["distinct"], 101, "{what}");
-            } else {
-                assert_eq!(report["result"], "stopped", "{what}");
-                assert_eq!(report["trace"], serde_json::Value::Null, "{what}");
-                assert!(
-                    report.to_string().contains("changed while the check ran"),
-                    "{what}"
-                );
             }
         }
     }

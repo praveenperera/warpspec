@@ -18,7 +18,7 @@ fn regress(name: &str) -> PathBuf {
 }
 
 fn generate(spec: &Path, cfg: &Path, out: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+    Command::new(env!("CARGO_BIN_EXE_warpspec-gen"))
         .arg(spec)
         .arg(cfg)
         .arg(out)
@@ -78,7 +78,7 @@ fn generate_within(spec: &Path, cfg: &Path, bits: Option<u32>, limit: Duration) 
     let name = cfg.file_stem().unwrap().to_string_lossy().to_lowercase();
     let out = dir.join(format!("{name}-{bits:?}.rs"));
     let start = Instant::now();
-    let g = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+    let g = Command::new(env!("CARGO_BIN_EXE_warpspec-gen"))
         .arg(spec)
         .arg(cfg)
         .arg(&out)

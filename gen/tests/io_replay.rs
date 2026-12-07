@@ -20,7 +20,7 @@ Next == UNCHANGED x
 "#;
 
 fn generate(dir: &Path, extra: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+    Command::new(env!("CARGO_BIN_EXE_warpspec-gen"))
         .args(["Rp.tla", "Rp.cfg", "out.rs"])
         .args(extra)
         .current_dir(dir)
@@ -179,7 +179,7 @@ fn an_after_check_evaluation_never_runs_a_startup_process_again() {
     assert_eq!(rec["times"].as_object().map(|m| m.len()), Some(1), "{rec}");
 
     let eval = |record: &str| {
-        Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+        Command::new(env!("CARGO_BIN_EXE_warpspec-gen"))
             .args(["Rp.tla", "Rp.cfg", "alias.json", "--io-replay", record])
             .args(["--eval-alias", "req.json"])
             .current_dir(dir)
@@ -219,7 +219,7 @@ fn an_after_check_evaluation_never_writes_over_its_replay_record() {
     let record = r#"{"files":{},"ran":{},"seen":{},"probed":{}}"#;
     for flag in ["--eval-alias", "--eval-postcondition", "--explain-error"] {
         std::fs::write(dir.join("rec.json"), record).expect("write the record");
-        let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec-gen"))
             .args(["Rp.tla", "Rp.cfg", "rec.json", "--io-replay", "rec.json"])
             .args([flag, "req.json", "--meta-out", "meta.json"])
             .current_dir(dir)

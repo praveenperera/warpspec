@@ -70,10 +70,10 @@ impl Cause {
             }
             Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { site, .. })) => {
                 Some(match site {
-                    Some(0 | tla_gpu_host::generated::GENERATED_SITE) => Cause::EvalError,
-                    Some(tla_gpu_host::generated::FORK_SITE) => Cause::Fork,
-                    Some(tla_gpu_host::generated::TRUNCATED_SITE) => Cause::Site(Site {
-                        id: tla_gpu_host::generated::TRUNCATED_SITE,
+                    Some(0 | warpspec_host::generated::GENERATED_SITE) => Cause::EvalError,
+                    Some(warpspec_host::generated::FORK_SITE) => Cause::Fork,
+                    Some(warpspec_host::generated::TRUNCATED_SITE) => Cause::Site(Site {
+                        id: warpspec_host::generated::TRUNCATED_SITE,
                         kind: SiteKind::Cut,
                         at: "Append".into(),
                         detail: "the capacity its CONSTRAINT's cap gives it".into(),

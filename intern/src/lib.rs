@@ -21,7 +21,7 @@
 //!
 //! The operators (`rt_*`) follow TLC's evaluation, errors included ([`RtError`]), and have
 //! C counterparts in [`ffi`] for models compiled to C or by Cranelift. [`gm`] is the runtime
-//! that models `tla-gpu-gen` generates call for state variables holding interned values
+//! that models `warpspec-gen` generates call for state variables holding interned values
 
 mod arena;
 mod error;

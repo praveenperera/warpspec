@@ -2,8 +2,8 @@
 //!
 //! The searches publish what they have counted into one meter for the process: the CPU
 //! runner as `warpspec-progress {...}` lines on its stderr ([`runner_line`], which
-//! `tla_gpu_host::progress` writes when [`RUNNER_ENV`] is set), the CPU drivers running in
-//! this process through `tla_gpu_host::progress`'s hook ([`from_drivers`]), and the in-process
+//! `warpspec_host::progress` writes when [`RUNNER_ENV`] is set), the CPU drivers running in
+//! this process through `warpspec_host::progress`'s hook ([`from_drivers`]), and the in-process
 //! GPU searches through a plain function hook ([`gpu_hook`]). A search that stopped pauses the
 //! meter while its counterexample is built, so no report shows its counts as if it still ran. While a [`Reporter`] lives, a background
 //! thread reads the meter on its own schedule and hands the latest counts to a [`Render`]:
@@ -253,8 +253,8 @@ pub fn gpu_hook() -> Option<fn(u64, u64, u64, u64)> {
 
 /// Takes a count from drivers running in this process (`zero_rustc::inproc`), as
 /// [`runner_line`] takes one a runner child writes
-pub fn from_drivers(e: tla_gpu_host::progress::Event) {
-    use tla_gpu_host::progress::{Event, Snapshot as Host};
+pub fn from_drivers(e: warpspec_host::progress::Event) {
+    use warpspec_host::progress::{Event, Snapshot as Host};
     let s = match e {
         Event::Paused => return pause(),
         Event::Count(s) => s,

@@ -217,7 +217,7 @@ impl Drop for SpillDir {
 fn run(model: &str, threads: usize, sizing: Sizing) -> Outcome {
     let spill = SpillDir::new();
     let dir = &spill.0;
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tla-gpu-host"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec-host"));
     cmd.args([
         "gen-cpu-bfs",
         "--model",
@@ -227,7 +227,7 @@ fn run(model: &str, threads: usize, sizing: Sizing) -> Outcome {
         "--skip-liveness",
     ])
     .args(sizing.args(dir.to_str().unwrap()));
-    let out = cmd.output().expect("run tla-gpu-host");
+    let out = cmd.output().expect("run warpspec-host");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),

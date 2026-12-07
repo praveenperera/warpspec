@@ -13,12 +13,12 @@ use serde_json::Value;
 const PAUSE_AT: &str = "TLAGPU_PAUSE_AT_DEPTH";
 
 fn host(args: &[&str], pause_at: Option<u64>) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tla-gpu-host"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec-host"));
     cmd.args(args).env_remove(PAUSE_AT);
     if let Some(d) = pause_at {
         cmd.env(PAUSE_AT, d.to_string());
     }
-    cmd.output().expect("run tla-gpu-host")
+    cmd.output().expect("run warpspec-host")
 }
 
 fn json(o: &Output) -> Value {
@@ -401,7 +401,7 @@ fn an_interrupted_save_leaves_the_last_checkpoint() {
     // a run killed at any moment, mid-save included, leaves a checkpoint that resumes exactly
     for wait_ms in [40, 150, 400] {
         let dir = fresh(&format!("killed-{wait_ms}"));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tla-gpu-host"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
             .args(["gen-cpu-bfs", "--model", "lm_c6", "--threads", "2", "--skip-liveness", "--compact", "131072", "--checkpoint", s(&dir), "--checkpoint-interval", "0"])
             .env_remove(PAUSE_AT)
             .stdout(Stdio::null())
@@ -425,7 +425,7 @@ fn an_interrupted_save_leaves_the_last_checkpoint() {
 #[test]
 fn sigterm_pauses_at_the_next_level() {
     let dir = fresh("sigterm");
-    let child = Command::new(env!("CARGO_BIN_EXE_tla-gpu-host"))
+    let child = Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
         .args(["gen-cpu-bfs", "--model", "lm_c6", "--threads", "1", "--skip-liveness", "--checkpoint", s(&dir), "--checkpoint-interval", "0"])
         .env_remove(PAUSE_AT)
         .stdout(Stdio::piped())

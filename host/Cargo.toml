@@ -1,5 +1,5 @@
 [package]
-name = "tla-gpu-host"
+name = "warpspec-host"
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -9,11 +9,11 @@ publish = false
 
 # the drivers, compiled once per feature set; a runner (src/main.rs) adds only its models
 [lib]
-name = "tla_gpu_host"
+name = "warpspec_host"
 path = "src/lib.rs"
 
 [[bin]]
-name = "tla-gpu-host"
+name = "warpspec-host"
 path = "src/main.rs"
 
 [features]

@@ -5,8 +5,7 @@
 //
 //   node npm/scripts/npm.mjs version X.Y.Z          set the crates' and every package's version
 //   node npm/scripts/npm.mjs check-versions [vX.Y.Z] the packages agree with the crates (and tag)
-//   node npm/scripts/npm.mjs stage TARGET DIR       copy DIR's warpspec and tla-gpu-gen (.exe on
-//                                                    Windows) into
+//   node npm/scripts/npm.mjs stage TARGET DIR       copy DIR's warpspec (.exe on Windows) into
 //                                                    TARGET's package, plus the license files
 //   node npm/scripts/npm.mjs prepare vX.Y.Z         stage every target from that GitHub release
 //   node npm/scripts/npm.mjs smoke [--cache-dir D]  pack, install and run the host's packages
@@ -26,7 +25,7 @@ const MAIN = "warpspec";
 // the platform packages live under a scope, since npm's spam check refuses some unscoped names
 const SCOPE = "@warpspec";
 const REPO = "praveenperera/warpspec";
-const BINARIES = ["warpspec", "tla-gpu-gen"];
+const BINARIES = ["warpspec"];
 const LICENSES = ["LICENSE", "THIRD_PARTY_LICENSES.md"];
 const PREPARED = path.join(PACKAGES, ".prepared.json");
 
@@ -732,7 +731,7 @@ function stageLicenses(/** @type {string} */ dir) {
 /** Copies `from`'s binaries into `name`'s package, returning their checksums by binary */
 function stage(/** @type {string | undefined} */ name, /** @type {string | undefined} */ from) {
   const { dir, exe } = target(name);
-  if (!from) die("stage needs the directory holding warpspec and tla-gpu-gen");
+  if (!from) die("stage needs the directory holding warpspec");
   /** @type {Record<string, string>} */
   const sums = {};
   for (const bin of BINARIES) {
@@ -944,9 +943,7 @@ function smoke(args) {
       if (!platform.files.includes(bin + exe)) die(`the ${platformDir} tarball has no ${bin + exe}`);
     }
 
-    // no WARPSPEC_GEN, so warpspec must find the tla-gpu-gen beside it
     const env = { ...process.env, WARPSPEC_NO_GPU: "1" };
-    delete env.WARPSPEC_GEN;
     delete env.WARPSPEC_CACHE_DIR;
     // the JIT assertion below checks the default backend, not one the caller picked
     delete env.WARPSPEC_CPU_BACKEND;

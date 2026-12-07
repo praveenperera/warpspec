@@ -346,7 +346,7 @@ pub struct ValidateTracesArgs {
     /// report's `spec` and `cfg` fields name its model
     #[arg(long, conflicts_with = "cfgs")]
     pub report: Vec<PathBuf>,
-    /// The warpspec binary, with tla-gpu-gen beside it (default:
+    /// The warpspec binary (default:
     /// $CARGO_TARGET_DIR/release/warpspec, else target/release/warpspec)
     #[arg(long, env = "WARPSPEC_BIN")]
     pub warpspec: Option<PathBuf>,
@@ -447,7 +447,7 @@ pub struct TlcSuiteArgs {
     /// only its test-model directory, unless it is there already
     #[arg(long, conflicts_with = "test_model")]
     pub fetch: bool,
-    /// The warpspec binary, with tla-gpu-gen beside it (default:
+    /// The warpspec binary (default:
     /// $CARGO_TARGET_DIR/release/warpspec, else target/release/warpspec)
     #[arg(long, env = "WARPSPEC_BIN")]
     pub warpspec: Option<PathBuf>,
@@ -517,7 +517,7 @@ pub struct SuiteArgs {
     /// genlive
     #[arg(default_value = "check,bench,fp")]
     pub phases: Phases,
-    /// The host binary (default ~/.cache/tla-gpu/target-host-gpu/release/tla-gpu-host)
+    /// The host binary (default ~/.cache/tla-gpu/target-host-gpu/release/warpspec-host)
     #[arg(long, env = "TLAGPU_BIN")]
     pub bin: Option<PathBuf>,
     /// Run only the dry pass; GPU_RUN_DRY=1 does the same

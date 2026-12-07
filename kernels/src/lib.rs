@@ -1,5 +1,5 @@
 //! GPU breadth-first exploration of hand-compiled EWD998 and LamportMutex and of the
-//! models tla-gpu-gen wrote (model/gen), plus a fingerprint-set insert benchmark
+//! models warpspec-gen wrote (model/gen), plus a fingerprint-set insert benchmark
 //!
 //! The `builtin-models` feature compiles those (`cargo xtask build ptx`, for host/'s own
 //! runs); without it the crate compiles only the shared device code and the models
@@ -423,7 +423,7 @@ pub unsafe fn lamport_expand_inline(
     unsafe { flush(stats, sink.gen_all, sink.gen_in, sink.added, sink.err) };
 }
 
-// models tla-gpu-gen wrote; each gets its kernels from `gen_kernels!`
+// models warpspec-gen wrote; each gets its kernels from `gen_kernels!`
 const ERR_DEADLOCK: u64 = 16;
 /// The compact visited set had no free entry for a new state; the level table's own
 /// exhaustion stays ERR_TABLE_FULL
@@ -1061,7 +1061,7 @@ macro_rules! gen_live_kernels {
     };
 }
 
-// the models tla-gpu-gen wrote from the specs and cfgs (cargo xtask gen models), which host/'s
+// the models warpspec-gen wrote from the specs and cfgs (cargo xtask gen models), which host/'s
 // non-sweep build runs beside the hand-written ones
 #[cfg(feature = "builtin-models")]
 gen_kernels! {

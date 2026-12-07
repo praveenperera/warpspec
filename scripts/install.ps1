@@ -1,5 +1,4 @@
-# Install the warpspec command and its generator, tla-gpu-gen, from GitHub Releases on
-# Windows x64.
+# Install warpspec from GitHub Releases on Windows x64.
 #
 # One-liner (PowerShell), run in a scope of its own so the script's preferences stay there:
 #   & ([scriptblock]::Create((irm https://github.com/praveenperera/warpspec/releases/latest/download/install.ps1)))
@@ -40,7 +39,7 @@ if ($PSVersionTable.PSVersion.Major -lt 6) {
 $Bin = "warpspec.exe"
 $Gen = "tla-gpu-gen.exe"
 $Target = "x86_64-pc-windows-msvc"
-$FromSource = "cargo install --locked --git https://github.com/$Git warpspec tla-gpu-gen"
+$FromSource = "cargo install --locked --git https://github.com/$Git warpspec"
 
 function Say([string]$Message) {
     [Console]::Error.WriteLine("install.ps1: $Message")
@@ -101,7 +100,7 @@ function Resolve-Dir([string]$Path) {
 
 if ($Help) {
     @"
-Install a binary release of the warpspec command and tla-gpu-gen from GitHub on Windows x64.
+Install a binary release of warpspec from GitHub on Windows x64.
 
 Usage:
     & ([scriptblock]::Create((irm https://github.com/$Git/releases/latest/download/install.ps1)))
@@ -176,16 +175,31 @@ try {
     } catch {
         Fail "failed to extract ${archive}: $($_.Exception.Message)"
     }
-    foreach ($b in @($Bin, $Gen)) {
-        if (-not (Test-Path -LiteralPath (Join-Path $extracted $b) -PathType Leaf)) {
-            Fail "$archive does not contain $b"
+    if (-not (Test-Path -LiteralPath (Join-Path $extracted $Bin) -PathType Leaf)) {
+        Fail "$archive does not contain $Bin"
+    }
+    $hasGen = Test-Path -LiteralPath (Join-Path $extracted $Gen) -PathType Leaf
+    if (-not $hasGen) {
+        $genKind = ""
+        try {
+            $genKind = (& (Join-Path $extracted $Bin) upgrade --print-generator 2>$null | Out-String).Trim()
+        } catch {
+            $genKind = ""
+        }
+        if ($genKind -ne "generator: builtin") {
+            Fail "$archive does not contain $Gen"
         }
     }
 
     Say "Installing to: $To"
     New-Item -ItemType Directory -Force -Path $To | Out-Null
-    Install-Binaries $extracted $To @($Gen, $Bin)
-    Say "installed $Bin and $Gen $Tag to $To"
+    if ($hasGen) {
+        Install-Binaries $extracted $To @($Gen, $Bin)
+        Say "installed $Bin and $Gen $Tag to $To"
+    } else {
+        Install-Binaries $extracted $To @($Bin)
+        Say "installed $Bin $Tag to $To"
+    }
 
     if ($SkillDir) {
         $SkillDir = Resolve-Dir $SkillDir

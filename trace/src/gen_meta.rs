@@ -1,4 +1,4 @@
-//! What a `tla-gpu-gen` run tells warpspec, as typed JSON in the file `--meta-out` names
+//! What a `warpspec-gen` run tells warpspec, as typed JSON in the file `--meta-out` names
 //!
 //! The generator's stderr carries spec text (strings, record keys, printed values), so warpspec
 //! never reads a control fact from it: a string spelling one of its lines could otherwise

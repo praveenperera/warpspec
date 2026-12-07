@@ -12,7 +12,7 @@
 
 use std::process::Command;
 
-use crate::harness::{cache_dir, generator, repo, stdout};
+use crate::harness::{cache_dir, repo, stdout};
 
 /// What `warpspec tlc` gives on one CPU backend: its exit code and lines it prints once
 struct Want {
@@ -314,7 +314,6 @@ fn max_set_size_bounds_only_the_sets_tlc_lists() {
             let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .args(["tlc", "-workers", "1", "-maxSetSize", w.max_set_size, &spec])
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
-                .env("WARPSPEC_GEN", generator())
                 .env("WARPSPEC_NO_GPU", "1")
                 .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
                 .current_dir(repo())

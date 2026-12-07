@@ -13,12 +13,12 @@ use serde_json::Value;
 /// checker error; any other code, such as a sanitizer's report after the checker's verdict,
 /// fails the test here
 fn host(args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-host")).args(args).output().expect("run tla-gpu-host");
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec-host")).args(args).output().expect("run warpspec-host");
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
     match out.status.code() {
         Some(0) => (true, stdout, stderr),
         Some(1) => (false, stdout, stderr),
-        other => panic!("tla-gpu-host {args:?} exited {other:?}:\n{stderr}"),
+        other => panic!("warpspec-host {args:?} exited {other:?}:\n{stderr}"),
     }
 }
 
@@ -193,11 +193,11 @@ fn forced_liveness_spills_match_the_pass_in_memory() {
 #[test]
 fn a_bad_liveness_budget_stops_only_the_runs_that_use_it() {
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_tla-gpu-host"))
+        Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
             .args([&["gen-cpu-bfs", "--model", "live_counter", "--no-trace"][..], extra].concat())
             .env("WARPSPEC_LIVE_SPILL_RAM", "lots")
             .output()
-            .expect("run tla-gpu-host")
+            .expect("run warpspec-host")
     };
     let used = run(&[]);
     assert_eq!(used.status.code(), Some(1));

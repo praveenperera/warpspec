@@ -7,15 +7,15 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
-# `cargo binstall --git https://github.com/praveenperera/warpspec warpspec tla-gpu-gen`
-# installs both binaries from the GitHub release archive (.github/workflows/release.yml),
-# which holds them at its root
+# `cargo binstall --git https://github.com/praveenperera/warpspec warpspec`
+# installs the binary from the GitHub release archive (.github/workflows/release.yml),
+# which holds it at its root
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/warpspec-v{ version }-{ target }.tar.gz"
 bin-dir = "{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
 
-# Windows ships a .zip, which holds warpspec.exe and tla-gpu-gen.exe
+# Windows ships a .zip, which holds warpspec.exe
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
 pkg-url = "{ repo }/releases/download/v{ version }/warpspec-v{ version }-{ target }.zip"
 pkg-fmt = "zip"
@@ -39,10 +39,11 @@ sha2 = "0.10"
 toml = "1"
 # the CPU drivers, run in-process over models compiled without rustc (src/zero_rustc.rs); the
 # sweep feature keeps the repository's own models out, and lean the ablation drivers
-tla-gpu-host = { path = "../host", features = ["dynamic", "sweep", "lean"] }
+warpspec-host = { path = "../host", features = ["dynamic", "sweep", "lean"] }
 warpspec-cranelift = { path = "../cranelift" }
 # versioned even before the fold, so package-check gains no blocker for it
 warpspec-cachefile = { workspace = true }
+warpspec-gen = { workspace = true }
 warpspec-cuda = { path = "../cuda" }
 warpspec-lir = { path = "../lir" }
 # reads the cfg's ALIAS, which the traces are printed through, and the cfg's syntax before

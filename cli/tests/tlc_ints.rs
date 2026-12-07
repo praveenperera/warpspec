@@ -13,7 +13,7 @@ mod harness;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use harness::{cache_dir, generator, json, repo, run, stdout};
+use harness::{cache_dir, json, repo, run, stdout};
 
 const DIR: &str = "cli/tests/specs/tlc_ints";
 
@@ -428,7 +428,6 @@ fn warpspec_tlc(c: &Case, tool: bool) -> Output {
     }
     cmd.args(["-config", &format!("{}.cfg", c.cfg)])
         .arg(format!("{DIR}/{}", c.spec))
-        .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
         .current_dir(repo())

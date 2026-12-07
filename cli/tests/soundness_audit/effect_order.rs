@@ -8,7 +8,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::harness::{generator, json, repo, run, stdout};
+use crate::harness::{gen_cmd, json, repo, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// B fails on x = 1, Init's first state, and A on x = 2: TLC 2026.11.28 with one worker
@@ -264,7 +264,7 @@ fn a_table_short_of_room_keeps_tlcs_print_order() {
     // must grow it in place and check each successor as it is admitted, with or without a
     // checkpoint, not defer the checks until Next returns
     let model = dir.path().join("model.rs");
-    let generated = Command::new(generator())
+    let generated = gen_cmd()
         .arg(&tla)
         .arg(&cfg)
         .arg(&model)

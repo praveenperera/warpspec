@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use harness::{cache_dir, counts, generator, json, repo, run, stdout, target, tier0, warpspec};
+use harness::{cache_dir, counts, gen_cmd, json, repo, run, stdout, target, tier0, warpspec};
 
 #[test]
 fn ewd998_n3_matches_tlc_in_human_and_json_output() {
@@ -391,7 +391,7 @@ fn a_continued_search_keeps_a_pruned_failure_through_a_spill() {
     let spec = "cli/tests/specs/ContinueSpill.tla";
     // the JIT, through the runner command line `check` hands it
     let model = dir.join("model.rs");
-    let lowered = Command::new(generator())
+    let lowered = gen_cmd()
         .arg(repo().join(spec))
         .arg(repo().join("cli/tests/specs/ContinueSpill.cfg"))
         .arg(&model)
@@ -977,7 +977,6 @@ fn a_deeply_nested_model_checks_and_traces_on_a_small_main_stack() {
         .args(["--cpu", "--cpu-backend", "jit", "--threads", "1", "--json"])
         .arg("--cache-dir")
         .arg(dir.path().join("cache"))
-        .env("WARPSPEC_GEN", generator())
         .current_dir(repo());
     // SAFETY: setrlimit is a plain system call, safe between fork and exec
     unsafe {
@@ -1340,7 +1339,6 @@ fn a_pruned_runtime_tree_is_rewritten() {
         cmd.args(["check", spec, "--cpu", "--cpu-backend", backend, "--json"])
             .arg("--cache-dir")
             .arg(cache.path())
-            .env("WARPSPEC_GEN", generator())
             .current_dir(repo());
         json(&cmd.output().expect("run warpspec"))
     };
@@ -1382,7 +1380,6 @@ fn a_pruned_runtime_tree_is_rewritten() {
                 ])
                 .arg("--cache-dir")
                 .arg(&cache_dir)
-                .env("WARPSPEC_GEN", generator())
                 .current_dir(repo());
                 barrier.wait();
                 json(&cmd.output().expect("run warpspec"))
@@ -3102,7 +3099,6 @@ fn cuda_oxide_refuses_a_model_with_pruned_checks() {
             .args(extra)
             .arg("--cache-dir")
             .arg(&cache)
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_CUDA_BACKEND", "oxide")
             .env("WARPSPEC_ARCH", "sm_120")
             .env("PATH", &path)
@@ -3155,7 +3151,6 @@ fn nvrtc_check_of(spec: &[&str], cache: &Path, extra: &[&str]) -> Command {
         .args(extra)
         .arg("--cache-dir")
         .arg(cache)
-        .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_ARCH", "sm_120")
         .env_remove("WARPSPEC_CUDA_BACKEND")
         .env_remove("WARPSPEC_NO_GPU")
@@ -3591,7 +3586,6 @@ fn nvrtc_builds_kernels_ahead_without_a_gpu() {
             ])
             .arg("--cache-dir")
             .arg(cache.path())
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_ARCH", &arch)
             .env("WARPSPEC_CUDA_BACKEND", "nvrtc")
             .env_remove("WARPSPEC_NO_GPU")
@@ -3662,7 +3656,6 @@ fn nvrtc_names_a_target_it_does_not_support() {
         ])
         .arg("--cache-dir")
         .arg(cache.path())
-        .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_ARCH", "sm_10")
         .env("WARPSPEC_CUDA_BACKEND", "nvrtc")
         .env_remove("WARPSPEC_NO_GPU")
@@ -3694,7 +3687,6 @@ fn a_cuda_violation_is_traced_without_cargo() {
         .args(["check", "cli/tests/specs/Jugs.tla", "--gpu", "--json"])
         .arg("--cache-dir")
         .arg(cache.path())
-        .env("WARPSPEC_GEN", generator())
         // cargo and rustup live under ~/.cargo/bin, which this PATH leaves out
         .env("PATH", "/usr/bin:/bin")
         .env_remove("WARPSPEC_CUDA_BACKEND")
@@ -3739,7 +3731,6 @@ fn pruned_state_checks_run_on_the_gpu() {
             .args(extra)
             .arg("--cache-dir")
             .arg(cache.path())
-            .env("WARPSPEC_GEN", generator())
             .envs(env.iter().copied())
             .env_remove("WARPSPEC_NO_GPU")
             .env_remove("WARPSPEC_INSTALL_NVRTC")
@@ -3838,7 +3829,6 @@ fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
             .args(extra)
             .arg("--cache-dir")
             .arg(cache.path())
-            .env("WARPSPEC_GEN", generator())
             .env_remove("WARPSPEC_CUDA_BACKEND")
             .env_remove("WARPSPEC_NO_GPU")
             .env_remove("WARPSPEC_ARCH")
@@ -3865,7 +3855,7 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
     let dir = tempfile::tempdir().expect("temp dir");
     let generate = |spec: &str, cfg: &str, extra: &[&str]| -> Value {
         let gpu = dir.path().join("gpu.json");
-        let status = Command::new(generator())
+        let status = gen_cmd()
             .arg(repo().join(spec))
             .arg(repo().join(cfg))
             .arg(dir.path().join("model.rs"))
@@ -3973,7 +3963,7 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
     );
 
     // the eligibility file may not take the MSL metadata's place
-    let out = Command::new(generator())
+    let out = gen_cmd()
         .arg(repo().join("specs/regress/LiveCounter.tla"))
         .arg(repo().join("specs/regress/LiveCounter.cfg"))
         .arg(dir.path().join("model.rs"))
@@ -4401,11 +4391,8 @@ mod metal {
 
     /// `warpspec check --gpu` where the only `cargo` and `rustc` on PATH fail
     fn run_without_rust(dir: &Path, args: &[&str]) -> Output {
-        // build the generator first, since that cargo belongs to the test, not to warpspec
-        let generator = generator();
         let mut cmd = warpspec(args);
         cmd.env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
-            .env("WARPSPEC_GEN", generator)
             .env("CARGO", dir.join("cargo"))
             .env("RUSTC", dir.join("rustc"))
             .env_remove("RUSTC_WRAPPER")
@@ -5055,7 +5042,6 @@ State 6: <Send>
                 .args(&args)
                 .arg("--cache-dir")
                 .arg(dir.path())
-                .env("WARPSPEC_GEN", generator())
                 .env_remove("WARPSPEC_CACHE_DIR")
                 .env_remove("WARPSPEC_NO_GPU")
                 .current_dir(repo())
@@ -5485,22 +5471,6 @@ fn usage_error_with_json_prints_one_object() {
     );
 }
 
-#[test]
-fn relative_generator_path_survives_the_spec_directory() {
-    let gen_path = generator();
-    let out = warpspec(&["check", "--cpu", "--json"])
-        .arg(repo().join("cli/tests/specs/Countdown.tla"))
-        .env(
-            "WARPSPEC_GEN",
-            Path::new(".").join(gen_path.file_name().expect("a name")),
-        )
-        .current_dir(gen_path.parent().expect("a directory"))
-        .output()
-        .expect("run warpspec");
-    assert_eq!(out.status.code(), Some(11), "{}", stdout(&out));
-    assert_eq!(json(&out)["result"], "deadlock");
-}
-
 /// A cargo config's build.target moves the runner under target/<triple>/, which must not
 /// leave warpspec copying a missing or stale binary
 #[test]
@@ -5539,7 +5509,6 @@ fn cargo_build_target_config_still_runs_this_spec() {
         ])
         .arg("--cache-dir")
         .arg(&cache)
-        .env("WARPSPEC_GEN", generator())
         .env_remove("WARPSPEC_CACHE_DIR")
         .current_dir(repo())
         .output()
@@ -6141,45 +6110,6 @@ fn unsafe_symmetry_liveness_checks_orbits_as_tlc_does() {
             assert_eq!(v["symmetry_liveness"]["mode"], "orbits", "{backend}: {v}");
         }
     }
-}
-
-/// A generator older than the model's `SYMMETRY` constant, chosen with `WARPSPEC_GEN`, still
-/// gives a model the rustc runner builds and checks: the runner takes a missing `SYMMETRY`
-/// as false, which such a generator, refusing temporal PROPERTIES under SYMMETRY, means
-#[cfg(unix)]
-#[test]
-fn a_model_without_symmetry_const_builds() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::tempdir().expect("a temporary directory");
-    let old = dir.path().join("old-gen");
-    // a script is never cached as a generator, so every check runs it
-    std::fs::write(
-        &old,
-        format!(
-            "#!/bin/sh\n\"{}\" \"$@\" || exit $?\n\
-             grep -q '^pub const SYMMETRY' \"$3\" || exit 97\n\
-             grep -v '^pub const SYMMETRY' \"$3\" > \"$3.old\" && mv \"$3.old\" \"$3\"\n",
-            generator().display()
-        ),
-    )
-    .expect("write the stand-in generator");
-    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755))
-        .expect("make it executable");
-    let o = warpspec(&[
-        "check",
-        "specs/regress/SymSeqRec.tla",
-        "--cpu",
-        "--cpu-backend",
-        "rustc",
-        "--json",
-    ])
-    .env("WARPSPEC_GEN", &old)
-    .output()
-    .expect("run warpspec");
-    let v = json(&o);
-    assert_eq!(o.status.code(), Some(0), "{v}");
-    assert_eq!(counts(&v), (62, 131, 10), "{v}");
 }
 
 /// SYMMETRY over a sparse set, whose permuted members' keys the image sorts again, and over
@@ -6809,7 +6739,6 @@ mod continue_search {
                 .args(["check", spec, "--cpu", "--continue", "--json"])
                 .args(["--cpu-backend", backend, "--cache-dir"])
                 .arg(cache.path())
-                .env("WARPSPEC_GEN", generator())
                 .env("PATH", &path)
                 .env_remove("WARPSPEC_CACHE_DIR")
                 .env_remove("WARPSPEC_CPU_BACKEND")
@@ -7810,7 +7739,6 @@ fn interned_values_keep_a_model_on_the_cpu() {
         cmd.args(["check", spec[0], "--json", "--cache-dir"])
             .arg(&cache)
             .args(extra)
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_ARCH", "sm_120")
             .env("CUDA_VISIBLE_DEVICES", "")
             .env_remove("WARPSPEC_CUDA_BACKEND")
@@ -7839,7 +7767,7 @@ fn interned_values_keep_a_model_on_the_cpu() {
     // the generator alone reports the same blocker for Metal, and writes no MSL
     let dir = tempfile::tempdir().expect("temp dir");
     let (gpu, msl) = (dir.path().join("gpu.json"), dir.path().join("model.metal"));
-    let gen_out = Command::new(generator())
+    let gen_out = gen_cmd()
         .arg(repo().join(spec[0]))
         .arg(repo().join("specs/regress/InternSymSeqs.cfg"))
         .arg(dir.path().join("model.rs"))
@@ -7858,7 +7786,7 @@ fn interned_values_keep_a_model_on_the_cpu() {
 
     // while the CPU lowering, which the Cranelift JIT runs, holds the arena's calls
     let (cpu, lir) = (dir.path().join("cpu.json"), dir.path().join("model.lir"));
-    let gen_out = Command::new(generator())
+    let gen_out = gen_cmd()
         .arg(repo().join(spec[0]))
         .arg(repo().join("specs/regress/InternSym.cfg"))
         .arg(dir.path().join("model.rs"))
@@ -7875,7 +7803,7 @@ fn interned_values_keep_a_model_on_the_cpu() {
     assert!(lir.exists(), "the CPU lowering's IR");
 
     // a set of sets that SYMMETRY permutes packs as a sparse set, which the GPU holds
-    let gen_out = Command::new(generator())
+    let gen_out = gen_cmd()
         .arg(repo().join("specs/regress/InternSym.tla"))
         .arg(repo().join("specs/regress/InternSym.cfg"))
         .arg(dir.path().join("sym.rs"))
@@ -7889,7 +7817,7 @@ fn interned_values_keep_a_model_on_the_cpu() {
     assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
 
     // a model that computes in the arena with no interned variable names the invariant
-    let gen_out = Command::new(generator())
+    let gen_out = gen_cmd()
         .arg(repo().join("specs/regress/InternTemps.tla"))
         .arg(repo().join("specs/regress/InternTemps.cfg"))
         .arg(dir.path().join("temps.rs"))
@@ -8869,7 +8797,6 @@ fn cpu_checks_never_touch_the_gpu_toolchain() {
             .arg("--cache-dir")
             .arg(&cache)
             .current_dir(repo())
-            .env("WARPSPEC_GEN", generator())
             .env_remove("WARPSPEC_CACHE_DIR")
             .env("PATH", &path)
             .env_remove("WARPSPEC_NO_GPU");
@@ -9135,40 +9062,6 @@ fn assume_effects_run_on_every_check_and_a_reached_write_stops_the_search() {
         assert_eq!(code, Some(76), "{v}");
         assert_eq!(v["result"], "error", "{v}");
         assert!(!dir.path().join("late.json").exists());
-    }
-}
-
-// shell-script stand-ins for the tools
-#[cfg(unix)]
-#[test]
-fn a_script_generator_always_reruns() {
-    use std::os::unix::fs::PermissionsExt;
-
-    // the script's own bytes stay the same when the generator it runs changes
-    let dir = tempfile::tempdir_in(target()).expect("temp dir");
-    let script = dir.path().join("gen.sh");
-    std::fs::write(
-        &script,
-        format!("#!/bin/sh\nexec '{}' \"$@\"\n", generator().display()),
-    )
-    .expect("write launcher");
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod launcher");
-    for _ in 0..2 {
-        let v = json(
-            &warpspec(&[
-                "check",
-                "cli/tests/specs/Jugs.tla",
-                "--cpu",
-                "--json",
-                "--no-trace",
-            ])
-            .env("WARPSPEC_GEN", &script)
-            .output()
-            .expect("run warpspec"),
-        );
-        assert_eq!(v["result"], "violation", "{v}");
-        assert_eq!(v["cache"]["inputs_hit"], false, "{v}");
     }
 }
 
@@ -10779,7 +10672,6 @@ fn checks_run_without_cargo_on_path() {
             .args(args)
             .arg("--cache-dir")
             .arg(cache.path())
-            .env("WARPSPEC_GEN", generator())
             .env("PATH", &path)
             .env_remove("WARPSPEC_CACHE_DIR")
             .env_remove("WARPSPEC_CPU_BACKEND")
@@ -10885,7 +10777,6 @@ fn simulation_replays_without_cargo_on_path() {
         ])
         .arg("--cache-dir")
         .arg(cache.path())
-        .env("WARPSPEC_GEN", generator())
         .env("PATH", &path)
         .env_remove("WARPSPEC_CACHE_DIR")
         .env_remove("WARPSPEC_CPU_BACKEND")
@@ -10902,7 +10793,7 @@ fn simulation_replays_without_cargo_on_path() {
     // the model and its CPU lowering, as a check that handed its model to the CPU lowers it
     let dir = tempfile::tempdir().expect("temp dir");
     let model = dir.path().join("model.rs");
-    let lowered = Command::new(generator())
+    let lowered = gen_cmd()
         .arg(repo().join("cli/tests/specs/Jugs.tla"))
         .arg(repo().join("cli/tests/specs/Jugs.cfg"))
         .arg(&model)
@@ -11153,7 +11044,6 @@ fn a_cached_lowering_cannot_drop_a_liveness_check() {
             .args(flags)
             .arg("--cache-dir")
             .arg(cache.path())
-            .env("WARPSPEC_GEN", generator())
             .env_remove("WARPSPEC_CACHE_DIR")
             .env_remove("WARPSPEC_CPU_BACKEND")
             .current_dir(repo())
@@ -11390,68 +11280,6 @@ fn a_model_past_the_abi_width_goes_to_the_interpreter() {
     );
 }
 
-/// A generator that lowers the same Rust model differently gets a lowering of its own in the
-/// cache, so a later check by the first generator runs the first generator's lowering
-#[cfg(unix)]
-#[test]
-fn each_generators_cpu_lowering_is_cached_apart() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().expect("temp dir");
-    // the real generator, with a description the JIT cannot read in place of its own
-    let other = dir.path().join("gen-b");
-    std::fs::write(
-        &other,
-        format!(
-            "#!/bin/sh\n\"{}\" \"$@\" || exit $?\nwhile [ $# -gt 0 ]; do\n  \
-             if [ \"$1\" = --emit-lir ]; then echo '{{\"generator\": \"b\"}}' > \"${{2%.lir}}.json\"; fi\n  \
-             shift\ndone\n",
-            generator().display()
-        ),
-    )
-    .expect("write generator b");
-    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755))
-        .expect("make generator b executable");
-    let cache = dir.path().join("cache");
-    let check = |generator: &Path| {
-        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .env("WARPSPEC_TIER0", "off")
-            .args([
-                "check",
-                "specs/regress/ChooseOrderVar.tla",
-                "--cpu",
-                "--cpu-backend",
-                "jit",
-                "--json",
-            ])
-            .arg("--cache-dir")
-            .arg(&cache)
-            .env("WARPSPEC_GEN", generator)
-            .env_remove("WARPSPEC_CACHE_DIR")
-            .current_dir(repo())
-            .output()
-            .expect("run warpspec");
-        (out.status.code(), json(&out))
-    };
-    let (code, v) = check(generator());
-    assert_eq!((code, counts(&v)), (Some(0), (216, 494, 6)), "{v}");
-    let (code, v) = check(&other);
-    assert_eq!(
-        code,
-        Some(1),
-        "generator b's description does not read: {v}"
-    );
-    assert_eq!(v["error"]["kind"], "build", "{v}");
-    // the first generator's record and lowering are untouched by the second's
-    let (code, v) = check(generator());
-    assert_eq!((code, counts(&v)), (Some(0), (216, 494, 6)), "{v}");
-    assert_eq!(v["cache"]["inputs_hit"], true, "{v}");
-    let model_dir = Path::new(v["cache"]["dir"].as_str().expect("a model dir"));
-    let lowerings = std::fs::read_dir(model_dir.join("zero"))
-        .expect("the lowerings")
-        .count();
-    assert_eq!(lowerings, 2, "one lowering per generator");
-}
-
 /// The JIT loads the IR the generator wrote (`--emit-lir`) instead of lowering the Rust model
 /// again, and lowers the model itself, to the same counts, when the file is of another
 /// build's IR, was lowered from other generated Rust, or is not IR at all
@@ -11472,7 +11300,6 @@ fn the_jit_runs_the_generators_ir_or_lowers_the_model_itself() {
             ])
             .arg("--cache-dir")
             .arg(&cache)
-            .env("WARPSPEC_GEN", generator())
             .env_remove("WARPSPEC_CACHE_DIR")
             .current_dir(repo())
             .output()
@@ -11551,129 +11378,6 @@ fn the_jit_runs_the_generators_ir_or_lowers_the_model_itself() {
         let (code, out) = runner(&text);
         assert_eq!(code, Some(0), "{out}");
         assert!(out.contains("\"distinct\":216"), "{out}");
-    }
-}
-
-/// A generator of another contract than this warpspec's stops the check with what to do,
-/// whatever it wrote: one from before the contract that refuses a flag, one that wrote a
-/// model whose first state word means something else (an overflow read as TLC's error), one
-/// of the previous contract that writes a model (whose action walk counts what TLC does not),
-/// and one of a later contract. None is recorded, so the right generator runs next time
-#[cfg(unix)]
-#[test]
-fn a_generator_of_another_contract_is_refused() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().expect("temp dir");
-    let cache = dir.path().join("cache");
-    let gens = [
-        (
-            "refuses",
-            "echo \"error: unexpected argument '--emit-lir' found\" >&2\nexit 2".to_string(),
-            "names no generator contract".to_string(),
-        ),
-        (
-            "stderr",
-            format!(
-                "echo 'contract: {}' >&2\necho '// a model' > \"$3\"",
-                warpspec_trace::GENERATOR_CONTRACT
-            ),
-            "names no generator contract".to_string(),
-        ),
-        (
-            "older",
-            "echo '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2".to_string(),
-            "names no generator contract".to_string(),
-        ),
-        // a generator of the contract before this one, which records it with --meta-out as
-        // this one does, is refused whether its run looks complete or failed: its model may
-        // answer differently from TLC where this contract changed
-        (
-            "earlier",
-            format!(
-                "out=\"$3\"\nwhile [ \"$1\" != --meta-out ]; do shift; done\necho '{{\"contract\":{}}}' > \"$2\"\necho '// a model' > \"$out\"\necho \"$out: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2",
-                warpspec_trace::GENERATOR_CONTRACT - 1
-            ),
-            format!(
-                "writes generator contract {}",
-                warpspec_trace::GENERATOR_CONTRACT - 1
-            ),
-        ),
-        (
-            "previous",
-            format!(
-                "while [ \"$1\" != --meta-out ]; do shift; done\necho '{{\"contract\":{}}}' > \"$2\"\nexit 1",
-                warpspec_trace::GENERATOR_CONTRACT - 1
-            ),
-            format!(
-                "writes generator contract {}",
-                warpspec_trace::GENERATOR_CONTRACT - 1
-            ),
-        ),
-        // one that names the previous contract only on stderr, as generators before
-        // --meta-out did, names none this warpspec reads
-        (
-            "stderr-earlier",
-            format!(
-                "echo 'contract: {}' >&2\necho '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2",
-                warpspec_trace::GENERATOR_CONTRACT - 1
-            ),
-            "names no generator contract".to_string(),
-        ),
-        (
-            "later",
-            format!(
-                "while [ \"$1\" != --meta-out ]; do shift; done\necho '{{\"contract\":{}}}' > \"$2\"\nexit 1",
-                warpspec_trace::GENERATOR_CONTRACT + 1
-            ),
-            format!(
-                "writes generator contract {}",
-                warpspec_trace::GENERATOR_CONTRACT + 1
-            ),
-        ),
-    ];
-    for (name, body, says) in gens {
-        let bin = dir.path().join(name);
-        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).expect("write the generator");
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
-            .expect("make it executable");
-        for backend in ["jit", "rustc"] {
-            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-                .env("WARPSPEC_TIER0", "off")
-                .args([
-                    "check",
-                    "specs/regress/ChooseOrderVar.tla",
-                    "--cpu",
-                    "--json",
-                    "--cpu-backend",
-                    backend,
-                ])
-                .arg("--cache-dir")
-                .arg(&cache)
-                .env("WARPSPEC_GEN", &bin)
-                .env_remove("WARPSPEC_CACHE_DIR")
-                .current_dir(repo())
-                .output()
-                .expect("run warpspec");
-            let v = json(&out);
-            let what = format!("{name} {backend}");
-            assert_eq!(out.status.code(), Some(1), "{what}: {v}");
-            assert_eq!(v["error"]["kind"], "usage", "{what}: {v}");
-            let message = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(message.contains(&says), "{what}: {v}");
-            assert!(
-                message.contains(&format!(
-                    "reads contract {}",
-                    warpspec_trace::GENERATOR_CONTRACT
-                )),
-                "{what}: {v}"
-            );
-            assert!(
-                v["error"]["hint"]
-                    .as_str()
-                    .is_some_and(|h| h.contains("WARPSPEC_GEN")),
-                "{what}: {v}"
-            );
-        }
     }
 }
 
@@ -12212,7 +11916,7 @@ mod runtime_builtins {
         }
 
         let gpu = dir.path().join("gpu.json");
-        let out = Command::new(generator())
+        let out = gen_cmd()
             .arg(repo().join("specs/regress/RuntimeInitSet.tla"))
             .arg(repo().join("specs/regress/RuntimeInitSet.cfg"))
             .arg(dir.path().join("model.rs"))
@@ -12560,7 +12264,7 @@ mod runtime_builtins {
 
         let dir = tempfile::tempdir().expect("temp dir");
         let gpu = dir.path().join("gpu.json");
-        let out = Command::new(generator())
+        let out = gen_cmd()
             .arg(repo().join("specs/regress/RuntimeAssertEq.tla"))
             .arg(repo().join("specs/regress/RuntimeAssertEq.cfg"))
             .arg(dir.path().join("model.rs"))
@@ -12639,7 +12343,7 @@ mod runtime_builtins {
             vec![],
         ] {
             let gpu = dir.path().join("gpu.json");
-            let out = Command::new(generator())
+            let out = gen_cmd()
                 .arg(repo().join("specs/regress/RuntimePrint.tla"))
                 .arg(repo().join("specs/regress/RuntimePrint.cfg"))
                 .arg(dir.path().join("model.rs"))

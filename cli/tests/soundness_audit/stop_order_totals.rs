@@ -7,7 +7,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::harness::{cache_dir, cpu_backend, generator, json, run, stdout};
+use crate::harness::{cache_dir, cpu_backend, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// A makes x = 1, which fails InvA, before B makes x = 2, which fails InvB, checked first,
@@ -31,7 +31,6 @@ const CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANTS InvB I
 fn tlc(dir: &Path, backend: &str) -> (Option<i32>, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .args(["tlc", "-config", "MixedOrder.cfg", "MixedOrder"])
-        .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
         .env("WARPSPEC_CPU_BACKEND", cpu_backend(backend))
@@ -202,7 +201,6 @@ Inv == x # 1\n\
             write_spec(dir.path(), name, spec, cfg);
             let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .args(["tlc", "-config", &format!("{name}.cfg"), name])
-                .env("WARPSPEC_GEN", generator())
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
                 .env("WARPSPEC_CPU_BACKEND", cpu_backend(b))
@@ -619,7 +617,6 @@ Next == Early \\/ Bad\n\
         write_spec(dir.path(), "EarlyFault", tla, cfg);
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args(["tlc", "-config", "EarlyFault.cfg", "EarlyFault"])
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
             .env("WARPSPEC_CPU_BACKEND", cpu_backend(b))

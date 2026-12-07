@@ -647,11 +647,11 @@ fn settle_dump(stage: &Path, dump: &runner::StateDump, draft: &mut Draft) -> Res
         Some(crate::postcondition::PossibleStop::Init) => {
             let format = match dump.format {
                 runner::DumpFormat::Dot { labels, colorize } => {
-                    tla_gpu_host::dump::Format::Dot { labels, colorize }
+                    warpspec_host::dump::Format::Dot { labels, colorize }
                 }
-                runner::DumpFormat::States => tla_gpu_host::dump::Format::States,
+                runner::DumpFormat::States => warpspec_host::dump::Format::States,
             };
-            tla_gpu_host::dump::empty(&dump.path, format).map_err(|e| format!("{e:#}"))?;
+            warpspec_host::dump::empty(&dump.path, format).map_err(|e| format!("{e:#}"))?;
             if let Some(s) = &mut d.dump_states {
                 s.path.clone_from(&dump.path);
                 s.states = 0;
@@ -1051,7 +1051,7 @@ fn run_compiled(
     // searched on one worker, as TLC's -workers 1 does
     let source = std::fs::read_to_string(&ready.model_src)
         .map_err(|e| Stop::new(StopKind::Usage, format!("read the generated model: {e}")))?;
-    // a tla-gpu-gen older than this warpspec writes no `invariant_failed`, so the zero-rustc
+    // a cached model from an older generator writes no `invariant_failed`, so the zero-rustc
     // backends would report only the first invariant an initial state fails
     if opts.continue_search
         && !report.no_next_action
@@ -1059,9 +1059,9 @@ fn run_compiled(
     {
         return Err(Stop::new(
             StopKind::Generation,
-            "unsupported: the generator wrote no invariant_failed, so --continue would report only the first invariant an initial state fails".to_string(),
+            "unsupported: the generated model has no invariant_failed, so --continue would report only the first invariant an initial state fails".to_string(),
         )
-        .with_hint("install the tla-gpu-gen released with this warpspec, or point WARPSPEC_GEN at it"));
+        .with_hint("re-run with --no-cache or clear the cache with `warpspec cache clean`"));
     }
     if runner::RuntimeUse::of(&source).is_some_and(|r| r.one_worker) && plan.threads > 1 {
         plan.threads = 1;
@@ -1258,7 +1258,6 @@ pub(crate) fn prepare(
         ..opts.generator.clone()
     };
     *after = Some(AfterCheck {
-        generator: generator.clone(),
         spec: inputs.spec.clone(),
         cfg: inputs.cfg.clone(),
         flags: flags.clone(),

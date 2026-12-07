@@ -1,5 +1,5 @@
 [package]
-name = "tla-gpu-gen"
+name = "warpspec-gen"
 description = "Compile a TLA+ spec and its TLC config into a model for warpspec's GPU and CPU checkers"
 version.workspace = true
 edition.workspace = true
@@ -7,18 +7,13 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
-# `cargo binstall --git https://github.com/praveenperera/warpspec tla-gpu-gen` (and the same for `warpspec`)
-# installs it and warpspec from the GitHub release archive (.github/workflows/release.yml),
-# which holds both at its root
-[package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/warpspec-v{ version }-{ target }.tar.gz"
-bin-dir = "{ bin }{ binary-ext }"
-pkg-fmt = "tgz"
+[lib]
+name = "warpspec_gen"
+path = "src/lib.rs"
 
-# Windows ships a .zip, which holds warpspec.exe and tla-gpu-gen.exe
-[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
-pkg-url = "{ repo }/releases/download/v{ version }/warpspec-v{ version }-{ target }.zip"
-pkg-fmt = "zip"
+[[bin]]
+name = "warpspec-gen"
+path = "src/main.rs"
 
 [dependencies]
 warpspec-syntax = { workspace = true }

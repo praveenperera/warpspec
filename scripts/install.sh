@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install the warpspec command and its generator, tla-gpu-gen, from GitHub Releases.
+# Install warpspec from GitHub Releases.
 #
 # One-liner (Linux x86_64 or arm64, or macOS on Apple silicon or Intel):
 #   curl -LSfs https://github.com/praveenperera/warpspec/releases/latest/download/install.sh | sh
@@ -20,7 +20,7 @@ GEN="tla-gpu-gen"
 
 help() {
     cat <<EOF
-Install a binary release of the warpspec command and tla-gpu-gen from GitHub.
+Install a binary release of warpspec from GitHub.
 
 Usage:
     install.sh [options]
@@ -108,7 +108,7 @@ glibc_version() {
 
 # the Linux binaries link glibc 2.28 or newer, as the npm package's shim checks
 check_glibc() {
-    from_source="build from source instead: cargo install --locked --git https://github.com/$DEFAULT_GIT warpspec tla-gpu-gen"
+    from_source="build from source instead: cargo install --locked --git https://github.com/$DEFAULT_GIT warpspec"
     glibc=$(glibc_version) \
         || err "no glibc found (musl, as on Alpine, is not supported); $from_source"
     major=${glibc%%.*}
@@ -229,7 +229,7 @@ if [ -z "${HOME:-}" ]; then
 fi
 
 target=$(target_triple) \
-    || err "no release binary for $(uname -s)/$(uname -m); the release covers Linux x86_64 and arm64, and macOS (Apple silicon and Intel). Elsewhere, build with: cargo install --locked --git https://github.com/$DEFAULT_GIT warpspec tla-gpu-gen"
+    || err "no release binary for $(uname -s)/$(uname -m); the release covers Linux x86_64 and arm64, and macOS (Apple silicon and Intel). Elsewhere, build with: cargo install --locked --git https://github.com/$DEFAULT_GIT warpspec"
 case "$target" in
     *-linux-gnu)
         check_glibc
@@ -280,19 +280,30 @@ if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
 fi
 
 tar -C "$td" -xzf "$td/$archive" || err "failed to extract $archive"
-for b in "$BIN" "$GEN"; do
-    if [ ! -f "$td/$b" ] || [ ! -x "$td/$b" ]; then
-        err "$archive does not contain an executable $b"
+if [ ! -f "$td/$BIN" ] || [ ! -x "$td/$BIN" ]; then
+    err "$archive does not contain an executable $BIN"
+fi
+has_gen=false
+if [ -f "$td/$GEN" ] && [ -x "$td/$GEN" ]; then
+    has_gen=true
+else
+    gen_kind=$("$td/$BIN" upgrade --print-generator 2>/dev/null || true)
+    if [ "$gen_kind" != "generator: builtin" ]; then
+        err "$archive does not contain an executable $GEN"
     fi
-done
+fi
 
 say "Installing to: $dest"
 mkdir -p "$dest" || err "failed to create $dest"
-# warpspec finds tla-gpu-gen beside itself, so the generator goes first: a warpspec never
-# sits in $dest without one
-install_bin "$td/$GEN" "$dest/$GEN"
-install_bin "$td/$BIN" "$dest/$BIN"
-say "installed $BIN and $GEN $tag to $dest"
+if [ "$has_gen" = true ]; then
+    # pre-v0.3.0 releases run tla-gpu-gen beside warpspec, so install it first
+    install_bin "$td/$GEN" "$dest/$GEN"
+    install_bin "$td/$BIN" "$dest/$BIN"
+    say "installed $BIN and $GEN $tag to $dest"
+else
+    install_bin "$td/$BIN" "$dest/$BIN"
+    say "installed $BIN $tag to $dest"
+fi
 
 if [ -n "$skill_dir" ]; then
     skill_dir=$(expand_dest "$skill_dir")

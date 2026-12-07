@@ -65,7 +65,8 @@ pub struct UpgradeArgs {
 /// Where a warpspec finds its generator
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GeneratorKind {
-    /// It runs the tla-gpu-gen beside it, which its release ships
+    /// It runs the tla-gpu-gen beside it, which releases before v0.3.0 ship
+    #[cfg_attr(not(test), allow(dead_code))]
     Companion,
     /// The generator is built in, so tla-gpu-gen is no longer needed
     Builtin,
@@ -81,9 +82,9 @@ impl GeneratorKind {
     }
 }
 
-/// This build's generator: it runs tla-gpu-gen, so an upgrade to a release that drops the
-/// generator is allowed only once that release's warpspec says it has one built in
-const THIS_GENERATOR: GeneratorKind = GeneratorKind::Companion;
+/// This build's generator is built in, so an older warpspec upgrading to this release may
+/// drop its legacy tla-gpu-gen companion binary
+const THIS_GENERATOR: GeneratorKind = GeneratorKind::Builtin;
 
 /// The name of the lock file in the install directory that serializes upgrades
 const LOCK_FILE: &str = crate::generator::UPGRADE_LOCK;
@@ -410,7 +411,7 @@ impl Owner {
                     Wanted::Tag(v) => format!(" --tag {}", v.tag()),
                 };
                 format!(
-                    "cargo install --locked --force --root {} --git https://github.com/{REPO}{tag} warpspec tla-gpu-gen",
+                    "cargo install --locked --force --root {} --git https://github.com/{REPO}{tag} warpspec",
                     quote(root)
                 )
             }
@@ -1560,7 +1561,7 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
         return Err(msg);
     }
     let target = Target::current().ok_or_else(|| {
-        "no release binary is built for this platform; build with: cargo install --locked --git https://github.com/praveenperera/warpspec warpspec tla-gpu-gen".to_owned()
+        "no release binary is built for this platform; build with: cargo install --locked --git https://github.com/praveenperera/warpspec warpspec".to_owned()
     })?;
 
     let source = Source::from_env();
@@ -2531,7 +2532,7 @@ mod tests {
     #[test]
     fn upgrade_commands_name_the_install() {
         let git = "--git https://github.com/praveenperera/warpspec";
-        let pair = "warpspec tla-gpu-gen";
+        let pkg = "warpspec";
         let rc = Version::parse("v0.3.0-rc.1").unwrap();
         let cases = [
             (
@@ -2553,9 +2554,9 @@ mod tests {
                 Owner::Cargo {
                     root: PathBuf::from("/home/u/.cargo"),
                 },
-                format!("cargo install --locked --force --root /home/u/.cargo {git} {pair}"),
+                format!("cargo install --locked --force --root /home/u/.cargo {git} {pkg}"),
                 format!(
-                    "cargo install --locked --force --root /home/u/.cargo {git} --tag v0.3.0-rc.1 {pair}"
+                    "cargo install --locked --force --root /home/u/.cargo {git} --tag v0.3.0-rc.1 {pkg}"
                 ),
             ),
             (
@@ -2563,10 +2564,10 @@ mod tests {
                     root: PathBuf::from("/opt/my tools/it's"),
                 },
                 format!(
-                    "cargo install --locked --force --root '/opt/my tools/it'\\''s' {git} {pair}"
+                    "cargo install --locked --force --root '/opt/my tools/it'\\''s' {git} {pkg}"
                 ),
                 format!(
-                    "cargo install --locked --force --root '/opt/my tools/it'\\''s' {git} --tag v0.3.0-rc.1 {pair}"
+                    "cargo install --locked --force --root '/opt/my tools/it'\\''s' {git} --tag v0.3.0-rc.1 {pkg}"
                 ),
             ),
             (
@@ -2904,10 +2905,10 @@ mod tests {
         assert!(!owned.exists());
     }
 
-    /// This build runs tla-gpu-gen, so it never tells an older warpspec it may drop it
+    /// This build has a built-in generator, so it tells an older warpspec it may drop tla-gpu-gen
     #[test]
-    fn this_build_needs_its_companion() {
-        assert_eq!(THIS_GENERATOR, GeneratorKind::Companion);
+    fn this_build_has_builtin_generator() {
+        assert_eq!(THIS_GENERATOR, GeneratorKind::Builtin);
         assert_ne!(
             GeneratorKind::Companion.marker(),
             GeneratorKind::Builtin.marker()

@@ -94,7 +94,7 @@ pub struct Case {
 /// How to run warpspec for cases without a saved report
 #[derive(Clone, Debug)]
 pub struct Warpspec {
-    /// The warpspec binary, with `tla-gpu-gen` beside it
+    /// The warpspec binary
     pub bin: PathBuf,
     /// warpspec's `--cache-dir`, when not its default
     pub cache_dir: Option<PathBuf>,
@@ -322,9 +322,7 @@ fn run_warpspec(ws: &Warpspec, case: &Case) -> Result<Value, String> {
     if let Some(dir) = &ws.cache_dir {
         cmd.arg("--cache-dir").arg(dir);
     }
-    cmd.arg(&case.spec)
-        .arg(&case.cfg)
-        .env("WARPSPEC_GEN", ws.bin.with_file_name("tla-gpu-gen"));
+    cmd.arg(&case.spec).arg(&case.cfg);
     let c = match capture(&mut cmd, Some(ws.timeout)).map_err(|e| e.to_string())? {
         Waited::Done(c) => c,
         Waited::TimedOut => return Err(format!("warpspec ran past {} s", ws.timeout.as_secs())),
@@ -577,7 +575,7 @@ pub fn tools_dir(root: &Path, explicit: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 /// The warpspec binary: `explicit`, else `$CARGO_TARGET_DIR/release/warpspec`, else
-/// `<root>/target/release/warpspec`; it must exist beside `tla-gpu-gen`
+/// `<root>/target/release/warpspec`
 pub fn warpspec_bin(root: &Path, explicit: Option<PathBuf>) -> Result<PathBuf> {
     let bin = match explicit {
         Some(b) => b,
@@ -587,13 +585,11 @@ pub fn warpspec_bin(root: &Path, explicit: Option<PathBuf>) -> Result<PathBuf> {
             .join("release/warpspec"),
     };
     let bin = util::absolute(&bin)?;
-    for b in [bin.clone(), bin.with_file_name("tla-gpu-gen")] {
-        if !b.is_file() {
-            bail!(
-                "{} is missing; build it with `cargo build --release -p warpspec -p tla-gpu-gen` or pass --warpspec",
-                b.display()
-            );
-        }
+    if !bin.is_file() {
+        bail!(
+            "{} is missing; build it with `cargo build --release -p warpspec` or pass --warpspec",
+            bin.display()
+        );
     }
     Ok(bin)
 }

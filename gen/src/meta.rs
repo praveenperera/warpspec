@@ -2,11 +2,14 @@
 //! ([`GenMeta`]). The run's stderr also shows the notes, prints and summary to a person, but
 //! it carries spec text, so warpspec reads none of it
 //!
-//! A run writes the record once its arguments parse, naming only the contract, and again
-//! when it ends, so a run that crashes leaves one warpspec reads as unfinished
+//! A CLI run writes the record once its arguments parse, naming only the contract, and again
+//! when it ends, so a run that crashes leaves one warpspec reads as unfinished. An in-process
+//! run captures the same [`GenMeta`] and formatted lines directly in a thread-local sink on
+//! its worker thread without touching stderr or disk
 
+use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
@@ -14,14 +17,40 @@ use warpspec_trace::gen_meta::{
     Effect, GenFailure, GenMeta, InitCut, Site, Summary, UnderSymmetry,
 };
 
-/// The record so far, and where it goes; None for a run without `--meta-out`
-static META: Mutex<Option<(PathBuf, GenMeta)>> = Mutex::new(None);
+enum Sink {
+    /// CLI / subprocess mode: echoes protocol lines to stderr and writes `--meta-out` if set
+    Cli {
+        file: Option<PathBuf>,
+        meta: GenMeta,
+    },
+    /// In-process mode: records into `GenMeta` and captures protocol lines without writing stderr
+    InProcess { meta: GenMeta, stderr: String },
+}
 
-fn with(f: impl FnOnce(&mut GenMeta)) {
-    let mut meta = META.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((_, m)) = meta.as_mut() {
-        f(m);
-    }
+thread_local! {
+    /// The active sink on this generator worker thread; `None` in direct unit-test calls
+    static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
+}
+
+fn with_meta(f: impl FnOnce(&mut GenMeta)) {
+    SINK.with(|cell| {
+        if let Some(sink) = cell.borrow_mut().as_mut() {
+            match sink {
+                Sink::Cli { meta, .. } | Sink::InProcess { meta, .. } => f(meta),
+            }
+        }
+    });
+}
+
+fn emit_line(line: &str) {
+    SINK.with(|cell| match cell.borrow_mut().as_mut() {
+        Some(Sink::InProcess { stderr, .. }) => {
+            let _ = writeln!(stderr, "{line}");
+        }
+        Some(Sink::Cli { .. }) | None => {
+            eprintln!("{line}");
+        }
+    });
 }
 
 /// Writes the record to a file beside `path` and renames it over `path`, so a reader never
@@ -44,10 +73,9 @@ fn write(path: &Path, meta: &GenMeta) -> Result<()> {
     })
 }
 
-/// Identifies this running `tla-gpu-gen` executable, so `warpspec` can check that every
-/// generation and evaluation after the search in one check ran the same binary, even behind a
-/// `WARPSPEC_GEN` launcher; None where the platform gives no metadata for it
-fn identity() -> Option<String> {
+/// Identifies this running executable so `warpspec` can check that any subprocess invocation
+/// ran the same binary; None where the platform gives no metadata for it
+pub fn identity() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     #[cfg(target_os = "linux")]
     let meta = std::fs::metadata("/proc/self/exe")
@@ -95,22 +123,35 @@ fn identity() -> Option<String> {
     }
 }
 
-/// Starts the record at `path`, writing the contract it is read under and the running
-/// executable's identity
-pub fn start(path: &Path) -> Result<()> {
+/// Writes the initial `finished: false` record to `path` before worker execution starts, so a
+/// run that crashes leaves a record naming its contract and identity
+pub fn write_started(path: &Path) -> Result<()> {
     let meta = GenMeta {
         generator_id: identity(),
         ..GenMeta::started()
     };
-    write(path, &meta)?;
-    *META.lock().unwrap_or_else(|p| p.into_inner()) = Some((path.to_path_buf(), meta));
-    Ok(())
+    write(path, &meta)
 }
 
-/// Ends the record with how the run ended and writes it
-pub fn finish(failure: Option<GenFailure>) -> Result<()> {
-    let meta = META.lock().unwrap_or_else(|p| p.into_inner()).take();
-    let Some((path, mut meta)) = meta else {
+/// Starts CLI-mode metadata recording on the current worker thread
+pub fn enter_cli(file: Option<PathBuf>) {
+    let meta = GenMeta {
+        generator_id: identity(),
+        ..GenMeta::started()
+    };
+    SINK.with(|cell| {
+        *cell.borrow_mut() = Some(Sink::Cli { file, meta });
+    });
+}
+
+/// Finishes CLI-mode metadata recording on the current worker thread and writes `--meta-out`
+pub fn leave_cli(failure: Option<GenFailure>) -> Result<()> {
+    let sink = SINK.with(|cell| cell.borrow_mut().take());
+    let Some(Sink::Cli {
+        file: Some(path),
+        mut meta,
+    }) = sink
+    else {
         return Ok(());
     };
     meta.finished = true;
@@ -118,60 +159,97 @@ pub fn finish(failure: Option<GenFailure>) -> Result<()> {
     write(&path, &meta)
 }
 
+/// Starts in-process metadata recording on the current worker thread (capturing protocol lines
+/// instead of printing to stderr)
+pub fn enter_in_process() {
+    let meta = GenMeta {
+        generator_id: identity(),
+        ..GenMeta::started()
+    };
+    SINK.with(|cell| {
+        *cell.borrow_mut() = Some(Sink::InProcess {
+            meta,
+            stderr: String::new(),
+        });
+    });
+}
+
+/// Finishes in-process metadata recording on the current worker thread, returning the final
+/// [`GenMeta`] and captured protocol lines
+pub fn leave_in_process(failure: Option<GenFailure>) -> (GenMeta, String) {
+    let sink = SINK.with(|cell| cell.borrow_mut().take());
+    match sink {
+        Some(Sink::InProcess { mut meta, stderr }) => {
+            meta.finished = true;
+            meta.failure = failure;
+            (meta, stderr)
+        }
+        _ => (
+            GenMeta {
+                finished: true,
+                failure,
+                generator_id: identity(),
+                ..GenMeta::started()
+            },
+            String::new(),
+        ),
+    }
+}
+
 /// A note for the user
 pub fn note(n: String) {
-    eprintln!("note: {n}");
-    with(|m| m.notes.push(n));
+    emit_line(&format!("note: {n}"));
+    with_meta(|m| m.notes.push(n));
 }
 
 /// A line the constants printed through Print or PrintT, as TLC prints it before its search
 pub fn print(line: &str) {
-    eprintln!("print: {line}");
-    with(|m| m.prints.push(line.to_string()));
+    emit_line(&format!("print: {line}"));
+    with_meta(|m| m.prints.push(line.to_string()));
 }
 
 /// What evaluating the constants did outside the spec and cfg, every one of it
 pub fn effects(effects: &[Effect]) {
     for e in effects {
-        eprintln!("effects: {e}");
+        emit_line(&format!("effects: {e}"));
     }
-    with(|m| m.effects = Some(effects.to_vec()));
+    with_meta(|m| m.effects = Some(effects.to_vec()));
 }
 
 /// Notes that `--no-effects` refused an effect whose result the evaluation needed
 pub fn withheld() {
-    with(|m| m.withheld = true);
+    with_meta(|m| m.withheld = true);
 }
 
 /// The written model's size
 pub fn summary(out: &Path, s: Summary) {
-    eprintln!("{}: {s}", out.display());
-    with(|m| m.summary = Some(s));
+    emit_line(&format!("{}: {s}", out.display()));
+    with_meta(|m| m.summary = Some(s));
 }
 
 /// The model's overflow sites, in id order
 pub fn sites(sites: Vec<Site>) {
-    with(|m| m.sites = sites);
+    with_meta(|m| m.sites = sites);
 }
 
 /// Next's actions in TLC's coverage order
 pub fn actions(actions: &[String]) {
-    with(|m| m.actions = actions.to_vec());
+    with_meta(|m| m.actions = actions.to_vec());
 }
 
 /// What a run that computes all of Init before it checks a state meets past an error on
 /// Init's first state, or the CONSTRAINT error on an initial state hides from `--simulate`
 pub fn init_cut(cut: InitCut) {
-    with(|m| m.init_cut = cut);
+    with_meta(|m| m.init_cut = cut);
 }
 
 /// The SPECIFICATION has no `[][Next]_v`, so an error computing a successor is TLC's error
 /// with no action
 pub fn no_next_action() {
-    with(|m| m.no_next_action = true);
+    with_meta(|m| m.no_next_action = true);
 }
 
 /// The temporal checks under the cfg's SYMMETRY
 pub fn symmetry_liveness(u: &UnderSymmetry) {
-    with(|m| m.symmetry_liveness = Some(u.clone()));
+    with_meta(|m| m.symmetry_liveness = Some(u.clone()));
 }

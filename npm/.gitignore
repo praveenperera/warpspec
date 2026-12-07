@@ -2,9 +2,7 @@ node_modules
 *.tgz
 # staged by npm/scripts/npm.mjs from a release archive or a local build
 packages/*/warpspec
-packages/*/tla-gpu-gen
 packages/*/warpspec.exe
-packages/*/tla-gpu-gen.exe
 packages/*/LICENSE
 packages/*/THIRD_PARTY_LICENSES.md
 packages/.prepared.json

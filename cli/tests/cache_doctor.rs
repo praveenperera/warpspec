@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
-use harness::{generator, json, plant_cache_file, stamp_nvrtc, stdout};
+use harness::{json, plant_cache_file, stamp_nvrtc, stdout};
 use serde_json::Value;
 
 const DAY: u64 = 86_400;
@@ -30,7 +30,6 @@ fn bare(args: &[&str]) -> Command {
         .env_remove("WARPSPEC_CACHE_DIR")
         .env_remove("WARPSPEC_CACHE_MAX")
         .env_remove("WARPSPEC_CODE_CACHE_MAX")
-        .env_remove("WARPSPEC_GEN")
         .env_remove("WARPSPEC_NO_GPU");
     cmd
 }
@@ -678,34 +677,22 @@ fn foreign_files_inside_hex_named_cache_trees_are_other_and_never_deleted() {
 fn a_running_check_keeps_its_cache() {
     let t = tempfile::tempdir().unwrap();
     let spec = t.path().join("Hold.tla");
-    // the cache is located before the generator starts, so a generator that waits on a
-    // file keeps the check, and its lock, alive
+    let release = t.path().join("release");
+    // the cache is located before the generator starts, so an ASSUME using IOExec that waits
+    // on a file keeps the check, and its lock, alive
     std::fs::write(
         &spec,
-        "---- MODULE Hold ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
-    )
-    .unwrap();
-    std::fs::write(t.path().join("Hold.cfg"), "INIT Init\nNEXT Next\n").unwrap();
-    let gen_wrapper = t.path().join("slow-gen");
-    let release = t.path().join("release");
-    std::fs::write(
-        &gen_wrapper,
         format!(
-            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nexec '{}' \"$@\"\n",
-            release.display(),
-            generator().display()
+            "---- MODULE Hold ----\nEXTENDS Naturals, IOUtils\nASSUME IOExec(<<\"/bin/sh\", \"-c\", \"while [ ! -e '{}' ]; do sleep 0.05; done\">>).exitValue = 0\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            release.display()
         ),
     )
     .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&gen_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    std::fs::write(t.path().join("Hold.cfg"), "INIT Init\nNEXT Next\n").unwrap();
     let cache_dir = t.path().join("cache");
     let check = bare(&["check", "--cpu", "--json", "--cache-dir"])
         .arg(&cache_dir)
         .arg(&spec)
-        .env("WARPSPEC_GEN", &gen_wrapper)
         // tier 0 would check the spec in process without the generator
         .env("WARPSPEC_TIER0", "off")
         .stdout(std::process::Stdio::piped())
@@ -776,7 +763,6 @@ fn a_cache_dir_that_is_not_utf8_is_reported() {
     for args in [&["cache", "clean", "--json"][..], &["doctor", "--json"][..]] {
         let o = bare(args)
             .env("WARPSPEC_CACHE_DIR", &missing)
-            .env("WARPSPEC_GEN", generator())
             .output()
             .unwrap();
         ok(&o);
@@ -804,21 +790,19 @@ fn a_cache_dir_that_is_not_utf8_is_reported() {
     }
     let o = bare(&["doctor", "--json"])
         .env("WARPSPEC_CACHE_DIR", &dir)
-        .env("WARPSPEC_GEN", generator())
         .output()
         .unwrap();
     ok(&o);
     assert!(json(&o)["cache"]["path"].is_string());
 }
 
-fn doctor(gen_path: &Path, json_out: bool, cache_dir: &Path) -> Output {
+fn doctor(json_out: bool, cache_dir: &Path) -> Output {
     let mut cmd = bare(&["doctor"]);
     if json_out {
         cmd.arg("--json");
     }
     cmd.arg("--cache-dir")
         .arg(cache_dir)
-        .env("WARPSPEC_GEN", gen_path)
         .output()
         .expect("run warpspec doctor")
 }
@@ -826,14 +810,15 @@ fn doctor(gen_path: &Path, json_out: bool, cache_dir: &Path) -> Output {
 #[test]
 fn doctor_reports_a_ready_machine() {
     let t = populated();
-    let o = doctor(generator(), true, t.path());
+    let o = doctor(true, t.path());
     ok(&o);
     let v = json(&o);
     assert_eq!(v["ok"], true);
     assert_eq!(v["warpspec"]["version"], env!("CARGO_PKG_VERSION"));
     assert!(v["warpspec"]["path"].is_string());
     assert_eq!(v["generator"]["ok"], true);
-    assert_eq!(v["generator"]["path"], generator().to_str().unwrap());
+    assert_eq!(v["generator"]["builtin"], true);
+    assert_eq!(v["generator"]["path"], v["warpspec"]["path"]);
     assert_eq!(v["generator"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(v["runtime"]["embedded"], true);
     assert_eq!(v["runtime"]["error"], serde_json::Value::Null);
@@ -850,10 +835,10 @@ fn doctor_reports_a_ready_machine() {
     assert!(v["rust"]["note"].is_string());
     assert!(v["hints"].is_array());
 
-    let o = doctor(generator(), false, t.path());
+    let o = doctor(false, t.path());
     ok(&o);
     let text = stdout(&o);
-    assert!(text.contains("tla-gpu-gen"), "{text}");
+    assert!(text.contains("generator: built-in"), "{text}");
     assert!(text.contains("Cranelift JIT"), "{text}");
     assert!(text.contains("ready: "), "{text}");
 }
@@ -864,7 +849,7 @@ fn doctor_reports_a_ready_machine() {
 #[test]
 fn doctor_finds_the_metal_gpu_on_apple_silicon() {
     let t = populated();
-    let o = doctor(generator(), true, t.path());
+    let o = doctor(true, t.path());
     ok(&o);
     let v = json(&o);
     assert_eq!(v["gpu"]["backend"], "metal", "{v}");
@@ -873,64 +858,6 @@ fn doctor_finds_the_metal_gpu_on_apple_silicon() {
         v["gpu"]["device"].as_str().unwrap().starts_with("Apple"),
         "{v}"
     );
-}
-
-#[test]
-fn doctor_fails_without_a_generator() {
-    let t = tempfile::tempdir().unwrap();
-    let missing = t.path().join("no-such-tla-gpu-gen");
-    let o = doctor(&missing, true, t.path());
-    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
-    let v = json(&o);
-    assert_eq!(v["ok"], false);
-    assert_eq!(v["generator"]["ok"], false);
-    assert!(
-        v["generator"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("WARPSPEC_GEN"),
-        "{v}"
-    );
-    // the CPU and the cache still check out
-    assert_eq!(v["cache"]["writable"], true);
-
-    let o = doctor(&missing, false, t.path());
-    assert_eq!(o.status.code(), Some(1));
-    let text = stdout(&o);
-    assert!(text.contains("FAIL"), "{text}");
-    assert!(text.contains("not ready"), "{text}");
-}
-
-/// A program that runs but is not tla-gpu-gen, such as `true`, is no generator
-#[cfg(unix)]
-#[test]
-fn doctor_fails_with_a_generator_that_is_not_tla_gpu_gen() {
-    let t = tempfile::tempdir().unwrap();
-    let fake = t.path().join("fake-gen");
-    std::fs::write(&fake, "#!/bin/sh\necho 'something else 1.0'\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    for bogus in [Path::new("/usr/bin/true"), fake.as_path()] {
-        let o = doctor(bogus, true, t.path());
-        assert_eq!(
-            o.status.code(),
-            Some(1),
-            "{}: {}",
-            bogus.display(),
-            stdout(&o)
-        );
-        let v = json(&o);
-        assert_eq!(v["generator"]["ok"], false, "{v}");
-        assert!(
-            v["generator"]["error"]
-                .as_str()
-                .unwrap()
-                .contains("is not tla-gpu-gen"),
-            "{v}"
-        );
-    }
 }
 
 /// A cache directory that is a symlink to nothing, or a file, cannot hold a cache
@@ -948,7 +875,7 @@ fn doctor_fails_with_a_cache_that_cannot_be_written() {
         broken
     };
     for dir in broken {
-        let o = doctor(generator(), true, &dir);
+        let o = doctor(true, &dir);
         assert_eq!(
             o.status.code(),
             Some(1),
@@ -974,7 +901,6 @@ fn doctor_fails_with_invalid_cache_cap_env() {
     ] {
         let o = bare(&["doctor", "--json", "--cache-dir"])
             .arg(t.path())
-            .env("WARPSPEC_GEN", generator())
             .env(var, val)
             .output()
             .unwrap();
@@ -998,7 +924,6 @@ fn doctor_fails_with_invalid_cache_cap_env() {
 
         let text_o = bare(&["doctor", "--cache-dir"])
             .arg(t.path())
-            .env("WARPSPEC_GEN", generator())
             .env(var, val)
             .output()
             .unwrap();
@@ -1021,7 +946,7 @@ fn doctor_fails_when_v1_layout_is_file_symlink_or_non_regular_lock() {
     let file_cache = t.path().join("v1-file");
     std::fs::create_dir_all(&file_cache).unwrap();
     std::fs::write(file_cache.join("v1"), "review fixture\n").unwrap();
-    let o = doctor(generator(), true, &file_cache);
+    let o = doctor(true, &file_cache);
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
     let v = json(&o);
     assert_eq!(v["ok"], false, "{v}");
@@ -1034,7 +959,7 @@ fn doctor_fails_when_v1_layout_is_file_symlink_or_non_regular_lock() {
             .contains("not a real directory"),
         "{v}"
     );
-    let text_o = doctor(generator(), false, &file_cache);
+    let text_o = doctor(false, &file_cache);
     assert_eq!(text_o.status.code(), Some(1));
     let text = stdout(&text_o);
     assert!(text.contains("[FAIL] cache:"), "{text}");
@@ -1043,7 +968,7 @@ fn doctor_fails_when_v1_layout_is_file_symlink_or_non_regular_lock() {
     // case 2: <cache>/v1/cache.lock is a directory instead of a regular file
     let lock_dir_cache = t.path().join("v1-lock-dir");
     std::fs::create_dir_all(lock_dir_cache.join("v1/cache.lock")).unwrap();
-    let o = doctor(generator(), true, &lock_dir_cache);
+    let o = doctor(true, &lock_dir_cache);
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
     let v = json(&o);
     assert_eq!(v["ok"], false, "{v}");
@@ -1069,7 +994,7 @@ fn doctor_fails_when_v1_layout_is_file_symlink_or_non_regular_lock() {
             let c = t.path().join(name);
             std::fs::create_dir_all(&c).unwrap();
             symlink(dest, c.join("v1")).unwrap();
-            let o = doctor(generator(), true, &c);
+            let o = doctor(true, &c);
             assert_eq!(o.status.code(), Some(1), "{name}: {}", stdout(&o));
             let v = json(&o);
             assert_eq!(v["ok"], false, "{name}: {v}");
@@ -1115,7 +1040,7 @@ fn doctor_fails_when_a_layout_area_or_lock_is_not_what_a_check_uses() {
             "build-lock-dir" => std::fs::create_dir(&at).unwrap(),
             _ => symlink(&outside, &at).unwrap(),
         }
-        let o = doctor(generator(), true, &c);
+        let o = doctor(true, &c);
         assert_eq!(o.status.code(), Some(1), "{name}: {}", stdout(&o));
         let v = json(&o);
         assert_eq!(v["ok"], false, "{name}: {v}");
@@ -1128,7 +1053,7 @@ fn doctor_fails_when_a_layout_area_or_lock_is_not_what_a_check_uses() {
             "{name}: {v}"
         );
         assert!(std::fs::symlink_metadata(&at).is_ok(), "{name}: removed");
-        let text = doctor(generator(), false, &c);
+        let text = doctor(false, &c);
         assert_eq!(text.status.code(), Some(1), "{name}: {}", stdout(&text));
     }
     // the repro's case: the check doctor vouches for fails on the symlinked bundled/ too
@@ -1143,7 +1068,6 @@ fn doctor_fails_when_a_layout_area_or_lock_is_not_what_a_check_uses() {
     ])
     .arg(&c)
     .arg(&tla)
-    .env("WARPSPEC_GEN", generator())
     .output()
     .unwrap();
     assert_ne!(o.status.code(), Some(0), "{}", stdout(&o));
@@ -1193,14 +1117,13 @@ fn check_counter(dir: &Path, cache: &Path) -> Output {
     ])
     .arg(cache)
     .arg(&tla)
-    .env("WARPSPEC_GEN", generator())
     .output()
     .expect("run warpspec check")
 }
 
 /// Doctor's cache report on `cache`, with its exit status
 fn doctor_cache(cache: &Path) -> (Option<i32>, Value) {
-    let o = doctor(generator(), true, cache);
+    let o = doctor(true, cache);
     let v = json(&o);
     (o.status.code(), v)
 }
@@ -1345,7 +1268,7 @@ fn doctor_fails_when_an_existing_layout_area_is_read_only() {
             mode(&dir, 0o755);
             return;
         }
-        let o = doctor(generator(), true, &d);
+        let o = doctor(true, &d);
         let v = json(&o);
         let check = (area == "tmp").then(|| check_counter(t.path(), &d));
         mode(&dir, 0o755);
@@ -1364,7 +1287,7 @@ fn doctor_fails_when_an_existing_layout_area_is_read_only() {
             );
         }
     }
-    let o = doctor(generator(), true, &d);
+    let o = doctor(true, &d);
     ok(&o);
     assert_eq!(json(&o)["cache"]["writable"], true);
     ok(&check_counter(t.path(), &d));
@@ -1464,7 +1387,7 @@ fn doctor_fails_when_a_layout_lock_is_read_only() {
             std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o644)).unwrap();
             return;
         }
-        let o = doctor(generator(), true, &d);
+        let o = doctor(true, &d);
         std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o644)).unwrap();
         let v = json(&o);
         assert_eq!(o.status.code(), Some(1), "{}: {v}", lock.display());
@@ -1478,7 +1401,7 @@ fn doctor_fails_when_a_layout_lock_is_read_only() {
             lock.display()
         );
     }
-    let o = doctor(generator(), true, &d);
+    let o = doctor(true, &d);
     ok(&o);
     assert_eq!(json(&o)["cache"]["ok"], true);
 }

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
-use harness::{counts, generator, json, plant_cache_file, stamp_nvrtc, stdout};
+use harness::{counts, json, plant_cache_file, stamp_nvrtc, stdout};
 use serde_json::Value;
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -50,8 +50,7 @@ fn bare(args: &[&str]) -> Command {
         .env_remove("WARPSPEC_CACHE_MAX")
         .env_remove("WARPSPEC_CODE_CACHE_MAX")
         .env_remove("WARPSPEC_ISOLATE_RUNNER")
-        .env_remove("WARPSPEC_CPU_BACKEND")
-        .env_remove("WARPSPEC_GEN");
+        .env_remove("WARPSPEC_CPU_BACKEND");
     cmd
 }
 
@@ -64,7 +63,7 @@ fn check_cmd(tla: &Path, cache: &Path) -> Command {
         "--json",
         "--cache-dir",
     ]);
-    cmd.arg(cache).arg(tla).env("WARPSPEC_GEN", generator());
+    cmd.arg(cache).arg(tla);
     cmd
 }
 
@@ -1018,8 +1017,7 @@ fn symlinked_models_dir_never_deletes_external_lock_files() {
                 cmd.arg(&root)
                     .arg(&tla)
                     .arg(tla.with_extension("cfg"))
-                    .arg(&out_rs)
-                    .env("WARPSPEC_GEN", generator());
+                    .arg(&out_rs);
                 run_ok(&mut cmd);
             }
             _ => unreachable!(),
@@ -1050,7 +1048,6 @@ fn ptx_warm_hit_refreshes_stale_mtime_for_lru_pruning() {
         let mut cmd = bare(&["check", "--gpu", "--build-only", "--json", "--cache-dir"]);
         cmd.arg(&cache)
             .arg(&tla)
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_ARCH", "sm_120")
             .env("WARPSPEC_CUDA_BACKEND", "ptx")
             .env_remove("WARPSPEC_NO_GPU");
@@ -1143,7 +1140,6 @@ impl GatedProbe {
         ])
         .arg(cache)
         .arg(tla)
-        .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_TEST_PROBE_GATE", t)
         // once released, the probe finds no GPU on any machine, so the CPU takes the check
         .env("WARPSPEC_NO_GPU", "1")
@@ -1198,8 +1194,7 @@ fn speculative_generation_does_not_evict_while_gpu_probe_is_pending() {
             .arg(&cache)
             .arg(&tla)
             .arg(tla.with_extension("cfg"))
-            .arg(&out_rs)
-            .env("WARPSPEC_GEN", generator()),
+            .arg(&out_rs),
     );
     let stale = plant_bundled(&v1, "0000000000000000", 64, DAY);
 
@@ -1251,10 +1246,7 @@ fn default_backend_adoption_refreshes_the_digest_memo_and_record() {
     let (memo_old, record_old) = (mtime(&memo), mtime(&record));
 
     let mut cmd = bare(&["check", "--cpu-backend", "jit", "--json", "--cache-dir"]);
-    cmd.arg(&cache)
-        .arg(&tla)
-        .env("WARPSPEC_GEN", generator())
-        .env("WARPSPEC_NO_GPU", "1");
+    cmd.arg(&cache).arg(&tla).env("WARPSPEC_NO_GPU", "1");
     let out = json(&run_ok(&mut cmd));
     assert_eq!(counts(&out).0, 4);
     assert_eq!(out["cache"]["inputs_hit"], true, "{out}");
@@ -1356,8 +1348,6 @@ fn warm_hits_never_touch_files_outside_the_cache_through_symlinks() {
 #[cfg(unix)]
 #[test]
 fn nothing_is_evicted_until_the_session_that_wrote_ends() {
-    use std::os::unix::fs::PermissionsExt;
-
     let t = tempfile::tempdir().unwrap();
     let cache = t.path().join("cache");
     let v1 = layout(&cache);
@@ -1373,21 +1363,22 @@ fn nothing_is_evicted_until_the_session_that_wrote_ends() {
 
     let marker = t.path().join("gen-marker");
     let go = t.path().join("gen-go");
-    let gate = t.path().join("gate");
+    let gated = t.path().join("Gated.tla");
     std::fs::write(
-        &gate,
+        &gated,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then exec '{}' \"$@\"; fi\ntouch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.02; done\nexec '{}' \"$@\"\n",
-            generator().display(),
+            "---- MODULE Gated ----\nEXTENDS Naturals, IOUtils\nASSUME IOExec(<<\"/bin/sh\", \"-c\", \"touch '{}' && while [ ! -e '{}' ]; do sleep 0.02; done\">>).exitValue = 0\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 5\nInRange == x < 5\n====\n",
             marker.display(),
             go.display(),
-            generator().display()
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let child = check_cmd(&spec(t.path(), "Gated", 5), &cache)
-        .env("WARPSPEC_GEN", &gate)
+    std::fs::write(
+        t.path().join("Gated.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT InRange\n",
+    )
+    .unwrap();
+    let child = check_cmd(&gated, &cache)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -2221,7 +2212,7 @@ fn rustc_check(tla: &Path, cache: &Path) -> Value {
         "--json",
         "--cache-dir",
     ]);
-    cmd.arg(cache).arg(tla).env("WARPSPEC_GEN", generator());
+    cmd.arg(cache).arg(tla);
     json(&run_ok(&mut cmd))
 }
 
@@ -2480,7 +2471,6 @@ fn a_foreign_file_at_the_next_ptx_key_is_never_replaced() {
         let mut cmd = bare(&["check", "--gpu", "--build-only", "--json", "--cache-dir"]);
         cmd.arg(&cache)
             .arg(&tla)
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_ARCH", "sm_120")
             .env("WARPSPEC_CUDA_BACKEND", "ptx")
             .env_remove("WARPSPEC_NO_GPU");
@@ -2756,7 +2746,6 @@ fn symlinked_v1_spill_never_deletes_external_folder_with_user_data() {
         ])
         .arg(&cache)
         .arg(&tla)
-        .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_NO_GPU", "1")
         .env_remove("WARPSPEC_CACHE_DIR")
         .env_remove("WARPSPEC_CACHE_MAX")
@@ -3074,7 +3063,6 @@ fn unexpected_user_files_in_runtime_bundled_models_and_targets_survive_clean_pru
     // 3. `doctor` must fail naming both refused embedded trees (bundled and runtime)
     let doc_out = bare(&["doctor", "--json", "--cache-dir"])
         .arg(&cache)
-        .env("WARPSPEC_GEN", generator())
         .output()
         .unwrap();
     assert_eq!(doc_out.status.code(), Some(1), "{}", stdout(&doc_out));
@@ -3558,7 +3546,7 @@ fn symlinked_release_in_stamped_target_dir_is_refused_before_cargo() {
         "--json",
         "--cache-dir",
     ]);
-    cmd.arg(&cache).arg(&tla).env("WARPSPEC_GEN", generator());
+    cmd.arg(&cache).arg(&tla);
     let o = cmd.output().unwrap();
     assert_eq!(
         o.status.code(),

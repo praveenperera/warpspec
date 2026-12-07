@@ -1313,7 +1313,7 @@ mod tests {
         assert!(is_complete(&cache.root, TreeKind::Runtime, hash()));
         assert!(root.join(".complete").is_file());
         let manifest = std::fs::read_to_string(root.join("host/Cargo.toml")).unwrap();
-        assert!(manifest.contains("tla-gpu-host"));
+        assert!(manifest.contains("warpspec-host"));
         assert!(root.join("host/src/lib.rs").is_file());
         assert_eq!(scratch_entries(&cache), Vec::<PathBuf>::new());
     }
@@ -1544,7 +1544,7 @@ mod tests {
         let stale_hash = "0000000000000000";
         let stale = dir.path().join("runtime").join(stale_hash);
         std::fs::create_dir_all(stale.join("host/src")).unwrap();
-        let cargo_toml = b"[package]\nname = \"tla-gpu-host\"\n";
+        let cargo_toml = b"[package]\nname = \"warpspec-host\"\n";
         let lib_rs = b"// old host\n";
         std::fs::write(stale.join("host/Cargo.toml"), cargo_toml).unwrap();
         std::fs::write(stale.join("host/src/lib.rs"), lib_rs).unwrap();

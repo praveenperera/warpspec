@@ -5,13 +5,13 @@
 | Package | Holds |
 |---|---|
 | `warpspec` | `bin/warpspec`, a Node shim with no dependencies, and `optionalDependencies` on the five below |
-| `@warpspec/linux-x64-gnu` | The `x86_64-unknown-linux-gnu` release's `warpspec` and `tla-gpu-gen` |
-| `@warpspec/linux-arm64-gnu` | The `aarch64-unknown-linux-gnu` release's `warpspec` and `tla-gpu-gen` |
-| `@warpspec/darwin-arm64` | The `aarch64-apple-darwin` release's `warpspec` and `tla-gpu-gen` |
-| `@warpspec/darwin-x64` | The `x86_64-apple-darwin` release's `warpspec` and `tla-gpu-gen` |
-| `@warpspec/win32-x64-msvc` | The `x86_64-pc-windows-msvc` release's `warpspec.exe` and `tla-gpu-gen.exe` |
+| `@warpspec/linux-x64-gnu` | The `x86_64-unknown-linux-gnu` release's `warpspec` |
+| `@warpspec/linux-arm64-gnu` | The `aarch64-unknown-linux-gnu` release's `warpspec` |
+| `@warpspec/darwin-arm64` | The `aarch64-apple-darwin` release's `warpspec` |
+| `@warpspec/darwin-x64` | The `x86_64-apple-darwin` release's `warpspec` |
+| `@warpspec/win32-x64-msvc` | The `x86_64-pc-windows-msvc` release's `warpspec.exe` |
 
-The platform packages sit under the `@warpspec` scope, because npm's spam check refused some of their unscoped names; `warpspec` itself stays unscoped. npm installs only the platform package whose `os`, `cpu` and `libc` match. The shim runs that package's `warpspec` in place, which finds `tla-gpu-gen` beside it, and passes on its arguments, stdio, signals and exit status. On Windows the console delivers Ctrl-C to `warpspec.exe` itself, so the shim forwards no signals there and only waits for it to exit. There is no install script, so `--ignore-scripts`, `npx`, `pnpm dlx` and `bunx` work alike. On musl, Windows on Arm or a missing platform package, the shim exits 1 and names the fix. Every package carries `LICENSE` and `THIRD_PARTY_LICENSES.md`.
+The platform packages sit under the `@warpspec` scope, because npm's spam check refused some of their unscoped names; `warpspec` itself stays unscoped. npm installs only the platform package whose `os`, `cpu` and `libc` match. The shim runs that package's `warpspec` in place and passes on its arguments, stdio, signals and exit status. On Windows the console delivers Ctrl-C to `warpspec.exe` itself, so the shim forwards no signals there and only waits for it to exit. There is no install script, so `--ignore-scripts`, `npx`, `pnpm dlx` and `bunx` work alike. On musl, Windows on Arm or a missing platform package, the shim exits 1 and names the fix. Every package carries `LICENSE` and `THIRD_PARTY_LICENSES.md`.
 
 ## `npm/scripts/npm.mjs`
 
@@ -20,7 +20,7 @@ Needs Node 18 or newer, npm, cargo and tar (and `unzip` for `prepare`, which unp
 ```bash
 node npm/scripts/npm.mjs version 0.2.1               # the workspace crates, Cargo.lock and every package
 node npm/scripts/npm.mjs check-versions [v0.2.1]     # all agree (and match the tag)
-cargo build --release -p warpspec -p tla-gpu-gen
+cargo build --release -p warpspec
 node npm/scripts/npm.mjs stage x86_64-unknown-linux-gnu target/release   # x86_64-pc-windows-msvc on Windows
 node npm/scripts/npm.mjs smoke                       # pack, install, run Lock.tla and Jugs.tla
 ```

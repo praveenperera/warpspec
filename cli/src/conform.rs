@@ -1,6 +1,6 @@
 //! `warpspec conform`: whether a log of a real system's states, full or partial, is a behavior
 //! of a spec. The model is generated and compiled as a CPU check's is (`check::prepare`), and
-//! the runner's `gen-cpu-conform` driver walks the log (`tla_gpu_host::conform`)
+//! the runner's `gen-cpu-conform` driver walks the log (`warpspec_host::conform`)
 //!
 //! Exit codes: 0 the log conforms, 20 its first observation matches no initial state, 21 a
 //! later one matches no state the spec reaches, 22 an invariant or an initial-state or
@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tla_gpu_host::conform::observe::RawLog;
+use warpspec_host::conform::observe::RawLog;
 
 use crate::check::{self, CheckOptions, Prep, Ready, Threads};
 use crate::cpu_backend::CpuBackendChoice;

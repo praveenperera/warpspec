@@ -2,7 +2,7 @@
 
 This repository is licensed under Apache-2.0 (see `LICENSE`). It also contains, embeds or links the third-party material below, which keeps its own license.
 
-The release archives and npm packages hold the `warpspec` and `tla-gpu-gen` binaries together with `LICENSE` and this file. The binaries embed the TLA+ module sources and the SANY port described under [Built into the binaries](#built-into-the-binaries), and statically link the Rust crates listed under [Rust crates linked into the binaries](#rust-crates-linked-into-the-binaries). The copyright notices and license texts that cover them are reproduced in full in this file.
+The release archives and npm packages hold the `warpspec` binary together with `LICENSE` and this file. The binary embeds the TLA+ module sources and the SANY port described under [Built into the binary](#built-into-the-binaries), and statically links the Rust crates listed under [Rust crates linked into the binary](#rust-crates-linked-into-the-binaries). The copyright notices and license texts that cover them are reproduced in full in this file.
 
 ## Included in this repository
 
@@ -59,17 +59,17 @@ The `warpspec-modules` crate (`gen/modules/lib.rs`) compiles these module source
 
 Which binary carries what:
 
-| Material | `tla-gpu-gen` | `warpspec` |
-| --- | --- | --- |
-| SANY port (`syntax/src`) and `syntax/stdlib/*.tla` | Embedded | Embedded |
-| `gen/modules/Bags.tla` | Embedded | Embedded (for `warpspec sany`, and among the runtime sources `warpspec check` builds models against) |
-| `gen/modules/tla2tools/*.tla` | Embedded | Embedded (for `warpspec sany`) |
-| `gen/modules/CommunityModules/*.tla` | Embedded | Embedded (for `warpspec sany`) |
-| `gen/modules/tlapm/*.tla` | Embedded | Embedded (for `warpspec sany`) |
+| Material | `warpspec` |
+| --- | --- |
+| SANY port (`syntax/src`) and `syntax/stdlib/*.tla` | Embedded |
+| `gen/modules/Bags.tla` | Embedded (for `warpspec sany`, the built-in generator, and the runtime sources) |
+| `gen/modules/tla2tools/*.tla` | Embedded (for `warpspec sany` and the built-in generator) |
+| `gen/modules/CommunityModules/*.tla` | Embedded (for `warpspec sany` and the built-in generator) |
+| `gen/modules/tlapm/*.tla` | Embedded (for `warpspec sany` and the built-in generator) |
 
 #### TLA+ tools (MIT)
 
-Covers the SANY port in `syntax/src`, `syntax/stdlib/*.tla`, `gen/modules/Bags.tla` and `gen/modules/tla2tools/{TLCExt,Randomization}.tla`. Embedded in `tla-gpu-gen` and `warpspec`.
+Covers the SANY port in `syntax/src`, `syntax/stdlib/*.tla`, `gen/modules/Bags.tla` and `gen/modules/tla2tools/{TLCExt,Randomization}.tla`. Embedded in `warpspec`.
 
 ```
 MIT License
@@ -99,7 +99,7 @@ SOFTWARE.
 
 #### CommunityModules (MIT)
 
-Covers `gen/modules/CommunityModules/*.tla`. Embedded in `tla-gpu-gen` and `warpspec`.
+Covers `gen/modules/CommunityModules/*.tla`. Embedded in `warpspec`.
 
 ```
 MIT License
@@ -127,7 +127,7 @@ SOFTWARE.
 
 #### tlapm library modules (BSD-2-Clause)
 
-Covers `gen/modules/tlapm/*.tla`. Embedded in `tla-gpu-gen` and `warpspec`.
+Covers `gen/modules/tlapm/*.tla`. Embedded in `warpspec`.
 
 ```
 Copyright (c) 2008 INRIA and Microsoft Corporation
@@ -170,7 +170,7 @@ The toolchain's `share/doc/rust/COPYRIGHT-library.html` lists every component of
 
 ## Rust crates linked into the binaries
 
-`warpspec` and `tla-gpu-gen` statically link the crates.io crates below. The list is the normal (non-dev, non-build) dependency closure of the two packages in the workspace `Cargo.lock`, over the five release targets (Linux x86_64 and arm64, macOS x86_64 and arm64, Windows x86_64), leaving out the repository's own crates and procedural-macro crates, which run only at compile time. The Targets column names the release targets that link a crate. A crate's copyright notice is quoted from its license files, or, where those carry none, its authors are taken from its `Cargo.toml`.
+`warpspec` statically links the crates.io crates below. The list is the normal (non-dev, non-build) dependency closure of the package in the workspace `Cargo.lock`, over the five release targets (Linux x86_64 and arm64, macOS x86_64 and arm64, Windows x86_64), leaving out the repository's own crates and procedural-macro crates, which run only at compile time. The Targets column names the release targets that link a crate. A crate's copyright notice is quoted from its license files, or, where those carry none, its authors are taken from its `Cargo.toml`.
 
 License expressions found: `MIT OR Apache-2.0` (written `Apache-2.0 OR MIT`, `MIT/Apache-2.0` or `Apache-2.0 / MIT` by some crates), `MIT`, `Apache-2.0 WITH LLVM-exception`, `Zlib OR Apache-2.0 OR MIT`, `MIT OR Zlib OR Apache-2.0`, `BSD-2-Clause OR MIT OR Apache-2.0`, `0BSD OR MIT OR Apache-2.0`, `Unlicense OR MIT`, `ISC`, `Zlib` and `(MIT OR Apache-2.0) AND Unicode-3.0`.
 

@@ -189,7 +189,7 @@ fn unfit(opts: &CheckOptions) -> Option<&'static str> {
 fn memory_limit() -> warpspec_interp::MemoryLimit {
     warpspec_interp::MemoryLimit {
         address_space: address_space_limit(),
-        resident_growth: tla_gpu_host::memory::available().map(|a| a / 4 * 3),
+        resident_growth: warpspec_host::memory::available().map(|a| a / 4 * 3),
     }
 }
 
@@ -299,12 +299,11 @@ fn after_check(
         return Ok(None);
     }
     let usage = |m: String| Stop::new(StopKind::Usage, m);
-    let generator = generator.get()?;
+    let _ = generator.get()?;
     let cache = Cache::locate(opts.cache_dir.as_deref()).map_err(|e| usage(format!("{e:#}")))?;
     let bundled =
         runtime::bundled(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
     Ok(Some(AfterCheck {
-        generator,
         spec: inputs.spec.clone(),
         cfg: inputs.cfg.clone(),
         flags: opts.generator.clone(),
@@ -861,7 +860,7 @@ fn run(
         .prints
         .iter()
         .flat_map(|p| {
-            let line: Vec<String> = p.iter().map(|v| tla_gpu_host::rt::ppr(v)).collect();
+            let line: Vec<String> = p.iter().map(|v| warpspec_host::rt::ppr(v)).collect();
             line.join("  ")
                 .lines()
                 .map(str::to_string)

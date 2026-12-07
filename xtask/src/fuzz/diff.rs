@@ -641,7 +641,7 @@ pub struct DiffArgs {
     /// Where summary.json, specs.tsv and the reproducers go
     #[arg(long)]
     pub out: PathBuf,
-    /// The warpspec binary, with tla-gpu-gen beside it (default:
+    /// The warpspec binary (default:
     /// ~/.cache/tla-gpu/target-fuzz/release/warpspec)
     #[arg(long, env = "WARPSPEC_BIN")]
     pub warpspec: Option<PathBuf>,
@@ -718,13 +718,11 @@ pub fn oracles(
         None => util::cache_dir()?.join("target-fuzz/release/warpspec"),
     };
     let bin = WarpspecBin::resolve(&bin)?;
-    for b in [bin.path().to_path_buf(), bin.generator()] {
-        if !b.is_file() {
-            bail!(
-                "{} is missing; build it with `CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec -p tla-gpu-gen` or pass --warpspec",
-                b.display()
-            );
-        }
+    if !bin.path().is_file() {
+        bail!(
+            "{} is missing; build it with `CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec` or pass --warpspec",
+            bin.path().display()
+        );
     }
     let jar = match tla2tools {
         Some(j) => util::absolute(j)?,

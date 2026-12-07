@@ -1,7 +1,7 @@
 //! `warpspec doctor`: whether this machine can check specs, and what to fix when it cannot.
-//! A check needs `tla-gpu-gen`, the runtime sources embedded in this build, a writable cache,
-//! and valid cache cap settings, so only those fail the doctor; the GPU, Cranelift and a Rust
-//! toolchain each only widen what a check can do
+//! A check needs the runtime sources embedded in this build, a writable cache,
+//! and valid cache cap settings, so only those fail the doctor; the generator is built in,
+//! and the GPU, Cranelift and a Rust toolchain each only widen what a check can do
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -35,8 +35,8 @@ pub struct Warpspec {
 #[derive(Debug, Serialize)]
 pub struct Generator {
     pub ok: bool,
+    pub builtin: bool,
     pub path: Option<String>,
-    /// What `tla-gpu-gen --version` reports; None for a generator too old to say
     pub version: Option<String>,
     pub error: Option<String>,
 }
@@ -133,7 +133,7 @@ fn run_with(cache_dir: Option<&Path>, embedded: Result<(), &'static str>) -> Rep
         version: env!("CARGO_PKG_VERSION"),
         path: std::env::current_exe().ok().map(|p| shown(&p)),
     };
-    let generator = generator(&mut hints);
+    let generator = generator();
     let runtime = runtime(embedded, &mut hints);
     let cpu = cpu(&mut hints);
     let (cache, root) = cache(cache_dir, &mut hints);
@@ -175,83 +175,14 @@ fn runtime(embedded: Result<(), &'static str>, hints: &mut Vec<String>) -> Runti
     }
 }
 
-fn generator(hints: &mut Vec<String>) -> Generator {
-    let path = match crate::generator::locate() {
-        Ok(p) => p,
-        Err(stop) => {
-            hints.extend(stop.hint.clone());
-            return Generator {
-                ok: false,
-                path: None,
-                version: None,
-                error: Some(stop.message),
-            };
-        }
-    };
-    let run = |arg: &str| crate::proc::output(Command::new(&path).arg(arg));
-    let not_gen = |what: String| {
-        (
-            false,
-            None,
-            Some(format!("{} is not tla-gpu-gen: {what}", path.display())),
-        )
-    };
-    let (ok, version, error) = match run("--version") {
-        Ok(o) if o.status.success() => match parse_version(&String::from_utf8_lossy(&o.stdout)) {
-            Some(v) => (true, Some(v), None),
-            None => not_gen("--version printed no `tla-gpu-gen <version>` line".to_string()),
-        },
-        // a generator from before `--version` still answers `--help` with its usage
-        Ok(_) => match run("--help") {
-            Ok(o) if o.status.success() && is_usage(&String::from_utf8_lossy(&o.stdout)) => {
-                (true, None, None)
-            }
-            Ok(o) => not_gen(format!(
-                "it answers neither --version nor --help as tla-gpu-gen does (exit {})",
-                o.status
-            )),
-            Err(e) => (false, None, Some(format!("run {}: {e}", path.display()))),
-        },
-        Err(e) => (false, None, Some(format!("run {}: {e}", path.display()))),
-    };
-    if !ok {
-        hints.push(
-            "tla-gpu-gen does not run: reinstall warpspec, whose release ships both binaries, or set WARPSPEC_GEN to a working tla-gpu-gen".to_string(),
-        );
-    } else if version.as_deref() != Some(env!("CARGO_PKG_VERSION")) {
-        hints.push(format!(
-            "tla-gpu-gen is {}, not warpspec's {}: reinstall both from the same release",
-            version.as_deref().unwrap_or("an older version"),
-            env!("CARGO_PKG_VERSION")
-        ));
-    }
+fn generator() -> Generator {
     Generator {
-        ok,
-        path: Some(shown(&path)),
-        version,
-        error,
+        ok: true,
+        builtin: true,
+        path: std::env::current_exe().ok().map(|p| shown(&p)),
+        version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        error: None,
     }
-}
-
-/// The version in `tla-gpu-gen <major>.<minor>.<patch>[-pre]`, the first line clap prints
-fn parse_version(stdout: &str) -> Option<String> {
-    let line = stdout.lines().next()?;
-    let mut words = line.split_whitespace();
-    let (name, version) = (words.next()?, words.next()?);
-    let core = version.split(['-', '+']).next()?;
-    let numbers: Vec<&str> = core.split('.').collect();
-    let ok = name == "tla-gpu-gen"
-        && words.next().is_none()
-        && numbers.len() == 3
-        && numbers
-            .iter()
-            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    ok.then(|| version.to_string())
-}
-
-/// Whether `stdout` is tla-gpu-gen's `--help`
-fn is_usage(stdout: &str) -> bool {
-    stdout.contains("Usage: tla-gpu-gen")
 }
 
 /// `path` for a report, which a path that is not UTF-8 must not stop
@@ -677,15 +608,10 @@ pub fn print(r: &Report) {
     );
 
     let g = &r.generator;
-    match &g.error {
-        None => println!(
-            "[{}] tla-gpu-gen {} ({})",
-            mark(g.ok),
-            g.version.as_deref().unwrap_or("(version unknown)"),
-            path(&g.path)
-        ),
-        Some(e) => println!("[{}] tla-gpu-gen: {e}", mark(false)),
-    }
+    println!(
+        "[ok  ] generator: built-in (v{})",
+        g.version.as_deref().unwrap_or(env!("CARGO_PKG_VERSION")),
+    );
     match &r.runtime.error {
         None => println!("[ok  ] runtime sources embedded"),
         Some(e) => println!("[{}] runtime: {e}", mark(false)),
@@ -788,7 +714,7 @@ pub fn print(r: &Report) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_version, run_with};
+    use super::run_with;
 
     /// A build without the runtime sources, which `check` refuses, fails the doctor too and
     /// says to install a release binary
@@ -820,26 +746,16 @@ mod tests {
     }
 
     #[test]
-    fn only_tla_gpu_gen_s_version_line_is_a_version() {
+    fn generator_reports_builtin() {
+        let t = tempfile::tempdir().unwrap();
+        let report = run_with(Some(t.path()), Ok(()));
+        assert!(report.generator.ok);
+        assert!(report.generator.builtin);
         assert_eq!(
-            parse_version("tla-gpu-gen 0.2.1\n").as_deref(),
-            Some("0.2.1")
+            report.generator.version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
         );
-        assert_eq!(
-            parse_version("tla-gpu-gen 1.0.0-rc.1").as_deref(),
-            Some("1.0.0-rc.1")
-        );
-        for bogus in [
-            "",
-            "\n",
-            "true",
-            "something 1.0.0",
-            "tla-gpu-gen",
-            "tla-gpu-gen 1.0",
-            "tla-gpu-gen x.y.z",
-        ] {
-            assert_eq!(parse_version(bogus), None, "{bogus:?}");
-        }
+        assert_eq!(report.generator.error, None);
     }
 
     /// An NVRTC that lists its targets without the GPU's does not fit; one that cannot list

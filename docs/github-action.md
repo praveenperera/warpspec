@@ -1,6 +1,6 @@
 # GitHub Action
 
-The repository root is a composite action. It downloads a `warpspec` release archive for the runner, checks it against the SHA-256 file published with the release, puts `warpspec` and its generator `tla-gpu-gen` on `PATH`, and can run `warpspec` once or several times.
+The repository root is a composite action. It downloads a `warpspec` release archive for the runner, checks it against the SHA-256 file published with the release, puts `warpspec` on `PATH`, and can run `warpspec` once or several times.
 
 ```yaml
 jobs:

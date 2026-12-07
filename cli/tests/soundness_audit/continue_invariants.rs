@@ -8,7 +8,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::harness::{cache_dir, counts, generator, json, repo, run, stdout};
+use crate::harness::{cache_dir, counts, json, repo, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// x counts 0..3 from `init`; First and Second both fail at x = 1, Third at x = 2, and
@@ -293,7 +293,6 @@ Last == x # 1
                     arg(&spec),
                 ])
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
-                .env("WARPSPEC_GEN", generator())
                 .env("WARPSPEC_NO_GPU", "1")
                 .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
                 .current_dir(repo())
@@ -452,7 +451,6 @@ Inv == {inv}
                     arg(&spec),
                 ])
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
-                .env("WARPSPEC_GEN", generator())
                 .env("WARPSPEC_NO_GPU", "1")
                 .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
                 .current_dir(repo())

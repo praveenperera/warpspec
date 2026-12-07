@@ -10,7 +10,7 @@ An explicit-state model checker for TLA+. `warpspec` compiles a spec and its TLC
 
 ## Install
 
-Prebuilt `warpspec` and `tla-gpu-gen` binaries ship for Linux x86_64 and aarch64 (glibc 2.28 or newer), macOS on Apple silicon and Intel, and Windows x64.
+Prebuilt `warpspec` binaries ship for Linux x86_64 and aarch64 (glibc 2.28 or newer), macOS on Apple silicon and Intel, and Windows x64.
 
 ```bash
 # Linux and macOS: installs both binaries into ~/.local/bin
@@ -28,7 +28,7 @@ npm i -g warpspec
 npx warpspec check Spec.tla        # or run it without installing
 
 # from source (stable Rust; the Cranelift dependency needs 1.97 or newer)
-cargo install --locked --git https://github.com/praveenperera/warpspec warpspec tla-gpu-gen
+cargo install --locked --git https://github.com/praveenperera/warpspec warpspec
 ```
 
 `install.sh` takes `--to DIR` to pick the install directory and `--skill-dir DIR` (such as `~/.claude/skills`) to install the [agent skill](skills/warpspec/SKILL.md) too; `install.ps1` takes `-To` and `-SkillDir`.

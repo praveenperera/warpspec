@@ -63,7 +63,7 @@ pub fn cache_dir() -> Result<PathBuf> {
 
 /// The default generator binary, built by `cargo xtask gen models`
 pub fn default_gen_bin() -> Result<PathBuf> {
-    Ok(cache_dir()?.join("target-gen/release/tla-gpu-gen"))
+    Ok(cache_dir()?.join("target-gen/release/warpspec-gen"))
 }
 
 /// The CommunityModules library every generator run gets as `--lib`

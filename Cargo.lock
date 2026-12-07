@@ -1290,36 +1290,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tla-gpu-gen"
-version = "0.2.1"
-dependencies = [
- "clap",
- "color-eyre",
- "serde",
- "serde_json",
- "tempfile",
- "warpspec-intern",
- "warpspec-lir",
- "warpspec-modules",
- "warpspec-syntax",
- "warpspec-trace",
-]
-
-[[package]]
-name = "tla-gpu-host"
-version = "0.0.0"
-dependencies = [
- "clap",
- "color-eyre",
- "libc",
- "libloading",
- "memmap2",
- "serde_json",
- "warpspec-intern",
- "windows-sys",
-]
-
-[[package]]
 name = "toml"
 version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1463,11 +1433,12 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "tla-gpu-host",
  "toml",
  "warpspec-cachefile",
  "warpspec-cranelift",
  "warpspec-cuda",
+ "warpspec-gen",
+ "warpspec-host",
  "warpspec-intern",
  "warpspec-interp",
  "warpspec-lir",
@@ -1514,6 +1485,36 @@ dependencies = [
  "warpspec-lir",
  "warpspec-ptx",
  "warpspec-trace",
+]
+
+[[package]]
+name = "warpspec-gen"
+version = "0.2.1"
+dependencies = [
+ "clap",
+ "color-eyre",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "warpspec-intern",
+ "warpspec-lir",
+ "warpspec-modules",
+ "warpspec-syntax",
+ "warpspec-trace",
+]
+
+[[package]]
+name = "warpspec-host"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "color-eyre",
+ "libc",
+ "libloading",
+ "memmap2",
+ "serde_json",
+ "warpspec-intern",
+ "windows-sys",
 ]
 
 [[package]]

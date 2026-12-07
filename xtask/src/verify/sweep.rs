@@ -1,4 +1,4 @@
-//! `cargo xtask verify sweep-check`: checks every corpus model tla-gpu-gen accepts against
+//! `cargo xtask verify sweep-check`: checks every corpus model warpspec-gen accepts against
 //! TLC. Generates each into `model/sweep/`, builds the host with the sweep feature in small
 //! batches, runs the generated CPU checker and writes `results/gen/sweep-check.tsv`
 
@@ -352,7 +352,7 @@ impl Sweep<'_> {
         }
 
         let host = self.out_dir.join(format!("host-{b}"));
-        util::copy(&tdir.join("release/tla-gpu-host"), &host)?;
+        util::copy(&tdir.join("release/warpspec-host"), &host)?;
         Ok(Built::Host(host))
     }
 

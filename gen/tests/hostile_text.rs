@@ -21,7 +21,7 @@ fn generate(name: &str) -> (PathBuf, String) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join("model.rs");
-    let gen_out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+    let gen_out = Command::new(env!("CARGO_BIN_EXE_warpspec-gen"))
         .arg(regress(&format!("{name}.tla")))
         .arg(regress(&format!("{name}.cfg")))
         .arg(&out)
@@ -135,7 +135,7 @@ fn control_lines_in_strings_stay_in_their_print() {
     )
     .unwrap();
     std::fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec-gen"))
         .arg("--meta-out")
         .arg(&meta)
         .arg(&tla)
@@ -197,7 +197,7 @@ fn a_meta_record_never_overwrites_an_input_or_the_model() {
         }
         let mut args = vec!["--meta-out", meta, "Grid.tla", "Grid.cfg", "model.rs"];
         args.extend_from_slice(extra);
-        let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec-gen"))
             .args(&args)
             .current_dir(&dir)
             .output()
@@ -226,7 +226,7 @@ fn a_meta_record_never_overwrites_an_input_or_the_model() {
         let link = dir.join("record.json");
         let _ = std::fs::remove_file(&link);
         std::fs::hard_link(dir.join(input), &link).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec-gen"))
             .args([
                 "--meta-out",
                 "record.json",
@@ -266,7 +266,7 @@ fn a_meta_record_never_overwrites_an_input_or_the_model() {
         let _ = std::fs::remove_file(&record);
         std::fs::write(&kept, "another file's contents\n").unwrap();
         std::fs::hard_link(&kept, &record).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec-gen"))
             .args([
                 "--meta-out",
                 "record.json",
@@ -321,7 +321,7 @@ fn a_meta_record_never_overwrites_a_module_after_a_missing_import() {
         )
         .unwrap();
         std::fs::write(dir.join("ReviewLibrary.tla"), library).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec-gen"))
             .args([
                 &format!("{name}.tla"),
                 &format!("{name}.cfg"),

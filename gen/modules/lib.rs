@@ -1,5 +1,5 @@
 //! The TLA+ modules warpspec builds in, so specs that extend CommunityModules, TLC's extra
-//! modules or the TLAPS proof modules check without `--lib`. The generator (`tla-gpu-gen`)
+//! modules or the TLAPS proof modules check without `--lib`. The generator (`warpspec-gen`)
 //! and `warpspec sany` add them to their search path with [`add_to`], so both find the same
 //! ones
 //!

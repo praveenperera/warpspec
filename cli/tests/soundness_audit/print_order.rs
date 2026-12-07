@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-use crate::harness::{AUTO_COLD, counts, generator, json, run, stdout};
+use crate::harness::{AUTO_COLD, counts, gen_cmd, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// 2000 initial states fanning to 8000 more, far past the 4096 slots the default table
@@ -150,7 +150,7 @@ fn run_bfs_direct(
             let rs = dir.join(format!("{name}.rs"));
             let lir = dir.join(format!("{name}.lir"));
             let desc = dir.join(format!("{name}.json"));
-            let gen_out = Command::new(generator())
+            let gen_out = gen_cmd()
                 .args([
                     "--no-effects",
                     "--emit-lir",

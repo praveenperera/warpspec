@@ -380,7 +380,7 @@ mod tests {
             "Signature: 8a477f597d28d172789f06886806bc55\n",
         )
         .unwrap();
-        std::fs::write(dir.join("release").join("tla-gpu-host"), vec![0u8; bytes]).unwrap();
+        std::fs::write(dir.join("release").join("warpspec-host"), vec![0u8; bytes]).unwrap();
         age(&dir, ago);
         dir
     }

@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use crate::harness::{AUTO_COLD, cache_dir, counts, generator, json, run};
+use crate::harness::{AUTO_COLD, cache_dir, counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// The second instance of the `\A` comes once x' is assigned, and its first disjunct holds
@@ -66,7 +66,6 @@ fn tlc(dir: &Path, name: &str, backend: &str, flags: &[&str]) -> Output {
         .arg("tlc")
         .args(flags)
         .args(["-workers", "1", "-config", arg(&cfg), arg(&spec)])
-        .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
         .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))

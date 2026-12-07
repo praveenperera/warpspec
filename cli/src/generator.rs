@@ -1,6 +1,8 @@
-//! Running `tla-gpu-gen`, the spec-to-Rust generator
+//! Running the built-in `warpspec-gen` spec-to-Rust generator, either directly in-process
+//! (`warpspec_gen::run_in_process`) or via `warpspec __gen` when OS-level cancellation is needed
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -92,14 +94,15 @@ impl JvmProperties {
         self.given.iter().map(|(n, v)| (n.as_str(), v.as_str()))
     }
 
-    /// Passes the profile and each property to the generator
-    fn pass(&self, cmd: &mut Command) {
+    /// Appends the profile and each property to generator arguments
+    fn push_args(&self, args: &mut Vec<OsString>) {
         if self.profile == JvmProfile::Java {
-            cmd.arg("--jvm-profile").arg("java");
+            args.push(OsString::from("--jvm-profile"));
+            args.push(OsString::from("java"));
         }
         // attached, so a name that starts with `-` (`-D-foo=bar`) is not read as a flag
         for (name, value) in self.iter() {
-            cmd.arg(format!("--jvm-property={name}={value}"));
+            args.push(OsString::from(format!("--jvm-property={name}={value}")));
         }
     }
 }
@@ -236,28 +239,34 @@ pub enum RunSeed {
 
 /// The run's settings `TLCGet("config")` reports, which every generator run over the spec
 /// is given so that each evaluates as the others did
-fn run_settings(cmd: &mut Command, flags: &GenFlags) {
-    cmd.arg("--workers").arg(flags.workers.get().to_string());
+fn push_run_settings(args: &mut Vec<OsString>, flags: &GenFlags) {
+    args.push(OsString::from("--workers"));
+    args.push(OsString::from(flags.workers.get().to_string()));
     match flags.seed {
         RunSeed::Random => {}
         RunSeed::Picked(s) => {
-            cmd.arg("--picked-seed").arg(s.to_string());
+            args.push(OsString::from("--picked-seed"));
+            args.push(OsString::from(s.to_string()));
         }
         RunSeed::Given(s) => {
-            cmd.arg("--seed").arg(s.to_string());
+            args.push(OsString::from("--seed"));
+            args.push(OsString::from(s.to_string()));
         }
     }
     if let Some(fp) = flags.fp {
-        cmd.arg("--fp").arg(fp.get().to_string());
+        args.push(OsString::from("--fp"));
+        args.push(OsString::from(fp.get().to_string()));
     }
     if let Some(sim) = flags.simulate {
         if let Some(num) = sim.num {
-            cmd.arg("--simulate-num").arg(num.to_string());
+            args.push(OsString::from("--simulate-num"));
+            args.push(OsString::from(num.to_string()));
         }
-        cmd.arg("--simulate-depth").arg(sim.depth.to_string());
+        args.push(OsString::from("--simulate-depth"));
+        args.push(OsString::from(sim.depth.to_string()));
     }
     if flags.no_deadlock {
-        cmd.arg("--no-deadlock");
+        args.push(OsString::from("--no-deadlock"));
     }
 }
 
@@ -408,202 +417,79 @@ pub struct Generated {
     pub io_record: Option<PathBuf>,
 }
 
-/// `$WARPSPEC_GEN`, else `tla-gpu-gen` next to this executable, else on PATH, as an
-/// absolute path because the generator runs in the spec's directory
+/// This `warpspec` executable's absolute path, which hosts the built-in generator and keys
+/// cached generations
 pub fn locate() -> Result<PathBuf, Stop> {
-    find().map(|(path, _)| path)
-}
-
-/// Where [`find`] found the generator
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Found {
-    /// `$WARPSPEC_GEN`
-    Env,
-    /// Beside this executable, where `warpspec upgrade` replaces both binaries together
-    Sibling(PathBuf),
-    /// On PATH
-    Path,
-}
-
-fn find() -> Result<(PathBuf, Found), Stop> {
-    let (found, how) = find_relative()?;
-    let path = std::path::absolute(&found)
-        .map_err(|e| Stop::new(StopKind::Usage, format!("{}: {e}", found.display())))?;
-    Ok((path, how))
-}
-
-fn find_relative() -> Result<(PathBuf, Found), Stop> {
-    if let Some(p) = std::env::var_os("WARPSPEC_GEN").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(p);
-        return if p.is_file() {
-            Ok((p, Found::Env))
-        } else {
-            Err(Stop::new(
-                StopKind::Usage,
-                format!("WARPSPEC_GEN={} is not a file", p.display()),
-            ))
-        };
-    }
-
-    let name = format!("tla-gpu-gen{}", std::env::consts::EXE_SUFFIX);
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(sibling) = exe.parent().map(|d| d.join(&name)).filter(|p| p.is_file())
-    {
-        return Ok((sibling, Found::Sibling(exe)));
-    }
-
-    if let Some(found) = std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|d| d.join(&name))
-            .find(|p| p.is_file())
-    }) {
-        return Ok((found, Found::Path));
-    }
-
-    Err(Stop::new(
-        StopKind::Usage,
-        "tla-gpu-gen not found next to warpspec or on PATH",
-    )
-    .with_hint(format!(
-        "reinstall warpspec, whose release ships both binaries ({REINSTALL}), or set WARPSPEC_GEN to tla-gpu-gen's path"
-    )))
+    let exe = std::env::current_exe().map_err(|e| {
+        Stop::new(
+            StopKind::Usage,
+            format!("locate current warpspec binary: {e}"),
+        )
+    })?;
+    std::path::absolute(&exe)
+        .map_err(|e| Stop::new(StopKind::Usage, format!("{}: {e}", exe.display())))
 }
 
 /// The lock file `warpspec upgrade` holds exclusively in an install directory while it
-/// replaces the binaries there
+/// replaces the binary there
 pub const UPGRADE_LOCK: &str = ".warpspec-upgrade.lock";
 
-/// The executable identity the generator processes of one check report in their `--meta-out`
-/// record (`GenMeta::generator_id`).
-/// It names the running file (device, inode, times, path), which a byte-identical reinstall
-/// changes, so it lives only in memory for one check and is never recorded with a cached
-/// generation: across checks the cache key's digest of the generator's bytes says which
-/// generator wrote a model. A check whose model came from the cache records the identity of
-/// its first evaluation after the search, and every later one must match it
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum ProcessIdentity {
-    /// No generator process has completed yet in this check
-    #[default]
-    Unobserved,
-    /// A generator process reported this executable identity
-    Verified(String),
-    /// A generator process ran without reporting a verifiable identity
-    Missing,
-}
-
-/// The generator one check runs for its generation and for every evaluation after its
-/// search, pinned when the check starts. A check whose model came from one generator and
-/// whose trace, POSTCONDITIONs or integer errors another evaluates may answer differently from
-/// TLC, so every run first checks the file is the one pinned and every process reports the
-/// same generator identity, and a changed one stops the check
+/// The built-in generator pinned for one check: holds this executable's path and identity
+/// (for input cache keys and cancellable `warpspec __gen` subprocesses) and a shared hold on
+/// the install directory's upgrade lock so `warpspec upgrade` waits until the check finishes
 #[derive(Clone, Debug)]
 pub struct Generator {
     path: PathBuf,
     /// `cache::file_identity` of `path` when the check started
     identity: String,
-    /// Executable identity reported by the generator process itself, shared across every
-    /// generation and post-search evaluation of one check so a launcher cannot silently
-    /// switch underlying generators mid-check
-    process_id: std::sync::Arc<std::sync::Mutex<ProcessIdentity>>,
-    /// A shared hold on the upgrade lock in the generator's directory, which keeps
+    /// A shared hold on the upgrade lock in this executable's directory, which keeps
     /// `warpspec upgrade` from replacing it until every clone is dropped; none where that
     /// directory has no lock file and this check cannot create one
     _hold: Option<std::sync::Arc<std::fs::File>>,
 }
 
 impl Generator {
-    /// Finds the generator ([`locate`]) and pins it for one check
+    /// Pins this `warpspec` executable and its built-in generator for one check
     pub fn pin() -> Result<Self, Stop> {
-        let (path, found) = find()?;
-        let cli_before = match &found {
-            Found::Sibling(exe) => crate::cache::file_identity(exe),
-            Found::Env | Found::Path => None,
-        };
+        let path = locate()?;
         // held before the identity is read, so an upgrade either finished first or waits
         let hold = path
             .parent()
-            .and_then(|dir| upgrade_hold(dir, matches!(found, Found::Sibling(_))))
+            .and_then(|dir| upgrade_hold(dir, true))
             .map(std::sync::Arc::new);
-        if let Found::Sibling(exe) = &found {
-            verify_sibling_cli(exe, cli_before.as_deref())?;
-        }
         let identity = crate::cache::file_identity(&path)
             .ok_or_else(|| Stop::new(StopKind::Usage, format!("read {}", path.display())))?;
         Ok(Self {
             path,
             identity,
-            process_id: std::sync::Arc::new(std::sync::Mutex::new(ProcessIdentity::Unobserved)),
             _hold: hold,
         })
     }
 
-    /// The generator's absolute path
+    /// This `warpspec` executable's absolute path
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Stops when the file at the generator's path is no longer the one this check pinned
+    /// Stops when the file at `self.path` is no longer the one this check pinned (checked
+    /// around cancellable `warpspec __gen` subprocesses)
     pub fn verify(&self) -> Result<(), Stop> {
         if crate::cache::file_identity(&self.path).as_deref() == Some(self.identity.as_str()) {
             return Ok(());
         }
-        Err(self.changed_stop())
-    }
-
-    fn observe_process(&self, reported: Option<String>) -> Result<(), Stop> {
-        let mut state = self.process_id.lock().unwrap_or_else(|e| e.into_inner());
-        match (&*state, reported) {
-            (ProcessIdentity::Unobserved, Some(id)) => {
-                *state = ProcessIdentity::Verified(id);
-                Ok(())
-            }
-            (ProcessIdentity::Unobserved, None) => {
-                *state = ProcessIdentity::Missing;
-                Ok(())
-            }
-            (ProcessIdentity::Verified(prev), Some(id)) if *prev == id => Ok(()),
-            (ProcessIdentity::Missing, None) => Ok(()),
-            _ => Err(self.changed_stop()),
-        }
-    }
-
-    fn verify_process(&self, reported: Option<String>) -> Result<(), Stop> {
-        let mut state = self.process_id.lock().unwrap_or_else(|e| e.into_inner());
-        match (&*state, reported) {
-            (ProcessIdentity::Verified(prev), Some(id)) if *prev == id => Ok(()),
-            (ProcessIdentity::Unobserved, Some(id)) => {
-                *state = ProcessIdentity::Verified(id);
-                Ok(())
-            }
-            (ProcessIdentity::Missing, _) | (_, None) => Err(Stop::new(
-                StopKind::Usage,
-                format!(
-                    "{} did not report a verifiable generator identity, so this check cannot confirm post-search evaluation ran the same generator",
-                    self.path.display()
-                ),
-            )
-            .with_hint(format!(
-                "install the tla-gpu-gen released with this warpspec ({REINSTALL}), or point WARPSPEC_GEN at it"
-            ))),
-            (ProcessIdentity::Verified(_), Some(_)) => Err(self.changed_stop()),
-        }
-    }
-
-    fn changed_stop(&self) -> Stop {
-        Stop::new(
+        Err(Stop::new(
             StopKind::Usage,
             format!(
-                "{} changed while the check ran, so the generator that wrote the model can no longer evaluate its results",
+                "{} changed while the check ran, so a speculative generator subprocess could not confirm it matched this warpspec",
                 self.path.display()
             ),
         )
-        .with_hint("run the check again once the install or upgrade that replaced it is done")
+        .with_hint("run the check again once the install or upgrade that replaced it is done"))
     }
 }
 
 /// The generator of a whole check, pinned when the check first needs it and reused by every
-/// run the check makes after, as each wider layout auto-widening tries is generated by the
-/// generator that generated the narrow one and must report the same process identity
+/// run the check makes after
 #[derive(Debug, Default)]
 pub struct CheckGenerator(Option<Generator>);
 
@@ -619,41 +505,9 @@ impl CheckGenerator {
     }
 }
 
-/// Verifies after acquiring the sibling install lock that this running `warpspec` process is
-/// still the binary installed at `exe`. If an upgrade replaced both binaries while this
-/// process started or waited on the lock, stop rather than pairing the old CLI with the new
-/// generator
-fn verify_sibling_cli(exe: &Path, before: Option<&str>) -> Result<(), Stop> {
-    let same_path_identity =
-        before.is_some() && crate::cache::file_identity(exe).as_deref() == before;
-    #[cfg(target_os = "linux")]
-    let same_running_inode = {
-        use std::os::unix::fs::MetadataExt;
-        match (std::fs::metadata("/proc/self/exe"), std::fs::metadata(exe)) {
-            (Ok(running), Ok(installed)) => {
-                running.dev() == installed.dev() && running.ino() == installed.ino()
-            }
-            _ => false,
-        }
-    };
-    #[cfg(not(target_os = "linux"))]
-    let same_running_inode = true;
-    if same_path_identity && same_running_inode {
-        return Ok(());
-    }
-    Err(Stop::new(
-        StopKind::Usage,
-        format!(
-            "{} was replaced before this check acquired the upgrade lock, so this warpspec no longer matches the installed generator",
-            exe.display()
-        ),
-    )
-    .with_hint("run the check again with the installed warpspec"))
-}
-
 /// A shared lock on `dir`'s upgrade lock file: an existing one, or for the install this
 /// warpspec runs from (`create`), one this check creates. A lock file that cannot be opened
-/// or locked leaves the check to [`Generator::verify`] alone
+/// or locked leaves the check without a hold
 fn upgrade_hold(dir: &Path, create: bool) -> Option<std::fs::File> {
     let path = dir.join(UPGRADE_LOCK);
     let file = match std::fs::File::open(&path) {
@@ -669,13 +523,6 @@ fn upgrade_hold(dir: &Path, create: bool) -> Option<std::fs::File> {
     file.lock_shared().ok()?;
     Some(file)
 }
-
-/// The install command for this platform's release, which puts tla-gpu-gen beside warpspec
-const REINSTALL: &str = if cfg!(windows) {
-    "powershell -ExecutionPolicy Bypass -c \"& ([scriptblock]::Create((irm https://github.com/praveenperera/warpspec/releases/latest/download/install.ps1)))\""
-} else {
-    "curl -LSfs https://github.com/praveenperera/warpspec/releases/latest/download/install.sh | sh"
-};
 
 /// Generates the model for `spec` and `cfg` into `out` with the check's pinned `generator`,
 /// stopping if it changed; with `gpu` also what keeps it off
@@ -761,77 +608,81 @@ fn run(
     cancel: Option<&crate::proc::Cancel>,
     said: &mut Said,
 ) -> Result<Generated, Box<Verdict>> {
-    let bin = generator.path();
-    generator.verify()?;
-    let dir = spec_dir(spec);
-    let meta = MetaFile::beside(out)?;
-    let mut cmd = Command::new(bin);
-    cmd.arg(spec)
-        .arg(cfg)
-        .arg(out)
-        .arg("--meta-out")
-        .arg(&meta.path)
-        .current_dir(dir)
-        .env("RUST_BACKTRACE", "0")
-        .env("RUST_LIB_BACKTRACE", "0");
+    let mut args = vec![
+        OsString::from("warpspec-gen"),
+        spec.as_os_str().to_os_string(),
+        cfg.as_os_str().to_os_string(),
+        out.as_os_str().to_os_string(),
+    ];
     match flags.ints {
         Ints::Default => {}
         Ints::Bits(bits) => {
-            cmd.arg("--int-bits").arg(bits.to_string());
+            args.push(OsString::from("--int-bits"));
+            args.push(OsString::from(bits.to_string()));
         }
         Ints::Tlc => {
-            cmd.arg("--tlc-ints");
+            args.push(OsString::from("--tlc-ints"));
         }
     }
     if let Some(words) = flags.seq_words {
-        cmd.arg("--seq-words").arg(words.to_string());
+        args.push(OsString::from("--seq-words"));
+        args.push(OsString::from(words.to_string()));
     }
     if flags.seq_cap_room {
-        cmd.arg("--seq-cap-room");
+        args.push(OsString::from("--seq-cap-room"));
     }
     if flags.skip_liveness {
-        cmd.arg("--skip-liveness");
+        args.push(OsString::from("--skip-liveness"));
     }
     match flags.init {
         InitStates::Distinct => {}
         InitStates::All => {
-            cmd.arg("--all-init");
+            args.push(OsString::from("--all-init"));
         }
         InitStates::Emitted => {
-            cmd.arg("--emitted-init");
+            args.push(OsString::from("--emitted-init"));
         }
     }
-    flags.jvm_properties.pass(&mut cmd);
+    flags.jvm_properties.push_args(&mut args);
     if flags.after_assigned == AfterAssigned::Walk {
-        cmd.arg("--no-assigned-shortcut");
+        args.push(OsString::from("--no-assigned-shortcut"));
     }
     if let Some(n) = flags.max_set_size
         && n != warpspec_interp::DEFAULT_MAX_SET_SIZE
     {
-        cmd.arg("--max-set-size").arg(n.to_string());
+        args.push(OsString::from("--max-set-size"));
+        args.push(OsString::from(n.to_string()));
     }
-    run_settings(&mut cmd, flags);
+    push_run_settings(&mut args, flags);
     let record = match effects {
         EffectMode::Perform => None,
         EffectMode::Record(r) => {
             let _ = std::fs::remove_file(r);
-            cmd.arg("--io-record").arg(r);
+            args.push(OsString::from("--io-record"));
+            args.push(r.as_os_str().to_os_string());
             Some(r.as_path())
         }
         EffectMode::Skip { replay, record } => {
-            cmd.arg("--no-effects");
+            args.push(OsString::from("--no-effects"));
             if let Some(r) = replay {
-                cmd.arg("--io-replay").arg(r);
+                args.push(OsString::from("--io-replay"));
+                args.push(r.as_os_str().to_os_string());
             }
             record.as_deref().inspect(|r| {
                 let _ = std::fs::remove_file(r);
-                cmd.arg("--io-record").arg(r);
+                args.push(OsString::from("--io-record"));
+                args.push(r.as_os_str().to_os_string());
             })
         }
     };
-    java_io_args(&mut cmd);
+    // TLC resolves relative paths for IOUtils, Json and CSV against the working directory
+    if let Ok(cwd) = std::env::current_dir() {
+        args.push(OsString::from("--io-dir"));
+        args.push(cwd.into_os_string());
+    }
     if let Some(g) = gpu {
-        cmd.arg("--gpu-eligibility").arg(g);
+        args.push(OsString::from("--gpu-eligibility"));
+        args.push(g.as_os_str().to_os_string());
     }
     if let Some((l, p)) = lowering {
         let flag = match l {
@@ -839,31 +690,63 @@ fn run(
             Lowering::Cuda => "--emit-cuda",
             Lowering::Lir => "--emit-lir",
         };
-        cmd.arg(flag).arg(p);
+        args.push(OsString::from(flag));
+        args.push(p.as_os_str().to_os_string());
     }
     for lib in absolute(&flags.lib_first) {
-        cmd.arg("--lib-first").arg(lib);
+        args.push(OsString::from("--lib-first"));
+        args.push(lib.into_os_string());
     }
     for lib in lib_dirs(flags, bundled) {
-        cmd.arg("--lib").arg(lib);
+        args.push(OsString::from("--lib"));
+        args.push(lib.into_os_string());
     }
     for p in &flags.postconditions {
-        cmd.arg("--postcondition").arg(p.to_string());
+        args.push(OsString::from("--postcondition"));
+        args.push(OsString::from(p.to_string()));
     }
     for m in &flags.parsed_modules {
-        cmd.arg("--parse-module").arg(m);
+        args.push(OsString::from("--parse-module"));
+        args.push(OsString::from(m));
     }
 
     let start = Instant::now();
-    let output = match cancel {
-        Some(c) => crate::proc::output_until(&mut cmd, c),
-        None => crate::proc::output(&mut cmd),
-    }
-    .map_err(|e| Stop::new(StopKind::Usage, format!("run {}: {e}", bin.display())))?;
+    let (meta, ok, exit_code, stderr) = if let Some(c) = cancel {
+        // cancellable speculative generation runs in a `warpspec __gen` child so `Speculative::drop`
+        // can terminate it immediately with OS-level process-group cancellation
+        let bin = generator.path();
+        generator.verify()?;
+        let meta_file = MetaFile::beside(out)?;
+        let mut cmd = Command::new(bin);
+        cmd.arg("__gen")
+            .args(&args[1..])
+            .arg("--meta-out")
+            .arg(&meta_file.path)
+            .current_dir(spec_dir(spec))
+            .env("RUST_BACKTRACE", "0")
+            .env("RUST_LIB_BACKTRACE", "0");
+        pass_backtrace_ioenv(&mut cmd);
+        let output = crate::proc::output_until(&mut cmd, c)
+            .map_err(|e| Stop::new(StopKind::Usage, format!("run {} __gen: {e}", bin.display())))?;
+        let meta = meta_file.read(bin)?;
+        generator.verify()?;
+        (
+            meta,
+            output.status.success(),
+            output.status.code(),
+            output.stderr,
+        )
+    } else {
+        let out = warpspec_gen::run_in_process(&args);
+        (
+            out.meta,
+            out.exit_code.is_none(),
+            out.exit_code,
+            out.stderr.into_bytes(),
+        )
+    };
     let seconds = start.elapsed().as_secs_f64();
-    // what another generator writes is read wrong, as when an overflow's site is taken for an
-    // error TLC raises, so nothing it says is read; one that refused a flag wrote nothing
-    let meta = meta.read(bin)?;
+
     // a failed run names what it printed and did before it stopped, as a finished one does
     *said = Said {
         prints: meta.prints.clone(),
@@ -871,12 +754,8 @@ fn run(
         withheld: meta.withheld,
         init_cut: meta.init_cut,
     };
-    // a generator replaced while it ran may have written another's model, and a failed run's
-    // error is this check's verdict as much as a finished run's model
-    generator.verify()?;
-    generator.observe_process(meta.generator_id.clone())?;
-    if !output.status.success() {
-        let v = generator_failure(&meta, &output.stderr, output.status.code());
+    if !ok {
+        let v = generator_failure(&meta, &stderr, exit_code);
         return Err(Box::new(match flags.ints {
             Ints::Tlc => init_overflow(v),
             Ints::Default | Ints::Bits(_) => v,
@@ -917,15 +796,14 @@ fn run(
     })
 }
 
-/// Where a generator run writes its `--meta-out` record: beside its output, so it shares that
-/// output's scratch directory and lifetime
+/// Where a cancellable `warpspec __gen` run writes its `--meta-out` record: beside its
+/// output, so it shares that output's scratch directory and lifetime
 struct MetaFile {
     path: PathBuf,
 }
 
 impl MetaFile {
-    /// The record's path for a run writing `out`, with any earlier run's record removed, so a
-    /// generator that writes none is never read as having written it
+    /// The record's path for a run writing `out`, with any earlier run's record removed
     fn beside(out: &Path) -> Result<Self, Stop> {
         let mut name = out.file_name().unwrap_or_default().to_os_string();
         name.push(".meta.json");
@@ -943,9 +821,7 @@ impl MetaFile {
         Ok(Self { path })
     }
 
-    /// The record `bin` wrote, refusing a generator whose record names another
-    /// `GENERATOR_CONTRACT` than this warpspec reads, or that wrote none, as one from before
-    /// `--meta-out` refuses the flag
+    /// Reads the record written by `warpspec __gen`
     fn read(&self, bin: &Path) -> Result<GenMeta, Stop> {
         let text = std::fs::read_to_string(&self.path).ok();
         let _ = std::fs::remove_file(&self.path);
@@ -965,65 +841,49 @@ impl MetaFile {
                     Stop::new(
                         StopKind::Generation,
                         format!(
-                            "{} wrote a --meta-out record that does not parse",
+                            "{} __gen wrote a --meta-out record that does not parse",
                             bin.display()
                         ),
                     )
                 });
         }
-        let what = match found {
-            Some(n) => format!("writes generator contract {n}"),
-            None => "names no generator contract, so it predates this warpspec".into(),
-        };
         Err(Stop::new(
-            StopKind::Usage,
+            StopKind::Generation,
             format!(
-                "{} {what}, and this warpspec reads contract {want}",
+                "{} __gen exited without a valid contract {want} --meta-out record",
                 bin.display()
             ),
-        )
-        .with_hint(format!(
-            "install the tla-gpu-gen released with this warpspec ({REINSTALL}), or point WARPSPEC_GEN at it"
-        )))
+        ))
     }
 }
 
-/// Gives the generator what TLC's Java operators read: the caller's environment and working
-/// directory
-fn java_io_args(cmd: &mut Command) {
-    // IOEnv reports the environment warpspec was given, not the quieter one the generator
-    // runs with
+/// Gives a subprocess `warpspec __gen` the caller's original `RUST_BACKTRACE` values so
+/// `IOEnv` sees them instead of the quieter `0` set on the subprocess
+fn pass_backtrace_ioenv(cmd: &mut Command) {
     for k in ["RUST_BACKTRACE", "RUST_LIB_BACKTRACE"] {
         cmd.arg("--ioenv").arg(match std::env::var_os(k) {
             Some(v) => format!("{k}={}", v.to_string_lossy()),
             None => k.to_string(),
         });
     }
-    // TLC resolves the file names its IOUtils, Json and CSV operators take against its working
-    // directory, which for a check is the one warpspec runs in, not the spec's
-    if let Ok(cwd) = std::env::current_dir() {
-        cmd.arg("--io-dir").arg(cwd);
-    }
 }
 
 /// What the generator evaluates over a finished check, from what the check printed
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum After {
-    /// The trace states through the cfg's ALIAS (`tla-gpu-gen --eval-alias`)
+    /// The trace states through the cfg's ALIAS (`--eval-alias`)
     Alias,
-    /// The cfg's POSTCONDITIONs over the run's counts and counterexample
-    /// (`tla-gpu-gen --eval-postcondition`)
+    /// The cfg's POSTCONDITIONs over the run's counts and counterexample (`--eval-postcondition`)
     Postcondition,
     /// Under `--tlc-ints`, the error TLC raises at a counterexample's last state
-    /// (`tla-gpu-gen --explain-error`, see gen/src/explain.rs)
+    /// (`--explain-error`, see gen/src/explain.rs)
     Explain,
 }
 
-/// The generator and the inputs a check generated its model from, which evaluate TLC's
-/// integer errors, the cfg's ALIAS and its POSTCONDITIONs once the check is done
+/// The inputs a check generated its model from, which evaluate TLC's integer errors, the
+/// cfg's ALIAS and its POSTCONDITIONs once the check is done
 #[derive(Clone, Debug)]
 pub struct AfterCheck {
-    pub generator: Generator,
     pub spec: PathBuf,
     pub cfg: PathBuf,
     pub flags: GenFlags,
@@ -1038,8 +898,9 @@ pub struct AfterCheck {
 /// Why an evaluation after the check gave no answer
 #[derive(Debug)]
 pub enum EvalFailure {
-    /// The pinned generator cannot answer for this check: it was replaced, or writes another
-    /// contract. The check stops, as any answer could differ from TLC's
+    /// The generator could not answer for this check; the check stops rather than risking a
+    /// wrong answer
+    #[allow(dead_code)]
     Generator(Stop),
     /// The generator ran and could not evaluate, which the report states beside the
     /// unevaluated result
@@ -1056,58 +917,52 @@ impl AfterCheck {
     /// Evaluates `what` over the request in `input`, writing the result into `out`, or says
     /// why it could not
     pub fn eval(&self, what: After, input: &Path, out: &Path) -> Result<(), EvalFailure> {
-        let bin = self.generator.path();
-        self.generator.verify().map_err(EvalFailure::Generator)?;
-        let meta = MetaFile::beside(out).map_err(|s| EvalFailure::Failed(s.message))?;
-        let mut cmd = Command::new(bin);
-        cmd.arg(&self.spec)
-            .arg(&self.cfg)
-            .arg(out)
-            .arg("--meta-out")
-            .arg(&meta.path)
-            .arg(match what {
+        let mut args = vec![
+            OsString::from("warpspec-gen"),
+            self.spec.as_os_str().to_os_string(),
+            self.cfg.as_os_str().to_os_string(),
+            out.as_os_str().to_os_string(),
+            OsString::from(match what {
                 After::Alias => "--eval-alias",
                 After::Postcondition => "--eval-postcondition",
                 After::Explain => "--explain-error",
-            })
-            .arg(input)
-            .current_dir(spec_dir(&self.spec))
-            .env("RUST_BACKTRACE", "0")
-            .env("RUST_LIB_BACKTRACE", "0");
+            }),
+            input.as_os_str().to_os_string(),
+        ];
         // each evaluates as the generation that checked the model did: with its integers, and
         // reading files and the environment
         if self.flags.ints == Ints::Tlc {
-            cmd.arg("--tlc-ints");
+            args.push(OsString::from("--tlc-ints"));
         }
-        run_settings(&mut cmd, &self.flags);
-        self.flags.jvm_properties.pass(&mut cmd);
-        java_io_args(&mut cmd);
+        push_run_settings(&mut args, &self.flags);
+        self.flags.jvm_properties.push_args(&mut args);
+        if let Ok(cwd) = std::env::current_dir() {
+            args.push(OsString::from("--io-dir"));
+            args.push(cwd.into_os_string());
+        }
         for lib in absolute(&self.flags.lib_first) {
-            cmd.arg("--lib-first").arg(lib);
+            args.push(OsString::from("--lib-first"));
+            args.push(lib.into_os_string());
         }
         let bundled_dir = self.bundled.modules_dir();
         for lib in lib_dirs(&self.flags, &bundled_dir) {
-            cmd.arg("--lib").arg(lib);
+            args.push(OsString::from("--lib"));
+            args.push(lib.into_os_string());
         }
         for p in &self.flags.postconditions {
-            cmd.arg("--postcondition").arg(p.to_string());
+            args.push(OsString::from("--postcondition"));
+            args.push(OsString::from(p.to_string()));
         }
         for m in &self.flags.parsed_modules {
-            cmd.arg("--parse-module").arg(m);
+            args.push(OsString::from("--parse-module"));
+            args.push(OsString::from(m));
         }
-        let output =
-            crate::proc::output(&mut cmd).map_err(|e| format!("run {}: {e}", bin.display()))?;
-        // what another generator answers is not this check's, nor is one replaced as it ran
-        let meta = meta.read(bin).map_err(EvalFailure::Generator)?;
-        self.generator.verify().map_err(EvalFailure::Generator)?;
-        self.generator
-            .verify_process(meta.generator_id.clone())
-            .map_err(EvalFailure::Generator)?;
-        if output.status.success() {
+        let res = warpspec_gen::run_in_process(&args);
+        if res.exit_code.is_none() {
             return Ok(());
         }
         Err(EvalFailure::Failed(
-            match generator_failure(&meta, &output.stderr, output.status.code()) {
+            match generator_failure(&res.meta, res.stderr.as_bytes(), res.exit_code) {
                 Verdict::Stopped(s) => s.message,
                 v => format!("{v:?}"),
             },
@@ -1204,14 +1059,6 @@ pub fn input_key(
     bundled: &Path,
     lowering: Option<Lowering>,
 ) -> Option<InputKey> {
-    // a script launcher's bytes say nothing about the generator it runs
-    if bin
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| ["cmd", "bat", "ps1"].contains(&e.to_ascii_lowercase().as_str()))
-    {
-        return None;
-    }
     let mut h = Sha256::new();
     let mut part = |bytes: &[u8]| {
         h.update((bytes.len() as u64).to_le_bytes());

@@ -123,13 +123,12 @@ enum Cmd {
     /// directories, GPU kernels and downloaded NVRTC
     #[command(subcommand)]
     Cache(CacheCmd),
-    /// Report whether this machine can check specs: warpspec and tla-gpu-gen, the CPU and
+    /// Report whether this machine can check specs: warpspec and its built-in generator, the CPU and
     /// Cranelift, the GPU (Metal, or the CUDA driver and NVRTC), Rust and the cache. Exits 0
     /// when a CPU check can run, which needs no GPU and no Rust toolchain, and 1 when
-    /// tla-gpu-gen is missing or broken, this build has no embedded runtime sources, or the
-    /// cache is not writable
+    /// this build has no embedded runtime sources or the cache is not writable
     Doctor(DoctorArgs),
-    /// Replace warpspec and tla-gpu-gen with the latest GitHub release's (or `--version TAG`'s),
+    /// Replace warpspec with the latest GitHub release's (or `--version TAG`'s),
     /// checked against the release's SHA-256 sums first; `--check` only reports whether one is
     /// newer. An install Homebrew, cargo or npm manages is left to it, with the command to run
     Upgrade(upgrade::UpgradeArgs),
@@ -137,6 +136,15 @@ enum Cmd {
     /// starts it, with the command line a rustc-built runner takes
     #[command(name = "__runner", hide = true)]
     Runner(RunnerArgs),
+    /// Runs the built-in model generator as a subprocess (used for cancellable speculative
+    /// generation beside a GPU probe and by `cargo xtask gen models`)
+    #[command(
+        name = "__gen",
+        hide = true,
+        disable_help_flag = true,
+        disable_version_flag = true
+    )]
+    InternalGen(PassedArgs),
 }
 
 /// A command line passed on whole to a command that parses it itself, as the tool it stands
@@ -616,7 +624,14 @@ fn main() -> ExitCode {
     // SAFETY: no other thread has started yet
     unsafe { zero_rustc::inproc::take_runner_env() };
     interp::one_heap_under_an_address_limit();
-    let args = pcal::rewrite_java_options(std::env::args_os().collect());
+    let raw_args: Vec<OsString> = std::env::args_os().collect();
+    if raw_args.get(1).is_some_and(|a| a == "__gen") {
+        let _ = color_eyre::install();
+        return warpspec_gen::run_cli(
+            std::iter::once(OsString::from("warpspec-gen")).chain(raw_args.into_iter().skip(2)),
+        );
+    }
+    let args = pcal::rewrite_java_options(raw_args);
     let is_pcal = pcal::is_pcal_command(&args);
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
@@ -689,6 +704,9 @@ fn main() -> ExitCode {
         Cmd::Runner(args) => {
             let cache = args.code_cache.clone();
             zero_rustc::runner_main(args.installed(), cache, args.args)
+        }
+        Cmd::InternalGen(_) => {
+            unreachable!("__gen is dispatched before top-level CLI parsing")
         }
         Cmd::Tlc(args) => tlc::main(
             &args.args,

@@ -50,7 +50,6 @@ function fakeInstall() {
   fs.mkdirSync(pkg, { recursive: true });
   fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: platformPackage() }));
   fs.writeFileSync(path.join(pkg, "warpspec"), FAKE, { mode: 0o755 });
-  fs.writeFileSync(path.join(pkg, "tla-gpu-gen"), "#!/bin/sh\n", { mode: 0o755 });
   // a preload that hides process.execve, to exercise the fallback wrapper
   const noExecve = path.join(root, "no-execve.js");
   fs.writeFileSync(noExecve, "delete process.execve;\n");

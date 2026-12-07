@@ -52,7 +52,7 @@ lasso must be a fair behavior of the `SPECIFICATION`, closing step included, tha
 the property, and with deadlock checking on it may not step to itself from a deadlocked
 state. `docs/architecture.md` describes the encoding.
 
-It needs a release `warpspec` with `tla-gpu-gen` beside it (`--warpspec`, default
+It needs a release `warpspec` binary (`--warpspec`, default
 `$CARGO_TARGET_DIR/release/warpspec`, else `target/release/warpspec`) and
 `tools/tla2tools.jar` (`--tools`; from a linked worktree, the main checkout's `tools/`),
 and reads modules a spec extends from `third_party/CommunityModules/modules` as well.

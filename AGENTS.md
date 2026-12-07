@@ -29,7 +29,7 @@ place left open somewhere else.
 
 - A speculative or cancellable run (the CPU generation beside the GPU probe, any probe)
   runs with no effects. Its output is reused only when it skipped no print or write.
-- The loader (`warpspec-syntax`) and the evaluator (`tla-gpu-gen`) must agree on every
+- The loader (`warpspec-syntax`) and the evaluator (`warpspec-gen`) must agree on every
   module. A local copy of a standard or proof module is either the built-in text or
   refused (`gen/src/shadow.rs`). It is never silently replaced by the built-in.
 

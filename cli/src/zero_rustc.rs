@@ -1,4 +1,4 @@
-//! CPU checks with no rustc: the host drivers (`tla_gpu_host`, built into `warpspec` with its
+//! CPU checks with no rustc: the host drivers (`warpspec_host`, built into `warpspec` with its
 //! `dynamic` feature) run a model whose code Cranelift compiles in-process ([`jit`]) from the
 //! warpspec-lir lowering of the generated model
 //!
@@ -69,11 +69,11 @@ impl Description {
                 raw.meta.words
             ));
         }
-        if !(1..=tla_gpu_host::model_abi::MAX_WORDS).contains(&raw.meta.words) {
+        if !(1..=warpspec_host::model_abi::MAX_WORDS).contains(&raw.meta.words) {
             return Err(eyre!(
                 "a state of {} words; the model ABI's drivers take 1 to {}",
                 raw.meta.words,
-                tla_gpu_host::model_abi::MAX_WORDS
+                warpspec_host::model_abi::MAX_WORDS
             ));
         }
         // the CPU lowering refuses atoms it cannot translate, so a description that says so
@@ -84,8 +84,8 @@ impl Description {
             ));
         }
         // the runner reads an invariant code's flags at the model ABI's bits
-        if raw.meta.inv_eval_error != tla_gpu_host::model_abi::INV_EVAL_ERROR
-            || raw.meta.inv_overflow != tla_gpu_host::model_abi::INV_OVERFLOW
+        if raw.meta.inv_eval_error != warpspec_host::model_abi::INV_EVAL_ERROR
+            || raw.meta.inv_overflow != warpspec_host::model_abi::INV_OVERFLOW
         {
             return Err(eyre!(
                 "the model's invariant code flags are not the model ABI's"
@@ -162,11 +162,11 @@ impl ModelFiles {
 /// A runner process with no models compiled in: `warpspec __runner` runs installed models only
 pub struct NoModels;
 
-impl tla_gpu_host::Registry for NoModels {
+impl warpspec_host::Registry for NoModels {
     const NAMES: &'static [&'static str] = &[];
 
-    fn with<F: tla_gpu_host::WithModel>(name: &str, _: F) -> Result<F::Out> {
-        Err(tla_gpu_host::generated::unknown_model(name, Self::NAMES))
+    fn with<F: warpspec_host::WithModel>(name: &str, _: F) -> Result<F::Out> {
+        Err(warpspec_host::generated::unknown_model(name, Self::NAMES))
     }
 }
 
@@ -192,7 +192,7 @@ pub fn runner_main(
             jit::install(model, description, code.as_ref())?;
         }
         let argv = std::iter::once(OsString::from("warpspec-runner")).chain(args);
-        tla_gpu_host::main_from::<NoModels, _, _>(argv)
+        warpspec_host::main_from::<NoModels, _, _>(argv)
     };
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -211,7 +211,7 @@ mod tests {
     fn the_lowering_and_the_drivers_agree_on_the_widest_state() {
         assert_eq!(
             warpspec_lir::cpu::MAX_WORDS,
-            tla_gpu_host::model_abi::MAX_WORDS
+            warpspec_host::model_abi::MAX_WORDS
         );
     }
 
@@ -221,7 +221,7 @@ mod tests {
     fn the_gpu_and_the_drivers_name_the_init_view_error_alike() {
         assert_eq!(
             warpspec_lir::meta::INIT_VIEW_ERROR,
-            tla_gpu_host::generated::INIT_VIEW_ERROR
+            warpspec_host::generated::INIT_VIEW_ERROR
         );
     }
 }

@@ -14,7 +14,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::harness::{AUTO_COLD, cache_dir, counts, generator, json, repo, run, stdout};
+use crate::harness::{AUTO_COLD, cache_dir, counts, json, repo, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// The exit code and report of checking `tla` on one worker on `backend` with `extra` flags
@@ -276,7 +276,6 @@ Late == x # 2
                 arg(&spec),
             ])
             .env("WARPSPEC_CACHE_DIR", cache_dir())
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_NO_GPU", "1")
             .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
             .current_dir(repo())
@@ -378,7 +377,6 @@ Prop == Bad /\\ []<>(x # 1)
             let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .args(["tlc", "-workers", "1", "-config", arg(&conf), arg(&spec)])
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
-                .env("WARPSPEC_GEN", generator())
                 .env("WARPSPEC_NO_GPU", "1")
                 .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
                 .current_dir(repo())
@@ -523,7 +521,6 @@ P == (x # 0) /\\ []<>(x = 2)
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args(["tlc", "-workers", "1", "-config", arg(&conf), arg(&spec)])
             .env("WARPSPEC_CACHE_DIR", cache_dir())
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_NO_GPU", "1")
             .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
             .current_dir(repo())
@@ -603,7 +600,6 @@ Inv == IF x = 1 THEN 1 \\div (x - 1) = 0 ELSE TRUE
                 arg(&spec_f),
             ])
             .env("WARPSPEC_CACHE_DIR", cache_dir())
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_NO_GPU", "1")
             .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
             .current_dir(repo())
@@ -699,7 +695,6 @@ Inv == x # 0
                 arg(&spec_d),
             ])
             .env("WARPSPEC_CACHE_DIR", cache_dir())
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_NO_GPU", "1")
             .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
             .current_dir(repo())
@@ -1020,7 +1015,6 @@ B == x # 0
                 arg(&spec),
             ])
             .env("WARPSPEC_CACHE_DIR", cache_dir())
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_NO_GPU", "1")
             .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
             .current_dir(repo())
@@ -1051,7 +1045,6 @@ B == x # 0
                 arg(&spec),
             ])
             .env("WARPSPEC_CACHE_DIR", cache_dir())
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_NO_GPU", "1")
             .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
             .current_dir(repo())
@@ -1077,7 +1070,6 @@ fn tlc(spec: &Path, conf: &Path, backend: &str, extra: &[&str]) -> (Option<i32>,
     let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .args(&args)
         .env("WARPSPEC_CACHE_DIR", cache_dir())
-        .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_NO_GPU", "1")
         .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
         .current_dir(repo())

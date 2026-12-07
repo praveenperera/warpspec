@@ -397,11 +397,6 @@ impl WarpspecBin {
     pub fn path(&self) -> &Path {
         &self.0
     }
-
-    /// The `tla-gpu-gen` built with this binary
-    pub fn generator(&self) -> PathBuf {
-        self.0.with_file_name("tla-gpu-gen")
-    }
 }
 
 /// Whether a shell would run `path`: a file this process may execute, where the platform
@@ -427,7 +422,7 @@ fn is_executable(path: &Path) -> bool {
 /// What the adapter runs
 #[derive(Clone, Debug)]
 pub struct AdapterOpts {
-    /// The warpspec binary; `tla-gpu-gen` sits next to it
+    /// The warpspec binary
     pub warpspec: WarpspecBin,
     /// warpspec's cache, whose shared build directory every invocation reuses
     pub cache_dir: PathBuf,
@@ -478,9 +473,7 @@ pub fn without_deadlock(cfg: &str) -> String {
     out
 }
 
-/// The `warpspec check` of `module` under `cfg`, with the generator pinned next to
-/// `opts.warpspec`: warpspec takes `$WARPSPEC_GEN` before its own directory, and one
-/// inherited from the caller could name a checkout's build that changes under a campaign
+/// The `warpspec check` of `module` under `cfg` with `opts.warpspec`
 pub fn warpspec_command(opts: &AdapterOpts, module: &Path, cfg: &Path) -> Command {
     let mut cmd = Command::new(opts.warpspec.path());
     cmd.arg("check")
@@ -499,7 +492,6 @@ pub fn warpspec_command(opts: &AdapterOpts, module: &Path, cfg: &Path) -> Comman
         .args(["--slots", "2^24"])
         .arg("--cache-dir")
         .arg(&opts.cache_dir)
-        .env("WARPSPEC_GEN", opts.warpspec.generator())
         .env_remove("WARPSPEC_CACHE_DIR");
     cmd
 }
@@ -570,7 +562,7 @@ mod tests {
     const PASS_REPORT: &str = r#"{"result":"ok","exit_code":0,"stats":{"init":1,"distinct":7,"generated":12,"depth":3,"widest_level":2,"seconds":0.1,"distinct_per_s":1.0,"generated_per_s":1.0}}"#;
 
     #[test]
-    fn the_check_runs_the_pinned_generator() {
+    fn the_check_uses_the_pinned_warpspec() {
         let opts = AdapterOpts {
             warpspec: WarpspecBin::resolve(Path::new("/pinned/warpspec")).unwrap(),
             cache_dir: PathBuf::from("/cache"),
@@ -578,11 +570,8 @@ mod tests {
             archive: None,
         };
         let cmd = warpspec_command(&opts, Path::new("M.tla"), Path::new("M.cfg"));
+        assert_eq!(cmd.get_program(), Path::new("/pinned/warpspec"));
         let envs: Vec<_> = cmd.get_envs().collect();
-        assert!(envs.contains(&(
-            "WARPSPEC_GEN".as_ref(),
-            Some(Path::new("/pinned/tla-gpu-gen").as_os_str())
-        )));
         assert!(envs.contains(&("WARPSPEC_CACHE_DIR".as_ref(), None)));
     }
 
@@ -613,7 +602,6 @@ mod tests {
         let path_var = std::env::join_paths(dirs).unwrap();
         let found = WarpspecBin::resolve_in(Path::new("warpspec"), Some(&path_var)).unwrap();
         assert_eq!(found.path(), bin);
-        assert_eq!(found.generator(), dir.path().join("tla-gpu-gen"));
         assert!(WarpspecBin::resolve_in(Path::new("warpspec"), None).is_err());
         // a relative path is taken against the working directory, not PATH
         let relative = WarpspecBin::resolve_in(Path::new("bin/warpspec"), None).unwrap();

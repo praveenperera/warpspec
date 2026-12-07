@@ -1,6 +1,7 @@
-# Installs a prebuilt warpspec (and its generator, tla-gpu-gen) from this repository's GitHub
-# releases, checks the archive against the release's SHA-256 file, puts both on PATH, and
-# optionally runs warpspec. Inputs and outputs are documented in docs/github-action.md.
+# Installs a prebuilt warpspec binary (and legacy tla-gpu-gen for pre-v0.3.0 releases) from
+# this repository's GitHub releases, checks the archive against the release's SHA-256 file,
+# puts it on PATH, and optionally runs warpspec. Inputs and outputs are documented in
+# docs/github-action.md.
 #
 # Asset names follow .github/workflows/release.yml: warpspec-<tag>-<target>.tar.gz (.zip on
 # Windows), each with warpspec-<tag>-<target>.sha256 beside it.
@@ -156,13 +157,18 @@ runs:
         fi
         rm -rf "$work"
 
-        # warpspec runs the tla-gpu-gen beside it, so both must be there
-        for bin in warpspec tla-gpu-gen; do
-          if [ ! -f "$dest/$bin$exe" ]; then
-            echo "::error::$archive does not contain $bin$exe"
+        if [ ! -f "$dest/warpspec$exe" ]; then
+          echo "::error::$archive does not contain warpspec$exe"
+          exit 1
+        fi
+        # pre-v0.3.0 releases ship a companion tla-gpu-gen beside warpspec; newer ones build it in
+        if [ ! -f "$dest/tla-gpu-gen$exe" ]; then
+          gen_kind=$("$dest/warpspec$exe" upgrade --print-generator 2>/dev/null | tr -d '\r' || true)
+          if [ "$gen_kind" != "generator: builtin" ]; then
+            echo "::error::$archive does not contain tla-gpu-gen$exe"
             exit 1
           fi
-        done
+        fi
 
         "$dest/warpspec$exe" --version
         if [ "$RUNNER_OS" = Windows ]; then

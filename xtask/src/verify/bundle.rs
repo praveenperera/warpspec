@@ -1,4 +1,4 @@
-//! The GPU verification pass for the corpus models tla-gpu-gen lowers, in two halves so
+//! The GPU verification pass for the corpus models warpspec-gen lowers, in two halves so
 //! that no rented GPU time is spent compiling
 //!
 //! `cargo xtask verify gpu-build` runs on a CPU box from a clean checkout of HEAD. It takes
@@ -303,7 +303,7 @@ fn host_build(dir: &Path, target: &Path, models_rs: &Path) -> Result<PathBuf> {
         .env("RUST_MIN_STACK", util::RUSTC_STACK.to_string())
         .env("TLA_SWEEP_MODELS", models_rs);
     util::run_checked(&mut cmd)?;
-    Ok(target.join("release/tla-gpu-host"))
+    Ok(target.join("release/warpspec-host"))
 }
 
 /// `cargo xtask verify gpu-build`
@@ -583,7 +583,7 @@ pub fn gpu_build(root: &Path, opts: &BuildOpts) -> Result<()> {
 
     let host = host.expect("no failures means the host built");
     fs::write(out.join("arch.txt"), format!("{arch}\n"))?;
-    util::copy(&host, &out.join("tla-gpu-host"))?;
+    util::copy(&host, &out.join("warpspec-host"))?;
     // the model paths in models.rs, for a rebuild on a box where the binary will not start
     fs::write(out.join("src-prefix.txt"), format!("{}\n", src.display()))?;
     let tgz = parent.join("gpu-verify.tgz");
@@ -609,7 +609,7 @@ pub fn gpu_build(root: &Path, opts: &BuildOpts) -> Result<()> {
 /// start (an older glibc than the build box's), one rebuilt from the bundled source and
 /// PTX, which needs only stable Rust, not cargo-oxide
 fn bundle_host(bundle: &Path) -> Result<PathBuf> {
-    let bin = bundle.join("tla-gpu-host");
+    let bin = bundle.join("warpspec-host");
     if capture_now(Command::new(&bin).arg("help")).is_ok_and(|c| c.status.success()) {
         return Ok(bin);
     }

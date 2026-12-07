@@ -806,7 +806,7 @@ fn gpu_run_checks_each_model_against_its_shard_then_the_gates() {
     fs::create_dir_all(b.join("ptx")).unwrap();
     fs::create_dir_all(b.join("src")).unwrap();
     fs::write(b.join(".gpu-verify-bundle"), "").unwrap();
-    script(&b, "tla-gpu-host", FAKE_HOST);
+    script(&b, "warpspec-host", FAKE_HOST);
     fs::write(b.join("ptx/verify_shard_0.ptx"), ".entry s_a_seed\n").unwrap();
     fs::write(
         b.join("ptx/verify_shard_1.ptx"),

@@ -71,8 +71,7 @@ pub struct InitArgs {
     /// The corpus directory, which must not exist
     #[arg(long)]
     pub corpus: PathBuf,
-    /// The warpspec binary, with tla-gpu-gen next to it (default: a release build of this
-    /// checkout in ~/.cache/tla-gpu/target-fuzz)
+    /// The warpspec binary (default: a release build of this checkout in ~/.cache/tla-gpu/target-fuzz)
     #[arg(long)]
     pub warpspec: Option<PathBuf>,
     /// Entries the campaign generates
@@ -143,7 +142,7 @@ pub struct ExtractArgs {
 /// `cargo xtask fuzz adapter`
 #[derive(Debug, Args)]
 pub struct AdapterArgs {
-    /// The warpspec binary, with tla-gpu-gen next to it; a bare name is looked up on PATH
+    /// The warpspec binary; a bare name is looked up on PATH
     #[arg(long)]
     pub warpspec: PathBuf,
     /// warpspec's cache directory
@@ -344,22 +343,19 @@ fn init(root: &Path, a: &InitArgs) -> Result<()> {
         Some(w) => w.clone(),
         None => util::cache_dir()?.join("target-fuzz/release/warpspec"),
     })?;
-    let warpspec_gen = warpspec.with_file_name("tla-gpu-gen");
-    for bin in [&warpspec, &warpspec_gen] {
-        if !bin.is_file() {
-            bail!(
-                "{} is missing; build it with `CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec -p tla-gpu-gen`",
-                bin.display()
-            );
-        }
+    if !warpspec.is_file() {
+        bail!(
+            "{} is missing; build it with `CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec`",
+            warpspec.display()
+        );
     }
     let parent = corpus
         .parent()
         .ok_or_else(|| eyre!("{} has no parent", corpus.display()))?;
     fs::create_dir_all(parent)?;
     let cache = util::cache_dir()?.join("fuzz-warpspec-cache");
-    // FuzzTLA copies the adapter, this binary, into the corpus; warpspec and its generator
-    // are copied here, so a rebuild during the run cannot change the checker halfway
+    // FuzzTLA copies the adapter, this binary, into the corpus; warpspec is copied here,
+    // so a rebuild during the run cannot change the checker halfway
     let name = corpus.file_name().unwrap_or_default().to_string_lossy();
     let bin = bin_dir(&corpus);
     fs::create_dir_all(&bin)?;
@@ -370,7 +366,6 @@ fn init(root: &Path, a: &InitArgs) -> Result<()> {
     };
     let xtask = std::env::current_exe()?;
     let warpspec = pin(&warpspec, "warpspec")?;
-    pin(&warpspec_gen, "tla-gpu-gen")?;
     let generic = parent.join(format!("{name}-warpspec.toml"));
     fs::write(
         &generic,

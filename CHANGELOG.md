@@ -22,6 +22,7 @@
 
 ### CLI and tools
 
+- Folded the model generator into a single `warpspec` binary (no companion `tla-gpu-gen` binary to ship or keep in sync; `warpspec upgrade --remove-legacy-gen` cleans up an older `tla-gpu-gen` left beside it), and renamed the remaining internal crates (`warpspec-gen`, `warpspec-host`, `warpspec-kernels`).
 - `warpspec conform` checks that a JSON Lines log of a real system is a behavior of the spec. See [docs/conform.md](docs/conform.md).
 - `warpspec pcal` translates PlusCal as pcal.trans 1.12 does, byte for byte, with no Java. See [docs/pcal.md](docs/pcal.md).
 - `warpspec sany` checks specs as SANY does, and `warpspec java` stands in for `java` when scripts run `tlc2.TLC`, `tla2sany.SANY` or `pcal.trans`.

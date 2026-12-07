@@ -53,8 +53,7 @@ const PASSING: &[(&str, (u64, u64, u64))] = &[
 
 #[test]
 fn a_cold_check_runs_in_process_without_the_generator() {
-    // a generator that does not exist proves the check spawns none
-    let out = cold("Lambda", &[("WARPSPEC_GEN", "/nonexistent/tla-gpu-gen")]);
+    let out = cold("Lambda", &[]);
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(outcome(&v), "checked", "{v}");
@@ -397,7 +396,6 @@ fn a_warm_cache_runs_the_compiled_model() {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args(["check", &s, "--cpu", "--json", "--cache-dir"])
             .arg(&dir)
-            .env("WARPSPEC_GEN", harness::generator())
             .env("WARPSPEC_TIER0", tier0_on)
             .current_dir(harness::repo())
             .output()
@@ -1073,7 +1071,6 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
             "--cpu-backend",
             backend,
         ])
-        .env("WARPSPEC_GEN", "/nonexistent/tla-gpu-gen")
         .output()
         .expect("run warpspec");
         let v = json(&out);
@@ -1613,7 +1610,6 @@ fn a_module_exception_in_next_keeps_tlcs_exit_code_on_every_auto_path() {
             .args(&args)
             .arg("--cache-dir")
             .arg(dir)
-            .env("WARPSPEC_GEN", harness::generator())
             .env_remove("WARPSPEC_TIER0")
             .env_remove("WARPSPEC_CACHE_DIR")
             .envs(env.iter().copied())
@@ -1691,7 +1687,6 @@ fn let_assignment_targets_agree_with_tlc_across_cold_promoted_and_warm_paths() {
             .args(&args)
             .arg("--cache-dir")
             .arg(&dir)
-            .env("WARPSPEC_GEN", harness::generator())
             .env_remove("WARPSPEC_TIER0")
             .env_remove("WARPSPEC_CACHE_DIR")
             .envs(env.iter().copied())
@@ -1849,7 +1844,6 @@ fn a_warm_check_never_skips_tier0_where_the_tiers_disagreed() {
             .args(["check", &spec, "--cpu", "--json", "--cpu-backend", backend])
             .arg("--cache-dir")
             .arg(dir.path())
-            .env("WARPSPEC_GEN", harness::generator())
             .env_remove("WARPSPEC_TIER0")
             .env_remove("WARPSPEC_CACHE_DIR")
             .current_dir(harness::repo())

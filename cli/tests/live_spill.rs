@@ -12,7 +12,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-use harness::{counts, generator, json, repo, run, stdout, target};
+use harness::{counts, json, repo, run, stdout, target};
 
 /// An empty directory for `name` under the test target
 fn fresh_dir(name: &str) -> PathBuf {
@@ -264,7 +264,6 @@ fn a_spilled_lasso_without_its_trace_and_in_tlcs_output() {
             "CounterLiveness.cfg",
             "cli/tests/specs/tlc/Counter",
         ])
-        .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_CACHE_DIR", &cache)
         .env("WARPSPEC_NO_GPU", "1")
         .env_remove("WARPSPEC_LIVE_SPILL_RAM")

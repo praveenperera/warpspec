@@ -12,7 +12,7 @@
 
 use std::process::Command;
 
-use crate::harness::{cache_dir, counts, generator, json, repo, run};
+use crate::harness::{cache_dir, counts, json, repo, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
 const WAIT_ORDER_TLA: &str = "---- MODULE WaitOrder ----
@@ -78,7 +78,6 @@ fn table_growth_preserves_tlc_order_for_continue_failures() {
     let (tla, cfg) = write_spec(dir.path(), "WaitOrder", WAIT_ORDER_TLA, WAIT_ORDER_CFG);
     for backend in BACKENDS {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .current_dir(repo())

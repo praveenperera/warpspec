@@ -620,7 +620,7 @@ impl ModelMeta {
             let liveness = match live.as_bool() {
                 Some(false) => serde_json::Value::Null,
                 _ => serde_json::json!({
-                    "unsupported": "the model was lowered by a generator that predates the GPU liveness pass; update tla-gpu-gen or clear the cache"
+                    "unsupported": "the model was lowered by a generator that predates the GPU liveness pass; update warpspec-gen or clear the cache"
                 }),
             };
             o.insert("liveness".into(), liveness);

@@ -705,7 +705,6 @@ Inv == x \div x = 1
             let (spec, conf) = write_spec(dir.path(), c.name, c.tla, c.cfg);
             let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .args(["tlc", "-workers", "1", "-config", arg(&conf), arg(&spec)])
-                .env("WARPSPEC_GEN", crate::harness::generator())
                 .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
                 .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
                 .env("WARPSPEC_NO_GPU", "1")
@@ -851,7 +850,6 @@ fn a_raising_liveness_atom_stops_with_tlcs_error_and_trace() {
             }
             let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .args(["tlc", "-tool", "-workers", "1", name])
-                .env("WARPSPEC_GEN", crate::harness::generator())
                 .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
                 .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
                 .env("WARPSPEC_NO_GPU", "1")

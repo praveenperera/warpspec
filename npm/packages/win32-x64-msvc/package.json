@@ -1,7 +1,7 @@
 {
   "name": "@warpspec/win32-x64-msvc",
   "version": "0.2.1",
-  "description": "The Windows x64 binaries for warpspec: warpspec.exe and its generator, tla-gpu-gen.exe",
+  "description": "The Windows x64 binary for warpspec",
   "os": [
     "win32"
   ],
@@ -10,7 +10,6 @@
   ],
   "files": [
     "warpspec.exe",
-    "tla-gpu-gen.exe",
     "LICENSE",
     "THIRD_PARTY_LICENSES.md"
   ],

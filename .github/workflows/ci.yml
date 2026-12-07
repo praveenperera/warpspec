@@ -52,7 +52,7 @@ env:
   RUST_BACKTRACE: "1"
   # warpspec's integration suites that read only cli/tests/specs and specs/, not the corpus,
   # the cache suites among them; tlc.rs skips its TLC comparisons without tla2tools.jar
-  CLI_TESTS: --test alias --test cache_doctor --test cache_eviction --test code_cache --test conform --test dfid --test metamorphic --test progress --test schema --test seq_errors --test tlc --test upgrade
+  CLI_TESTS: --test alias --test cache_doctor --test cache_eviction --test code_cache --test conform --test dfid --test metamorphic --test progress --test schema --test seq_errors --test single_binary --test tlc --test upgrade
   # the tests named real_rustc compile a runner with cargo from a cold cache, which takes
   # minutes on the macOS and Windows runners; Linux runs them in its workspace pass
   SKIP_SLOW: --skip real_rustc
@@ -94,6 +94,9 @@ jobs:
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
+
+      - name: Package check
+        run: cargo run --locked --manifest-path xtask/Cargo.toml -- package-check
 
   # the parts and shards the test jobs run, from scripts/ci_tests.py, which owns them
   test-plan:
@@ -248,7 +251,7 @@ jobs:
           WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
-          cargo test --locked -p tla-gpu-gen
+          cargo test --locked -p warpspec-gen
           cargo test --locked -p warpspec-cachefile
           cargo test --locked -p warpspec --bins
           # shellcheck disable=SC2086 # the list is words
@@ -290,7 +293,7 @@ jobs:
           WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
-          cargo test --locked -p tla-gpu-gen
+          cargo test --locked -p warpspec-gen
           cargo test --locked -p warpspec-cachefile
           # shellcheck disable=SC2086 # the list is words
           cargo test --locked -p warpspec --bins $CLI_TESTS -- $SKIP_SLOW
@@ -326,4 +329,5 @@ jobs:
           [[ "$VERSION" == v* ]]
           "$WARPSPEC" --version
           warpspec --version
-          command -v tla-gpu-gen
+          command -v warpspec
+          warpspec doctor

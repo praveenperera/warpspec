@@ -29,8 +29,7 @@ class Warpspec < Formula
   end
 
   def install
-    # warpspec runs the tla-gpu-gen beside it, so both go in bin
-    bin.install "warpspec", "tla-gpu-gen"
+    bin.install "warpspec"
   end
 
   test do

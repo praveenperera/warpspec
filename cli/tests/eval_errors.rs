@@ -12,7 +12,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-use harness::{cache_dir, generator, json, repo, run, stdout};
+use harness::{cache_dir, json, repo, run, stdout};
 
 const ERRORS: &str = "cli/tests/specs/tlc/Errors.tla";
 
@@ -293,7 +293,6 @@ fn tlc_frames_the_errors_with_tlcs_codes() {
         // TLC's command line takes no --cache-dir, so the cache comes from the environment
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args(["tlc", "-tool", "-config", cfg, spec])
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
             .current_dir(repo())

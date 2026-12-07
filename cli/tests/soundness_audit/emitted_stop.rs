@@ -11,7 +11,7 @@
 
 use std::process::Command;
 
-use crate::harness::{cache_dir, generator, repo, stdout};
+use crate::harness::{cache_dir, repo, stdout};
 use crate::support::BACKENDS;
 
 /// What TLC prints at a stop: its exit code, lines it prints, lines it does not
@@ -111,7 +111,6 @@ fn one_worker_stops_where_next_emits_the_failure() {
                 .args(w.args)
                 .arg(w.spec)
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
-                .env("WARPSPEC_GEN", generator())
                 .env("WARPSPEC_NO_GPU", "1")
                 .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
                 .current_dir(repo())

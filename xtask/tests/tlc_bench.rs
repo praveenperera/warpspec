@@ -406,7 +406,7 @@ fn bench_cpu_tees_the_host_json() {
     let sb = Sandbox::new();
     write_executable(
         &sb.home()
-            .join(".cache/tla-gpu/target-host/release/tla-gpu-host"),
+            .join(".cache/tla-gpu/target-host/release/warpspec-host"),
         "#!/usr/bin/env bash\nprintf '{\"cmd\": \"%s\", \"args\": \"%s\"}\\n' \"$1\" \"${*:2}\"\n",
     );
     let out = run(sb

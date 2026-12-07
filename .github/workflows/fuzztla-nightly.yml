@@ -3,7 +3,7 @@
 #
 #   1. TLC built from a fixed tlaplus commit with a pinned Apache Ant, run with the runner's
 #      preinstalled Temurin 21
-#   2. a release build of warpspec and tla-gpu-gen
+#   2. a release build of warpspec
 #   3. xtask's TLC-backed fuzz_diff tests
 #   4. cargo xtask fuzz diff: generated specs (records, variant records, sequences, functions
 #      and EXCEPT, CHOOSE, LOCAL definitions, quantifiers, div and % on negative values,
@@ -101,7 +101,7 @@ jobs:
 
       - name: Build warpspec
         run: |
-          cargo build --locked --release -p warpspec -p tla-gpu-gen
+          cargo build --locked --release -p warpspec
           echo "WARPSPEC_BIN=$PWD/target/release/warpspec" >> "$GITHUB_ENV"
 
       # the java on PATH is the runner's default; point the tests at Temurin 21 too

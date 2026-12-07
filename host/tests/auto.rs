@@ -19,7 +19,7 @@ struct Run {
 }
 
 fn host(args: &[&str]) -> Run {
-    let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-host")).args(args).output().expect("run tla-gpu-host");
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec-host")).args(args).output().expect("run warpspec-host");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let json = stdout.lines().last().and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
     Run { ok: out.status.success(), json, stdout, stderr: String::from_utf8_lossy(&out.stderr).into_owned() }
@@ -58,7 +58,7 @@ fn a_small_model_grows_its_table_only_as_far_as_its_states_need() {
     assert!(r.ok, "{}", r.stderr);
     assert_eq!(counts(&r.json), EWD);
     let x = &r.json["extra"];
-    assert_eq!(x["auto"]["start_slots"].as_u64(), Some(tla_gpu_host::generated::AUTO_START), "{x}");
+    assert_eq!(x["auto"]["start_slots"].as_u64(), Some(warpspec_host::generated::AUTO_START), "{x}");
     // 16,354 states, grown at half load: 4,096 slots doubled three times to 32,768 (256 KiB)
     assert_eq!(x["slots"].as_u64(), Some(1 << 15), "{x}");
     assert_eq!(x["auto"]["grows"].as_u64(), Some(3), "{x}");

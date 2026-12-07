@@ -95,9 +95,9 @@ struct Progress;
 
 impl Progress {
     fn hook() -> Self {
-        tla_gpu_host::progress::reset();
+        warpspec_host::progress::reset();
         if crate::progress::active() {
-            tla_gpu_host::progress::set_hook(Some(crate::progress::from_drivers));
+            warpspec_host::progress::set_hook(Some(crate::progress::from_drivers));
         }
         Progress
     }
@@ -105,7 +105,7 @@ impl Progress {
 
 impl Drop for Progress {
     fn drop(&mut self) {
-        tla_gpu_host::progress::set_hook(None);
+        warpspec_host::progress::set_hook(None);
     }
 }
 
@@ -140,7 +140,7 @@ fn drivers(model: &ZeroModel, cache: Option<&Path>, args: Vec<OsString>) -> bool
             // and before the first progress line it writes; the drivers here count from now
             crate::progress::not_searching(installing.elapsed());
             let argv = std::iter::once(OsString::from("warpspec-runner")).chain(args);
-            tla_gpu_host::embedded::<super::NoModels, _, _>(argv)
+            warpspec_host::embedded::<super::NoModels, _, _>(argv)
         },
     ));
     std::panic::set_hook(ours);

@@ -21,7 +21,7 @@ pub const OXIDE_REV: &str = "8d825486993f806903d8968232214ddafa8ed7da";
 /// The Rust toolchain cargo-oxide builds with, as `kernels/rust-toolchain.toml` names it
 pub const TOOLCHAIN: &str = "1.99.1";
 /// The kernels crate's package name
-pub const KERNELS_PACKAGE: &str = "tla-gpu-kernels";
+pub const KERNELS_PACKAGE: &str = "warpspec-kernels";
 /// The kernels crate feature that compiles the hand-written kernels and model/gen
 pub const KERNELS_BUILTIN_FEATURE: &str = "builtin-models";
 

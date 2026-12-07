@@ -346,9 +346,9 @@ pub fn finish(
     // TLC raises from a value outside the encoding; a sequence cut short is always the latter
     let raised = match (failure, &path.end, path.states.last()) {
         (Failure::Overflow, End::Overflow(_, site), Some(last))
-            if *site != Some(tla_gpu_host::generated::TRUNCATED_SITE) =>
+            if *site != Some(warpspec_host::generated::TRUNCATED_SITE) =>
         {
-            let pruning = tla_gpu_host::generated::FAULT_PRUNING;
+            let pruning = warpspec_host::generated::FAULT_PRUNING;
             match cpu_fault(rs, last) {
                 // TLC generated the successor whose CONSTRAINT or ACTION_CONSTRAINT check
                 // raised the error, and its trace ends there, at a state the GPU trace does not
@@ -388,7 +388,7 @@ fn cpu_fault(src: &Path, s: &[u64]) -> Option<u32> {
     }
     warpspec_cranelift::TracedModel::compile(&module)
         .ok()?
-        .first_failure(s, Some(tla_gpu_host::model_abi::PRUNED_TRUNCATED))
+        .first_failure(s, Some(warpspec_host::model_abi::PRUNED_TRUNCATED))
         .and_then(|f| match f {
             warpspec_cranelift::FirstFailure::Overflow { fault, .. } => fault,
             warpspec_cranelift::FirstFailure::Pruned { .. } => None,
@@ -706,14 +706,14 @@ mod tests {
             (
                 0u64,
                 1u32,
-                warpspec_trace::FAULT_ASSERT | tla_gpu_host::generated::FAULT_CONSTRAINT,
+                warpspec_trace::FAULT_ASSERT | warpspec_host::generated::FAULT_CONSTRAINT,
             ),
             (
                 1u64,
                 2u32,
                 warpspec_trace::FAULT_EVAL
-                    | tla_gpu_host::generated::FAULT_ACTION_CONSTRAINT
-                    | tla_gpu_host::generated::FAULT_MODULE,
+                    | warpspec_host::generated::FAULT_ACTION_CONSTRAINT
+                    | warpspec_host::generated::FAULT_MODULE,
             ),
         ] {
             assert_eq!(cpu_fault(&rs, &[x]), Some(want_code), "x = {x}");

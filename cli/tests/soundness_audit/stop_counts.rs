@@ -10,7 +10,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::harness::{cache_dir, generator, json, run, stdout};
+use crate::harness::{cache_dir, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// A spec, its cfg's checks, and TLC 2.19's answer with one worker (`-Dtlc2.tool.impl.Tool.
@@ -173,7 +173,6 @@ fn a_stopped_search_reports_tlcs_totals_at_the_failure() {
 fn tlc(dir: &Path, name: &str, backend: &str) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .args(["tlc", "-workers", "1", name])
-        .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
         .env("WARPSPEC_NO_GPU", "1")
@@ -186,7 +185,6 @@ fn tlc(dir: &Path, name: &str, backend: &str) -> std::process::Output {
 fn tlc_tool(dir: &Path, name: &str, backend: &str) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .args(["tlc", "-tool", "-workers", "1", name])
-        .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
         .env("WARPSPEC_NO_GPU", "1")

@@ -641,14 +641,14 @@ pub const GEN_MODELS: &[GenModel] = &[
     ),
 ];
 
-/// Builds tla-gpu-gen from `root/gen` into `target` and returns the binary
+/// Builds `warpspec-gen` from `root/gen` into `target` and returns the binary
 pub fn build_generator(root: &Path, target: &Path) -> Result<PathBuf> {
     let mut cmd = util::cargo();
     cmd.args(["build", "-q", "--release"])
         .current_dir(root.join("gen"))
         .env("CARGO_TARGET_DIR", target);
     util::run_checked(&mut cmd)?;
-    Ok(target.join("release/tla-gpu-gen"))
+    Ok(target.join("release/warpspec-gen"))
 }
 
 /// Where `gen models` writes and what it does with the files

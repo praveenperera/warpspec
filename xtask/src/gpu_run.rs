@@ -2,7 +2,7 @@
 //! PTX and the host. `check` checks EWD998 N=3 against TLC (plus compute-sanitizer's
 //! memcheck, racecheck and synccheck, as for every sanitizer gate below), `bench`
 //! times N=4, `fp` runs the fingerprint-capacity benchmark; the lm* phases do the same for
-//! LamportMutex, and the gen* phases for the models tla-gpu-gen wrote
+//! LamportMutex, and the gen* phases for the models warpspec-gen wrote
 //!
 //! Every run first makes a dry pass on the CPU: the same phases with every host call in the
 //! host's args-only mode (`TLAGPU_ARGS_ONLY`: parse and validate, then exit), so a command
@@ -343,7 +343,7 @@ pub struct SuiteOpts {
 
 /// The default host binary, which `cargo xtask build gpu` builds
 pub fn default_bin() -> Result<PathBuf> {
-    Ok(util::cache_dir()?.join("target-host-gpu/release/tla-gpu-host"))
+    Ok(util::cache_dir()?.join("target-host-gpu/release/warpspec-host"))
 }
 
 fn p2(n: u32) -> String {

@@ -344,7 +344,6 @@ impl Warpspec {
             .arg("--cache-dir")
             .arg(&self.cache_dir)
             .current_dir(dir)
-            .env("WARPSPEC_GEN", self.bin.generator())
             .env_remove("WARPSPEC_CACHE_DIR")
             .env_remove("WARPSPEC_CPU_BACKEND");
         match mode {

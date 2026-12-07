@@ -36,9 +36,9 @@ pub const KNOWN_BLOCKERS: &[(&str, &str, &str)] = &[
     ("warpspec-metal", "src/lib.rs", "../../host/src/memory.rs"),
     // build script that climbs to the repository root before packaged layouts land
     ("warpspec-ptx", "build.rs", ".."),
-    // the CLI depends on the unpackaged tla-gpu-host, so it keeps plain path dependencies
+    // the CLI depends on the unpackaged warpspec-host, so it keeps plain path dependencies
     // until the fold makes it the one published crate
-    ("warpspec", "Cargo.toml", "tla-gpu-host"),
+    ("warpspec", "Cargo.toml", "warpspec-host"),
     ("warpspec", "Cargo.toml", "warpspec-cranelift"),
     ("warpspec", "Cargo.toml", "warpspec-cuda"),
     ("warpspec", "Cargo.toml", "warpspec-intern"),

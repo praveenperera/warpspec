@@ -13,7 +13,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-use harness::{cache_dir, generator, json, repo, stdout};
+use harness::{cache_dir, gen_cmd, json, repo, stdout};
 
 const DIR: &str = "cli/tests/specs/tlc";
 
@@ -2000,7 +2000,6 @@ fn tlc(args: &[&str]) -> Output {
         .env("WARPSPEC_TIER0", "off")
         .arg("tlc")
         .args(args)
-        .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
         .current_dir(repo())
@@ -2069,7 +2068,6 @@ fn check_with(args: &[&str], tier0: Tier0) -> Output {
     }
     cmd.args(["--cpu", "--json", "--cache-dir"])
         .arg(cache_dir())
-        .env("WARPSPEC_GEN", generator())
         .env_remove("WARPSPEC_CACHE_DIR")
         .current_dir(repo())
         .output()
@@ -2118,7 +2116,6 @@ fn a_false_assert_in_a_constraint_traces_the_successor() {
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args(args)
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
             .env_remove("WARPSPEC_TIER0")
@@ -2210,7 +2207,6 @@ fn simulation_replays_a_fault_from_the_registers_before_its_step() {
                 "--cache-dir",
             ])
             .arg(cache_dir())
-            .env("WARPSPEC_GEN", generator())
             .env_remove("WARPSPEC_CACHE_DIR")
             .current_dir(repo())
             .output()
@@ -3109,7 +3105,6 @@ fn tlc_on(backend: &str, dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .arg("tlc")
         .args(args)
-        .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
         .env("WARPSPEC_CPU_BACKEND", backend)
@@ -5195,7 +5190,6 @@ fn tlc_in(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .arg("tlc")
         .args(args)
-        .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
         .current_dir(dir)
@@ -5873,7 +5867,6 @@ fn nowarning_walks_next_after_every_variable_is_assigned() {
                 .args(flags)
                 .arg(spec)
                 .env("WARPSPEC_CPU_BACKEND", backend)
-                .env("WARPSPEC_GEN", generator())
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
                 .current_dir(repo())
@@ -5923,7 +5916,6 @@ fn a_handed_on_error_closes_with_tier0s_totals() {
             .args(["tlc", "-workers", "1", &spec])
             .env_remove("WARPSPEC_TIER0")
             .env_remove("WARPSPEC_CPU_BACKEND")
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_CACHE_DIR", cache.path())
             .env("WARPSPEC_NO_GPU", "1")
             .current_dir(repo())
@@ -5949,7 +5941,6 @@ fn tlc_interp(args: &[&str]) -> Output {
         .arg("tlc")
         .args(args)
         .env("WARPSPEC_CPU_BACKEND", "interp")
-        .env("WARPSPEC_GEN", "/nonexistent/tla-gpu-gen")
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
         .current_dir(repo())
@@ -6109,7 +6100,6 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
                 .arg("tlc")
                 .args(["-tool", "-workers", "1", "-maxSetSize", "2", spec_path])
                 .env("WARPSPEC_CPU_BACKEND", backend)
-                .env("WARPSPEC_GEN", generator())
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
                 .current_dir(repo())
@@ -6148,7 +6138,6 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
                 .arg("tlc")
                 .args(["-tool", "-workers", "1", spec_path])
                 .env("WARPSPEC_CPU_BACKEND", backend)
-                .env("WARPSPEC_GEN", generator())
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
                 .current_dir(repo())
@@ -6205,7 +6194,6 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
                 .arg("tlc")
                 .args(["-tool", "-workers", "1", "-maxSetSize", "11", spec_path])
                 .env("WARPSPEC_CPU_BACKEND", backend)
-                .env("WARPSPEC_GEN", generator())
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
                 .current_dir(repo())
@@ -6246,7 +6234,6 @@ fn a_quantifier_lists_its_set_under_max_set_size() {
                 "interp/tests/specs/QuantSetCapSmall",
             ])
             .env("WARPSPEC_CPU_BACKEND", backend)
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
             .current_dir(repo())
@@ -6278,7 +6265,6 @@ fn incomplete_initial_state_formats_as_tlc_2102_without_totals() {
                 "interp/tests/specs/InitUnassigned.tla",
             ])
             .env("WARPSPEC_CPU_BACKEND", backend)
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
             .current_dir(repo())
@@ -6317,7 +6303,7 @@ fn eval_alias_names_the_alias() {
     std::fs::write(&input, r#"{"states":[{"x":"0","y":"1"}],"steps":[[0,0]]}"#)
         .expect("write the request");
     let specs = repo().join("cli/tests/specs/tlc");
-    let run = Command::new(generator())
+    let run = gen_cmd()
         .arg(specs.join("ViewTrace.tla"))
         .arg(specs.join("ViewTraceAlias.cfg"))
         .arg(&out)

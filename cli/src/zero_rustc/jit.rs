@@ -1,5 +1,5 @@
 //! A model Cranelift compiles in this process, installed into the host drivers through the
-//! model ABI's table (`tla_gpu_host::model_abi`)
+//! model ABI's table (`warpspec_host::model_abi`)
 //!
 //! The code is the generated Rust model lowered to warpspec-lir and compiled by
 //! warpspec-cranelift; the names, Init's states and the state decoder come from the
@@ -24,8 +24,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
-use tla_gpu_host::generated::{FAULT_PRUNING, Fault, ModelCode, TRUNCATED_SITE};
-use tla_gpu_host::model_abi::{
+use warpspec_cranelift::wscode::Artifact;
+use warpspec_cranelift::{
+    Arena, EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel, LiveStateFn,
+    LiveStepFn, ModelImage, Runtime, SinkEvent, StateBuf, TracedModel,
+};
+use warpspec_host::generated::{FAULT_PRUNING, Fault, ModelCode, TRUNCATED_SITE};
+use warpspec_host::model_abi::{
     self, ABI_VERSION, EmitPruned, EmitState, EmitSuccessor, EmitTraced, Fairness, INV_EVAL_ERROR,
     INV_OVERFLOW, KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, LiveSolutionAbi, LiveSolutions,
     LivenessCheck, LivenessTables, ModelAbiMeta, ModelIntern, ModelPruned, ModelRuntime,
@@ -33,12 +38,7 @@ use tla_gpu_host::model_abi::{
     SUCC_OVERFLOW, SUCC_PRUNED, StrRef, SuccessorBatch, TableauNode, U32Slice, ValueVisitor,
     WriteBytes,
 };
-use tla_gpu_host::rt::{HOOKS, Hooks};
-use warpspec_cranelift::wscode::Artifact;
-use warpspec_cranelift::{
-    Arena, EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel, LiveStateFn,
-    LiveStepFn, ModelImage, Runtime, SinkEvent, StateBuf, TracedModel,
-};
+use warpspec_host::rt::{HOOKS, Hooks};
 use warpspec_intern::{ArenaVal, InternArena, gm};
 use warpspec_lir::interp;
 use warpspec_lir::ir::{ArenaFn, HostFn, Module, VisitOp};

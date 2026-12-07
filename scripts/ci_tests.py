@@ -42,8 +42,8 @@ XTASK_NEEDS_TLC = {"trace_validate", "fuzz_diff"}
 SHARD_FLAGS = {"--nocapture", "--show-output", "-q", "--quiet", "--report-time", "--shuffle"}
 SHARD_OPTIONS = {"--test-threads", "--color", "--format", "--shuffle-seed", "-Z"}
 
-# libtest threads per suite unless the caller names its own: check's tests each spawn rustc,
-# warpspec and tla-gpu-gen, and even 2 at once (a wide frontier spilling beside another test)
+# libtest threads per suite unless the caller names its own: check's tests each spawn rustc
+# and warpspec, and even 2 at once (a wide frontier spilling beside another test)
 # ran a 16 GB hosted runner out of memory (exit 143), so check runs one test at a time
 SHARD_THREADS = {"check": 1}
 
@@ -204,6 +204,8 @@ def run(part, shard, extra):
         tests = [arg for s in suites for arg in ("--test", s)]
         cargo("test", "--locked", "--manifest-path", "xtask/Cargo.toml", "--lib", "--bins", *tests,
               *tail)
+        cargo("run", "--locked", "--manifest-path", "xtask/Cargo.toml", "--", "gen", "models",
+              "--check")
     else:
         fail(f"no part {part}")
 

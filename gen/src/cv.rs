@@ -172,7 +172,7 @@ pub const EVAL_ERROR: &str = "evaluation error: ";
 /// errors exit 75; [`eval_message`] leaves it out of every message shown
 const MODULE_MARK: char = '\u{1f}';
 
-/// Which TLC exception class an evaluation error corresponds to, for `tla-gpu-gen --explain-error`
+/// Which TLC exception class an evaluation error corresponds to, for `warpspec-gen --explain-error`
 /// when classifying a pruned-successor invariant error in BFS: TLC's call-stack replay catches
 /// `EvalException` separately from `FingerprintException`/`Throwable`, giving exit 14 for a
 /// false `Assert`, exit 255 for module `EvalException`s (such as `\div`, integer overflow,

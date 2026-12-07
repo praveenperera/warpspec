@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use harness::{counts, generator, json, repo, run};
+use harness::{counts, gen_cmd, json, repo, run};
 
 /// How long the generator ran and its peak resident set, in KiB
 struct Usage {
@@ -73,7 +73,7 @@ fn measure(mut cmd: Command, limit: Duration) -> (std::process::ExitStatus, Usag
 #[test]
 fn snapshot_fold_generates_within_budget_and_matches_tlc() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let mut cmd = Command::new(generator());
+    let mut cmd = gen_cmd();
     cmd.arg(repo().join("specs/regress/SnapshotFold.tla"))
         .arg(repo().join("specs/regress/SnapshotFold.cfg"))
         .arg(dir.path().join("model.rs"));

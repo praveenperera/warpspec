@@ -342,10 +342,10 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
 
     // a cargo config's build.target moves the binary under target/<triple>/, so the path
     // comes from cargo rather than from the target directory's usual layout
-    let built = built_executable(&stdout, "tla-gpu-host").ok_or_else(|| {
+    let built = built_executable(&stdout, "warpspec-host").ok_or_else(|| {
         Stop::new(
             StopKind::Build,
-            "cargo reported no tla-gpu-host executable for the runner",
+            "cargo reported no warpspec-host executable for the runner",
         )
     })?;
     model_cache
@@ -1280,14 +1280,14 @@ mod tests {
         let messages = concat!(
             r#"{"reason":"compiler-artifact","target":{"name":"serde"},"executable":null}"#,
             "\n",
-            r#"{"reason":"compiler-artifact","target":{"name":"tla-gpu-host"},"executable":"/t/x86_64-unknown-linux-gnu/release/tla-gpu-host"}"#,
+            r#"{"reason":"compiler-artifact","target":{"name":"warpspec-host"},"executable":"/t/x86_64-unknown-linux-gnu/release/warpspec-host"}"#,
             "\n",
             r#"{"reason":"build-finished","success":true}"#,
         );
         assert_eq!(
-            built_executable(messages, "tla-gpu-host"),
+            built_executable(messages, "warpspec-host"),
             Some(PathBuf::from(
-                "/t/x86_64-unknown-linux-gnu/release/tla-gpu-host"
+                "/t/x86_64-unknown-linux-gnu/release/warpspec-host"
             ))
         );
         assert_eq!(built_executable(messages, "other"), None);

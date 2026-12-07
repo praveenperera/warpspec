@@ -505,7 +505,7 @@ fn meta_out_refuses_new_file_shadowing_imported_module() {
 
     for shadowing in ["Naturals.tla", "_TLCTrace.tla"] {
         let meta = dir.path().join(shadowing);
-        let out = std::process::Command::new(crate::harness::generator())
+        let out = crate::harness::gen_cmd()
             .args([
                 arg(&spec),
                 arg(&cfg_path),
@@ -530,7 +530,7 @@ fn meta_out_refuses_new_file_shadowing_imported_module() {
     // hard link to the root spec is also refused
     let hard = dir.path().join("hard.json");
     std::fs::hard_link(&spec, &hard).expect("hard link to spec");
-    let out = std::process::Command::new(crate::harness::generator())
+    let out = crate::harness::gen_cmd()
         .args([
             arg(&spec),
             arg(&cfg_path),
@@ -549,7 +549,7 @@ fn meta_out_refuses_new_file_shadowing_imported_module() {
 
     // an ordinary metadata path succeeds
     let ordinary = dir.path().join("ordinary.json");
-    let out = std::process::Command::new(crate::harness::generator())
+    let out = crate::harness::gen_cmd()
         .args([
             arg(&spec),
             arg(&cfg_path),

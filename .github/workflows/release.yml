@@ -23,14 +23,14 @@
 #
 # npm gets the same binaries once the release is published: @warpspec/linux-x64-gnu,
 # @warpspec/linux-arm64-gnu, @warpspec/darwin-arm64, @warpspec/darwin-x64 and
-# @warpspec/win32-x64-msvc each hold one archive's warpspec and tla-gpu-gen, and the unscoped
+# @warpspec/win32-x64-msvc each hold one archive's warpspec binary, and the unscoped
 # warpspec package lists them as optionalDependencies and runs the right one from a Node
 # shim (npm/README.md). npm trusts this workflow and its npm environment through OIDC, so
 # no token is stored; each publish skips versions npm already has, so "Re-run failed jobs"
 # finishes a partial release. Running the workflow by hand with
 # an existing published tag publishes only npm, from that release's archives.
 #
-# Each archive holds warpspec and the generator it runs, tla-gpu-gen. warpspec checks on the
+# Each archive holds the single warpspec binary (with the generator built in). warpspec checks on the
 # CPU with its built-in Cranelift JIT, so a check needs no cargo or C compiler; the NVIDIA GPU
 # path loads the CUDA driver at run time and the Apple silicon path uses Metal, so neither
 # binary links CUDA. Linux ships as glibc: cargo-zigbuild links against glibc 2.28 instead of
@@ -227,7 +227,7 @@ jobs:
         env:
           RUSTFLAGS: -D warnings ${{ matrix.rustflags }}
         with:
-          bin: warpspec,tla-gpu-gen
+          bin: warpspec
           target: ${{ matrix.build-target }}
           build-tool: ${{ matrix.build-tool }}
           archive: warpspec-$tag-$target
@@ -251,7 +251,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/archive"
           tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP/archive"
-          for bin in "$RUNNER_TEMP/archive/warpspec" "$RUNNER_TEMP/archive/tla-gpu-gen"; do
+          for bin in "$RUNNER_TEMP/archive/warpspec"; do
             newest="$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n 1)"
             echo "$(basename "$bin"): newest glibc symbol $newest"
             test "$(printf '%s\n2.28\n' "$newest" | sort -V | tail -n 1)" = 2.28
@@ -274,7 +274,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/archive"
           tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP/archive"
-          for bin in "$RUNNER_TEMP/archive/warpspec" "$RUNNER_TEMP/archive/tla-gpu-gen"; do
+          for bin in "$RUNNER_TEMP/archive/warpspec"; do
             if [ "${{ matrix.target }}" = aarch64-apple-darwin ]; then
               codesign --verify --strict "$bin"
             fi
@@ -301,7 +301,7 @@ jobs:
           vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
           dumpbin="$("$vswhere" -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | head -n 1 | tr -d '\r')"
           dumpbin="$(cygpath -u "$dumpbin")"
-          for bin in "$RUNNER_TEMP/archive/warpspec.exe" "$RUNNER_TEMP/archive/tla-gpu-gen.exe"; do
+          for bin in "$RUNNER_TEMP/archive/warpspec.exe"; do
             deps="$("$dumpbin" -nologo -dependents "$bin" | tr -d '\r')"
             echo "$deps"
             if grep -iE '^[[:space:]]+(vcruntime|msvcp|ucrtbase|api-ms-win-crt-)' <<< "$deps"; then
@@ -380,7 +380,7 @@ jobs:
             "$ps" -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 \
               -Tag "$tag" -ReleaseUrl http://127.0.0.1:8765 -To "$dest"
             "$dest/warpspec.exe" --version
-            test -f "$dest/tla-gpu-gen.exe"
+            "$dest/warpspec.exe" doctor
           done
 
   upload-install-script:

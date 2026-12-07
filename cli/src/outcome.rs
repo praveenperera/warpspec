@@ -7,7 +7,7 @@ use crate::report::Mode;
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tla_gpu_host::generated::{COMPOSED_SITE, INCOMPLETE_SITE};
+use warpspec_host::generated::{COMPOSED_SITE, INCOMPLETE_SITE};
 use warpspec_trace::gen_meta::{GenFailure, GenMeta};
 
 /// What TLC checks once the search is done, in this order: the command line's
@@ -191,7 +191,7 @@ pub enum Verdict {
 }
 
 /// Where the check that stopped a successor ran (`Next`, `CONSTRAINT`, or `ACTION_CONSTRAINT`)
-pub use tla_gpu_host::generated::Stage as CheckStage;
+pub use warpspec_host::generated::Stage as CheckStage;
 
 #[derive(Clone, Debug)]
 pub enum EvalError {
@@ -2187,7 +2187,7 @@ enum CheckerError {
 /// search adds a state to the liveness graph (exit 255)
 pub fn liveness_atom_error(e: &warpspec_lir::meta::AtomError) -> String {
     let on = match e.phase {
-        warpspec_lir::meta::AtomPhase::Init(_) => tla_gpu_host::generated::INIT_SUFFIX,
+        warpspec_lir::meta::AtomPhase::Init(_) => warpspec_host::generated::INIT_SUFFIX,
         warpspec_lir::meta::AtomPhase::Initial | warpspec_lir::meta::AtomPhase::Search => "",
     };
     format!(
@@ -2204,23 +2204,23 @@ fn parse_errors(errs: &str) -> Vec<CheckerError> {
         let e = if let Some(n) = part.strip_prefix("invariant violated: ") {
             CheckerError::Violated(n.to_string())
         } else if let Some(n) = part.strip_prefix("error evaluating invariant ") {
-            if let Some(n) = n.strip_suffix(tla_gpu_host::generated::INIT_SUFFIX) {
+            if let Some(n) = n.strip_suffix(warpspec_host::generated::INIT_SUFFIX) {
                 CheckerError::InitEvalError(n.to_string())
-            } else if let Some(n) = n.strip_suffix(tla_gpu_host::generated::PRUNED_SUFFIX) {
+            } else if let Some(n) = n.strip_suffix(warpspec_host::generated::PRUNED_SUFFIX) {
                 CheckerError::PrunedEvalError(n.to_string())
             } else {
                 CheckerError::EvalError(n.to_string())
             }
         } else if let Some(n) = part.strip_prefix("error evaluating liveness atom ") {
-            match n.strip_suffix(tla_gpu_host::generated::INIT_SUFFIX) {
+            match n.strip_suffix(warpspec_host::generated::INIT_SUFFIX) {
                 Some(n) => CheckerError::InitAtomError(n.to_string()),
                 None => CheckerError::LivenessAtom(n.to_string()),
             }
-        } else if let Some(n) = part.strip_prefix(tla_gpu_host::generated::ATOM_OVERFLOW_PREFIX) {
+        } else if let Some(n) = part.strip_prefix(warpspec_host::generated::ATOM_OVERFLOW_PREFIX) {
             CheckerError::Overflow(OverflowSite::LivenessAtom(n.to_string()))
         } else if let Some(n) = part.strip_prefix("encoding overflow in invariant ") {
             CheckerError::Overflow(OverflowSite::Invariant(n.to_string()))
-        } else if part == tla_gpu_host::generated::INIT_VIEW_ERROR {
+        } else if part == warpspec_host::generated::INIT_VIEW_ERROR {
             CheckerError::InitView
         } else if part == "encoding overflow" {
             CheckerError::Overflow(OverflowSite::Next {
@@ -2246,7 +2246,7 @@ fn parse_errors(errs: &str) -> Vec<CheckerError> {
 fn checker_errors(errs: &str) -> Verdict {
     // a later branch of Init that raised once the initial states were checked comes alone,
     // in words that can carry commas of their own
-    if errs.starts_with(tla_gpu_host::generated::INIT_EVAL_ERROR) {
+    if errs.starts_with(warpspec_host::generated::INIT_EVAL_ERROR) {
         return Verdict::Error(EvalError::Init(errs.trim().to_string()));
     }
     // the compact set's message carries commas of its own and comes alone

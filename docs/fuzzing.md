@@ -12,7 +12,7 @@ FuzzTLA, Maven, and the JDK it builds with are dev-time oracles. `cargo xtask fu
 cargo xtask fuzz setup
 
 # the warpspec binaries the adapter runs
-CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec -p tla-gpu-gen
+CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec
 
 # a pbt corpus that runs TLC, Apalache and warpspec on every entry
 cargo xtask fuzz init --corpus ~/.cache/tla-gpu/fuzz-corpora/c1 --max-entries 6000 --seed 1
@@ -30,7 +30,7 @@ cargo xtask fuzz recheck --corpus ~/.cache/tla-gpu/fuzz-corpora/c1
 cargo xtask fuzz extract --corpus ~/.cache/tla-gpu/fuzz-corpora/c1 6a93c60e ~/.cache/tla-gpu/repro
 ```
 
-`fuzz init` passes FuzzTLA a `[generic]` table whose executable is the xtask binary itself, running `cargo xtask fuzz adapter`. FuzzTLA copies that binary into the corpus's `tools/`, and `init` copies warpspec and `tla-gpu-gen` into `<corpus>-bin/`, so rebuilding the checkout during a run cannot change the checker. Beyond FuzzTLA's defaults, `init` sets:
+`fuzz init` passes FuzzTLA a `[generic]` table whose executable is the xtask binary itself, running `cargo xtask fuzz adapter`. FuzzTLA copies that binary into the corpus's `tools/`, and `init` copies `warpspec` into `<corpus>-bin/`, so rebuilding the checkout during a run cannot change the checker. Beyond FuzzTLA's defaults, `init` sets:
 
 - `checkers = ["tlc", "apalache", "generic"]`.
 - `apalache = false` in the generic table, because warpspec reads neither the `Apalache` nor the `Variants` module. FuzzTLA then generates no folds or variants for any checker.
@@ -46,7 +46,7 @@ FuzzTLA writes each module and its TLC cfg (`SPECIFICATION Spec`, `INVARIANT Inv
 xtask fuzz adapter --warpspec <bin> --cache-dir <dir> --timeout 240 --archive <dir> FuzzInput.cfg FuzzInput.tla
 ```
 
-The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, because FuzzTLA runs TLC with `-deadlock`. It then runs `warpspec check --cpu --threads 1 --json --no-trace --no-cache --slots 2^24`, with `WARPSPEC_GEN` set to the `tla-gpu-gen` next to `--warpspec` (a bare name is looked up on `PATH` first, as a shell would, skipping files this user may not execute) so the generator is the one built with it, whatever the environment names, and turns the JSON report into what FuzzTLA reads from a TLC-compatible tool. It trusts the report only when warpspec exits with the code the report names:
+The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, because FuzzTLA runs TLC with `-deadlock`. It then runs `warpspec check --cpu --threads 1 --json --no-trace --no-cache --slots 2^24` using the pinned `--warpspec` binary (a bare name is looked up on `PATH` first, as a shell would, skipping files this user may not execute) and turns the JSON report into what FuzzTLA reads from a TLC-compatible tool. It trusts the report only when warpspec exits with the code the report names:
 
 | warpspec result | Adapter exit status | FuzzTLA verdict |
 |---|---:|---|
@@ -122,7 +122,7 @@ It classifies the pair as `fuzz report` would and writes `recheck.tsv`, with TLC
 FuzzTLA draws from TLA+ at large, so most of what it generates is either something warpspec refuses or plain integers and sets. It rarely reaches the features warpspec added since, and it never runs warpspec's other search modes. `cargo xtask fuzz diff` covers both. It has its own generator (`xtask/src/fuzz/spec.rs`), and it compares TLC with warpspec in every mode a spec can run in. It needs no FuzzTLA, Maven or Apalache: only `java`, a `tla2tools.jar` and a release warpspec.
 
 ```sh
-CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec -p tla-gpu-gen
+CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec
 
 # 500 specs, 8 at a time; exits 1 when any check disagrees
 TLA2TOOLS_JAR=~/tools/tla2tools.jar cargo xtask fuzz diff --count 500 --seed 7 --jobs 8 --out /tmp/diff-7

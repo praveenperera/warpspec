@@ -11,7 +11,7 @@ use serde_json::Value;
 
 /// The host's exit, stdout and stderr for `args`
 fn host(args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-host")).args(args).output().expect("run tla-gpu-host");
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec-host")).args(args).output().expect("run warpspec-host");
     (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
@@ -206,7 +206,7 @@ fn an_initial_states_failing_view_stops_after_inits_level() {
         let mode = ["--threads".to_string(), threads.to_string()];
         let (ok, stdout, stderr) = run("view_init_error", &mode, &[]);
         assert!(!ok, "{threads} threads");
-        assert_eq!(error(&stderr).as_deref(), Some(tla_gpu_host::generated::INIT_VIEW_ERROR), "{threads} threads: {stderr}");
+        assert_eq!(error(&stderr).as_deref(), Some(warpspec_host::generated::INIT_VIEW_ERROR), "{threads} threads: {stderr}");
         // no trace, and TLC's totals inside Init (2026.12.05, -workers 1): 2 states generated,
         // 1 distinct, 1 left on the queue, depth 1
         let t = trace(&stdout);

@@ -6,7 +6,7 @@ mod harness;
 
 use std::process::{Command, Output};
 
-use harness::{generator, json, repo, stdout, warpspec};
+use harness::{json, repo, stdout, warpspec};
 
 /// A search of Grid's 1.6 million states runs past many reports this often
 const INTERVAL: &str = "0.05";
@@ -15,7 +15,6 @@ fn tlc(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .arg("tlc")
         .args(args)
-        .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_CACHE_DIR", harness::cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
         .env("WARPSPEC_PROGRESS_INTERVAL", INTERVAL)

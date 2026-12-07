@@ -13,8 +13,7 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fuzz")
 }
 
-/// A release warpspec and tla-gpu-gen from this checkout, or `$WARPSPEC_BIN` with the
-/// generator next to it
+/// A release warpspec from this checkout, or `$WARPSPEC_BIN`
 fn warpspec() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
@@ -24,15 +23,7 @@ fn warpspec() -> &'static Path {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let target = xtask::util::cache_dir().unwrap().join("target-fuzz");
         let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-            .args([
-                "build",
-                "--release",
-                "--quiet",
-                "-p",
-                "warpspec",
-                "-p",
-                "tla-gpu-gen",
-            ])
+            .args(["build", "--release", "--quiet", "-p", "warpspec"])
             .arg("--manifest-path")
             .arg(repo.join("Cargo.toml"))
             .env("CARGO_TARGET_DIR", &target)

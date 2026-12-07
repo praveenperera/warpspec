@@ -70,7 +70,7 @@ pub struct SuiteOpts {
     /// The `test-model` directory
     pub test_model: PathBuf,
     pub jar: PathBuf,
-    /// warpspec, with tla-gpu-gen beside it
+    /// warpspec
     pub warpspec: PathBuf,
     /// warpspec's cache directory, when not its default
     pub cache_dir: Option<PathBuf>,

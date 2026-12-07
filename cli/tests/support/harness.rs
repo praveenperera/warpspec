@@ -1,11 +1,10 @@
-//! What the `warpspec` integration tests share: the checkout, a generator built from it, a
-//! runner cache, and the JSON report's fields. Each test crate includes this file and uses
-//! only part of it
+//! What the `warpspec` integration tests share: the checkout, the built-in generator
+//! (`warpspec __gen`), a runner cache, and the JSON report's fields. Each test crate includes
+//! this file and uses only part of it
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -24,30 +23,11 @@ pub fn target() -> PathBuf {
         .unwrap_or_else(|| repo().join("target"))
 }
 
-/// A release `tla-gpu-gen` built from this checkout, in a target directory of its own so the
-/// nested cargo never waits on the one running the tests
-pub fn generator() -> &'static Path {
-    static GEN: OnceLock<PathBuf> = OnceLock::new();
-    GEN.get_or_init(|| {
-        let dir = target().join("cli-test-gen");
-        let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-            .args([
-                "build",
-                "--release",
-                "--quiet",
-                "-p",
-                "tla-gpu-gen",
-                "--manifest-path",
-            ])
-            .arg(repo().join("Cargo.toml"))
-            .env("CARGO_TARGET_DIR", &dir)
-            .env("CARGO_BUILD_BUILD_DIR", &dir)
-            .status()
-            .expect("run cargo build for tla-gpu-gen");
-        assert!(status.success(), "building tla-gpu-gen failed");
-        dir.join("release")
-            .join(format!("tla-gpu-gen{}", std::env::consts::EXE_SUFFIX))
-    })
+/// Runs the built-in generator as a subprocess via `warpspec __gen`
+pub fn gen_cmd() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    cmd.arg("__gen");
+    cmd
 }
 
 /// The cache every test shares, so the runner's dependencies compile once per checkout
@@ -88,7 +68,6 @@ pub fn warpspec(args: &[&str]) -> Command {
     cmd.args(&args)
         .arg("--cache-dir")
         .arg(cache_dir())
-        .env("WARPSPEC_GEN", generator())
         // the shared test cache holds the rustc host target dir and every test's models
         .env("WARPSPEC_CACHE_MAX", "2G")
         .env_remove("WARPSPEC_CACHE_DIR")

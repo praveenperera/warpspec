@@ -1,4 +1,4 @@
-//! CPU benchmark arms: the hand-compiled and generated CPU checkers in tla-gpu-host, and
+//! CPU benchmark arms: the hand-compiled and generated CPU checkers in warpspec-host, and
 //! tla-mc, each recorded under results/
 
 pub mod host;
@@ -48,13 +48,13 @@ pub fn run(root: &RepoRoot, command: BenchCommand) -> Result<()> {
 }
 
 /// The release host binary built under ~/.cache/tla-gpu/target-host
-const DEFAULT_HOST: &str = ".cache/tla-gpu/target-host/release/tla-gpu-host";
+const DEFAULT_HOST: &str = ".cache/tla-gpu/target-host/release/warpspec-host";
 /// The compact-set host binary built under ~/.cache/tla-gpu/target-compact
-const COMPACT_HOST: &str = ".cache/tla-gpu/target-compact/release/tla-gpu-host";
+const COMPACT_HOST: &str = ".cache/tla-gpu/target-compact/release/warpspec-host";
 
 #[derive(Debug, Args)]
 pub struct HostBinArgs {
-    /// tla-gpu-host binary [default: ~/.cache/tla-gpu/target-host/release/tla-gpu-host]
+    /// warpspec-host binary [default: ~/.cache/tla-gpu/target-host/release/warpspec-host]
     #[arg(long)]
     host_bin: Option<PathBuf>,
 }
@@ -68,7 +68,7 @@ impl HostBinArgs {
     }
 }
 
-/// The CPU checker subcommands of tla-gpu-host a benchmark runs
+/// The CPU checker subcommands of warpspec-host a benchmark runs
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum HostCheck {
     /// Hand-compiled EWD998
@@ -77,7 +77,7 @@ pub enum HostCheck {
     /// Hand-compiled LamportMutex
     #[value(name = "lm-cpu-bfs")]
     LamportMutex,
-    /// A model tla-gpu-gen wrote
+    /// A model warpspec-gen wrote
     #[value(name = "gen-cpu-bfs")]
     Generated,
 }
@@ -114,7 +114,7 @@ pub struct CpuArgs {
     args: Vec<String>,
 }
 
-/// The summary JSON every tla-gpu-host checker prints, down to the fields reports read
+/// The summary JSON every warpspec-host checker prints, down to the fields reports read
 #[derive(Debug, Deserialize)]
 pub struct HostReport {
     pub seconds: f64,
@@ -445,8 +445,8 @@ fn lm_cpu_suite(root: &RepoRoot, bin: &Path) -> Result<()> {
 
 #[derive(Debug, Args)]
 pub struct SizeArgs {
-    /// tla-gpu-host binary built with the compact set [env: HOST_BIN]
-    /// [default: ~/.cache/tla-gpu/target-compact/release/tla-gpu-host]
+    /// warpspec-host binary built with the compact set [env: HOST_BIN]
+    /// [default: ~/.cache/tla-gpu/target-compact/release/warpspec-host]
     #[arg(long)]
     host_bin: Option<PathBuf>,
     /// Run name: results go to results/cpu/<tag>/

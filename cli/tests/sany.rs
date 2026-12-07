@@ -15,7 +15,7 @@ use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 
-use harness::{cache_dir, generator, json, repo, stdout};
+use harness::{cache_dir, json, repo, stdout};
 
 const DIR: &str = "cli/tests/specs/sany";
 
@@ -348,7 +348,6 @@ fn java_runs_pcal() {
 /// `warpspec CMD ARGS` checking on the CPU, sharing the tests' generator and cache
 fn checking(cmd: &str, args: &[&str]) -> Output {
     warpspec(cmd, args)
-        .env("WARPSPEC_GEN", generator())
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
         .output()
@@ -679,7 +678,6 @@ fn java_looks_up_modules_as_java_does() {
             .args(with_jar(c.args, Path::new("/nonexistent/tla2tools.jar")))
             .current_dir(tree.path().join(c.cwd))
             .env_remove("TLA_PATH")
-            .env("WARPSPEC_GEN", generator())
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
             .output()
