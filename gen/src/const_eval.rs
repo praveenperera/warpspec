@@ -2924,8 +2924,7 @@ impl Builtins {
             };
         }
         c.envs(vars.iter().map(|(k, v)| (k, v)));
-        let out = c
-            .output()
+        let out = crate::run_external_command(&mut c)
             .map_err(|e| eval_error(format!("{op}: Cannot run program \"{}\": {e}", argv[0])))?;
         Ok((
             exit_value(&out.status),

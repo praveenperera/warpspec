@@ -8632,6 +8632,27 @@ fn with_outputs<R>(args: &Args, f: impl FnOnce(&[(&str, &Path)]) -> R) -> R {
     f(&outputs)
 }
 
+/// Function that executes an external `IOExec` child process and captures its output
+pub type ProcessRunner = fn(&mut std::process::Command) -> std::io::Result<std::process::Output>;
+
+static PROCESS_RUNNER: std::sync::OnceLock<ProcessRunner> = std::sync::OnceLock::new();
+
+/// Registers the process runner `IOExec` uses to spawn external commands, such as the CLI's
+/// tracked process-group runner so `SIGTERM`/`SIGINT` kills `IOExec` children cleanly
+pub fn set_process_runner(runner: ProcessRunner) {
+    let _ = PROCESS_RUNNER.set(runner);
+}
+
+/// Runs an external `IOExec` command through the registered runner, or `Command::output`
+pub(crate) fn run_external_command(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    match PROCESS_RUNNER.get() {
+        Some(runner) => runner(cmd),
+        None => cmd.output(),
+    }
+}
+
 /// Outcome of an in-process generator run (`run_in_process`)
 #[derive(Debug)]
 pub struct RunOutput {

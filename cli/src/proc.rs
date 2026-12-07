@@ -38,6 +38,8 @@ impl Group {
         let child = cmd.spawn()?;
         #[cfg(unix)]
         unix::register(child.id());
+        #[cfg(windows)]
+        windows::assign_to_job(&child);
         Ok(Self {
             child,
             reaped: false,
@@ -320,9 +322,9 @@ mod unix {
     use std::process::Command;
     use std::sync::atomic::{AtomicI32, Ordering};
 
-    /// The process groups running now; warpspec runs one child at a time, and the spare
-    /// slots keep a second one safe
-    static GROUPS: [AtomicI32; 4] = [const { AtomicI32::new(0) }; 4];
+    /// The process groups running now; spare slots allow concurrent tracked children (such as
+    /// speculative generation alongside an in-process `IOExec` command)
+    static GROUPS: [AtomicI32; 16] = [const { AtomicI32::new(0) }; 16];
 
     /// Whether a `Deferred` holds off dying of a signal, and the signal it held off, or 0
     static DEFER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -511,6 +513,60 @@ mod unix {
 
                 libc::sigaction(sig, &sa, std::ptr::null_mut());
             }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::sync::OnceLock;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    /// A process-wide Job Object with `KILL_ON_JOB_CLOSE`, so any child (and its descendants)
+    /// dies when `warpspec.exe` exits or is terminated
+    fn job() -> Option<usize> {
+        static JOB: OnceLock<Option<usize>> = OnceLock::new();
+        *JOB.get_or_init(|| {
+            // SAFETY: null security attributes and name create an anonymous job object
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return None;
+            }
+            Some(handle as usize)
+        })
+    }
+
+    pub(super) fn assign_to_job(child: &Child) {
+        let Some(job) = job() else {
+            return;
+        };
+        // SAFETY: both handles are valid (job lives for the process; child handle is open)
+        unsafe {
+            let _ = AssignProcessToJobObject(job as HANDLE, child.as_raw_handle() as HANDLE);
         }
     }
 }

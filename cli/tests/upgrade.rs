@@ -1436,3 +1436,77 @@ fn byte_identical_reinstall_keeps_warm_alias_checks() {
         }
     }
 }
+
+/// A CLI process that blocks on `.warpspec-upgrade.lock` while an upgrade replaces the
+/// installed executable must stop cleanly after the lock is released instead of continuing
+/// and writing cache records keyed on the replacement file's SHA-256
+#[cfg(unix)]
+#[test]
+fn replaced_cli_waiting_on_upgrade_lock_stops_without_caching() {
+    let t = tmp();
+    let bindir = t.path().join("bin");
+    let exe = install_alone(&bindir);
+    let cache = t.path().join("cache");
+
+    // hold the exclusive upgrade lock before starting the old CLI
+    let lock_path = bindir.join(".warpspec-upgrade.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    let mut check = Command::new(&exe)
+        .arg("check")
+        .arg(harness::repo().join("cli/tests/specs/AliasTraceLen.tla"))
+        .args(["--cpu", "--cpu-backend", "jit", "--threads", "1", "--json"])
+        .args(["--cache-dir"])
+        .arg(&cache)
+        .env("WARPSPEC_TIER0", "off")
+        .env("WARPSPEC_NO_GPU", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // give the child time to block on the shared upgrade lock inside Generator::pin
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    assert!(
+        check.try_wait().unwrap().is_none(),
+        "CLI did not block on the upgrade lock"
+    );
+
+    // replace the installed executable while holding the exclusive lock, then release it
+    let replacement = bindir.join("warpspec.replacement");
+    write_exe(&replacement, "#!/bin/sh\nexit 0\n");
+    std::fs::rename(&replacement, &exe).unwrap();
+    drop(lock_file);
+
+    let out = check.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["result"], "stopped", "{}", text(&out));
+    assert!(
+        report
+            .to_string()
+            .contains("was replaced before this check acquired the upgrade lock"),
+        "{}",
+        text(&out)
+    );
+    // no input record or executable digest may be published under the replacement file
+    for area in ["inputs", "digests"] {
+        let dir = cache.join("v1").join(area);
+        if dir.is_dir() {
+            let entries: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert!(
+                entries.is_empty(),
+                "expected no {area}/ entries for replaced CLI, found {entries:?}"
+            );
+        }
+    }
+}

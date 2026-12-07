@@ -213,3 +213,120 @@ fn single_binary_without_cargo_or_path_checks_all_modes() {
     assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(counts(&v), (4, 5, 4), "{v}");
 }
+
+/// Sending `SIGTERM` to `warpspec` while an in-process `IOExec` command (or `warpspec __gen`)
+/// is running must kill the spawned `IOExec` child and its grandchildren cleanly without
+/// leaving an orphaned `sleep` process alive
+#[cfg(unix)]
+#[test]
+fn sigterm_during_ioexec_kills_child_process() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::{Duration, Instant};
+
+    fn alive(pid: i32) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            return !stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('Z') || rest.starts_with('X'));
+        }
+        // SAFETY: kill with signal 0 only checks process existence
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let cache = dir.path().join("cache");
+
+    for mode in ["check", "__gen"] {
+        let pid_file = dir.path().join(format!("sleep-{mode}.pid"));
+        let mod_name = format!("SigtermIoExec_{mode}");
+        let spec = dir.path().join(format!("{mod_name}.tla"));
+        let cfg = dir.path().join(format!("{mod_name}.cfg"));
+        std::fs::write(
+            &spec,
+            format!(
+                "---- MODULE {mod_name} ----\n\
+                 EXTENDS Naturals, IOUtils\n\
+                 ASSUME IOExec(<<\"/bin/sh\", \"-c\", \"sleep 30 & echo $! > '{}'; wait\">>).exitValue = 0\n\
+                 VARIABLE x\n\
+                 Init == x = 0\n\
+                 Next == UNCHANGED x\n\
+                 ====\n",
+                pid_file.display(),
+            ),
+        )
+        .expect("write spec");
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write cfg");
+
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        if mode == "check" {
+            cmd.args([
+                "check",
+                spec.to_str().expect("utf-8"),
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--json",
+                "--cache-dir",
+                cache.to_str().expect("utf-8"),
+            ])
+            .env("WARPSPEC_TIER0", "off")
+            .env("WARPSPEC_NO_GPU", "1");
+        } else {
+            let out_rs = dir.path().join("out.rs");
+            cmd.args([
+                "__gen",
+                spec.to_str().expect("utf-8"),
+                cfg.to_str().expect("utf-8"),
+                out_rs.to_str().expect("utf-8"),
+            ]);
+        }
+        let mut child = cmd
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn warpspec");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let sleep_pid: i32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            assert!(
+                child.try_wait().expect("poll warpspec").is_none(),
+                "{mode}: warpspec exited before IOExec wrote pidfile"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "{mode}: timed out waiting for IOExec pidfile"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(alive(sleep_pid), "{mode}: sleep {sleep_pid} not alive");
+
+        // SAFETY: sending SIGTERM to our direct child process
+        let rc = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        assert_eq!(rc, 0, "{mode}: kill(SIGTERM) failed");
+
+        let out = child.wait_with_output().expect("wait for warpspec");
+        assert_eq!(
+            out.status.signal(),
+            Some(libc::SIGTERM),
+            "{mode}: expected SIGTERM exit, got {:?}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let kill_deadline = Instant::now() + Duration::from_secs(5);
+        while alive(sleep_pid) {
+            if Instant::now() >= kill_deadline {
+                // SAFETY: clean up leaked sleeper before panicking
+                unsafe { libc::kill(sleep_pid, libc::SIGKILL) };
+                panic!("{mode}: IOExec sleep pid {sleep_pid} outlived warpspec after SIGTERM");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}

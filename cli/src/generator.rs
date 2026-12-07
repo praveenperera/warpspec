@@ -452,11 +452,14 @@ impl Generator {
     /// Pins this `warpspec` executable and its built-in generator for one check
     pub fn pin() -> Result<Self, Stop> {
         let path = locate()?;
-        // held before the identity is read, so an upgrade either finished first or waits
+        let before = crate::cache::file_identity(&path);
+        // held before verifying and reading the final identity, so an upgrade either finished
+        // first (detected below) or waits until this check finishes
         let hold = path
             .parent()
             .and_then(|dir| upgrade_hold(dir, true))
             .map(std::sync::Arc::new);
+        verify_running_exe(&path, before.as_deref())?;
         let identity = crate::cache::file_identity(&path)
             .ok_or_else(|| Stop::new(StopKind::Usage, format!("read {}", path.display())))?;
         Ok(Self {
@@ -471,10 +474,12 @@ impl Generator {
         &self.path
     }
 
-    /// Stops when the file at `self.path` is no longer the one this check pinned (checked
-    /// around cancellable `warpspec __gen` subprocesses)
+    /// Stops when the file at `self.path` is no longer the running binary this check pinned
+    /// (checked around cancellable `warpspec __gen` subprocesses)
     pub fn verify(&self) -> Result<(), Stop> {
-        if crate::cache::file_identity(&self.path).as_deref() == Some(self.identity.as_str()) {
+        if crate::cache::file_identity(&self.path).as_deref() == Some(self.identity.as_str())
+            && matches_running_exe(&self.path)
+        {
             return Ok(());
         }
         Err(Stop::new(
@@ -486,6 +491,45 @@ impl Generator {
         )
         .with_hint("run the check again once the install or upgrade that replaced it is done"))
     }
+}
+
+/// Whether `exe` on disk still names the binary running this process (checked by device and
+/// inode against `/proc/self/exe` on Linux)
+pub fn matches_running_exe(exe: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata("/proc/self/exe"), std::fs::metadata(exe)) {
+            (Ok(running), Ok(installed)) => {
+                running.dev() == installed.dev() && running.ino() == installed.ino()
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        exe.is_file()
+    }
+}
+
+/// Verifies after acquiring the install lock that this running `warpspec` process is still
+/// the binary installed at `exe`. If an upgrade replaced it while this process started or
+/// waited on the lock, stop rather than keying cached generations on the replacement binary's
+/// digest or spawning the replacement for `warpspec __gen`
+fn verify_running_exe(exe: &Path, before: Option<&str>) -> Result<(), Stop> {
+    let same_path_identity =
+        before.is_some() && crate::cache::file_identity(exe).as_deref() == before;
+    if same_path_identity && matches_running_exe(exe) {
+        return Ok(());
+    }
+    Err(Stop::new(
+        StopKind::Usage,
+        format!(
+            "{} was replaced before this check acquired the upgrade lock, so this warpspec no longer matches the installed binary",
+            exe.display()
+        ),
+    )
+    .with_hint("run the check again with the installed warpspec"))
 }
 
 /// The generator of a whole check, pinned when the check first needs it and reused by every
@@ -1059,6 +1103,9 @@ pub fn input_key(
     bundled: &Path,
     lowering: Option<Lowering>,
 ) -> Option<InputKey> {
+    if !matches_running_exe(bin) {
+        return None;
+    }
     let mut h = Sha256::new();
     let mut part = |bytes: &[u8]| {
         h.update((bytes.len() as u64).to_le_bytes());

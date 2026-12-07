@@ -624,9 +624,11 @@ fn main() -> ExitCode {
     // SAFETY: no other thread has started yet
     unsafe { zero_rustc::inproc::take_runner_env() };
     interp::one_heap_under_an_address_limit();
+    warpspec_gen::set_process_runner(proc::output);
     let raw_args: Vec<OsString> = std::env::args_os().collect();
     if raw_args.get(1).is_some_and(|a| a == "__gen") {
         let _ = color_eyre::install();
+        proc::install_signal_handlers();
         return warpspec_gen::run_cli(
             std::iter::once(OsString::from("warpspec-gen")).chain(raw_args.into_iter().skip(2)),
         );
