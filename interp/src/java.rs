@@ -314,6 +314,12 @@ fn file_was(p: &Path) -> FileWas {
     }
 }
 
+/// Whether `p` leads to something other than a file or a directory: a pipe, socket or
+/// device, whose read takes what it gives from every later reader
+fn is_special(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| !m.is_file() && !m.is_dir())
+}
+
 /// Whether `p` is itself a link, which Java's `CREATE_NEW` finds there even when it leads
 /// nowhere
 fn is_link(p: &Path) -> bool {
@@ -922,10 +928,24 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// What file `p` holds, looked at without opening anything a read would consume: a
+    /// pipe, socket or device gives what it reads to one reader, and a speculative check, or
+    /// one that may read it more or fewer times than TLC, would take input TLC or the
+    /// pipeline after it reads, so tier 0 refuses one before it opens it
+    fn read_was(&self, p: &Path, op: &str) -> R<FileWas> {
+        if is_special(p) {
+            return Err(Fault::unsupported(format!(
+                "{op} reading {}, which is no regular file, so reading it takes what it holds from every later reader",
+                p.display()
+            )));
+        }
+        Ok(file_was(p))
+    }
+
     /// The text of a file
     fn read_file(&self, path: &str, op: &str) -> R<String> {
         let p = self.path(path, op)?;
-        let bytes = self.bytes_of(&p, file_was(&p), op)?;
+        let bytes = self.bytes_of(&p, self.read_was(&p, op)?, op)?;
         utf8(bytes, &p, op)
     }
 
@@ -933,7 +953,7 @@ impl<'p> Machine<'p> {
     /// its text only to the first reader
     fn read_if_exists(&self, path: &str, op: &str) -> R<Option<String>> {
         let p = self.path(path, op)?;
-        match file_was(&p) {
+        match self.read_was(&p, op)? {
             FileWas::Missing => Ok(None),
             was => utf8(self.bytes_of(&p, was, op)?, &p, op).map(Some),
         }
@@ -1061,7 +1081,7 @@ impl<'p> Machine<'p> {
     fn cbor_deserialize(&self, path: &str) -> R<Value> {
         let op = format!("CBORDeserialize could not read {path}");
         let p = self.path(path, "CBORDeserialize")?;
-        let bytes = match file_was(&p) {
+        let bytes = match self.read_was(&p, "CBORDeserialize")? {
             FileWas::Missing => {
                 return Err(Fault::eval(format!("{op}: the file does not exist.")));
             }
@@ -1416,7 +1436,8 @@ impl<'p> Machine<'p> {
             Err(f @ Fault::Unsupported(_)) => return Err(f),
             Err(_) => return failed(format!("java.nio.file.NoSuchFileException: {path}")),
         };
-        let was = file_was(&p);
+        // Java writes without reading what was there, where reading a pipe would take it
+        let was = self.read_was(&p, "Serialize")?;
         let is_dir = was == FileWas::Dir;
         // Java writes bytes without decoding what was there, so any bytes may be replaced;
         // it reads none, so a file it may write but not read takes a write that replaces or
@@ -1513,7 +1534,7 @@ impl<'p> Machine<'p> {
             Err(Fault::Eval(_)) => return missing(),
             Err(f) => return Err(f),
         };
-        match file_was(&p) {
+        match self.read_was(&p, "Deserialize")? {
             FileWas::Missing => missing(),
             FileWas::Dir => failed("java.io.IOException: Is a directory".into()),
             FileWas::Bytes(bytes) => match String::from_utf8(bytes) {

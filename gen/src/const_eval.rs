@@ -593,10 +593,30 @@ fn forget_disk() {
     TIMES.with(|s| s.borrow_mut().clear());
 }
 
-/// What file `p` holds on disk now
+/// Whether `p` leads to something other than a file or a directory: a pipe, socket or
+/// device, whose read takes what it gives from every later reader
+fn is_special(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| !m.is_file() && !m.is_dir())
+}
+
+/// The refusal of reading `p` where it is no regular file: TLC opens it each time it
+/// evaluates the read, taking what it holds then, which a generation that reads it once,
+/// or a run before it that read it, cannot reproduce
+fn special_refusal(p: &Path, op: &str) -> String {
+    format!(
+        "{op} reading {}, which is no regular file, so reading it takes what it holds from every later reader",
+        p.display()
+    )
+}
+
+/// What file `p` holds on disk now, opening no pipe, socket or device, whose read would
+/// take what it holds
 fn on_disk_now(p: &Path) -> FileWas {
     if p.is_dir() {
         return FileWas::Dir;
+    }
+    if is_special(p) {
+        return FileWas::Unreadable("no regular file".into());
     }
     match std::fs::read(p) {
         Ok(b) => FileWas::Bytes(b),
@@ -2511,6 +2531,9 @@ impl Builtins {
     /// The bytes of a file, as the writes recorded so far leave it
     fn read_bytes(&self, path: &str, op: &str) -> R<Vec<u8>> {
         let p = self.path(path, op)?;
+        if is_special(&p) {
+            return Err(special_refusal(&p, op));
+        }
         self.effect(Effect::Reads(p.display().to_string()));
         match self.view(&p) {
             FileWas::Bytes(b) => Ok(b),
@@ -2586,6 +2609,9 @@ impl Builtins {
         if !self.exists(&p) {
             self.effect(Effect::Reads(p.display().to_string()));
             return Err(eval_error(format!("{op}: the file does not exist.")));
+        }
+        if is_special(&p) {
+            return Err(special_refusal(&p, "CBORDeserialize"));
         }
         self.effect(Effect::Reads(p.display().to_string()));
         let bytes = match self.view(&p) {
@@ -3011,6 +3037,10 @@ impl Builtins {
             Ok(p) => p,
             Err(_) => return failed(format!("java.nio.file.NoSuchFileException: {path}")),
         };
+        // Java writes without reading what was there, where reading a pipe would take it
+        if is_special(&p) {
+            return Err(special_refusal(&p, "Serialize"));
+        }
         self.effect(Effect::Reads(p.display().to_string()));
         let was = self.view(&p);
         let is_dir = was == FileWas::Dir;
@@ -3096,6 +3126,9 @@ impl Builtins {
             Err(m) if m.starts_with(EVAL_ERROR) => return Some(Ok(missing())),
             Err(m) => return Some(Err(m)),
         };
+        if is_special(&p) {
+            return Some(Err(special_refusal(&p, "Deserialize")));
+        }
         self.effect(Effect::Reads(p.display().to_string()));
         Some(Ok(match self.view(&p) {
             FileWas::Missing => missing(),

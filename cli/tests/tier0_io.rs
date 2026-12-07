@@ -431,3 +431,50 @@ fn membership_in_the_environment_s_names_reads_one_variable() {
         assert_eq!(counts(&v), want, "K={k:?}");
     }
 }
+
+/// A named pipe gives what it holds to one reader, and TLC opens one again each time it
+/// evaluates a read of it (fed once, TLC 1.8.0 blocks on `FifoRead`; fed three times, it
+/// counts 4 records), so no engine reproduces its verdict: a cold check, the interpreter
+/// alone and the compiled check each refuse the spec, and none opens the pipe first, which
+/// would take what TLC or the engine after it reads
+#[test]
+fn a_named_pipe_is_refused_before_any_engine_reads_it() {
+    for more in [
+        &["--json"][..],
+        &["--json", "--cpu-backend", "interp"],
+        &["--json", "--cpu-backend", "jit"],
+    ] {
+        let d = workdir(TIER0, "FifoRead", |d| {
+            let made = std::process::Command::new("mkfifo")
+                .arg(d.join("in.fifo"))
+                .status()
+                .expect("run mkfifo");
+            assert!(made.success(), "mkfifo");
+        });
+        // the writer blocks until a reader opens the pipe, so it is still running after the
+        // check exactly when no engine opened it
+        let mut writer = std::process::Command::new("sh")
+            .args(["-c", "printf 'a\\nb\\n' > in.fifo"])
+            .current_dir(d.path())
+            .spawn()
+            .expect("start the pipe's writer");
+        let out = check(d.path(), "FifoRead", &[], more);
+        let v = json(&out);
+        let unread = writer.try_wait().expect("the writer's state").is_none();
+        // drain the pipe so the writer ends, whatever the check did
+        let left = if unread {
+            read(d.path(), "in.fifo")
+        } else {
+            String::new()
+        };
+        writer.wait().expect("the writer ends");
+        assert!(unread, "{more:?} opened the pipe: {v}");
+        assert_eq!(left, "a\nb\n", "{more:?}");
+        assert_eq!(out.status.code(), Some(1), "{more:?}: {v}");
+        let message = v["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("CSVRecords reading") && message.contains("which is no regular file"),
+            "{more:?}: {v}"
+        );
+    }
+}
