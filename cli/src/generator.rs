@@ -496,8 +496,9 @@ impl Generator {
 /// Whether `exe` on disk still names the binary mapped into this running process:
 /// - Linux compares `(dev, ino)` against `/proc/self/exe`
 /// - macOS queries `PROC_PIDREGIONPATHINFO` for this executable's mapped text vnode `(dev, ino)`
-/// - Windows compares the mapped section's live NT path (`K32GetMappedFileNameW`) against the
-///   normalized NT path of `exe` on disk (`GetFinalPathNameByHandleW`)
+/// - Windows opens the mapped section's live NT path (`K32GetMappedFileNameW` via
+///   `\\?\GLOBALROOT`) and `exe`, comparing `(dwVolumeSerialNumber, nFileIndexHigh,
+///   nFileIndexLow)` via `GetFileInformationByHandle`
 /// - Other platforms fail closed rather than trusting an unverified path
 pub fn matches_running_exe(exe: &Path) -> bool {
     #[cfg(target_os = "linux")]
@@ -582,14 +583,29 @@ pub fn matches_running_exe(exe: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::ffi::c_void;
-        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
-        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_NT,
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
         };
         use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        fn file_id(handle: HANDLE) -> Option<(u32, u32, u32)> {
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: handle is open and info points to valid storage
+            let ok = unsafe { GetFileInformationByHandle(handle, &raw mut info) };
+            if ok == 0 || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0) {
+                return None;
+            }
+            Some((
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+            ))
+        }
 
         let mapped = {
             let mut cap = 512usize;
@@ -620,33 +636,42 @@ pub fn matches_running_exe(exe: &Path) -> bool {
             }
         };
 
-        let Ok(file) = std::fs::File::open(exe) else {
+        // K32GetMappedFileNameW returns an NT device path (`\Device\HarddiskVolumeX\...`), which
+        // Win32 CreateFileW opens through `\\?\GLOBALROOT`
+        let mut globalroot: Vec<u16> = r"\\?\GLOBALROOT".encode_utf16().collect();
+        globalroot.extend_from_slice(&mapped);
+        globalroot.push(0);
+
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        // SAFETY: globalroot is NUL-terminated UTF-16; access 0 queries metadata without blocking
+        let raw_running = unsafe {
+            CreateFileW(
+                globalroot.as_ptr(),
+                0,
+                share,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw_running.is_null() || raw_running == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        // SAFETY: raw_running is a valid handle newly opened by CreateFileW
+        let running_handle = unsafe { OwnedHandle::from_raw_handle(raw_running) };
+
+        let Ok(installed_file) = std::fs::File::open(exe) else {
             return false;
         };
-        let installed = {
-            let handle = file.as_raw_handle() as HANDLE;
-            let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_NT;
-            let mut buf = vec![0u16; 512];
-            loop {
-                // SAFETY: handle belongs to the open file and buf holds buf.len() UTF-16 code units
-                let len = unsafe {
-                    GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, flags)
-                } as usize;
-                if len == 0 {
-                    return false;
-                }
-                if len < buf.len() {
-                    buf.truncate(len);
-                    break buf;
-                }
-                if len > 32_768 {
-                    return false;
-                }
-                buf.resize(len + 1, 0);
-            }
-        };
 
-        mapped == installed
+        let Some(running_id) = file_id(running_handle.as_raw_handle() as HANDLE) else {
+            return false;
+        };
+        let Some(installed_id) = file_id(installed_file.as_raw_handle() as HANDLE) else {
+            return false;
+        };
+        running_id == installed_id
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
