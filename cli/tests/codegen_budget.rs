@@ -1,5 +1,8 @@
 //! Generator time and memory budgets on specs whose staging once grew without end, and their
 //! checks against TLC's verdict and counts
+//!
+//! Unix only: the budgets are measured with `wait4`'s resource usage
+#![cfg(unix)]
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -17,7 +20,6 @@ struct Usage {
 }
 
 /// Runs `cmd` to completion, killing it past `limit`, with its wall time and peak memory
-#[cfg(unix)]
 fn measure(mut cmd: Command, limit: Duration) -> (std::process::ExitStatus, Usage) {
     use std::os::unix::process::ExitStatusExt;
 
@@ -68,7 +70,6 @@ fn measure(mut cmd: Command, limit: Duration) -> (std::process::ExitStatus, Usag
 /// `SUBSET` of a runtime set: the enum of every record once failed generation with "EXCEPT
 /// on a non-function", and staging the fold per subset of the set took over 30 s and 1.5 GB
 /// before it was lowered to one step per member
-#[cfg(unix)]
 #[test]
 fn snapshot_fold_generates_within_budget_and_matches_tlc() {
     let dir = tempfile::tempdir().expect("temp dir");
