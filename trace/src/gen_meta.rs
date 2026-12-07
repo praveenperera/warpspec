@@ -88,6 +88,11 @@ pub struct InitCut {
     /// which TLC's simulation checks before the CONSTRAINT
     #[serde(default)]
     pub constraint_error: bool,
+    /// An error on an initial state after the first, where TLC's search and its `-continue`
+    /// stop computing Init, which leaves out prints, writes, checks or errors TLC's `-dfid`
+    /// and `-simulate` meet as they compute all of Init before checking a state
+    #[serde(default)]
+    pub whole_init: bool,
 }
 
 /// One thing evaluating the constants did outside the spec and cfg

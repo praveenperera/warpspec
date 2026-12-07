@@ -1550,6 +1550,14 @@ fn refuse_init_cut(
     opts: &CheckOptions,
     cut: warpspec_trace::gen_meta::InitCut,
 ) -> Result<(), Stop> {
+    // TLC's -dfid and -simulate compute all of Init before they check any of its states
+    let whole_init = if opts.dfid.is_some() {
+        Some("--dfid")
+    } else if opts.simulate.is_some() {
+        Some("--simulate")
+    } else {
+        None
+    };
     let refused = if opts.simulate.is_some() && cut.constraint_error {
         Some((
             "--simulate",
@@ -1558,17 +1566,20 @@ fn refuse_init_cut(
     } else if cut.later_init {
         let flag = if opts.continue_search {
             Some("--continue")
-        } else if opts.dfid.is_some() {
-            Some("--dfid")
-        } else if opts.simulate.is_some() {
-            Some("--simulate")
         } else {
-            None
+            whole_init
         };
         flag.map(|f| {
             (
                 f,
                 "the CONSTRAINT raises TLC's error on Init's first state, and TLC's -dfid and -simulate compute all of Init before they check it, as its -continue may go on past it, meeting prints, writes or checks in Init's later branches that the model leaves out",
+            )
+        })
+    } else if cut.whole_init {
+        whole_init.map(|f| {
+            (
+                f,
+                "TLC stops computing Init at an error on a later initial state, where TLC's -dfid and -simulate compute all of Init before they check any of its states, meeting prints, writes, checks or errors that the model leaves out or orders after the earlier states' checks",
             )
         })
     } else {

@@ -156,3 +156,98 @@ fn initial_states_report_first_violation_in_init_order_before_later_constraint_e
         }
     }
 }
+
+/// A CONSTRAINT error on a later initial state, where Init's branches after it raise an error
+/// or print. TLC's search and its `-continue` stop computing Init there (LateError: `Inv`
+/// violated by x = 0, exit 12; LateCut: the CONSTRAINT error, exit 75, after Init's and the
+/// CONSTRAINT's prints in Init's order), but its `-dfid` and `-simulate` compute all of Init
+/// first: TLC 2026.11 stops on LateError's Init Assert (exit 75 and 255) and prints LateCut's
+/// third Init line before the CONSTRAINT's, which the model leaves out, so those modes refuse
+#[test]
+fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
+    let late_error = "---- MODULE LateError ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == (x = 0) \\/ (x = 1) \\/ (x = 2 /\\ Assert(FALSE, \"late init\"))\nNext == UNCHANGED x\nKeep == x = 1 => Assert(FALSE, \"constraint\")\nInv == x # 0\n====\n";
+    let late_cut = "---- MODULE LateCut ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in 0..2 /\\ PrintT(<<\"init\", x>>)\nNext == UNCHANGED x\nKeep == PrintT(<<\"keep\", x>>) /\\ (x = 1 => Assert(FALSE, \"constraint\"))\n====\n";
+    let error_cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let cut_cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE\n";
+    let modes: [(&str, &[&str]); 6] = [
+        ("exact", &[]),
+        ("compact", &["--compact", "16"]),
+        (
+            "spill",
+            &[
+                "--compact",
+                "16",
+                "--slots",
+                "64",
+                "--spill",
+                "SPILL",
+                "--spill-ram",
+                "0",
+            ],
+        ),
+        ("continue", &["--continue"]),
+        ("dfid", &["--dfid", "5"]),
+        (
+            "simulate",
+            &["--simulate", "--num-traces", "1", "--depth", "5"],
+        ),
+    ];
+    let cut_prints = serde_json::json!([
+        "<<\"init\", 0>>",
+        "<<\"keep\", 0>>",
+        "<<\"init\", 1>>",
+        "<<\"keep\", 1>>"
+    ]);
+    for b in BACKENDS {
+        for (name, tla, cfg) in [
+            ("LateError", late_error, error_cfg),
+            ("LateCut", late_cut, cut_cfg),
+        ] {
+            for (label, mode) in modes {
+                let dir = tempdir().unwrap();
+                let (p, c) = write_spec(dir.path(), name, tla, cfg);
+                let spill = dir.path().join("spill");
+                let mut args = vec![
+                    "check",
+                    arg(&p),
+                    arg(&c),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                for a in mode {
+                    args.push(if *a == "SPILL" { arg(&spill) } else { a });
+                }
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{name} on {b} {label}");
+                match (name, label) {
+                    (_, "dfid" | "simulate") => {
+                        assert_eq!(out.status.code(), Some(1), "{at}: {v}");
+                        assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+                        let message = v["error"]["message"].as_str().expect("a message");
+                        assert!(
+                            message.starts_with("unsupported: ")
+                                && message.contains("compute all of Init"),
+                            "{at}: {message}"
+                        );
+                        assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
+                    }
+                    ("LateError", _) => {
+                        assert_eq!(out.status.code(), Some(12), "{at}: {v}");
+                        assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+                        let trace = v["trace"].as_array().expect("a trace");
+                        assert_eq!(trace.len(), 1, "{at}: {v}");
+                        assert_eq!(trace[0]["vars"]["x"], 0, "{at}: {v}");
+                    }
+                    _ => {
+                        assert_eq!(out.status.code(), Some(75), "{at}: {v}");
+                        assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+                        assert_eq!(v["prints"], cut_prints, "{at}: {v}");
+                    }
+                }
+            }
+        }
+    }
+}

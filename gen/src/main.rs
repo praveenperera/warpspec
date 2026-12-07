@@ -531,6 +531,17 @@ fn init_invariants_may_fail(
     })
 }
 
+/// Whether Init's branches `later`, which a stop on an initial state leaves out, print, write
+/// or check something the generator has not settled; TLC's `-dfid` and `-simulate` compute
+/// all of Init before they check a state, so they meet these first
+fn later_init_acts(later: &[Cx], started: &BTreeSet<u64>) -> bool {
+    later.iter().any(|b| {
+        b.effects.start().iter().any(|x| !started.contains(&x.id))
+            || !b.checks.is_empty()
+            || (!b.dead && !b.err_at.is_empty())
+    })
+}
+
 /// TLC's error evaluating Init, for `why`
 fn init_eval_error(why: &str) -> color_eyre::Report {
     Rejected::Init(format!("{INIT_FAILED}{why}")).into()
@@ -5596,23 +5607,14 @@ fn compile_staged(
                 // invariant could fail or run effects on this state, a CONSTRAINT error in the
                 // search's order would hide that violation there
                 let constraint_error = init_invariants_may_fail(&g, &assigns, &inv_list, lay);
+                // TLC's -dfid and -simulate compute all of Init before they check a state
+                let later_init = later_init_acts(&init_brs[i + 1..], &started);
                 if at == 0 {
-                    let mut cut = InitCut {
+                    let cut = InitCut {
                         constraint_error,
+                        later_init,
                         ..InitCut::default()
                     };
-                    // TLC's -dfid and -simulate compute all of Init before they check a state
-                    for later in &init_brs[i + 1..] {
-                        cut.later_init |= later
-                            .effects
-                            .start()
-                            .iter()
-                            .any(|x| !started.contains(&x.id));
-                        if !later.checks.is_empty() || (!later.dead && !later.err_at.is_empty()) {
-                            cut.later_init = true;
-                            break;
-                        }
-                    }
                     if cut != InitCut::default() {
                         meta::init_cut(cut);
                     }
@@ -5623,11 +5625,15 @@ fn compile_staged(
                 notes.push(
                     "a CONSTRAINT raises TLC's error on an initial state after the first, so the run checks those and then stops on it, as TLC does".to_string(),
                 );
-                if constraint_error {
-                    meta::init_cut(InitCut {
-                        constraint_error,
-                        ..InitCut::default()
-                    });
+                // TLC's -continue, like its search, stops Init here, so only the modes that
+                // compute all of Init first meet what its later branches do
+                let left_out = InitCut {
+                    constraint_error,
+                    whole_init: later_init,
+                    ..InitCut::default()
+                };
+                if left_out != InitCut::default() {
+                    meta::init_cut(left_out);
                 }
                 init_error = Some(InitStop::Constraint(format!("{INIT_FAILED}{why}")));
                 cut = Some(i + 1);
@@ -5661,6 +5667,12 @@ fn compile_staged(
                         notes.push(
                             "Init raises TLC's error after its first initial states, so the run checks those and then stops on it, as TLC does".to_string(),
                         );
+                        // TLC's -dfid fingerprints the state only once all of Init is computed
+                        // and the states before it checked, and its -simulate never does
+                        meta::init_cut(InitCut {
+                            whole_init: true,
+                            ..InitCut::default()
+                        });
                         init_error = Some(InitStop::Eval(format!("{INIT_FAILED}{why}")));
                         cut = Some(i + 1);
                         break 'brs;
@@ -5842,6 +5854,13 @@ fn compile_staged(
                             "VIEW {n}: evaluating it on an initial state fails ({}), so the run stops there, as TLC does",
                             cv::unmarked(&m)
                         ));
+                        // TLC's -dfid evaluates the VIEW only once all of Init is computed
+                        if later_init_acts(&init_brs[i + 1..], &started) {
+                            meta::init_cut(InitCut {
+                                whole_init: true,
+                                ..InitCut::default()
+                            });
+                        }
                         init_error = Some(InitStop::View);
                         cut = Some(i + 1);
                         break 'brs;
