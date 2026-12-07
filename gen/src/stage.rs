@@ -2455,6 +2455,9 @@ pub struct Gen<'a> {
     pub vars: Vec<String>,
     pub consts: HashMap<String, CV>,
     pub subst: HashMap<String, String>,
+    /// The operators the cfg names for TLC to evaluate (`cfg::Base::named`), which read the
+    /// definitions they name as the spec's own definitions do
+    pub cfg_named: HashSet<String>,
     /// Names that hold a standard Java method in TLC's top-level cfg `defns` table, mapped
     /// to that method's name (either directly, even with a cfg value override, or via `x <- Op`)
     pub java_methods: HashMap<String, String>,

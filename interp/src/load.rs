@@ -1227,12 +1227,18 @@ impl<'a> Loader<'a> {
     }
 
     /// TLC's startup over `ops` (see [`Startup`]), where `copies` are the cfg's substitutions
-    /// for declared constants. TLC computes a module's substitutions in the order of SANY's
+    /// for declared constants and `overrides` the replacement of each definition the cfg
+    /// replaces, which TLC computes in that definition's place. TLC computes a module's substitutions in the order of SANY's
     /// table of names, which neither the spec nor the cfg sets, so two of a module's that
     /// print, set a register or make a string are refused, as their order shows. It computes
     /// one for a constant an extended module declares again for each module extending it, so
     /// one that prints or sets a register there is refused too
-    fn startup(&self, ops: &[OpDef], copies: &[Substitution]) -> L<Startup> {
+    fn startup(
+        &self,
+        ops: &[OpDef],
+        copies: &[Substitution],
+        overrides: &HashMap<String, OpId>,
+    ) -> L<Startup> {
         let effects = op_effects(ops);
         let makes_strings = op_makes_strings(ops);
         let shows = |id: OpId| effects[id as usize] || makes_strings[id as usize];
@@ -1290,6 +1296,7 @@ impl<'a> Loader<'a> {
                 // replacement is computed in its place
                 let effective = match self.replace.get(&d.name) {
                     _ if self.consts.contains_key(&d.name) => None,
+                    _ if overrides.contains_key(&d.name) => Some(overrides[&d.name]),
                     Some(by) => self
                         .index
                         .get(by)
@@ -1313,46 +1320,76 @@ impl<'a> Loader<'a> {
         Ok(startup)
     }
 
+    /// Pushes a copy of the definition `by` named `x`, which `x` names from now on in place
+    /// of any cfg replacement, and returns its id
+    fn push_copy(&mut self, x: &str, by: OpId) -> OpId {
+        let id = self.defs.len() as OpId;
+        let of = &self.defs[by as usize];
+        let d = Def {
+            name: x.to_string(),
+            params: of.params.clone(),
+            op_arity: of.op_arity.clone(),
+            body: of.body.clone(),
+        };
+        self.defs.push(Rc::new(d));
+        let origin = self.origins[by as usize].clone();
+        self.origins.push(origin);
+        self.copied.push(false);
+        self.homes.push(None);
+        self.index.insert(x.to_string(), id);
+        self.replace.remove(x);
+        id
+    }
+
     fn finish(mut self, cfg: &Config, opts: &Options, fresh: &HashSet<String>) -> L<Program> {
         // TLC computes a definition the cfg substitutes for a constant (`C <- D`) anew at each
         // use of the constant, keeping its value on `D` alone, so a use of `C` reads a value of
-        // its own: `C` becomes a copy of `D` the interpreter does not keep
+        // its own: `C` becomes a copy of `D` the interpreter does not keep. A definition the
+        // cfg replaces (`F <- D`) is the same: TLC points `F` at `D`'s definition and keeps
+        // the value on `D`, so each use of `F`, whatever `F`'s own level, computes `D`'s body
+        let constant = |x: &str| {
+            self.modules
+                .iter()
+                .any(|m| m.constants.iter().any(|c| c == x))
+        };
+        let bare = |n: &str| {
+            self.index
+                .get(n)
+                .is_some_and(|&id| self.defs[id as usize].params.is_empty())
+        };
         let mut substituted: Vec<(String, String)> = self
             .replace
             .iter()
-            .filter(|(x, _)| self.modules.iter().any(|m| m.constants.contains(*x)))
-            .filter(|(_, y)| {
-                self.index
-                    .get(y.as_str())
-                    .is_some_and(|&id| self.defs[id as usize].params.is_empty())
+            .filter(|(x, y)| {
+                bare(y)
+                    && (constant(x)
+                        || (bare(x)
+                            && !self.ambiguous.contains_key(x.as_str())
+                            && !self.replace.contains_key(y.as_str())))
             })
             .map(|(x, y)| (x.clone(), y.clone()))
             .collect();
         substituted.sort();
         let mut copies: Vec<Substitution> = Vec::new();
+        // each definition the cfg replaces by another, to the replacement startup computes in
+        // its place
+        let mut overrides: HashMap<String, OpId> = HashMap::new();
+        let mut copy_ids: HashSet<OpId> = HashSet::new();
         for (x, y) in substituted {
             let by = self.index[y.as_str()];
-            let id = self.defs.len() as OpId;
-            let of = &self.defs[by as usize];
-            let d = Def {
-                name: x.clone(),
-                params: of.params.clone(),
-                op_arity: of.op_arity.clone(),
-                body: of.body.clone(),
-            };
-            self.defs.push(Rc::new(d));
-            let origin = self.origins[by as usize].clone();
-            self.origins.push(origin);
-            self.copied.push(false);
-            self.homes.push(None);
-            self.index.insert(x.clone(), id);
-            self.replace.remove(&x);
-            copies.push(Substitution {
-                constant: x,
-                by: y,
-                copy: id,
-                of: by,
-            });
+            let declared = self.modules.iter().any(|m| m.constants.contains(&x));
+            let id = self.push_copy(&x, by);
+            copy_ids.insert(id);
+            if declared {
+                copies.push(Substitution {
+                    constant: x,
+                    by: y,
+                    copy: id,
+                    of: by,
+                });
+            } else {
+                overrides.insert(x, by);
+            }
         }
         let op_params: Vec<Vec<u32>> = self
             .defs
@@ -1403,7 +1440,6 @@ impl<'a> Loader<'a> {
             .collect();
         let levels = op_levels(&ops);
         let volatile = op_volatile(&ops);
-        let copy_ids: HashSet<OpId> = copies.iter().map(|c| c.copy).collect();
         for (i, ((op, &l), &v)) in ops.iter_mut().zip(&levels).zip(&volatile).enumerate() {
             op.constant = l == 0;
             op.kept = op.constant
@@ -1802,7 +1838,7 @@ impl<'a> Loader<'a> {
                 )));
             }
         }
-        let startup = self.startup(&ops, &copies)?;
+        let startup = self.startup(&ops, &copies, &overrides)?;
 
         let Loader {
             interner,

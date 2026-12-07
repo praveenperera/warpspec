@@ -921,3 +921,128 @@ Inv == x # AA
         assert!(why.contains("SANY's table of names"), "{at}: {v}");
     });
 }
+
+/// TLC computes a substitution for a constant at its startup step whatever its level, so
+/// `AA == IF TRUE THEN "a" \o "a" ELSE x`, whose untaken branch reads a variable, interns
+/// `"aa"` before ZZ's `"zz"`, and the CHOOSE takes `"aa"`. TLC 2026.11.28 finds
+/// `x = "aa"` violating Inv; skipping the substitution as above constant level interned
+/// `"zz"` first and passed
+#[test]
+fn a_guarded_substitution_takes_its_startup_place() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let tla = "---- MODULE GuardedRank ----
+EXTENDS Sequences, TLC
+CONSTANT C
+VARIABLE x
+ZZ == \"z\" \\o \"z\"
+AA == IF TRUE THEN \"a\" \\o \"a\" ELSE x
+BB == \"a\" \\o \"a\"
+Init == x = CHOOSE s \\in {C, ZZ} : TRUE
+Next == UNCHANGED x
+Inv == x # BB
+====
+";
+    let cfg = "CONSTANT C <- AA\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    check_all_modes(dir.path(), "GuardedRank", tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(12), "{at}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+        assert_eq!(trace_of(v, "x"), ["\"aa\""], "{at}: {v}");
+    });
+}
+
+/// TLC points a definition the cfg replaces (`F <- G`) at G's definition and keeps the value
+/// it computes at startup on G alone, so each use of F computes G's body again, whatever
+/// F's own level: TLC 2026.11.28 prints `G H G` for one use and `G H G G G` for three, and
+/// evaluates `INVARIANT F` on each of two states (`G H G G`). Tier 0 computes G at each use;
+/// the compiled pipeline, which keeps one value for both, refuses
+#[test]
+fn a_replaced_definition_computes_its_replacement_at_each_use() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let head = "EXTENDS TLC\nVARIABLE x\n";
+    let prints_of = "H == PrintT(\"H\")\nG == PrintT(\"G\")\n";
+    for (name, defs, cfg, printed, (distinct, generated)) in [
+        (
+            "StateUsePrint",
+            "F == x\nInit == x = 0 /\\ F\nNext == UNCHANGED x\n",
+            "",
+            &["G", "H", "G"][..],
+            (1, 2),
+        ),
+        (
+            "ConstUsePrint",
+            "F == 0\nInit == x = 0 /\\ F /\\ F\nNext == UNCHANGED x /\\ F\n",
+            "",
+            &["G", "H", "G", "G", "G"][..],
+            (1, 2),
+        ),
+        (
+            "InvUsePrint",
+            "F == TRUE\nInit == x \\in {0, 1}\nNext == UNCHANGED x\n",
+            "INVARIANT F\n",
+            &["G", "H", "G", "G"][..],
+            (2, 4),
+        ),
+    ] {
+        let (f, rest) = defs.split_once('\n').expect("F's line");
+        let tla = format!("---- MODULE {name} ----\n{head}{f}\n{prints_of}{rest}====\n");
+        let cfg = format!("CONSTANT F <- G\nINIT Init\nNEXT Next\n{cfg}CHECK_DEADLOCK FALSE\n");
+        check_all_modes(dir.path(), name, &tla, &cfg, |at, code, v| {
+            if at.contains(AUTO_COLD) {
+                assert_eq!(code, Some(0), "{at}: {v}");
+                let want: Vec<String> = printed.iter().map(|p| format!("\"{p}\"")).collect();
+                assert_eq!(prints(v), want, "{at}: {v}");
+                assert_eq!(counts(v), (distinct, generated, 1), "{at}: {v}");
+            } else {
+                assert_eq!(code, Some(1), "{at}: {v}");
+                let why = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    why.contains("TLC computes G anew at each use of F"),
+                    "{at}: {v}"
+                );
+            }
+        });
+    }
+}
+
+/// The file reads TLC makes anew at each use, as Json!JsonDeserialize is reached through the
+/// cfg: `StateUse` replaces F by a read (`F <- G`), and `OverrideRead` substitutes `C <- A`
+/// where `A == H(file)` and the cfg replaces `H <- Read`, a read. TLC 2026.11.28 reads the
+/// file again as Init uses F or C, after Write's `<<2>>`, and finds `x = 2` violating Inv;
+/// every backend, which keeps the first read's `<<1>>`, refuses before it writes anything
+#[test]
+fn cfg_replacements_that_read_files_are_refused_where_used() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let data = dir.path().join("data.json");
+    let file = arg(&data).to_string();
+    let reset = || std::fs::write(&data, "[1]").expect("write data.json");
+    for (name, defs, over) in [
+        (
+            "StateUse",
+            format!(
+                "F == x\nWrite == JsonSerialize(\"{file}\", <<2>>)\nG == JsonDeserialize(\"{file}\")\nInit == x = F[1]\n"
+            ),
+            "CONSTANT F <- G\n",
+        ),
+        (
+            "OverrideRead",
+            format!(
+                "CONSTANT C\nH(p) == <<0>>\nRead(p) == JsonDeserialize(p)\nA == H(\"{file}\")\nWrite == JsonSerialize(\"{file}\", <<2>>)\nInit == x = C[1]\n"
+            ),
+            "CONSTANTS C <- A\nH <- Read\n",
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, Json\nVARIABLE x\n{defs}Next == UNCHANGED x\nInv == x # 2\n====\n"
+        );
+        let cfg = format!("{over}INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n");
+        reset();
+        check_all_modes(dir.path(), name, &tla, &cfg, |at, code, v| {
+            assert_eq!(code, Some(1), "{at}: {v}");
+            let why = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(why.contains("anew at each use"), "{at}: {v}");
+            let left = std::fs::read_to_string(&data).expect("read data.json");
+            assert_eq!(left, "[1]", "{at}: the refusal wrote the file");
+            reset();
+        });
+    }
+}

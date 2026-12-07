@@ -2664,11 +2664,12 @@ fn run_startup<'a>(
     modules: &'a [Module],
     option_scopes: &'a [OptionScope],
     opt_gens: &mut [Gen<'a>],
-) -> Result<()> {
+) -> Result<PerUseRefusals> {
     let split = modules.len().saturating_sub(1);
     let (ext_modules, root_modules) = modules.split_at(split);
-    let ext = startup_plan(g, modules, ext_modules).map_err(|m| eyre!(m))?;
-    let root = startup_plan(g, modules, root_modules).map_err(|m| eyre!(m))?;
+    let mut per_use = PerUseRefusals(Vec::new());
+    let ext = startup_plan(g, modules, ext_modules, &mut per_use).map_err(|m| eyre!(m))?;
+    let root = startup_plan(g, modules, root_modules, &mut per_use).map_err(|m| eyre!(m))?;
     *g.startup_pending.borrow_mut() = g
         .defs
         .iter()
@@ -2704,7 +2705,24 @@ fn run_startup<'a>(
     }
     run(&root);
     g.startup_pending.borrow_mut().clear();
-    Ok(())
+    Ok(per_use)
+}
+
+/// The refusals of substitutions above constant level that print or touch a file for a
+/// constant the spec reads, which TLC computes anew at each use. They stand only once
+/// `check_substitutes` finds TLC accepts the substitution, since one TLC cannot compute at
+/// startup, such as `PrintT(x)`, is TLC's own error first
+#[must_use]
+struct PerUseRefusals(Vec<String>);
+
+impl PerUseRefusals {
+    /// Refuses the model by the first of them, if any
+    fn check(self) -> Result<()> {
+        match self.0.into_iter().next() {
+            Some(m) => Err(eyre!(m)),
+            None => Ok(()),
+        }
+    }
 }
 
 /// One step of TLC's startup (`SpecProcessor.processConstantDefns`)
@@ -2727,13 +2745,17 @@ enum StartupStep<'a> {
 /// which neither the spec nor the cfg sets, so two of a module's whose effects or strings
 /// show their order are refused; it computes one for a constant an extended module declares
 /// again for each module extending it, so one with effects there is refused too. A
-/// substitution that reads, writes or prints is refused where the spec reads its constant:
-/// TLC computes the constant anew at each use while keeping the definition's first value,
-/// which the generator, keeping one value for both, does not follow
+/// substitution that reads, writes or prints is refused where the spec reads its constant,
+/// and so is a constant replacement of a definition (`F <- G`) where the spec reads `F`:
+/// TLC computes the constant or `F` anew at each use while keeping the replacement's first
+/// value, which the generator, keeping one value for both, does not follow. A substitution
+/// is computed in its place whatever its level, as TLC tries each; the per-use refusal of
+/// one above constant level goes to `per_use`, which stands after `check_substitutes`
 fn startup_plan<'g>(
     g: &'g Gen<'_>,
     modules: &'g [Module],
     of: &'g [Module],
+    per_use: &mut PerUseRefusals,
 ) -> Result<Vec<StartupStep<'g>>, String> {
     let (mut seen, mut strings) = (HashMap::new(), HashMap::new());
     let mut io = HashMap::new();
@@ -2754,14 +2776,9 @@ fn startup_plan<'g>(
             {
                 continue;
             }
-            // TLC refuses a substitution above constant level as it computes it, which
-            // `check_substitutes` reports, before anything else of it could show
-            if g.defs
-                .get(by.as_str())
-                .is_some_and(|d| above_constant(g, &d.body, &mut HashSet::new()))
-            {
-                continue;
-            }
+            // TLC computes a substitution here whatever its level, so one above constant
+            // level that still evaluates, as `IF TRUE THEN "a" \o "a" ELSE x` does, prints
+            // and interns in this place; one that fails is refused by `check_substitutes`
             let effects = reach(by, g, &mut seen).0;
             let shows = effects || makes_strings(by, g, &mut strings);
             if effects && Some(m.name.as_str()) != root {
@@ -2771,11 +2788,19 @@ fn startup_plan<'g>(
                 ));
             }
             if touches_io(by, g, &mut io) {
-                let used = used.get_or_insert_with(|| names_read(modules));
+                let used = used.get_or_insert_with(|| names_read(g, modules));
                 if used.contains(c.as_str()) {
-                    return Err(format!(
+                    let m = format!(
                         "the cfg substitutes {by}, which prints or touches a file, for the constant {c}, which TLC computes anew at each use while it keeps {by}'s first value"
-                    ));
+                    );
+                    if g.defs
+                        .get(by.as_str())
+                        .is_some_and(|d| above_constant(g, &d.body, &mut HashSet::new()))
+                    {
+                        per_use.0.push(m);
+                    } else {
+                        return Err(m);
+                    }
                 }
             }
             subs.push((c.as_str(), by.as_str(), shows));
@@ -2810,6 +2835,18 @@ fn startup_plan<'g>(
                 None => d.name.as_str(),
             };
             let (effects, state) = reach(name, g, &mut seen);
+            // TLC keeps the replacement's value on the replacement alone, so each use of
+            // the replaced name computes its body anew, printing or reading the file again,
+            // while the generator reads the value it kept
+            if name != d.name && !state && touches_io(name, g, &mut io) {
+                let used = used.get_or_insert_with(|| names_read(g, modules));
+                if used.contains(d.name.as_str()) {
+                    return Err(format!(
+                        "the cfg replaces {} by {name}, which prints or touches a file, and TLC computes {name} anew at each use of {} while it keeps {name}'s first value",
+                        d.name, d.name
+                    ));
+                }
+            }
             let compute = !state && (effects || makes_strings(name, g, &mut strings));
             steps.push(StartupStep::Define { name, compute });
         }
@@ -2817,9 +2854,10 @@ fn startup_plan<'g>(
     Ok(steps)
 }
 
-/// The names the definitions and ASSUMEs of `modules` read
-fn names_read(modules: &[Module]) -> BTreeSet<&str> {
-    let mut names = BTreeSet::new();
+/// The names the definitions and ASSUMEs of `modules` read, and those the cfg names for TLC
+/// to evaluate
+fn names_read<'m>(g: &'m Gen<'_>, modules: &'m [Module]) -> BTreeSet<&'m str> {
+    let mut names: BTreeSet<&str> = g.cfg_named.iter().map(String::as_str).collect();
     for m in modules {
         for d in &m.defs {
             idents(&d.body, &mut names);
@@ -2836,6 +2874,16 @@ fn names_read(modules: &[Module]) -> BTreeSet<&str> {
 fn touches_io(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
     if let Some(&r) = seen.get(n) {
         return r;
+    }
+    // TLC holds the value the cfg gives a name, and computes the replacement it names
+    if g.consts.contains_key(n) && !g.vars.iter().any(|v| v == n) {
+        return false;
+    }
+    if let Some(r) = g.subst.get(n).filter(|r| *r != n) {
+        seen.insert(n.to_string(), false);
+        let to = touches_io(r, g, seen);
+        seen.insert(n.to_string(), to);
+        return to;
     }
     // TLC's own operator, as `reach` reads it
     let tlcs = !(STANDARD_OPS.contains(&n) && g.defs.contains_key(n));
@@ -2912,7 +2960,7 @@ fn check_assumes<'a>(
     option_scopes: &'a [OptionScope],
     opt_gens: &mut [Gen<'a>],
 ) -> Result<()> {
-    run_startup(g, modules, option_scopes, opt_gens)?;
+    run_startup(g, modules, option_scopes, opt_gens)?.check()?;
     check_assumes_only(g, modules)
 }
 
@@ -4612,6 +4660,7 @@ fn new_gen<'a>(
             .chain(tables.iter().cloned())
             .collect(),
         subst: cfg.substitutions.iter().cloned().collect(),
+        cfg_named: cfg.named().map(String::from).collect(),
         java_methods,
         skipped_defs,
         cfg_hidden: HashSet::new(),
@@ -4813,6 +4862,7 @@ pub(crate) fn new_option_gen<'a>(
         vars,
         consts,
         subst,
+        cfg_named: cfg.named().map(String::from).collect(),
         abstract_vars: opt.uses.abstract_vars.clone(),
         inst_scope,
         memo: Default::default(),
@@ -5144,8 +5194,9 @@ fn compile_staged(
     // constants as it computes them, the cfg's INVARIANTs, its other names, its PROPERTYs,
     // its `_POSSIBLE` names, the liveness tableau, and last the ASSUMEs. The substitutions
     // are computed in their place in startup; whether TLC refuses one is checked after it
-    run_startup(&g, &modules, &option_scopes, &mut opt_gens)?;
+    let per_use = run_startup(&g, &modules, &option_scopes, &mut opt_gens)?;
     check_substitutes(&g, &cfg.substitutions, &root_constants)?;
+    per_use.check()?;
     let startup = StartupScope {
         held: root_constants
             .iter()
@@ -10805,7 +10856,7 @@ mod tests {
     /// replacement, and a replacement above constant level for a declared CONSTANT
     #[test]
     fn substitutions_follow_tlcs_cfg_rules() {
-        let main = "EXTENDS Naturals, TLC\nCONSTANT C\nVARIABLE x\nInit == x \\in 0..2\nNext == x < 3 /\\ x' = x + 1\nPass == x\nTwo == 1 + 1\nUses == C >= 0\nA == x\nB == x\nIfTrue == IF TRUE THEN 2 ELSE x\nIfX == IF x = 0 THEN 2 ELSE 3\nEnTrue == ENABLED TRUE\nI == INSTANCE Param WITH D <- 0, Missing <- 0\nD == x + 1\nShown == PrintT(x)\nPrinted == Print(x, 2)\nBack == C\nArg(p) == p";
+        let main = "EXTENDS Naturals, TLC\nCONSTANT C\nVARIABLE x\nInit == x \\in 0..2\nNext == x < 3 /\\ x' = x + 1\nPass == x\nTwo == 1 + 1\nUses == C >= 0\nA == x\nB == x\nIfTrue == IF TRUE THEN 2 ELSE x\nIfX == IF x = 0 THEN 2 ELSE 3\nEnTrue == ENABLED TRUE\nI == INSTANCE Param WITH D <- 0, Missing <- 0\nD == x + 1\nShown == PrintT(x)\nGuardShown == IF TRUE THEN PrintT(1) ELSE x\nPrinted == Print(x, 2)\nBack == C\nArg(p) == p";
         // constants only the named instance declares, one of them a root definition too
         let param = "CONSTANT D, Missing\nPD == <<D, Missing>>";
         let run = |rest: &str| {
@@ -10851,6 +10902,11 @@ mod tests {
             (
                 "CONSTANT C <- Printed\nINVARIANT Uses\n",
                 "non-constant Printed",
+            ),
+            // TLC computes it, printing, and computes it again at each use of C
+            (
+                "CONSTANT C <- GuardShown\nINVARIANT Uses\n",
+                "TLC computes anew at each use",
             ),
             ("CONSTANT C <- Back\n", "Back refers back to C"),
             (
