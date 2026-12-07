@@ -165,7 +165,7 @@ impl<P: Spec> Engine for Cpu<P> {
 
         eprintln!("one state's successors overflow the level table; growing it to {slots} slots");
         // the overflow left the table empty
-        self.level = FpTable::new(slots);
+        self.level = FpTable::new(slots)?;
         Ok(true)
     }
 
@@ -223,7 +223,7 @@ pub(crate) fn auto_engine<P: Spec>(inline: bool, threads: usize, a: &Auto) -> Re
     // 8 bytes a slot
     let slots = floor_pow2(a.ram / 16 / 8, 1 << 20).min(1 << 26);
     let nb = floor_pow2(a.ram / 4 / cset::WORDS as u64 / 8, cset::MIN_NB).min(1 << 32);
-    let eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: chunk_len::<P>(slots), grow: true, _p: PhantomData };
+    let eng = Cpu::<P> { level: FpTable::new(slots)?, hot: CSet::new(nb)?, threads, inline, chunk: chunk_len::<P>(slots), grow: true, _p: PhantomData };
     Ok((cfg, eng))
 }
 
@@ -314,7 +314,7 @@ pub(crate) fn run<P: Spec>(inline: bool, threads: usize, tables: Tables, cfg: &C
     let Tables { slots, buckets: nb } = tables;
     let mut ck = Session::open::<P>(ck, Mode::Spill, deadlock)?;
     let t_alloc = Instant::now();
-    let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: chunk_len::<P>(slots), grow: false, _p: PhantomData };
+    let mut eng = Cpu::<P> { level: FpTable::new(slots)?, hot: CSet::new(nb)?, threads, inline, chunk: chunk_len::<P>(slots), grow: false, _p: PhantomData };
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
     let (tot, spill, paused) = search::<P, _>(&mut eng, cfg, threads, false, ck.as_mut(), deadlock, gate)?;
@@ -337,7 +337,7 @@ mod tests {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/spill-tests").join(dir);
         std::fs::create_dir_all(&dir)?;
         let cfg = Config { dir, ram: 1 << 30 };
-        let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(1 << 16)?, threads: 4, inline: false, chunk: 1024, grow, _p: PhantomData };
+        let mut eng = Cpu::<P> { level: FpTable::new(slots)?, hot: CSet::new(1 << 16)?, threads: 4, inline: false, chunk: 1024, grow, _p: PhantomData };
         let (t, _, _) = search::<P, _>(&mut eng, &cfg, 4, false, None, P::meta().check_deadlock, crate::init_order::Gate::Muted(crate::trace::PrunedChecks::Checked))?;
         Ok((t.distinct, t.gen_all, t.depth))
     }

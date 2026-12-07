@@ -9,6 +9,7 @@
 //! enabled mask), guards that read primed variables, and the primed assignments
 
 use crate::cv::{CV, EVAL_ERROR, R};
+use crate::stage::Raise;
 use crate::stage::{
     AssignedSet, Bind, CacheId, Cx, Env, FAMILY_COPY_BYTES, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN,
     Fresh, Gen, Kind, MAX_CALL_DEPTH, OriginTree, SetX, V, ViewNorm, WITNESS_ELEMS, bind,
@@ -315,8 +316,7 @@ impl<'a> Gen<'a> {
         // 0^0, a negative exponent) is TLC's error, never a gap in the staging
         let overflow = self.tlc_ints
             && !br.init
-            && m.strip_prefix(EVAL_ERROR)
-                .is_some_and(crate::stage::is_int_error);
+            && crate::cv::eval_message(&m).is_some_and(crate::stage::is_int_error);
         // an Init branch that raises ends there, as TLC finds the states before it first
         let in_init = br.when == crate::rt::When::Init;
         // a primed variable read before Next assigns it is the spec's error wherever the read
@@ -331,8 +331,9 @@ impl<'a> Gen<'a> {
         }
         br.checks.truncate(mark.0);
         br.err_at.truncate(mark.1);
-        br.checks.push(("false".into(), Kind::Error));
-        br.failed = Some(m[EVAL_ERROR.len()..].to_string());
+        br.checks
+            .push(("false".into(), Kind::Error(crate::cv::raise_of(&m))));
+        br.failed = crate::cv::eval_message(&m).map(str::to_string);
         Ok(())
     }
 
@@ -1096,7 +1097,7 @@ impl<'a> Gen<'a> {
                 || br.when == crate::rt::When::Init
                 || !(br.pre.is_empty() && br.post.is_empty() && br.family.is_empty());
             if guarded {
-                br.checks.push(("false".into(), Kind::Error));
+                br.checks.push(("false".into(), Kind::Error(Raise::Core)));
                 br.failed = Some(msg);
                 return Ok(vec![br].into());
             }
@@ -1584,7 +1585,7 @@ impl<'a> Gen<'a> {
                 b.err_at.truncate(ne);
                 if !raised {
                     // an error that is no TLA+ one is a gap in the staging
-                    let Some(e) = m.strip_prefix(EVAL_ERROR) else {
+                    let Some(e) = crate::cv::eval_message(&m) else {
                         return Err(m);
                     };
                     b.failed = Some(e.to_string());
@@ -1755,7 +1756,7 @@ impl<'a> Gen<'a> {
             // no arm holds and there is no OTHER: TLC's error, a slot that stops the
             // run once the conditions' negations hold
             (Some(mut b), None) => {
-                self.check(&mut b, "false".into(), Kind::Error);
+                self.check(&mut b, "false".into(), Kind::Error(Raise::Core));
                 Ok(Walk::after(out, self.run_cont(b, cont)?))
             }
             (None, _) => Ok(out.into()),
@@ -2079,7 +2080,7 @@ impl<'a> Gen<'a> {
         let mut b = br;
         // TLC's Init has no next state, so it stops where it reaches the `UNCHANGED`
         if b.init {
-            self.check(&mut b, "false".into(), Kind::Error);
+            self.check(&mut b, "false".into(), Kind::Error(Raise::Core));
         }
         let mut guards = Vec::new();
         let (mut vars, mut exprs) = (Vec::new(), Vec::new());

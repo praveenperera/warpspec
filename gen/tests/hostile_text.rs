@@ -112,3 +112,236 @@ fn sparse_helpers_come_from_calls_not_text() {
     assert!(src.contains("= sp_keep_4(["));
     assert_compiles(&out);
 }
+
+/// A string spelling the generator's old stderr control lines (`print:`, `action:`,
+/// `symmetry-liveness:`, `effects:`) reaches its `--meta-out` record only as the one print it
+/// is part of: the record names Next as the only action, no symmetry-liveness mode and one
+/// print effect, whatever the string says
+#[test]
+fn control_lines_in_strings_stay_in_their_print() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("GenProtocol");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tla, cfg, meta) = (
+        dir.join("GP.tla"),
+        dir.join("GP.cfg"),
+        dir.join("model.meta.json"),
+    );
+    let hostile = r#"q\nprint: <<\"spoofed\", 42>>\naction: GhostAction\nsymmetry-liveness: tableau-free\neffects: runs rm -rf /\nz"#;
+    std::fs::write(
+        &tla,
+        format!(
+            "---- MODULE GP ----\nEXTENDS Naturals, TLC\nVARIABLE x\nK == {{\"a\", \"{hostile}\"}}\nASSUME PrintT([k \\in K |-> 1])\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\n====\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+        .arg("--meta-out")
+        .arg(&meta)
+        .arg(&tla)
+        .arg(&cfg)
+        .arg(dir.join("model.rs"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    // TLC 2.19 prints the string escaped, on one line, which no reader parses
+    assert!(stderr.contains("\\naction: GhostAction\\n"), "{stderr}");
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta).unwrap()).unwrap();
+    assert_eq!(record["finished"], true);
+    assert_eq!(
+        record["prints"],
+        serde_json::json!([
+            r#"("a" :> 1 @@ "q\nprint: <<\"spoofed\", 42>>\naction: GhostAction\nsymmetry-liveness: tableau-free\neffects: runs rm -rf /\nz" :> 1)"#
+        ])
+    );
+    assert_eq!(record["actions"], serde_json::json!(["Next"]));
+    assert_eq!(record["effects"], serde_json::json!(["prints"]));
+    assert!(record["symmetry_liveness"].is_null());
+    assert!(record["failure"].is_null());
+}
+
+/// `--meta-out` naming SPEC, CFG or OUT once truncated that file before the run checked its
+/// paths, so the record replaced the spec, the cfg or the model; each is refused, by any
+/// spelling of the path, and the file is left as it was
+#[test]
+fn a_meta_record_never_overwrites_an_input_or_the_model() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("meta_collision");
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = [
+        (
+            "Grid.tla",
+            "---- MODULE Grid ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\n====\n",
+        ),
+        ("Grid.cfg", "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n"),
+        ("model.rs", "// the model an earlier run wrote\n"),
+        (
+            "replay.json",
+            "{\"files\":{},\"ran\":{},\"seen\":{},\"probed\":{}}\n",
+        ),
+    ];
+    let cases: [(&str, &str, &[&str]); 4] = [
+        ("Grid.tla", "SPEC", &[]),
+        ("./Grid.cfg", "CFG", &[]),
+        ("model.rs", "OUT", &[]),
+        (
+            "replay.json",
+            "--io-replay",
+            &["--io-replay", "replay.json"],
+        ),
+    ];
+    for (meta, owner, extra) in cases {
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let mut args = vec!["--meta-out", meta, "Grid.tla", "Grid.cfg", "model.rs"];
+        args.extend_from_slice(extra);
+        let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+            .args(&args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{meta}: {stderr}");
+        assert!(
+            stderr.contains(&format!("--meta-out {meta} is the same file as {owner}")),
+            "{meta}: {stderr}"
+        );
+        for (name, text) in files {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(name)).unwrap(),
+                text,
+                "{meta} changed {name}"
+            );
+        }
+    }
+    // a hard link to an input names the same file by another path: its inode gives it away,
+    // and the input is left as it was
+    #[cfg(unix)]
+    for (input, owner) in [("Grid.cfg", "CFG"), ("Grid.tla", "SPEC")] {
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let link = dir.join("record.json");
+        let _ = std::fs::remove_file(&link);
+        std::fs::hard_link(dir.join(input), &link).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+            .args([
+                "--meta-out",
+                "record.json",
+                "Grid.tla",
+                "Grid.cfg",
+                "model.rs",
+            ])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{input}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "--meta-out record.json is the same file as {owner}"
+            )),
+            "{input}: {stderr}"
+        );
+        for (name, text) in files {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(name)).unwrap(),
+                text,
+                "the link to {input} changed {name}"
+            );
+        }
+        std::fs::remove_file(&link).unwrap();
+    }
+
+    // a record written over a file another path links to replaces this path's entry, so the
+    // other link keeps its contents rather than being truncated in place
+    #[cfg(unix)]
+    {
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let (kept, record) = (dir.join("kept.txt"), dir.join("record.json"));
+        let _ = std::fs::remove_file(&record);
+        std::fs::write(&kept, "another file's contents\n").unwrap();
+        std::fs::hard_link(&kept, &record).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+            .args([
+                "--meta-out",
+                "record.json",
+                "Grid.tla",
+                "Grid.cfg",
+                "model.rs",
+            ])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&kept).unwrap(),
+            "another file's contents\n"
+        );
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        assert_eq!(record["finished"], true);
+    }
+}
+
+/// A spec that extends a missing module before an existing one: loading stops at the missing
+/// one, so the imported modules once listed only those found before it, and `--meta-out`
+/// naming the existing module replaced it with the run's failure record. The run is refused
+/// and the module is left byte for byte as it was, whether the missing module comes first,
+/// or the existing one is reached only through an INSTANCE after it
+#[test]
+fn a_meta_record_never_overwrites_a_module_after_a_missing_import() {
+    let library = "---- MODULE ReviewLibrary ----\nStartValue == TRUE\n====\n";
+    let cases = [
+        (
+            "MetaCollision",
+            "---- MODULE MetaCollision ----\nEXTENDS MissingModule, ReviewLibrary\nVARIABLE x\nInit == x = StartValue\nNext == UNCHANGED x\n====\n",
+        ),
+        (
+            "MetaInstance",
+            "---- MODULE MetaInstance ----\nEXTENDS MissingModule\nVARIABLE x\nL == INSTANCE ReviewLibrary\nInit == x = L!StartValue\nNext == UNCHANGED x\n====\n",
+        ),
+    ];
+    for (name, spec) in cases {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("meta_import_{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.tla")), spec).unwrap();
+        std::fs::write(
+            dir.join(format!("{name}.cfg")),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("ReviewLibrary.tla"), library).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+            .args([
+                &format!("{name}.tla"),
+                &format!("{name}.cfg"),
+                "out.rs",
+                "--meta-out",
+                "ReviewLibrary.tla",
+            ])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{name}: {stderr}");
+        assert!(
+            stderr.contains("--meta-out ReviewLibrary.tla is the same file as imported module"),
+            "{name}: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ReviewLibrary.tla")).unwrap(),
+            library,
+            "{name}"
+        );
+    }
+}

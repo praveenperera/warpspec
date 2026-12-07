@@ -717,7 +717,8 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(verdict) => {
                     eprintln!("warpspec: {}", report::describe(&verdict));
-                    ExitCode::from(verdict.exit_code())
+                    // a generator's error, before any check could run
+                    ExitCode::from(verdict.exit_code(report::Mode::Exhaustive))
                 }
             }
         }
@@ -1315,6 +1316,7 @@ mod tests {
             replay: Some(0),
             view: false,
             level_overflow: false,
+            settles: crate::cuda::Settles::Gpu,
         };
         let refused = Stop::new(
             StopKind::Usage,

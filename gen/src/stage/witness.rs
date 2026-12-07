@@ -130,7 +130,10 @@ impl<'a> Gen<'a> {
             }
             let all = format!("{} && {open_code} && {gd}", at(b.family.len()));
             if b.failed.is_some() {
-                mine.push((all.clone(), codes.of(Kind::Error)));
+                mine.push((
+                    all.clone(),
+                    codes.of(Kind::Error(crate::stage::Raise::Core)),
+                ));
             }
             for (ok, k) in &b.checks {
                 if k.overflows() && ok != "true" {

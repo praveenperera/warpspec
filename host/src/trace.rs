@@ -1645,7 +1645,7 @@ fn overflow_and_successor<P: Spec>(last: &P::St, n: usize, checks: PrunedChecks,
     crate::rt::set_level(n as u64);
     crate::rt::expand_begin();
     let action = P::overflow_action(last, checks);
-    let raised_in_pruning = matches!(action, Some(OverflowAction::Slot { fault: Fault::Assert | Fault::Eval, stage, .. }) if stage.is_pruning());
+    let raised_in_pruning = matches!(action, Some(OverflowAction::Slot { fault: Fault::Assert | Fault::Eval | Fault::Module, stage, .. }) if stage.is_pruning());
     let vals = (successor && raised_in_pruning).then(|| {
         (0..P::meta().var_names.len())
             .map(|i| {
@@ -1718,6 +1718,8 @@ fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Pru
     // an overflow's site and check stage, when the model names them
     let mut site = None;
     let mut stage = None;
+    // a standard module's error, which TLC gives its own exit code
+    let mut module = false;
     // the successor TLC's trace ends at when a CONSTRAINT or ACTION_CONSTRAINT check on it
     // raised the error, with the slot that built it
     let mut raised: Option<(Vec<Val>, u32)> = None;
@@ -1730,6 +1732,7 @@ fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Pru
             match action.ok_or_else(|| eyre!("no action overflows from the trace's last state"))? {
                 OverflowAction::Slot { slot, fault, site: s, stage: st } => {
                     site = s;
+                    module = fault == Fault::Module;
                     let a = op_name(slot_name::<P>(slot));
                     if let Some(vals) = vals {
                         raised = Some((vals?, slot));
@@ -1741,11 +1744,11 @@ fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Pru
                         (Fault::Overflow, _) => format!("Error: Encoding overflow computing a successor of state {n} with action {a}"),
                         // TLC's words, without the message, which the model does not keep
                         (Fault::Assert, Stage::Next) => format!("Error: The first argument of Assert evaluated to FALSE computing a successor of state {n} with action {a}"),
-                        (Fault::Eval, Stage::Next) => format!("Error: Evaluating action {a} failed computing a successor of state {n}"),
+                        (Fault::Eval | Fault::Module, Stage::Next) => format!("Error: Evaluating action {a} failed computing a successor of state {n}"),
                         (Fault::Assert, Stage::Constraint) => format!("Error: The first argument of Assert evaluated to FALSE evaluating the CONSTRAINT on the successor of state {n} that action {a} built"),
-                        (Fault::Eval, Stage::Constraint) => format!("Error: Evaluating the CONSTRAINT failed on the successor of state {n} that action {a} built"),
+                        (Fault::Eval | Fault::Module, Stage::Constraint) => format!("Error: Evaluating the CONSTRAINT failed on the successor of state {n} that action {a} built"),
                         (Fault::Assert, Stage::ActionConstraint) => format!("Error: The first argument of Assert evaluated to FALSE evaluating the ACTION_CONSTRAINT on the successor of state {n} that action {a} built"),
-                        (Fault::Eval, Stage::ActionConstraint) => format!("Error: Evaluating the ACTION_CONSTRAINT failed on the successor of state {n} that action {a} built"),
+                        (Fault::Eval | Fault::Module, Stage::ActionConstraint) => format!("Error: Evaluating the ACTION_CONSTRAINT failed on the successor of state {n} that action {a} built"),
                     };
                     (fault.kind(), Some(a), head)
                 }
@@ -1791,6 +1794,9 @@ fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Pru
     }
 
     let mut violation = json!({"kind": kind, "name": name});
+    if module {
+        violation["raised"] = json!("module");
+    }
     if let Some(s) = site {
         violation["site"] = json!(s);
     }
@@ -2675,7 +2681,7 @@ pub(crate) mod tests {
         let r = render::<P>(&p, None, PrunedChecks::Checked).unwrap();
         assert!(r.text.starts_with("Error: Evaluating action Div failed computing a successor of state 3.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n"), "{}", r.text);
         assert!(r.text.ends_with("State 3: <Inc>\nx = 2\n\n"), "{}", r.text);
-        assert_eq!(r.json["violation"], json!({"kind": "evaluation error", "name": "Div", "site": 0}));
+        assert_eq!(r.json["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0}));
         assert_eq!(r.json["trace"][2]["vars"], json!({"x": 2}));
     }
 

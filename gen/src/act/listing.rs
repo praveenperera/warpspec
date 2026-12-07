@@ -15,6 +15,7 @@ use super::{Cont, Cx, Env, Gen, V, Walk, has_conj};
 use crate::cv::{
     CV, CapSide, EVAL_ERROR, R, Sym, TlcEnumerableClass, UNDECIDED_ORDER, cap_enumerated_side,
 };
+use crate::stage::Raise;
 use crate::stage::{
     AssignedHeld, AssignedSet, Bind, BuiltOrder, Kind, OriginTree, SetX, SharedBuilt, SharedSet,
     ViewNorm, bind, is_const, lookup, norm, op_scope_id, sort_stops,
@@ -1142,7 +1143,7 @@ impl<'a> Gen<'a> {
             V::B(c) => {
                 let ok = self.not(cx, V::B(c.clone()))?;
                 let V::B(ok_c) = ok else { unreachable!() };
-                self.check(cx, ok_c, Kind::Error);
+                self.check(cx, ok_c, Kind::Error(Raise::Core));
                 Ok(V::C(CV::Bool(false)))
             }
             _ => Err(err),

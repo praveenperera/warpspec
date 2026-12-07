@@ -29,7 +29,9 @@
  * (checkAction, checkState, and ordered tableau node predicates). Version 14 lets
  * overflow_fault flag WS_FAULT_CONSTRAINT or WS_FAULT_ACTION_CONSTRAINT, a failed check of the
  * CONSTRAINT or ACTION_CONSTRAINT on the successor Next built, and appends
- * decode_overflow_var and overflow_next. A runner reads all fourteen
+ * decode_overflow_var and overflow_next. Version 15 appends init_constraint_error and lets
+ * overflow_fault and action_fault flag WS_FAULT_MODULE beside an evaluation error a standard
+ * module's operator raised. A runner reads all fifteen
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -38,7 +40,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 14u
+#define WS_ABI_VERSION 15u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -47,6 +49,12 @@
                                   names no slot: its trace names overflow_slot's action, if any */
 #define WS_SUCC_PRUNED 3u      /* version 5: a pruned successor failed a check TLC still makes; `state`
                                   points at one word holding the code, and it is no successor */
+
+/* version 15: beside an evaluation error (2) in an overflow_fault or action_fault code: a standard module's
+   operator raised it, such as \div by zero or Tail(<<>>), as TLC's EvalException with the
+   module's code (TLC's exit 255 computing a successor) rather than its evaluator's runtime
+   error (exit 75); a library that leaves it out reports every such error as the latter */
+#define WS_FAULT_MODULE 16u
 
 /* flags in a pruned state's code, beside an invariants_hold code or 1 + a property's index */
 #define WS_PRUNED_PROPERTY (1u << 28)
@@ -264,7 +272,8 @@ typedef struct {
     /* version 8, optional: what stopped the slot overflow_slot names from state, 1 an encoding
        overflow, 2 an evaluation error, 3 a false Assert, or 0 when the model cannot tell; from
        version 14 with WS_FAULT_CONSTRAINT or WS_FAULT_ACTION_CONSTRAINT set when the check was
-       the CONSTRAINT's or ACTION_CONSTRAINT's */
+       the CONSTRAINT's or ACTION_CONSTRAINT's, and from version 15 with WS_FAULT_MODULE beside
+       a standard module's evaluation error */
     uint32_t (*overflow_fault)(void *ctx, const uint64_t *state);
     /* version 8, optional: the code, as overflow_fault's, of the first check that fails among
        the PROPERTY's [][A]_v conjuncts on s -> t, or 0 when none does or the model cannot tell */
@@ -311,6 +320,10 @@ typedef struct {
        was a pruning check. When omitted and overflow_fault reports a pruning fault after a
        stop, whether Next itself fails during trace rebuild is unknown */
     uint32_t (*overflow_next)(void *ctx, const uint64_t *state, uint32_t *slot_out);
+    /* version 15: TLC's error evaluating a CONSTRAINT on the initial state after the last state
+       init emits, which stops the run once those states are checked; empty (len 0) when none
+       does */
+    ws_str init_constraint_error;
 } ws_model_vtable;
 
 #endif

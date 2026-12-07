@@ -62,7 +62,7 @@ impl<'a> Gen<'a> {
                     "{k:?} outside a function's domain"
                 )));
             }
-            _ => self.check(cx, bv(&inside)?, Kind::Error),
+            _ => self.check(cx, bv(&inside)?, Kind::Error(crate::stage::Raise::Core)),
         }
         let mut cands = Vec::new();
         for (key, g, v) in es {
@@ -258,7 +258,7 @@ impl<'a> Gen<'a> {
                 // the guards say the test is reached
                 let inside = Self::under_all(cx, &guards, |cx| match self.mem(cx, v, &c) {
                     Err(m) if m.starts_with(crate::cv::EVAL_ERROR) && !guards.is_empty() => {
-                        self.check(cx, "false".into(), Kind::Error);
+                        self.check(cx, "false".into(), Kind::Error(crate::stage::Raise::Core));
                         Ok(V::C(CV::Bool(false)))
                     }
                     r => r,

@@ -50,8 +50,8 @@ const CODE_CFG_UNREADABLE: u16 = 5001;
 /// TLC's code for a name the cfg gives that the spec does not define
 /// (`EC.TLC_CONFIG_SPECIFIED_NOT_DEFINED`), whose text ends [`CFG_NOT_DEFINED`]
 const CODE_CFG_NOT_DEFINED: u16 = 2229;
-/// The end of the generator's text for [`CODE_CFG_NOT_DEFINED`], TLC's word for word but for
-/// its line break, which the generator's error report joins with a space
+/// The end of the generator's text for [`CODE_CFG_NOT_DEFINED`]: its error report joins TLC's
+/// line break with a space, and its `--meta-out` record keeps TLC's text word for word
 const CFG_NOT_DEFINED: (&str, &str) = (
     " specified in the configuration file is not defined in the specification.",
     " specified in the configuration file\nis not defined in the specification.",
@@ -996,7 +996,7 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
     let lines = prints.divert(messages(&report, &inv, &clock, &live));
     print!("{}", render(&lines, inv.tool));
     ExitCode::from(if inv.continue_search {
-        report.verdict.continued_exit_code()
+        report.verdict.continued_exit_code(report.draft.mode)
     } else {
         report.exit_code()
     })
@@ -1708,7 +1708,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 found_failure(out, f, draft.mode, report.overflow_cause(), &draft.notes);
             }
             // TLC's -continue claims no error once the search ends past its violations
-            if verdict.continued_exit_code() == 0 && draft.mode != Mode::Simulate {
+            if verdict.continued_exit_code(draft.mode) == 0 && draft.mode != Mode::Simulate {
                 out.push(Msg::new(
                     2193,
                     Class::Info,
@@ -1717,9 +1717,9 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             }
         }
         Verdict::Stopped(s) => {
-            let undefined = s
-                .message
-                .strip_suffix(CFG_NOT_DEFINED.0)
+            let undefined = [CFG_NOT_DEFINED.0, CFG_NOT_DEFINED.1]
+                .into_iter()
+                .find_map(|end| s.message.strip_suffix(end))
                 .filter(|_| s.kind == StopKind::Config);
             let (code, mut text) = match undefined {
                 Some(head) => (CODE_CFG_NOT_DEFINED, format!("{head}{}", CFG_NOT_DEFINED.1)),
@@ -2356,7 +2356,7 @@ fn failure(
                 ),
                 EvalError::ActionProperty {
                     property,
-                    raised: Raised::Error,
+                    raised: Raised::Error | Raised::Module,
                 } => error(
                     2113,
                     format!("Evaluating action property {property} failed."),

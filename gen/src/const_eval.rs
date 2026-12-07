@@ -15,13 +15,14 @@
 //! exploring, printing a state's value) is refused here with the operator's name
 
 use crate::cbor;
-use crate::cv::{CV, EVAL_ERROR, R, Sym, module_eval_error as eval_error};
+use crate::cv::{CV, EVAL_ERROR, R, Sym, module_error as eval_error};
 use crate::stage::TlcOrder;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use warpspec_trace::gen_meta::Effect;
 
 /// What `TLCGet("config")` reports and where file operators resolve relative paths
 #[derive(Clone, Debug)]
@@ -300,6 +301,8 @@ impl Finished {
 #[derive(Clone)]
 struct Frame {
     kind: FrameKind,
+    /// What the frame evaluates, which names its `JavaTime` reads in a record
+    name: String,
     /// The generator state of the enclosing frame, restored when this one ends
     outer_rng: u64,
     /// The operator that drew a value TLC computes anew at each evaluation (`RandomElement`,
@@ -404,6 +407,10 @@ pub type Probed = BTreeMap<String, Probe>;
 /// What an IOUtils process run gave: its exit value, standard output and standard error
 pub type Ran = (i64, String, String);
 
+/// What each `JavaTime` read gave, by [`Builtins`]'s key for the read: the frame that read
+/// it and which of that frame's reads it was
+pub type Times = BTreeMap<String, i64>;
+
 /// What a generator run saw outside the spec, which a second run over the same inputs reads
 /// instead (`--io-record`, `--io-replay`)
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -416,6 +423,8 @@ pub struct Record {
     pub seen: Seen,
     /// What the run found looking up the paths it resolved and checked
     pub probed: Probed,
+    /// What each `JavaTime` the run read gave, by [`Builtins`]'s key for the read
+    pub times: Times,
 }
 
 impl Record {
@@ -426,6 +435,7 @@ impl Record {
             "ran": self.ran,
             "seen": self.seen,
             "probed": self.probed,
+            "times": self.times,
         });
         serde_json::to_string(&v).map_err(|e| e.to_string())
     }
@@ -438,10 +448,16 @@ impl Record {
             return Err(format!("an I/O record that is not a JSON object: {text}"));
         };
         let mut part = |k: &str| m.remove(k).unwrap_or_else(|| serde_json::json!({}));
-        let (files, ran, seen, probed) = (part("files"), part("ran"), part("seen"), part("probed"));
+        let (files, ran, seen, probed, times) = (
+            part("files"),
+            part("ran"),
+            part("seen"),
+            part("probed"),
+            part("times"),
+        );
         if let Some(k) = m.keys().next() {
             return Err(format!(
-                "an I/O record with the field {k:?}, which is none of files, ran, seen and probed"
+                "an I/O record with the field {k:?}, which is none of files, ran, seen, probed and times"
             ));
         }
         let parse = |what: &str, e: serde_json::Error| format!("the I/O record's {what}: {e}");
@@ -450,6 +466,7 @@ impl Record {
             ran: serde_json::from_value(ran).map_err(|e| parse("ran", e))?,
             seen: serde_json::from_value(seen).map_err(|e| parse("seen", e))?,
             probed: serde_json::from_value(probed).map_err(|e| parse("probed", e))?,
+            times: serde_json::from_value(times).map_err(|e| parse("times", e))?,
         })
     }
 }
@@ -463,8 +480,8 @@ pub struct Io {
     /// File writes, in order
     pub writes: Vec<Write>,
     /// What the evaluation read or did that another run may see differently, such as
-    /// `reads the environment (IOEnv)` or `writes out.csv`
-    pub effects: Vec<String>,
+    /// reading the environment (IOEnv) or writing out.csv
+    pub effects: Vec<Effect>,
     /// What each process the evaluation started gave, which a second run replays
     pub ran: BTreeMap<String, Ran>,
     /// What each file the evaluation read after a process held then, which a second run
@@ -472,9 +489,22 @@ pub struct Io {
     pub seen: Seen,
     /// What each disk lookup found, which a second run replays
     pub probed: Probed,
+    /// What each `JavaTime` read gave, which a second run replays
+    pub times: Times,
 }
 
 impl Io {
+    /// What the evaluation read, for a run that performs none of its writes
+    pub fn reads(&self) -> Record {
+        Record {
+            files: Snapshot::new(),
+            ran: self.ran.clone(),
+            seen: self.seen.clone(),
+            probed: self.probed.clone(),
+            times: self.times.clone(),
+        }
+    }
+
     /// Performs the file writes, returning what each written file held before (`None` when
     /// it did not exist) and what the processes gave, which a later run over the same inputs
     /// reads instead
@@ -487,6 +517,7 @@ impl Io {
             ran: self.ran.clone(),
             seen: self.seen.clone(),
             probed: self.probed.clone(),
+            times: self.times.clone(),
         })
     }
 }
@@ -537,6 +568,9 @@ thread_local! {
     static SEEN: RefCell<Seen> = const { RefCell::new(Seen::new()) };
     /// What each disk lookup found, by lookup key, for the same reason
     static PROBED: RefCell<Probed> = const { RefCell::new(Probed::new()) };
+    /// What each `JavaTime` read gave, by read key: TLC reads the clock once, and a later
+    /// round that read it again could pass a process another command
+    static TIMES: RefCell<Times> = const { RefCell::new(Times::new()) };
 }
 
 /// Forgets what an earlier generation in this process ran, flushed and read, which the
@@ -553,6 +587,7 @@ fn forget_disk() {
     FLUSHED.with(|f| *f.borrow_mut() = (0, Snapshot::new()));
     SEEN.with(|s| s.borrow_mut().clear());
     PROBED.with(|s| s.borrow_mut().clear());
+    TIMES.with(|s| s.borrow_mut().clear());
 }
 
 /// What file `p` holds on disk now
@@ -659,6 +694,32 @@ pub struct Builtins {
     java_records: RefCell<Vec<(CV, Vec<String>)>>,
     /// The order TLC prints the members of sets, records and functions in
     order: TlcOrder,
+    /// How many times each frame has read `JavaTime`, which keys each read in a record
+    time_reads: RefCell<BTreeMap<String, usize>>,
+    /// Whether this evaluation reproduces the check's startup or computes afresh
+    mode: Cell<Replay>,
+    /// How many startup writes were recorded during `Replay::Startup` and are already on disk
+    /// from the check's generation, so `Replay::AfterCheck` does not overlay or re-flush them
+    startup_writes: Cell<usize>,
+    /// The first read or process a startup replay found no record of, which it did not
+    /// perform live
+    missed: RefCell<Option<String>>,
+}
+
+/// Whether an evaluation reproduces what the check's generation did at startup
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Replay {
+    /// Reads the clock and starts processes the record lacks, as a generation does
+    #[default]
+    Live,
+    /// Repeats the check's startup for an evaluation after the check: TLC read the clock
+    /// and ran each process once, before its search, so every one comes from the
+    /// `--io-replay` record and one missing from it stops the evaluation
+    Startup,
+    /// After startup replay has finished in an after-check evaluation (`POSTCONDITION`, `ALIAS`,
+    /// `--explain-error`): reads live disk, clock, and processes instead of the stale startup
+    /// `--io-replay` snapshot, overlaying only writes made after startup replay ended
+    AfterCheck,
 }
 
 /// The effect state `Builtins::speculate` restores after a probe
@@ -676,6 +737,8 @@ struct Saved {
     last_run: Option<LastRun>,
     made_models: BTreeSet<String>,
     java_records: Vec<(CV, Vec<String>)>,
+    time_reads: BTreeMap<String, usize>,
+    missed: Option<String>,
 }
 
 /// A process a round started, after which a file holds what the disk held then plus the
@@ -745,6 +808,7 @@ impl Builtins {
         self.rng.set(h);
         self.frames.borrow_mut().push(Frame {
             kind,
+            name: name.to_string(),
             outer_rng,
             drawn: None,
             prints: Vec::new(),
@@ -816,7 +880,7 @@ impl Builtins {
             }
             None if settled => {
                 if !f.prints.is_empty() {
-                    self.effect("prints".into());
+                    self.effect(Effect::Prints);
                 }
                 self.io.borrow_mut().printed.extend(f.prints);
                 self.registers.borrow_mut().extend(f.writes);
@@ -907,6 +971,68 @@ impl Builtins {
     /// Sets what `Trace` is, or leaves it unknown
     pub fn set_trace(&self, trace: Option<Behavior>) {
         *self.trace.borrow_mut() = trace;
+    }
+
+    /// The first read or process the startup replay found no record of, taken
+    pub fn take_missed(&self) -> Option<String> {
+        self.missed.borrow_mut().take()
+    }
+
+    /// Records a line printed before Init stopped with an error, so [`failed_io`] keeps it
+    pub fn record_print(&self, line: String) {
+        self.effect(Effect::Prints);
+        self.io.borrow_mut().printed.push(line);
+    }
+
+    /// Notes that a startup replay met `what`, which the record does not hold, and gives
+    /// the error the evaluation stops with
+    fn miss(&self, what: String) -> String {
+        let m = format!(
+            "replaying the check's startup met {what}, which its --io-replay record does not hold, so the evaluation cannot reproduce what TLC computed once"
+        );
+        self.missed.borrow_mut().get_or_insert_with(|| m.clone());
+        m
+    }
+
+    /// The time `JavaTime` reads in the innermost frame: the record's, a value an earlier
+    /// round read, or the clock now, kept in this round's record
+    fn java_time(&self) -> R<i64> {
+        let frame = self.frames.borrow().last().map(|f| f.name.clone());
+        let frame = frame.unwrap_or_default();
+        let n = {
+            let mut reads = self.time_reads.borrow_mut();
+            let n = reads.entry(frame.clone()).or_default();
+            *n += 1;
+            *n
+        };
+        let key = format!("{frame}#{n}");
+        let known = if self.mode.get() == Replay::AfterCheck {
+            None
+        } else {
+            (self.replay.borrow().as_ref())
+                .and_then(|r| r.times.get(&key).copied())
+                .or_else(|| TIMES.with(|t| t.borrow().get(&key).copied()))
+        };
+        let secs = match known {
+            Some(t) => t,
+            None if self.mode.get() == Replay::Startup => {
+                return Err(self.miss(format!("JavaTime in {frame}")));
+            }
+            None => {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                // TLC keeps the low 31 bits of a 32-bit int
+                let t = (secs as u32 & 0x7fff_ffff) as i64;
+                if self.mode.get() != Replay::AfterCheck {
+                    TIMES.with(|m| m.borrow_mut().insert(key.clone(), t));
+                }
+                t
+            }
+        };
+        self.io.borrow_mut().times.insert(key, secs);
+        Ok(secs)
     }
 
     /// Marks the evaluation of the definitions TLC computes before the ASSUMEs
@@ -1037,6 +1163,8 @@ impl Builtins {
             last_run: self.last_run.get(),
             made_models: self.made_models.borrow().clone(),
             java_records: self.java_records.borrow().clone(),
+            time_reads: self.time_reads.borrow().clone(),
+            missed: self.missed.borrow().clone(),
         };
         let r = f();
         self.rng.set(saved.rng);
@@ -1052,6 +1180,8 @@ impl Builtins {
         self.last_run.set(saved.last_run);
         *self.made_models.borrow_mut() = saved.made_models;
         *self.java_records.borrow_mut() = saved.java_records;
+        *self.time_reads.borrow_mut() = saved.time_reads;
+        *self.missed.borrow_mut() = saved.missed;
         // `uncached` only grows, so a value cached across the probe is still never reused
         r
     }
@@ -1063,11 +1193,19 @@ impl Builtins {
         }
     }
 
-    /// Evaluates from here on over `seen`, an earlier run's record, performing nothing, as a
-    /// replay of what that run already did; gives back what [`Builtins::replayed`] restores
+    /// Evaluates from here on over `seen`, an earlier run's record, else the one this
+    /// evaluation replays, performing nothing, as a replay of what that run already did;
+    /// gives back what [`Builtins::replayed`] restores. TLC read the clock and ran each
+    /// process once, before its search, so a read or process the record lacks stops the
+    /// replay ([`Builtins::take_missed`])
     pub fn replaying(&self, seen: Option<Record>) -> (Option<Record>, Effects) {
         self.runs.borrow_mut().clear();
         self.last_run.set(None);
+        self.time_reads.borrow_mut().clear();
+        self.missed.borrow_mut().take();
+        self.mode.set(Replay::Startup);
+        // a request that carries no record replays the evaluation's own (`--io-replay`)
+        let seen = seen.or_else(|| self.replay.borrow().clone());
         let replay = std::mem::replace(&mut *self.replay.borrow_mut(), seen);
         (replay, self.effects.replace(Effects::Withhold))
     }
@@ -1078,9 +1216,12 @@ impl Builtins {
     pub fn replayed(&self, (replay, effects): (Option<Record>, Effects)) {
         self.runs.borrow_mut().clear();
         self.last_run.set(None);
+        self.time_reads.borrow_mut().clear();
         forget_disk();
         *self.replay.borrow_mut() = replay;
         self.effects.set(effects);
+        self.mode.set(Replay::AfterCheck);
+        self.startup_writes.set(self.io.borrow().writes.len());
     }
 
     /// What the constants printed, wrote and read so far, emptied
@@ -1093,7 +1234,7 @@ impl Builtins {
         std::mem::replace(&mut self.io.borrow_mut(), io)
     }
 
-    fn effect(&self, e: String) {
+    fn effect(&self, e: Effect) {
         let mut io = self.io.borrow_mut();
         if !io.effects.contains(&e) {
             io.effects.push(e);
@@ -1256,14 +1397,9 @@ impl Builtins {
             "JavaTime" => Some(if self.in_frame() {
                 // a cached generation would freeze the time TLC reads on every run, and a
                 // definition whose value depends on the state reads it again for each state
-                self.effect("reads the time (JavaTime)".into());
+                self.effect(Effect::Reads("the time (JavaTime)".into()));
                 self.mark_drawn("JavaTime");
-                let secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                // TLC keeps the low 31 bits of a 32-bit int
-                Ok(CV::Int((secs as u32 & 0x7fff_ffff) as i64))
+                self.java_time().map(CV::Int)
             } else {
                 Err(per_state(
                     "JavaTime",
@@ -1410,8 +1546,9 @@ impl Builtins {
                 }
                 self.volatile();
                 self.fails_at_startup();
-                self.register(k)
-                    .ok_or_else(|| eval_error(format!("TLCGet({i}) of a register never set")))
+                self.register(k).ok_or_else(|| {
+                    crate::cv::module_error(format!("TLCGet({i}) of a register never set"))
+                })
             }
             CV::Str(s) => match s.as_str() {
                 "config" => self.config(),
@@ -1443,7 +1580,7 @@ impl Builtins {
                     self.volatile();
                     self.fails_at_startup();
                     self.register(k).ok_or_else(|| {
-                        eval_error(format!("TLCGet(\"{s}\") of a register never set"))
+                        crate::cv::module_error(format!("TLCGet(\"{s}\") of a register never set"))
                     })
                 }
                 _ if s.starts_with("-D") => self.config.jvm.get(s),
@@ -1551,7 +1688,9 @@ impl Builtins {
             "stats" => match (&run.stats, &run.missing) {
                 (Some(v), _) => v.whole(),
                 (None, Some(why)) => Err(format!("TLCGet(\"stats\") in a POSTCONDITION: {why}")),
-                (None, None) => Err(eval_error(format!("TLCGet({s}) was undefined."))),
+                (None, None) => Err(crate::cv::module_error(format!(
+                    "TLCGet({s}) was undefined."
+                ))),
             },
             _ if s.starts_with("-D") => self.config.jvm.get(s),
             _ => match (run.counters.get(s.as_str()), &run.missing) {
@@ -1559,9 +1698,9 @@ impl Builtins {
                 (None, Some(why)) if COUNTERS.contains(&s.as_str()) => {
                     Err(format!("TLCGet(\"{s}\") in a POSTCONDITION: {why}"))
                 }
-                (None, _) if COUNTERS.contains(&s.as_str()) => {
-                    Err(eval_error(format!("TLCGet({s}) was undefined.")))
-                }
+                (None, _) if COUNTERS.contains(&s.as_str()) => Err(crate::cv::module_error(
+                    format!("TLCGet({s}) was undefined."),
+                )),
                 (None, _) => Err(format!("TLCGet(\"{s}\") is not supported")),
             },
         }
@@ -1862,7 +2001,7 @@ impl Builtins {
     }
 
     fn env(&self) -> CV {
-        self.effect("reads the environment (IOEnv)".into());
+        self.effect(Effect::Reads("the environment (IOEnv)".into()));
         self.env
             .borrow_mut()
             .get_or_insert_with(|| {
@@ -1984,6 +2123,9 @@ impl Builtins {
     /// round of this generation found it, or as the disk answers now: after the same process
     /// the answer is the same, though a later process may have changed the disk since
     fn probe(&self, kind: &str, p: &Path, live: impl FnOnce() -> Probe) -> Probe {
+        if self.mode.get() == Replay::AfterCheck {
+            return live();
+        }
         let count = self.last_run.get().map_or(0, |l| l.count);
         let key = format!("{count}:{kind}:{}", p.display());
         let found = (self.replay.borrow().as_ref())
@@ -2080,7 +2222,7 @@ impl Builtins {
         if self.view(&p) == FileWas::Dir {
             return Err(eval_error(format!("{op}: {}: is a directory", p.display())));
         }
-        self.effect(format!("writes {}", p.display()));
+        self.effect(Effect::Writes(p.display().to_string()));
         self.io.borrow_mut().writes.push(Write {
             path: p,
             data: data.to_vec(),
@@ -2094,6 +2236,9 @@ impl Builtins {
     /// started: what an earlier run over the same inputs saw, when this run replays it, or
     /// else the disk
     fn base(&self, p: &Path) -> FileWas {
+        if self.mode.get() == Replay::AfterCheck {
+            return on_disk_now(p);
+        }
         // the key names the process the read follows, as each may change the file, and 0
         // before the first
         let count = self.last_run.get().map_or(0, |l| l.count);
@@ -2117,7 +2262,11 @@ impl Builtins {
     /// What file `p` holds as this round's writes and processes leave it
     fn view(&self, p: &Path) -> FileWas {
         let base = self.base(p);
-        let from = self.last_run.get().map_or(0, |l| l.writes);
+        let from = self
+            .last_run
+            .get()
+            .map_or(0, |l| l.writes)
+            .max(self.startup_writes.get());
         let io = self.io.borrow();
         let writes: Vec<&Write> = io.writes[from..].iter().filter(|w| w.path == p).collect();
         let full = writes.iter().rposition(|w| !w.append);
@@ -2150,7 +2299,7 @@ impl Builtins {
     /// The bytes of a file, as the writes recorded so far leave it
     fn read_bytes(&self, path: &str, op: &str) -> R<Vec<u8>> {
         let p = self.path(path, op)?;
-        self.effect(format!("reads {}", p.display()));
+        self.effect(Effect::Reads(p.display().to_string()));
         match self.view(&p) {
             FileWas::Bytes(b) => Ok(b),
             FileWas::Missing => Err(eval_error(format!(
@@ -2223,10 +2372,10 @@ impl Builtins {
         let op = format!("CBORDeserialize could not read {path}");
         let p = self.path(path, "CBORDeserialize")?;
         if !self.exists(&p) {
-            self.effect(format!("reads {}", p.display()));
+            self.effect(Effect::Reads(p.display().to_string()));
             return Err(eval_error(format!("{op}: the file does not exist.")));
         }
-        self.effect(format!("reads {}", p.display()));
+        self.effect(Effect::Reads(p.display().to_string()));
         let bytes = match self.view(&p) {
             FileWas::Bytes(b) => b,
             FileWas::Dir => {
@@ -2338,7 +2487,7 @@ impl Builtins {
     fn read_if_exists(&self, path: &str, op: &str) -> R<Option<String>> {
         let p = self.path(path, op)?;
         if !self.exists(&p) {
-            self.effect(format!("reads {}", p.display()));
+            self.effect(Effect::Reads(p.display().to_string()));
             return Ok(None);
         }
         self.read_file(path, op).map(Some)
@@ -2459,16 +2608,21 @@ impl Builtins {
         };
         let key = format!("{call}#{n}");
         self.volatile();
-        self.effect(format!("runs {}", argv.join(" ")));
-        let known = (self
-            .replay
-            .borrow()
-            .as_ref()
-            .and_then(|r| r.ran.get(&key).cloned()))
-        .or_else(|| RAN.with(|r| r.borrow().get(&key).cloned()));
+        self.effect(Effect::Runs(argv.join(" ")));
+        let known = if self.mode.get() == Replay::AfterCheck {
+            None
+        } else {
+            (self.replay.borrow().as_ref())
+                .and_then(|r| r.ran.get(&key).cloned())
+                .or_else(|| RAN.with(|r| r.borrow().get(&key).cloned()))
+        };
         let ran = match known {
             Some(r) => r,
+            None if self.mode.get() == Replay::Startup => {
+                return Err(self.miss(format!("{op} running {}", argv.join(" "))));
+            }
             None if self.effects.get() == Effects::Withhold => {
+                crate::meta::withheld();
                 return Err(format!(
                     "{op} runs {}, which --no-effects forbids and no --io-replay record holds",
                     argv.join(" ")
@@ -2477,7 +2631,9 @@ impl Builtins {
             None => {
                 self.flush_writes()?;
                 let r = self.run_process(op, &argv, &vars)?;
-                RAN.with(|m| m.borrow_mut().insert(key.clone(), r.clone()));
+                if self.mode.get() != Replay::AfterCheck {
+                    RAN.with(|m| m.borrow_mut().insert(key.clone(), r.clone()));
+                }
                 r
             }
         };
@@ -2521,13 +2677,15 @@ impl Builtins {
     /// has written them before it starts the next process
     fn flush_writes(&self) -> R<()> {
         if self.effects.get() == Effects::Withhold {
+            crate::meta::withheld();
             return Err("a file write before a process, which --no-effects forbids".into());
         }
         let io = self.io.borrow();
         FLUSHED.with(|f| {
             let (done, before) = &mut *f.borrow_mut();
-            if *done < io.writes.len() {
-                apply_writes(&io.writes[*done..], before)?;
+            let start = (*done).max(self.startup_writes.get());
+            if start < io.writes.len() {
+                apply_writes(&io.writes[start..], before)?;
                 *done = io.writes.len();
             }
             Ok(())
@@ -2634,7 +2792,7 @@ impl Builtins {
             Ok(p) => p,
             Err(_) => return failed(format!("java.nio.file.NoSuchFileException: {path}")),
         };
-        self.effect(format!("reads {}", p.display()));
+        self.effect(Effect::Reads(p.display().to_string()));
         let was = self.view(&p);
         let is_dir = was == FileWas::Dir;
         // Java writes bytes without decoding what was there, so any bytes may be replaced;
@@ -2719,7 +2877,7 @@ impl Builtins {
             Err(m) if m.starts_with(EVAL_ERROR) => return Some(Ok(missing())),
             Err(m) => return Some(Err(m)),
         };
-        self.effect(format!("reads {}", p.display()));
+        self.effect(Effect::Reads(p.display().to_string()));
         Some(Ok(match self.view(&p) {
             FileWas::Missing => missing(),
             FileWas::Dir => failed("java.io.IOException: Is a directory".into()),

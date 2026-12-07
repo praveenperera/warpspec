@@ -17,6 +17,7 @@ use super::{
     holds_map, overflow, sort_stops, top, top_cv,
 };
 use crate::cv::{CV, EVAL_ERROR, R, Sym, eval_error, model_type};
+use crate::stage::Raise;
 
 /// Whether `x` is an untyped model value, which TLC finds outside any set of another kind
 /// rather than stopping
@@ -753,7 +754,7 @@ impl<'a> Gen<'a> {
             C(_) => {}
             a => {
                 let ok = self.not(cx, a.clone())?;
-                self.check(cx, bv(&ok)?, Kind::Error);
+                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
             }
         }
         let rest = self.not(cx, all)?;
@@ -809,7 +810,7 @@ impl<'a> Gen<'a> {
                 C(_) => Ok(()),
                 v => {
                     let ok = self.not(cx, v)?;
-                    self.check(cx, bv(&ok)?, Kind::Error);
+                    self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
                     Ok(())
                 }
             };
@@ -977,7 +978,7 @@ impl<'a> Gen<'a> {
             C(_) => {}
             r => {
                 let ok = self.not(cx, r.clone())?;
-                self.check(cx, bv(&ok)?, Kind::Error);
+                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
             }
         }
         if !matches!(odd, C(CV::Bool(false))) {
@@ -1099,7 +1100,7 @@ impl<'a> Gen<'a> {
             C(_) => {}
             r => {
                 let ok = self.not(cx, r.clone())?;
-                self.check(cx, bv(&ok)?, Kind::Error);
+                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
             }
         }
         let no_err = self.not(cx, raised)?;
@@ -1133,7 +1134,7 @@ impl<'a> Gen<'a> {
     ) -> R<()> {
         let kind = match how {
             IntDomain::Listed | IntDomain::Record => return Ok(()),
-            IntDomain::Interval => Kind::Error,
+            IntDomain::Interval => Kind::Error(Raise::Core),
             IntDomain::Unknown => overflow(
                 Why::Value,
                 "EXCEPT",
@@ -1180,7 +1181,7 @@ impl<'a> Gen<'a> {
     /// or `x` is an untyped model value, which TLC finds outside any such set
     pub(crate) fn shapeless(&self, cx: &mut Cx, x: &V) -> V {
         if self.raising() && !matches!(x, V::C(c) if untyped(c)) {
-            self.check(cx, "false".into(), Kind::Error);
+            self.check(cx, "false".into(), Kind::Error(Raise::Core));
         }
         V::C(CV::Bool(false))
     }
@@ -1190,7 +1191,7 @@ impl<'a> Gen<'a> {
     /// an untyped model value here too
     pub(crate) fn non_set(&self, cx: &mut Cx) -> V {
         if self.raising() {
-            self.check(cx, "false".into(), Kind::Error);
+            self.check(cx, "false".into(), Kind::Error(Raise::Core));
         }
         V::C(CV::Bool(false))
     }
@@ -1216,7 +1217,7 @@ impl<'a> Gen<'a> {
             }
         }
         for (vs, kind) in [
-            (stop, Kind::Error),
+            (stop, Kind::Error(Raise::Core)),
             (
                 odd,
                 overflow(Why::Value, "\\in", "a set TLC may search in either order"),

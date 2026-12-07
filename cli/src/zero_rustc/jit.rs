@@ -595,6 +595,7 @@ fn install_ready(ready: Ready) -> Result<()> {
             _ => std::ptr::null(),
         },
         init_at,
+        init_constraint_error: leak_str(&image_meta.init_constraint_error),
         decode_overflow_var: Some(decode_overflow_var),
         overflow_next: Some(overflow_next),
     }));

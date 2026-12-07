@@ -159,11 +159,18 @@ pub trait Spec: 'static {
 pub enum Fault {
     /// A value fell outside the state encoding, or the model cannot tell which check failed
     Overflow,
-    /// An error TLC raises too, such as a function applied outside its domain
+    /// An error TLC's evaluator raises too, such as a function applied outside its domain
     Eval,
+    /// An error a standard module's operator raises too, such as `\div` by zero or
+    /// `Tail(<<>>)`, which TLC's breadth-first search exits on with its generic code rather
+    /// than its evaluation failure's
+    Module,
     /// An Assert whose first argument is FALSE, which TLC reports apart
     Assert,
 }
+
+/// The bits of a model's `fault` code that name the [`Fault`]
+pub const FAULT_KIND: u32 = 3;
 
 /// Set in a model's `FAULT_*` code when the check that failed is the state CONSTRAINT's, on the
 /// successor Next built ([`Stage::Constraint`])
@@ -173,6 +180,9 @@ pub const FAULT_CONSTRAINT: u32 = 4;
 pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
 /// Mask for either pruning check (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`)
 pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
+/// Set beside an evaluation error's code where a standard module's operator raised it
+/// ([`Fault::Module`]), from ABI version 15
+pub const FAULT_MODULE: u32 = 16;
 
 /// Where the check that stopped a slot ran, which decides what TLC generated before it stopped
 /// and which predicate explains a `--tlc-ints` overflow
@@ -237,12 +247,17 @@ impl Stage {
 
 impl Fault {
     /// The model's `FAULT_*` code, without its [`FAULT_PRUNING`] flag: 1 an overflow, 2 an
-    /// evaluation error, 3 a false Assert; `None` for 0, no fault, or a code no model writes
+    /// evaluation error, with [`FAULT_MODULE`] a standard module's, 3 a false Assert; `None`
+    /// for 0, no fault, or a code no model writes
     pub fn from_code(code: u32) -> Option<Self> {
-        match code & !FAULT_PRUNING {
-            1 => Some(Self::Overflow),
-            2 => Some(Self::Eval),
-            3 => Some(Self::Assert),
+        if code & !(FAULT_KIND | FAULT_PRUNING | FAULT_MODULE) != 0 {
+            return None;
+        }
+        match (code & FAULT_KIND, code & FAULT_MODULE != 0) {
+            (1, false) => Some(Self::Overflow),
+            (2, true) => Some(Self::Module),
+            (2, false) => Some(Self::Eval),
+            (3, false) => Some(Self::Assert),
             _ => None,
         }
     }
@@ -252,26 +267,30 @@ impl Fault {
         match self {
             Self::Overflow => 1,
             Self::Eval => 2,
+            Self::Module => 2 | FAULT_MODULE,
             Self::Assert => 3,
         }
     }
 
-    /// The trace's `violation.kind` for a successor that failed this way
+    /// The trace's `violation.kind` for a successor that failed this way; an evaluation error
+    /// a standard module raised says so in the violation's `raised` ([`Raised::Module`])
     pub fn kind(self) -> &'static str {
         match self {
             Self::Overflow => "encoding overflow",
-            Self::Eval => "evaluation error",
+            Self::Eval | Self::Module => "evaluation error",
             Self::Assert => "assert",
         }
     }
 }
 
-/// An error TLC raises too, which it tells apart by its exit code: a false Assert, or any
+/// An error TLC raises too, which it tells apart by its exit code: a false Assert, a standard
+/// module's error, which TLC's breadth-first search exits on with its generic code, or any
 /// other, such as a function applied outside its domain
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Raised {
     Assert,
     Error,
+    Module,
 }
 
 impl Raised {
@@ -280,6 +299,7 @@ impl Raised {
         match f? {
             Fault::Assert => Some(Self::Assert),
             Fault::Eval => Some(Self::Error),
+            Fault::Module => Some(Self::Module),
             Fault::Overflow => None,
         }
     }
@@ -289,6 +309,7 @@ impl Raised {
         match self {
             Self::Assert => "assert",
             Self::Error => "error",
+            Self::Module => "module",
         }
     }
 }
@@ -307,6 +328,9 @@ impl Failed {
     /// The trace's `violation` for this failure, with no action named
     pub fn violation(self) -> Value {
         let mut v = serde_json::json!({ "kind": self.fault.kind(), "name": Value::Null });
+        if self.fault == Fault::Module {
+            v["raised"] = "module".into();
+        }
         if let Some(s) = self.site {
             v["site"] = s.into();
         }
@@ -406,6 +430,12 @@ impl ExpandFrom {
 /// overflow is read again as the expansion read it, so the walk meets the same build. The
 /// registers are left as the expansion left them
 pub(crate) fn overflow_counts<P: Spec>(s: &P::St, from: &ExpandFrom) -> bool {
+    counted_build(overflow_build::<P>(s, from))
+}
+
+/// The build that overflowed from `s`, the first in Next's order, found by expanding `s` again
+/// as [`overflow_counts`] does
+fn overflow_build<P: Spec>(s: &P::St, from: &ExpandFrom) -> Option<OverflowAction> {
     let after = from.0.as_ref().map(|r| {
         let after = crate::rt::snapshot();
         crate::rt::restore(r);
@@ -420,6 +450,11 @@ pub(crate) fn overflow_counts<P: Spec>(s: &P::St, from: &ExpandFrom) -> bool {
     if let Some(r) = &after {
         crate::rt::restore(r);
     }
+    action
+}
+
+/// Whether TLC counts the build `action` names as generated before it fails
+fn counted_build(action: Option<OverflowAction>) -> bool {
     match action {
         // a site the model names for a successor TLC counted before it failed: one that
         // leaves a variable unassigned, or whose CONSTRAINT, ACTION_CONSTRAINT or
@@ -1124,9 +1159,12 @@ pub(crate) enum SafetyStop {
     Invariant(u32),
     /// A state has no successor, and the run checks deadlock
     Deadlock,
-    /// A successor leaves the encoding or raises TLC's error, or a pruned successor holds a
-    /// sequence cut short: the run cannot tell yet which TLC meets
+    /// A successor leaves the encoding, or a pruned successor holds a sequence cut short, or
+    /// a successor fails in a way the model does not name: a wider layout may settle it
     Overflow,
+    /// A successor raises TLC's error, such as a false Assert or a division by zero, which
+    /// fails in every layout, so TLC stops on it whatever else the level holds
+    Raised,
 }
 
 impl SafetyStop {
@@ -1140,7 +1178,18 @@ impl SafetyStop {
             Self::Invariant(code) => check::<P>(ERR_INVARIANT | capacity, code),
             Self::Deadlock => check::<P>(ERR_DEADLOCK | capacity, 0),
             Self::Overflow => check::<P>(err & !ERR_DEADLOCK, inv),
+            Self::Raised => check::<P>(ERR_ENCODING | capacity, 0),
         }
+    }
+
+    /// The stop of an expansion of `s` whose first failure is an overflow its build met, from
+    /// the registers `from` the expansion started with, once the model's `successors` returned,
+    /// and whether TLC counted that build as generated. An error TLC raises is the stop itself,
+    /// where a value outside the encoding is the layout's, which a wider one may settle
+    pub(crate) fn of_overflow<P: Spec>(s: &P::St, from: &ExpandFrom) -> (Self, bool) {
+        let action = overflow_build::<P>(s, from);
+        let raised = matches!(action, Some(OverflowAction::Slot { fault, .. }) if Raised::of(Some(fault)).is_some());
+        (if raised { Self::Raised } else { Self::Overflow }, counted_build(action))
     }
 }
 
@@ -1232,8 +1281,11 @@ struct OrderSink<'a, P: Spec> {
     /// Whether the last event was `generated`, for the successor the next event is about
     building: bool,
     /// Whether the overflow that stopped the level took back the count of the successor it
-    /// was building, which [`overflow_counts`] may give back
+    /// was building, which [`SafetyStop::of_overflow`] may give back
     uncounted: bool,
+    /// Whether the level's first failure is an overflow a build met, which
+    /// [`SafetyStop::of_overflow`] settles once the state's expansion returns
+    overflowed: bool,
     added: u64,
     stop: Option<SafetyStop>,
     /// The new states found that TLC never queues: one that fails a check, which TLC adds
@@ -1304,9 +1356,12 @@ impl<P: Spec> GenSink<P::St> for OrderSink<'_, P> {
         // TLC never generates the successor whose evaluation raised its error building it; a
         // value past the layout's limit is the layout's, which a wider one settles, and one
         // TLC counted before it failed is given back once the level stops
-        if self.stop.is_none() && std::mem::take(&mut self.building) {
-            self.generated -= 1;
-            self.uncounted = true;
+        if self.stop.is_none() {
+            self.overflowed = true;
+            if std::mem::take(&mut self.building) {
+                self.generated -= 1;
+                self.uncounted = true;
+            }
         }
         // an error expanding the state again ends TLC's replay
         if self.replay == Replay::Running {
@@ -1345,14 +1400,18 @@ pub(crate) fn run_level<'s, P: Spec>(level: impl IntoIterator<Item = &'s P::St>,
 where
     P::St: 's,
 {
-    let mut sink = OrderSink::<P> { new, met: Default::default(), keep, next: Vec::new(), generated: 0, building: false, uncounted: false, added: 0, stop: None, unqueued: 0, replay: Replay::Off };
+    let mut sink = OrderSink::<P> { new, met: Default::default(), keep, next: Vec::new(), generated: 0, building: false, uncounted: false, overflowed: false, added: 0, stop: None, unqueued: 0, replay: Replay::Off };
     for (i, s) in level.into_iter().enumerate() {
         let from = ExpandFrom::now::<P>();
         if P::successors(s, false, &mut sink) == 0 && deadlock && sink.stop.is_none() {
             sink.stop = Some(SafetyStop::Deadlock);
         }
-        if std::mem::take(&mut sink.uncounted) && overflow_counts::<P>(s, &from) {
-            sink.generated += 1;
+        if std::mem::take(&mut sink.overflowed) {
+            let (stop, counts) = SafetyStop::of_overflow::<P>(s, &from);
+            sink.stop = Some(stop);
+            if std::mem::take(&mut sink.uncounted) && counts {
+                sink.generated += 1;
+            }
         }
         if let Some(stop) = sink.stop {
             let (depth, generated, distinct) = start;
@@ -1496,16 +1555,24 @@ pub enum InitStop {
     /// The next branch of Init raises TLC's error, worded as the run reports it (starting
     /// [`INIT_EVAL_ERROR`])
     Eval(&'static str),
+    /// Evaluating a CONSTRAINT on the next initial state raises TLC's error, worded as the run
+    /// reports it (starting [`INIT_EVAL_ERROR`]); unlike `Eval`, TLC's `-dfid` and `-simulate`
+    /// check earlier initial states before stopping on it
+    Constraint(&'static str),
 }
 
 impl InitStop {
-    /// What a generated module's `INIT_ERROR` and `INIT_EVAL_ERROR` say, the latter empty
-    /// where Init raises no error after its states
-    pub const fn of(view: bool, eval: &'static str) -> Option<Self> {
-        match (view, eval.is_empty()) {
-            (true, _) => Some(Self::View),
-            (false, false) => Some(Self::Eval(eval)),
-            (false, true) => None,
+    /// What a generated module's `INIT_ERROR`, `INIT_EVAL_ERROR` and `INIT_CONSTRAINT_ERROR`
+    /// say, the latter two empty where Init raises no error after its states
+    pub const fn of(view: bool, eval: &'static str, constraint: &'static str) -> Option<Self> {
+        if view {
+            Some(Self::View)
+        } else if !eval.is_empty() {
+            Some(Self::Eval(eval))
+        } else if !constraint.is_empty() {
+            Some(Self::Constraint(constraint))
+        } else {
+            None
         }
     }
 }
@@ -1522,7 +1589,7 @@ impl std::fmt::Display for InitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.stop {
             InitStop::View => write!(f, "checker error: {INIT_VIEW_ERROR}"),
-            InitStop::Eval(m) => write!(f, "checker error: {m}"),
+            InitStop::Eval(m) | InitStop::Constraint(m) => write!(f, "checker error: {m}"),
         }
     }
 }
@@ -1544,11 +1611,13 @@ pub(crate) fn init_error<P: Spec>() -> Result<()> {
 }
 
 /// [`init_error`] for a search that computes all of Init before it checks any state, as
-/// TLC's `-dfid` and `-simulate` do, so a branch of Init that raises stops it first
+/// TLC's `-dfid` and `-simulate` do, so a branch of Init that raises stops it first; a
+/// CONSTRAINT or VIEW error on a later initial state still lets earlier initial states be
+/// checked first
 pub(crate) fn init_eval_error<P: Spec>() -> Result<()> {
     match P::meta().init_error {
         Some(InitStop::Eval(m)) => bail!("checker error: {m}"),
-        Some(InitStop::View) | None => Ok(()),
+        Some(InitStop::View | InitStop::Constraint(_)) | None => Ok(()),
     }
 }
 
@@ -1607,12 +1676,15 @@ pub(crate) fn in_order<P: Spec>(threads: usize) -> Option<&'static str> {
 /// When a search does what the ASSUMEs set and Init printed and set ([`rt_begin`])
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InitEffects {
-    /// All of it before the search, for one that computes all of Init before it checks a
-    /// state, as TLC's `-dfid` and `-simulate` do, or checks out of TLC's order
+    /// All of it before the search, for one that checks out of TLC's order
     Upfront,
     /// Each as it checks Init's states in TLC's order ([`crate::init_order`]), which does the
     /// rest and records the registers once Init is checked
     InOrder,
+    /// Init's own before the search, and the CONSTRAINT's on each initial state as the search
+    /// checks that state, which does the rest once Init is checked, as TLC's `-dfid` and
+    /// `-simulate` compute all of Init before they check a state
+    InitFirst,
     /// The register writes alone, before the search: a search resumed from a checkpoint
     /// printed Init's lines before it, but still reads the registers the ASSUMEs set
     Resumed,
@@ -1636,6 +1708,7 @@ pub(crate) fn rt_begin<P: Spec>(threads: usize, fx: InitEffects) -> Result<usize
     crate::rt::record_start(rt.start);
     match fx {
         InitEffects::InOrder => {}
+        InitEffects::InitFirst => crate::rt::start_init_own(),
         InitEffects::Upfront => {
             crate::rt::start_rest();
             crate::rt::started();
@@ -1831,10 +1904,12 @@ macro_rules! init_stop_of {
     ($name:ident) => {{
         #[allow(dead_code)]
         const INIT_EVAL_ERROR: &str = "";
+        #[allow(dead_code)]
+        const INIT_CONSTRAINT_ERROR: &str = "";
         {
             #[allow(unused_imports)]
             use $name::*;
-            $crate::generated::InitStop::of($name::INIT_ERROR, INIT_EVAL_ERROR)
+            $crate::generated::InitStop::of($name::INIT_ERROR, INIT_EVAL_ERROR, INIT_CONSTRAINT_ERROR)
         }
     }};
 }
@@ -2376,13 +2451,18 @@ pub(crate) fn with_installed<M: Registry, F: WithModel>(args: &GenArgs, f: F) ->
 /// Open-addressing set of nonzero 64-bit fingerprints, the CPU twin of the kernel's set
 pub(crate) struct FpTable(pub(crate) Box<[AtomicU64]>);
 
+/// `n` zeroed entries of `words` atomic words, `what` naming them in the error the system's
+/// refusal gives, since the in-process runner cannot report an allocation that aborts
+pub(crate) fn zeroed_atomics(n: u64, words: u64, what: &str) -> Result<Box<[AtomicU64]>> {
+    // a zeroed allocation leaves untouched pages unmapped, so a generous table costs what it holds
+    let zeros = crate::fair::zeroed::<u64>(n, words, what)?.into_boxed_slice();
+    // SAFETY: AtomicU64 has the size and alignment of u64, and the box owns the slice
+    Ok(unsafe { Box::from_raw(Box::into_raw(zeros) as *mut [AtomicU64]) })
+}
+
 impl FpTable {
-    pub(crate) fn new(cap: u64) -> Self {
-        // a zeroed boxed slice comes from calloc, so untouched pages stay unmapped
-        let zeros = vec![0u64; cap as usize].into_boxed_slice();
-        // SAFETY: AtomicU64 has the size and alignment of u64, and the box owns the slice
-        let atomics = unsafe { Box::from_raw(Box::into_raw(zeros) as *mut [AtomicU64]) };
-        Self(atomics)
+    pub(crate) fn new(cap: u64) -> Result<Self> {
+        Ok(Self(zeroed_atomics(cap, 1, "the fingerprint table")?))
     }
 
     /// 0 = present, 1 = added, 2 = full
@@ -2464,9 +2544,7 @@ impl CSet {
             bail!("--compact takes {}..=2^32 buckets", cset::MIN_NB);
         }
 
-        let zeros = vec![0u64; nb as usize * cset::WORDS].into_boxed_slice();
-        // SAFETY: AtomicU64 has the size and alignment of u64, and the box owns the slice
-        let w = unsafe { Box::from_raw(Box::into_raw(zeros) as *mut [AtomicU64]) };
+        let w = zeroed_atomics(nb, cset::WORDS as u64, "the --compact set")?;
         Ok(Self { g: cset::Geo::new(nb), w })
     }
 
@@ -2859,7 +2937,7 @@ fn filter_insert<P: Spec>(
 fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck: &CheckpointArgs, deadlock: bool, gate: crate::init_order::Gate) -> Result<Value> {
     let mut ck = Session::open::<P>(ck, Mode::Compact, deadlock)?;
     let t_alloc = Instant::now();
-    let level = FpTable::new(slots);
+    let level = FpTable::new(slots)?;
     let v = CSet::new(nb)?;
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
@@ -3829,7 +3907,7 @@ pub(crate) fn grown<P: Spec>(t: &FpTable, threads: usize, held: u64, depth: u64)
 
 /// `t` with twice the slots, its keys inserted across `threads`
 fn doubled<P: Spec>(t: &FpTable, threads: usize) -> Result<FpTable> {
-    let new = FpTable::new(t.0.len() as u64 * 2);
+    let new = FpTable::new(t.0.len() as u64 * 2)?;
     let lost: u64 = par_over(&[&t.0[..]], threads, || 0u64, |lost, a| {
         let fp = a.load(Ordering::Relaxed);
         if fp != 0 {
@@ -3987,7 +4065,7 @@ impl WithModel for CpuBfs<'_> {
         let level = slots.unwrap_or(LEVEL_SLOTS);
         let gate = match fx {
             InitEffects::InOrder => crate::init_order::Gate::Effects,
-            InitEffects::Upfront | InitEffects::Resumed => crate::init_order::Gate::Muted(trace::PrunedChecks::Checked),
+            InitEffects::Upfront | InitEffects::InitFirst | InitEffects::Resumed => crate::init_order::Gate::Muted(trace::PrunedChecks::Checked),
         };
         match plan {
             SafetyPlan::Spill(nb, cfg) => traced::<P>(place_stop::<P>(crate::spill::cpu::run::<P>(args.inline, threads, crate::spill::cpu::Tables { slots: level, buckets: nb }, &cfg, ck, args.deadlock::<P>(), gate), args, threads, &live), t, trace::PrunedChecks::Checked, threads),
@@ -4230,7 +4308,7 @@ impl WithModel for CpuDfid<'_> {
         if writes_registers::<P>() {
             bail!("{WRITES_REGISTERS}, which --dfid checks once a state's successors are all found; run without --dfid");
         }
-        rt_begin::<P>(1, InitEffects::Upfront)?;
+        rt_begin::<P>(1, InitEffects::InitFirst)?;
 
         crate::dfid::run::<P>(args.inline, max_depth, !args.trace.no_trace, args.deadlock::<P>())
     }
@@ -4252,7 +4330,9 @@ impl WithModel for Simulate<'_> {
             bail!("--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one");
         }
 
-        let threads = rt_begin::<P>(self.threads, InitEffects::Upfront)?;
+        // TLC's simulator does Init's own effects before it checks a state, and the
+        // CONSTRAINT's on each initial state once that state's invariants hold
+        let threads = rt_begin::<P>(self.threads, InitEffects::InitFirst)?;
         crate::simulate::run::<P>(self.args, threads, self.sim)
     }
 }
@@ -4315,7 +4395,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         },
     };
     let t_alloc = Instant::now();
-    let mut table = FpTable::new(slots);
+    let mut table = FpTable::new(slots)?;
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
     let mut tot = Totals::default();
@@ -5087,7 +5167,7 @@ mod tests {
         // a 16-slot table beside 72 bytes of frontier cannot double within 230 bytes, so the
         // search fills it to 13 states before it spills: a checkpoint of 9 resumes in it
         let a = Auto { start: 16, ram: 230, dir: std::env::temp_dir() };
-        let table = FpTable::new(16);
+        let table = FpTable::new(16).unwrap();
         assert!(matches!(Room::of(&a, &table, 9, 72, false, 8), Room::Fill(_)));
         assert_eq!(recover_slots(&a, 9, 72), Some(16));
         // 14 states pass that fill, and 32 slots do not fit, so the run resumes spilled

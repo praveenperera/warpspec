@@ -15,7 +15,7 @@
 
 use std::cmp::Ordering;
 
-use crate::cv::{CV, Sym, model_type, module_eval_error as eval_error};
+use crate::cv::{CV, Sym, model_type, module_error as eval_error};
 use crate::stage::TlcOrder;
 use std::collections::HashMap;
 
@@ -815,7 +815,7 @@ impl ThenTry for Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cv::EVAL_ERROR;
+    use crate::cv::module_error;
 
     fn i(n: i64) -> CV {
         CV::Int(n)
@@ -1097,7 +1097,7 @@ mod tests {
         ];
         for (v, msg) in cases {
             let e = encode(&v, "ToCBOR").unwrap_err();
-            assert!(e.starts_with(&format!("{EVAL_ERROR}{msg}")), "{v}: {e}");
+            assert!(e.starts_with(&module_error(msg.to_string())), "{v}: {e}");
         }
     }
 
@@ -1429,7 +1429,7 @@ mod tests {
         for (bytes, msg) in cases {
             assert_eq!(
                 dec(bytes),
-                Err(format!("{EVAL_ERROR}FromCBOR: {msg}")),
+                Err(module_error(format!("FromCBOR: {msg}"))),
                 "{bytes:?}"
             );
         }
@@ -1441,8 +1441,8 @@ mod tests {
     fn reports_tlc_failure_from_duplicate_scan() {
         assert_eq!(
             dec(&[217, 1, 2, 130, 161, 97, 97, 1, 130, 1, 2]),
-            Err(format!(
-                "{EVAL_ERROR}Attempted to compare record:\n[a |-> 1]\nwith non-record\n<<1, 2>>"
+            Err(module_error(
+                "Attempted to compare record:\n[a |-> 1]\nwith non-record\n<<1, 2>>".into()
             ))
         );
     }
@@ -1458,9 +1458,10 @@ mod tests {
         );
         assert_eq!(
             e,
-            Err(format!(
-                "{EVAL_ERROR}CBORDeserialize could not read /tmp/x.cbor: null has no TLA+ \
-                 counterpart at byte 0."
+            Err(module_error(
+                "CBORDeserialize could not read /tmp/x.cbor: null has no TLA+ counterpart at \
+                 byte 0."
+                    .into()
             ))
         );
     }
@@ -1488,8 +1489,8 @@ mod tests {
         ]);
         let e = dec(&mixed).unwrap_err();
         assert!(
-            e.starts_with(&format!(
-                "{EVAL_ERROR}FromCBOR: TLC cannot compare the elements"
+            e.starts_with(&module_error(
+                "FromCBOR: TLC cannot compare the elements".into()
             )),
             "{e}"
         );

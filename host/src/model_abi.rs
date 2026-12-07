@@ -44,7 +44,11 @@
 //! check of the CONSTRAINT or ACTION_CONSTRAINT on the successor Next built, and appends
 //! `decode_overflow_var`, which decodes that successor, so its trace ends at it as TLC's does
 //! (an older table names every failure as Next's), and `overflow_next`, the first failure in
-//! Next itself
+//! Next itself. Version 15 appends `init_constraint_error`, the error a CONSTRAINT raises on an
+//! initial state after the states before it, which an older table loads without, and lets
+//! `overflow_fault` and `action_fault` set `FAULT_MODULE` (16) beside an evaluation error a
+//! standard module's operator raised, such as `\div` by zero, which TLC exits 255 on; an
+//! older model never sets it, and its errors are its core evaluator's
 //!
 //! A state is `words` 64-bit words, 1 to `MAX_WORDS`. The drivers keep states in fixed-size
 //! arrays, so a model of `words` words runs as `DynamicSpec<W>` for the smallest width in
@@ -80,7 +84,7 @@ use crate::generated::{Fault, GenSink, InitReplay, InitStop, LiveCheck, LiveMeta
 use crate::trace;
 
 /// The version of the table layout this runner reads, and a model it builds declares
-pub const ABI_VERSION: u32 = 14;
+pub const ABI_VERSION: u32 = 15;
 /// The oldest table layout this runner reads: version 1 is version 2 without `overflow_slot`,
 /// version 3 is version 2's layout, version 4 is version 3 with `runtime`, version 5 is
 /// version 4 with `pruned`, version 6 is version 5 with `invariant_failed`, version 7 is version
@@ -88,8 +92,8 @@ pub const ABI_VERSION: u32 = 14;
 /// `init_error`, version 9 is version 8 with `successors_batch`, version 10 is version 9
 /// with `overflow_site`, version 11 is version 10 with the liveness tables' `tableau_atoms`
 /// and `live_tableau`, version 12 is version 11 with `init_at`, version 13 is version 12
-/// with `live_solutions`, and version 14 is version 13 with `decode_overflow_var` and
-/// `overflow_next`
+/// with `live_solutions`, version 14 is version 13 with `decode_overflow_var` and
+/// `overflow_next`, and version 15 is version 14 with `init_constraint_error`
 pub const MIN_ABI_VERSION: u32 = 1;
 /// The symbol a model library exports
 pub const ENTRY_SYMBOL: &str = "warpspec_model_vtable";
@@ -328,12 +332,13 @@ pub struct ModelVTable {
     /// `FAULT_*` (1 an encoding overflow, 2 an evaluation error, 3 a false Assert), or 0 when
     /// the model cannot tell, which the runner reports as an overflow. From version 14 the code
     /// may carry `FAULT_CONSTRAINT` (4) or `FAULT_ACTION_CONSTRAINT` (8): the check was the
-    /// CONSTRAINT's or ACTION_CONSTRAINT's, on the successor Next built
+    /// CONSTRAINT's or ACTION_CONSTRAINT's, on the successor Next built. From version 15 an
+    /// evaluation error may carry `FAULT_MODULE` (16): a standard module's operator raised it
     pub overflow_fault: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64) -> u32>,
     /// Version 8, optional: the `FAULT_*` code of the first check that fails among the
     /// PROPERTY's `[][A]_v` conjuncts on the transition `s -> t`, as `overflow_fault`'s, or 0
     /// when none does or the model cannot tell, which the runner reports as an error other
-    /// than a false Assert
+    /// than a false Assert; from version 15 with `FAULT_MODULE` as `overflow_fault`'s
     pub action_fault: Option<unsafe extern "C" fn(ctx: *mut c_void, s: *const u64, t: *const u64) -> u32>,
     /// Version 8: TLC's error that the branch of Init after the last state `init` emits
     /// raises, which stops the run once those states are checked, or empty when none does
@@ -376,9 +381,14 @@ pub struct ModelVTable {
     pub decode_overflow_var: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64, var: usize, v: *const ValueVisitor, user: *mut c_void) -> u32>,
     /// Version 14, optional: the first build from `state` that fails in Next itself (skipping
     /// CONSTRAINT and ACTION_CONSTRAINT checks, which TLC does not evaluate when rebuilding a
-    /// trace's last step), returning its `FAULT_*` code (1..=3) and writing its slot to
-    /// `slot_out`, or 0 when every failing build from `state` was a pruning check
+    /// trace's last step), returning its `FAULT_*` code (1..=3, with `FAULT_MODULE` from
+    /// version 15) and writing its slot to `slot_out`, or 0 when every failing build from
+    /// `state` was a pruning check
     pub overflow_next: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64, slot_out: *mut u32) -> u32>,
+    /// Version 15: TLC's error evaluating a CONSTRAINT on the initial state after the last
+    /// state `init` emits, which stops the run once those states are checked, or empty when
+    /// none does
+    pub init_constraint_error: StrRef,
 }
 
 /// One TLC liveness solution in the ABI: its `checkAction` entries (`atom << 1 | step`), its
@@ -494,6 +504,8 @@ type OverflowNextFn = unsafe extern "C" fn(*mut c_void, *const u64, *mut u32) ->
 struct OverflowFault {
     f: OverflowSlotFn,
     stages: bool,
+    /// Whether the table's version lets the code flag `FAULT_MODULE`
+    module: bool,
 }
 
 impl OverflowFault {
@@ -505,6 +517,7 @@ impl OverflowFault {
         // SAFETY: the caller's contract
         let code = unsafe { (self.f)(ctx, s) };
         let code = if self.stages { code } else { code & !crate::generated::FAULT_PRUNING };
+        let code = if self.module { code } else { code & !crate::generated::FAULT_MODULE };
         (Fault::from_code(code).unwrap_or(Fault::Overflow), crate::generated::Stage::of_code(code))
     }
 }
@@ -555,6 +568,8 @@ struct Loaded {
     overflow_slot: Option<OverflowSlotFn>,
     overflow_fault: Option<OverflowFault>,
     action_fault: Option<ActionFaultFn>,
+    /// Whether `overflow_fault` and `action_fault` may flag `FAULT_MODULE` (version 15)
+    module_faults: bool,
     /// The model's `runtime.start`, for a model that calls the checker's runtime
     rt_start: Option<unsafe extern "C" fn(*mut c_void)>,
     /// For a model that checks pruned states
@@ -814,6 +829,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         11 => std::mem::offset_of!(ModelVTable, init_at),
         12 => std::mem::offset_of!(ModelVTable, live_solutions),
         13 => std::mem::offset_of!(ModelVTable, decode_overflow_var),
+        14 => std::mem::offset_of!(ModelVTable, init_constraint_error),
         _ => size_of::<ModelVTable>(),
     };
     let mut table = std::mem::MaybeUninit::<ModelVTable>::zeroed();
@@ -839,10 +855,14 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
     let decode = vt.decode_var.ok_or_else(|| required("decode_var"))?;
     let overflow_slot = vt.overflow_slot;
     // before version 14 a code's bits past `FAULT_*` meant nothing, so none flags a stage
-    let overflow_fault = vt.overflow_fault.map(|f| OverflowFault { f, stages: version >= 14 });
+    let overflow_fault = vt.overflow_fault.map(|f| OverflowFault { f, stages: version >= 14, module: version >= 15 });
     let action_fault = vt.action_fault;
+    // before version 15 no code flags a standard module's error
+    let module_faults = version >= 15;
     // SAFETY: the caller's contract; an older table's zeroed field reads as no error
     let init_error = unsafe { text(vt.init_error, "init_error")? };
+    // SAFETY: as `init_error`; a table before version 15 reads as none
+    let init_constraint_error = unsafe { text(vt.init_constraint_error, "init_constraint_error")? };
     let overflow_site = vt.overflow_site;
     let decode_overflow_var = vt.decode_overflow_var;
     let overflow_next = vt.overflow_next;
@@ -951,7 +971,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         symmetry: m.has_symmetry,
         init_generated: m.init_generated,
         // a library built some other way reports no VIEW stop, as the table cannot say so
-        init_error: InitStop::of(extras.init_error, init_error),
+        init_error: InitStop::of(extras.init_error, init_error, init_constraint_error),
         view: m.has_view,
         invariant_names,
         inv_eval_error: INV_EVAL_ERROR,
@@ -986,6 +1006,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         overflow_slot,
         overflow_fault,
         action_fault,
+        module_faults,
         rt_start: runtime.map(|(start, _, _)| start),
         pruned,
         intern,
@@ -1660,7 +1681,8 @@ impl<const W: usize> Spec for DynamicSpec<W> {
     fn step_fault(s: &[u64; W], t: &[u64; W]) -> u32 {
         let l = model::<W>();
         // SAFETY: the ABI's action_fault contract
-        l.action_fault.map_or(0, |f| unsafe { f(l.ctx, s.as_ptr(), t.as_ptr()) })
+        let code = l.action_fault.map_or(0, |f| unsafe { f(l.ctx, s.as_ptr(), t.as_ptr()) });
+        if l.module_faults { code } else { code & !crate::generated::FAULT_MODULE }
     }
 
     fn atom_fault(s: &[u64; W], t: &[u64; W], k: u32) -> u32 {
@@ -1798,6 +1820,8 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         if slot as usize >= l.meta.slot_names.len() {
             fault(l, format_args!("overflow_next named slot {slot} of {}", l.meta.slot_names.len()));
         }
+        // a table before version 15 never flags a standard module's error
+        let code = if l.module_faults { code } else { code & !crate::generated::FAULT_MODULE };
         let fault = Fault::from_code(code).unwrap_or(Fault::Overflow);
         crate::generated::NextOverflow::Action(OverflowAction::Slot { slot, fault, site: None, stage: crate::generated::Stage::Next })
     }
@@ -2317,7 +2341,7 @@ mod tests {
                 action_fault: Some(Self::action_fault),
                 init_error: str_ref(match P::meta().init_error {
                     Some(InitStop::Eval(m)) => m,
-                    Some(InitStop::View) | None => "",
+                    Some(InitStop::View | InitStop::Constraint(_)) | None => "",
                 }),
                 runtime: std::ptr::null(),
                 pruned: if m.pruned_checks {
@@ -2365,6 +2389,10 @@ mod tests {
                 },
                 decode_overflow_var: Some(Self::decode_overflow),
                 overflow_next: Some(Self::overflow_next),
+                init_constraint_error: str_ref(match P::meta().init_error {
+                    Some(InitStop::Constraint(m)) => m,
+                    Some(InitStop::View | InitStop::Eval(_)) | None => "",
+                }),
             }))
         }
     }
@@ -2543,7 +2571,7 @@ mod tests {
         };
         let want = run(&args(Some(P::meta().name), false));
         // the division by zero is an error TLC raises too, site 0
-        assert_eq!(want.json["violation"], json!({"kind": "evaluation error", "name": "Div", "site": 0}));
+        assert_eq!(want.json["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0}));
         unsafe { install(Bridge::<P>::vtable(true), None, P::meta().code) }.unwrap();
         let named = run(&args(None, true));
         assert_eq!(named.json["violation"], want.json["violation"]);
@@ -2558,7 +2586,7 @@ mod tests {
             install(vt, None, P::meta().code).unwrap();
         }
         let old = run(&args(None, true));
-        assert_eq!(old.json["violation"], json!({"kind": "evaluation error", "name": "Div"}));
+        assert_eq!(old.json["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module"}));
         assert_eq!(old.text, want.text);
         let unnamed = |edit: &dyn Fn(&mut ModelVTable)| {
             let vt = Bridge::<P>::vtable(true).cast_mut();

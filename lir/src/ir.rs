@@ -913,6 +913,10 @@ pub struct Meta {
     /// those states are checked, or empty where none does
     #[serde(default)]
     pub init_error: String,
+    /// TLC's error evaluating a CONSTRAINT on the initial state after the last of `init`, which
+    /// stops the run once those states are checked, or empty where none does
+    #[serde(default)]
+    pub init_constraint_error: String,
 }
 
 /// The liveness pass a model's PROPERTIES need, as the generator's `live` module gives it

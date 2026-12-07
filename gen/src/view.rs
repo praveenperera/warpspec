@@ -27,7 +27,7 @@ use warpspec_syntax::lower::{Ast, Def};
 
 use crate::alias::{Aliased, const_bool, print};
 use crate::const_eval::to_tlc_string;
-use crate::cv::{CV, EVAL_ERROR};
+use crate::cv::CV;
 use crate::stage::{Cx, Gen, V};
 
 /// The cfg's VIEW, as `-view` prints a state through it
@@ -153,11 +153,12 @@ impl View {
             ..Default::default()
         };
         let v =
-            g.ev(&mut cx, &None, &self.def.body)
-                .map_err(|m| match m.strip_prefix(EVAL_ERROR) {
+            g.ev(&mut cx, &None, &self.def.body).map_err(|m| {
+                match crate::cv::eval_message(&m) {
                     Some(m) => Unprinted::Fails(m.to_string()),
                     None => cannot(&m),
-                })?;
+                }
+            })?;
         if let Some(m) = cx.failed.take() {
             return Err(Unprinted::Fails(m));
         }

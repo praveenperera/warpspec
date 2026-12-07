@@ -464,7 +464,7 @@ fn evaluate(
     let mut body = json!({ "states": req.states, "steps": req.steps, "view": view });
     // the generator replays the ASSUMEs as the model's generation saw them run
     if let Some(r) = &check.assumed_io {
-        body["assumed_io"] = serde_json::from_str(r).unwrap_or(Value::Null);
+        body["assumed_io"] = r.clone();
     }
     std::fs::write(&input, body.to_string())
         .map_err(|e| format!("{what}: write {}: {e}", input.display()))?;

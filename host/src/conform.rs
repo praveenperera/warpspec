@@ -133,6 +133,7 @@ struct Failed {
 /// What the run checks along the log
 struct Checks {
     invariants: bool,
+    state_atoms: bool,
     init: &'static [(&'static str, u32)],
     action: &'static [(&'static str, u32)],
 }
@@ -144,6 +145,7 @@ impl Checks {
         let props = !c.no_invariants && !args.skip_liveness && live.on;
         Self {
             invariants: !c.no_invariants,
+            state_atoms: props && (!live.init.is_empty() || live.state_atoms > 0),
             init: if props { live.init } else { &[] },
             action: if props { live.action } else { &[] },
         }
@@ -440,7 +442,9 @@ impl<P: Spec> Engine<'_, P> {
     }
 
     /// The first failure among the nodes from `first` on, which hold every state kept since
-    /// the frontier: each after its parent, so the earliest failure on a path is found first
+    /// the frontier: each after its parent, so the earliest failure on a path is found first.
+    /// Each state's checks run in TLC's order: an initial state's temporal atoms as TLC adds
+    /// it, then the invariants, then its initial predicates, or a successor's implied actions
     fn check_from(&mut self, first: usize) -> Result<Option<Failed>> {
         let live = &P::meta().live;
         let mut state_bits = vec![0u64; live.state_atoms.div_ceil(64).max(1)];
@@ -448,44 +452,14 @@ impl<P: Spec> Engine<'_, P> {
         let holds = |bits: &[u64], atom: u32| bits[atom as usize / 64] >> (atom % 64) & 1 == 1;
         for id in first..self.nodes.len() {
             let n = &self.nodes[id];
-            match (n.via, n.parent) {
-                (Via::Init, _) if !self.checks.init.is_empty() => {
-                    at_level(0);
-                    // the initial predicates in cfg order, up to the first false result or
-                    // error, so neither an error in a later initial predicate nor one in a
-                    // temporal property's atom masks an earlier false initial predicate
-                    match crate::init_order::init_props::<P>(&n.state, &mut state_bits) {
-                        // conform runs no liveness pass after Init, so an error in a temporal
-                        // property's state atom still stops the run once they all hold
-                        crate::init_order::InitPropCheck::Holds => {
-                            state_bits.fill(0);
-                            let failed = P::live_state(&n.state, true, &mut state_bits);
-                            if failed != 0 {
-                                return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.init, failed - 1) }));
-                            }
-                        }
-                        crate::init_order::InitPropCheck::Violated(k) => {
-                            return Ok(Some(Failed { node: id, kind: "initial-state property", name: self.checks.init[k].0.to_string() }));
-                        }
-                        crate::init_order::InitPropCheck::Error(code) => {
-                            return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.init, code - 1) }));
-                        }
-                    }
+            if matches!(n.via, Via::Init) && self.checks.state_atoms {
+                at_level(0);
+                // an error in a temporal property's atom TLC evaluates as it adds the initial
+                // state ends its run before it checks the state's invariants or initial
+                // predicates; a `[]<>p`'s atom it first evaluates later, which conform never does
+                if let Some(failed) = crate::init_order::temporal_error::<P>(&n.state, &mut state_bits) {
+                    return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.init, failed - 1) }));
                 }
-                (Via::Slot(_), Some(parent)) if !self.checks.action.is_empty() => {
-                    step_bits.fill(0);
-                    at_level(n.level - 1);
-                    let failed = P::live_step(&self.nodes[parent].state, &self.nodes[id].state, true, &mut step_bits);
-                    // the `[][A]_v` atoms are evaluated before any other, so an error in another
-                    // (an unchecked temporal property's) leaves them all known
-                    if failed != 0 && self.checks.action.iter().any(|(_, a)| *a == failed - 1) {
-                        return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.action, failed - 1) }));
-                    }
-                    if let Some((p, _)) = self.checks.action.iter().find(|(_, a)| !holds(&step_bits, *a)) {
-                        return Ok(Some(Failed { node: id, kind: "action property", name: p.to_string() }));
-                    }
-                }
-                _ => {}
             }
             // a stuttering step repeats a state already checked
             if self.checks.invariants && !matches!(n.via, Via::Stutter) {
@@ -500,6 +474,42 @@ impl<P: Spec> Engine<'_, P> {
                     };
                     return Ok(Some(Failed { node: id, kind, name: name.to_string() }));
                 }
+            }
+            match (n.via, n.parent) {
+                (Via::Init, _) if self.checks.state_atoms => {
+                    state_bits.fill(0);
+                    at_level(0);
+                    // initial-state conjuncts are evaluated in cfg order, stopping at an error,
+                    // so walking cfg order reports whichever fails or errs first
+                    let failed = P::live_state(&n.state, true, &mut state_bits);
+                    for &(p, a) in self.checks.init {
+                        if failed == a + 1 {
+                            return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.init, a) }));
+                        }
+                        if !holds(&state_bits, a) {
+                            return Ok(Some(Failed { node: id, kind: "initial-state property", name: p.to_string() }));
+                        }
+                    }
+                    if failed != 0 {
+                        return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.init, failed - 1) }));
+                    }
+                }
+                (Via::Slot(_), Some(parent)) if !self.checks.action.is_empty() => {
+                    step_bits.fill(0);
+                    at_level(n.level - 1);
+                    let failed = P::live_step(&self.nodes[parent].state, &self.nodes[id].state, true, &mut step_bits);
+                    // the `[][A]_v` atoms are evaluated first in cfg order, stopping at an error,
+                    // so walking cfg order reports whichever fails or errs first
+                    for &(p, a) in self.checks.action {
+                        if failed == a + 1 {
+                            return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.action, a) }));
+                        }
+                        if !holds(&step_bits, a) {
+                            return Ok(Some(Failed { node: id, kind: "action property", name: p.to_string() }));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         Ok(None)

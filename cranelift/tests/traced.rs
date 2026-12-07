@@ -27,6 +27,10 @@ mod pruning_fault;
 
 type Edges = Vec<(u32, Vec<u64>)>;
 
+/// The site a model names for an error TLC raises on a successor it has already counted as
+/// generated, such as one a CONSTRAINT raises; the generator's and the host's `GENERATED_SITE`
+const GENERATED_SITE: u64 = u64::MAX - 5;
+
 /// Walks the states `rust` reaches from `init` (up to `limit`), comparing each state's
 /// traced successors and first overflowing slot under both builds; returns the states
 /// compared
@@ -131,16 +135,23 @@ fn overflow_slot_matches_rustc() {
             .map(|f| names[f.slot() as usize])
     };
     assert_eq!((at(0), at(1), at(2)), (None, None, Some("Div")));
-    // a division by zero is an error TLC raises, not a value outside the encoding, and
-    // `build` leaves it as site 0
+    // a division by zero is an error the Integers module raises, not a value outside the
+    // encoding, and `build` leaves it as site 0
     let Some(FirstFailure::Overflow { fault, site, .. }) = traced.first_failure(&[2], None) else {
         panic!("Div fails from x = 2");
     };
-    assert_eq!((fault, site), (Some(trace_overflow::FAULT_EVAL), 0));
+    assert_eq!(
+        (fault, site),
+        (
+            Some(trace_overflow::FAULT_EVAL | trace_overflow::FAULT_MODULE),
+            0
+        )
+    );
 }
 
-/// Pruning faults carry FAULT_CONSTRAINT / FAULT_ACTION_CONSTRAINT in `first_failure`, and
-/// `first_failure_skipping(..., FAULT_PRUNING)` skips them so trace rebuild ignores pruning checks
+/// Pruning faults carry FAULT_CONSTRAINT / FAULT_ACTION_CONSTRAINT and GENERATED_SITE in
+/// `first_failure`, and `first_failure_skipping(..., FAULT_PRUNING)` skips them so trace
+/// rebuild ignores pruning checks
 #[test]
 fn pruning_fault_matches_rustc() {
     let init: Vec<Vec<u64>> = trace_constraint_fault::INIT
@@ -164,7 +175,7 @@ fn pruning_fault_matches_rustc() {
         (fault, site),
         (
             Some(pruning_fault::FAULT_ASSERT | pruning_fault::FAULT_CONSTRAINT),
-            0
+            GENERATED_SITE
         )
     );
     assert_eq!(
@@ -177,8 +188,12 @@ fn pruning_fault_matches_rustc() {
     assert_eq!(
         (fault, site),
         (
-            Some(pruning_fault::FAULT_EVAL | pruning_fault::FAULT_ACTION_CONSTRAINT),
-            0
+            Some(
+                pruning_fault::FAULT_EVAL
+                    | pruning_fault::FAULT_ACTION_CONSTRAINT
+                    | pruning_fault::FAULT_MODULE
+            ),
+            GENERATED_SITE
         )
     );
     assert_eq!(

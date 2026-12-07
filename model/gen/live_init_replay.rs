@@ -81,6 +81,10 @@ pub const FAULT_CONSTRAINT: u32 = 4;
 pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
 /// Mask for either pruning check (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`)
 pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
+/// Set beside FAULT_EVAL where a standard module's operator raised the error, which TLC's
+/// breadth-first search exits on with its generic code. One line, as the host's checkpoint
+/// identity leaves exactly this line out, so a model that never sets it keeps its identity
+#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -682,7 +686,7 @@ pub mod live {
             let v3: i64 = (v2 as i64) + 0;
             let v4: i64 = v3.wrapping_sub(v3);
             if !(v4 != 0) {
-                return FAULT_EVAL;
+                return FAULT_EVAL | FAULT_MODULE;
             }
         }
         0

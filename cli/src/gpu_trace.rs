@@ -349,22 +349,18 @@ pub fn finish(
             if *site != Some(tla_gpu_host::generated::TRUNCATED_SITE) =>
         {
             let pruning = tla_gpu_host::generated::FAULT_PRUNING;
-            match cpu_fault(rs, last).map(|c| (c & !pruning, c & pruning != 0)) {
+            match cpu_fault(rs, last) {
                 // TLC generated the successor whose CONSTRAINT or ACTION_CONSTRAINT check
                 // raised the error, and its trace ends there, at a state the GPU trace does not
                 // decode
-                Some((warpspec_trace::FAULT_ASSERT | warpspec_trace::FAULT_EVAL, true)) => {
+                Some(c) if c & pruning != 0 && warpspec_trace::Raised::of_fault(c).is_some() => {
                     return Err(NoTrace::Gpu(
                         "the error came from a CONSTRAINT or ACTION_CONSTRAINT check on a successor, which the GPU trace does not show".into(),
                     ));
                 }
-                Some((warpspec_trace::FAULT_ASSERT, false)) => {
-                    Some(Failure::Raised { assert: true })
-                }
-                Some((warpspec_trace::FAULT_EVAL, false)) => {
-                    Some(Failure::Raised { assert: false })
-                }
-                _ => None,
+                c => c
+                    .and_then(warpspec_trace::Raised::of_fault)
+                    .map(Failure::Raised),
             }
         }
         _ => None,
@@ -579,7 +575,7 @@ mod tests {
         assert_eq!(cpu_fault(&family, &init), None);
         assert_eq!(
             cpu_fault(&dir.join("trace_overflow.rs"), &[2]),
-            Some(warpspec_trace::FAULT_EVAL)
+            Some(warpspec_trace::FAULT_EVAL | warpspec_trace::FAULT_MODULE)
         );
     }
 
@@ -704,7 +700,8 @@ mod tests {
         )
         .expect("layout builds");
         // x = 0 hits state CONSTRAINT Assert (FAULT_ASSERT | FAULT_CONSTRAINT = 7), and x = 1
-        // hits ACTION_CONSTRAINT div-by-zero (FAULT_EVAL | FAULT_ACTION_CONSTRAINT = 10)
+        // hits ACTION_CONSTRAINT div-by-zero, which the Integers module raises
+        // (FAULT_EVAL | FAULT_ACTION_CONSTRAINT | FAULT_MODULE = 26)
         for (x, slot, want_code) in [
             (
                 0u64,
@@ -714,7 +711,9 @@ mod tests {
             (
                 1u64,
                 2u32,
-                warpspec_trace::FAULT_EVAL | tla_gpu_host::generated::FAULT_ACTION_CONSTRAINT,
+                warpspec_trace::FAULT_EVAL
+                    | tla_gpu_host::generated::FAULT_ACTION_CONSTRAINT
+                    | tla_gpu_host::generated::FAULT_MODULE,
             ),
         ] {
             assert_eq!(cpu_fault(&rs, &[x]), Some(want_code), "x = {x}");

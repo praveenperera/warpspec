@@ -110,6 +110,63 @@ pub(crate) fn load_for_tlc(
     load_with(path, library, Some(TLC_TRACE))
 }
 
+/// All on-disk module file paths the spec at `path` imports with `library`: a module that is
+/// missing, fails to parse or imports itself is skipped, so the files the spec's other
+/// imports resolve to are still listed
+pub fn resolved_paths(path: &Path, library: &Library) -> Vec<PathBuf> {
+    probe_paths(path, library, None).0
+}
+
+/// Every on-disk path the loader probes while resolving the imports of `path` with `library`
+/// (including `_TLCTrace` and its extensions, and empty search-path slots where creating a
+/// new file would shadow a later directory or a built-in module)
+pub fn searched_paths(path: &Path, library: &Library) -> Vec<PathBuf> {
+    let (mut paths, searched) = probe_paths(path, library, Some(TLC_TRACE));
+    paths.extend(searched);
+    paths
+}
+
+fn probe_paths(
+    path: &Path,
+    library: &Library,
+    extra: Option<&str>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let root_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let Some(root_src) = read_source(path) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut spec = Spec {
+        dirs: library
+            .path()
+            .iter()
+            .map(|dir| match dir {
+                SearchDir::RootDir => root_dir.clone(),
+                SearchDir::Dir(d) => d.clone(),
+            })
+            .collect(),
+        root_src: root_src.clone(),
+        root_path: path.to_path_buf(),
+        modules: library
+            .modules()
+            .map(|(name, src)| (name.to_owned(), src.to_owned()))
+            .collect(),
+        units: Vec::new(),
+        by_name: HashMap::new(),
+        mods: Vec::new(),
+        resolved_files: Vec::new(),
+        searched_files: Vec::new(),
+        skipped: Some(HashSet::new()),
+    };
+    let beside: Vec<&str> = library.beside_root().iter().map(String::as_str).collect();
+    let extra: Vec<&str> = extra.into_iter().collect();
+    let _ = spec.load(&stem, path, root_src, &extra, &beside);
+    (spec.resolved_files, spec.searched_files)
+}
+
 /// `load`, with the root module extending the library's root extensions and then `extra`
 /// after the modules it lists
 fn load_with(
@@ -151,6 +208,9 @@ fn load_with(
         units: Vec::new(),
         by_name: HashMap::new(),
         mods: Vec::new(),
+        resolved_files: Vec::new(),
+        searched_files: Vec::new(),
+        skipped: None,
     };
     let beside: Vec<&str> = library.beside_root().iter().map(String::as_str).collect();
     let extra: Vec<&str> = extra.into_iter().collect();
@@ -211,6 +271,15 @@ struct Spec {
     units: Vec<ParseUnit>,
     by_name: HashMap<Rc<str>, usize>,
     mods: Vec<ModPtr>,
+    /// On-disk files resolved during loading, recorded before parsing so broken modules stay listed
+    resolved_files: Vec<PathBuf>,
+    /// Every search-path candidate probed before resolving an imported module, including empty
+    /// slots where creating a file would shadow a later directory or a standard module
+    searched_files: Vec<PathBuf>,
+    /// None loads as SANY does, stopping at the first module it cannot load; Some looks on
+    /// past such a module for every file the spec's other imports resolve to, holding the
+    /// names it could not load, which no context binds
+    skipped: Option<HashSet<Rc<str>>>,
 }
 
 /// What the next pass of `loadSpec`'s loop resolves
@@ -268,14 +337,31 @@ impl Spec {
             };
             let unit = match self.by_name.get(&name) {
                 Some(&unit) => unit,
-                None => self.find_unit(&name, extender)?,
+                None => match self.find_unit(&name, extender) {
+                    Ok(unit) => unit,
+                    Err(e) => match &mut self.skipped {
+                        Some(skipped) => {
+                            skipped.insert(name);
+                            continue;
+                        }
+                        None => return Err(e),
+                    },
+                },
             };
             let referrer = self.mods[extender].unit;
             match next {
                 Next::Extension => self.units[referrer].extendees.push(unit),
                 Next::Instantiation => self.units[referrer].instancees.push(unit),
             }
-            self.non_circularity(unit)?;
+            if let Err(e) = self.non_circularity(unit) {
+                match &mut self.skipped {
+                    Some(skipped) => {
+                        skipped.insert(name);
+                        continue;
+                    }
+                    None => return Err(e),
+                }
+            }
             let unit_root = self.units[unit].root;
             let unit_name = self.units[unit].file.name.clone();
             match next {
@@ -308,11 +394,15 @@ impl Spec {
     fn find_unit(&mut self, name: &str, importer: ModId) -> Result<usize, Diagnostic> {
         // SANY takes the first path that exists, so one it then cannot read (a directory, say)
         // is a missing module rather than a reason to try the standard modules
-        let local = self
-            .dirs
-            .iter()
-            .map(|dir| dir.join(format!("{name}.tla")))
-            .find(|path| path.exists());
+        let mut local = None;
+        for dir in &self.dirs {
+            let candidate = dir.join(format!("{name}.tla"));
+            self.searched_files.push(candidate.clone());
+            if candidate.exists() {
+                local = Some(candidate);
+                break;
+            }
+        }
         let found = match local {
             Some(path) => read_source(&path).map(|src| (Cow::Owned(src), false, Some(path))),
             None => self
@@ -350,6 +440,9 @@ impl Spec {
         standard: bool,
         path: Option<PathBuf>,
     ) -> Result<usize, Diagnostic> {
+        if let Some(p) = &path {
+            self.resolved_files.push(p.clone());
+        }
         let name: Rc<str> = Rc::from(name);
         let parsed = if standard {
             parse_standard(&name, &src)
@@ -466,7 +559,7 @@ impl Spec {
         if let Some(name) = module
             .extends
             .iter()
-            .find(|name| !module.context.contains_key(*name))
+            .find(|name| !module.context.contains_key(*name) && !self.was_skipped(name))
         {
             return Some((name.clone(), current));
         }
@@ -495,6 +588,7 @@ impl Spec {
         let module = &self.mods[current];
         if let Some(name) = module.instances.iter().find(|name| {
             !module.context.contains_key(*name)
+                && !self.was_skipped(name)
                 && !module
                     .internal_instances
                     .iter()
@@ -512,6 +606,11 @@ impl Spec {
             .collect();
         next.into_iter()
             .find_map(|next| self.unresolved_instantiation(next, visited))
+    }
+
+    /// Whether a look past unloadable modules skipped `name`
+    fn was_skipped(&self, name: &str) -> bool {
+        self.skipped.as_ref().is_some_and(|s| s.contains(name))
     }
 
     /// `getModulesIndirectlyExtending`: `module` and every module that extends it, directly or

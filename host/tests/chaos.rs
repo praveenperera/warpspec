@@ -543,6 +543,7 @@ fn violations_stop_at_the_same_depth_with_a_valid_trace() {
                 .is_some_and(Vec::is_empty)
         })
     });
+    // TLC meets x = 1 first and reports B there, though A has the lower code
     agree("trace_twoinv", s, "invariant B at 2", twoinv_valid);
     // both processes hold one lock and wait on the other's
     agree("trace_deadlock", s, "deadlock at 3", deadlock_valid);

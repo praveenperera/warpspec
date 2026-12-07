@@ -1,5 +1,6 @@
 //! Counterexample traces for any warpspec backend, with no code compiled per spec
 //!
+//! - [`gen_meta`]: what a `tla-gpu-gen` run tells warpspec, as typed JSON
 //! - [`layout`]: the self-describing state layout the generator writes beside a lowered
 //!   model, which decodes a state's words into TLA+ values
 //! - [`value`]: those values, printed as TLC prints them and as the runner's JSON
@@ -13,6 +14,7 @@
 //! The output matches the CPU runner's (host/src/trace.rs), which compiles the same decoders
 //! into each generated model
 
+pub mod gen_meta;
 pub mod lasso;
 pub mod layout;
 pub mod render;
@@ -22,7 +24,9 @@ pub mod value;
 
 pub use lasso::{Lasso, render_initial, render_lasso};
 pub use layout::Layout;
-pub use render::{FAULT_ASSERT, FAULT_EVAL, Failure, InvKind, Rendered, render};
+pub use render::{
+    FAULT_ASSERT, FAULT_EVAL, FAULT_KIND, FAULT_MODULE, Failure, InvKind, Raised, Rendered, render,
+};
 pub use search::{
     DEFAULT_LIMIT, End, Expand, Expansion, FirstInvariant, Path, PrunedEnd, PrunedKid, States,
     Target, label, pruned_init, reconstruct, reconstruct_first_invariant,
@@ -30,11 +34,11 @@ pub use search::{
 pub use value::Val;
 
 /// The version of what `tla-gpu-gen` writes for warpspec to read: the generated model's
-/// source and action walk, overflow sites, `no-next-action` line and liveness order, the layout
-/// beside a lowering and the LIR. Given `--contract`, the generator prints it first
-/// (`contract: N`), and warpspec refuses a generator that prints another or none, which would
-/// write what warpspec misreads, such as a first state word that is no overflow site. Bump it
-/// with any change that either side reads differently. It moves apart from the model ABI
+/// source and action walk, overflow sites, liveness order, the layout beside a lowering, the
+/// LIR and the `--meta-out` record ([`gen_meta::GenMeta`]), which names it first. warpspec
+/// refuses a generator whose record names another or that writes none, which would write what
+/// warpspec misreads, such as a first state word that is no overflow site. Bump it with any
+/// change that either side reads differently. It moves apart from the model ABI
 /// (`warpspec_abi.h`), whose older versions a `--lib` model may still be built against
 ///
 /// - 2: liveness tables list `TABLEAU_ATOMS` and models emit `live::tableau` for VIEW liveness
@@ -57,4 +61,8 @@ pub use value::Val;
 ///   `--parse-module`, `--eval-postcondition`, `--picked-seed`, `--fp`, `--simulate-num`,
 ///   `--simulate-depth`, `--workers` and `--no-deadlock`, and `--seed` given only when the
 ///   command line gave one
-pub const GENERATOR_CONTRACT: u32 = 7;
+/// - 8: the typed `--meta-out` record in place of the `contract:`, `no-next-action` and
+///   failure lines on stderr, `FAULT_MODULE` for an error a standard module's operator raises,
+///   `INIT_CONSTRAINT_ERROR` for an initial state's CONSTRAINT that raises, and the startup
+///   I/O record a postcondition or `--explain-error` replays
+pub const GENERATOR_CONTRACT: u32 = 8;

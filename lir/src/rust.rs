@@ -133,6 +133,7 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         prints: m.consts.contains_key("RT_PRINTS") && m.int_const("RT_PRINTS")? != 0,
         optimized: false,
         init_error: m.init_error.clone(),
+        init_constraint_error: m.init_constraint_error.clone(),
     };
     // the atoms only the liveness pass reads: outside the subset, they are left out with the
     // reason, so the safety search still lowers
@@ -625,6 +626,8 @@ struct ModuleCx {
     invariant_names: Vec<String>,
     /// `INIT_EVAL_ERROR`, which a model from an older generator leaves out
     init_error: String,
+    /// `INIT_CONSTRAINT_ERROR`, which a model from an older generator leaves out
+    init_constraint_error: String,
     /// The `live` module when the PROPERTIES need the liveness pass, or why it is outside the
     /// subset
     live: Option<R<LiveCode>>,
@@ -1037,6 +1040,16 @@ impl ModuleCx {
                     return Err("INIT_EVAL_ERROR is not a string".into());
                 };
                 self.init_error = s.value();
+                return Ok(());
+            }
+            "INIT_CONSTRAINT_ERROR" => {
+                let SynExpr::Lit(syn::ExprLit {
+                    lit: Lit::Str(s), ..
+                }) = &*c.expr
+                else {
+                    return Err("INIT_CONSTRAINT_ERROR is not a string".into());
+                };
+                self.init_constraint_error = s.value();
                 return Ok(());
             }
             "INVARIANT_NAMES" | "VAR_NAMES" | "SLOT_NAMES" => {

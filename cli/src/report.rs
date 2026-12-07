@@ -135,7 +135,9 @@ impl Rebuild {
                 "tlc2.tool.EvalException",
                 "The first argument of Assert evaluated to FALSE rebuilding the trace's last step.",
             ),
-            crate::outcome::TraceRebuild::Raised(crate::outcome::Raised::Error) => (
+            crate::outcome::TraceRebuild::Raised(
+                crate::outcome::Raised::Error | crate::outcome::Raised::Module,
+            ) => (
                 "tlc2.tool.EvalException",
                 "Evaluating the action of the trace's last step failed rebuilding that step.",
             ),
@@ -289,26 +291,9 @@ impl Draft {
 }
 
 impl Report {
-    /// TLC's exit code for this report, accounting for search mode (DFID and simulation exit
-    /// 255 on Next/constraint assertions and constraint errors, and simulation exits 151 on a
-    /// constant cfg POSTCONDITION)
+    /// TLC's exit code for this report, which depends on how it searched; simulation exits 151
+    /// on a constant cfg POSTCONDITION
     pub fn exit_code(&self) -> u8 {
-        if matches!(self.draft.mode, Mode::Dfid | Mode::Simulate)
-            && matches!(
-                self.verdict,
-                Verdict::Error(
-                    EvalError::Next {
-                        raised: Raised::Assert,
-                        ..
-                    } | EvalError::Next {
-                        stage: CheckStage::Constraint | CheckStage::ActionConstraint,
-                        ..
-                    }
-                )
-            )
-        {
-            return 255;
-        }
         if self.draft.mode == Mode::Simulate
             && self
                 .draft
@@ -319,7 +304,7 @@ impl Report {
         {
             return 151;
         }
-        self.verdict.exit_code()
+        self.verdict.exit_code(self.draft.mode)
     }
 
     pub fn to_json(&self) -> Value {
@@ -371,7 +356,7 @@ impl Report {
                         ..
                     } => ("assert", None),
                     EvalError::Next {
-                        raised: Raised::Error,
+                        raised: Raised::Error | Raised::Module,
                         ..
                     } => ("next_evaluation", None),
                     EvalError::Composed { .. } => ("composed_evaluation", None),
@@ -381,7 +366,7 @@ impl Report {
                         ..
                     } => ("action_property_assert", None),
                     EvalError::ActionProperty {
-                        raised: Raised::Error,
+                        raised: Raised::Error | Raised::Module,
                         ..
                     } => ("action_property_evaluation", None),
                     EvalError::Init(_) => ("init_evaluation", None),
@@ -889,13 +874,13 @@ fn found_line(f: &Found) -> String {
                 (Raised::Assert, CheckStage::ActionConstraint) => format!(
                     "The first argument of Assert evaluated to FALSE evaluating the ACTION_CONSTRAINT on a successor{with} in"
                 ),
-                (Raised::Error, CheckStage::Next) => {
+                (Raised::Error | Raised::Module, CheckStage::Next) => {
                     format!("Evaluating a successor{with} failed in")
                 }
-                (Raised::Error, CheckStage::Constraint) => {
+                (Raised::Error | Raised::Module, CheckStage::Constraint) => {
                     format!("Evaluating the CONSTRAINT on a successor{with} failed in")
                 }
-                (Raised::Error, CheckStage::ActionConstraint) => {
+                (Raised::Error | Raised::Module, CheckStage::ActionConstraint) => {
                     format!("Evaluating the ACTION_CONSTRAINT on a successor{with} failed in")
                 }
             }
@@ -1173,13 +1158,13 @@ pub fn describe(v: &Verdict) -> String {
                 (Raised::Assert, CheckStage::ActionConstraint) => format!(
                     "Error: The first argument of Assert evaluated to FALSE evaluating the ACTION_CONSTRAINT on a successor{with}."
                 ),
-                (Raised::Error, CheckStage::Next) => {
+                (Raised::Error | Raised::Module, CheckStage::Next) => {
                     format!("Error: Evaluating Next failed computing a successor{with}.")
                 }
-                (Raised::Error, CheckStage::Constraint) => {
+                (Raised::Error | Raised::Module, CheckStage::Constraint) => {
                     format!("Error: Evaluating the CONSTRAINT failed on a successor{with}.")
                 }
-                (Raised::Error, CheckStage::ActionConstraint) => format!(
+                (Raised::Error | Raised::Module, CheckStage::ActionConstraint) => format!(
                     "Error: Evaluating the ACTION_CONSTRAINT failed on a successor{with}."
                 ),
             }
@@ -1191,7 +1176,7 @@ pub fn describe(v: &Verdict) -> String {
         },
         Verdict::Error(EvalError::ActionProperty { property, raised }) => match raised {
             Raised::Assert => format!("Error: Evaluating action property {property} failed: the first argument of Assert evaluated to FALSE."),
-            Raised::Error => format!("Error: Evaluating action property {property} failed."),
+            Raised::Error | Raised::Module => format!("Error: Evaluating action property {property} failed."),
         },
         Verdict::Error(EvalError::InvariantLevel(n)) => format!("Error: The invariant {n} is not a state predicate (one with no primes or temporal operators)."),
         Verdict::Error(EvalError::Tautology) => "Error: Temporal formula is a tautology (its negation is unsatisfiable).".to_string(),
@@ -1202,7 +1187,7 @@ pub fn describe(v: &Verdict) -> String {
         }
         Verdict::Error(EvalError::LivenessAtom { atom, raised }) => match raised {
             Some(Raised::Assert) => format!("Error: Evaluating the liveness check {atom} failed: the first argument of Assert evaluated to FALSE."),
-            Some(Raised::Error) | None => format!("Error: Evaluating the liveness check {atom} failed."),
+            Some(Raised::Error | Raised::Module) | None => format!("Error: Evaluating the liveness check {atom} failed."),
         },
         Verdict::Error(EvalError::NoNextAction) => "Error: No next state actions defined to generate successor states from.".to_string(),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a), .. })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed."),
@@ -1254,7 +1239,7 @@ pub fn eval_hint(
         ),
         (
             EvalError::LivenessAtom {
-                raised: Some(Raised::Error) | None,
+                raised: Some(Raised::Error | Raised::Module) | None,
                 ..
             },
             _,
@@ -1281,12 +1266,12 @@ pub fn eval_hint(
         ),
         (
             EvalError::Next {
-                raised: Raised::Error,
+                raised: Raised::Error | Raised::Module,
                 ..
             }
             | EvalError::Composed { .. }
             | EvalError::ActionProperty {
-                raised: Raised::Error,
+                raised: Raised::Error | Raised::Module,
                 ..
             },
             _,

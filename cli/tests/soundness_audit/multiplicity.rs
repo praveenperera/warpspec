@@ -134,7 +134,8 @@ fn slots_counting_past_a_u32_are_no_deadlock() {
 }
 
 /// TLC's integers are 32-bit, and `-2147483648 \div -1` leaves them: an ASSUME fails (exit
-/// 10), Next stops the run as an evaluation error (75, or TLC's own 255 under --tlc-ints)
+/// 10), and Next stops the run with the Integers module's error, exit 255 as in TLC
+/// 2026.11.28, with or without --tlc-ints
 #[test]
 fn min_int_div_minus_one_is_tlc_s_overflow() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -161,7 +162,7 @@ fn min_int_div_minus_one_is_tlc_s_overflow() {
     );
     for backend in BACKENDS {
         let (code, v) = check(&tla, &cfg, backend);
-        assert_eq!(code, Some(75), "{backend}: {v}");
+        assert_eq!(code, Some(255), "{backend}: {v}");
         assert_eq!(v["result"], "error", "{backend}: {v}");
         let out = run(&[
             "check",

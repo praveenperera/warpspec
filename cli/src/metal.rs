@@ -1271,6 +1271,19 @@ pub fn stage(
     report.init_generated = parsed.init_generated;
     let mut verdict = parsed.verdict;
     let stop_err = ran.stop.as_ref().map_or(0, |s| s.err);
+    // a level that failed more than one way goes to the CPU runner, which replays it in TLC's
+    // order: an overflow beside the invariant its level failed may be an error TLC raises,
+    // which every layout raises, rather than a value a wider layout holds
+    let ambiguous = crate::cuda::same_level(&verdict, level_overflow)
+        || ran
+            .stop
+            .as_ref()
+            .is_some_and(|stop| crate::cuda::ambiguous_gpu_stop(&model.meta, stop.err));
+    let settles = if ambiguous || gpu_trace::first_failure_unsettled(&model.meta, &verdict) {
+        crate::cuda::Settles::Cpu
+    } else {
+        crate::cuda::Settles::Gpu
+    };
     // the CPU runner, rerun for the trace, settles the failure among those the GPU's last
     // level found, in TLC's order
     let to_cpu_trace = |report: &mut Draft, verdict: Verdict| {
@@ -1282,12 +1295,9 @@ pub fn stage(
             replay: None,
             view: model.meta.view,
             level_overflow: report.level_overflow,
+            settles,
         })
     };
-    let ambiguous = ran
-        .stop
-        .as_ref()
-        .is_some_and(|stop| crate::cuda::ambiguous_gpu_stop(&model.meta, stop.err));
     if ambiguous {
         return Ok(to_cpu_trace(report, verdict));
     }
@@ -1539,6 +1549,7 @@ fn simulate(
                         view: model.meta.view,
                         // a simulation stops at its behavior's first failure
                         level_overflow: false,
+                        settles: crate::cuda::Settles::Gpu,
                     }));
                 }
                 note_to(
@@ -1689,7 +1700,7 @@ mod tests {
             "status": "property_violated", "kind": "initial", "property": "P",
         });
         let verdict = parse_runner(false, &summary.to_string(), "").verdict;
-        assert_eq!(verdict.exit_code(), 13);
+        assert_eq!(verdict.exit_code(crate::report::Mode::Exhaustive), 13);
         assert!(
             matches!(&verdict, Verdict::PropertyViolated { kind, property, .. } if kind == "initial" && property == "P"),
             "{verdict:?}"

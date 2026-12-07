@@ -142,7 +142,8 @@ pub(crate) fn view_properties(model: &Model, src: Option<&Source>, target: Targe
 /// The blocker for a GPU target when a branch of Init raises TLC's error after the initial
 /// states before it, which the GPU searches do not stop at; none otherwise
 pub(crate) fn init_raises(model: &Model) -> Option<Blocker> {
-    let Some(crate::InitStop::Eval(why)) = &model.init_error else {
+    let Some(crate::InitStop::Eval(why) | crate::InitStop::Constraint(why)) = &model.init_error
+    else {
         return None;
     };
     Some(
@@ -191,6 +192,28 @@ pub(crate) fn asserts(model: &Model) -> Option<Blocker> {
                 "action {action} calls Assert, whose failure the GPU kernels report as an encoding overflow where TLC exits 14"
             ),
             "the CPU runner reports a false Assert as TLC does",
+        )
+        .about(SubjectKind::Operator, action),
+    )
+}
+
+/// The blocker for a GPU target when a CONSTRAINT or ACTION_CONSTRAINT can raise TLC's error on
+/// a successor Next generated: TLC counts that successor and its trace ends in it, while the
+/// kernels report the error as their parent's overflow; none when no such check raises
+pub(crate) fn raises_generated(model: &Model) -> Option<Blocker> {
+    let raises = |checks: &[(String, crate::stage::Kind)]| checks.iter().any(|(_, k)| k.raises());
+    let slot = model.slots.iter().find(|s| {
+        s.constraint.as_ref().is_some_and(|c| raises(&c.checks))
+            || raises(&s.cx.checks[s.ac_from..])
+    })?;
+    let action = slot.label.as_str();
+    Some(
+        Blocker::new(
+            Kind::UnsupportedConstruct,
+            format!(
+                "the CONSTRAINT or ACTION_CONSTRAINT can raise an error on a successor of action {action}, which TLC counts as generated and ends its trace in, where the GPU kernels report an overflow of its parent"
+            ),
+            "the CPU runner counts and prints that successor as TLC does",
         )
         .about(SubjectKind::Operator, action),
     )

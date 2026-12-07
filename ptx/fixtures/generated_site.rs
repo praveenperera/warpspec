@@ -79,6 +79,18 @@ const FORK_SITE: u64 = u64::MAX - 2;
 pub const FAULT_OVERFLOW: u32 = 1;
 pub const FAULT_EVAL: u32 = 2;
 pub const FAULT_ASSERT: u32 = 3;
+/// Set in a `fault` code whose check is the state CONSTRAINT's, on the successor Next built,
+/// so TLC counts that successor as generated and its trace ends there
+pub const FAULT_CONSTRAINT: u32 = 4;
+/// Set in a `fault` code whose check is the ACTION_CONSTRAINT's, on `(source, successor)` Next
+/// built, so TLC counts that successor as generated and its trace ends there
+pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
+/// Mask for either pruning check (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`)
+pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
+/// Set beside FAULT_EVAL where a standard module's operator raised the error, which TLC's
+/// breadth-first search exits on with its generic code. One line, as the host's checkpoint
+/// identity leaves exactly this line out, so a model that never sets it keeps its identity
+#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -184,12 +196,12 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             0
         },
         1 => 'b: {
-            if !(false) { break 'b FAULT_EVAL; }
+            if !(false) { break 'b FAULT_EVAL | FAULT_CONSTRAINT; }
             0
         },
         2 => 'b: {
-            if !(false) { break 'b FAULT_EVAL; }
-            if !(false) { break 'b FAULT_EVAL; }
+            if !(false) { break 'b FAULT_EVAL | FAULT_CONSTRAINT; }
+            if !(false) { break 'b FAULT_EVAL | FAULT_ACTION_CONSTRAINT; }
             0
         },
         _ => FAULT_OVERFLOW,
@@ -254,97 +266,10 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
     n
 }
 
-/// `successors` with the emit code at every slot, the ablation
+/// `successors`: the model was generated without `--inline`, so it has no ablation
 #[inline(always)]
 pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
-    let m = enabled(s);
-    let mut n = 0u32;
-    if (m[0] >> 0) & 1 != 0 {
-        let mut t = *s;
-        let t = &mut t;
-        let r: u32 = 'b: {
-            if !((false)) { t[0] = 18446744073709551610; break 'b (1 << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0x1f) | (5u64 << 0);
-            (1 << 2) | BUILT
-        };
-        let c = r & 3;
-        if c != DISABLED {
-            let wide = r >> 2 == 0;
-            let mut j = if wide { 1 } else { r >> 2 };
-            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
-            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
-            while j > 0 {
-                j -= 1;
-                sink.generated();
-                if c == BUILT {
-                    sink.emit(t);
-                } else if c == OVERFLOW {
-                    sink.overflow();
-                }
-            }
-            if wide {
-                sink.overflow();
-            }
-        }
-    }
-    if (m[0] >> 1) & 1 != 0 {
-        let mut t = *s;
-        let t = &mut t;
-        let r: u32 = 'b: {
-            if !((false)) { t[0] = 18446744073709551610; break 'b (1 << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0x1f) | (3u64 << 0);
-            (1 << 2) | BUILT
-        };
-        let c = r & 3;
-        if c != DISABLED {
-            let wide = r >> 2 == 0;
-            let mut j = if wide { 1 } else { r >> 2 };
-            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
-            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
-            while j > 0 {
-                j -= 1;
-                sink.generated();
-                if c == BUILT {
-                    sink.emit(t);
-                } else if c == OVERFLOW {
-                    sink.overflow();
-                }
-            }
-            if wide {
-                sink.overflow();
-            }
-        }
-    }
-    if (m[0] >> 2) & 1 != 0 {
-        let mut t = *s;
-        let t = &mut t;
-        let r: u32 = 'b: {
-            if !((false)) { t[0] = 18446744073709551610; break 'b (1 << 2) | OVERFLOW; }
-            if !((false)) { t[0] = 18446744073709551610; break 'b (1 << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0x1f) | (4u64 << 0);
-            (1 << 2) | BUILT
-        };
-        let c = r & 3;
-        if c != DISABLED {
-            let wide = r >> 2 == 0;
-            let mut j = if wide { 1 } else { r >> 2 };
-            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
-            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
-            while j > 0 {
-                j -= 1;
-                sink.generated();
-                if c == BUILT {
-                    sink.emit(t);
-                } else if c == OVERFLOW {
-                    sink.overflow();
-                }
-            }
-            if wide {
-                sink.overflow();
-            }
-        }
-    }
-    n
+    successors(s, p, sink)
 }
 
 /// The cfg's INVARIANTs, then its `[]P` PROPERTIES, in the order `invariants_hold` checks them
@@ -622,7 +547,20 @@ pub mod trace {
     /// successor past a CONSTRAINT bound decodes too
     pub fn pruned_var<V: Visit>(s: &State, k: u32, it: &[u64], i: usize, v: &mut V) {
         match k {
-
+            1 => {
+                match i {
+                    0 => { v.int(3); }
+                    1 => { v.open(Kind::Set); v.close(); }
+                    _ => {}
+                }
+            }
+            2 => {
+                match i {
+                    0 => { v.int(4); }
+                    1 => { v.open(Kind::Set); v.close(); }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -651,11 +589,12 @@ pub mod trace {
 
     /// Every build whose action, from `s`, gives a value outside the state encoding or raises
     /// an evaluation error, in the order `successors` makes them, a family's copy by copy, with
-    /// its slot, the `FAULT_*` code of the check that failed and the overflow site it left (0
+    /// its slot, the `FAULT_*` code of the check that failed, the overflow site it left (0
     /// for an error TLC raises, NO_SITE for one that names none, FORK_SITE for a branch count
-    /// past MULT_MAX); with `cuts`, also each pruned successor whose sequence its slot cut
-    /// short, as FAULT_OVERFLOW at TRUNCATED_SITE
-    pub fn overflows<F: FnMut(u32, u32, u64)>(s: &State, cuts: bool, mut f: F) {
+    /// past MULT_MAX) and the cursor its slot started from, which `pruned_var` decodes the
+    /// successor of when the code is flagged FAULT_PRUNING; with `cuts`, also each pruned
+    /// successor whose sequence its slot cut short, as FAULT_OVERFLOW at TRUNCATED_SITE
+    pub fn overflows<F: FnMut(u32, u32, u64, &[u64])>(s: &State, cuts: bool, mut f: F) {
         let m = super::enabled(s);
         let mut w = 0;
         while w < MASK_WORDS {
@@ -668,9 +607,9 @@ pub mod trace {
                 if r & 3 == super::OVERFLOW || (r & 3 != super::DISABLED && r >> 2 == 0) {
                     let site = if r & 3 == super::OVERFLOW { t[0] } else { super::FORK_SITE };
                     let mut t = *s;
-                    f(k, super::fault(s, &mut t, k), site);
+                    f(k, super::fault(s, &mut t, k), site, &[]);
                 } else if cuts && r & 3 == super::CONSTRAINED && super::pruned(s, k, &[]) == super::PRUNED_TRUNCATED {
-                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE);
+                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &[]);
                 }
             }
             w += 1;

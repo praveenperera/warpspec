@@ -737,7 +737,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         crate::init_order::Item::Pruned(j) => (Vec::new(), End::PrunedInit(j)),
     };
     // TLC's simulator scans every initial state's invariants first, its effects running
-    if let Some(stop) = crate::init_order::check_safety::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Every) {
+    if let Some(stop) = crate::init_order::simulator_safety::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Every) {
         let (states, end) = item_end(stop.item);
         let f = Failure {
             trace_id: 0,
@@ -748,6 +748,12 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         };
         return finish::<P>(f, true, traced, summary(&Tally::default(), None));
     }
+    // the CONSTRAINT's effects on the state whose CONSTRAINT or VIEW raises, which TLC makes
+    // before the error stops it, and the registers every behavior starts from
+    crate::rt::start_rest();
+    crate::rt::started();
+    // a CONSTRAINT or VIEW error on a later initial state stops once earlier ones are checked
+    crate::generated::init_error::<P>()?;
 
     // TLC stops on an Init no state satisfies, and a pass over no behavior would claim too much
     if P::init().is_empty() {
@@ -821,6 +827,7 @@ fn finish<P: Spec>(f: Failure<P::St>, initial: bool, traced: bool, mut summary: 
             summary["property"] = json!(property);
             summary["raised"] = json!(match raised {
                 Raised::Assert => "assert",
+                Raised::Module => "module",
                 Raised::Error => "error",
             });
             summary["violation"] = json!({"kind": "action property error", "name": property});
@@ -1023,7 +1030,7 @@ mod tests {
         let (cause, trace, _) = simulate("trace_overflow", 2, SimArgs { num_traces: 50, depth: 100, seed: Some(3), replay: None, refuse_draws: false }).expect_err("Div divides by zero at x = 2");
         assert_eq!(cause, Cause::Overflow);
         let trace = trace.expect("a trace");
-        assert_eq!(trace["violation"], json!({"kind": "evaluation error", "name": "Div", "site": 0}));
+        assert_eq!(trace["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0}));
         // the walk may stutter through Div before x = 2, but it never goes down
         let xs: Vec<i64> = trace["trace"].as_array().expect("trace states").iter().map(|s| s["vars"]["x"].as_i64().expect("x")).collect();
         assert_eq!(xs.first(), Some(&0), "{trace}");

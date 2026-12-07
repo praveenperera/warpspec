@@ -127,9 +127,11 @@ pub fn apply(
         ) if tlc_ints => Site::Next {
             action: action.clone(),
         },
+        // TLC's integer overflow is raised by the Naturals and Integers operators, which a model
+        // may flag as a standard module's error
         Verdict::Error(EvalError::Next {
             action,
-            raised: Raised::Error,
+            raised: Raised::Error | Raised::Module,
             stage,
         }) if tlc_ints => match stage {
             // a simulation's trace ends at the source state, as TLC's simulator's does, so the
@@ -245,6 +247,12 @@ fn evaluate(run: &AfterCheck, request: &Value) -> Result<Value, EvalFailure> {
     let scratch = run.cache.scratch("explain").map_err(|e| format!("{e:#}"))?;
     let input = scratch.path().join("state.json");
     let out = scratch.path().join("explained.json");
+    // the generator replays the startup as the model's generation saw it run, so an error's
+    // evaluation reads the values TLC computed once
+    let mut request = request.clone();
+    if let Some(r) = &run.assumed_io {
+        request["assumed_io"] = r.clone();
+    }
     std::fs::write(&input, request.to_string())
         .map_err(|e| format!("write {}: {e}", input.display()))?;
     run.eval(After::Explain, &input, &out)?;

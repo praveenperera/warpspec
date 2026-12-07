@@ -640,6 +640,7 @@ fn a_register_writing_step_recounts_the_branch_it_took() {
             r"TLCSet(0, 1) /\ (x' = 1)",
             "UNCHANGED <<x, y>>",
             "incomplete_successor",
+            75,
             (2, 1, 0, 1),
         ),
         (
@@ -647,11 +648,12 @@ fn a_register_writing_step_recounts_the_branch_it_took() {
             r"TLCSet(0, 1) /\ (x' = 1 \div y /\ y' = y)",
             "x' = 0",
             "next_evaluation",
+            255,
             (1, 1, 0, 1),
         ),
     ];
     for b in BACKENDS {
-        for (name, then, other, kind, totals) in cases {
+        for (name, then, other, kind, exit, totals) in cases {
             let tla = format!(
                 "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLES x, y\n\
                  Init == x = 0 /\\ y = 0 /\\ TLCSet(0, 0)\n\
@@ -671,9 +673,9 @@ fn a_register_writing_step_recounts_the_branch_it_took() {
             ]);
             let v = json(&out);
             let at = format!("{name} {b}: {v}");
-            // TLC exits 255 on StopAfterWrite8's division by zero, a known gap: warpspec
-            // reports it as its general error (75)
-            assert_eq!(out.status.code(), Some(75), "{at}");
+            // TLC 2.19 exits 255 on StopAfterWrite8's division by zero, which the Integers
+            // module raises
+            assert_eq!(out.status.code(), Some(exit), "{at}");
             assert_eq!(v["error"]["kind"], kind, "{at}");
             assert_eq!(stopped(&v), totals, "{at}");
             assert_eq!(v["trace"][0]["vars"], json!({"x": 0, "y": 0}), "{at}");

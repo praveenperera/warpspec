@@ -909,7 +909,9 @@ impl Frontier {
             if need > self.open.capacity() {
                 // grow by doubling, as push would, but never past one chunk
                 let cap = need.max(self.open.capacity() * 2).min(self.chunk * self.w);
-                self.open.reserve_exact(cap - self.open.len());
+                self.open
+                    .try_reserve_exact(cap - self.open.len())
+                    .map_err(|e| eyre!("the spill queue's open chunk of {cap} words: {e}"))?;
             }
 
             self.open.extend_from_slice(a);

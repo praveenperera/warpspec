@@ -688,7 +688,7 @@ fn unsettled_level(opts: &CheckOptions, draft: &mut Draft, verdict: &mut Verdict
         draft,
         opts,
         format!(
-            "{failed} failed in a level where a successor left the encoding, which may fail an invariant TLC checks first, so the check stops on the overflow"
+            "{failed} failed in a level where a successor left the encoding or raised an error, which TLC may meet before {failed}, so the check stops on the overflow"
         ),
     );
 }
@@ -1275,6 +1275,13 @@ pub(crate) fn prepare(
             Err(f) => Some(Err(f)),
         }) {
         Some(g) => g,
+        // constants that need what a skipped effect gives, such as IOExec's output, build
+        // only by performing it; a print or write the build skipped changes nothing it
+        // computes, so a failure without such a need stands
+        None if opts.build_only => match generate_for(&plan, &backend, zero, Run::Build) {
+            Err(f) if f.withheld => generate_for(&plan, &backend, zero, Run::Check),
+            r => r,
+        },
         None => generate_for(&plan, &backend, zero, Run::Check),
     };
     let Generation {
@@ -1285,18 +1292,33 @@ pub(crate) fn prepare(
         pending: _,
     } = match generation {
         Ok(g) => g,
-        // TLC prints what came before the ASSUME it stops on
+        // TLC prints what came before the ASSUME it stops on, unless this mode cannot keep
+        // TLC's Init check order (e.g. --simulate checks invariants before a CONSTRAINT error)
         Err(f) => {
+            refuse_init_cut(opts, f.init_cut)?;
             report.prints = f.prints;
             return Ok(Prep::Done(*f.verdict));
         }
     };
     report.timings.generate_s = generated.seconds;
-    // TLC ran the ASSUMEs' processes once, so evaluating the POSTCONDITIONs replays what this
-    // generation saw them give
-    if let Some(a) = after.as_mut() {
-        a.assumed_io =
-            (generated.io_record.as_deref()).and_then(|p| std::fs::read_to_string(p).ok());
+    // TLC ran the ASSUMEs' processes once, so the evaluations after the check replay what
+    // this generation saw them give; a record that cannot be read would run them again
+    if let (Some(a), Some(record)) = (after.as_mut(), &generated.io_record) {
+        let text = std::fs::read_to_string(record).map_err(|e| {
+            Stop::new(
+                StopKind::Generation,
+                format!("read the generation's I/O record {}: {e}", record.display()),
+            )
+        })?;
+        a.assumed_io = Some(serde_json::from_str(&text).map_err(|e| {
+            Stop::new(
+                StopKind::Generation,
+                format!(
+                    "parse the generation's I/O record {}: {e}",
+                    record.display()
+                ),
+            )
+        })?);
     }
     // the summary states the cfg's deadlock check, which --no-deadlock overrides at run time
     report.model_summary = generated.summary.as_ref().map(|s| {
@@ -1309,19 +1331,6 @@ pub(crate) fn prepare(
             s.clone()
         }
     });
-    // a tla-gpu-gen older than this warpspec skips an ASSUME it cannot evaluate with a note,
-    // which this one stops on, so a pass never rests on an unchecked ASSUME
-    if let Some(n) = generated
-        .notes
-        .iter()
-        .find(|n| n.starts_with("ASSUME ") && n.contains(" not checked"))
-    {
-        return Err(Stop::new(
-            StopKind::Generation,
-            format!("unsupported: the generator left an ASSUME unchecked ({n})"),
-        )
-        .with_hint("install the tla-gpu-gen released with this warpspec, which stops on it, or point WARPSPEC_GEN at it"));
-    }
     for n in &generated.notes {
         if opts.progress {
             eprintln!("warpspec: note: {n}");
@@ -1339,6 +1348,10 @@ pub(crate) fn prepare(
         .symmetry_liveness
         .filter(|_| liveness_pass)
         .and_then(|r| SymmetryRun::resolve(r, generated.under_symmetry.as_ref()));
+    // the generator settled where TLC's search of the initial states stops and left out
+    // what follows, which TLC's -continue checks too, and which its -dfid and -simulate,
+    // computing all of Init first, partly do
+    refuse_init_cut(opts, generated.init_cut)?;
     report.prints = generated.prints.clone();
     report.overflow_sites = generated.sites.clone();
     report.no_next_action = generated.no_next_action;
@@ -1531,6 +1544,45 @@ pub(crate) fn prepare(
     })))
 }
 
+/// Refuses `--continue`, `--dfid`, or `--simulate` when `cut` says the model's Init, which
+/// stops at TLC's error as the search meets it, leaves out what that mode's Init does
+fn refuse_init_cut(
+    opts: &CheckOptions,
+    cut: warpspec_trace::gen_meta::InitCut,
+) -> Result<(), Stop> {
+    let refused = if opts.simulate.is_some() && cut.constraint_error {
+        Some((
+            "--simulate",
+            "TLC's simulation checks an initial state's invariants before its CONSTRAINT, so a CONSTRAINT error on an initial state can hide an invariant failure that --simulate would report first",
+        ))
+    } else if cut.later_init {
+        let flag = if opts.continue_search {
+            Some("--continue")
+        } else if opts.dfid.is_some() {
+            Some("--dfid")
+        } else if opts.simulate.is_some() {
+            Some("--simulate")
+        } else {
+            None
+        };
+        flag.map(|f| {
+            (
+                f,
+                "the CONSTRAINT raises TLC's error on Init's first state, and TLC's -dfid and -simulate compute all of Init before they check it, as its -continue may go on past it, meeting prints, writes or checks in Init's later branches that the model leaves out",
+            )
+        })
+    } else {
+        None
+    };
+    if let Some((flag, why)) = refused {
+        return Err(
+            Stop::new(StopKind::Generation, format!("unsupported: {why}"))
+                .with_hint(format!("check it without {flag}, or with TLC")),
+        );
+    }
+    Ok(())
+}
+
 /// What generating the model reads, owned so that the CPU's generation can run on a thread
 /// beside the GPU probe while keeping the bundled modules' shared runtime lock alive
 #[derive(Clone)]
@@ -1614,6 +1666,9 @@ enum Run<'a> {
     Speculative(&'a crate::proc::Cancel),
     /// The check's own, which prints and writes them as TLC does
     Check,
+    /// A `--build-only` check's, which runs no search, so it skips them for the check that
+    /// runs the model to make, unless the model cannot be built without them
+    Build,
 }
 
 impl Drop for Speculative {
@@ -1787,7 +1842,22 @@ fn generate_for(
         });
     }
     let (effects, cancel) = match run {
-        Run::Speculative(c) => (EffectMode::Skip { replay: None }, Some(c)),
+        // the check adopts a speculative run that skipped nothing, so its evaluations after
+        // the check replay what it read
+        Run::Speculative(c) => (
+            EffectMode::Skip {
+                replay: None,
+                record: Some(files.scratch.path().join("io.json")),
+            },
+            Some(c),
+        ),
+        Run::Build => (
+            EffectMode::Skip {
+                replay: None,
+                record: None,
+            },
+            None,
+        ),
         // what the constants' files held before this run wrote them stays in the scratch
         // directory, for a second run that lowers the model for the CPU
         Run::Check => (
@@ -1888,6 +1958,7 @@ fn lower_for_cpu(
     // one reads the files as that one found them
     let effects = EffectMode::Skip {
         replay: first.io_record.clone(),
+        record: None,
     };
     let modules = plan.bundled.modules_dir();
     let g = generator::generate(
@@ -2307,7 +2378,8 @@ fn store_model(
 
 /// A step of handing a GPU check's model to the CPU that stopped with `stop`: a GPU check's
 /// verdict stands without the trace the CPU runner would have given, with a note saying why
-/// (after `why`), as the trace is extra; a check with no GPU verdict stops
+/// (after `why`), as the trace is extra; a check with no GPU verdict, or one only the CPU
+/// runner settles, stops
 pub(crate) fn without_trace(
     opts: &CheckOptions,
     report: &mut Draft,
@@ -2315,6 +2387,9 @@ pub(crate) fn without_trace(
     stop: Stop,
     why: &str,
 ) -> Result<Verdict, Stop> {
+    if let Some(unsettled) = found.and_then(|f| f.unsettled(&stop)) {
+        return Err(unsettled);
+    }
     match found {
         Some(found) => {
             note_to(
@@ -2491,6 +2566,7 @@ mod tests {
             replay: Some(0),
             view: false,
             level_overflow: false,
+            settles: crate::cuda::Settles::Gpu,
         };
         let mut report = Draft::new(None);
         let v =
@@ -2513,6 +2589,7 @@ mod tests {
             prints: Vec::new(),
             effects: Default::default(),
             under_symmetry: None,
+            init_cut: Default::default(),
             sites: Vec::new(),
             no_next_action: false,
             seconds: 0.0,

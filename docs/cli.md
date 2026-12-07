@@ -90,7 +90,7 @@ The cfg's `POSTCONDITION`s are checked once the search is done. Its `_POSSIBLE` 
 | `--install-nvrtc` | Download NVRTC without asking when an NVIDIA check needs it |
 | `--json` | Print one JSON object on stdout ([schema](schema/check-v1.json)) |
 | `--quiet`, `-q` | Print no notes and no live progress on stderr |
-| `--cache-dir DIR`, `--cache-max BYTES\|unlimited`, `--no-cache`, `--build-only` | Override the cache directory (`WARPSPEC_CACHE_DIR`; default `~/.cache/warpspec`, or `%LOCALAPPDATA%\warpspec` on Windows), cap managed cache size (`WARPSPEC_CACHE_MAX`; default `128M`), skip the cache, or build without searching |
+| `--cache-dir DIR`, `--cache-max BYTES\|unlimited`, `--no-cache`, `--build-only` | Override the cache directory (`WARPSPEC_CACHE_DIR`; default `~/.cache/warpspec`, or `%LOCALAPPDATA%\warpspec` on Windows), cap managed cache size (`WARPSPEC_CACHE_MAX`; default `128M`), skip the cache, or build without searching (and without the constants' prints and writes, unless the model needs them to generate) |
 
 `warpspec gen Spec.tla Spec.cfg Out.rs` writes only the generated Rust model, to see how a spec was lowered.
 
@@ -198,18 +198,18 @@ A release whose archive has no `tla-gpu-gen` is installed only if its `warpspec`
 | 10 | An `ASSUME` that is false, not a Boolean, or raises an error |
 | 11 | Deadlock |
 | 12 | An invariant, or a `[]P` `PROPERTY`, violated |
-| 13 | A temporal `PROPERTY` violated, or a `PROPERTY` that fails in an initial state or on a step (`[][A]_v`, printed with a counterexample trace unless the failing step leads into a state a `CONSTRAINT` prunes) |
-| 14 | An `Assert` whose first argument is FALSE, evaluating an action, a `[][A]_v` property, or an invariant on a pruned successor in BFS |
-| 75 | An error evaluating Init or an action, or computing a successor, including a value outside its inferred type, an invariant on an initial state, or a core evaluation error in an invariant on a successor `CONSTRAINT` or `ACTION_CONSTRAINT` prunes in BFS |
+| 13 | A temporal `PROPERTY` violated, or a `PROPERTY` that fails in an initial state or on a step (`[][A]_v`, printed with a counterexample trace unless the failing step leads into a state a `CONSTRAINT` prunes); under `--simulate` or `--dfid`, also any error evaluating a `[][A]_v` property |
+| 14 | An `Assert` whose first argument is FALSE in a breadth-first search, evaluating an action, a `CONSTRAINT` or `ACTION_CONSTRAINT` on a successor, a `[][A]_v` property, or an invariant on a successor a `CONSTRAINT` or `ACTION_CONSTRAINT` prunes; a false `Assert` in a temporal property's atom as the search expands a state |
+| 75 | An error of TLC's core evaluator, such as a function applied outside its domain, in a breadth-first search, evaluating Init, an action, a `CONSTRAINT` or `ACTION_CONSTRAINT`, a `[][A]_v` property, or an invariant on a successor a `CONSTRAINT` or `ACTION_CONSTRAINT` prunes; a value outside a successor's inferred type; an error evaluating an invariant on an initial state (outside `--simulate`) |
 | 76 | An error evaluating an invariant on a later state that the constraints keep (or on any later state in `--dfid` or `--simulate`), or an `INVARIANT` that is not a state predicate (it has primes or temporal operators), refused before any state |
 | 77 | `PROPERTY` temporal formulas that simplify to a tautology, refused before any state |
-| 255 | Another error evaluating a `[][A]_v` property, a module evaluation error (such as division by zero or integer overflow) in an invariant on a pruned successor in BFS, or a constant part of a temporal `PROPERTY`, of a fairness condition or of the `SPECIFICATION`'s temporal conjuncts that fails to evaluate or is not a Boolean, which TLC evaluates once before any state |
+| 255 | An error a standard module's operator raises (`\div` or `%` by zero, `Head(<<>>)`, `Tail(<<>>)`, `SubSeq` out of range, `TLCGet` of an unset register, integer overflow) evaluating an action, a `CONSTRAINT` or `ACTION_CONSTRAINT` on a successor, a `[][A]_v` property, or an invariant on a pruned successor, in a breadth-first search; under `--simulate` or `--dfid`, any error computing a successor, a false `Assert` included; under `--simulate`, any error computing the initial states or checking them; another error evaluating a temporal property's atom; a constant part of a temporal `PROPERTY`, of a fairness condition or of the `SPECIFICATION`'s temporal conjuncts that fails to evaluate or is not a Boolean, which TLC evaluates once before any state |
 | 150 | A spec SANY rejects, or a missing spec file |
 | 151 | A cfg TLC rejects: malformed, missing, or naming what the spec does not define |
 | 1 | Anything else that stopped the check: a usage error, an unsupported construct, a full table, a build failure |
 
 `warpspec tlc -continue` exits 0 after invariant violations, as TLC does, and with the code of a deadlock or error that stopped it; `warpspec check --continue` exits with its highest-ranked failure's code.
 
-Differences from TLC remain. A division by zero in an action exits 75 where TLC exits 255 (TLC exits 75 for an action's other errors, such as a function applied outside its domain, and the generated checks do not tell them apart), and a false `Assert` in an invariant under `-continue` exits 76 where TLC exits 14. See [Exit codes and TLC's command line](architecture.md#exit-codes-and-tlcs-command-line).
+Differences from TLC remain. An error that the generator raises through one of its generic checks, rather than at the standard module's operator, exits 75 where TLC may exit 255. A false `Assert` in an invariant under `-continue` exits 76 where TLC exits 14. Under `--dfid`, an error evaluating an invariant on an initial state exits 75 where TLC exits 0. See [Exit codes and TLC's command line](architecture.md#exit-codes-and-tlcs-command-line).
 
 `warpspec sany` uses SANY's codes ([above](#warpspec-sany)), and `warpspec conform` its own ([conform.md](conform.md)).

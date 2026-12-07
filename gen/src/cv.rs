@@ -128,6 +128,11 @@ pub const MAX_LISTED: u128 = 1 << 24;
 /// function outside its domain, as opposed to something the generator cannot lower
 pub const EVAL_ERROR: &str = "evaluation error: ";
 
+/// Follows [`EVAL_ERROR`] in the message of an error a standard module's operator raised,
+/// such as `\div` by zero or `Head(<<>>)`, which TLC exits 255 on where its core evaluator's
+/// errors exit 75; [`eval_message`] leaves it out of every message shown
+const MODULE_MARK: char = '\u{1f}';
+
 /// Which TLC exception class an evaluation error corresponds to, for `tla-gpu-gen --explain-error`
 /// when classifying a pruned-successor invariant error in BFS: TLC's call-stack replay catches
 /// `EvalException` separately from `FingerprintException`/`Throwable`, giving exit 14 for a
@@ -151,25 +156,44 @@ impl EvalErrorKind {
             Self::Assert => "assert",
         }
     }
+
+    /// The class of the error message `m` reports, which is never a false Assert's
+    pub fn of(m: &str) -> Self {
+        match raise_of(m) {
+            crate::stage::Raise::Core => Self::Core,
+            crate::stage::Raise::Module => Self::Module,
+        }
+    }
 }
 
-thread_local! {
-    static LAST_EVAL_ERROR_KIND: std::cell::Cell<EvalErrorKind> =
-        const { std::cell::Cell::new(EvalErrorKind::Core) };
-}
-
+/// An error TLC's core evaluator raises, such as a function applied outside its domain
 pub fn eval_error(m: String) -> String {
-    LAST_EVAL_ERROR_KIND.with(|k| k.set(EvalErrorKind::Core));
     format!("{EVAL_ERROR}{m}")
 }
 
-pub fn module_eval_error(m: String) -> String {
-    LAST_EVAL_ERROR_KIND.with(|k| k.set(EvalErrorKind::Module));
-    format!("{EVAL_ERROR}{m}")
+/// An error an operator of a standard module raises, such as `\div` by zero
+pub fn module_error(m: String) -> String {
+    format!("{EVAL_ERROR}{MODULE_MARK}{m}")
 }
 
-pub fn last_eval_error_kind() -> EvalErrorKind {
-    LAST_EVAL_ERROR_KIND.with(|k| k.get())
+/// The words of an error TLC raises, without the marks that tell its kind, or `None` for a
+/// message that is no such error
+pub fn eval_message(m: &str) -> Option<&str> {
+    m.strip_prefix(EVAL_ERROR)
+        .map(|m| m.strip_prefix(MODULE_MARK).unwrap_or(m))
+}
+
+/// The message `m` as shown, without the mark that tells a standard module's error apart
+pub fn unmarked(m: &str) -> String {
+    m.replace(MODULE_MARK, "")
+}
+
+/// Which evaluator raised the error `m` reports
+pub fn raise_of(m: &str) -> crate::stage::Raise {
+    match m.strip_prefix(EVAL_ERROR) {
+        Some(m) if m.starts_with(MODULE_MARK) => crate::stage::Raise::Module,
+        _ => crate::stage::Raise::Core,
+    }
 }
 
 /// A value's kind, as TLC's equality tells kinds apart: tuples, records and functions are all

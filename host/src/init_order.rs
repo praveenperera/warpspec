@@ -319,19 +319,19 @@ pub fn check<P: Spec>() -> Option<Stop<Safety>> {
     }
 }
 
-/// Checks Init's states in TLC's order with effects enabled, without halting or draining
-/// pending Init effects on completion: for a driver such as simulation that already ran Init's
-/// effects upfront and needs the live initial-state checks to run prints and register writes
-pub fn check_safety<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> Option<Stop<Safety>> {
-    walk::<P, _>(checks, candidates, kept_safety::<P>, pruned_safety::<P>)
+/// Checks Init's states in TLC's order with effects enabled, as TLC's simulator does once it
+/// has done Init's own effects: each state's invariants, then the effects of its CONSTRAINT.
+/// Neither halts nor does the effects after a failure
+pub fn simulator_safety<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> Option<Stop<Safety>> {
+    walk::<P, _>(checks, candidates, EffectsAt::AfterChecks, kept_safety::<P>, pruned_safety::<P>)
 }
 
-/// [`check_safety`] with no effects, for a search that did Init's effects before it and checks
-/// the initial states again as it seeds its own set: the first failure in Init's order, which
-/// it stops at rather than at the lowest code. Pruned states count only when the search `checks`
+/// Init's safety checks in the search's order with no effects, for a search that did Init's
+/// effects before it and checks the initial states again as it seeds its own set: the first
+/// failure in Init's order, which it stops at rather than at the lowest code. Pruned states count only when the search `checks`
 /// them, and kept ones as `candidates` says
 pub fn first_failure<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> Option<Stop<Safety>> {
-    muted(|| check_safety::<P>(checks, candidates))
+    muted(|| walk::<P, _>(checks, candidates, EffectsAt::BeforeChecks, kept_safety::<P>, pruned_safety::<P>))
 }
 
 /// Outcome of checking a state's initial-state PROPERTY conjuncts in cfg order against the
@@ -421,7 +421,7 @@ pub fn stop_first<P: Spec>(gate: Gate) -> Result<SeedChecks> {
 
 /// The first initial state, in Init's order, whose PROPERTY state-predicate conjuncts fail or
 /// raise, with no effects: simulation checks them once TLC's scan of every initial state's
-/// invariants found none failing ([`check_safety`]), as TLC's simulator scans the invariants
+/// invariants found none failing ([`simulator_safety`]), as TLC's simulator scans the invariants
 /// alone. Checks the kept states `candidates` names, and pruned ones when the search `checks`
 /// them
 pub fn first_property_failure<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> Option<Stop<Live>> {
@@ -444,7 +444,7 @@ pub fn first_property_failure<P: Spec>(checks: PrunedChecks, candidates: Candida
         // the scan of the invariants before met these
         PrunedFail::Invariant(_) | PrunedFail::Truncated => None,
     };
-    muted(|| walk::<P, _>(checks, candidates, kept, pruned))
+    muted(|| walk::<P, _>(checks, candidates, EffectsAt::BeforeChecks, kept, pruned))
 }
 
 /// How a run with a liveness pass ends inside Init ([`LiveInit`]), checking Init's states in
@@ -452,7 +452,7 @@ pub fn first_property_failure<P: Spec>(checks: PrunedChecks, candidates: Candida
 /// pruned ones when the search `checks` them
 pub fn live_init<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> LiveInit {
     let mut eval = LiveEval::<P>::new();
-    let first = muted(|| walk::<P, _>(checks, candidates, |s| eval.first(s), LiveEval::<P>::pruned));
+    let first = muted(|| walk::<P, _>(checks, candidates, EffectsAt::BeforeChecks, |s| eval.first(s), LiveEval::<P>::pruned));
     let Some(stop) = first else {
         return LiveInit::Passed;
     };
@@ -476,6 +476,7 @@ pub fn live_init<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> LiveI
         walk::<P, _>(
             checks,
             Candidates::Every,
+            EffectsAt::BeforeChecks,
             |s| {
                 if set.insert(P::fingerprint(s))
                     && let Some(code) = eval.temporal(s)
@@ -501,6 +502,23 @@ struct LiveEval<P: Spec> {
     _p: std::marker::PhantomData<P>,
 }
 
+/// The `live_state` code of the first ordinary temporal atom that raises on the initial state
+/// `s` where TLC evaluates it as it adds the state to its liveness graph, in an initial tableau
+/// node, filling `bits` with the atoms that hold; this leaves out the atoms only initial-state
+/// conjuncts read, and those TLC first evaluates only as it expands the state (a `[]<>p`),
+/// whose error a search meets there. It walks the atoms in the initial state's order, every
+/// solution's initial nodes first, as the admission of the initial states does: a later node's
+/// atom that raises must not hide an initial node's that TLC reaches first
+pub fn temporal_error<P: Spec>(s: &P::St, bits: &mut [u64]) -> Option<u32> {
+    if P::meta().live.state_atoms == 0 {
+        return None;
+    }
+    bits.fill(0);
+    let code = P::live_state(s, true, bits);
+    let bit = |a: u32| bits[a as usize / 64] >> (a % 64) & 1 == 1;
+    (P::meta().live.atom_at(code, true, bit) == Some(crate::generated::AtomAt::Found)).then_some(code)
+}
+
 impl<P: Spec> LiveEval<P> {
     fn new() -> Self {
         Self { bits: vec![0u64; crate::fair::words(P::meta().live.state_atoms)], _p: std::marker::PhantomData }
@@ -514,22 +532,9 @@ impl<P: Spec> LiveEval<P> {
         }
     }
 
-    /// The `live_state` code of the first ordinary temporal atom that raises on `s` where TLC
-    /// evaluates it as it adds the initial state to its liveness graph, in an initial tableau
-    /// node; this leaves out the atoms only initial-state conjuncts read, and those TLC first
-    /// evaluates only as it expands the state, whose error the search meets there. It walks
-    /// the atoms in the initial state's order, every solution's initial nodes first, as the
-    /// admission of the initial states does: a later node's atom that raises must not hide
-    /// an initial node's that TLC reaches first
+    /// [`temporal_error`] on `s`
     fn temporal(&mut self, s: &P::St) -> Option<u32> {
-        if P::meta().live.state_atoms == 0 {
-            return None;
-        }
-        self.bits.fill(0);
-        let code = P::live_state(s, true, &mut self.bits);
-        let bits = &self.bits;
-        let bit = |a: u32| bits[a as usize / 64] >> (a % 64) & 1 == 1;
-        (P::meta().live.atom_at(code, true, bit) == Some(crate::generated::AtomAt::Found)).then_some(code)
+        temporal_error::<P>(s, &mut self.bits)
     }
 
     /// The invariants, then each PROPERTY's state-predicate conjuncts
@@ -574,28 +579,41 @@ fn muted<T>(f: impl FnOnce() -> T) -> T {
     crate::rt::rehearse(f)
 }
 
+/// Where a walk over Init does the effects numbered with a state's place: Init's own and the
+/// CONSTRAINT's on that state
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EffectsAt {
+    /// Before the state's checks, as TLC's search evaluates its CONSTRAINT before its
+    /// invariants
+    BeforeChecks,
+    /// After them, as TLC's simulator, having done all of Init's own effects first
+    /// ([`InitEffects::InitFirst`](crate::generated::InitEffects::InitFirst)), checks a
+    /// state's invariants before its CONSTRAINT, so a state that fails makes none
+    AfterChecks,
+}
+
 /// The first of Init's states, in Init's order, that `kept` or `pruned` says fails, doing
-/// each of Init's effects once the states before it are checked. Checks the kept states
-/// `candidates` names
-fn walk<P: Spec, F>(checks: PrunedChecks, candidates: Candidates, mut kept: impl FnMut(&P::St) -> Option<F>, mut pruned: impl FnMut(u32) -> Option<F>) -> Option<Stop<F>> {
+/// each of Init's effects once the states before it are checked, and a state's own as `fx`
+/// says. Checks the kept states `candidates` names
+fn walk<P: Spec, F>(checks: PrunedChecks, candidates: Candidates, fx: EffectsAt, mut kept: impl FnMut(&P::St) -> Option<F>, mut pruned: impl FnMut(u32) -> Option<F>) -> Option<Stop<F>> {
     let init = P::init();
     let mut seen = HashSet::with_capacity(init.len());
     for (at, item) in items::<P>() {
-        start_through::<P>(at);
+        if fx == EffectsAt::BeforeChecks {
+            start_through::<P>(at);
+        }
         let fail = match item {
-            Item::Kept(i) => {
-                let s = &init[i];
-                // under a SYMMETRY or a VIEW TLC's search checks only the first state of its class
-                if candidates == Candidates::Distinct && !seen.insert(P::fingerprint(s)) {
-                    continue;
-                }
-                kept(s)
-            }
+            // under a SYMMETRY or a VIEW TLC's search checks only the first state of its class
+            Item::Kept(i) if candidates == Candidates::Distinct && !seen.insert(P::fingerprint(&init[i])) => None,
+            Item::Kept(i) => kept(&init[i]),
             Item::Pruned(_) if checks == PrunedChecks::Unchecked => None,
             Item::Pruned(j) => pruned(P::meta().init_pruned[j]),
         };
         if let Some(fail) = fail {
             return Some(Stop { at, item, fail });
+        }
+        if fx == EffectsAt::AfterChecks {
+            start_through::<P>(at);
         }
     }
     None

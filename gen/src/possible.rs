@@ -40,7 +40,7 @@ use warpspec_syntax::resolved::Level;
 
 use crate::alias::{const_bool, parse_value};
 use crate::cfg::Base;
-use crate::cv::{CV, EVAL_ERROR};
+use crate::cv::CV;
 use crate::rt;
 use crate::stage::{Cx, Gen, Kind, V};
 
@@ -654,7 +654,7 @@ fn holds(
     let skipped = g.builtins.skipped_prints();
     let v = g
         .ev(&mut cx, &None, pred.body)
-        .map_err(|m| match m.strip_prefix(EVAL_ERROR) {
+        .map_err(|m| match crate::cv::eval_message(&m) {
             Some(m) => fails(m),
             None => unknown(&m),
         })?;
@@ -679,7 +679,7 @@ fn holds(
             (Some(false), Kind::Assert) => {
                 return Err(fails("the first argument of Assert evaluated to FALSE"));
             }
-            (Some(false), Kind::Error) => {
+            (Some(false), Kind::Error(_)) => {
                 return Err(fails(
                     "an evaluation error, such as a function applied outside its domain",
                 ));

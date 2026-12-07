@@ -3,9 +3,11 @@
 
 use std::path::PathBuf;
 
+use crate::report::Mode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tla_gpu_host::generated::{COMPOSED_SITE, INCOMPLETE_SITE};
+use warpspec_trace::gen_meta::{GenFailure, GenMeta};
 
 /// What TLC checks once the search is done, in this order: the command line's
 /// postconditions (`-postcondition`), the cfg's `_POSSIBLE` predicates, then its
@@ -314,6 +316,72 @@ pub enum PossibleBefore {
 }
 
 impl EvalError {
+    /// TLC's exit code for this error in a check of `mode`. A breadth-first check exits with
+    /// the error's own code: 75 for its core evaluator's, 255 for a standard module's and 14
+    /// for a false Assert. Simulation and `-dfid` exit 255 for any error computing a
+    /// successor, and 13 for one in a `[][A]_v` conjunct, which they check with liveness;
+    /// simulation exits 255 for an error computing the initial states too
+    pub fn exit_code(&self, mode: Mode) -> u8 {
+        let bfs = mode == Mode::Exhaustive;
+        // TLC's exit for an error raised computing an initial state or its fingerprint, which
+        // simulation raises as its generic error
+        let initial = match mode {
+            Mode::Simulate => 255,
+            Mode::Exhaustive | Mode::Dfid => 75,
+        };
+        match self {
+            Self::Assumption(_) => 10,
+            // TLC's "Evaluating invariant X failed"
+            Self::Invariant(_)
+            | Self::InvariantLevel(_)
+            | Self::EncodingOverflow(OverflowSite::Invariant(_)) => 76,
+            Self::Tautology => 77,
+            Self::Next { raised, .. } => match (bfs, raised) {
+                (true, Raised::Assert) => 14,
+                (true, Raised::Error) => 75,
+                (true, Raised::Module) | (false, _) => 255,
+            },
+            Self::ActionProperty { raised, .. } => match (bfs, raised) {
+                (true, Raised::Assert) => 14,
+                (true, Raised::Error) => 75,
+                (true, Raised::Module) => 255,
+                (false, _) => 13,
+            },
+            Self::LivenessAtom { raised, .. } => match raised {
+                Some(Raised::Assert) => 14,
+                Some(Raised::Error | Raised::Module) | None => 255,
+            },
+            Self::PrunedInvariant { cause, .. } => match cause {
+                PrunedCause::Eval => 75,
+                PrunedCause::Assert => 14,
+                PrunedCause::Module => 255,
+            },
+            Self::Init(_) | Self::InitInvariant(_) | Self::InitView => initial,
+            // no error of TLC's: the encoding keeps TLC's exit for computing a successor
+            Self::EncodingOverflow(OverflowSite::Next { .. })
+            | Self::Incomplete { .. }
+            | Self::InitPossible { .. }
+            | Self::InitAtom(_)
+            | Self::NoNextAction => 75,
+            Self::Int { at, .. } => match at {
+                OverflowAt::Init | OverflowAt::Invariant { initial: true, .. } => initial,
+                OverflowAt::Invariant { pruned: true, .. } => 255,
+                OverflowAt::Invariant {
+                    initial: false,
+                    pruned: false,
+                    ..
+                } => 76,
+                // TLC raises it as a general error while it computes a successor
+                OverflowAt::Next { .. } => 255,
+            },
+            Self::NumberTooBig { .. }
+            | Self::Composed { .. }
+            | Self::Temporal { .. }
+            | Self::InitTemporal { .. }
+            | Self::SimInitInvariant(_) => 255,
+        }
+    }
+
     /// Which `_POSSIBLE` evaluations TLC made before it raised this error
     pub fn possible_before(&self) -> PossibleBefore {
         match self {
@@ -444,8 +512,10 @@ pub enum OverflowAt {
 pub enum Raised {
     /// An Assert whose first argument is FALSE
     Assert,
-    /// Any other error TLC raises, such as a function applied outside its domain
+    /// An error TLC's core evaluator raises, such as a function applied outside its domain
     Error,
+    /// An error a standard module's operator raises, such as `\div` by zero or `Head(<<>>)`
+    Module,
 }
 
 impl Raised {
@@ -454,8 +524,14 @@ impl Raised {
         match name {
             "assert" => Some(Self::Assert),
             "error" => Some(Self::Error),
+            "module" => Some(Self::Module),
             _ => None,
         }
+    }
+
+    /// The error a runner's `raised` field names, where a missing field is a core error
+    fn of_field(raised: Option<&str>) -> Self {
+        raised.and_then(Self::parse).unwrap_or(Self::Error)
     }
 }
 
@@ -627,7 +703,7 @@ impl Failure {
                 ..
             } => "assert",
             Self::Next {
-                raised: Raised::Error,
+                raised: Raised::Error | Raised::Module,
                 ..
             } => "next_evaluation",
             Self::Composed { .. } => "composed_evaluation",
@@ -991,90 +1067,20 @@ impl Verdict {
         }
     }
 
-    /// TLC's exit code for this result (`EC.ExitStatus`), and 1 when the check stopped for a
-    /// reason TLC has no code for
-    pub fn exit_code(&self) -> u8 {
+    /// TLC's exit code for this result (`EC.ExitStatus`) in a check of `mode`, and 1 when the
+    /// check stopped for a reason TLC has no code for
+    pub fn exit_code(&self, mode: Mode) -> u8 {
         match self {
             Self::Passed(_) | Self::Simulated | Self::Built => 0,
-            Self::Error(EvalError::Assumption(_)) => 10,
             Self::PostconditionFailed { constant: true, .. } => 255,
             Self::PostconditionFailed { .. } => 10,
             Self::Deadlock => 11,
             Self::Violated { .. } => 12,
             // TLC files a violated initial-state or action property with liveness
             Self::PropertyViolated { .. } | Self::LivenessViolated { .. } => 13,
-            // TLC's "Evaluating invariant X failed"
-            Self::Error(
-                EvalError::Invariant(_)
-                | EvalError::InvariantLevel(_)
-                | EvalError::EncodingOverflow(OverflowSite::Invariant(_)),
-            ) => 76,
-            Self::Error(EvalError::Tautology) => 77,
-            // TLC's exit for a failed Assert, in Next or a [][A]_v conjunct
-            Self::Error(
-                EvalError::Next {
-                    raised: Raised::Assert,
-                    ..
-                }
-                | EvalError::ActionProperty {
-                    raised: Raised::Assert,
-                    ..
-                }
-                | EvalError::LivenessAtom {
-                    raised: Some(Raised::Assert),
-                    ..
-                },
-            ) => 14,
-            Self::Error(EvalError::PrunedInvariant { cause, .. }) => match cause {
-                PrunedCause::Eval => 75,
-                PrunedCause::Assert => 14,
-                PrunedCause::Module => 255,
-            },
-            // TLC's exit for an error raised while computing an initial state, a successor or
-            // its fingerprint
-            Self::Error(
-                EvalError::EncodingOverflow(OverflowSite::Next { .. })
-                | EvalError::Next {
-                    raised: Raised::Error,
-                    ..
-                }
-                | EvalError::Incomplete { .. }
-                | EvalError::Init(_)
-                | EvalError::InitPossible { .. }
-                | EvalError::InitInvariant(_)
-                | EvalError::InitAtom(_)
-                | EvalError::InitView
-                | EvalError::NoNextAction,
-            ) => 75,
-            Self::Error(EvalError::Int { at, .. }) => match at {
-                OverflowAt::Init | OverflowAt::Invariant { initial: true, .. } => 75,
-                OverflowAt::Invariant { pruned: true, .. } => 255,
-                OverflowAt::Invariant {
-                    initial: false,
-                    pruned: false,
-                    ..
-                } => 76,
-                // TLC raises it as a general error while it computes a successor
-                OverflowAt::Next { .. } => 255,
-            },
-            Self::Error(
-                EvalError::NumberTooBig { .. }
-                | EvalError::Composed { .. }
-                | EvalError::LivenessAtom {
-                    raised: Some(Raised::Error) | None,
-                    ..
-                }
-                | EvalError::Temporal { .. }
-                | EvalError::InitTemporal { .. }
-                | EvalError::SimInitInvariant(_),
-            ) => 255,
-            // TLC's generic error exit, for any other error evaluating a [][A]_v conjunct
-            Self::Error(EvalError::ActionProperty {
-                raised: Raised::Error,
-                ..
-            }) => 255,
+            Self::Error(e) => e.exit_code(mode),
             Self::Stopped(s) => s.kind.exit_code(),
-            Self::Violations { found, .. } => found.primary().failure.verdict().exit_code(),
+            Self::Violations { found, .. } => found.primary().failure.verdict().exit_code(mode),
             Self::Paused { .. } => 3,
         }
     }
@@ -1082,18 +1088,18 @@ impl Verdict {
     /// TLC's exit code under `-continue`, which searches past a violated invariant and exits
     /// 0 when nothing else failed, a POSTCONDITION after the search included; any other
     /// failure stops TLC's search with its own code
-    pub fn continued_exit_code(&self) -> u8 {
+    pub fn continued_exit_code(&self, mode: Mode) -> u8 {
         match self {
             // a search TLC stopped exits as that failure, and one that ran to its end as the
             // POSTCONDITIONs checked after it
             Self::Violations { found, after, .. } => match (found.tlc_stop(), after) {
-                (Some(f), _) => f.failure.verdict().exit_code(),
+                (Some(f), _) => f.failure.verdict().exit_code(mode),
                 (None, AfterContinue::Held) => 0,
                 (None, AfterContinue::Failed) => 10,
                 (None, AfterContinue::Constant) => 255,
                 (None, AfterContinue::Refused) => StopKind::Generation.exit_code(),
             },
-            v => v.exit_code(),
+            v => v.exit_code(mode),
         }
     }
 
@@ -1242,75 +1248,40 @@ impl EyreReport {
     }
 }
 
-/// The generator's exit code for a spec SANY rejects, TLC's
-pub const GEN_SPEC_REJECTED: i32 = 150;
-/// The generator's exit code for a cfg TLC rejects, TLC's
-pub const GEN_CONFIG_REJECTED: i32 = 151;
-/// The generator's exit code for a numeral outside TLC's integers under `--tlc-ints`, TLC's
-pub const GEN_TOO_BIG: i32 = 255;
-/// The generator's exit code for an INVARIANT above state level, TLC's
-pub const GEN_INVARIANT_LEVEL: i32 = 76;
-/// The generator's exit code for PROPERTYs TLC refuses as a tautology, TLC's
-pub const GEN_TAUTOLOGY: i32 = 77;
-/// TLC's words around the invariant's name for an INVARIANT above state level
-/// (`Rejected::InvariantLevel` in gen/src/main.rs)
-const INVARIANT_LEVEL: (&str, &str) = (
-    "The invariant ",
-    " is not a state predicate (one with no primes or temporal operators).",
-);
-/// How the generator words a PROPERTY TLC fails to build the tableau of, before its name and
-/// TLC's error (`Rejected::Temporal` in gen/src/main.rs)
-const TEMPORAL: &str = "Evaluating a constant part of the temporal formula failed in PROPERTY ";
-/// How the generator words that rejection (`Rejected::TooBig` in gen/src/main.rs)
-const TOO_BIG: &str = "TLC can't handle a number this big";
-/// The generator's exit code for an Init whose evaluation raises an error, TLC's
-pub const GEN_INIT_ERROR: i32 = 75;
-
-/// The verdict of a failed generator run that exited with `status`
-pub fn parse_generator_failure(stderr: &str, status: Option<i32>) -> Verdict {
-    let report = EyreReport::parse(stderr);
-    let msg = report.message();
-    match status {
-        Some(GEN_SPEC_REJECTED) => return Stop::new(StopKind::Spec, msg).into(),
-        Some(GEN_CONFIG_REJECTED) => return Stop::new(StopKind::Config, msg).into(),
-        Some(GEN_INVARIANT_LEVEL) => {
-            if let Some(n) = msg
-                .strip_prefix(INVARIANT_LEVEL.0)
-                .and_then(|m| m.strip_suffix(INVARIANT_LEVEL.1))
-            {
-                return Verdict::Error(EvalError::InvariantLevel(n.to_string()));
+/// The verdict of a failed generator run that exited with `status`, from the failure its
+/// `--meta-out` record names. Only a run that crashed names none, so its stderr's tail is the
+/// message, as display text
+pub fn generator_failure(meta: &GenMeta, stderr: &[u8], status: Option<i32>) -> Verdict {
+    let msg = match &meta.failure {
+        Some(GenFailure::Spec(m)) => return Stop::new(StopKind::Spec, m.clone()).into(),
+        Some(GenFailure::Config(m)) => return Stop::new(StopKind::Config, m.clone()).into(),
+        Some(GenFailure::TooBig { numeral, in_cfg }) => {
+            return Verdict::Error(EvalError::NumberTooBig {
+                numeral: numeral.clone(),
+                in_cfg: *in_cfg,
+            });
+        }
+        Some(GenFailure::Init(m)) => return Verdict::Error(EvalError::Init(m.clone())),
+        Some(GenFailure::Assumption(m)) => return Verdict::Error(EvalError::Assumption(m.clone())),
+        Some(GenFailure::InvariantLevel { invariant }) => {
+            return Verdict::Error(EvalError::InvariantLevel(invariant.clone()));
+        }
+        Some(GenFailure::Tautology) => return Verdict::Error(EvalError::Tautology),
+        Some(GenFailure::Temporal { property, error }) => {
+            return Verdict::Error(EvalError::Temporal {
+                property: property.clone(),
+                failure: TemporalFailure::parse(error),
+            });
+        }
+        Some(GenFailure::Other(m)) => m.clone(),
+        None => {
+            let tail = EyreReport::parse(&String::from_utf8_lossy(stderr)).message();
+            match status {
+                Some(code) => format!("the generator stopped with exit code {code}: {tail}"),
+                None => format!("the generator was killed by a signal: {tail}"),
             }
         }
-        Some(GEN_TAUTOLOGY) => return Verdict::Error(EvalError::Tautology),
-        Some(GEN_TOO_BIG) => {
-            if let Some((property, message)) =
-                msg.strip_prefix(TEMPORAL).and_then(|m| m.split_once(": "))
-            {
-                return Verdict::Error(EvalError::Temporal {
-                    property: property.to_string(),
-                    failure: TemporalFailure::parse(message),
-                });
-            }
-            if let Some(rest) = msg.strip_prefix(TOO_BIG) {
-                let (in_cfg, numeral) = match rest.strip_prefix(" in the cfg: ") {
-                    Some(n) => (true, n),
-                    None => (false, rest.trim_start_matches(": ")),
-                };
-                return Verdict::Error(EvalError::NumberTooBig {
-                    numeral: numeral.trim().to_string(),
-                    in_cfg,
-                });
-            }
-        }
-        Some(GEN_INIT_ERROR) => return Verdict::Error(EvalError::Init(msg)),
-        _ => {}
-    }
-    // check_assumes in gen/src/main.rs: TLC's `Assumption <where> is false`, or
-    // `ASSUME at <where>: why` when TLC requires every ASSUME to evaluate
-    if msg.starts_with("Assumption ") || msg.starts_with("ASSUME ") {
-        return Verdict::Error(EvalError::Assumption(msg));
-    }
-
+    };
     let hint = if msg.contains("not found") && msg.contains("module") {
         Some("pass the directory holding it with --lib, such as CommunityModules/modules")
     } else if msg.contains("liveness") || msg.contains("fairness") || msg.contains("PROPERTY") {
@@ -1570,10 +1541,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             // state, raised an error, which TLC stops on with the behavior up to the step or
             // the state
             "property_error" => {
-                let raised = match v.get("raised").and_then(Value::as_str) {
-                    Some("assert") => Raised::Assert,
-                    _ => Raised::Error,
-                };
+                let raised = Raised::of_field(v.get("raised").and_then(Value::as_str));
                 match v.get("kind").and_then(Value::as_str) {
                     Some("atom") => Verdict::Error(EvalError::LivenessAtom {
                         atom: prop,
@@ -1728,7 +1696,7 @@ pub(crate) fn next_failure(raw: Option<&Value>) -> EvalError {
         },
         (Some("evaluation error"), _) => EvalError::Next {
             action: action(),
-            raised: Raised::Error,
+            raised: Raised::of_field(violation.and_then(|v| v["raised"].as_str())),
             stage: stage(),
         },
         (Some("encoding overflow"), site) => EvalError::EncodingOverflow(OverflowSite::Next {
@@ -1765,7 +1733,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
             field("kind")
                 == Some(match raised {
                     Raised::Assert => "assert",
-                    Raised::Error => "evaluation error",
+                    Raised::Error | Raised::Module => "evaluation error",
                 })
         }
         EvalError::ActionProperty { property, .. } => {
@@ -2343,7 +2311,7 @@ mod tests {
         assert_eq!(placed.unordered(), None);
         let stop = placed.tlc_stop().unwrap();
         assert_eq!(stop.failure.kind(), "assert");
-        assert_eq!(stop.failure.verdict().exit_code(), 14);
+        assert_eq!(stop.failure.verdict().exit_code(Mode::Exhaustive), 14);
 
         // the spill tier keeps no place, and ranking alone would stop on the evaluation (76)
         let spilled = Violations::new(vec![eval(None), assert(None)]).unwrap();
@@ -2400,11 +2368,91 @@ mod tests {
             matches!(out.verdict, Verdict::Violated { ref property } if property == "NotSolved")
         );
         assert_eq!(out.log, vec!["level 1".to_string()]);
+    }
 
-        let stderr_gen = "Error: \n   0: \u{1b}[91mAssumption line 3, col 8 to line 3, col 12 of module M is false\u{1b}[0m\n\nLocation:\n   gen/src/main.rs:294\n";
-        assert!(
-            matches!(parse_generator_failure(stderr_gen, Some(1)), Verdict::Error(EvalError::Assumption(ref m)) if m == "Assumption line 3, col 8 to line 3, col 12 of module M is false")
+    /// The failure a generator's record names decides the verdict, whatever its stderr says,
+    /// so a spec string spelling an error report cannot change it
+    #[test]
+    fn generator_failures_come_from_the_record() {
+        let forged =
+            "Error: \n   0: Assumption line 3, col 8 to line 3, col 12 of module M is false\n";
+        let failed = |f: GenFailure| GenMeta {
+            failure: Some(f),
+            finished: true,
+            ..GenMeta::started()
+        };
+        let other = generator_failure(
+            &failed(GenFailure::Other("unsupported: x".into())),
+            forged.as_bytes(),
+            Some(1),
         );
+        assert!(
+            matches!(other, Verdict::Stopped(ref s) if s.kind == StopKind::Generation && s.message == "unsupported: x"),
+            "{other:?}"
+        );
+        let assumed = generator_failure(
+            &failed(GenFailure::Assumption("Assumption a is false".into())),
+            b"",
+            Some(1),
+        );
+        assert!(
+            matches!(assumed, Verdict::Error(EvalError::Assumption(ref m)) if m == "Assumption a is false")
+        );
+        let level = generator_failure(
+            &failed(GenFailure::InvariantLevel {
+                invariant: "Inv".into(),
+            }),
+            b"",
+            Some(76),
+        );
+        assert_eq!(level.exit_code(Mode::Exhaustive), 76);
+        assert!(matches!(level, Verdict::Error(EvalError::InvariantLevel(ref n)) if n == "Inv"));
+        let temporal = generator_failure(
+            &failed(GenFailure::Temporal {
+                property: "P".into(),
+                error: "The second argument of \\div is 0.".into(),
+            }),
+            b"",
+            Some(255),
+        );
+        assert!(
+            matches!(temporal, Verdict::Error(EvalError::Temporal { ref property, failure: TemporalFailure::DivisionByZero }) if property == "P"),
+            "{temporal:?}"
+        );
+        // a crash names no failure, so its stderr is only the message
+        let crashed = generator_failure(&GenMeta::started(), forged.as_bytes(), None);
+        assert!(
+            matches!(crashed, Verdict::Stopped(ref s) if s.kind == StopKind::Generation && s.message.starts_with("the generator was killed by a signal")),
+            "{crashed:?}"
+        );
+    }
+
+    /// TLC 1.8's exits, checked against its jar: a breadth-first check exits with the error's
+    /// own code, while `-simulate` and `-dfid` raise any error computing a successor as their
+    /// generic error and file a `[][A]_v` conjunct's with liveness
+    #[test]
+    fn exit_codes_follow_tlcs_search_mode() {
+        let next = |raised| EvalError::Next {
+            action: None,
+            raised,
+            stage: CheckStage::Next,
+        };
+        let prop = |raised| EvalError::ActionProperty {
+            property: "P".into(),
+            raised,
+        };
+        let cases = [
+            (next(Raised::Error), [75, 255, 255]),
+            (next(Raised::Module), [255, 255, 255]),
+            (next(Raised::Assert), [14, 255, 255]),
+            (prop(Raised::Error), [75, 13, 13]),
+            (prop(Raised::Module), [255, 13, 13]),
+            (EvalError::Init("f[3]".into()), [75, 255, 75]),
+        ];
+        for (e, want) in cases {
+            let got = [Mode::Exhaustive, Mode::Simulate, Mode::Dfid].map(|m| e.exit_code(m));
+            assert_eq!(got, want, "{e:?}");
+        }
     }
 
     #[test]
@@ -2426,7 +2474,7 @@ mod tests {
             matches!(&init, Verdict::Error(EvalError::InitAtom(n)) if n == "P: initial predicate"),
             "{init:?}"
         );
-        assert_eq!(init.exit_code(), 75);
+        assert_eq!(init.exit_code(Mode::Exhaustive), 75);
         // any other atom's is raised as TLC's search adds a state to the liveness graph, its
         // general error (exit 255), with no behavior where the GPU pass cannot tell what it raised
         let search = parsed(AtomPhase::Search);
@@ -2434,7 +2482,7 @@ mod tests {
             matches!(&search, Verdict::Error(EvalError::LivenessAtom { atom, raised: None }) if atom == "P: initial predicate"),
             "{search:?}"
         );
-        assert_eq!(search.exit_code(), 255);
+        assert_eq!(search.exit_code(Mode::Exhaustive), 255);
     }
 
     #[test]
@@ -2464,7 +2512,7 @@ mod tests {
             kinds,
             [&Failure::Invariant("NotTwo".into()), &Failure::Deadlock]
         );
-        assert_eq!(out.verdict.exit_code(), 12);
+        assert_eq!(out.verdict.exit_code(Mode::Exhaustive), 12);
         assert_eq!(out.verdict.label(), "violation");
         assert_eq!(
             found.all()[1].trace_text.as_deref(),
@@ -2476,7 +2524,7 @@ mod tests {
         );
 
         let out = parse_runner(false, &summary(&format!("[{dead},{over}]")), "");
-        assert_eq!(out.verdict.exit_code(), 75);
+        assert_eq!(out.verdict.exit_code(Mode::Exhaustive), 75);
         let Verdict::Violations { ref found, .. } = out.verdict else {
             panic!("violations")
         };
@@ -2485,7 +2533,7 @@ mod tests {
         assert_eq!(
             parse_runner(false, &summary(&format!("[{dead}]")), "")
                 .verdict
-                .exit_code(),
+                .exit_code(Mode::Exhaustive),
             11
         );
 
@@ -2571,7 +2619,7 @@ mod tests {
             ),
             "{pruned:?}"
         );
-        assert_eq!(pruned.exit_code(), 75);
+        assert_eq!(pruned.exit_code(Mode::Exhaustive), 75);
         assert!(matches!(checker_errors("deadlock"), Verdict::Deadlock));
         // a spilling level that filled its table and met a deadlock names both
         assert!(matches!(
@@ -2591,7 +2639,7 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(full.exit_code(), 1);
+        assert_eq!(full.exit_code(Mode::Exhaustive), 1);
     }
 
     #[test]
@@ -2610,7 +2658,7 @@ mod tests {
         assert!(
             matches!(out.verdict, Verdict::Violated { ref property } if property == "NotSolved")
         );
-        assert_eq!(out.verdict.exit_code(), 12);
+        assert_eq!(out.verdict.exit_code(Mode::Exhaustive), 12);
         assert!(out.log.is_empty());
         assert!(
             out.trace_text
@@ -2624,7 +2672,7 @@ mod tests {
 
         let live_stdout = r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":0.01,"distinct_per_s":400.0,"generated_per_s":500.0,"status":"liveness_violated","kind":"temporal","property":"ReachesN","lasso":{"stem":1,"cycle":1}}"#;
         let live = parse_runner(false, live_stdout, "");
-        assert_eq!(live.verdict.exit_code(), 13);
+        assert_eq!(live.verdict.exit_code(Mode::Exhaustive), 13);
         assert!(matches!(
             live.verdict,
             Verdict::LivenessViolated {
@@ -2673,11 +2721,11 @@ mod tests {
             "",
         );
         assert!(matches!(passed.verdict, Verdict::Simulated));
-        assert_eq!(passed.verdict.exit_code(), 0);
+        assert_eq!(passed.verdict.exit_code(Mode::Exhaustive), 0);
         assert_eq!(passed.simulation.map(|s| s.failing_trace), Some(None));
         let act_stdout = r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":0.01,"distinct_per_s":400.0,"generated_per_s":500.0,"status":"property_violated","kind":"action","property":"OnlyInc"}"#;
         let act = parse_runner(false, act_stdout, "");
-        assert_eq!(act.verdict.exit_code(), 13);
+        assert_eq!(act.verdict.exit_code(Mode::Exhaustive), 13);
         assert!(matches!(
             act.verdict,
             Verdict::PropertyViolated {

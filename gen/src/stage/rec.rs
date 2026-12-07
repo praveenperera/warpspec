@@ -356,7 +356,7 @@ impl Outer {
 fn flags(k: Kind) -> bool {
     matches!(
         k,
-        Kind::Error | Kind::ModuleError | Kind::Assert | Kind::Overflow(_) | Kind::Constrained
+        Kind::Error(_) | Kind::Assert | Kind::Overflow(_) | Kind::Constrained
     )
 }
 /// The flag bit set when the loop runs past `MAX_ITERS`, above every kind's
@@ -587,7 +587,7 @@ impl<'a> Gen<'a> {
                 Wrap::Guard(c) => match self.ev(cx, &env, c)? {
                     V::C(CV::Bool(true)) => {}
                     V::B(g) => {
-                        self.check(cx, g.clone(), Kind::Error);
+                        self.check(cx, g.clone(), Kind::Error(crate::stage::Raise::Core));
                         cx.conds.push(g);
                     }
                     _ => return Err(crate::cv::eval_error("no CASE arm holds".into())),
@@ -902,7 +902,7 @@ impl<'a> Gen<'a> {
             self.check(
                 cx,
                 format!("(({fword} >> {DEEP_BIT}) & 1) == 0"),
-                Kind::Error,
+                Kind::Error(crate::stage::Raise::Core),
             );
             // the base arm and the accumulated sides, where the loop ended cleanly
             let clean = self.t(cx, "bool", format!("{fword} == 0"));

@@ -20,8 +20,8 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::alias::{const_bool, model_values, parse_value};
-use crate::cv::{CV, EVAL_ERROR, EvalErrorKind, last_eval_error_kind};
-use crate::stage::{Cx, Gen, Kind, V};
+use crate::cv::{CV, EvalErrorKind};
+use crate::stage::{Cx, Gen, Kind, Raise, V};
 use crate::{Args, CfgValues, Front, builtins_config, const_eval, front, new_gen, rt};
 use warpspec_syntax::lower::Ast;
 
@@ -54,6 +54,7 @@ enum Site {
 pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
     let Front {
         modules,
+        option_scopes,
         mut uses,
         cfg,
         scoped_values,
@@ -64,6 +65,10 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         skipped_defs,
         ..
     } = front(args)?;
+    let builtins = std::rc::Rc::new(const_eval::Builtins::new(
+        builtins_config(args, &cfg, &scoped_values)?,
+        order.clone(),
+    ));
     let mut g = new_gen(
         &modules,
         &mut uses,
@@ -76,13 +81,34 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         },
         cdot,
         order.clone(),
-        std::rc::Rc::new(const_eval::Builtins::new(
-            builtins_config(args, &cfg, &scoped_values)?,
-            order,
-        )),
+        builtins.clone(),
     );
     g.tlc_ints = args.tlc_ints;
+    let mut opt_gens: Vec<crate::stage::Gen<'_>> = option_scopes
+        .iter()
+        .map(|opt| {
+            let mut og = crate::new_option_gen(
+                opt,
+                &modules,
+                &cfg,
+                CfgValues {
+                    scoped: &scoped_values,
+                    tables: &tables,
+                    java_methods: std::collections::HashMap::new(),
+                    skipped_defs: std::collections::HashMap::new(),
+                },
+                order.clone(),
+                builtins.clone(),
+            );
+            og.tlc_ints = args.tlc_ints;
+            og
+        })
+        .collect();
     let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
+    // TLC's error comes after its startup: a definition keeps the value it had then, and the
+    // registers hold what the ASSUMEs set, replayed from the run's I/O record
+    // (`req["assumed_io"]`), which performs nothing again
+    crate::postcondition::replay_startup(&mut g, &modules, &option_scopes, &mut opt_gens, &req)?;
     let site = match req["site"].as_str() {
         Some("next") => Site::Next,
         Some("constraint") => Site::Constraint,
@@ -205,10 +231,10 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
 
 /// A staging error: TLC's error when it is one, else what the staging could not do
 fn from_err(m: String) -> Found {
-    match m.strip_prefix(EVAL_ERROR) {
-        Some(m) => Found::Error {
-            message: m.to_string(),
-            kind: last_eval_error_kind(),
+    match crate::cv::eval_message(&m) {
+        Some(msg) => Found::Error {
+            message: msg.to_string(),
+            kind: EvalErrorKind::of(&m),
         },
         None => Found::Refused(m),
     }
@@ -229,7 +255,7 @@ fn failed_check(checks: &[(String, Kind)]) -> Option<Found> {
             "The first argument of Assert evaluated to FALSE".to_string(),
             EvalErrorKind::Assert,
         ),
-        Kind::ModuleError => (
+        Kind::Error(Raise::Module) => (
             "a TLC module operator failed".to_string(),
             EvalErrorKind::Module,
         ),
@@ -482,9 +508,10 @@ fn invariant_error<'a>(
         return from_err(m);
     }
     if let Some(m) = cx.failed.take() {
+        let kind = EvalErrorKind::of(&m);
         return Found::Error {
-            message: m,
-            kind: last_eval_error_kind(),
+            message: crate::cv::unmarked(&m),
+            kind,
         };
     }
     Found::Nothing

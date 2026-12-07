@@ -1203,13 +1203,8 @@ fn one_levels_failures_weigh_alike_in_every_search() {
             .concat();
             let out = run(&args);
             let v = json(&out);
-            if name == "deadlock" {
-                assert_eq!(out.status.code(), Some(11), "{args:?}: {v}");
-                assert_eq!(v["result"], "deadlock", "{args:?}: {v}");
-            } else {
-                assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
-                assert_eq!(v["violation"]["property"], name, "{args:?}: {v}");
-            }
+            assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
+            assert_eq!(v["violation"]["property"], name, "{args:?}: {v}");
             let xs: Vec<&str> = v["trace"]
                 .as_array()
                 .expect("a trace")
@@ -1277,25 +1272,20 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
         }
     }
 
-    // a full table still checks the successors it has no slot for, but on one worker every
-    // state it took comes before them in Next's order, so a failure among those wins, as TLC
-    // stops at the first failing state: every mode names EarlierSeen at 0 -> 2, where a table
-    // with room names Preferred at 1 -> 7, the invariant earliest in the cfg (TLC 2026.12.01:
-    // EarlierSeen at 0 -> 2)
+    // past an overflow the spill search checks, in a fresh table, successors the others' full
+    // table never took, and fails another invariant there (Preferred at x = 7), but the level's
+    // first failure in TLC's order names the verdict in every search (TLC: EarlierSeen)
     let (spec, cfg) = (
         "cli/tests/specs/LaterKept.tla",
         "cli/tests/specs/LaterKept.cfg",
     );
     let small = ["--slots", "4", "--threads", "1"];
-    for (mode, name, trace) in [
-        (&[][..], "EarlierSeen", ["0", "2"]),
-        (&["--compact", "4096"][..], "EarlierSeen", ["0", "2"]),
-        (
-            &["--compact", "4096", "--spill", spill][..],
-            "EarlierSeen",
-            ["0", "2"],
-        ),
+    for mode in [
+        &[][..],
+        &["--compact", "4096"][..],
+        &["--compact", "4096", "--spill", spill][..],
     ] {
+        let (name, trace) = ("EarlierSeen", ["0", "2"]);
         let args = [&["check", spec, cfg, "--cpu", "--json"][..], &small, mode].concat();
         let out = run(&args);
         let v = json(&out);
@@ -6771,7 +6761,8 @@ mod continue_search {
         // 10 \div (2 - x) fails at x = 2, where the default run stops, and the search goes on
         // to x = 3; the action that failed still counts as generated
         let (out, v) = continued(&["check", "specs/regress/GuardErr.tla"]);
-        assert_eq!(out.status.code(), Some(75), "{v}");
+        // the Integers module's error, which TLC -continue exits 255 on
+        assert_eq!(out.status.code(), Some(255), "{v}");
         let found = v["violations"].as_array().expect("violations");
         assert_eq!(found.len(), 1, "{v}");
         assert_eq!(found[0]["kind"], "next_evaluation");
@@ -6791,7 +6782,7 @@ mod continue_search {
         // each message once: the human report prints them from the summary, not the runner's log
         let human = run(&["check", "specs/regress/GuardErr.tla", "--cpu", "--continue"]);
         let text = stdout(&human);
-        assert_eq!(human.status.code(), Some(75), "{text}");
+        assert_eq!(human.status.code(), Some(255), "{text}");
         assert_eq!(
             text.matches("Error: Evaluating action Next failed").count(),
             1,
@@ -8444,6 +8435,10 @@ fn simulate_skips_initial_state_properties() {
         "cli/tests/specs/tlc/Counter.tla",
         "cli/tests/specs/tlc/CounterInitProperty.cfg",
         "--simulate",
+        "--traces",
+        "5",
+        "--depth",
+        "5",
         "--seed",
         "1",
         "--cpu",
@@ -8452,6 +8447,7 @@ fn simulate_skips_initial_state_properties() {
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     let v = json(&out);
     assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(v["simulation"]["traces_completed"], 5, "{v}");
 }
 
 /// Fair behaviors satisfy every PROPERTY of the cfg, temporal and action alike
@@ -8611,6 +8607,7 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
         run(&[&base[..], if json { &["--json"][..] } else { &[] }].concat())
     };
     let out = error(true);
+    // TLC's simulator exits 255 for any error computing a successor
     assert_eq!(out.status.code(), Some(255), "{}", stdout(&out));
     let v = json(&out);
     assert_eq!(v["result"], "error");
@@ -8632,7 +8629,7 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
     );
 
     // an error evaluating an invariant prints the behavior that leads to it; on an initial
-    // state TLC's simulator exits 255
+    // state it is TLC's error computing initial states, which TLC's simulator exits 255 on
     let eval = run(&[
         "check",
         "specs/regress/SearchOrder.tla",
@@ -9638,7 +9635,8 @@ fn dump_dot_and_coverage_match_tlc() {
     // evaluate on LiveAssert's first step, x = 0 to itself, where TLC's dump stops too while
     // the counts take the whole level
     for (spec, extra, code, next, graph) in [
-        ("LiveDiv", &["--skip-liveness"][..], 75, (0, 0), (1, 0)),
+        // Next's division by zero, the Integers module's error, exits 255 as in TLC
+        ("LiveDiv", &["--skip-liveness"][..], 255, (0, 0), (1, 0)),
         ("LiveAssert", &[][..], 14, (1, 2), (1, 1)),
     ] {
         let tla = format!("cli/tests/specs/{spec}.tla");
@@ -9731,7 +9729,8 @@ fn no_deadlock_reuses_the_cached_runner() {
 fn error_in_next_prints_its_trace_and_names_the_action() {
     let spec = "specs/regress/TraceOverflow.tla";
     let out = run(&["check", spec, "--cpu", "--json"]);
-    assert_eq!(out.status.code(), Some(75));
+    // a division by zero, the Integers module's error, which TLC exits 255 on
+    assert_eq!(out.status.code(), Some(255));
     let v = json(&out);
     assert_eq!(v["result"], "error");
     assert_eq!(v["error"]["kind"], "next_evaluation");
@@ -9748,7 +9747,7 @@ fn error_in_next_prints_its_trace_and_names_the_action() {
 
     let human = run(&["check", spec, "--cpu"]);
     let text = stdout(&human);
-    assert_eq!(human.status.code(), Some(75), "{text}");
+    assert_eq!(human.status.code(), Some(255), "{text}");
     assert!(
         text.contains("Error: Evaluating action Div failed computing a successor of state 3.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0"),
         "{text}"
@@ -9756,13 +9755,14 @@ fn error_in_next_prints_its_trace_and_names_the_action() {
     assert!(text.contains("State 3: <Inc>\nx = 2"), "{text}");
     assert!(text.contains("hint: "), "{text}");
 
-    // --dfid and --simulate stop with the path they hold, ending at x = 2
+    // --dfid and --simulate stop with the path they hold, ending at x = 2, and exit 255 as
+    // TLC does for any error computing a successor there
     for mode in [
         &["--dfid", "10"][..],
         &["--simulate", "--num-traces", "50", "--seed", "3"][..],
     ] {
         let out = run(&[&["check", spec, "--cpu", "--json"][..], mode].concat());
-        assert_eq!(out.status.code(), Some(75), "{mode:?}");
+        assert_eq!(out.status.code(), Some(255), "{mode:?}");
         let v = json(&out);
         assert_eq!(v["error"]["action"], "Div", "{mode:?}: {v}");
         let xs: Vec<i64> = v["trace"]
@@ -10151,7 +10151,8 @@ fn cpu_backends_agree_with_each_other_and_tlc() {
         // x outgrows its 5-bit encoding, and the check widened past it reaches TLC's 32-bit
         // overflow evaluating Inv at x = 128
         ("IntOverflow", &[], "error", 76),
-        ("TraceOverflow", &[], "error", 75),
+        // a division by zero, which TLC exits 255 on
+        ("TraceOverflow", &[], "error", 255),
         ("MemoChecks", &[], "error", 76),
     ];
     for (name, flags, result, code) in cases {
@@ -10342,20 +10343,21 @@ fn several_overflows_from_one_state_agree_across_cpu_backends() {
         code,
         action,
     };
+    // a division by zero is the Integers module's error, which TLC exits 255 on
     let cases = [
-        case("MultiOverflow", &[], "error", 75, Some("DivA")),
+        case("MultiOverflow", &[], "error", 255, Some("DivA")),
         case(
             "MultiOverflow",
             &["--no-deadlock"],
             "error",
-            75,
+            255,
             Some("DivA"),
         ),
-        case("MultiOverflow", &["--continue"], "error", 75, None),
+        case("MultiOverflow", &["--continue"], "error", 255, None),
         // TLC meets DivA's error first and exits 255; the violation in its level is not
-        // surely TLC's, so the run stops on the overflow
-        case("MultiOverflowInv", &[], "error", 75, None),
-        case("MultiOverflowInv", &["--no-deadlock"], "error", 75, None),
+        // surely TLC's, so the run stops on the error
+        case("MultiOverflowInv", &[], "error", 255, None),
+        case("MultiOverflowInv", &["--no-deadlock"], "error", 255, None),
         case("MultiOverflowInv", &["--continue"], "violation", 12, None),
     ];
     for Case {
@@ -10570,8 +10572,8 @@ fn cpu_backends_agree_on_liveness() {
             "error",
             255,
         ),
-        // TLC exits 255 for an error evaluating a [][A]_v property
-        (t, "LiveAtomErrors", "LiveAtomActionErr", &[], "error", 255),
+        // TLC 2026.11.28 exits 75 for its core evaluator's error in a [][A]_v property
+        (t, "LiveAtomErrors", "LiveAtomActionErr", &[], "error", 75),
         (
             t,
             "LiveAtomErrors",
@@ -11416,6 +11418,14 @@ fn a_generator_of_another_contract_is_refused() {
             "names no generator contract".to_string(),
         ),
         (
+            "stderr",
+            format!(
+                "echo 'contract: {}' >&2\necho '// a model' > \"$3\"",
+                warpspec_trace::GENERATOR_CONTRACT
+            ),
+            "names no generator contract".to_string(),
+        ),
+        (
             "older",
             "echo '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2".to_string(),
             "names no generator contract".to_string(),
@@ -11448,7 +11458,7 @@ fn a_generator_of_another_contract_is_refused() {
         (
             "later",
             format!(
-                "echo 'contract: {}' >&2\nexit 1",
+                "while [ \"$1\" != --meta-out ]; do shift; done\necho '{{\"contract\":{}}}' > \"$2\"\nexit 1",
                 warpspec_trace::GENERATOR_CONTRACT + 1
             ),
             format!(
@@ -11641,6 +11651,40 @@ fn checkpoints_resume_under_every_cpu_backend() {
                 "{saved} -> {resume}: {v}"
             );
         }
+    }
+}
+
+/// A checkpoint the previous generator saved (origin/master at 4e77151c, before the `fault`
+/// code's flags of ABI version 12) resumes under this one, whose model differs from it only in
+/// those flags, to the uninterrupted run's counts on every CPU backend
+#[test]
+fn a_checkpoint_from_before_the_fault_flags_resumes() {
+    let dir = fresh_dir("checkpoint-v021");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/CheckpointV021");
+    let spec = fixture.join("Wide17.tla");
+    let spec = spec.to_str().expect("utf-8 path");
+    for backend in ["jit", "rustc"] {
+        let copy = dir.join(format!("to-{backend}"));
+        copy_checkpoint(&fixture.join("saved"), &copy);
+        let out = warpspec(&[
+            "check",
+            spec,
+            "--cpu",
+            "--int-bits",
+            "32",
+            "--cpu-backend",
+            backend,
+            "--recover",
+            copy.to_str().expect("utf-8 path"),
+            "--json",
+        ])
+        .output()
+        .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (27, 55, 7), "{backend}: {v}");
+        assert_eq!(v["checkpoint"]["recovered_depth"], 3, "{backend}: {v}");
     }
 }
 
@@ -12199,8 +12243,10 @@ mod runtime_builtins {
     #[test]
     fn checks_tlc_makes_where_warpspec_does_not_are_refused() {
         for (spec, why) in [
-            ("RuntimeInitInvRegister", "an invariant reads a register"),
-            ("RuntimeInitExists", "an invariant reads a register"),
+            (
+                "RuntimeInitInvRegister",
+                "an invariant the generator cannot evaluate on an initial state",
+            ),
             ("RuntimeInitConRegister", "Init reads a register"),
             ("RuntimeInitPruned", "Init reads a register"),
             (
@@ -12223,6 +12269,29 @@ mod runtime_builtins {
             assert_eq!(out.status.code(), Some(1), "{spec}: {v}");
             let msg = v["error"]["message"].as_str().expect("message");
             assert!(msg.contains(why), "{spec}: {v}");
+            if spec == "RuntimeInitInvRegister" {
+                assert!(
+                    v["error"]["hint"].is_null(),
+                    "invariant-only model should not get a --skip-liveness hint: {v}"
+                );
+            }
+        }
+
+        // RuntimeInitExists settles Inv on x = 0 before Init's next state writes register 1,
+        // matching TLC's exit 12 on x = 0 on both CPU backends
+        for backend in BACKENDS {
+            let out = run(&[
+                "check",
+                "cli/tests/specs/RuntimeInitExists.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+            assert_eq!(steps(&v), [("Initial predicate", 0)], "{backend}: {v}");
         }
     }
 
@@ -12686,7 +12755,8 @@ fn evaluation_failures_stop_the_dump_in_order_on_every_cpu_backend() {
             let v = json(&out);
             let at = format!("{name} {backend}");
             assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
-            assert_eq!(out.status.code(), Some(75), "{at}: {v}");
+            // each divides by zero, the Integers module's error, which TLC exits 255 on
+            assert_eq!(out.status.code(), Some(255), "{at}: {v}");
             assert_eq!(verdict(&v), verdict(&plain), "{at}");
             assert_eq!(v["coverage_constraint_pruned"], 0, "{at}: {v}");
             let g = parse_dot(&std::fs::read_to_string(&dot).expect("the dump"));

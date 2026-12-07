@@ -668,7 +668,7 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64) -> Option<
 /// `--continue` reports it; a VIEW's error there is no such branch, and `--continue` refuses a VIEW
 fn init_eval_error<P: Spec>() -> Option<&'static str> {
     match P::meta().init_error {
-        Some(InitStop::Eval(m)) => Some(m),
+        Some(InitStop::Eval(m) | InitStop::Constraint(m)) => Some(m),
         Some(InitStop::View) | None => None,
     }
 }
@@ -767,7 +767,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
     let room = NoRoom::of::<P>(auto.is_some(), threads);
     let st_bytes = std::mem::size_of::<P::St>() as u64;
     let t_alloc = Instant::now();
-    let mut table = FpTable::new(slots);
+    let mut table = FpTable::new(slots)?;
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let (mut grows, mut grow_s) = (0u32, 0.0);
     let extra = |table: &FpTable, grows: u32, grow_s: f64| {

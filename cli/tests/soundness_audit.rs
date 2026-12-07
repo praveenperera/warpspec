@@ -120,6 +120,27 @@ mod full_table;
 #[path = "soundness_audit/union_staging.rs"]
 mod union_staging;
 
+#[path = "soundness_audit/generator_record.rs"]
+mod generator_record;
+
+#[path = "soundness_audit/widths.rs"]
+mod widths;
+
+#[path = "soundness_audit/startup_effects.rs"]
+mod startup_effects;
+
+#[path = "soundness_audit/constraint_errors.rs"]
+mod constraint_errors;
+
+#[path = "soundness_audit/allocation.rs"]
+mod allocation;
+
+#[path = "soundness_audit/init_check_order.rs"]
+mod init_check_order;
+
+#[path = "soundness_audit/stop_order_totals.rs"]
+mod stop_order_totals;
+
 #[path = "soundness_audit/view_liveness.rs"]
 mod view_liveness;
 
@@ -161,3 +182,9 @@ mod init_tlc_order;
 
 #[path = "soundness_audit/emitted_stop.rs"]
 mod emitted_stop;
+
+#[path = "soundness_audit/stop_cause.rs"]
+mod stop_cause;
+
+#[path = "soundness_audit/exit_codes.rs"]
+mod exit_codes;

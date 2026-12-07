@@ -15,9 +15,11 @@
 //! atom `ENABLED <<A>>_v` and the step atom `<<A>>_v`
 
 use crate::cv::{CV, EVAL_ERROR, R};
+use crate::stage::Raise;
 use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup, witness_groups};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use warpspec_syntax::lower::Ast;
+use warpspec_trace::gen_meta::UnderSymmetry;
 
 /// Why TLC fails to build the liveness tableau of a temporal formula, each with TLC's own
 /// message (`Liveness.astToLive`), which the CLI reads back to give TLC's message code
@@ -58,8 +60,7 @@ impl TableauError {
 /// An evaluation error the generator raised, as TLC reports it building the tableau
 impl From<String> for TableauError {
     fn from(m: String) -> Self {
-        let div = m
-            .strip_prefix(EVAL_ERROR)
+        let div = crate::cv::eval_message(&m)
             .and_then(|r| r.strip_prefix(crate::stage::INT_UNDEFINED))
             .is_some_and(|r| r.ends_with(" \\div 0"));
         if div {
@@ -1028,28 +1029,6 @@ pub struct LiveCode {
     /// The temporal checks of a cfg with a SYMMETRY, which the host checks over every state or,
     /// asked to, over the orbits as TLC does; None without a SYMMETRY or a temporal check
     pub under_symmetry: Option<UnderSymmetry>,
-}
-
-/// What a check over the orbits, as TLC makes it, would get right of a model whose cfg has a
-/// SYMMETRY and temporal PROPERTIES
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnderSymmetry {
-    /// The PROPERTIES with a check that needs a tableau, in the cfg's order. TLC checks one
-    /// over the concrete states of each orbit in its search order, so a check over the orbits
-    /// would not reproduce its verdict, and the host checks such a model over every state
-    pub tableau: Vec<String>,
-}
-
-impl UnderSymmetry {
-    /// The line the generator prints for it on stderr, which `warpspec check` reads:
-    /// `symmetry-liveness: tableau-free`, or `symmetry-liveness: tableau P Q` naming the
-    /// PROPERTIES that need a tableau
-    pub fn line(&self) -> String {
-        match self.tableau.is_empty() {
-            true => "symmetry-liveness: tableau-free".to_string(),
-            false => format!("symmetry-liveness: tableau {}", self.tableau.join(" ")),
-        }
-    }
 }
 
 impl LiveCode {
@@ -2494,7 +2473,7 @@ impl<'a> Live<'a> {
                         if !crate::stage::may_be_bool(&v) {
                             Ok((
                                 "true".to_string(),
-                                vec![("(false)".to_string(), Kind::Error)],
+                                vec![("(false)".to_string(), Kind::Error(Raise::Core))],
                             ))
                         } else {
                             let oks = cx.checks[first..]
@@ -2511,7 +2490,7 @@ impl<'a> Live<'a> {
                         cx.checks.truncate(first);
                         Ok((
                             "true".to_string(),
-                            vec![("(false)".to_string(), Kind::Error)],
+                            vec![("(false)".to_string(), Kind::Error(Raise::Core))],
                         ))
                     }
                     Err(m) => Err(m),

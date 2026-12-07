@@ -205,6 +205,7 @@ impl ActionFail {
                 let raised = match fault {
                     Some(Fault::Assert) => "assert",
                     Some(Fault::Eval) => "error",
+                    Some(Fault::Module) => "module",
                     Some(Fault::Overflow) | None => {
                         atom_error::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1, false)?;
                         unreachable!("a nonzero code is an error")
@@ -534,8 +535,11 @@ struct ReplaySink<'a, P: Spec> {
     /// Whether the last event was `generated`, for the successor the next event is about
     building: bool,
     /// Whether the overflow that stopped the search took back the count of the successor it
-    /// was building, which `overflow_counts` may give back
+    /// was building, which `SafetyStop::of_overflow` may give back
     uncounted: bool,
+    /// Whether the level's first failure is an overflow a build met, which
+    /// `SafetyStop::of_overflow` settles once the state's expansion returns
+    overflowed: bool,
     /// TLC's replay of the expansion that stopped on a new successor's invariant error
     replay: Replay,
     out: Replayed<P::St>,
@@ -613,9 +617,12 @@ impl<P: Spec> GenSink<P::St> for ReplaySink<'_, P> {
 
     fn overflow(&mut self) {
         // TLC never generates the successor whose evaluation raised its error
-        if self.out.stop.is_none() && std::mem::take(&mut self.building) {
-            self.out.gen_all -= 1;
-            self.uncounted = true;
+        if self.out.stop.is_none() {
+            self.overflowed = true;
+            if std::mem::take(&mut self.building) {
+                self.out.gen_all -= 1;
+                self.uncounted = true;
+            }
         }
         self.stop(Stop::Safety(SafetyStop::Overflow));
     }
@@ -734,6 +741,7 @@ fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: 
         next_fps: FpSet::default(),
         building: false,
         uncounted: false,
+        overflowed: false,
         replay: Replay::Off,
         out: Replayed { stop: None, gen_all: 0, gen_in: 0, distinct: 0, queue: 0, unqueued: 0 },
     };
@@ -751,8 +759,12 @@ fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: 
             if P::successors(&s, false, &mut sink) == 0 && deadlock {
                 sink.stop(Stop::Safety(SafetyStop::Deadlock));
             }
-            if std::mem::take(&mut sink.uncounted) && crate::generated::overflow_counts::<P>(&s, &from) {
-                sink.out.gen_all += 1;
+            if std::mem::take(&mut sink.overflowed) {
+                let (stop, counts) = SafetyStop::of_overflow::<P>(&s, &from);
+                sink.out.stop = Some(Stop::Safety(stop));
+                if std::mem::take(&mut sink.uncounted) && counts {
+                    sink.out.gen_all += 1;
+                }
             }
             // TLC calls LiveCheck.addNextState for this source state before expanding the next
             // state in the level, keeping each solution's action, source-state and tableau
@@ -1081,6 +1093,7 @@ pub(crate) fn raised_name(fault: Option<Fault>) -> Option<&'static str> {
     match fault {
         Some(Fault::Assert) => Some("assert"),
         Some(Fault::Eval) => Some("error"),
+        Some(Fault::Module) => Some("module"),
         Some(Fault::Overflow) | None => None,
     }
 }

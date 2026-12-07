@@ -1,7 +1,7 @@
 //! What a run stops on, the same in every CPU search: the plain one on one thread and on
 //! several, the compact set, and the compact set with every spill path forced. A level's
-//! deadlock outranks a failed invariant one deeper, which outranks an error computing a
-//! successor; `--no-deadlock` drops deadlocks without a rebuild; and an error in Next
+//! deadlock outranks a failed invariant one deeper, and an error computing a successor in
+//! the invariant's level stops the run only when TLC meets it first; `--no-deadlock` drops deadlocks without a rebuild; and an error in Next
 //! prints its trace. A full level table in the spilling search ranks below them all
 
 use std::path::PathBuf;
@@ -99,7 +99,7 @@ fn error_in_next_prints_its_trace() {
         // dividing by zero is TLC's evaluation error, which the stop's model names
         assert!(stderr.contains("Error: Evaluating action Div failed computing a successor of state 3.\nError: The behavior up to this point is:\n"), "{name}: {stderr}");
         let t = trace(&stdout);
-        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": "Div", "site": 0}), "{name}");
+        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0}), "{name}");
         let xs: Vec<i64> = t["trace"].as_array().unwrap().iter().map(|s| s["vars"]["x"].as_i64().unwrap()).collect();
         assert_eq!(xs, [0, 1, 2], "{name}");
 
@@ -109,7 +109,7 @@ fn error_in_next_prints_its_trace() {
         assert!(!ok, "{name}");
         let t = trace(&stdout);
         assert!(t["trace"].is_null(), "{name}: {stdout}");
-        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": null, "site": 0}), "{name}: {stdout}");
+        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": null, "raised": "module", "site": 0}), "{name}: {stdout}");
         assert_eq!(t["stopped_bfs"]["generated"], 6, "{name}: {stdout}");
     }
 }

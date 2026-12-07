@@ -7,7 +7,7 @@
 
 use crate::cv::{CV, Sym, Univ};
 use crate::stage::temp::{self, Temp};
-use crate::stage::{Kind, SparseHelpers, Stmt, TlcOrder, V};
+use crate::stage::{Kind, Raise, SparseHelpers, Stmt, TlcOrder, V};
 use crate::text;
 use crate::ty::{Lay, Pos, Ty};
 use crate::{InitFail, InitStop, Model, Pruned, Report, Slot};
@@ -122,7 +122,8 @@ enum Body {
 fn fault_code(kind: Kind) -> &'static str {
     match kind.stopping() {
         Kind::Assert => "FAULT_ASSERT",
-        Kind::Error | Kind::ModuleError => "FAULT_EVAL",
+        Kind::Error(Raise::Core) => "FAULT_EVAL",
+        Kind::Error(Raise::Module) => "FAULT_EVAL | FAULT_MODULE",
         Kind::Overflow(_) | Kind::Incomplete | Kind::Truncated | Kind::Constrained => {
             "FAULT_OVERFLOW"
         }
@@ -135,9 +136,7 @@ fn fault_code(kind: Kind) -> &'static str {
 /// counted
 fn check_site(sl: &crate::Slot, i: usize, k: Kind) -> u64 {
     match k.stopping() {
-        Kind::Error | Kind::ModuleError
-            if sl.cx.composed_from.is_some_and(|c| c <= i) && i < sl.ac_from =>
-        {
+        Kind::Error(_) if sl.cx.composed_from.is_some_and(|c| c <= i) && i < sl.ac_from => {
             crate::stage::COMPOSED_SITE
         }
         // TLC counts the successor before it checks the ACTION_CONSTRAINTs and fingerprints it
@@ -746,7 +745,7 @@ fn rt_items(o: &mut String, r: &crate::rt::RtModel) {
     .unwrap();
     writeln!(
         o,
-        "/// Prints and sets what Init and the CONSTRAINT on its states printed and set, which\n/// the generator evaluated, each numbered by its place in Init's order (`INIT_AT`): the\n/// checker records them as a run starts and does each once the states before it are checked\npub fn rt_start() -> u64 {{"
+        "/// Prints and sets what Init and the CONSTRAINT on its states printed and set, which\n/// the generator evaluated, each numbered by its place in Init's order (`INIT_AT`), with\n/// bit 32 set for the CONSTRAINT's: the checker records them as a run starts and does each\n/// once the states before it are checked\npub fn rt_start() -> u64 {{"
     )
     .unwrap();
     let mut n = 0usize;
@@ -969,6 +968,10 @@ pub const FAULT_CONSTRAINT: u32 = 4;
 pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
 /// Mask for either pruning check (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`)
 pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
+/// Set beside FAULT_EVAL where a standard module's operator raised the error, which TLC's
+/// breadth-first search exits on with its generic code. One line, as the host's checkpoint
+/// identity leaves exactly this line out, so a model that never sets it keeps its identity
+#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;
 
 "#,
     );
@@ -1007,9 +1010,17 @@ pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
     writeln!(o, "/// Whether TLC stops with an error evaluating the VIEW of the initial state after the last of\n/// `INIT`, once `INIT` is checked\npub const INIT_ERROR: bool = {};", m.init_error == Some(InitStop::View)).unwrap();
     let init_eval = match &m.init_error {
         Some(InitStop::Eval(why)) => why.as_str(),
-        Some(InitStop::View) | None => "",
+        Some(InitStop::View | InitStop::Constraint(_)) | None => "",
     };
-    writeln!(o, "/// TLC's error the branch of Init after the last of `INIT` raises, once `INIT` is checked, or\n/// empty where none does\npub const INIT_EVAL_ERROR: &str = {init_eval:?};").unwrap();
+    // the error quotes the spec's values, which reach the code only as a literal `text` writes
+    let init_eval = text::str_lit(init_eval);
+    writeln!(o, "/// TLC's error the branch of Init after the last of `INIT` raises, once `INIT` is checked, or\n/// empty where none does\npub const INIT_EVAL_ERROR: &str = {init_eval};").unwrap();
+    // left out where none is raised, which the runner reads as empty, so an unchanged model's
+    // code, and so the identity its checkpoints carry, is what it was before the constant
+    if let Some(InitStop::Constraint(why)) = &m.init_error {
+        let why = text::str_lit(why);
+        writeln!(o, "/// TLC's error evaluating a CONSTRAINT on the initial state after the last of `INIT`, once\n/// `INIT` is checked\npub const INIT_CONSTRAINT_ERROR: &str = {why};").unwrap();
+    }
     writeln!(o, "/// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several\npub const VIEW: bool = {};\n", m.view.is_some()).unwrap();
     let init_pruned: Vec<String> = m
         .init_pruned
@@ -1706,7 +1717,8 @@ pub mod live {{
     )
     .unwrap();
 
-    // state atoms
+    // state atoms: TLC checks initial-state PROPERTY conjuncts in cfg order before any
+    // temporal atom, so their atoms come first and in cfg order
     writeln!(
         o,
         "    /// Sets bit k of `out` when state atom k holds in `s`; returns 0, or 1 + the index of

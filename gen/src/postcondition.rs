@@ -21,6 +21,10 @@
 //!   `ToTrace(CounterExample)` is its states in order
 //! - `Trace` has no current state to end at, so evaluating it is an error
 //! - what it prints is printed, and the files it writes are written
+//! - the definitions TLC computed once at startup keep the values they had then: they are
+//!   computed again as the check's generation computed them, reading files as the
+//!   request's `assumed_io` I/O record says they were, and what they printed and wrote is
+//!   not done again
 //!
 //! A POSTCONDITION that is FALSE, that is not a Boolean, or whose evaluation fails, is TLC's
 //! "Postcondition P ... is false" or "Evaluating postcondition P ... failed" (exit 10). One
@@ -40,7 +44,7 @@ use warpspec_syntax::lower::{Ast, Def, Module};
 use warpspec_syntax::resolved::Level;
 
 use crate::const_eval::{self, Finished, FrameKind};
-use crate::cv::{CV, EVAL_ERROR};
+use crate::cv::CV;
 use crate::stage::{self, Cx, V};
 use crate::{
     CfgValues, Front, OptionScope, alias, builtins_config, front, new_gen, new_option_gen,
@@ -127,6 +131,11 @@ pub(crate) fn replay_startup<'a>(
     let assumed = crate::check_assumes(g, modules, option_scopes, opt_gens);
     g.builtins.replace_io(printed);
     g.builtins.replayed(performed);
+    // a read or process the record lacks is one TLC did once, before its search, which no
+    // evaluation now reproduces
+    if let Some(m) = g.builtins.take_missed() {
+        bail!("{m}");
+    }
     assumed
 }
 
@@ -532,10 +541,9 @@ fn dump_upto(
                         json!({"kind": "postcondition", "name": name, "location": at, "outcome": kind, "message": message}),
                     );
                 }
-                Err(m) => Some(
-                    m.strip_prefix(EVAL_ERROR)
-                        .map_or_else(|| m.clone(), str::to_string),
-                ),
+                Err(m) => {
+                    Some(crate::cv::eval_message(&m).map_or_else(|| m.clone(), str::to_string))
+                }
             },
             Err(m) => Some(m.clone()),
         };
@@ -596,7 +604,7 @@ fn eval_one(g: &stage::Gen, name: &str, body: &Ast) -> Outcome {
         Ok(_) => Outcome::Error(
             "it reads a variable, which has no value once the run has finished".into(),
         ),
-        Err(m) => match m.strip_prefix(EVAL_ERROR) {
+        Err(m) => match crate::cv::eval_message(&m) {
             Some(m) => Outcome::Error(m.to_string()),
             None if g.builtins.take_failed() => Outcome::Error(m),
             None => Outcome::Refused(m),

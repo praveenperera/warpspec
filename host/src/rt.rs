@@ -50,6 +50,13 @@ pub fn effects() -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EffectCut(u64);
 
+/// Set in the number of an effect the CONSTRAINT made on an initial state, beside the state's
+/// place in Init's order (the generator's `rt::CHECK_EFFECT`): TLC's breadth-first search does
+/// it in Init's order with Init's own, while its `-dfid` does Init's own before it checks any
+/// state ([`start_init_own`]). A model whose generator sets no such bit has its effects all
+/// count as Init's own
+pub(crate) const CHECK_EFFECT: u64 = 1 << 32;
+
 impl EffectCut {
     /// Every recorded Init effect through `at`
     pub(crate) const fn through(at: u64) -> Self {
@@ -364,22 +371,44 @@ pub(crate) fn start_through(cut: EffectCut) {
         let next = {
             let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
             match p.front() {
-                Some(&(fx, _)) if fx <= cut.0 => p.pop_front(),
+                Some(&(fx, _)) if fx & !CHECK_EFFECT <= cut.0 => p.pop_front(),
                 _ => None,
             }
         };
         match next {
-            Some((_, Effect::Print(line))) => {
-                if muted() == Mute::Off {
-                    print_line(&line);
-                }
-            }
-            Some((_, Effect::Set(i, v))) => {
-                if muted() != Mute::All {
-                    regs().insert(i, v);
-                }
-            }
+            Some((_, e)) => start_effect(e),
             None => return,
+        }
+    }
+}
+
+/// Does Init's own recorded effects, in order, and leaves the CONSTRAINT's on its states
+/// ([`CHECK_EFFECT`]) for [`start_through`] as the search checks each state: TLC's `-dfid`
+/// computes all of Init before it checks any state
+pub(crate) fn start_init_own() {
+    let own: Vec<(u64, Effect)> = {
+        let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let (own, checks): (Vec<_>, Vec<_>) = p.drain(..).partition(|&(fx, _)| fx & CHECK_EFFECT == 0);
+        *p = checks.into();
+        own
+    };
+    for (_, e) in own {
+        start_effect(e);
+    }
+}
+
+/// Does one of Init's recorded effects, unless it is muted
+fn start_effect(e: Effect) {
+    match e {
+        Effect::Print(line) => {
+            if muted() == Mute::Off {
+                print_line(&line);
+            }
+        }
+        Effect::Set(i, v) => {
+            if muted() != Mute::All {
+                regs().insert(i, v);
+            }
         }
     }
 }

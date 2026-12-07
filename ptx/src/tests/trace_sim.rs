@@ -408,7 +408,9 @@ fn trace_kernels_report_trace_pruned_s_pruned_successors() {
 
 /// pruning_fault: x = 0 keeps x' = 1 and hits state CONSTRAINT Assert (FAULT_ASSERT |
 /// FAULT_CONSTRAINT = 7) on x' = 2; x = 1 hits ACTION_CONSTRAINT div-by-zero (FAULT_EVAL |
-/// FAULT_ACTION_CONSTRAINT = 10) on x' = 3 and prunes x' = 4 cleanly
+/// FAULT_ACTION_CONSTRAINT | FAULT_MODULE = 26, the Integers module raising it) on x' = 3
+/// and prunes x' = 4 cleanly. Each names the host's `GENERATED_SITE`, as TLC counted the
+/// successor before its CONSTRAINT raised
 #[test]
 fn trace_kernels_cover_pruning_faults() {
     let m = model("pruning_fault");
@@ -423,7 +425,12 @@ fn trace_kernels_cover_pruning_faults() {
     let got0 = ptx_traced(&p, m.meta.words, 1, &s0).expect("ptx x = 0");
     assert_eq!(got0, want0);
     agrees_with_successors(&m, &it, &s0, &want0).expect("successors agree on x = 0");
-    assert_eq!((got0.kept.len(), got0.generated, got0.site), (1, 2, 0));
+    // the host's `generated::GENERATED_SITE`
+    const GENERATED_SITE: u64 = u64::MAX - 5;
+    assert_eq!(
+        (got0.kept.len(), got0.generated, got0.site),
+        (1, 2, GENERATED_SITE)
+    );
     assert_ne!(got0.over, u32::MAX);
     assert_eq!(
         fault_code(&s0, got0.over),
@@ -436,12 +443,15 @@ fn trace_kernels_cover_pruning_faults() {
     let got1 = ptx_traced(&p, m.meta.words, 1, &s1).expect("ptx x = 1");
     assert_eq!(got1, want1);
     agrees_with_successors(&m, &it, &s1, &want1).expect("successors agree on x = 1");
-    assert_eq!((got1.kept.len(), got1.generated, got1.site), (0, 2, 0));
+    assert_eq!(
+        (got1.kept.len(), got1.generated, got1.site),
+        (0, 2, GENERATED_SITE)
+    );
     assert_ne!(got1.over, u32::MAX);
     assert_eq!(
         fault_code(&s1, got1.over),
-        2 | 8,
-        "FAULT_EVAL | FAULT_ACTION_CONSTRAINT"
+        2 | 8 | 16,
+        "FAULT_EVAL | FAULT_ACTION_CONSTRAINT | FAULT_MODULE"
     );
 }
 

@@ -81,8 +81,15 @@ unsafe impl Device for Sim<'_> {
     }
 }
 
+/// model/gen's `name`, or ptx/fixtures' when model/gen has none
 fn source(name: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../model/gen/{name}.rs"));
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let path = here.join(format!("../model/gen/{name}.rs"));
+    let path = if path.exists() {
+        path
+    } else {
+        here.join(format!("../ptx/fixtures/{name}.rs"))
+    };
     std::fs::read_to_string(&path).expect("read the model")
 }
 
@@ -386,6 +393,22 @@ fn the_other_live_models_reach_the_cpu_verdicts() {
     ] {
         assert_eq!(violated(&check(name)).0, property, "{name}");
     }
+}
+
+/// TLC checks each initial state's invariants and then its PROPERTY's state predicates before
+/// the next state's, so it stops on the first initial state that fails either, in Init's
+/// order. InitPropThenInv's `x = 0` fails `Early` and its later `x = 1` fails `Inv`, so TLC
+/// reports `Early` (exit 13), not the invariant (exit 12). InitPropLaterError's `x = 0` makes
+/// `P` false and its later `x = 1` raises an Assert in `P`, so TLC reports `P` false rather
+/// than the error (exit 75)
+#[test]
+fn initial_properties_fail_in_init_order() {
+    let early = live::Verdict::InitialViolated("Early".into());
+    assert_eq!(check("init_prop_then_inv").verdict, early);
+    let p = live::Verdict::InitialViolated("P".into());
+    assert_eq!(check("init_prop_later_error").verdict, p);
+    // on one initial state x = 0, earlier P is false and later Q raises Assert: cfg order wins
+    assert_eq!(check("init_prop_order").verdict, p);
 }
 
 /// The same models on device 0, when this machine has an NVIDIA GPU and driver; the

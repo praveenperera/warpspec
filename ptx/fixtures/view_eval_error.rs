@@ -78,6 +78,18 @@ const FORK_SITE: u64 = u64::MAX - 2;
 pub const FAULT_OVERFLOW: u32 = 1;
 pub const FAULT_EVAL: u32 = 2;
 pub const FAULT_ASSERT: u32 = 3;
+/// Set in a `fault` code whose check is the state CONSTRAINT's, on the successor Next built,
+/// so TLC counts that successor as generated and its trace ends there
+pub const FAULT_CONSTRAINT: u32 = 4;
+/// Set in a `fault` code whose check is the ACTION_CONSTRAINT's, on `(source, successor)` Next
+/// built, so TLC counts that successor as generated and its trace ends there
+pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
+/// Mask for either pruning check (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`)
+pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
+/// Set beside FAULT_EVAL where a standard module's operator raised the error, which TLC's
+/// breadth-first search exits on with its generic code. One line, as the host's checkpoint
+/// identity leaves exactly this line out, so a model that never sets it keeps its identity
+#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -118,6 +130,12 @@ pub const VIEW: bool = true;
 /// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`
 pub const INIT_PRUNED: &[u32] = &[];
 
+/// The place in Init's order of each of `INIT`'s states, then of each `INIT_PRUNED` entry:
+/// how many initial states Init generated before its state, so the run checks them, and runs
+/// the effects `rt_start` numbers by the same places, in the order TLC does. Empty when the
+/// places are the states' own indices
+pub const INIT_AT: &[u32] = &[];
+
 /// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks: a slot with a
 /// `pruned` check or an `INIT_PRUNED` state
 pub const HAS_PRUNED_CHECKS: bool = false;
@@ -128,10 +146,10 @@ pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     let mut m = [0u64; MASK_WORDS];
     {
     //
-    let v40: u64 = (s[0] >> 0) & 0x1f;
-    let v41: i64 = (v40 as i64) + 0;
-    let v42: bool = v41 < 5i64;
-    m[0] |= (((v42)) as u64) << 0;
+    let v9: u64 = (s[0] >> 0) & 0x1f;
+    let v10: i64 = (v9 as i64) + 0;
+    let v11: bool = v10 < 5i64;
+    m[0] |= (((v11)) as u64) << 0;
     }
     m
 }
@@ -141,18 +159,18 @@ pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
 fn build(s: &State, t: &mut State, k: u32) -> u32 {
     match k {
         0 => 'b: {
-            let v40: u64 = (s[0] >> 0) & 0x1f;
-            let v41: i64 = (v40 as i64) + 0;
-            let v43: i64 = v41.wrapping_add(1i64);
-            let v44: u64 = (s[0] >> 5) & 0x1f;
-            let v45: i64 = (v44 as i64) + 0;
-            let v46: i64 = v45.wrapping_add(1i64);
-            if !(v43 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
-            if !(v43 <= 31) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
-            if !(v46 >= 0) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
-            if !(v46 <= 31) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0x1f) | (((v43 - 0) as u64) << 0);
-            t[0] = (t[0] & !0x3e0) | (((v46 - 0) as u64) << 5);
+            let v9: u64 = (s[0] >> 0) & 0x1f;
+            let v10: i64 = (v9 as i64) + 0;
+            let v12: i64 = v10.wrapping_add(1i64);
+            let v13: u64 = (s[0] >> 5) & 0x1f;
+            let v14: i64 = (v13 as i64) + 0;
+            let v15: i64 = v14.wrapping_add(1i64);
+            if !(v12 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v12 <= 31) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v15 >= 0) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v15 <= 31) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
+            t[0] = (t[0] & !0x1f) | (((v12 - 0) as u64) << 0);
+            t[0] = (t[0] & !0x3e0) | (((v15 - 0) as u64) << 5);
             if !view_ok(t) { t[0] = NO_SITE; break 'b (1 << 2) | OVERFLOW; }
             (1 << 2) | BUILT
         },
@@ -165,16 +183,16 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
 pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
     match k {
         0 => 'b: {
-            let v40: u64 = (s[0] >> 0) & 0x1f;
-            let v41: i64 = (v40 as i64) + 0;
-            let v43: i64 = v41.wrapping_add(1i64);
-            let v44: u64 = (s[0] >> 5) & 0x1f;
-            let v45: i64 = (v44 as i64) + 0;
-            let v46: i64 = v45.wrapping_add(1i64);
-            if !(v43 >= 0) { break 'b FAULT_OVERFLOW; }
-            if !(v43 <= 31) { break 'b FAULT_OVERFLOW; }
-            if !(v46 >= 0) { break 'b FAULT_OVERFLOW; }
-            if !(v46 <= 31) { break 'b FAULT_OVERFLOW; }
+            let v9: u64 = (s[0] >> 0) & 0x1f;
+            let v10: i64 = (v9 as i64) + 0;
+            let v12: i64 = v10.wrapping_add(1i64);
+            let v13: u64 = (s[0] >> 5) & 0x1f;
+            let v14: i64 = (v13 as i64) + 0;
+            let v15: i64 = v14.wrapping_add(1i64);
+            if !(v12 >= 0) { break 'b FAULT_OVERFLOW; }
+            if !(v12 <= 31) { break 'b FAULT_OVERFLOW; }
+            if !(v15 >= 0) { break 'b FAULT_OVERFLOW; }
+            if !(v15 <= 31) { break 'b FAULT_OVERFLOW; }
             FAULT_OVERFLOW
         },
         _ => FAULT_OVERFLOW,
@@ -251,17 +269,14 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
 fn view_ok(s: &State) -> bool {
     let v0: u64 = (s[0] >> 0) & 0x1f;
     let v1: i64 = (v0 as i64) + 0;
-    let v2: bool = v1 == 0i64;
-    let v3: bool = v1 == 1i64;
-    let v4: bool = v2 | v3;
-    let v5: bool = v1 == 2i64;
-    let v6: bool = v4 | v5;
-    let v7: bool = v1 == 3i64;
-    let v8: bool = v6 | v7;
-    let v37: i64 = if v5 { 20i64 } else { 30i64 };
-    let v38: i64 = if v3 { 10i64 } else { v37 };
-    let v39: i64 = if v2 { 0i64 } else { v38 };
-    (v8) && (v39 >= 0) && (v39 <= 30)
+    let v2: bool = v1 <= 3i64;
+    let v3: bool = v1 == 2i64;
+    let v4: i64 = if v3 { 20i64 } else { 30i64 };
+    let v5: bool = v1 == 1i64;
+    let v6: i64 = if v5 { 10i64 } else { v4 };
+    let v7: bool = v1 == 0i64;
+    let v8: i64 = if v7 { 0i64 } else { v6 };
+    (v2) && (v8 >= 0) && (v8 <= 30)
 }
 
 /// The cfg's INVARIANTs, then its `[]P` PROPERTIES, in the order `invariants_hold` checks them
@@ -281,6 +296,10 @@ pub const PRUNED_PROPERTY: u32 = 1 << 28;
 /// The code `Sink::pruned` takes for a pruned successor whose sequence the slot cut short at
 /// its capacity, so no check can run on it: an encoding overflow
 pub const PRUNED_TRUNCATED: u32 = 1 << 27;
+
+/// Whether `invariants_hold` fails with one code only: one invariant, whose evaluation
+/// raises no error and gives no value outside the encoding
+pub const INV_ONE_CODE: bool = false;
 
 /// The cfg's INVARIANTs in order: 0 when every one holds, else the 1-based index into
 /// `INVARIANT_NAMES` of the first that fails, with `INV_OVERFLOW` or `INV_EVAL_ERROR` set
@@ -314,14 +333,14 @@ fn fmix(mut x: u64) -> u64 {
 pub fn fingerprint(s: &State) -> u64 {
     let v0: u64 = (s[0] >> 0) & 0x1f;
     let v1: i64 = (v0 as i64) + 0;
-    let v2: bool = v1 == 0i64;
-    let v3: bool = v1 == 1i64;
-    let v5: bool = v1 == 2i64;
-    let v37: i64 = if v5 { 20i64 } else { 30i64 };
-    let v38: i64 = if v3 { 10i64 } else { v37 };
-    let v39: i64 = if v2 { 0i64 } else { v38 };
+    let v3: bool = v1 == 2i64;
+    let v4: i64 = if v3 { 20i64 } else { 30i64 };
+    let v5: bool = v1 == 1i64;
+    let v6: i64 = if v5 { 10i64 } else { v4 };
+    let v7: bool = v1 == 0i64;
+    let v8: i64 = if v7 { 0i64 } else { v6 };
     let mut view = [0u64; 1];
-    view[0] |= (((v39 - 0) as u64)) << 0;
+    view[0] |= (((v8 - 0) as u64)) << 0;
     fmix(0x9e37_79b9_7f4a_7c15 ^ view[0])
 }
 
@@ -570,11 +589,12 @@ pub mod trace {
 
     /// Every build whose action, from `s`, gives a value outside the state encoding or raises
     /// an evaluation error, in the order `successors` makes them, a family's copy by copy, with
-    /// its slot, the `FAULT_*` code of the check that failed and the overflow site it left (0
+    /// its slot, the `FAULT_*` code of the check that failed, the overflow site it left (0
     /// for an error TLC raises, NO_SITE for one that names none, FORK_SITE for a branch count
-    /// past MULT_MAX); with `cuts`, also each pruned successor whose sequence its slot cut
-    /// short, as FAULT_OVERFLOW at TRUNCATED_SITE
-    pub fn overflows<F: FnMut(u32, u32, u64)>(s: &State, cuts: bool, mut f: F) {
+    /// past MULT_MAX) and the cursor its slot started from, which `pruned_var` decodes the
+    /// successor of when the code is flagged FAULT_PRUNING; with `cuts`, also each pruned
+    /// successor whose sequence its slot cut short, as FAULT_OVERFLOW at TRUNCATED_SITE
+    pub fn overflows<F: FnMut(u32, u32, u64, &[u64])>(s: &State, cuts: bool, mut f: F) {
         let m = super::enabled(s);
         let mut w = 0;
         while w < MASK_WORDS {
@@ -587,9 +607,9 @@ pub mod trace {
                 if r & 3 == super::OVERFLOW || (r & 3 != super::DISABLED && r >> 2 == 0) {
                     let site = if r & 3 == super::OVERFLOW { t[0] } else { super::FORK_SITE };
                     let mut t = *s;
-                    f(k, super::fault(s, &mut t, k), site);
+                    f(k, super::fault(s, &mut t, k), site, &[]);
                 } else if cuts && r & 3 == super::CONSTRAINED && super::pruned(s, k, &[]) == super::PRUNED_TRUNCATED {
-                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE);
+                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &[]);
                 }
             }
             w += 1;
@@ -618,8 +638,10 @@ pub mod live {
     pub const ATOM_NAMES: &[&str] = &[];
 
     /// Sets bit k of `out` when state atom k holds in `s`; returns 0, or 1 + the index of
-    /// the first atom whose evaluation raised an error. Atoms only initial-state conjuncts
-    /// read are evaluated where `init` is set
+    /// the first atom whose evaluation raised an error. Error-capable atoms are evaluated in
+    /// TLC's order: initial tableau nodes (or all tableau nodes when `!init`) short-circuiting
+    /// each node at its first false literal, then where `init` is set the PROPERTIES' initial
+    /// predicates, then each solution's expansion-time atoms in solution order
     #[inline(always)]
     pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {
         0
@@ -631,10 +653,17 @@ pub mod live {
         0
     }
 
+    /// Sets bit k of `out` for the state atom k of each PROPERTY's initial predicate that
+    /// holds in `s`, in [`INIT`]'s order, evaluating no other atom; returns 0, or 1 + the
+    /// index of the first whose evaluation raised an error, past which none is evaluated
+    pub fn init(s: &State, out: &mut [u64]) -> u32 {
+        0
+    }
+
     /// Sets bit k of `out` when step atom k holds on the step `s -> t`; returns 0, or 1 +
     /// the index of the first atom whose evaluation raised an error. A PROPERTY's `[][A]_v`
     /// conjuncts are evaluated first, in order, where `real` is set, on a transition Next
-    /// generated
+    /// generated; remaining step atoms follow TLC's solution order
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         0
@@ -643,6 +672,13 @@ pub mod live {
     /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
     /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
     pub fn step_fault(s: &State, t: &State) -> u32 {
+        0
+    }
+
+    /// The `FAULT_*` code of the first check that fails in atom `k` of [`ATOM_NAMES`], in
+    /// the order the atom evaluates them: a state atom on `s`, or past [`STATE_ATOMS`] a step
+    /// atom on the step `s -> t`; 0 when none does
+    pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {
         0
     }
 
@@ -655,6 +691,12 @@ pub mod live {
     pub const INIT: &[(&str, u32)] = &[];
     /// `[][A]_v` property conjuncts checked on every step: (property, step atom)
     pub const ACTION: &[(&str, u32)] = &[];
+    /// TLC's liveness solutions, in order: `(check_action, check_state, init_nodes,
+    /// tableau_nodes)`. Each `check_action` entry is `atom << 1 | step`, each `check_state`
+    /// entry is a state atom, and the first `init_nodes` of `tableau_nodes` are initial, each
+    /// node an ordered slice of state literals `atom << 1 | positive`
+    pub const SOLUTIONS: &[(&[u32], &[u32], usize, &[&[u32]])] = &[
+    ];
     /// The step atoms of `ACTION`, in order
     pub const ACTION_ATOMS: [u32; 0] = [];
     /// One tableau per check: the property, its nodes as (initial, literals, successors) with

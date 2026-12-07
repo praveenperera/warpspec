@@ -391,8 +391,11 @@ struct FirstSink<'a, P: Spec> {
     /// Whether the last event was `generated`, for the successor the next event is about
     building: bool,
     /// Whether the overflow that stopped the search took back the count of the successor it
-    /// was building, which `overflow_counts` may give back
+    /// was building, which `SafetyStop::of_overflow` may give back
     uncounted: bool,
+    /// Whether the search's first failure is an overflow a build met, which
+    /// `SafetyStop::of_overflow` settles once the state's expansion returns
+    overflowed: bool,
 }
 
 impl<P: Spec> FirstSink<'_, P> {
@@ -471,9 +474,12 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
 
     fn overflow(&mut self) {
         // TLC never generates the successor whose evaluation raised its error
-        if !self.failed() && std::mem::take(&mut self.building) {
-            self.f.gen_all -= 1;
-            self.uncounted = true;
+        if !self.failed() {
+            self.overflowed = true;
+            if std::mem::take(&mut self.building) {
+                self.f.gen_all -= 1;
+                self.uncounted = true;
+            }
         }
         self.stop(SafetyStop::Overflow);
     }
@@ -522,6 +528,7 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
             checks,
             building: false,
             uncounted: false,
+            overflowed: false,
         };
         let target = d + 1 == depth;
         for (i, s) in level.iter().enumerate() {
@@ -532,8 +539,12 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
             if P::successors(s, false, &mut sink) == 0 && deadlock {
                 sink.stop(SafetyStop::Deadlock);
             }
-            if std::mem::take(&mut sink.uncounted) && crate::generated::overflow_counts::<P>(s, &from) {
-                sink.f.gen_all += 1;
+            if std::mem::take(&mut sink.overflowed) {
+                let (stop, counts) = SafetyStop::of_overflow::<P>(s, &from);
+                sink.f.stopped = Some(stop);
+                if std::mem::take(&mut sink.uncounted) && counts {
+                    sink.f.gen_all += 1;
+                }
             }
             // finish this source state's temporal graph checks before expanding the next,
             // keeping each solution's action, source-state and tableau checks together
@@ -732,11 +743,7 @@ pub fn run<P: Spec, D: Dev>(
                 Some((k, false)) => {
                     // an error TLC raises too, as the Tarjan pass reports it; a check the
                     // encoding failed stops the run as an atom that could not be evaluated
-                    let raised = match f.action_fault {
-                        Some(Fault::Assert) => Some("assert"),
-                        Some(Fault::Eval) => Some("error"),
-                        Some(Fault::Overflow) | None => None,
-                    };
+                    let raised = crate::generated::Raised::of(f.action_fault).map(crate::generated::Raised::name);
                     if let Some(raised) = raised {
                         tot.depth = depth;
                         crate::progress::stopped(Some(at));
@@ -1149,14 +1156,14 @@ fn par<S: Send>(
 }
 
 /// An element type whose all-zero bytes are a valid value
-trait Zero: Copy {}
+pub(crate) trait Zero: Copy {}
 impl Zero for u32 {}
 impl Zero for u64 {}
 
 /// A zeroed buffer of `n` entries of `words` elements. The zeroed allocation leaves untouched
 /// pages unmapped, so generous capacities cost only what is used, and one the system refuses
 /// is an error rather than an abort
-fn zeroed<T: Zero>(n: u64, words: u64, what: &str) -> Result<Vec<T>> {
+pub(crate) fn zeroed<T: Zero>(n: u64, words: u64, what: &str) -> Result<Vec<T>> {
     let len = buf_len::<T>(n, words, what)?;
     if len == 0 {
         return Ok(Vec::new());
@@ -2089,11 +2096,11 @@ mod tests {
             stop(cross::<live_safety_order_dead::Params>(false, 1, 1 << 16, &CAPS, false, true, &live())),
             "checker error: invariant violated: Check"
         );
-        // each atom below divides by zero, TLC's general error, which the pass reports as the
-        // atom that raised it
+        // each atom below divides by zero, an error the Integers module raises, which the pass
+        // reports as the atom that raised it
         let raised = |r: Result<Value>| {
             let v = r.unwrap();
-            assert_eq!((&v["status"], &v["kind"], &v["raised"]), (&json!("property_error"), &json!("atom"), &json!("error")), "{v}");
+            assert_eq!((&v["status"], &v["kind"], &v["raised"]), (&json!("property_error"), &json!("atom"), &json!("module")), "{v}");
             v["property"].as_str().unwrap().to_string()
         };
         // ENABLED A walks past x' = 0, which leaves x unchanged, to the branch that divides by

@@ -240,9 +240,15 @@ enum Room {
 pub fn seq_fit(ew: u32, bits: u32) -> usize {
     (1..=bits as usize)
         .rev()
-        .find(|c| clog2(*c as u128 + 1) + *c as u32 * ew <= bits)
+        .find(|c| u64::from(clog2(*c as u128 + 1)) + *c as u64 * u64::from(ew) <= u64::from(bits))
         .unwrap_or(0)
 }
+
+/// The most elements a packed sequence may hold, whatever its elements' width, which matters
+/// for zero-width elements, as wider ones meet `MAX_SEQ_BITS` first: it keeps every cap the
+/// staging computes in u32, a temporary's cap plus one or two caps summed included, and every
+/// cap times element width of a layout that fits, below 2^26
+pub const MAX_SEQ_LEN: usize = 1 << 24;
 
 /// The members a sparse set holds when no `Cardinality(v) <= k` bound gives its capacity
 pub const DEFAULT_SET_CAP: usize = 16;
@@ -250,6 +256,15 @@ pub const DEFAULT_SET_CAP: usize = 16;
 /// The most slots one sparse set may have, so its slot loops stay small: a `Cardinality(v) <= 64`
 /// bound and the one member a successor may grow past it
 pub const MAX_SET_CAP: usize = 65;
+
+/// The error for a type `bits` wide, past any layout
+fn too_wide(bits: u64) -> String {
+    if bits == u64::MAX {
+        "a value needs more bits than any state layout holds".to_string()
+    } else {
+        format!("a value needs {bits} bits, more than any state layout holds")
+    }
+}
 
 pub fn clog2(n: u128) -> u32 {
     if n <= 1 {
@@ -286,33 +301,68 @@ impl Ty {
         matches!(self, Ty::Seq { .. }) && self.width().is_ok_and(|w| w > 64)
     }
 
-    /// Packed width in bits
+    /// Packed width in bits. Computed in u64 with checked arithmetic, so a type too wide
+    /// for any layout, such as a sequence a `Len(s) <= 2^30` bound caps, is an error rather
+    /// than a width that wrapped to one that fits
     pub fn width(&self) -> R<u32> {
+        let w = self.width_u64()?;
+        u32::try_from(w).map_err(|_| too_wide(w))
+    }
+
+    fn width_u64(&self) -> R<u64> {
+        fn sum<'t>(ts: impl Iterator<Item = &'t Ty>) -> R<u64> {
+            ts.into_iter().try_fold(0u64, |acc, t| {
+                acc.checked_add(t.width_u64()?)
+                    .ok_or_else(|| too_wide(u64::MAX))
+            })
+        }
+        // a count of elements times their width, plus the length field
+        let packed = |n: usize, each: u64, len_field: bool| -> R<u64> {
+            let len = if len_field {
+                u64::from(clog2(n as u128 + 1))
+            } else {
+                0
+            };
+            (n as u64)
+                .checked_mul(each)
+                .and_then(|b| b.checked_add(len))
+                .ok_or_else(|| too_wide(u64::MAX))
+        };
         Ok(match self {
             Ty::Int {
                 lo: Some(lo),
                 hi: Some(hi),
                 ..
-            } => clog2((*hi - *lo + 1).max(1) as u128),
+            } => u64::from(clog2((i128::from(*hi) - i128::from(*lo) + 1).max(1) as u128)),
             Ty::Int { .. } => return Err("integer without bounds".into()),
             Ty::Bool => 1,
-            Ty::Enum(u) => clog2(u.len() as u128),
-            Ty::Rec(fs) => fs.iter().map(|(_, t)| t.width()).sum::<R<u32>>()?,
-            Ty::Var { shapes, fields } => {
-                clog2(shapes.len() as u128)
-                    + fields.iter().map(|(_, t)| t.width()).sum::<R<u32>>()?
-            }
-            Ty::Fun(kv) => kv.iter().map(|(_, t)| t.width()).sum::<R<u32>>()?,
-            Ty::Set(u) => u.len() as u32,
+            Ty::Enum(u) => u64::from(clog2(u.len() as u128)),
+            Ty::Rec(fs) => sum(fs.iter().map(|(_, t)| t))?,
+            Ty::Var { shapes, fields } => u64::from(clog2(shapes.len() as u128))
+                .checked_add(sum(fields.iter().map(|(_, t)| t))?)
+                .ok_or_else(|| too_wide(u64::MAX))?,
+            Ty::Fun(kv) => sum(kv.iter().map(|(_, t)| t))?,
+            Ty::Set(u) => u.len() as u64,
             Ty::Sparse {
                 elem, cap: Some(c), ..
-            } => clog2(*c as u128 + 1) + *c as u32 * elem.key_width()?,
+            } => packed(*c, u64::from(elem.key_width()?), true)?,
             Ty::Sparse { .. } => return Err("a sparse set without a capacity".into()),
+            Ty::Seq { cap: Some(c), .. } if *c > MAX_SEQ_LEN => {
+                return Err(format!(
+                    "a sequence of up to {c} elements, past the {MAX_SEQ_LEN} a packed sequence holds"
+                ));
+            }
             Ty::Seq {
                 elem, cap: Some(c), ..
-            } => clog2(*c as u128 + 1) + *c as u32 * elem.width()?,
+            } => packed(*c, elem.width_u64()?, true)?,
             Ty::Seq { .. } => return Err("sequence without a length bound".into()),
-            Ty::Map { keys, val } => keys.len() as u32 * (1 + val.width()?),
+            Ty::Map { keys, val } => packed(
+                keys.len(),
+                val.width_u64()?
+                    .checked_add(1)
+                    .ok_or_else(|| too_wide(u64::MAX))?,
+                false,
+            )?,
             Ty::Dyn => 32,
         })
     }
@@ -1268,7 +1318,7 @@ impl Ty {
                 let mut used = clog2(shapes.len() as u128);
                 for (i, (_, t)) in fields.iter().enumerate() {
                     if !open.contains(&i) {
-                        used += t.width()?;
+                        used = used.saturating_add(t.width()?);
                     }
                 }
                 let share = 64u32.saturating_sub(used) / open.len() as u32;
@@ -1559,11 +1609,12 @@ impl Ty {
             }
             Ok(())
         }
-        let mut out = Vec::new();
-        walk(self, 0, &mut out)?;
+        // first, so the walk's offsets stay within the word
         if self.width()? > 64 {
             return Err(format!("{} bits do not fit one word", self.width()?));
         }
+        let mut out = Vec::new();
+        walk(self, 0, &mut out)?;
         let kw: u32 = out.iter().map(KeySeg::width).sum();
         if kw > 64 {
             return Err(format!("an order key of {kw} bits does not fit one word"));

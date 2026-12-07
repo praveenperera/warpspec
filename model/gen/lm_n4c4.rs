@@ -206,6 +206,10 @@ pub const FAULT_CONSTRAINT: u32 = 4;
 pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
 /// Mask for either pruning check (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`)
 pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
+/// Set beside FAULT_EVAL where a standard module's operator raised the error, which TLC's
+/// breadth-first search exits on with its generic code. One line, as the host's checkpoint
+/// identity leaves exactly this line out, so a model that never sets it keeps its identity
+#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -2311,7 +2315,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v918: u64 = (s[2] >> 0) & 0x7fffff;
             let v930: i64 = (v918 & 0x7) as i64;
             let v933: bool = 1i64 <= v930;
-            if !(v933) { break 'b FAULT_EVAL; }
+            if !(v933) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         13 => 'b: {
@@ -2333,8 +2337,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v985: u64 = ((((v915 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v984) as u32))) | (v984 + 1)) & 0xfffffff);
             let v3602: u64 = v985 & 0x7;
             let v3603: u64 = (v985 & 0x7fffff);
-            if !(v933) { break 'b FAULT_EVAL; }
-            if !(v933) { break 'b FAULT_EVAL; }
+            if !(v933) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v933) { break 'b FAULT_EVAL | FAULT_MODULE; }
             if !((v982 <= 4)) { break 'b 0; }
             if !(v982 >= 1) { break 'b FAULT_OVERFLOW; }
             if !(v936 >= 0) { break 'b FAULT_OVERFLOW; }
@@ -2346,7 +2350,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v995: u64 = (s[2] >> 0) & 0x7fffff;
             let v1007: i64 = (v995 & 0x7) as i64;
             let v1010: bool = 1i64 <= v1007;
-            if !(v1010) { break 'b FAULT_EVAL; }
+            if !(v1010) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         15 => 'b: {
@@ -2356,15 +2360,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1016: u64 = (s[0] >> 46) & 0xf;
             let v1020: u64 = v1016 | 0x2u64;
             let v1021: u64 = (((v995 >> 8) << 3) | (v995 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v1010) { break 'b FAULT_EVAL; }
-            if !(v1010) { break 'b FAULT_EVAL; }
+            if !(v1010) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v1010) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         16 => 'b: {
             let v1067: u64 = (s[2] >> 0) & 0x7fffff;
             let v1079: i64 = (v1067 & 0x7) as i64;
             let v1082: bool = 1i64 <= v1079;
-            if !(v1082) { break 'b FAULT_EVAL; }
+            if !(v1082) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         17 => 'b: {
@@ -2372,15 +2376,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1079: i64 = (v1067 & 0x7) as i64;
             let v1082: bool = 1i64 <= v1079;
             let v1120: u64 = (((v1067 >> 8) << 3) | (v1067 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v1082) { break 'b FAULT_EVAL; }
-            if !(v1082) { break 'b FAULT_EVAL; }
+            if !(v1082) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v1082) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         18 => 'b: {
             let v1142: u64 = (s[4] >> 0) & 0x7fffff;
             let v1150: i64 = (v1142 & 0x7) as i64;
             let v1153: bool = 1i64 <= v1150;
-            if !(v1153) { break 'b FAULT_EVAL; }
+            if !(v1153) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         19 => 'b: {
@@ -2402,8 +2406,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1205: u64 = ((((v1136 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v1204) as u32))) | (v1204 + 1)) & 0xfffffff);
             let v5746: u64 = v1205 & 0x7;
             let v5747: u64 = (v1205 & 0x7fffff);
-            if !(v1153) { break 'b FAULT_EVAL; }
-            if !(v1153) { break 'b FAULT_EVAL; }
+            if !(v1153) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v1153) { break 'b FAULT_EVAL | FAULT_MODULE; }
             if !((v1202 <= 4)) { break 'b 0; }
             if !(v1202 >= 1) { break 'b FAULT_OVERFLOW; }
             if !(v1156 >= 0) { break 'b FAULT_OVERFLOW; }
@@ -2415,7 +2419,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1219: u64 = (s[4] >> 0) & 0x7fffff;
             let v1227: i64 = (v1219 & 0x7) as i64;
             let v1230: bool = 1i64 <= v1227;
-            if !(v1230) { break 'b FAULT_EVAL; }
+            if !(v1230) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         21 => 'b: {
@@ -2425,15 +2429,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1236: u64 = (s[0] >> 46) & 0xf;
             let v1240: u64 = v1236 | 0x4u64;
             let v1241: u64 = (((v1219 >> 8) << 3) | (v1219 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v1230) { break 'b FAULT_EVAL; }
-            if !(v1230) { break 'b FAULT_EVAL; }
+            if !(v1230) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v1230) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         22 => 'b: {
             let v1291: u64 = (s[4] >> 0) & 0x7fffff;
             let v1299: i64 = (v1291 & 0x7) as i64;
             let v1302: bool = 1i64 <= v1299;
-            if !(v1302) { break 'b FAULT_EVAL; }
+            if !(v1302) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         23 => 'b: {
@@ -2441,15 +2445,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1299: i64 = (v1291 & 0x7) as i64;
             let v1302: bool = 1i64 <= v1299;
             let v1340: u64 = (((v1291 >> 8) << 3) | (v1291 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v1302) { break 'b FAULT_EVAL; }
-            if !(v1302) { break 'b FAULT_EVAL; }
+            if !(v1302) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v1302) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         24 => 'b: {
             let v1366: u64 = (s[6] >> 0) & 0x7fffff;
             let v1370: i64 = (v1366 & 0x7) as i64;
             let v1373: bool = 1i64 <= v1370;
-            if !(v1373) { break 'b FAULT_EVAL; }
+            if !(v1373) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         25 => 'b: {
@@ -2471,8 +2475,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1425: u64 = ((((v1357 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v1424) as u32))) | (v1424 + 1)) & 0xfffffff);
             let v7890: u64 = v1425 & 0x7;
             let v7891: u64 = (v1425 & 0x7fffff);
-            if !(v1373) { break 'b FAULT_EVAL; }
-            if !(v1373) { break 'b FAULT_EVAL; }
+            if !(v1373) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v1373) { break 'b FAULT_EVAL | FAULT_MODULE; }
             if !((v1422 <= 4)) { break 'b 0; }
             if !(v1422 >= 1) { break 'b FAULT_OVERFLOW; }
             if !(v1376 >= 0) { break 'b FAULT_OVERFLOW; }
@@ -2484,7 +2488,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1443: u64 = (s[6] >> 0) & 0x7fffff;
             let v1447: i64 = (v1443 & 0x7) as i64;
             let v1450: bool = 1i64 <= v1447;
-            if !(v1450) { break 'b FAULT_EVAL; }
+            if !(v1450) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         27 => 'b: {
@@ -2494,15 +2498,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1456: u64 = (s[0] >> 46) & 0xf;
             let v1460: u64 = v1456 | 0x8u64;
             let v1461: u64 = (((v1443 >> 8) << 3) | (v1443 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v1450) { break 'b FAULT_EVAL; }
-            if !(v1450) { break 'b FAULT_EVAL; }
+            if !(v1450) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v1450) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         28 => 'b: {
             let v1515: u64 = (s[6] >> 0) & 0x7fffff;
             let v1519: i64 = (v1515 & 0x7) as i64;
             let v1522: bool = 1i64 <= v1519;
-            if !(v1522) { break 'b FAULT_EVAL; }
+            if !(v1522) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         29 => 'b: {
@@ -2510,15 +2514,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1519: i64 = (v1515 & 0x7) as i64;
             let v1522: bool = 1i64 <= v1519;
             let v1560: u64 = (((v1515 >> 8) << 3) | (v1515 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v1522) { break 'b FAULT_EVAL; }
-            if !(v1522) { break 'b FAULT_EVAL; }
+            if !(v1522) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v1522) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         30 => 'b: {
             let v1575: u64 = (s[0] >> 23) & 0x7fffff;
             let v1590: i64 = (v1575 & 0x7) as i64;
             let v1593: bool = 1i64 <= v1590;
-            if !(v1593) { break 'b FAULT_EVAL; }
+            if !(v1593) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         31 => 'b: {
@@ -2540,8 +2544,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1645: u64 = ((((v1578 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v1644) as u32))) | (v1644 + 1)) & 0xfffffff);
             let v10034: u64 = v1645 & 0x7;
             let v10035: u64 = (v1645 & 0x7fffff);
-            if !(v1593) { break 'b FAULT_EVAL; }
-            if !(v1593) { break 'b FAULT_EVAL; }
+            if !(v1593) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v1593) { break 'b FAULT_EVAL | FAULT_MODULE; }
             if !((v1642 <= 4)) { break 'b 0; }
             if !(v1642 >= 1) { break 'b FAULT_OVERFLOW; }
             if !(v1596 >= 0) { break 'b FAULT_OVERFLOW; }
@@ -2553,7 +2557,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1652: u64 = (s[0] >> 23) & 0x7fffff;
             let v1667: i64 = (v1652 & 0x7) as i64;
             let v1670: bool = 1i64 <= v1667;
-            if !(v1670) { break 'b FAULT_EVAL; }
+            if !(v1670) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         33 => 'b: {
@@ -2563,15 +2567,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1677: u64 = (s[0] >> 50) & 0xf;
             let v1680: u64 = v1677 | 0x1u64;
             let v1681: u64 = (((v1652 >> 8) << 3) | (v1652 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v1670) { break 'b FAULT_EVAL; }
-            if !(v1670) { break 'b FAULT_EVAL; }
+            if !(v1670) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v1670) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         34 => 'b: {
             let v1724: u64 = (s[0] >> 23) & 0x7fffff;
             let v1739: i64 = (v1724 & 0x7) as i64;
             let v1742: bool = 1i64 <= v1739;
-            if !(v1742) { break 'b FAULT_EVAL; }
+            if !(v1742) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         35 => 'b: {
@@ -2579,15 +2583,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1739: i64 = (v1724 & 0x7) as i64;
             let v1742: bool = 1i64 <= v1739;
             let v1780: u64 = (((v1724 >> 8) << 3) | (v1724 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v1742) { break 'b FAULT_EVAL; }
-            if !(v1742) { break 'b FAULT_EVAL; }
+            if !(v1742) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v1742) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         36 => 'b: {
             let v1803: u64 = (s[4] >> 23) & 0x7fffff;
             let v1810: i64 = (v1803 & 0x7) as i64;
             let v1813: bool = 1i64 <= v1810;
-            if !(v1813) { break 'b FAULT_EVAL; }
+            if !(v1813) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         37 => 'b: {
@@ -2609,8 +2613,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1865: u64 = ((((v1800 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v1864) as u32))) | (v1864 + 1)) & 0xfffffff);
             let v12178: u64 = v1865 & 0x7;
             let v12179: u64 = (v1865 & 0x7fffff);
-            if !(v1813) { break 'b FAULT_EVAL; }
-            if !(v1813) { break 'b FAULT_EVAL; }
+            if !(v1813) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v1813) { break 'b FAULT_EVAL | FAULT_MODULE; }
             if !((v1862 <= 4)) { break 'b 0; }
             if !(v1862 >= 1) { break 'b FAULT_OVERFLOW; }
             if !(v1816 >= 0) { break 'b FAULT_OVERFLOW; }
@@ -2622,7 +2626,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1880: u64 = (s[4] >> 23) & 0x7fffff;
             let v1887: i64 = (v1880 & 0x7) as i64;
             let v1890: bool = 1i64 <= v1887;
-            if !(v1890) { break 'b FAULT_EVAL; }
+            if !(v1890) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         39 => 'b: {
@@ -2632,15 +2636,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1897: u64 = (s[0] >> 50) & 0xf;
             let v1900: u64 = v1897 | 0x4u64;
             let v1901: u64 = (((v1880 >> 8) << 3) | (v1880 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v1890) { break 'b FAULT_EVAL; }
-            if !(v1890) { break 'b FAULT_EVAL; }
+            if !(v1890) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v1890) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         40 => 'b: {
             let v1952: u64 = (s[4] >> 23) & 0x7fffff;
             let v1959: i64 = (v1952 & 0x7) as i64;
             let v1962: bool = 1i64 <= v1959;
-            if !(v1962) { break 'b FAULT_EVAL; }
+            if !(v1962) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         41 => 'b: {
@@ -2648,15 +2652,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1959: i64 = (v1952 & 0x7) as i64;
             let v1962: bool = 1i64 <= v1959;
             let v2000: u64 = (((v1952 >> 8) << 3) | (v1952 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v1962) { break 'b FAULT_EVAL; }
-            if !(v1962) { break 'b FAULT_EVAL; }
+            if !(v1962) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v1962) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         42 => 'b: {
             let v2027: u64 = (s[6] >> 23) & 0x7fffff;
             let v2030: i64 = (v2027 & 0x7) as i64;
             let v2033: bool = 1i64 <= v2030;
-            if !(v2033) { break 'b FAULT_EVAL; }
+            if !(v2033) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         43 => 'b: {
@@ -2678,8 +2682,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2085: u64 = ((((v2021 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v2084) as u32))) | (v2084 + 1)) & 0xfffffff);
             let v14322: u64 = v2085 & 0x7;
             let v14323: u64 = (v2085 & 0x7fffff);
-            if !(v2033) { break 'b FAULT_EVAL; }
-            if !(v2033) { break 'b FAULT_EVAL; }
+            if !(v2033) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v2033) { break 'b FAULT_EVAL | FAULT_MODULE; }
             if !((v2082 <= 4)) { break 'b 0; }
             if !(v2082 >= 1) { break 'b FAULT_OVERFLOW; }
             if !(v2036 >= 0) { break 'b FAULT_OVERFLOW; }
@@ -2691,7 +2695,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2104: u64 = (s[6] >> 23) & 0x7fffff;
             let v2107: i64 = (v2104 & 0x7) as i64;
             let v2110: bool = 1i64 <= v2107;
-            if !(v2110) { break 'b FAULT_EVAL; }
+            if !(v2110) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         45 => 'b: {
@@ -2701,15 +2705,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2117: u64 = (s[0] >> 50) & 0xf;
             let v2120: u64 = v2117 | 0x8u64;
             let v2121: u64 = (((v2104 >> 8) << 3) | (v2104 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v2110) { break 'b FAULT_EVAL; }
-            if !(v2110) { break 'b FAULT_EVAL; }
+            if !(v2110) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v2110) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         46 => 'b: {
             let v2176: u64 = (s[6] >> 23) & 0x7fffff;
             let v2179: i64 = (v2176 & 0x7) as i64;
             let v2182: bool = 1i64 <= v2179;
-            if !(v2182) { break 'b FAULT_EVAL; }
+            if !(v2182) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         47 => 'b: {
@@ -2717,15 +2721,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2179: i64 = (v2176 & 0x7) as i64;
             let v2182: bool = 1i64 <= v2179;
             let v2220: u64 = (((v2176 >> 8) << 3) | (v2176 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v2182) { break 'b FAULT_EVAL; }
-            if !(v2182) { break 'b FAULT_EVAL; }
+            if !(v2182) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v2182) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         48 => 'b: {
             let v2236: u64 = (s[1] >> 0) & 0x7fffff;
             let v2250: i64 = (v2236 & 0x7) as i64;
             let v2253: bool = 1i64 <= v2250;
-            if !(v2253) { break 'b FAULT_EVAL; }
+            if !(v2253) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         49 => 'b: {
@@ -2747,8 +2751,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2305: u64 = ((((v2242 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v2304) as u32))) | (v2304 + 1)) & 0xfffffff);
             let v16466: u64 = v2305 & 0x7;
             let v16467: u64 = (v2305 & 0x7fffff);
-            if !(v2253) { break 'b FAULT_EVAL; }
-            if !(v2253) { break 'b FAULT_EVAL; }
+            if !(v2253) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v2253) { break 'b FAULT_EVAL | FAULT_MODULE; }
             if !((v2302 <= 4)) { break 'b 0; }
             if !(v2302 >= 1) { break 'b FAULT_OVERFLOW; }
             if !(v2256 >= 0) { break 'b FAULT_OVERFLOW; }
@@ -2760,7 +2764,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2313: u64 = (s[1] >> 0) & 0x7fffff;
             let v2327: i64 = (v2313 & 0x7) as i64;
             let v2330: bool = 1i64 <= v2327;
-            if !(v2330) { break 'b FAULT_EVAL; }
+            if !(v2330) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         51 => 'b: {
@@ -2770,15 +2774,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2338: u64 = (s[0] >> 54) & 0xf;
             let v2340: u64 = v2338 | 0x1u64;
             let v2341: u64 = (((v2313 >> 8) << 3) | (v2313 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v2330) { break 'b FAULT_EVAL; }
-            if !(v2330) { break 'b FAULT_EVAL; }
+            if !(v2330) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v2330) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         52 => 'b: {
             let v2385: u64 = (s[1] >> 0) & 0x7fffff;
             let v2399: i64 = (v2385 & 0x7) as i64;
             let v2402: bool = 1i64 <= v2399;
-            if !(v2402) { break 'b FAULT_EVAL; }
+            if !(v2402) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         53 => 'b: {
@@ -2786,15 +2790,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2399: i64 = (v2385 & 0x7) as i64;
             let v2402: bool = 1i64 <= v2399;
             let v2440: u64 = (((v2385 >> 8) << 3) | (v2385 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v2402) { break 'b FAULT_EVAL; }
-            if !(v2402) { break 'b FAULT_EVAL; }
+            if !(v2402) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v2402) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         54 => 'b: {
             let v2460: u64 = (s[3] >> 0) & 0x7fffff;
             let v2470: i64 = (v2460 & 0x7) as i64;
             let v2473: bool = 1i64 <= v2470;
-            if !(v2473) { break 'b FAULT_EVAL; }
+            if !(v2473) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         55 => 'b: {
@@ -2816,8 +2820,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2525: u64 = ((((v2463 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v2524) as u32))) | (v2524 + 1)) & 0xfffffff);
             let v18610: u64 = v2525 & 0x7;
             let v18611: u64 = (v2525 & 0x7fffff);
-            if !(v2473) { break 'b FAULT_EVAL; }
-            if !(v2473) { break 'b FAULT_EVAL; }
+            if !(v2473) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v2473) { break 'b FAULT_EVAL | FAULT_MODULE; }
             if !((v2522 <= 4)) { break 'b 0; }
             if !(v2522 >= 1) { break 'b FAULT_OVERFLOW; }
             if !(v2476 >= 0) { break 'b FAULT_OVERFLOW; }
@@ -2829,7 +2833,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2537: u64 = (s[3] >> 0) & 0x7fffff;
             let v2547: i64 = (v2537 & 0x7) as i64;
             let v2550: bool = 1i64 <= v2547;
-            if !(v2550) { break 'b FAULT_EVAL; }
+            if !(v2550) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         57 => 'b: {
@@ -2839,15 +2843,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2558: u64 = (s[0] >> 54) & 0xf;
             let v2560: u64 = v2558 | 0x2u64;
             let v2561: u64 = (((v2537 >> 8) << 3) | (v2537 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v2550) { break 'b FAULT_EVAL; }
-            if !(v2550) { break 'b FAULT_EVAL; }
+            if !(v2550) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v2550) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         58 => 'b: {
             let v2609: u64 = (s[3] >> 0) & 0x7fffff;
             let v2619: i64 = (v2609 & 0x7) as i64;
             let v2622: bool = 1i64 <= v2619;
-            if !(v2622) { break 'b FAULT_EVAL; }
+            if !(v2622) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         59 => 'b: {
@@ -2855,15 +2859,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2619: i64 = (v2609 & 0x7) as i64;
             let v2622: bool = 1i64 <= v2619;
             let v2660: u64 = (((v2609 >> 8) << 3) | (v2609 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v2622) { break 'b FAULT_EVAL; }
-            if !(v2622) { break 'b FAULT_EVAL; }
+            if !(v2622) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v2622) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         60 => 'b: {
             let v2688: u64 = (s[7] >> 0) & 0x7fffff;
             let v2690: i64 = (v2688 & 0x7) as i64;
             let v2693: bool = 1i64 <= v2690;
-            if !(v2693) { break 'b FAULT_EVAL; }
+            if !(v2693) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         61 => 'b: {
@@ -2885,8 +2889,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2745: u64 = ((((v2685 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v2744) as u32))) | (v2744 + 1)) & 0xfffffff);
             let v20754: u64 = v2745 & 0x7;
             let v20755: u64 = (v2745 & 0x7fffff);
-            if !(v2693) { break 'b FAULT_EVAL; }
-            if !(v2693) { break 'b FAULT_EVAL; }
+            if !(v2693) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v2693) { break 'b FAULT_EVAL | FAULT_MODULE; }
             if !((v2742 <= 4)) { break 'b 0; }
             if !(v2742 >= 1) { break 'b FAULT_OVERFLOW; }
             if !(v2696 >= 0) { break 'b FAULT_OVERFLOW; }
@@ -2898,7 +2902,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2765: u64 = (s[7] >> 0) & 0x7fffff;
             let v2767: i64 = (v2765 & 0x7) as i64;
             let v2770: bool = 1i64 <= v2767;
-            if !(v2770) { break 'b FAULT_EVAL; }
+            if !(v2770) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         63 => 'b: {
@@ -2908,15 +2912,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2778: u64 = (s[0] >> 54) & 0xf;
             let v2780: u64 = v2778 | 0x8u64;
             let v2781: u64 = (((v2765 >> 8) << 3) | (v2765 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v2770) { break 'b FAULT_EVAL; }
-            if !(v2770) { break 'b FAULT_EVAL; }
+            if !(v2770) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v2770) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         64 => 'b: {
             let v2837: u64 = (s[7] >> 0) & 0x7fffff;
             let v2839: i64 = (v2837 & 0x7) as i64;
             let v2842: bool = 1i64 <= v2839;
-            if !(v2842) { break 'b FAULT_EVAL; }
+            if !(v2842) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         65 => 'b: {
@@ -2924,15 +2928,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2839: i64 = (v2837 & 0x7) as i64;
             let v2842: bool = 1i64 <= v2839;
             let v2880: u64 = (((v2837 >> 8) << 3) | (v2837 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v2842) { break 'b FAULT_EVAL; }
-            if !(v2842) { break 'b FAULT_EVAL; }
+            if !(v2842) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v2842) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         66 => 'b: {
             let v2897: u64 = (s[1] >> 23) & 0x7fffff;
             let v2910: i64 = (v2897 & 0x7) as i64;
             let v2913: bool = 1i64 <= v2910;
-            if !(v2913) { break 'b FAULT_EVAL; }
+            if !(v2913) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         67 => 'b: {
@@ -2954,8 +2958,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2965: u64 = ((((v2906 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v2964) as u32))) | (v2964 + 1)) & 0xfffffff);
             let v22898: u64 = v2965 & 0x7;
             let v22899: u64 = (v2965 & 0x7fffff);
-            if !(v2913) { break 'b FAULT_EVAL; }
-            if !(v2913) { break 'b FAULT_EVAL; }
+            if !(v2913) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v2913) { break 'b FAULT_EVAL | FAULT_MODULE; }
             if !((v2962 <= 4)) { break 'b 0; }
             if !(v2962 >= 1) { break 'b FAULT_OVERFLOW; }
             if !(v2916 >= 0) { break 'b FAULT_OVERFLOW; }
@@ -2967,7 +2971,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2974: u64 = (s[1] >> 23) & 0x7fffff;
             let v2987: i64 = (v2974 & 0x7) as i64;
             let v2990: bool = 1i64 <= v2987;
-            if !(v2990) { break 'b FAULT_EVAL; }
+            if !(v2990) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         69 => 'b: {
@@ -2977,15 +2981,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2999: u64 = (s[0] >> 58) & 0xf;
             let v3000: u64 = v2999 | 0x1u64;
             let v3001: u64 = (((v2974 >> 8) << 3) | (v2974 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v2990) { break 'b FAULT_EVAL; }
-            if !(v2990) { break 'b FAULT_EVAL; }
+            if !(v2990) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v2990) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         70 => 'b: {
             let v3046: u64 = (s[1] >> 23) & 0x7fffff;
             let v3059: i64 = (v3046 & 0x7) as i64;
             let v3062: bool = 1i64 <= v3059;
-            if !(v3062) { break 'b FAULT_EVAL; }
+            if !(v3062) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         71 => 'b: {
@@ -2993,15 +2997,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v3059: i64 = (v3046 & 0x7) as i64;
             let v3062: bool = 1i64 <= v3059;
             let v3100: u64 = (((v3046 >> 8) << 3) | (v3046 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v3062) { break 'b FAULT_EVAL; }
-            if !(v3062) { break 'b FAULT_EVAL; }
+            if !(v3062) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v3062) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         72 => 'b: {
             let v3121: u64 = (s[3] >> 23) & 0x7fffff;
             let v3130: i64 = (v3121 & 0x7) as i64;
             let v3133: bool = 1i64 <= v3130;
-            if !(v3133) { break 'b FAULT_EVAL; }
+            if !(v3133) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         73 => 'b: {
@@ -3023,8 +3027,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v3185: u64 = ((((v3127 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v3184) as u32))) | (v3184 + 1)) & 0xfffffff);
             let v25042: u64 = v3185 & 0x7;
             let v25043: u64 = (v3185 & 0x7fffff);
-            if !(v3133) { break 'b FAULT_EVAL; }
-            if !(v3133) { break 'b FAULT_EVAL; }
+            if !(v3133) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v3133) { break 'b FAULT_EVAL | FAULT_MODULE; }
             if !((v3182 <= 4)) { break 'b 0; }
             if !(v3182 >= 1) { break 'b FAULT_OVERFLOW; }
             if !(v3136 >= 0) { break 'b FAULT_OVERFLOW; }
@@ -3036,7 +3040,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v3198: u64 = (s[3] >> 23) & 0x7fffff;
             let v3207: i64 = (v3198 & 0x7) as i64;
             let v3210: bool = 1i64 <= v3207;
-            if !(v3210) { break 'b FAULT_EVAL; }
+            if !(v3210) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         75 => 'b: {
@@ -3046,15 +3050,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v3219: u64 = (s[0] >> 58) & 0xf;
             let v3220: u64 = v3219 | 0x2u64;
             let v3221: u64 = (((v3198 >> 8) << 3) | (v3198 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v3210) { break 'b FAULT_EVAL; }
-            if !(v3210) { break 'b FAULT_EVAL; }
+            if !(v3210) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v3210) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         76 => 'b: {
             let v3270: u64 = (s[3] >> 23) & 0x7fffff;
             let v3279: i64 = (v3270 & 0x7) as i64;
             let v3282: bool = 1i64 <= v3279;
-            if !(v3282) { break 'b FAULT_EVAL; }
+            if !(v3282) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         77 => 'b: {
@@ -3062,15 +3066,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v3279: i64 = (v3270 & 0x7) as i64;
             let v3282: bool = 1i64 <= v3279;
             let v3320: u64 = (((v3270 >> 8) << 3) | (v3270 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v3282) { break 'b FAULT_EVAL; }
-            if !(v3282) { break 'b FAULT_EVAL; }
+            if !(v3282) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v3282) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         78 => 'b: {
             let v3345: u64 = (s[5] >> 23) & 0x7fffff;
             let v3350: i64 = (v3345 & 0x7) as i64;
             let v3353: bool = 1i64 <= v3350;
-            if !(v3353) { break 'b FAULT_EVAL; }
+            if !(v3353) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         79 => 'b: {
@@ -3092,8 +3096,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v3405: u64 = ((((v3348 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v3404) as u32))) | (v3404 + 1)) & 0xfffffff);
             let v27186: u64 = v3405 & 0x7;
             let v27187: u64 = (v3405 & 0x7fffff);
-            if !(v3353) { break 'b FAULT_EVAL; }
-            if !(v3353) { break 'b FAULT_EVAL; }
+            if !(v3353) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v3353) { break 'b FAULT_EVAL | FAULT_MODULE; }
             if !((v3402 <= 4)) { break 'b 0; }
             if !(v3402 >= 1) { break 'b FAULT_OVERFLOW; }
             if !(v3356 >= 0) { break 'b FAULT_OVERFLOW; }
@@ -3105,7 +3109,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v3422: u64 = (s[5] >> 23) & 0x7fffff;
             let v3427: i64 = (v3422 & 0x7) as i64;
             let v3430: bool = 1i64 <= v3427;
-            if !(v3430) { break 'b FAULT_EVAL; }
+            if !(v3430) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         81 => 'b: {
@@ -3115,15 +3119,15 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v3439: u64 = (s[0] >> 58) & 0xf;
             let v3440: u64 = v3439 | 0x4u64;
             let v3441: u64 = (((v3422 >> 8) << 3) | (v3422 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v3430) { break 'b FAULT_EVAL; }
-            if !(v3430) { break 'b FAULT_EVAL; }
+            if !(v3430) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v3430) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         82 => 'b: {
             let v3494: u64 = (s[5] >> 23) & 0x7fffff;
             let v3499: i64 = (v3494 & 0x7) as i64;
             let v3502: bool = 1i64 <= v3499;
-            if !(v3502) { break 'b FAULT_EVAL; }
+            if !(v3502) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         83 => 'b: {
@@ -3131,8 +3135,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v3499: i64 = (v3494 & 0x7) as i64;
             let v3502: bool = 1i64 <= v3499;
             let v3540: u64 = (((v3494 >> 8) << 3) | (v3494 & 0x7).wrapping_sub(1) & 0x7);
-            if !(v3502) { break 'b FAULT_EVAL; }
-            if !(v3502) { break 'b FAULT_EVAL; }
+            if !(v3502) { break 'b FAULT_EVAL | FAULT_MODULE; }
+            if !(v3502) { break 'b FAULT_EVAL | FAULT_MODULE; }
             0
         },
         _ => FAULT_OVERFLOW,

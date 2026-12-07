@@ -25,6 +25,7 @@ mod layout;
 mod level;
 mod liveness;
 mod locate;
+mod meta;
 mod pinst;
 mod possible;
 mod postcondition;
@@ -37,6 +38,7 @@ mod text;
 mod ty;
 mod view;
 
+use crate::stage::Raise;
 use act::{SpecParts, SpecTemporal};
 use clap::Parser as _;
 use color_eyre::eyre::{Result, bail, eyre};
@@ -56,6 +58,7 @@ use warpspec_modules::Standard;
 use warpspec_syntax::lower::{Assume, Ast, Def, InternalRef, Module};
 use warpspec_syntax::resolved::Level;
 use warpspec_syntax::{Library, SearchDir, check_file};
+use warpspec_trace::gen_meta::{GenFailure, InitCut, Site as MetaSite, Summary};
 
 #[derive(Clone, clap::Parser)]
 #[command(version)]
@@ -91,10 +94,11 @@ struct Args {
     /// each successor rather than as the sequence's bound
     #[arg(long)]
     seq_cap_room: bool,
-    /// Print `contract: N` before anything else, the version of what the generator writes
-    /// for warpspec (`warpspec_trace::GENERATOR_CONTRACT`), which warpspec checks
-    #[arg(long, hide = true)]
-    contract: bool,
+    /// Write what the run tells warpspec here as typed JSON (`warpspec_trace::gen_meta`):
+    /// first the contract it is read under (`warpspec_trace::GENERATOR_CONTRACT`), then,
+    /// once the run ends, its notes, prints, effects, overflow sites, actions and failure
+    #[arg(long, hide = true, value_name = "PATH")]
+    meta_out: Option<PathBuf>,
     /// Extra directories to look for EXTENDS modules in, before the built-in CommunityModules
     #[arg(long)]
     lib: Vec<PathBuf>,
@@ -116,9 +120,9 @@ struct Args {
     /// lowered for the liveness pass; the model's header and the generator's output name them
     #[arg(long)]
     skip_liveness: bool,
-    /// Evaluate no VIEW on the initial states, so that a conformance check (`warpspec
-    /// conform`), which fingerprints none, can match any state Init allows even past one whose
-    /// VIEW raises
+    /// Keep every initial state, without VIEW deduplication or early stops on failing checks,
+    /// and evaluate no VIEW on them, so that a conformance check (`warpspec conform`), which
+    /// fingerprints none, can match any state Init allows even past one whose VIEW raises
     #[arg(long)]
     all_init: bool,
     /// Keep every state Init emits, in Init's order: a state two branches emit twice, and each
@@ -195,9 +199,10 @@ struct Args {
     /// After performing the file writes, record here what a second run needs to see what
     /// this one saw, as a JSON object of `files` (each written file's bytes before this run
     /// wrote it, null when it did not exist), `ran` (each process's exit value and output),
-    /// `seen` (each file read, as the read found it, by the processes run before it) and
+    /// `seen` (each file read, as the read found it, by the processes run before it),
     /// `probed` (each lookup of a directory, link or permission that resolving or checking
-    /// a path made, likewise)
+    /// a path made, likewise) and `times` (each `JavaTime` read, by the frame that read it).
+    /// With --no-effects, `files` is empty, as the run wrote nothing
     #[arg(long)]
     io_record: Option<PathBuf>,
     /// Read files and process results from an `--io-record`, as they were for that run, so a
@@ -355,6 +360,8 @@ pub enum Rejected {
     /// Evaluating Init, or a check TLC makes as it computes the initial states, raises an error
     /// TLC raises too, such as a false Assert or a division by zero: TLC's exit 75
     Init(String),
+    /// An ASSUME is false, or evaluating it fails as TLC's evaluation does
+    Assumption(String),
     /// The cfg's INVARIANT names a definition above state level, with primes or temporal
     /// operators: TLC's `EC.TLC_INVARIANT_VIOLATED_LEVEL`, exit 76
     InvariantLevel { invariant: String },
@@ -377,9 +384,32 @@ impl Rejected {
             Self::Config(_) => 151,
             Self::TooBig { .. } => 255,
             Self::Init(_) => 75,
+            Self::Assumption(_) => 1,
             Self::InvariantLevel { .. } => 76,
             Self::Tautology => 77,
             Self::Temporal { .. } => 255,
+        }
+    }
+
+    /// The failure warpspec reads from the `--meta-out` record
+    fn failure(&self) -> GenFailure {
+        match self {
+            Self::Spec(m) => GenFailure::Spec(m.clone()),
+            Self::Config(m) => GenFailure::Config(m.clone()),
+            Self::TooBig { numeral, in_cfg } => GenFailure::TooBig {
+                numeral: numeral.clone(),
+                in_cfg: *in_cfg,
+            },
+            Self::Init(m) => GenFailure::Init(m.clone()),
+            Self::Assumption(m) => GenFailure::Assumption(m.clone()),
+            Self::InvariantLevel { invariant } => GenFailure::InvariantLevel {
+                invariant: invariant.clone(),
+            },
+            Self::Tautology => GenFailure::Tautology,
+            Self::Temporal { property, error } => GenFailure::Temporal {
+                property: property.clone(),
+                error: error.to_string(),
+            },
         }
     }
 }
@@ -387,15 +417,12 @@ impl Rejected {
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Spec(m) | Self::Config(m) | Self::Init(m) => f.write_str(m),
-            // the CLI reads the invariant back from TLC's words
+            Self::Spec(m) | Self::Config(m) | Self::Init(m) | Self::Assumption(m) => f.write_str(m),
             Self::InvariantLevel { invariant } => {
                 write!(f, "{INVARIANT_LEVEL}{invariant}{INVARIANT_LEVEL_END}")
             }
             Self::Tautology => f.write_str(TAUTOLOGY),
-            // the CLI reads the property and TLC's error back from this text
             Self::Temporal { property, error } => write!(f, "{TEMPORAL}{property}: {error}"),
-            // the CLI reads the numeral and where it was back from this text
             Self::TooBig { numeral, in_cfg } => {
                 let place = if *in_cfg { " in the cfg" } else { "" };
                 write!(f, "{TOO_BIG}{place}: {numeral}")
@@ -448,7 +475,7 @@ fn too_big(m: &Module) -> Option<i64> {
 /// The error enumerating Init gave: TLC's evaluation error when it is one TLC raises too,
 /// otherwise what the generator could not lower, under `context`
 fn init_failed(context: &str, m: String) -> color_eyre::Report {
-    match m.strip_prefix(EVAL_ERROR) {
+    match crate::cv::eval_message(&m) {
         Some(why) => init_eval_error(why),
         None => eyre!("{context}{m}"),
     }
@@ -462,6 +489,48 @@ const BRANCH_COUNT_NOTE: &str =
 
 const INIT_FAILED: &str = "Evaluating Init failed: ";
 
+/// Records prints collected in `start` into `builtins` before returning an early Init error
+fn flush_init_prints<'s>(
+    builtins: &const_eval::Builtins,
+    start: impl IntoIterator<Item = &'s rt::Start>,
+) {
+    for x in start {
+        if let rt::StartKind::Print(parts) = &x.what {
+            builtins.record_print(parts.join("  "));
+        }
+    }
+}
+
+/// Whether an invariant could fail on, or run effects on, the initial state `assigns`, as
+/// far as the generator can tell: one it cannot settle to TRUE counts
+fn init_invariants_may_fail(
+    g: &Gen<'_>,
+    assigns: &BTreeMap<String, V>,
+    invariants: &[(String, &Ast, Env<'_>)],
+    lay: &Layout,
+) -> bool {
+    if invariants.is_empty() {
+        return false;
+    }
+    if !lay
+        .vars
+        .iter()
+        .all(|(n, _)| assigns.get(n).is_some_and(|v| g.const_cv(v).is_some()))
+    {
+        return true;
+    }
+    invariants.iter().any(|(_, p, env)| {
+        let mut cx = Cx {
+            init: true,
+            when: rt::When::InitState,
+            assigns: assigns.clone(),
+            ..Default::default()
+        };
+        let (held, used) = g.rt.probe(|| g.ev(&mut cx, env, p));
+        used || !cx.checks.is_empty() || !matches!(held, Ok(V::C(CV::Bool(true))))
+    })
+}
+
 /// TLC's error evaluating Init, for `why`
 fn init_eval_error(why: &str) -> color_eyre::Report {
     Rejected::Init(format!("{INIT_FAILED}{why}")).into()
@@ -474,6 +543,10 @@ pub enum InitStop {
     View,
     /// The next branch of Init raises TLC's error, worded as the run reports it
     Eval(String),
+    /// Evaluating a CONSTRAINT on the next initial state raises TLC's error, worded as the run
+    /// reports it; unlike an Init branch error, TLC's `-dfid` and `-simulate` check earlier
+    /// initial states before stopping on it
+    Constraint(String),
 }
 
 /// A cfg that names what the spec does not define, or that does not parse
@@ -492,6 +565,9 @@ struct Uses {
     fresh: HashMap<(String, String), BTreeSet<String>>,
     /// the modules whose source is the built-in text, wherever it was read from
     builtin_text: HashSet<String>,
+    /// per module read from a copy that is not the built-in text, the operators TLC
+    /// replaces with Java that the copy may define otherwise (`bundled::java_differs`)
+    java_differs: HashMap<String, Vec<&'static str>>,
     /// (module, x) for each `INSTANCE .. WITH x <- x` a module writes, where x must mean
     /// that module's own x
     identity: Vec<(String, String)>,
@@ -764,13 +840,10 @@ pub fn postcondition_def<'m>(
     None
 }
 
-/// Parses and checks the spec `args.spec` as SANY does, then lowers each module it loaded,
-/// except the `STANDARD` ones the generator evaluates natively. A spec SANY rejects is
-/// refused with SANY's messages, and a local copy of a `STANDARD` module that holds what the
-/// generator would ignore is refused too (see `shadow`)
-fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
-    // the spec's directory, then each --lib directory, then the built-in modules, so a spec
-    // or --lib copy wins over a built-in one
+/// The module search library for `args`: `--lib-first`, the spec's directory, `--lib`, then
+/// the built-in modules, with the module of each `-postCondition` and `--parse-module` loaded
+/// beside the root module, in its own scope, as TLC loads them
+fn spec_library(args: &Args) -> Library {
     let library = warpspec_modules::add_to(
         Library::with_path(
             args.lib_first
@@ -783,13 +856,21 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         ),
         Standard::Generator,
     );
-    // TLC loads the module of each -postCondition beside the root module, in its own scope
-    let library = args
-        .postconditions
+    args.postconditions
         .iter()
         .map(|p| &p.module)
         .chain(&args.parsed_modules)
-        .fold(library, |l, m| l.beside(m.clone()));
+        .fold(library, |l, m| l.beside(m.clone()))
+}
+
+/// Parses and checks the spec `args.spec` as SANY does, then lowers each module it loaded,
+/// except the `STANDARD` ones the generator evaluates natively. A spec SANY rejects is
+/// refused with SANY's messages, and a local copy of a `STANDARD` module that holds what the
+/// generator would ignore is refused too (see `shadow`)
+fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
+    // the spec's directory, then each --lib directory, then the built-in modules, so a spec
+    // or --lib copy wins over a built-in one
+    let library = spec_library(args);
     let checked = check_file(&args.spec, &library);
     if !checked.accepted() {
         let errors: Vec<String> = checked.errors().iter().map(ToString::to_string).collect();
@@ -888,6 +969,20 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         }
         sources.add(&file.name, lowered)?;
     }
+    // Check every loaded Java-backed module (top-level and nested, local and built-in) against
+    // its full resolved transitive import closure so a changed EXTENDS/INSTANCE or modified
+    // imported helper cannot silently diverge from TLC's Java override
+    let standard: HashSet<&str> = STANDARD.iter().copied().collect();
+    for name in sources.modules.keys() {
+        let differs =
+            bundled::java_differs_in(name, &sources.modules, &standard, &uses.builtin_text);
+        if !differs.is_empty() {
+            uses.java_differs.insert(name.clone(), differs);
+        }
+    }
+    for name in uses.java_differs.keys() {
+        uses.builtin_text.remove(name);
+    }
     Ok(sources)
 }
 
@@ -946,6 +1041,9 @@ fn load(
         .map(|i| (i.name.clone(), i.params.clone()))
         .collect();
     bundled::refuse_overrides(&mut m);
+    if let Some(differs) = uses.java_differs.get(name) {
+        bundled::refuse_modified_java(&mut m, differs);
+    }
     let mut locals = Locals::default();
     for d in &m.decls {
         if let warpspec_syntax::lower::Decl::Sym {
@@ -988,7 +1086,7 @@ fn load(
             if e.downcast_ref::<NotLowered>().is_none() {
                 return Err(e);
             }
-            eprintln!("note: INSTANCE {} not loaded: {e}", inst.module);
+            meta::note(format!("INSTANCE {} not loaded: {e}", inst.module));
             skipped.push(inst.module.clone());
             continue;
         }
@@ -1021,7 +1119,7 @@ fn load(
                     Some(ps)
                 }
                 Err(e) => {
-                    eprintln!("note: INSTANCE {} not expanded: {e}", inst.module);
+                    meta::note(format!("INSTANCE {} not expanded: {e}", inst.module));
                     skipped.push(inst.module.clone());
                     continue;
                 }
@@ -1222,7 +1320,7 @@ fn load(
                 m.origins.extend(x.origins);
             }
             Err(e) => {
-                eprintln!("note: INSTANCE {} not expanded: {e}", inst.module);
+                meta::note(format!("INSTANCE {} not expanded: {e}", inst.module));
                 skipped.push(inst.module.clone());
             }
         }
@@ -2363,7 +2461,7 @@ enum Startup {
 fn startup_value(g: &Gen, body: &Ast) -> Startup {
     let mut cx = Cx::default();
     match g.ev(&mut cx, &None, body) {
-        Err(m) if m.starts_with(EVAL_ERROR) => Startup::Error(format!(": {m}")),
+        Err(m) if m.starts_with(EVAL_ERROR) => Startup::Error(format!(": {}", cv::unmarked(&m))),
         // a constant's guards fold away, so an error check that is simply false, such as
         // `Assert(FALSE, msg)`'s, is one TLC raises evaluating it
         _ if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) => {
@@ -2578,9 +2676,14 @@ fn run_startup<'a>(
 ) {
     let split = modules.len().saturating_sub(1);
     let (ext_modules, root_modules) = modules.split_at(split);
+    // each definition is computed once, as TLC computes it once: one the shaped pass
+    // evaluates keeps its record field order for ALIAS, and is never evaluated again
     let evaluate = |names: Vec<&str>| {
         g.builtins.set_startup(true);
         for n in names {
+            if g.startup_done.borrow().contains_key(n) || alias::eval_one_startup(g, n).is_some() {
+                continue;
+            }
             let mut cx = Cx::default();
             if g.ev(&mut cx, &None, &Ast::Ident(n.to_string())).is_ok() {
                 g.promote_unconditional_fn_norms(&cx);
@@ -2628,7 +2731,10 @@ fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> {
             // simply false, such as `Assert(FALSE, msg)`'s, is one TLC raises evaluating it,
             // whatever the staging met after it
             if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) {
-                bail!("ASSUME at {at}: evaluating it fails (a false Assert or an evaluation error)")
+                return Err(Rejected::Assumption(format!(
+                    "ASSUME at {at}: evaluating it fails (a false Assert or an evaluation error)"
+                ))
+                .into());
             }
             let why = match v {
                 // a check raised while staging is an error TLC would report if it were reached
@@ -2639,11 +2745,14 @@ fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> {
                 }
                 // TLC's words
                 Ok(V::C(CV::Bool(false))) => {
-                    bail!("Assumption {at} is false")
+                    return Err(Rejected::Assumption(format!("Assumption {at} is false")).into());
                 }
                 // a constant TLC evaluates and finds no Boolean
                 Ok(V::C(c)) => {
-                    bail!("ASSUME at {at}: its value {c} is not a Boolean")
+                    return Err(Rejected::Assumption(format!(
+                        "ASSUME at {at}: its value {c} is not a Boolean"
+                    ))
+                    .into());
                 }
                 Ok(v) => format!("it is not a constant boolean: {v:?}"),
                 Err(m) => m,
@@ -2652,11 +2761,11 @@ fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> {
             // TLC's does; one calling Java the generator does not reproduce is TLC's to decide,
             // so it is refused below rather than reported as TLC's failure
             if why.starts_with(EVAL_ERROR) || g.builtins.take_failed() {
-                bail!("ASSUME at {at}: {why}");
+                return Err(Rejected::Assumption(format!("ASSUME at {at}: {why}")).into());
             }
-            // not TLC's error, so the message must not start as `Assumption` or `ASSUME`,
-            // which warpspec reports as TLC's exit 10; leaving it unchecked would let a FALSE
-            // one pass, and no corpus model relies on one the generator cannot evaluate
+            // not TLC's error, so no `Rejected::Assumption`, which warpspec reports as TLC's
+            // exit 10; leaving it unchecked would let a FALSE one pass, and no corpus model
+            // relies on one the generator cannot evaluate
             bail!(
                 "unsupported: the generator cannot evaluate the ASSUME at {at} ({why}), and TLC \
                  checks every ASSUME before any state, so the check stops rather than pass \
@@ -2673,6 +2782,7 @@ const ACTS: &[&str] = &[
     "Print",
     "PrintT",
     "RandomElement",
+    "JavaTime",
     "JsonSerialize",
     "ndJsonSerialize",
     "CSVWrite",
@@ -2777,12 +2887,15 @@ fn read_io_record(p: &Path) -> Result<const_eval::Record> {
 }
 
 /// Prints and writes what evaluating the constants printed and wrote, as TLC does before its
-/// search, and records what the writes replaced for `--io-record`
+/// search, and records what the writes replaced for `--io-record`. With `--no-effects` it
+/// writes nothing but the record of what the run read, which an evaluation after the check
+/// replays
 fn perform_effects(args: &Args, io: &const_eval::Io) -> Result<()> {
-    if args.no_effects {
-        return Ok(());
-    }
-    let before = io.apply().map_err(|m| eyre!(m))?;
+    let before = if args.no_effects {
+        io.reads()
+    } else {
+        io.apply().map_err(|m| eyre!(m))?
+    };
     if let Some(p) = &args.io_record {
         let text = before.to_json().map_err(|m| eyre!(m))?;
         std::fs::write(p, text).map_err(|e| eyre!("{}: {e}", p.display()))?;
@@ -2790,16 +2903,12 @@ fn perform_effects(args: &Args, io: &const_eval::Io) -> Result<()> {
     Ok(())
 }
 
-/// Names what evaluating the constants read, printed or wrote (`effects:` lines), with
-/// `--no-effects` too, which skips the prints and writes: a caller that ran this generation
-/// to see the model learns it cannot stand for one that performs them. The last line says
-/// they are all named, so a caller reads a run that stops before it, or a generator that
-/// never says so, as one whose effects are unknown
+/// Names what evaluating the constants read, printed or wrote, with `--no-effects` too,
+/// which skips the prints and writes: a caller that ran this generation to see the model
+/// learns it cannot stand for one that performs them. A run that stops before naming them
+/// leaves them unknown in the `--meta-out` record
 fn report_effects(io: Option<&const_eval::Io>) {
-    for e in io.iter().flat_map(|io| &io.effects) {
-        eprintln!("effects: {e}");
-    }
-    eprintln!("effects reported");
+    meta::effects(io.map_or(&[], |io| &io.effects));
 }
 
 /// Checks a cfg with no behavior, which TLC runs only to check the ASSUMEs: it names nothing
@@ -3089,13 +3198,11 @@ fn invariant_checks(checks: &[(String, stage::Kind)]) -> (Vec<String>, Vec<Strin
     let (mut errors, mut overflows) = (Vec::<String>::new(), Vec::new());
     for (c, k) in checks {
         match k {
-            stage::Kind::Error | stage::Kind::ModuleError | stage::Kind::Assert => {
-                errors.push(format!("({c})"))
-            }
+            stage::Kind::Error(_) | stage::Kind::Assert => errors.push(format!("({c})")),
             _ if errors.is_empty() => overflows.push(format!("({c})")),
             _ => overflows.push(format!("(!({}) || ({c}))", errors.join(" && "))),
         }
-        if c == "false" && matches!(k, stage::Kind::Error) {
+        if c == "false" && matches!(k, stage::Kind::Error(_)) {
             break;
         }
     }
@@ -3359,8 +3466,10 @@ impl<'a> Gen<'a> {
                 // holds, which a SYMMETRY must then map (specs/regress/SymEmptySeq.tla)
                 let wide = |n: usize| {
                     elem.width().is_ok_and(|w| {
-                        u64::from(ty::clog2(n as u128 + 1)) + n as u64 * u64::from(w)
-                            > u64::from(ty::MAX_SEQ_BITS)
+                        (n as u64)
+                            .checked_mul(u64::from(w))
+                            .and_then(|b| b.checked_add(u64::from(ty::clog2(n as u128 + 1))))
+                            .is_none_or(|b| b > u64::from(ty::MAX_SEQ_BITS))
                     })
                 };
                 // with room for one element past a CONSTRAINT's cap, a successor the CONSTRAINT
@@ -3368,6 +3477,13 @@ impl<'a> Gen<'a> {
                 // CONSTRAINT is then evaluated on it, as a sparse set's is
                 let cap_room = from_constraint && cap_room;
                 let h = h as usize;
+                // a bound past any sequence the encoding holds, such as `Len(s) <= 2^30`,
+                // gives no cap: the sequence is encoded as one without a bound, which a longer
+                // value overflows and widens, and the bound stays a check. A smaller bound too
+                // wide for 16 words is the cap, and the layout refuses it
+                if h > ty::MAX_SEQ_LEN {
+                    return Applied::No;
+                }
                 let room = if cap_room {
                     h + 1
                 } else if from_constraint || h == 0 || wide(h + 1) {
@@ -4229,6 +4345,8 @@ fn new_gen<'a>(
         seeds,
         sparse: Default::default(),
         startup: Vec::new(),
+        startup_done: Default::default(),
+        known: Default::default(),
         tlc_ints: false,
         has_view: cfg.view.is_some(),
         view_flat_vars: Default::default(),
@@ -4408,6 +4526,8 @@ pub(crate) fn new_option_gen<'a>(
         seeds,
         sparse: Default::default(),
         startup: Vec::new(),
+        startup_done: Default::default(),
+        known: Default::default(),
         tlc_ints: false,
         // the root scope's Java-method and skipped-module names are the root's own
         java_methods: Default::default(),
@@ -5314,7 +5434,7 @@ fn compile_staged(
     g.promote_init_fn_norms(&init_brs);
     // what Init printed and set, each once though branches share it, then what the CONSTRAINT
     // and invariants evaluated on its states did, which the model replays as a run starts
-    let mut start: Vec<(u32, rt::Start)> = Vec::new();
+    let mut start: Vec<(u64, rt::Start)> = Vec::new();
     let mut started = BTreeSet::new();
     let mut init = Vec::new();
     let mut init_at = Vec::new();
@@ -5357,7 +5477,7 @@ fn compile_staged(
         for x in b.effects.start() {
             if started.insert(x.id) {
                 g.rt.replay(x);
-                start.push((fx_at, x.clone()));
+                start.push((u64::from(fx_at), x.clone()));
             }
         }
         // an Init that fails an Assert or a range check is a TLC error, not a state; Init is
@@ -5368,17 +5488,16 @@ fn compile_staged(
                 stage::Kind::Assert if c == "false" => {
                     Some("the first argument of Assert evaluated to FALSE")
                 }
-                stage::Kind::Error | stage::Kind::ModuleError if c == "false" => {
-                    Some(b.failed.as_deref().unwrap_or(
-                        "an evaluation error, such as a function applied outside its domain",
-                    ))
-                }
+                stage::Kind::Error(_) if c == "false" => Some(b.failed.as_deref().unwrap_or(
+                    "an evaluation error, such as a function applied outside its domain",
+                )),
                 _ => None,
             });
             let Some(why) = raised else {
                 bail!("Init raises a check that may fail: {c}");
             };
             if emitted == 0 {
+                flush_init_prints(&g.builtins, start.iter().map(|(_, x)| x));
                 return Err(init_eval_error(why));
             }
             // TLC checks each initial state as Init finds it, so the run checks the states
@@ -5421,31 +5540,102 @@ fn compile_staged(
             emitted = emitted.saturating_add(1);
             let mut ok = true;
             let reads = g.rt.reads();
+            // TLC's error evaluating a CONSTRAINT on this state, which ends Init as one Init
+            // raises
+            let mut raised = None;
             for c in &cfg.constraints {
                 // TLC stops at the first CONSTRAINT that is false, so the ones after it never
                 // fail
                 if !ok {
                     break;
                 }
-                match g
-                    .ev(
-                        &mut cx,
-                        &None,
-                        checked(&g, &cfg_written, &named, c).unwrap(),
-                    )
-                    .map_err(e)?
-                {
-                    V::C(CV::Bool(x)) => ok &= x,
-                    v => bail!("constraint {c} on an initial state is not constant: {v:?}"),
+                match g.ev(
+                    &mut cx,
+                    &None,
+                    checked(&g, &cfg_written, &named, c).unwrap(),
+                ) {
+                    Ok(V::C(CV::Bool(x))) => ok &= x,
+                    Err(m) => match cv::eval_message(&m) {
+                        Some(why) => {
+                            raised = Some(why.to_string());
+                            break;
+                        }
+                        None => return Err(e(m)),
+                    },
+                    Ok(v) => bail!("constraint {c} on an initial state is not constant: {v:?}"),
+                }
+                // the state is constant, so a check left is a false one, raised where it raises
+                if let Some((_, k)) = cx.checks.iter().find(|(c, k)| c == "false" && k.raises()) {
+                    raised = Some(
+                        match k {
+                            stage::Kind::Assert => {
+                                "the first argument of Assert evaluated to FALSE"
+                            }
+                            _ => {
+                                "an evaluation error, such as a function applied outside its domain"
+                            }
+                        }
+                        .to_string(),
+                    );
+                    break;
                 }
             }
             if g.rt.reads() > reads && !init.is_empty() {
                 init_constraint_reads = true;
             }
+            // the CONSTRAINT's effects on this state, which TLC's -dfid does only once Init
+            // is computed
+            start.extend(
+                cx.effects
+                    .take_start()
+                    .into_iter()
+                    .map(|x| (u64::from(at) | rt::CHECK_EFFECT, x)),
+            );
+            if let Some(why) = raised {
+                // TLC's --simulate checks a state's invariants before its CONSTRAINT, so where an
+                // invariant could fail or run effects on this state, a CONSTRAINT error in the
+                // search's order would hide that violation there
+                let constraint_error = init_invariants_may_fail(&g, &assigns, &inv_list, lay);
+                if at == 0 {
+                    let mut cut = InitCut {
+                        constraint_error,
+                        ..InitCut::default()
+                    };
+                    // TLC's -dfid and -simulate compute all of Init before they check a state
+                    for later in &init_brs[i + 1..] {
+                        cut.later_init |= later
+                            .effects
+                            .start()
+                            .iter()
+                            .any(|x| !started.contains(&x.id));
+                        if !later.checks.is_empty() || (!later.dead && !later.err_at.is_empty()) {
+                            cut.later_init = true;
+                            break;
+                        }
+                    }
+                    if cut != InitCut::default() {
+                        meta::init_cut(cut);
+                    }
+                    flush_init_prints(&g.builtins, start.iter().map(|(_, x)| x));
+                    return Err(init_eval_error(&why));
+                }
+                // as an Init branch that raises after the first initial states
+                notes.push(
+                    "a CONSTRAINT raises TLC's error on an initial state after the first, so the run checks those and then stops on it, as TLC does".to_string(),
+                );
+                if constraint_error {
+                    meta::init_cut(InitCut {
+                        constraint_error,
+                        ..InitCut::default()
+                    });
+                }
+                init_error = Some(InitStop::Constraint(format!("{INIT_FAILED}{why}")));
+                cut = Some(i + 1);
+                break 'brs;
+            }
             if let Some((c, _)) = cx.checks.first() {
                 bail!("a CONSTRAINT on an initial state raises a check that may fail: {c}");
             }
-            start.extend(cx.effects.take_start().into_iter().map(|x| (at, x)));
             // TLC fingerprints an initial state the CONSTRAINT keeps, which evaluates any lazy
             // \cap or \ it holds; one it prunes keeps them lazy for the invariants it still checks
             let mut lazy_raises = false;
@@ -5649,7 +5839,8 @@ fn compile_staged(
                     // TLC stops here, once the initial states before this one are checked
                     Err(m) if m.starts_with(cv::EVAL_ERROR) => {
                         notes.push(format!(
-                            "VIEW {n}: evaluating it on an initial state fails ({m}), so the run stops there, as TLC does"
+                            "VIEW {n}: evaluating it on an initial state fails ({}), so the run stops there, as TLC does",
+                            cv::unmarked(&m)
                         ));
                         init_error = Some(InitStop::View);
                         cut = Some(i + 1);
@@ -5788,7 +5979,8 @@ fn compile_staged(
         brs = if no_next {
             // TLC's TLC_STATES_AND_NO_NEXT_ACTION, raised on the first state it would explore
             let mut b = cx.clone();
-            b.checks.push(("false".into(), stage::Kind::Error));
+            b.checks
+                .push(("false".into(), stage::Kind::Error(Raise::Core)));
             b.failed = Some(NO_NEXT.into());
             b.label.push("(no next-state action)".into());
             vec![b]
@@ -6111,7 +6303,7 @@ fn compile_staged(
                     // the step's values are known here, so an error TLC raises on them can be
                     // found while staging; it stops the run where the ones before it hold
                     Err(m) if m.starts_with(EVAL_ERROR) => {
-                        g.check(&mut b, "false".into(), stage::Kind::Error);
+                        g.check(&mut b, "false".into(), stage::Kind::Error(cv::raise_of(&m)));
                         break;
                     }
                     Err(m) => bail!("ACTION_CONSTRAINT {n}: {m}"),
@@ -6206,7 +6398,8 @@ fn compile_staged(
                         }
                         fp_from = Some(b.checks.len());
                         failing.push(format!("{label} ({why})"));
-                        b.checks.push(("false".into(), stage::Kind::Error));
+                        b.checks
+                            .push(("false".into(), stage::Kind::Error(Raise::Core)));
                         fp_to = Some(b.checks.len());
                     }
                 }
@@ -6343,7 +6536,8 @@ fn compile_staged(
             Err(m) if m.starts_with(cv::EVAL_ERROR) => {
                 cx.checks.truncate(first);
                 cx.err_at.truncate(errs);
-                cx.checks.push(("false".into(), stage::Kind::Error));
+                cx.checks
+                    .push(("false".into(), stage::Kind::Error(stage::Raise::Core)));
                 V::C(CV::Bool(true))
             }
             v => v.map_err(|m| eyre!("invariant {n}: {m}"))?,
@@ -6357,7 +6551,8 @@ fn compile_staged(
             v if !stage::may_be_bool(&v) => {
                 cx.checks.truncate(first);
                 cx.err_at.truncate(errs);
-                cx.checks.push(("false".into(), stage::Kind::Error));
+                cx.checks
+                    .push(("false".into(), stage::Kind::Error(stage::Raise::Core)));
                 "true".to_string()
             }
             v => bail!("invariant {n} is not a boolean: {v:?}"),
@@ -6720,7 +6915,11 @@ fn stage_constraint<'a>(
             // the successor's values are known here, so an error TLC raises on them can be
             // found while staging; it still stops the run only where the conjuncts before it hold
             Err(m) if m.starts_with(EVAL_ERROR) => {
-                g.check(&mut cx, "false".into(), stage::Kind::Error);
+                g.check(
+                    &mut cx,
+                    "false".into(),
+                    stage::Kind::Error(cv::raise_of(&m)),
+                );
                 break;
             }
             Err(m) => return Err(m),
@@ -7602,21 +7801,62 @@ enum Through<'a> {
     View(view::View),
 }
 
-/// Where `p` leads, to tell whether two paths name one file before either is written: the
-/// file's canonical path when it exists, else its directory's joined with its name, so
-/// `sub/../m.json` and `m.json` compare equal
-fn file_identity(p: &Path) -> PathBuf {
-    if let Ok(c) = p.canonicalize() {
-        return c;
+/// Which file a path names, to tell whether two paths name one file before either is written
+#[derive(Debug)]
+struct FileId {
+    /// The file's canonical path when it exists, else its directory's joined with its name,
+    /// so `sub/../m.json` and `m.json` compare equal
+    path: PathBuf,
+    /// The existing file's device and inode, which two hard links to it share though their
+    /// paths differ; None for a path with no file yet, which no other path can link to, and
+    /// on a platform without inodes
+    node: Option<(u64, u64)>,
+}
+
+impl PartialEq for FileId {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.node, other.node) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.path == other.path,
+        }
     }
-    let dir = match p.parent() {
+}
+
+/// Where `p` leads ([`FileId`])
+fn file_identity(p: &Path) -> FileId {
+    #[cfg(unix)]
+    let node = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+    };
+    #[cfg(not(unix))]
+    let node = None;
+    if let Ok(path) = p.canonicalize() {
+        return FileId { path, node };
+    }
+    // follow a dangling symlink so a link pointing at a searched module path (e.g. Naturals.tla)
+    // compares equal to that target path
+    let resolved;
+    let target = match std::fs::read_link(p) {
+        Ok(link) => {
+            resolved = if link.is_absolute() {
+                link
+            } else {
+                p.parent().map_or(link.clone(), |d| d.join(link))
+            };
+            resolved.as_path()
+        }
+        Err(_) => p,
+    };
+    let dir = match target.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
-    match (dir.canonicalize(), p.file_name()) {
+    let path = match (dir.canonicalize(), target.file_name()) {
         (Ok(d), Some(name)) => d.join(name),
-        _ => std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()),
-    }
+        _ => std::path::absolute(target).unwrap_or_else(|_| target.to_path_buf()),
+    };
+    FileId { path, node }
 }
 
 /// Removes an output an earlier run left at `p`, if there is one
@@ -7652,9 +7892,73 @@ fn distinct_outputs(inputs: &[(&str, &Path)], outputs: &[(&str, &Path)]) -> Resu
 /// main thread's 8 MiB; the pages are only reserved until touched
 pub(crate) const GEN_STACK: usize = 1 << 30;
 
-/// Refuses a run whose outputs, the I/O record included, would overwrite SPEC, CFG or each
-/// other
+/// Every file the command line names to read, each `(flag, path)`: SPEC, CFG, the
+/// `--io-replay` record and an evaluation's request
+fn inputs(args: &Args) -> Vec<(&'static str, &Path)> {
+    let read = [
+        ("--io-replay", &args.io_replay),
+        ("--explain-error", &args.explain_error),
+        ("--eval-postcondition", &args.eval_postcondition),
+        ("--eval-alias", &args.eval_alias),
+    ];
+    let mut inputs: Vec<(&str, &Path)> = vec![("SPEC", &args.spec), ("CFG", &args.cfg)];
+    inputs.extend(
+        read.into_iter()
+            .filter_map(|(flag, p)| Some((flag, p.as_deref()?))),
+    );
+    inputs
+}
+
+/// All resolved on-disk imported modules for `args.spec` when at least one checked path
+/// already exists on disk (a nonexistent output path cannot alias an existing module file)
+fn existing_module_inputs(args: &Args, paths: &[&Path]) -> Vec<PathBuf> {
+    if !paths.iter().any(|p| std::fs::symlink_metadata(p).is_ok()) {
+        return Vec::new();
+    }
+    warpspec_syntax::resolved_paths(&args.spec, &spec_library(args))
+}
+
+/// Refuses a run, a generation or an evaluation after the check, whose outputs would
+/// overwrite one of its [`inputs`], any resolved imported module, or each other
 fn refuse_shared_outputs(args: &Args) -> Result<()> {
+    with_outputs(args, |outputs| {
+        let paths: Vec<&Path> = outputs.iter().map(|(_, p)| *p).collect();
+        let modules = existing_module_inputs(args, &paths);
+        let mut all_inputs = inputs(args);
+        all_inputs.extend(modules.iter().map(|p| ("imported module", p.as_path())));
+        distinct_outputs(&all_inputs, outputs)
+    })
+}
+
+/// All module search-path locations for `args.spec` that `--meta-out` could either overwrite
+/// or shadow by creating a new `.tla` file before the loader runs
+fn meta_module_inputs(args: &Args, meta: &Path) -> Vec<PathBuf> {
+    let exists = std::fs::symlink_metadata(meta).is_ok();
+    let is_tla = meta
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tla"));
+    if !exists && !is_tla {
+        return Vec::new();
+    }
+    warpspec_syntax::searched_paths(&args.spec, &spec_library(args))
+}
+
+/// Refuses a `--meta-out` that is the same file as an input, an imported module (or a search
+/// path where creating it would shadow an imported module), or another output: the record is
+/// opened first, so warpspec reads it even from a run that crashes, and opening it replaces
+/// or creates the file before the loader runs
+fn refuse_shared_meta(args: &Args, meta: &Path) -> Result<()> {
+    let modules = meta_module_inputs(args, meta);
+    with_outputs(args, |outputs| {
+        let mut others = inputs(args);
+        others.extend(modules.iter().map(|p| ("imported module", p.as_path())));
+        others.extend_from_slice(outputs);
+        distinct_outputs(&others, &[("--meta-out", meta)])
+    })
+}
+
+/// `f` of every output the command line names, each `(flag, path)`
+fn with_outputs<R>(args: &Args, f: impl FnOnce(&[(&str, &Path)]) -> R) -> R {
     let lowerings = lowerings(args);
     // a lowering writes its metadata beside its code
     let metas: Vec<PathBuf> = lowerings
@@ -7676,12 +7980,26 @@ fn refuse_shared_outputs(args: &Args) -> Result<()> {
             .map(|p| ("--gpu-eligibility", p)),
     );
     outputs.extend(args.io_record.as_deref().map(|p| ("--io-record", p)));
-    distinct_outputs(&[("SPEC", &args.spec), ("CFG", &args.cfg)], &outputs)
+    f(&outputs)
 }
 
 fn main() -> Result<()> {
     color_eyre::install()?;
-    let out = dispatch();
+    let args = Args::parse();
+    // first, so warpspec reads the contract even from a run that crashes
+    if let Some(p) = &args.meta_out {
+        refuse_shared_meta(&args, p)?;
+        meta::start(p)?;
+    }
+    let out = dispatch(args);
+    let failure = out
+        .as_ref()
+        .err()
+        .map(|e| match e.downcast_ref::<Rejected>() {
+            Some(r) => r.failure(),
+            None => GenFailure::Other(cv::unmarked(&format!("{e:#}"))),
+        });
+    meta::finish(failure)?;
     if let Err(e) = &out
         && let Some(rejected) = e.downcast_ref::<Rejected>()
     {
@@ -7692,95 +8010,19 @@ fn main() -> Result<()> {
     out
 }
 
-/// Identifies this running `tla-gpu-gen` executable so `warpspec` can verify every generation
-/// and post-search evaluation in one check ran the same generator binary, even behind a
-/// `WARPSPEC_GEN` launcher
-fn generator_identity() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    #[cfg(target_os = "linux")]
-    let meta = std::fs::metadata("/proc/self/exe")
-        .or_else(|_| std::fs::metadata(&exe))
-        .ok()?;
-    #[cfg(not(target_os = "linux"))]
-    let meta = std::fs::metadata(&exe).ok()?;
-    let modified = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
-    let path_hex: String = exe
-        .as_os_str()
-        .as_encoded_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(format!(
-            "v1:{}:{}:{}:{modified}:{}.{}:{path_hex}",
-            meta.dev(),
-            meta.ino(),
-            meta.len(),
-            meta.ctime(),
-            meta.ctime_nsec(),
-        ))
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        Some(format!(
-            "v1:{}:{}:{}:{modified}:{path_hex}",
-            meta.creation_time(),
-            meta.last_write_time(),
-            meta.file_size(),
-        ))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        Some(format!("v1:{}:{modified}:{path_hex}", meta.len()))
-    }
-}
-
-/// Reads the command line and checks its outputs, then generates on a thread with
-/// `GEN_STACK` of stack
-fn dispatch() -> Result<()> {
-    let mut args = Args::parse();
-    // first, so warpspec reads it even from a run that fails
-    if args.contract {
-        match generator_identity() {
-            Some(id) => eprintln!(
-                "contract: {}\ngenerator-id: {id}",
-                warpspec_trace::GENERATOR_CONTRACT
-            ),
-            None => eprintln!("contract: {}", warpspec_trace::GENERATOR_CONTRACT),
-        }
-    }
+/// Checks the command line's outputs, then generates on a thread with `GEN_STACK` of stack
+fn dispatch(mut args: Args) -> Result<()> {
     // TLC's integers are 32-bit, so an open side gets as many bits, clamped to TLC's range
     if args.tlc_ints {
         args.int_bits = Some(32);
     }
+    // the same check for a generation and each evaluation after the check, so none of them
+    // writes over what it reads, its --io-replay record or imported modules included
+    refuse_shared_outputs(&args)?;
     if let Some(input) = &args.explain_error {
-        distinct_outputs(
-            &[
-                ("SPEC", &args.spec),
-                ("CFG", &args.cfg),
-                ("--explain-error", input),
-            ],
-            &[("OUT", &args.out)],
-        )?;
         return explain::explain_error(&args, input);
     }
     if let Some(input) = &args.eval_postcondition {
-        distinct_outputs(
-            &[
-                ("SPEC", &args.spec),
-                ("CFG", &args.cfg),
-                ("--eval-postcondition", input),
-            ],
-            &[("OUT", &args.out)],
-        )?;
         let args = args.clone();
         let input = input.clone();
         // staging recurses deeply, as when generating
@@ -7794,17 +8036,8 @@ fn dispatch() -> Result<()> {
         };
     }
     if let Some(input) = &args.eval_alias {
-        distinct_outputs(
-            &[
-                ("SPEC", &args.spec),
-                ("CFG", &args.cfg),
-                ("--eval-alias", input),
-            ],
-            &[("OUT", &args.out)],
-        )?;
         return eval_alias(&args, input);
     }
-    refuse_shared_outputs(&args)?;
     let lowerings = lowerings(&args);
     // the file lists one backend's blockers, so it cannot say which of two lowerings refused
     if args.gpu_eligibility.is_some() && lowerings.len() > 1 {
@@ -7871,11 +8104,11 @@ fn run(args: &Args) -> Result<()> {
         if let Some(io) = &io {
             if !args.no_effects {
                 for line in &io.printed {
-                    eprintln!("print: {line}");
+                    meta::print(line);
                 }
             }
             if let Err(w) = perform_effects(args, io) {
-                eprintln!("note: {w}");
+                meta::note(format!("{w}"));
             }
         }
         report_effects(io.as_ref());
@@ -7962,6 +8195,11 @@ fn run(args: &Args) -> Result<()> {
             refused.push((*target, vec![b]));
             continue;
         }
+        if let (Target::Gpu(_), Some(b)) = (target, gpu::raises_generated(&model)) {
+            stale()?;
+            refused.push((*target, vec![b]));
+            continue;
+        }
         let blockers = match target {
             Target::Gpu(dialect) => lower_gpu(
                 &src,
@@ -7990,6 +8228,7 @@ fn run(args: &Args) -> Result<()> {
                 ));
                 blockers.extend(gpu::oxide_pruned_checks(&model, spec_src.as_ref()));
                 blockers.extend(gpu::asserts(&model));
+                blockers.extend(gpu::raises_generated(&model));
                 blockers.extend(gpu::init_raises(&model));
                 if let Some(r) = &model.rt {
                     blockers.extend(rt::blockers(&r.ops, &args.spec, "CUDA"));
@@ -8003,54 +8242,55 @@ fn run(args: &Args) -> Result<()> {
         None => {
             for (target, bs) in &refused {
                 for b in bs {
-                    eprintln!(
-                        "note: the {} backend cannot check this model: {b}; {}",
+                    meta::note(format!(
+                        "the {} backend cannot check this model: {b}; {}",
                         target.backend(),
                         b.hint
-                    );
+                    ));
                 }
             }
         }
     }
     // each overflow site a slot's `build` may leave in t[0], which a run that stops on an
     // overflow reports and `warpspec check` reads to widen the encoding
-    for (i, site) in model.sites.iter().enumerate() {
-        eprintln!(
-            "site: {}",
-            serde_json::json!({ "id": i + 1, "kind": site.why.name(), "at": site.at, "detail": site.detail })
-        );
-    }
-    if model.no_next_action {
-        eprintln!("no-next-action");
-    }
-    eprintln!(
-        "{}: {} words, {} slots, {} initial states, deadlock check {}, {} liveness checks",
-        args.out.display(),
-        model.layout.words,
-        model.slots.len(),
-        model.init.len(),
-        model.check_deadlock,
-        model.live.checks.len()
+    meta::sites(
+        model
+            .sites
+            .iter()
+            .enumerate()
+            .map(|(i, site)| MetaSite {
+                id: i as u64 + 1,
+                kind: site.why.kind(),
+                at: site.at.clone(),
+                detail: site.detail.clone(),
+            })
+            .collect(),
     );
+    meta::summary(
+        &args.out,
+        Summary {
+            words: model.layout.words as u64,
+            slots: model.slots.len() as u64,
+            initial_states: model.init.len() as u64,
+            deadlock: model.check_deadlock,
+            liveness_checks: model.live.checks.len() as u64,
+        },
+    );
+    if model.no_next_action {
+        meta::no_next_action();
+    }
     for n in &report.notes {
-        // the CLI reads one note a line, and TLC's messages span several
-        eprintln!(
-            "note: {}",
-            n.split_whitespace().collect::<Vec<_>>().join(" ")
-        );
+        meta::note(n.clone());
     }
     if let Some(u) = &model.live.under_symmetry {
-        eprintln!("{}", u.line());
+        meta::symmetry_liveness(u);
     }
-    // after the summary line, which tools read first
     if !args.no_effects {
         for line in &report.io.printed {
-            eprintln!("print: {line}");
+            meta::print(line);
         }
     }
-    for a in &report.actions {
-        eprintln!("action: {a}");
-    }
+    meta::actions(&report.actions);
     Ok(())
 }
 
@@ -9516,7 +9756,9 @@ fn view_code<'a>(
             return failing_view(n, "TLC cannot fingerprint its value", notes);
         }
         Ok(v) => v,
-        Err(m) if m.starts_with(cv::EVAL_ERROR) => return failing_view(n, &m, notes),
+        Err(m) if m.starts_with(cv::EVAL_ERROR) => {
+            return failing_view(n, &cv::unmarked(&m), notes);
+        }
         Err(m) => bail!("VIEW {n}: {m}"),
     };
     let mut t = g.view_ty(&v).ok_or(eyre!(
@@ -9622,7 +9864,10 @@ fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> Option<CV> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, Report, compile, distinct_outputs, emit, generate, refuse_shared_outputs};
+    use super::{
+        Args, InitStop, Report, compile, distinct_outputs, emit, generate, refuse_shared_meta,
+        refuse_shared_outputs,
+    };
     use crate::ty::{Edge, Past, Reach, Ty};
     use clap::Parser;
     use std::collections::{BTreeMap, BTreeSet};
@@ -9769,6 +10014,66 @@ mod tests {
         .expect("InitGuard generates");
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!((guard.init.len(), guard.init_generated), (1, 1));
+    }
+
+    /// A CONSTRAINT that raises TLC's error on an initial state after the first stops the run
+    /// once the states before it are checked, which the model's `INIT_CONSTRAINT_ERROR` says in
+    /// TLC's words; an Init branch that raises after the first states is `INIT_EVAL_ERROR`. A
+    /// model with neither writes no constant for them, so its code, and its checkpoints'
+    /// identity, stay what they were
+    #[test]
+    fn init_constraint_errors_are_recorded_where_tlc_stops() {
+        let model = |case: &str, body: &str, cfg: &str| {
+            let (m, r) = compile_model(case, &[("Main", body)], cfg).expect(case);
+            let src = emit::file(&m, &r);
+            (m, src)
+        };
+        let cfg = |rest: &str| format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{rest}");
+        let base = "EXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in 0..2\nNext == UNCHANGED x\n";
+
+        // nothing fails before the CONSTRAINT's error on x = 2, which TLC reports in its words
+        let (m, src) = model(
+            "init-constraint-error",
+            &format!(
+                "{base}Keep == IF x = 2 THEN Assert(FALSE, \"l\u{e9}te\") ELSE TRUE\nInv == TRUE"
+            ),
+            &cfg("CONSTRAINT Keep\nINVARIANT Inv\n"),
+        );
+        assert_eq!(m.init.len(), 2);
+        assert!(
+            matches!(m.init_error, Some(InitStop::Constraint(_))),
+            "{:?}",
+            m.init_error
+        );
+        let line = src
+            .lines()
+            .find(|l| l.starts_with("pub const INIT_CONSTRAINT_ERROR"))
+            .expect("the constant");
+        assert!(line.contains("Evaluating Init failed"), "{line}");
+        assert!(line.is_ascii(), "{line}");
+
+        // the branch that raises TLC's error after x = 0 is Init's own error
+        let (m, src) = model(
+            "init-fault-order",
+            "EXTENDS Naturals\nVARIABLE x\nInit == x = 0 \\/ x = (1 \\div 0)\nNext == UNCHANGED x\nInv == x # 0",
+            &cfg("INVARIANT Inv\n"),
+        );
+        assert_eq!(m.init.len(), 1);
+        assert!(
+            matches!(m.init_error, Some(InitStop::Eval(_))),
+            "{:?}",
+            m.init_error
+        );
+        assert!(!src.contains("INIT_CONSTRAINT_ERROR"), "{src}");
+
+        // an unchanged model writes none of the constants
+        let (m, src) = model(
+            "init-unchanged",
+            &format!("{base}Inv == x \\in 0..2"),
+            &cfg("INVARIANT Inv\n"),
+        );
+        assert_eq!((m.init.len(), m.init_error.as_ref()), (3, None));
+        assert!(!src.contains("INIT_CONSTRAINT_ERROR"), "{src}");
     }
 
     /// Specs SANY accepts that the tla-mc front end refused now generate: SanyFront has a proof
@@ -10793,8 +11098,20 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "[2,[1,2]]");
         assert_eq!(std::fs::read_to_string(&csv).unwrap().trim_end(), "2#{3}");
-        assert!(report.io.effects.iter().any(|e| e.starts_with("reads ")));
-        assert!(report.io.effects.iter().any(|e| e.starts_with("writes ")));
+        assert!(
+            report
+                .io
+                .effects
+                .iter()
+                .any(|e| matches!(e, warpspec_trace::gen_meta::Effect::Reads(_)))
+        );
+        assert!(
+            report
+                .io
+                .effects
+                .iter()
+                .any(|e| matches!(e, warpspec_trace::gen_meta::Effect::Writes(_)))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12814,6 +13131,41 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
             "{err}"
         );
         refuse_shared_outputs(&args(&path("io.json"))).expect("a path of its own passes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--meta-out` and other outputs cannot overwrite an imported module the spec EXTENDS
+    #[test]
+    fn refuses_meta_out_over_imported_module() {
+        let dir = std::env::temp_dir().join(format!("ws-meta-mod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = dir.join("MetaCollision.tla");
+        let cfg = dir.join("MetaCollision.cfg");
+        let lib = dir.join("ReviewLibrary.tla");
+        let original = "---- MODULE ReviewLibrary ----\nStartValue == TRUE\n====\n";
+        std::fs::write(
+            &spec,
+            "---- MODULE MetaCollision ----\nEXTENDS ReviewLibrary\nVARIABLE x\nInit == x = StartValue\nNext == UNCHANGED x\n====\n",
+        )
+        .unwrap();
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+        std::fs::write(&lib, original).unwrap();
+        let path = |p: &std::path::Path| p.display().to_string();
+        let args = Args::parse_from([
+            "tla-gpu-gen".to_string(),
+            path(&spec),
+            path(&cfg),
+            path(&dir.join("out.rs")),
+            "--meta-out".into(),
+            path(&lib),
+        ]);
+        let err = refuse_shared_meta(&args, &lib).unwrap_err();
+        assert!(
+            err.to_string().contains("imported module"),
+            "expected imported module refusal, got: {err}"
+        );
+        assert_eq!(std::fs::read_to_string(&lib).unwrap(), original);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

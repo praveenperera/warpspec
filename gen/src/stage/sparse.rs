@@ -740,7 +740,7 @@ impl Gen<'_> {
                     err = self.or(cx, err, hit)?;
                 }
                 let ok = self.not(cx, err)?;
-                self.check(cx, bv(&ok)?, Kind::Error);
+                self.check(cx, bv(&ok)?, Kind::Error(crate::stage::Raise::Core));
             }
             // a variant record that may hold a record without the clash may be a member
             if surely_clashes(t, x) {
@@ -1228,7 +1228,7 @@ impl Gen<'_> {
                     let c = Self::under(cx, &bv(&sized)?, true, |cx| self.tlc_clash(cx, tb, x, y))?;
                     let err = self.and(cx, sized, c)?;
                     let ok = self.not(cx, err)?;
-                    self.check(cx, bv(&ok)?, Kind::Error);
+                    self.check(cx, bv(&ok)?, Kind::Error(crate::stage::Raise::Core));
                 }
                 self.both_empty(cx, a, b)
             }
@@ -1264,7 +1264,7 @@ impl Gen<'_> {
                             reach = self.and(cx, reach, same)?;
                         }
                         let ok = self.not(cx, err)?;
-                        self.check(cx, bv(&ok)?, Kind::Error);
+                        self.check(cx, bv(&ok)?, Kind::Error(crate::stage::Raise::Core));
                     }
                 }
                 self.sp_eq(cx, &x, &y)
@@ -1315,7 +1315,7 @@ impl Gen<'_> {
                     let held = self.arith(cx, ">", m, V::C(CV::Int(0)))?;
                     let err = self.and(cx, sized, held)?;
                     let ok = self.not(cx, err)?;
-                    self.check(cx, bv(&ok)?, Kind::Error);
+                    self.check(cx, bv(&ok)?, Kind::Error(crate::stage::Raise::Core));
                     return self.both_empty(cx, a, b);
                 }
                 let both = |cx: &mut Cx| -> R<V> {
@@ -1377,7 +1377,7 @@ impl Gen<'_> {
             }
         }
         let ok = self.not(cx, err)?;
-        self.check(cx, bv(&ok)?, Kind::Error);
+        self.check(cx, bv(&ok)?, Kind::Error(crate::stage::Raise::Core));
         // equal where every pair was, as for a set whose members only may clash
         Ok(reached)
     }

@@ -71,10 +71,10 @@ fn a_narrow_integer_widens_to_tlcs_counts() {
 #[test]
 fn a_cut_in_an_earlier_action_outranks_a_later_error() {
     for backend in ["jit", "rustc"] {
-        // TLC: Safe is violated on Grow's pruned successor, s with 13 elements; the check
-        // widens for the cut and stops on Bad's error beside Safe
+        // TLC: Safe is violated on Grow's pruned successor, s with 13 elements, before Bad
+        // raises its error; the check widens for the cut and reports Safe
         let (out, v) = check("cli/tests/specs/CutFirst.tla", &["--cpu-backend", backend]);
-        stops_after_the_cut(&out, &v, "Grow", backend);
+        safe_after_the_cut(&out, &v, "Grow", backend);
 
         let (out, v) = check(
             "cli/tests/specs/CutFirst.tla",
@@ -98,23 +98,26 @@ fn lens_of(v: &Value, var: &str) -> Vec<Option<usize>> {
 fn a_family_copy_cut_before_a_later_error_widens_for_the_cut() {
     for backend in ["jit", "rustc"] {
         // TLC: i = 0 appends, and Safe fails on that pruned successor before i = 1 divides
-        // by zero in the same action; the check widens for the cut and stops on the error
+        // by zero in the same action; the check widens for the cut and reports Safe
         let (out, v) = check("cli/tests/specs/FamilyCut.tla", &["--cpu-backend", backend]);
-        stops_after_the_cut(&out, &v, "Next", backend);
+        safe_after_the_cut(&out, &v, "Next", backend);
     }
 }
 
-/// Asserts that a check widened first for the cut `action` made and then reported Safe on
-/// the pruned 13-element successor, which TLC hits before the later division by zero
-fn stops_after_the_cut(out: &Output, v: &Value, action: &str, backend: &str) {
+/// Asserts that a check widened first for the cut `action` made and then reported Safe, as
+/// TLC 2.19 does (exit 12), with the trace to the 13-element successor it prunes: the error
+/// beside Safe in its level fails in every layout, and the level's one state meets Safe first
+fn safe_after_the_cut(out: &Output, v: &Value, action: &str, backend: &str) {
     assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
     assert_eq!(v["violation"]["property"], "Safe", "{backend}: {v}");
-    assert_eq!(lens_of(v, "s"), [Some(12), Some(13)], "{backend}: {v}");
+    let lens: Vec<Option<usize>> = lens_of(v, "s");
+    assert_eq!(lens, [Some(12), Some(13)], "{backend}: {v}");
     assert_eq!(v["trace"][1]["action"], action, "{backend}: {v}");
     assert_eq!(v["trace"][1]["pruned"], true, "{backend}: {v}");
-    let step = &v["auto_widen"]["steps"][0];
-    assert_eq!(step["cause"]["kind"], "cut", "{backend}: {v}");
-    assert_eq!(step["action"], action, "{backend}: {v}");
+    let steps = v["auto_widen"]["steps"].as_array().expect("widening steps");
+    assert_eq!(steps.len(), 1, "{backend}: {v}");
+    assert_eq!(steps[0]["cause"]["kind"], "cut", "{backend}: {v}");
+    assert_eq!(steps[0]["action"], action, "{backend}: {v}");
     assert_eq!(v["auto_widen"]["refused"], Value::Null, "{backend}: {v}");
 }
 
@@ -183,9 +186,10 @@ fn an_error_that_reads_a_cut_value_widens_for_the_cut() {
             assert_eq!(steps[0]["cause"]["kind"], "cut", "{spec} {backend}: {v}");
         }
         // TLC: 1 \div (Len(Append(s, 1)) - 13) divides by zero, an error only the full
-        // value shows, so the run widens for the cut and then stops on the error
+        // value shows, so the run widens for the cut and then stops on the error, the
+        // Integers module's, which TLC exits 255 on
         let (out, v) = check("cli/tests/specs/CutDiv.tla", &["--cpu-backend", backend]);
-        assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+        assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
         assert_eq!(v["error"]["kind"], "next_evaluation", "{backend}: {v}");
         let steps = v["auto_widen"]["steps"].as_array().expect("steps");
         assert_eq!(steps.len(), 1, "{backend}: {v}");

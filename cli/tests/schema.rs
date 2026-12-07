@@ -87,13 +87,10 @@ fn every_kind_of_report_matches_the_schema() {
     assert_eq!(violated["violation"]["property"], "First");
     assert!(violated["trace"].as_array().is_some_and(|t| !t.is_empty()));
 
+    // without the invariant, which TLC meets at x = 2 before the deadlock at x = 11
     let deadlock = check(
         &v,
-        &[
-            "specs/regress/TraceDeadlock.tla",
-            "specs/regress/TraceDeadlock.cfg",
-            "--cpu",
-        ],
+        &[dead, "cli/tests/specs/ContinueDeadlockOnly.cfg", "--cpu"],
         11,
         "deadlock",
     );
@@ -347,7 +344,7 @@ fn every_kind_of_report_matches_the_schema() {
     let skipped = check(
         &v,
         &["specs/regress/GuardErr.tla", "--cpu", "--continue"],
-        75,
+        255,
         "error",
     );
     assert_eq!(skipped["violations"][0]["kind"], "next_evaluation");

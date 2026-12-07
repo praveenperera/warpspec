@@ -403,11 +403,10 @@ fn an_error_in_next_counts_where_tlc_meets_it() {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     for b in BACKENDS {
-        // TLC exits 255 for this division by zero; warpspec reports every error evaluating
-        // Next as 75, as it does without _POSSIBLE
+        // TLC 2.19 exits 255 for this division by zero, which the Integers module raises
         let cfg = "INIT Init\nNEXT Next\n_POSSIBLE P\n";
         let (code, v) = check(d, "WitnessHeadFault", HEAD_FAULT, cfg, b);
-        assert_eq!(code, Some(75), "{b}: {v}");
+        assert_eq!(code, Some(255), "{b}: {v}");
         assert_eq!(v["error"]["kind"], "next_evaluation", "{b}: {v}");
         assert_eq!(v["violation"], Value::Null, "{b}: {v}");
         assert_eq!(xs(&v), [json!(0)], "{b}: {v}");

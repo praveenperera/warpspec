@@ -163,13 +163,42 @@ const EMPTY_LIVE_ITEMS: [&[&[u8]]; 3] = [
 ];
 
 /// The fault-stage flags every model declares since the generator told a CONSTRAINT's or an
-/// ACTION_CONSTRAINT's error from Next's (generator contract 7), which `source_hash` leaves out
-/// so that a model that raises neither keeps the identity it had before them
-const FAULT_STAGE_LINES: [&[u8]; 3] = [
+/// ACTION_CONSTRAINT's error from Next's (generator contract 7), and the standard-module flag
+/// it declares since it told a module's error from its evaluator's (generator contract 8),
+/// which `source_hash` leaves out so that a model that raises none keeps the identity it had
+/// before them
+const FAULT_STAGE_LINES: [&[u8]; 4] = [
     b"pub const FAULT_CONSTRAINT: u32 = 4;",
     b"pub const FAULT_ACTION_CONSTRAINT: u32 = 8;",
     b"pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;",
+    b"#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;",
 ];
+
+/// The flag a `fault` code carries beside a standard module's evaluation error (generator
+/// contract 8), which `source_hash` leaves out: it says how a fault is reported, never which
+/// states the search explores, and a search saves a checkpoint only at a level no fault
+/// stopped, so a model that differs from an older one only in it resumes that one's
+/// checkpoints
+const FAULT_MODULE_FLAG: &[u8] = b" | FAULT_MODULE";
+
+/// `line` without any [`FAULT_MODULE_FLAG`]
+fn without_module_flag(line: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let f = FAULT_MODULE_FLAG;
+    if !line.windows(f.len()).any(|w| w == f) {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let mut out = Vec::with_capacity(line.len());
+    let mut rest = line;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix(f) {
+            rest = after;
+            continue;
+        }
+        out.push(rest[0]);
+        rest = &rest[1..];
+    }
+    std::borrow::Cow::Owned(out)
+}
 
 /// The trace module's `overflows` lines that gained the cursor a slot started from (generator
 /// contract 7), each with the line the generator wrote before; `source_hash` hashes the older
@@ -204,21 +233,22 @@ fn skipped_only_init_at(at: &[u32]) -> Option<String> {
 fn source_hash(src: &[u8], init_at: &[u32]) -> u64 {
     let skipped = skipped_only_init_at(init_at);
     let legacy = |l: &[u8]| l == EMPTY_INIT_AT || INV_ONE_CODE_LINES.contains(&l) || skipped.as_deref().is_some_and(|d| l == d.as_bytes());
-    let lines: Vec<&[u8]> = src
+    let lines: Vec<std::borrow::Cow<'_, [u8]>> = src
         .split(|&b| b == b'\n')
         .filter(|l| !l.trim_ascii_start().starts_with(b"//") && !NO_VIEW_LINES.contains(l) && !FAULT_STAGE_LINES.contains(l))
         .map(|l| OVERFLOW_CURSOR_LINES.iter().find(|(new, _)| *new == l).map_or(l, |(_, old)| *old))
+        .map(without_module_flag)
         .collect();
     let mut code: Vec<&[u8]> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         let rest = &lines[i..];
-        let skip = match EMPTY_LIVE_ITEMS.iter().find(|item| rest.starts_with(item)) {
+        let skip = match EMPTY_LIVE_ITEMS.iter().find(|item| rest.len() >= item.len() && rest.iter().zip(item.iter()).all(|(a, b)| a.as_ref() == *b)) {
             Some(item) => item.len(),
-            None => usize::from(legacy(lines[i])),
+            None => usize::from(legacy(lines[i].as_ref())),
         };
         if skip == 0 {
-            code.push(lines[i]);
+            code.push(lines[i].as_ref());
             i += 1;
             continue;
         }
@@ -1350,5 +1380,38 @@ mod tests {
         assert!(format!("{err:#}").contains("corrupt"), "{err:#}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The standard-module flag, declared in every model since generator contract 8 and
+    /// raised beside an older code, leaves a model's identity as it was without it, while a
+    /// `fault` that raises where it raised nothing before is a model of its own
+    #[test]
+    fn the_module_flag_leaves_the_identity_as_before_it() {
+        let src = include_str!("../../model/gen/trace_diehard.rs");
+        let line = "#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;";
+        assert_eq!(src.split('\n').filter(|l| *l == line).count(), 1, "FAULT_MODULE");
+        let before = src.split('\n').filter(|l| *l != line).collect::<Vec<_>>().join("\n");
+        assert_ne!(before, src);
+        assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+        let raise = |code: &str| src.replacen("        0 => 'b: {\n            0\n", &format!("        0 => 'b: {{\n            {code}\n"), 1);
+        let older = raise("FAULT_EVAL");
+        assert_ne!(older, src);
+        assert_ne!(source_hash(older.as_bytes(), &[]), source_hash(src.as_bytes(), &[]), "a new raise");
+        assert_eq!(source_hash(raise("FAULT_EVAL | FAULT_MODULE").as_bytes(), &[]), source_hash(older.as_bytes(), &[]));
+        assert_ne!(source_hash(raise("FAULT_ASSERT").as_bytes(), &[]), source_hash(older.as_bytes(), &[]));
+    }
+
+    /// The generator emits a CONSTRAINT's Init error only for a model that has one, so every
+    /// other model keeps the identity it had before it and its checkpoints resume, while a
+    /// model with one is a model of its own
+    #[test]
+    fn init_constraint_error_counts_only_where_emitted() {
+        let src = include_str!("../../model/gen/trace_diehard.rs");
+        assert!(!src.contains("INIT_CONSTRAINT_ERROR"), "INIT_CONSTRAINT_ERROR is left out where unset");
+        let anchor = "pub const VIEW: bool = false;";
+        let line = "pub const INIT_CONSTRAINT_ERROR: &str = \"boom\";";
+        let with = src.replacen(anchor, &format!("{line}\n{anchor}"), 1);
+        assert_ne!(with, src);
+        assert_ne!(source_hash(with.as_bytes(), &[]), source_hash(src.as_bytes(), &[]));
     }
 }
