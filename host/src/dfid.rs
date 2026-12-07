@@ -175,17 +175,46 @@ enum Failure<St> {
 
 /// The counts TLC reports when it stops on an error computing a successor: its depth-first
 /// worker computes Next one action at a time, counting each action's successors and
-/// checking them before it computes the next, and on the error it computes the failing
-/// state's actions again to print the call stack, counting their successors a second time
-/// (DFIDModelChecker.java `doNext` under `keepCallStack`). The successors Next emitted before
-/// the failing one stand for those earlier actions' successors
+/// checking them before it computes the next. The successors Next emitted before the failing
+/// one stand for those earlier actions' successors. When a deeper level is left to run, TLC
+/// computes the failing state's actions again to print the call stack, counting their
+/// successors a second time (see [`Replay`])
 struct AtFault {
     tot: Totals,
     widths: Vec<u64>,
 }
 
+/// Whether TLC computes the failing state's actions a second time, with `CallStackTool`, after
+/// an error computing a successor. `DFIDModelChecker.run` does that at the top of the next
+/// level's turn of its loop, so only when the level that failed, `k + 1` for iteration `k`, is
+/// below `-dfid`; the last level ends the loop with no replay
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Replay {
+    /// The failing level is the last, so the earlier actions' successors count once
+    No,
+    /// A deeper level is left, so they count twice
+    CallStack,
+}
+
+impl Replay {
+    /// TLC's replay of an error in iteration `k` of a run to `max_depth`
+    fn of(k: u32, max_depth: u32) -> Self {
+        if k.saturating_add(1) < max_depth { Self::CallStack } else { Self::No }
+    }
+
+    /// How many times TLC counts the successors computed before the error
+    fn passes(self) -> u64 {
+        match self {
+            Self::No => 1,
+            Self::CallStack => 2,
+        }
+    }
+}
+
 struct Search<P: Spec> {
     inline: bool,
+    /// TLC's `-dfid`, the most states a behavior the run explores has
+    max_depth: u32,
     /// Whether a state with no successor stops the run
     deadlock: bool,
     marks: Marks,
@@ -203,9 +232,10 @@ struct Search<P: Spec> {
 }
 
 impl<P: Spec> Search<P> {
-    fn new(inline: bool, deadlock: bool) -> Self {
+    fn new(inline: bool, max_depth: u32, deadlock: bool) -> Self {
         Self {
             inline,
+            max_depth,
             deadlock,
             marks: Marks::default(),
             tot: Totals::default(),
@@ -297,7 +327,7 @@ impl<P: Spec> Search<P> {
             {
                 let beside = Beside::of(overflow_at, at, true);
                 self.sink.out = out;
-                self.note_fault(before, depth, new_past_fault);
+                self.note_fault(before, depth, new_past_fault, Replay::of(k, self.max_depth));
                 return Err(Failure::PrunedInvariant { code, states: self.path(None), beside });
             }
 
@@ -310,7 +340,7 @@ impl<P: Spec> Search<P> {
                 let code = P::invariants_hold(t);
                 if code != 0 {
                     let beside = Beside::of(overflow_at, j, false);
-                    self.note_fault(before, depth, new_past_fault);
+                    self.note_fault(before, depth, new_past_fault, Replay::of(k, self.max_depth));
                     return Err(Failure::Invariant { code, states: self.path(Some(*t)), beside });
                 }
             }
@@ -324,12 +354,12 @@ impl<P: Spec> Search<P> {
         self.sink.out = out;
         if let Some((at, code)) = failed_pruned {
             let beside = Beside::of(self.sink.overflow_at, at, true);
-            self.note_fault(before, depth, new_past_fault);
+            self.note_fault(before, depth, new_past_fault, Replay::of(k, self.max_depth));
             return Err(Failure::PrunedInvariant { code, states: self.path(None), beside });
         }
 
         if self.sink.overflow {
-            self.note_fault(before, depth, new_past_fault);
+            self.note_fault(before, depth, new_past_fault, Replay::of(k, self.max_depth));
             // the state still heads the stack, so the path ends at it
             return Err(Failure::Encoding(self.path(None)));
         }
@@ -343,9 +373,10 @@ impl<P: Spec> Search<P> {
     }
 
     /// Records [`AtFault`] for the expansion of a state at `depth` that is failing, where it
-    /// met an error computing a successor: the counts were `before` it, and `new_past_fault`
-    /// of the new successors it found came at or past that error
-    fn note_fault(&mut self, before: (u64, u64), depth: u32, new_past_fault: u64) {
+    /// met an error computing a successor: the counts were `before` it, `new_past_fault` of
+    /// the new successors it found came at or past that error, and `replay` says whether TLC
+    /// counts the successors before it twice
+    fn note_fault(&mut self, before: (u64, u64), depth: u32, new_past_fault: u64, replay: Replay) {
         let Some(kept) = self.sink.overflow_at else {
             return;
         };
@@ -357,8 +388,8 @@ impl<P: Spec> Search<P> {
             widths.pop();
         }
         let tot = Totals {
-            gen_all: before.0.saturating_add(self.sink.gen_before_overflow.saturating_mul(2)),
-            gen_in: before.1.saturating_add((kept as u64).saturating_mul(2)),
+            gen_all: before.0.saturating_add(self.sink.gen_before_overflow.saturating_mul(replay.passes())),
+            gen_in: before.1.saturating_add((kept as u64).saturating_mul(replay.passes())),
             distinct: self.tot.distinct - new_past_fault,
             ..self.tot.clone()
         };
@@ -480,7 +511,7 @@ pub fn run<P: Spec>(inline: bool, max_depth: u32, trace: bool, deadlock: bool) -
     // TLC's depth-first search computes all of Init before it checks a state
     crate::generated::init_eval_error::<P>()?;
     let start = Instant::now();
-    let mut search = Search::<P>::new(inline, deadlock);
+    let mut search = Search::<P>::new(inline, max_depth, deadlock);
     crate::rt::set_thread_level(Some(0));
     let run = search.run(max_depth).map_err(settled::<P>);
     let secs = start.elapsed().as_secs_f64();

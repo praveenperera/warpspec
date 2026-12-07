@@ -323,36 +323,51 @@ fn dfid_refuses_what_it_cannot_run() {
 }
 
 /// TLC's depth-first worker computes Next one action at a time, so an error computing a
-/// successor stops it before the later actions' successors are counted or found; it then
-/// computes the earlier actions again to print the call stack, counting their successors a
-/// second time. Counts from `tlc2.TLC -dfid 5 -workers 1`, on both CPU backends
+/// successor stops it before the later actions' successors are counted or found. When a
+/// deeper level is left to run, it then computes the earlier actions again to print the call
+/// stack, counting their successors a second time; an error at the last level is not
+/// replayed. Counts and traces from `tlc2.TLC -dfid <depth> -workers 1`, on both CPU backends
 #[test]
 fn an_error_computing_a_successor_keeps_tlc_counts() {
-    // (spec, generated, distinct, the trace's x values)
-    let cases: [(&str, u64, u64, &[i64]); 3] = [
+    // (spec, depth, generated, distinct, the trace's x values)
+    let cases: [(&str, u32, u64, u64, &[i64]); 13] = [
         // the Assert comes before Bad's successor, which would fail Inv
-        ("AssertFirst", 1, 1, &[0]),
-        // two actions' successors before the Assert, one after it
-        ("TwoBefore", 5, 3, &[0]),
-        // the Assert three steps down, before Bad's successor would fail Inv
-        ("DeepCrash", 11, 6, &[0, 1, 2]),
+        ("AssertFirst", 2, 1, 1, &[0]),
+        ("AssertFirst", 5, 1, 1, &[0]),
+        // two actions' successors before the Assert, one after it: the error at Init's
+        // level 2 is replayed only when the run goes deeper
+        ("TwoBefore", 2, 3, 3, &[0]),
+        ("TwoBefore", 3, 5, 3, &[0]),
+        ("TwoBefore", 5, 5, 3, &[0]),
+        // the Assert three steps down, at level 4, before Bad's successor would fail Inv
+        ("DeepCrash", 4, 10, 6, &[0, 1, 2]),
+        ("DeepCrash", 5, 11, 6, &[0, 1, 2]),
+        // the successor before the Assert is one the CONSTRAINT prunes, still generated
+        ("PrunedBefore", 2, 2, 1, &[0]),
+        ("PrunedBefore", 3, 3, 1, &[0]),
+        ("PrunedBefore", 5, 3, 1, &[0]),
+        // the Assert is the last action
+        ("NoAfter", 2, 3, 3, &[0]),
+        ("NoAfter", 3, 5, 3, &[0]),
+        ("NoAfter", 5, 5, 3, &[0]),
     ];
     for backend in ["jit", "rustc"] {
-        for (name, generated, distinct, xs) in cases {
+        for (name, depth, generated, distinct, xs) in cases {
             let spec = format!("cli/tests/specs/DfidFault/{name}.tla");
             let cfg = format!("cli/tests/specs/DfidFault/{name}.cfg");
+            let depth_arg = depth.to_string();
             let out = run(&[
                 "check",
                 &spec,
                 &cfg,
                 "--dfid",
-                "5",
+                &depth_arg,
                 "--cpu-backend",
                 backend,
                 "--json",
             ]);
             let v: Value = serde_json::from_str(stdout(&out).trim()).expect("one JSON object");
-            let at = format!("{name} on {backend}: {v}");
+            let at = format!("{name} --dfid {depth} on {backend}: {v}");
             assert_eq!(out.status.code(), Some(255), "{at}");
             assert_eq!(v["error"]["kind"], "assert", "{at}");
             assert_eq!(v["runner"]["generated_all"], generated, "{at}");

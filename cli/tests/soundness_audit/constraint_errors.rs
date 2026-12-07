@@ -158,11 +158,16 @@ fn initial_states_report_first_violation_in_init_order_before_later_constraint_e
 }
 
 /// A CONSTRAINT error on a later initial state, where Init's branches after it raise an error
-/// or print. TLC's search and its `-continue` stop computing Init there (LateError: `Inv`
-/// violated by x = 0, exit 12; LateCut: the CONSTRAINT error, exit 75, after Init's and the
-/// CONSTRAINT's prints in Init's order), but its `-dfid` and `-simulate` compute all of Init
-/// first: TLC 2026.11 stops on LateError's Init Assert (exit 75 and 255) and prints LateCut's
-/// third Init line before the CONSTRAINT's, which the model leaves out, so those modes refuse
+/// or print. TLC's breadth-first search stops computing Init there. For LateError the normal
+/// search reports `Inv` violated by x = 0 (exit 12), and so does `warpspec check --continue`,
+/// which gives the exit code of the highest-ranked failure it met (docs/architecture.md,
+/// "Continuing past violations"); TLC's own `-continue`, which `warpspec tlc -continue`
+/// follows, reports that violation and then stops on the CONSTRAINT error, exiting 75 after 2
+/// states generated and 1 distinct. LateCut stops on the CONSTRAINT error (exit 75) after Init's and the CONSTRAINT's
+/// prints in Init's order, in every mode here. TLC's `-dfid` and `-simulate` compute all of
+/// Init first: TLC 2026.11 stops on LateError's Init Assert (exit 75 and 255) and prints
+/// LateCut's third Init line before the CONSTRAINT's, which the model leaves out, so those
+/// modes refuse
 #[test]
 fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
     let late_error = "---- MODULE LateError ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == (x = 0) \\/ (x = 1) \\/ (x = 2 /\\ Assert(FALSE, \"late init\"))\nNext == UNCHANGED x\nKeep == x = 1 => Assert(FALSE, \"constraint\")\nInv == x # 0\n====\n";
