@@ -253,13 +253,15 @@ static VIOLATED: LazyLock<Regex> =
 static STATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^State (\d+):").expect("regex"));
 static JVM_STACK_DIAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:Exception in thread .* |(?:Caused by|Suppressed): )java\.lang\.[A-Z][A-Za-z0-9_$]*(?:$|:|\s)",
+        r"^(?:Exception in thread .* |(?:Caused by|Suppressed): )java\.lang\.(?:[a-z_][a-zA-Z0-9_]*\.)*[A-Z][A-Za-z0-9_$]*(?:$|:|\s)",
     )
     .expect("regex")
 });
 static JVM_TLC_DIAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:The exception was a )?java\.lang\.[A-Z][A-Za-z0-9_$]*(?:$|:|\s)")
-        .expect("regex")
+    Regex::new(
+        r"^(?:The exception was a )?java\.lang\.(?:[a-z_][a-zA-Z0-9_]*\.)*[A-Z][A-Za-z0-9_$]*(?:$|:|\s)",
+    )
+    .expect("regex")
 });
 
 /// Whether TLC or the JVM reported a `java.lang.*` exception outside model output (`Print`,
@@ -801,6 +803,27 @@ mod tests {
             The exception was a java.lang.OutOfMemoryError: Java heap space\n";
         assert_eq!(
             parse_tlc(tlc_banner_oom, Some(255), TlcMode::Bfs).outcome,
+            Outcome::Unanswered(Unanswered::Tlc)
+        );
+
+        // qualified subpackages under `java.lang.` (such as `java.lang.reflect.*`) are JVM
+        // exceptions too, never evaluation errors
+        let reflect_banner = "Error: TLC threw an unexpected exception.\n\
+            This was probably caused by an error in the spec or model.\n\
+            The exception was a java.lang.reflect.InaccessibleObjectException: Unable to make field accessible\n";
+        assert_eq!(
+            parse_tlc(reflect_banner, Some(255), TlcMode::Bfs).outcome,
+            Outcome::Unanswered(Unanswered::Tlc)
+        );
+        let reflect_stderr = "Exception in thread \"main\" java.lang.reflect.InaccessibleObjectException: Unable to make field accessible\n";
+        assert_eq!(
+            parse_tlc_streams(
+                "Error: TLC threw an unexpected exception.\n",
+                reflect_stderr,
+                Some(255),
+                TlcMode::Bfs,
+            )
+            .outcome,
             Outcome::Unanswered(Unanswered::Tlc)
         );
     }

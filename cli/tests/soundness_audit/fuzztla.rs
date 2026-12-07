@@ -210,6 +210,48 @@ Inv == x <= 1",
             prints: None,
         },
         Case {
+            name: "ConfirmExceptAtRewrap",
+            body: r"EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+ASSUME TLCSet(0, 0)
+Init == x = 0
+Next == x = 0 /\ x' =
+  <<[[t \in {1} |->
+       [s \in (IF TLCSet(0, TLCGet(0) + 1) THEN {1} ELSE {}) |-> TLCGet(0)]]
+      EXCEPT ![1] = IF x = 0 THEN @ ELSE @], 0>>[1][1][1]
+Inv == x <= 1",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "ExceptAtCaseRewrap",
+            body: r"EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+ASSUME TLCSet(0, 0)
+Init == x = 0
+Next == x = 0 /\ x' =
+  <<[[t \in {1} |->
+       [s \in (IF TLCSet(0, TLCGet(0) + 1) THEN {1} ELSE {}) |-> TLCGet(0)]]
+      EXCEPT ![1] = CASE x = 0 -> @ [] OTHER -> @], 0>>[1][1][1]
+Inv == x <= 1",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "ExceptAtMaterialized",
+            body: r"EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+ASSUME TLCSet(0, 0)
+Init == x = 0
+Next == x = 0 /\ x' =
+  ([[t \in {1} |->
+       [s \in (IF TLCSet(0, TLCGet(0) + 1) THEN {1} ELSE {}) |-> TLCGet(0)]]
+      EXCEPT ![1] = IF x = 0 THEN @ ELSE @][1])[1]
+Inv == x <= 1",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
             name: "TuplePrintDomain",
             body: r#"EXTENDS Integers, Sequences, TLC
 VARIABLE x

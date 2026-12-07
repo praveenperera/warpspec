@@ -2510,7 +2510,7 @@ impl<'a> Gen<'a> {
                         Some(Bind::Lazy(b, e2, _)) | Some(Bind::Op(_, _, b, e2)) => {
                             (*b, e2.clone())
                         }
-                        Some(Bind::Val(_) | Bind::AtBranches(_)) => return false,
+                        Some(Bind::Val(_) | Bind::At(_)) => return false,
                         None => {
                             let n2 = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
                             match g.defs.get(n2) {
