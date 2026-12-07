@@ -2,6 +2,7 @@
 //! terms `fuzz diff` compares: the verdict, TLC's counts, the counterexample's length and,
 //! for `-continue`, every invariant violated with its shortest trace
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -236,7 +237,7 @@ impl Tlc {
         let _ = std::fs::remove_dir_all(&meta);
         Ok(match waited {
             Waited::TimedOut => Run::new(Outcome::Unanswered(Unanswered::Timeout), "TLC timed out"),
-            Waited::Done(c) => parse_tlc(&c.both(), c.status.code(), mode),
+            Waited::Done(c) => parse_tlc_streams(&c.stdout, &c.stderr, c.status.code(), mode),
         })
     }
 }
@@ -250,9 +251,68 @@ static DEPTH: LazyLock<Regex> = LazyLock::new(|| {
 static VIOLATED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^Error: Invariant (\S+) is violated").expect("regex"));
 static STATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^State (\d+):").expect("regex"));
+static JVM_STACK_DIAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:Exception in thread .* |(?:Caused by|Suppressed): )java\.lang\.[A-Z][A-Za-z0-9_$]*(?:$|:|\s)",
+    )
+    .expect("regex")
+});
+static JVM_TLC_DIAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:The exception was a )?java\.lang\.[A-Z][A-Za-z0-9_$]*(?:$|:|\s)")
+        .expect("regex")
+});
 
-/// Parses TLC's output, given its exit status
+/// Whether TLC or the JVM reported a `java.lang.*` exception outside model output (`Print`,
+/// `PrintT` and trace values write to stdout, never stderr, and never inside TLC's own
+/// unexpected-exception banner)
+fn has_jvm_exception(stdout: &str, stderr: &str) -> bool {
+    if stderr.lines().any(|line| {
+        let trimmed = line.trim_start();
+        JVM_STACK_DIAG.is_match(trimmed) || JVM_TLC_DIAG.is_match(trimmed)
+    }) {
+        return true;
+    }
+    let mut in_unexpected = false;
+    for line in stdout.lines() {
+        let trimmed = line.trim_start();
+        if line.starts_with("Error: TLC threw an unexpected exception.") {
+            in_unexpected = true;
+            continue;
+        }
+        if JVM_STACK_DIAG.is_match(trimmed) {
+            return true;
+        }
+        if in_unexpected {
+            if JVM_TLC_DIAG.is_match(trimmed) {
+                return true;
+            }
+            if trimmed.is_empty()
+                || line.starts_with("Error:")
+                || line.starts_with("Finished ")
+                || STATS.is_match(line)
+            {
+                in_unexpected = false;
+            }
+        }
+    }
+    false
+}
+
+/// Parses TLC's combined output, given its exit status
 pub fn parse_tlc(out: &str, code: Option<i32>, mode: TlcMode) -> Run {
+    parse_tlc_streams(out, "", code, mode)
+}
+
+/// Parses TLC's stdout and stderr separately, given its exit status
+pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: TlcMode) -> Run {
+    let combined: Cow<'_, str> = if stderr.is_empty() {
+        Cow::Borrowed(stdout)
+    } else if stdout.is_empty() {
+        Cow::Borrowed(stderr)
+    } else {
+        Cow::Owned(format!("{stdout}\n{stderr}"))
+    };
+    let out = combined.as_ref();
     let stats = STATS.captures_iter(out).last().map(|c| Stats {
         generated: c[1].parse().unwrap_or(0),
         distinct: c[2].parse().unwrap_or(0),
@@ -298,7 +358,7 @@ pub fn parse_tlc(out: &str, code: Option<i32>, mode: TlcMode) -> Run {
         (_, Some(75..=77)) => Outcome::EvalError,
         // a standard module's error (`SubSeq` out of range, `\div` by zero), unless the JVM
         // itself failed, as on a stack overflow
-        (_, Some(255)) if !first_error.is_empty() && !out.contains("java.lang.") => {
+        (_, Some(255)) if !first_error.is_empty() && !has_jvm_exception(stdout, stderr) => {
             Outcome::EvalError
         }
         _ => Outcome::Unanswered(Unanswered::Tlc),
@@ -659,6 +719,88 @@ mod tests {
         let rejected = "Error: The invariant of Inv1 is equal to FALSE\n";
         assert_eq!(
             parse_tlc(rejected, Some(150), TlcMode::Bfs).outcome,
+            Outcome::Unanswered(Unanswered::Tlc)
+        );
+    }
+
+    #[test]
+    fn tlc_exit_255_separates_jvm_diagnostics_from_model_output() {
+        // model `PrintT("java.lang.marker")` on stdout must not mask a real `SubSeq` eval error
+        let subseq_with_print = "\"java.lang.marker\"\n\
+            Error: The third argument of SubSeq must be in the domain of its first argument:\n\
+            <<1>>\n\
+            1 states generated, 1 distinct states found, 0 states left on queue.\n";
+        assert_eq!(
+            parse_tlc(subseq_with_print, Some(255), TlcMode::Bfs).outcome,
+            Outcome::EvalError
+        );
+        assert_eq!(
+            parse_tlc_streams(subseq_with_print, "", Some(255), TlcMode::Bfs).outcome,
+            Outcome::EvalError
+        );
+
+        // even a model value or multiline PrintT containing a JVM exception class name on stdout
+        // stays an evaluation error when stderr and TLC's exception banner report no JVM crash
+        let subseq_with_trace_value = "\"a\njava.lang.StackOverflowError\nb\"\n\
+            Error: The third argument of SubSeq must be in the domain of its first argument:\n\
+            <<\"java.lang.OutOfMemoryError\">>\n\
+            State 1: <Initial predicate>\n\
+            /\\ x = \"java.lang.StackOverflowError\"\n";
+        assert_eq!(
+            parse_tlc_streams(subseq_with_trace_value, "", Some(255), TlcMode::Bfs).outcome,
+            Outcome::EvalError
+        );
+
+        // TLC's own `EvalException` inside an unexpected-exception banner is still an eval error
+        let tlc_eval_exc = "Error: TLC threw an unexpected exception.\n\
+            This was probably caused by an error in the spec or model.\n\
+            The exception was a tlc2.tool.EvalException\n\
+            : The third argument of SubSeq must be in the domain of its first argument:\n";
+        assert_eq!(
+            parse_tlc_streams(tlc_eval_exc, "", Some(255), TlcMode::Bfs).outcome,
+            Outcome::EvalError
+        );
+
+        // genuine JVM crashes/exceptions on stderr or in TLC's banner stay `Unanswered(Tlc)`
+        let stack_overflow_stderr = "Exception in thread \"main\" java.lang.StackOverflowError\n\
+            \tat tlc2.tool.impl.Tool.evalImpl(Tool.java:1234)\n";
+        assert_eq!(
+            parse_tlc_streams(
+                "Error: TLC threw an unexpected exception.\n",
+                stack_overflow_stderr,
+                Some(255),
+                TlcMode::Bfs,
+            )
+            .outcome,
+            Outcome::Unanswered(Unanswered::Tlc)
+        );
+        assert_eq!(
+            parse_tlc(
+                &format!("Error: TLC threw an unexpected exception.\n{stack_overflow_stderr}"),
+                Some(255),
+                TlcMode::Bfs,
+            )
+            .outcome,
+            Outcome::Unanswered(Unanswered::Tlc)
+        );
+
+        let oom_stderr =
+            "Exception in thread \"Worker-0\" java.lang.OutOfMemoryError: Java heap space\n";
+        assert_eq!(
+            parse_tlc_streams(
+                "Error: TLC threw an unexpected exception.\n",
+                oom_stderr,
+                Some(255),
+                TlcMode::Bfs,
+            )
+            .outcome,
+            Outcome::Unanswered(Unanswered::Tlc)
+        );
+        let tlc_banner_oom = "Error: TLC threw an unexpected exception.\n\
+            This was probably caused by an error in the spec or model.\n\
+            The exception was a java.lang.OutOfMemoryError: Java heap space\n";
+        assert_eq!(
+            parse_tlc(tlc_banner_oom, Some(255), TlcMode::Bfs).outcome,
             Outcome::Unanswered(Unanswered::Tlc)
         );
     }

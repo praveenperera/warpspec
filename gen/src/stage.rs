@@ -2224,6 +2224,61 @@ impl ExceptDom {
     }
 }
 
+/// A tuple or record member evaluated once in TLC's order without forcing a lazy function
+/// constructor's body, keeping its already-evaluated domain sets so a later application
+/// never evaluates them a second time
+enum PickedVal<'a> {
+    /// A materialized value, with its lazy-domain and origin metadata
+    Val {
+        v: V,
+        lazy_dom: Option<LazyDom>,
+        orig: OriginTree,
+    },
+    /// A function constructor `[x \in S, ... |-> e]` in scope `env`, whose domain sets `sets`
+    /// were already evaluated once
+    LazyCons {
+        env: Env<'a>,
+        cons: Cons<'a>,
+        sets: Vec<V>,
+        hops: u32,
+        global_ids: Vec<CacheId>,
+    },
+    /// A lazy `[g EXCEPT ![k] = e, ...]` whose base constructor's domain sets and updates were
+    /// already evaluated once
+    LazyExcept(Box<PickedExcept<'a>>),
+    /// Guarded branches (from `IF` or `CASE`), each arm evaluated once under its guard
+    Branches(Vec<(V, PickedVal<'a>)>),
+}
+
+impl PickedVal<'_> {
+    fn add_hops(&mut self, extra: u32) {
+        if extra == 0 {
+            return;
+        }
+        match self {
+            PickedVal::Val { .. } => {}
+            PickedVal::LazyCons { hops, .. } => *hops += extra,
+            PickedVal::LazyExcept(pe) => pe.hops += extra,
+            PickedVal::Branches(bs) => {
+                for (_, b) in bs {
+                    b.add_hops(extra);
+                }
+            }
+        }
+    }
+}
+
+/// A lazy `[g EXCEPT ![k] = e, ...]` evaluated up to its application: `g`'s constructor and
+/// already-evaluated domain sets, plus each kept update
+struct PickedExcept<'a> {
+    env: Env<'a>,
+    cons: Cons<'a>,
+    sets: Vec<V>,
+    excepts: Vec<(V, ExceptVal<'a>, V)>,
+    hops: u32,
+    global_ids: Vec<CacheId>,
+}
+
 /// A value kept for an update in `Gen::apply_except`: either already evaluated, a lazy
 /// constructor whose domain sets were evaluated once in TLC order, or guarded branches
 #[derive(Clone)]
@@ -7140,7 +7195,7 @@ impl<'a> Gen<'a> {
     }
 
     /// `ev_after` of any evaluation `f`
-    fn after_with(cx: &mut Cx, c: &V, want: bool, f: impl FnOnce(&mut Cx) -> R<V>) -> R<V> {
+    fn after_with<T>(cx: &mut Cx, c: &V, want: bool, f: impl FnOnce(&mut Cx) -> R<T>) -> R<T> {
         match c {
             V::B(cs) => Self::under(cx, cs, want, f),
             V::C(CV::Bool(b)) if *b != want => Self::under(cx, "false", true, f),
@@ -14261,13 +14316,13 @@ impl<'a> Gen<'a> {
     }
 
     /// `ev_reached` of any evaluation `f`
-    fn reached_with(
+    fn reached_with<T>(
         &self,
         cx: &mut Cx,
         c: &V,
         want: bool,
-        f: impl FnOnce(&mut Cx) -> R<V>,
-    ) -> R<Option<V>> {
+        f: impl FnOnce(&mut Cx) -> R<T>,
+    ) -> R<Option<T>> {
         match Self::after_with(cx, c, want, f) {
             Ok(v) => Ok(Some(v)),
             // never reached
@@ -19978,7 +20033,7 @@ impl<'a> Gen<'a> {
     fn ev_prefix(&self, cx: &mut Cx, env: &Env<'a>, op: &str, x: &'a Ast) -> R<V> {
         use V::C;
         if op == "DOMAIN"
-            && let Some(d) = self.picked_domain(cx, env, x, |cx, s| self.ev(cx, env, s))?
+            && let Some((d, _)) = self.picked_domain(cx, env, x, None)?
         {
             cx.lazy_dom = None;
             return Ok(d);
@@ -21257,9 +21312,9 @@ impl<'a> Gen<'a> {
     }
 
     /// `elems[at]`, member `at` of a tuple or record literal TLC builds in `env` (see
-    /// `picked`), then the applications `then` of it: every member is evaluated in order, but
-    /// the function constructors not selected only for the errors they raise, and the one
-    /// selected is applied without being built where `then` applies it
+    /// `picked`), then the applications `then` of it: every member is evaluated once in order,
+    /// leaving unforced function constructors' bodies unevaluated and keeping the selected
+    /// lazy function's already-evaluated domains so applying it never evaluates them twice
     fn apply_picked(
         &self,
         cx: &mut Cx,
@@ -21268,27 +21323,395 @@ impl<'a> Gen<'a> {
         elems: &[&'a Ast],
         then: Then<'_, 'a>,
     ) -> R<V> {
-        let lazy = !then.is_empty() && self.lazy_fn(cx, env, elems[at], 0)?.is_some();
+        let keep_lazy = !then.is_empty();
+        let keep_lazy_rhs = then.len() > 1;
         let mut got = None;
         for (i, x) in elems.iter().enumerate() {
-            if i == at && !lazy {
-                let v = self.ev(cx, env, x)?;
-                got = Some((v, cx.lazy_dom.take(), std::mem::take(&mut cx.fn_origins)));
+            if i == at {
+                got = Some(self.eval_picked(cx, env, x, keep_lazy, keep_lazy_rhs)?);
             } else {
                 self.ev_unforced(cx, env, x)?;
             }
         }
-        match (got, then) {
-            (Some((v, dom, orig)), _) => {
-                cx.lazy_dom = dom;
+        self.apply_picked_val(cx, got.expect("at is inside elems"), then)
+    }
+
+    /// Evaluates one selected tuple/record member `x` once in `env`: when `keep_lazy` is set,
+    /// any lazy function expression evaluates its domains/guards/updates once without forcing
+    /// its constructor body, returning a [`PickedVal`] whose domains are reused on application
+    fn eval_picked(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        x: &'a Ast,
+        keep_lazy: bool,
+        keep_lazy_rhs: bool,
+    ) -> R<PickedVal<'a>> {
+        if !keep_lazy {
+            let v = self.ev(cx, env, x)?;
+            return Ok(PickedVal::Val {
+                v,
+                lazy_dom: cx.lazy_dom.take(),
+                orig: std::mem::take(&mut cx.fn_origins),
+            });
+        }
+        if let Ast::App(g, args) = x
+            && let Some((at, elems)) = picked(g, args)
+        {
+            let mut got = None;
+            for (i, elem) in elems.iter().enumerate() {
+                if i == at {
+                    got = Some(self.eval_picked(cx, env, elem, true, keep_lazy_rhs)?);
+                } else {
+                    self.ev_unforced(cx, env, elem)?;
+                }
+            }
+            return Ok(got.expect("at is inside elems"));
+        }
+        let Some((lenv, lazy, hops, global_ids)) = self.lazy_fn(cx, env, x, 0)? else {
+            let v = self.ev(cx, env, x)?;
+            return Ok(PickedVal::Val {
+                v,
+                lazy_dom: cx.lazy_dom.take(),
+                orig: std::mem::take(&mut cx.fn_origins),
+            });
+        };
+        let d = self.depth.get();
+        if d + hops >= MAX_CALL_DEPTH {
+            return Err(format!("calls nest past {MAX_CALL_DEPTH}"));
+        }
+        self.depth.set(d + hops);
+        let r = match lazy {
+            LazyFn::Cons(cons) => (|| {
+                let mut sets = Vec::with_capacity(cons.bounds.len());
+                for b in cons.bounds {
+                    sets.push(self.ev(cx, &lenv, &b.set)?);
+                }
+                cx.lazy_dom = None;
+                cx.fn_origins = OriginTree::default();
+                Ok(PickedVal::LazyCons {
+                    env: lenv,
+                    cons,
+                    sets,
+                    hops,
+                    global_ids,
+                })
+            })(),
+            LazyFn::If(c, a, b) => {
+                self.eval_picked_if(cx, &lenv, c, a, b, keep_lazy_rhs)
+                    .map(|mut v| {
+                        v.add_hops(hops);
+                        v
+                    })
+            }
+            LazyFn::Case(arms, other) => self
+                .eval_picked_case(cx, &lenv, arms, other, keep_lazy_rhs)
+                .map(|mut v| {
+                    v.add_hops(hops);
+                    v
+                }),
+            LazyFn::Except(g, ups) => self
+                .eval_lazy_except(cx, &lenv, g, ups, keep_lazy_rhs, hops, &global_ids)
+                .map(|pe| PickedVal::LazyExcept(Box::new(pe))),
+            LazyFn::App(g, inner) => {
+                if let Some((at, elems)) = picked(g, inner) {
+                    (|| {
+                        let mut got = None;
+                        for (i, elem) in elems.iter().enumerate() {
+                            if i == at {
+                                got =
+                                    Some(self.eval_picked(cx, &lenv, elem, true, keep_lazy_rhs)?);
+                            } else {
+                                self.ev_unforced(cx, &lenv, elem)?;
+                            }
+                        }
+                        let mut v = got.expect("at is inside elems");
+                        v.add_hops(hops);
+                        Ok(v)
+                    })()
+                } else {
+                    self.eval_picked_app(cx, &lenv, g, inner, keep_lazy_rhs)
+                        .map(|mut v| {
+                            v.add_hops(hops);
+                            v
+                        })
+                }
+            }
+        };
+        self.depth.set(d);
+        r
+    }
+
+    /// Evaluates `IF c THEN a ELSE b` once as a [`PickedVal`], keeping lazy function arms
+    /// unforced with their domains already evaluated
+    fn eval_picked_if(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        c: &'a Ast,
+        a: &'a Ast,
+        b: &'a Ast,
+        keep_lazy_rhs: bool,
+    ) -> R<PickedVal<'a>> {
+        use V::*;
+        let cv = self.ev(cx, env, c)?;
+        match cv {
+            C(CV::Bool(true)) => self.eval_picked(cx, env, a, true, keep_lazy_rhs),
+            C(CV::Bool(false)) => self.eval_picked(cx, env, b, true, keep_lazy_rhs),
+            _ => {
+                let x = self.reached_with(cx, &cv, true, |cx| {
+                    self.eval_picked(cx, env, a, true, keep_lazy_rhs)
+                })?;
+                let y = self.reached_with(cx, &cv, false, |cx| {
+                    self.eval_picked(cx, env, b, true, keep_lazy_rhs)
+                })?;
+                let ncv = self.not(cx, cv.clone())?;
+                let mut bs = Vec::new();
+                if let Some(x) = x {
+                    bs.push((cv, x));
+                }
+                if let Some(y) = y {
+                    bs.push((ncv, y));
+                }
+                if bs.is_empty() {
+                    return Err(crate::cv::eval_error("both arms of an IF fail".into()));
+                }
+                cx.read_of = None;
+                cx.lazy_dom = None;
+                cx.fn_origins = OriginTree::default();
+                Ok(PickedVal::Branches(bs))
+            }
+        }
+    }
+
+    /// Evaluates `CASE` once as a [`PickedVal`], keeping lazy function arms unforced with
+    /// their domains already evaluated
+    fn eval_picked_case(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        arms: &'a [(Ast, Ast)],
+        other: Option<&'a Ast>,
+        keep_lazy_rhs: bool,
+    ) -> R<PickedVal<'a>> {
+        use V::*;
+        let mut none_before = C(CV::Bool(true));
+        let mut taken = Vec::new();
+        for (c, x) in arms {
+            if matches!(none_before, C(CV::Bool(false))) {
+                break;
+            }
+            let Some(cv) = self.ev_reached(cx, env, &none_before, true, c)? else {
+                none_before = C(CV::Bool(false));
+                break;
+            };
+            let here = self.and(cx, none_before.clone(), cv.clone())?;
+            taken.push((x, here));
+            let ncv = self.not(cx, cv)?;
+            none_before = self.and(cx, none_before, ncv)?;
+        }
+        let mut bs = Vec::new();
+        for (x, here) in taken {
+            if matches!(here, C(CV::Bool(false))) {
+                continue;
+            }
+            if matches!(here, C(CV::Bool(true))) {
+                return self.eval_picked(cx, env, x, true, keep_lazy_rhs);
+            }
+            if let Some(v) = self.reached_with(cx, &here, true, |cx| {
+                self.eval_picked(cx, env, x, true, keep_lazy_rhs)
+            })? {
+                bs.push((here, v));
+            }
+        }
+        if !matches!(none_before, C(CV::Bool(false))) {
+            match other {
+                Some(o) if matches!(none_before, C(CV::Bool(true))) => {
+                    return self.eval_picked(cx, env, o, true, keep_lazy_rhs);
+                }
+                Some(o) => {
+                    if let Some(v) = self.reached_with(cx, &none_before, true, |cx| {
+                        self.eval_picked(cx, env, o, true, keep_lazy_rhs)
+                    })? {
+                        bs.push((none_before, v));
+                    }
+                }
+                None => {
+                    let ok = self.not(cx, none_before)?;
+                    self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                }
+            }
+        }
+        if bs.is_empty() {
+            return Err(crate::cv::eval_error("no arm of a CASE holds".into()));
+        }
+        cx.read_of = None;
+        cx.lazy_dom = None;
+        cx.fn_origins = OriginTree::default();
+        Ok(PickedVal::Branches(bs))
+    }
+
+    /// Evaluates a non-picked lazy application `g[inner]` once as a [`PickedVal`], keeping a
+    /// returned lazy function unforced where `g` is a directly-bound constructor
+    fn eval_picked_app(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        g: &'a Ast,
+        inner: &'a [Ast],
+        keep_lazy_rhs: bool,
+    ) -> R<PickedVal<'a>> {
+        if let Some((genv, LazyFn::Cons(cons), ghops, g_globals)) = self.lazy_fn(cx, env, g, 0)? {
+            let d = self.depth.get();
+            if d + ghops >= MAX_CALL_DEPTH {
+                return Err(format!("calls nest past {MAX_CALL_DEPTH}"));
+            }
+            self.depth.set(d + ghops);
+            let r = (|| {
+                let (sets, ks) = self.key_values(cx, env, &genv, cons.bounds, inner)?;
+                if let Some(parts) = lambda_parts(cons.bounds, sets.clone(), &ks)
+                    && !parts
+                        .iter()
+                        .any(|p| matches!(p.set, V::C(_)) && !matches!(p.key, V::C(_)))
+                    && let Some(e2) = bind_parts(
+                        &genv,
+                        &parts,
+                        &parts.iter().map(|p| p.key.clone()).collect::<Vec<_>>(),
+                    )
+                {
+                    let truncated = !g_globals.is_empty() && {
+                        let n: usize = cons
+                            .bounds
+                            .iter()
+                            .map(|b| if b.tuple { 1 } else { b.names.len() })
+                            .sum();
+                        n > 1
+                            && match ks.as_slice() {
+                                [V::Tup(xs)] => xs.len() != n,
+                                [V::C(CV::Tup(xs))] => xs.len() != n,
+                                [k] => !matches!(k, V::C(_)),
+                                ks => ks.len() != n,
+                            }
+                    };
+                    let raised_before = cx.raised;
+                    let inside = self.parts_inside(cx, &parts)?;
+                    let v = self.reached_with(cx, &inside, true, |cx| {
+                        self.eval_picked(cx, &e2, cons.body, true, keep_lazy_rhs)
+                    })?;
+                    if !g_globals.is_empty() && (truncated || cx.raised != raised_before) {
+                        self.record_global_lazy_use(&g_globals)?;
+                    }
+                    return match (v, &inside) {
+                        (Some(mut val), V::C(CV::Bool(true))) => {
+                            val.add_hops(ghops);
+                            Ok(val)
+                        }
+                        (Some(mut val), V::B(c)) => {
+                            self.check(cx, c.clone(), Kind::Error(Raise::Core));
+                            val.add_hops(ghops);
+                            Ok(val)
+                        }
+                        _ => Err(crate::cv::eval_error(format!(
+                            "applying a function outside its domain {:?}, or where its value fails",
+                            parts.iter().map(|p| &p.set).collect::<Vec<_>>()
+                        ))),
+                    };
+                }
+                let v = self.apply_cons_at(cx, &genv, cons, sets, ks, &[], &g_globals)?;
+                Ok(PickedVal::Val {
+                    v,
+                    lazy_dom: cx.lazy_dom.take(),
+                    orig: std::mem::take(&mut cx.fn_origins),
+                })
+            })();
+            self.depth.set(d);
+            return r;
+        }
+        let v = self.ev_apply(cx, env, g, inner)?;
+        Ok(PickedVal::Val {
+            v,
+            lazy_dom: cx.lazy_dom.take(),
+            orig: std::mem::take(&mut cx.fn_origins),
+        })
+    }
+
+    /// Applies an already-evaluated [`PickedVal`] to `then`, reusing any evaluated lazy
+    /// function domains instead of re-evaluating them
+    fn apply_picked_val(&self, cx: &mut Cx, val: PickedVal<'a>, then: Then<'_, 'a>) -> R<V> {
+        match val {
+            PickedVal::Val { v, lazy_dom, orig } => {
+                cx.lazy_dom = lazy_dom;
                 let (out, orig) = self.apply_rest_with_orig(cx, v, then, orig)?;
                 cx.fn_origins = orig;
                 Ok(out)
             }
-            (None, [(aenv, args), rest @ ..]) => {
-                self.apply_then(cx, aenv, env, elems[at], args, rest)
+            PickedVal::LazyCons {
+                env,
+                cons,
+                sets,
+                hops,
+                global_ids,
+            } => {
+                let Some(((aenv, args), rest)) = then.split_first() else {
+                    unreachable!("a member applied lazily has an application");
+                };
+                let d = self.depth.get();
+                if d + hops >= MAX_CALL_DEPTH {
+                    return Err(format!("calls nest past {MAX_CALL_DEPTH}"));
+                }
+                self.depth.set(d + hops);
+                let r = (|| {
+                    let mut ks = Vec::with_capacity(args.len());
+                    for a in *args {
+                        ks.push(self.ev(cx, aenv, a)?);
+                    }
+                    self.apply_cons_at(cx, &env, cons, sets, ks, rest, &global_ids)
+                })();
+                self.depth.set(d);
+                r
             }
-            (None, []) => unreachable!("a member applied lazily has an application"),
+            PickedVal::LazyExcept(pe) => {
+                let Some(((aenv, args), rest)) = then.split_first() else {
+                    unreachable!("a member applied lazily has an application");
+                };
+                let d = self.depth.get();
+                if d + pe.hops >= MAX_CALL_DEPTH {
+                    return Err(format!("calls nest past {MAX_CALL_DEPTH}"));
+                }
+                self.depth.set(d + pe.hops);
+                let r = self.apply_lazy_except(cx, aenv, *pe, args, rest);
+                self.depth.set(d);
+                r
+            }
+            PickedVal::Branches(bs) => {
+                let total = bs.len();
+                let mut picked = Vec::with_capacity(total);
+                let mut origs: Option<OriginTree> = None;
+                for (cond, b) in bs {
+                    if let Some(v) =
+                        self.reached_with(cx, &cond, true, |cx| self.apply_picked_val(cx, b, then))?
+                    {
+                        let bo = std::mem::take(&mut cx.fn_origins);
+                        origs = Some(match origs {
+                            None => bo,
+                            Some(prev) => OriginTree::branch(prev, bo),
+                        });
+                        picked.push((cond, v));
+                    }
+                }
+                let survived = picked.len();
+                let out = self.pick(cx, picked, None)?.ok_or_else(|| {
+                    crate::cv::eval_error("applying a function outside its domain".into())
+                })?;
+                cx.read_of = None;
+                cx.lazy_dom = None;
+                cx.fn_origins = match origs {
+                    Some(o) if survived < total => o.make_conditional(),
+                    Some(o) => o,
+                    None => OriginTree::default(),
+                };
+                Ok(out)
+            }
         }
     }
 
@@ -21313,6 +21736,11 @@ impl<'a> Gen<'a> {
                     self.ev_unforced(cx, env, x)?;
                 }
             }
+            Ast::App(g, args) if let Some((_, elems)) = picked(g, args) => {
+                for elem in elems {
+                    self.ev_unforced(cx, env, elem)?;
+                }
+            }
             _ => {
                 self.ev(cx, env, x)?;
             }
@@ -21322,44 +21750,125 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
-    /// `DOMAIN f` where `f` selects a function constructor of one bound name from a tuple or
-    /// record literal (see `picked`): the members evaluated in order, those not selected for
-    /// their errors and the one selected by `dom` of its domain, which TLC's `FcnLambdaValue`
-    /// returns without evaluating the body. None for any other `f`
-    fn picked_domain<T>(
+    /// Whether `x` is a function constructor (possibly nested inside tuple/record selections
+    /// or reached via `lazy_fn`) whose `DOMAIN` can be evaluated without forcing its body
+    fn is_picked_cons_member(&self, cx: &Cx, env: &Env<'a>, x: &'a Ast) -> R<bool> {
+        if let Ast::App(g, args) = x
+            && let Some((at, elems)) = picked(g, args)
+        {
+            return self.is_picked_cons_member(cx, env, elems[at]);
+        }
+        Ok(matches!(
+            self.lazy_fn(cx, env, x, 0)?,
+            Some((_, LazyFn::Cons(_), _, _))
+        ))
+    }
+
+    /// Evaluates the domain of a picked constructor member (single-group or multi-variable,
+    /// including nested tuple/record selections), returning both the domain value and whether
+    /// TLC builds an `IntervalValue` when `intv_depth` is set
+    fn eval_picked_cons_domain(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        x: &'a Ast,
+        intv_depth: Option<u32>,
+    ) -> R<(V, Intv, OriginTree)> {
+        if let Ast::App(g, args) = x
+            && let Some((at, elems)) = picked(g, args)
+        {
+            let mut out = None;
+            for (i, elem) in elems.iter().enumerate() {
+                if i == at {
+                    out = Some(self.eval_picked_cons_domain(cx, env, elem, intv_depth)?);
+                } else {
+                    self.ev_unforced(cx, env, elem)?;
+                }
+            }
+            return Ok(out.expect("at is inside elems"));
+        }
+        let Some((lenv, LazyFn::Cons(cons), hops, _)) = self.lazy_fn(cx, env, x, 0)? else {
+            unreachable!("checked by is_picked_cons_member");
+        };
+        let d = self.depth.get();
+        if d + hops >= MAX_CALL_DEPTH {
+            return Err(format!("calls nest past {MAX_CALL_DEPTH}"));
+        }
+        self.depth.set(d + hops);
+        let r = (|| {
+            let one_group = matches!(cons.bounds, [b] if b.tuple || b.names.len() == 1);
+            if one_group {
+                let b = &cons.bounds[0];
+                let (v, intv) = match intv_depth {
+                    Some(depth) => self.ev_set_with_intv(cx, &lenv, &b.set, depth)?,
+                    None => (self.ev(cx, &lenv, &b.set)?, Intv::No),
+                };
+                let orig = std::mem::take(&mut cx.fn_origins);
+                return Ok((v, intv, orig));
+            }
+            let mut parts = Vec::new();
+            for b in cons.bounds {
+                let s = self.ev(cx, &lenv, &b.set)?;
+                if b.tuple {
+                    parts.push(s);
+                } else {
+                    for _ in &b.names {
+                        parts.push(s.clone());
+                    }
+                }
+            }
+            let v = if parts.iter().all(is_const) {
+                V::C(CV::Sym(Box::new(Sym::Product(
+                    parts
+                        .into_iter()
+                        .map(|v| if let V::C(c) = v { c } else { unreachable!() })
+                        .collect(),
+                ))))
+            } else {
+                V::X(Box::new(SetX::Product(parts)))
+            };
+            Ok((v, Intv::No, OriginTree::default()))
+        })();
+        self.depth.set(d);
+        r
+    }
+
+    /// `DOMAIN f` where `f` selects a function constructor from a tuple or record literal
+    /// (see `picked`), including multi-variable bounds and nested selections: every member is
+    /// evaluated once in order, those not selected for their errors and the one selected for
+    /// its domain alone, which TLC's `FcnLambdaValue` returns without evaluating the body.
+    /// None for any other `f`
+    fn picked_domain(
         &self,
         cx: &mut Cx,
         env: &Env<'a>,
         f: &'a Ast,
-        dom: impl FnOnce(&mut Cx, &'a Ast) -> R<T>,
-    ) -> R<Option<T>> {
+        intv_depth: Option<u32>,
+    ) -> R<Option<(V, Intv)>> {
         let Ast::App(g, args) = f else {
             return Ok(None);
         };
         let Some((at, elems)) = picked(g, args) else {
             return Ok(None);
         };
-        let Ast::FuncCons(bounds, _) = elems[at] else {
-            return Ok(None);
-        };
-        let [b] = bounds.as_slice() else {
-            return Ok(None);
-        };
-        if b.tuple || b.names.len() != 1 {
+        if !self.is_picked_cons_member(cx, env, elems[at])? {
             return Ok(None);
         }
-        let mut dom = Some(dom);
         let mut out = None;
         for (i, x) in elems.iter().enumerate() {
-            match (i == at, dom.take()) {
-                (true, Some(d)) => out = Some(d(cx, &b.set)?),
-                (_, d) => {
-                    dom = d;
-                    self.ev_unforced(cx, env, x)?;
-                }
+            if i == at {
+                out = Some(self.eval_picked_cons_domain(cx, env, x, intv_depth)?);
+            } else {
+                self.ev_unforced(cx, env, x)?;
             }
         }
-        Ok(out)
+        let (v, intv, orig) = out.expect("at is inside elems");
+        cx.fn_origins = if holds_no_fn(&v) {
+            OriginTree::default()
+        } else {
+            orig
+        };
+        Ok(Some((v, intv)))
     }
 
     /// The applications `then` of `v`, each of a built function
@@ -21578,6 +22087,23 @@ impl<'a> Gen<'a> {
         then: Then<'_, 'a>,
         outer_globals: &[CacheId],
     ) -> R<V> {
+        let pe = self.eval_lazy_except(cx, xenv, g, ups, !then.is_empty(), 0, outer_globals)?;
+        self.apply_lazy_except(cx, env, pe, args, then)
+    }
+
+    /// Evaluates `[g EXCEPT ![k1] = e1, ...]` up to application: `g`'s constructor domain sets
+    /// and each update's key and replacement value, once in TLC's order
+    #[allow(clippy::too_many_arguments)]
+    fn eval_lazy_except(
+        &self,
+        cx: &mut Cx,
+        xenv: &Env<'a>,
+        g: &'a Ast,
+        ups: &'a [(Vec<PathEl>, Ast)],
+        keep_lazy: bool,
+        hops: u32,
+        outer_globals: &[CacheId],
+    ) -> R<PickedExcept<'a>> {
         use V::C;
         let Some((genv, LazyFn::Cons(cons), _, mut g_globals)) = self.lazy_fn(cx, xenv, g, 0)?
         else {
@@ -21593,7 +22119,6 @@ impl<'a> Gen<'a> {
         for b in bounds {
             sets.push(self.ev(cx, &genv, &b.set)?);
         }
-        let keep_lazy = !then.is_empty();
         // each kept update's key, its value (possibly lazy) and where it is kept, in order
         let mut excepts: Vec<(V, ExceptVal<'a>, V)> = Vec::new();
         for (path, rhs) in ups {
@@ -21663,6 +22188,33 @@ impl<'a> Gen<'a> {
             };
             excepts.push((k, new, kept));
         }
+        Ok(PickedExcept {
+            env: genv,
+            cons,
+            sets,
+            excepts,
+            hops,
+            global_ids: g_globals,
+        })
+    }
+
+    /// Applies an already-evaluated lazy EXCEPT `pe` at `args` (in `env`), then `then`
+    fn apply_lazy_except(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        pe: PickedExcept<'a>,
+        args: &'a [Ast],
+        then: Then<'_, 'a>,
+    ) -> R<V> {
+        let PickedExcept {
+            env: genv,
+            cons,
+            sets,
+            excepts,
+            global_ids: g_globals,
+            ..
+        } = pe;
         let mut ks = Vec::new();
         for a in args {
             ks.push(self.ev(cx, env, a)?);
@@ -22185,9 +22737,7 @@ impl<'a> Gen<'a> {
                 Ok((cup, intv))
             }
             Ast::Prefix("DOMAIN", f) => {
-                if let Some(d) = self.picked_domain(cx, env, f, |cx, s| {
-                    self.ev_set_with_intv(cx, env, s, depth + 1)
-                })? {
+                if let Some(d) = self.picked_domain(cx, env, f, Some(depth + 1))? {
                     return Ok(d);
                 }
                 // `TupleValue.getDomain()` is always `IntervalValue(1, len)`; `FcnRcdValue`

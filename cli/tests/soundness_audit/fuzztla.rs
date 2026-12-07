@@ -7,7 +7,7 @@
 
 use serde_json::Value;
 
-use crate::harness::{AUTO_COLD, json, run};
+use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{
     BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, tlc, write_spec,
 };
@@ -106,6 +106,207 @@ fn lambda_functions_fail_only_where_tlc_forces_them() {
             Verdict::ErrorTrace(75, "x", &["0", "1", "2"]),
         ),
     ]);
+}
+
+/// Selecting a lazy function from a tuple or record literal evaluates its domains once, in
+/// TLC's order, and reuses them when applying the function or taking its `DOMAIN`
+#[test]
+fn picked_lazy_function_evaluates_domains_once() {
+    struct Case {
+        name: &'static str,
+        body: &'static str,
+        want: (u64, u64, u64),
+        prints: Option<&'static [&'static str]>,
+    }
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let cases = [
+        Case {
+            name: "TupleRegisterDomain",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ x' = <<x, [t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)]>>[2][TRUE]
+Inv == x <= 1",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "RecordRegisterDomain",
+            body: r#"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ x' = [a |-> x, b |-> [t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)]]["b"][TRUE]
+Inv == x <= 1"#,
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "MultiVarRegisterDomain",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ x' = <<x, [a \in (IF TLCSet(0, TLCGet(0) + 1) THEN {1} ELSE {}), b \in (IF TLCSet(0, TLCGet(0) + 10) THEN {2} ELSE {}) |-> TLCGet(0)]>>[2][1, 2]
+Inv == x \in {0, 11}",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "NestedPickedRegisterDomain",
+            body: r#"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ x' = <<x, [r |-> [t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)]]["r"]>>[2][TRUE]
+Inv == x <= 1"#,
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "TrailingElementBeforeBody",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ x' = <<[t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)], TLCSet(0, TLCGet(0) * 10)>>[1][TRUE]
+Inv == x \in {0, 10}",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "MultiVarPickedDomain",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ DOMAIN <<x, [a \in (IF TLCSet(0, TLCGet(0) + 1) THEN {1} ELSE {}), b \in (IF TLCSet(0, TLCGet(0) + 10) THEN {2} ELSE {}) |-> (1 :> 1)[2]]>>[2] = {1} \X {2} /\ x' = TLCGet(0)
+Inv == x \in {0, 11}",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "IfPickedRegisterDomain",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ x' = <<x, IF TLCSet(0, TLCGet(0) + 1) THEN [t \in (IF TLCSet(0, TLCGet(0) + 10) THEN BOOLEAN ELSE {}) |-> TLCGet(0)] ELSE [t \in {} |-> 0]>>[2][TRUE]
+Inv == x \in {0, 11}",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "ExceptPickedRegisterDomain",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ x' = <<x, [[t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)] EXCEPT ![FALSE] = 99]>>[2][TRUE]
+Inv == x <= 1",
+            want: (2, 2, 2),
+            prints: None,
+        },
+        Case {
+            name: "TuplePrintDomain",
+            body: r#"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = <<x, [t \in Print(<<"domain", x>>, BOOLEAN) |-> x + 1]>>[2][TRUE]
+Inv == x <= 1"#,
+            want: (2, 2, 2),
+            prints: Some(&[r#"<<"domain", 0>>  {FALSE, TRUE}"#]),
+        },
+        Case {
+            name: "RecordPrintDomain",
+            body: r#"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = [a |-> x, b |-> [t \in Print(<<"domain", x>>, BOOLEAN) |-> x + 1]]["b"][TRUE]
+Inv == x <= 1"#,
+            want: (2, 2, 2),
+            prints: Some(&[r#"<<"domain", 0>>  {FALSE, TRUE}"#]),
+        },
+    ];
+    for case in cases {
+        let tla = format!("---- MODULE {} ----\n{}\n====\n", case.name, case.body);
+        let (spec, conf) = write_spec(dir.path(), case.name, &tla, cfg);
+        for backend in BACKENDS {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            let at = format!("{} {backend}", case.name);
+            assert_eq!(out.status.code(), Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(&v), case.want, "{at}: {v}");
+            if let Some(expected) = case.prints {
+                let prints: Vec<&str> = v["prints"]
+                    .as_array()
+                    .expect("prints array")
+                    .iter()
+                    .map(|s| s.as_str().expect("string print"))
+                    .collect();
+                assert_eq!(prints, expected, "{at}: {v}");
+            }
+        }
+    }
+
+    // confirm the register-domain successor value in the trace is 1 (not 2) on every backend
+    // and that `warpspec tlc -tool` passes the `Inv == x <= 1` check too
+    let trace_body = r"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+ASSUME TLCSet(0, 0)
+Next == x < 1 /\ x' = <<x, [t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}) |-> TLCGet(0)]>>[2][TRUE]
+Inv == x = 0";
+    let (trace_spec, trace_cfg) = write_spec(
+        dir.path(),
+        "TupleRegisterTrace",
+        &format!("---- MODULE TupleRegisterTrace ----\n{trace_body}\n====\n"),
+        cfg,
+    );
+    for backend in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&trace_spec),
+            arg(&trace_cfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        let trace: Vec<i64> = v["trace"]
+            .as_array()
+            .expect("trace array")
+            .iter()
+            .map(|s| s["vars"]["x"].as_i64().expect("x value"))
+            .collect();
+        assert_eq!(trace, vec![0, 1], "{backend}: {v}");
+    }
+    for backend in BACKENDS {
+        let (code, text) = tlc(dir.path(), backend, &["-tool", "TupleRegisterDomain"]);
+        assert_eq!(code, Some(0), "{backend}: {text}");
+        assert!(
+            text.contains("2 states generated, 2 distinct states found"),
+            "{backend}: {text}"
+        );
+    }
 }
 
 /// #458: finite sets compared with `Nat`, `Int` and `Seq(Nat)`, which TLC fails on unless it decides first, with TLC 2.19's verdicts
