@@ -15,7 +15,7 @@ members = ["cachefile", "cli", "cranelift", "cuda", "gen", "gen/modules", "inter
 exclude = ["host", "kernels"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/praveenperera/warpspec"
@@ -25,19 +25,19 @@ repository = "https://github.com/praveenperera/warpspec"
 # and with the crates that spell out their own version because `warpspec check` builds them
 # outside this workspace (warpspec-host, warpspec-intern and warpspec-store)
 [workspace.dependencies]
-warpspec-cachefile = { path = "cachefile", version = "=0.3.0" }
-warpspec-cranelift = { path = "cranelift", version = "=0.3.0" }
-warpspec-cuda = { path = "cuda", version = "=0.3.0" }
-warpspec-gen = { path = "gen", version = "=0.3.0" }
-warpspec-host = { path = "host", version = "=0.3.0" }
-warpspec-intern = { path = "intern", version = "=0.3.0" }
-warpspec-interp = { path = "interp", version = "=0.3.0" }
-warpspec-lir = { path = "lir", version = "=0.3.0" }
-warpspec-metal = { path = "metal", version = "=0.3.0" }
-warpspec-modules = { path = "gen/modules", version = "=0.3.0" }
-warpspec-pcal = { path = "pcal", version = "=0.3.0" }
-warpspec-ptx = { path = "ptx", version = "=0.3.0" }
-warpspec-store = { path = "store", version = "=0.3.0" }
-warpspec-syntax = { path = "syntax", version = "=0.3.0" }
-warpspec-tableau = { path = "tableau", version = "=0.3.0" }
-warpspec-trace = { path = "trace", version = "=0.3.0" }
+warpspec-cachefile = { path = "cachefile", version = "=0.3.1" }
+warpspec-cranelift = { path = "cranelift", version = "=0.3.1" }
+warpspec-cuda = { path = "cuda", version = "=0.3.1" }
+warpspec-gen = { path = "gen", version = "=0.3.1" }
+warpspec-host = { path = "host", version = "=0.3.1" }
+warpspec-intern = { path = "intern", version = "=0.3.1" }
+warpspec-interp = { path = "interp", version = "=0.3.1" }
+warpspec-lir = { path = "lir", version = "=0.3.1" }
+warpspec-metal = { path = "metal", version = "=0.3.1" }
+warpspec-modules = { path = "gen/modules", version = "=0.3.1" }
+warpspec-pcal = { path = "pcal", version = "=0.3.1" }
+warpspec-ptx = { path = "ptx", version = "=0.3.1" }
+warpspec-store = { path = "store", version = "=0.3.1" }
+warpspec-syntax = { path = "syntax", version = "=0.3.1" }
+warpspec-tableau = { path = "tableau", version = "=0.3.1" }
+warpspec-trace = { path = "trace", version = "=0.3.1" }

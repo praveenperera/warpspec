@@ -1,6 +1,6 @@
 {
   "name": "@warpspec/win32-x64-msvc",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "The Windows x64 binary for warpspec",
   "os": [
     "win32"

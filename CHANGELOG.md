@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1] - 2026-12-08
+
+- warpspec is on crates.io: `cargo install --locked warpspec` builds it from source, and `cargo binstall warpspec` installs the release binary. A crates.io build embeds the same runtime sources as a release, so rustc-runner checks work, except for the cuda-oxide kernels, which aren't published: `WARPSPEC_CUDA_BACKEND=oxide` needs a build from the repository, and `warpspec doctor` reports whether this build has them. `warpspec upgrade` and `install.sh` print a crates.io `cargo install` command for cargo installs instead of a git one.
+- Checks now remove cache entries that warpspec 0.2 and earlier wrote directly in the cache directory once nothing under an entry has changed for 7 days ([#201](https://github.com/praveenperera/warpspec/issues/201)). A check that wrote to the cache sweeps them after its trim, only while no older warpspec holds one of its build or install locks; a held lock or a failed removal leaves them for a later check and never changes the check's result. `warpspec cache status` shows how much has expired and when the rest will, and `warpspec cache clean --legacy` still removes them at once.
+- Shorter `--help` text for every command. `conform --cpu-backend` now says that `interp` means `auto` there, and `--cache-dir` names its real default.
+- `cargo xtask fuzz diff` no longer excuses a deadlock reported beside a deeper invariant violation: warpspec now gives TLC's verdict there, so any such disagreement is a mismatch.
+
 ## [0.3.0] - 2026-12-08
 
 warpspec is now a single `warpspec` binary: the generator that shipped as `tla-gpu-gen` is built in. Cold checks of small specs run on tier 0, an in-process TLA+ interpreter that follows TLC's search order, and the default CPU backend never starts cargo or rustc. NVIDIA GPUs check liveness, Metal and CUDA check states pruned by a `CONSTRAINT`, and `VIEW` runs on every backend. Across the 191 exhaustive-search models in `tlaplus/Examples`, 174 check with TLC's exact verdict and counts on 4 CPU threads within 120 s (122/122 of the ≤ 5 s models and 161/161 of the ≤ 60 s models, including `EWD998ChanTrace` via `warpspec tlc -fp 0` and `MCDieHardest` under `--threads 1`, with 0 wrong verdicts). This release also adds `warpspec pcal`, `warpspec conform`, `warpspec upgrade` and a GitHub Action, and fixes a long list of places where warpspec's answer differed from TLC's.

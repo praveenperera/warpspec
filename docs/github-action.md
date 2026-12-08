@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: praveenperera/warpspec@v0.3.0
+      - uses: praveenperera/warpspec@v0.3.1
         with:
           args: |
             pcal --check specs/Lock.tla
@@ -20,7 +20,7 @@ Each non-empty line of `args` is one run, split on whitespace (no shell quoting)
 
 ```yaml
       - id: warpspec
-        uses: praveenperera/warpspec@v0.3.0
+        uses: praveenperera/warpspec@v0.3.1
       - run: warpspec check Spec.tla --cpu --json > result.json
       - run: echo "installed ${{ steps.warpspec.outputs.version }}"
 ```
@@ -33,7 +33,7 @@ GitHub-hosted runners have no NVIDIA GPU, and their macOS virtual GPU may not be
 
 | Input | Default | Meaning |
 |---|---|---|
-| `version` | the action's version | The release to install: a tag such as `v0.3.0` (or `0.3.0`), or `latest`. By default it is the version of the commit the action runs from, so `@v0.3.0` installs v0.3.0; a ref whose version is not released yet (GitHub answers 404), such as a commit on master, installs the latest release with a warning, and any other failed lookup fails the step |
+| `version` | the action's version | The release to install: a tag such as `v0.3.0` (or `0.3.0`), or `latest`. By default it is the version of the commit the action runs from, so `@v0.3.1` installs v0.3.1; a ref whose version is not released yet (GitHub answers 404), such as a commit on master, installs the latest release with a warning, and any other failed lookup fails the step |
 | `args` | empty | warpspec arguments, one run per line, such as `check Spec.tla --cpu`. Empty only installs |
 | `working-directory` | `.` | The directory the runs start in |
 
