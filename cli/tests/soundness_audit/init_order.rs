@@ -1726,7 +1726,7 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
 /// sharing a VIEW with an earlier one too. In `ViewReplay` `x = 0` and `x = 1` share the view `x
 /// \div 2`; P divides by zero on `x = 0`, and Inv fails on `x = 1`. TLC 2026.11.28 reports both
 /// errors, traces `x = 1`, and stops with `2 generated, 1 distinct, 1 queued` (exit 255), in
-/// memory and with the liveness graph on disk. The JIT runs no VIEW
+/// memory and with the liveness graph on disk, on both `rustc` and `jit`
 #[test]
 fn init_replay_checks_states_that_share_a_view() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1744,17 +1744,25 @@ P == <> (IF x = 0 THEN 1 \\div x = 0 ELSE x = 0)
     let spill = dir.path().join("spill");
     let stopped =
         serde_json::json!({"depth": 1, "generated": 2, "distinct": 1, "queue": 1, "init": null});
-    for extra in [&[][..], &["--spill", arg(&spill), "--spill-ram", "0"][..]] {
-        let (code, v) = check(dir.path(), "ViewReplay", tla, cfg, "rustc", extra);
-        assert_eq!(code, Some(255), "{extra:?}: {v}");
-        assert_eq!(v["error"]["kind"], "temporal_evaluation", "{extra:?}: {v}");
-        assert_eq!(v["violation"]["property"], "Inv", "{extra:?}: {v}");
-        assert_eq!(xs(&v), vec![1], "{extra:?}: {v}");
-        assert_eq!(v["runner"]["stopped_bfs"], stopped, "{extra:?}: {v}");
+    for backend in ["rustc", "jit"] {
+        for extra in [&[][..], &["--spill", arg(&spill), "--spill-ram", "0"][..]] {
+            let (code, v) = check(dir.path(), "ViewReplay", tla, cfg, backend, extra);
+            assert_eq!(code, Some(255), "{backend} {extra:?}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "temporal_evaluation",
+                "{backend} {extra:?}: {v}"
+            );
+            assert_eq!(
+                v["violation"]["property"], "Inv",
+                "{backend} {extra:?}: {v}"
+            );
+            assert_eq!(xs(&v), vec![1], "{backend} {extra:?}: {v}");
+            assert_eq!(
+                v["runner"]["stopped_bfs"], stopped,
+                "{backend} {extra:?}: {v}"
+            );
+        }
     }
-    let (code, v) = check(dir.path(), "ViewReplay", tla, cfg, "jit", &[]);
-    assert_eq!(code, Some(1), "jit: {v}");
-    assert_eq!(v["error"]["kind"], "usage", "jit: {v}");
 
     let (spec, conf) = write_spec(dir.path(), "ViewReplay", tla, cfg);
     let (code, text) = tlc(&spec, &conf, "rustc", &[]);
