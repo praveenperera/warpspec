@@ -176,6 +176,12 @@ impl Version {
         self.core > FIRST_ON_CRATES_IO || (self.core == FIRST_ON_CRATES_IO && self.pre.is_empty())
     }
 
+    /// Whether this release builds its generator into warpspec, as every release from 0.3.0
+    /// on does; older ones run a tla-gpu-gen binary beside it
+    fn builtin_generator(&self) -> bool {
+        self.core >= GenProbe::VERSION_FLAG_SINCE
+    }
+
     /// Parses `v?MAJOR.MINOR.PATCH(-PRERELEASE)?` strictly: numbers without leading zeros and
     /// prerelease identifiers of `[0-9A-Za-z-]`. Build metadata is refused, as dropping it
     /// would fetch another release than the tag named
@@ -418,8 +424,13 @@ impl Owner {
                     Wanted::Tag(v) if v.on_crates_io() => format!(" --version {v}"),
                     Wanted::Tag(v) => format!(" --git https://github.com/{REPO} --tag {}", v.tag()),
                 };
+                // a release with no built-in generator runs the tla-gpu-gen package beside it
+                let packages = match wanted {
+                    Wanted::Tag(v) if !v.builtin_generator() => format!("warpspec {GEN}"),
+                    _ => "warpspec".to_owned(),
+                };
                 format!(
-                    "cargo install --locked --force --root {}{source} warpspec",
+                    "cargo install --locked --force --root {}{source} {packages}",
                     quote(root)
                 )
             }
@@ -2615,16 +2626,20 @@ mod tests {
         let cargo = Owner::Cargo {
             root: PathBuf::from("/home/u/.cargo"),
         };
-        for (tag, source) in [
-            ("v0.3.0", format!("{git} --tag v0.3.0")),
-            ("v0.3.1-rc.1", format!("{git} --tag v0.3.1-rc.1")),
-            ("v0.3.1", "--version 0.3.1".to_owned()),
-            ("v0.4.0-rc.1", "--version 0.4.0-rc.1".to_owned()),
+        // releases before 0.3.0 run the tla-gpu-gen package beside warpspec
+        let with_gen = "warpspec tla-gpu-gen";
+        for (tag, source, packages) in [
+            ("v0.2.0", format!("{git} --tag v0.2.0"), with_gen),
+            ("v0.2.1", format!("{git} --tag v0.2.1"), with_gen),
+            ("v0.3.0", format!("{git} --tag v0.3.0"), pkg),
+            ("v0.3.1-rc.1", format!("{git} --tag v0.3.1-rc.1"), pkg),
+            ("v0.3.1", "--version 0.3.1".to_owned(), pkg),
+            ("v0.4.0-rc.1", "--version 0.4.0-rc.1".to_owned(), pkg),
         ] {
             let v = Version::parse(tag).unwrap();
             assert_eq!(
                 cargo.upgrade_command(Wanted::Tag(&v)),
-                format!("cargo install --locked --force --root /home/u/.cargo {source} {pkg}"),
+                format!("cargo install --locked --force --root /home/u/.cargo {source} {packages}"),
                 "{tag}"
             );
         }
