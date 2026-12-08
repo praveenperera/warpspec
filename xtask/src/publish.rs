@@ -208,8 +208,30 @@ pub fn patch_args<'a>(
 }
 
 /// `cargo package --no-verify` for `krate` into `target_dir`, with every crate of `all`
-/// patched in from the checkout; returns the `.crate` file
+/// patched in from the checkout; returns the `.crate` file. The patches make cargo record
+/// `[[patch.unused]]` entries in the lock file of a crate that is its own workspace (host/), so
+/// that lock file is put back as it was
 pub fn package(krate: &Crate, all: &[Crate], target_dir: &Path, offline: bool) -> Result<PathBuf> {
+    let own_lock = (!krate.member).then(|| krate.dir().join("Cargo.lock"));
+    let before = own_lock
+        .as_deref()
+        .and_then(|lock| std::fs::read(lock).ok());
+    let packaged = package_patched(krate, all, target_dir, offline);
+    if let (Some(lock), Some(before)) = (&own_lock, &before)
+        && std::fs::read(lock).ok().as_ref() != Some(before)
+    {
+        std::fs::write(lock, before)
+            .wrap_err_with(|| format!("restoring {} after cargo package", lock.display()))?;
+    }
+    packaged
+}
+
+fn package_patched(
+    krate: &Crate,
+    all: &[Crate],
+    target_dir: &Path,
+    offline: bool,
+) -> Result<PathBuf> {
     let mut cmd = util::cargo();
     cmd.args(["package", "--no-verify", "--allow-dirty", "--quiet"])
         .arg("--target-dir")
