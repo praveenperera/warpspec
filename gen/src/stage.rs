@@ -1117,8 +1117,9 @@ pub struct Cx {
     pub post: Vec<String>,
     pub cache: HashMap<String, V>,
     /// Values of lazily bound expressions, definitions and calls with constant arguments
-    /// already staged on this branch, so each is staged once (call by need)
-    pub memo: HashMap<String, Memo>,
+    /// already staged on this branch, so each is staged once (call by need); copy-on-write so
+    /// `Cx::clone` stays O(1) across branch forks
+    pub memo: Option<Rc<HashMap<String, Memo>>>,
     /// For each memoized staging in progress: how many conds were pushed when it began, and
     /// the checks it raised, each with the conds pushed since
     pub logs: Vec<Log>,
@@ -1261,6 +1262,52 @@ pub(crate) struct BranchSetReps {
 }
 
 impl Cx {
+    pub fn memo_get(&self, key: &str) -> Option<&Memo> {
+        self.memo.as_ref().and_then(|m| m.get(key))
+    }
+
+    pub fn memo_len(&self) -> usize {
+        self.memo.as_ref().map_or(0, |m| m.len())
+    }
+
+    pub fn memo_insert(&mut self, key: String, val: Memo) {
+        Rc::make_mut(self.memo.get_or_insert_with(Default::default)).insert(key, val);
+    }
+
+    pub fn memo_clear(&mut self) {
+        self.memo = None;
+    }
+
+    pub fn memo_retain(&mut self, keep: impl Fn(&String, &Memo) -> bool) {
+        if let Some(m) = self.memo.as_mut() {
+            if m.iter().all(|(k, v)| keep(k, v)) {
+                return;
+            }
+            let filtered: HashMap<String, Memo> = m
+                .iter()
+                .filter(|(k, v)| keep(k, v))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            self.memo = (!filtered.is_empty()).then(|| Rc::new(filtered));
+        }
+    }
+
+    pub fn memo_filtered(
+        &self,
+        keep: impl Fn(&String, &Memo) -> bool,
+    ) -> Option<Rc<HashMap<String, Memo>>> {
+        let m = self.memo.as_ref()?;
+        if m.iter().all(|(k, v)| keep(k, v)) {
+            return Some(m.clone());
+        }
+        let filtered: HashMap<String, Memo> = m
+            .iter()
+            .filter(|(k, v)| keep(k, v))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        (!filtered.is_empty()).then(|| Rc::new(filtered))
+    }
+
     /// Downgrades a tracked lazy set on `v` when `v` is read as a value, since TLC may
     /// convert and cache it (`SetCupValue.convertAndCache`), for every alias and fork that
     /// shares the object too
@@ -2561,6 +2608,12 @@ pub struct Gen<'a> {
     /// The most branches a conjunction may fork into while an action is walked, past which
     /// the walk fails and sets `over_cap`; unbounded but for a liveness step's action
     pub branch_cap: Cell<usize>,
+    /// The most staged statements held across the live branches of a walk before it stops
+    /// (falling back to a Boolean in liveness steps, or refusing the model in Next)
+    pub branch_stmt_cap: Cell<usize>,
+    /// Cumulative statements cloned across branches during the current walk, bounded so
+    /// repeated forks over heavy branches cannot exhaust memory
+    pub branch_work: Cell<usize>,
     pub over_cap: Cell<bool>,
     /// AST addresses of quantifiers or memberships forced to unroll during the current
     /// conjunction retry because a later conjunct split their family loop across slots
@@ -2847,6 +2900,13 @@ const MAX_H_RECURSION: u32 = 8;
 const MAX_SPLIT: usize = 256;
 /// The most `let` temporaries one generation stages before it gives up
 pub const MAX_TEMPS: usize = 4_000_000;
+/// The most non-volatile staged memo entries kept on one branch context; volatile
+/// expression-LET entries are always kept for TLC semantics
+const MAX_CX_MEMO: usize = 1024;
+/// The most staged statements held simultaneously across branches of an action walk
+pub const MAX_BRANCH_STMTS: usize = 1_000_000;
+/// Cumulative statements cloned across branches during one action walk before stopping
+pub const MAX_BRANCH_WORK: usize = 2_500_000;
 
 /// Whether a sequence type's elements fit a word each, as reading one into a u64 needs
 fn elem_fits_word(t: &Ty) -> bool {
@@ -3339,6 +3399,28 @@ pub fn site_id(site: Site) -> SiteId {
     })
 }
 
+/// Runs `f` with `sites` installed in `SITES` so emission reads the model's own overflow site
+/// table even after a later failed generation cleared the thread-local
+pub fn emitting_sites<T>(sites: &[Site], f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<(Vec<Site>, HashMap<Site, SiteId>)>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(was) = self.0.take() {
+                SITES.with(|t| {
+                    *t.borrow_mut() = was;
+                });
+            }
+        }
+    }
+    let ix = sites
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.clone(), SiteId((i + 1) as u32)))
+        .collect();
+    let _guard = Guard(Some(SITES.with(|t| t.replace((sites.to_vec(), ix)))));
+    f()
+}
+
 /// Files a request to widen the invariant bounds of an integer leaf that a value in
 /// `range` (None when unknown) is stored to and may cross, or to type again a leaf whose
 /// lower bound Init's values gave and an explicit `--int-bits` may reopen, when the value
@@ -3386,6 +3468,9 @@ thread_local! {
     /// Variables typed with a sparse set, which the driver holds as interned handles when
     /// the model fails to generate with them sparse
     pub static SPARSIFIED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+    /// Whether the current generation unrolled an action `\E` over more than `WITNESS_ELEMS`
+    /// members, so retrying with `member_loops` on a temporaries failure can actually help
+    pub static UNROLLED_MEMBERS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Files a request to hold the variable `u` belongs to as interned handles, when `u` was
@@ -7299,9 +7384,17 @@ impl<'a> Gen<'a> {
                 _ => return Err(format!("cannot select between {a:?} and {b:?}")),
             };
             for (m, g) in ms {
+                if self.over_temps() {
+                    return Err(self.over_temps_err());
+                }
                 let g = self.and(cx, arm.clone(), g)?;
                 if !matches!(g, C(CV::Bool(false))) {
                     out.push((m, g));
+                    if out.len() > MAX_RANGE {
+                        return Err(format!(
+                            "ranging over a runtime set of over {MAX_RANGE} candidates"
+                        ));
+                    }
                 }
             }
         }
@@ -7988,6 +8081,11 @@ impl<'a> Gen<'a> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn interval_diff(&self, x: &CV, y: &CV) -> R<CV> {
+        self.interval_set_op("\\", x, y, SetBuild::Listed)
+    }
+
     /// Constant `\cup`, `\cap`, or `\` when at least one side is a large `Sym::Interval`
     fn interval_set_op(&self, op: &str, x: &CV, y: &CV, build: SetBuild) -> R<CV> {
         let as_iv = |c: &CV| match c {
@@ -8045,15 +8143,26 @@ impl<'a> Gen<'a> {
             },
             _ => match (as_iv(x), as_iv(y)) {
                 (Some((a, b)), Some((c, d))) => {
-                    let left_hi = b.min(c.saturating_sub(1));
-                    let right_lo = a.max(d.saturating_add(1));
-                    let left_n = if left_hi >= a {
-                        (left_hi as i128 - a as i128 + 1) as u128
+                    if b < a {
+                        return Ok(CV::Set(vec![]));
+                    }
+                    if d < c {
+                        let n = (b as i128 - a as i128 + 1) as u128;
+                        if n > self.value_vec_bound() as u128 {
+                            return Err(over());
+                        }
+                        return Ok(CV::Set((a..=b).map(CV::Int).collect()));
+                    }
+                    let (a128, b128, c128, d128) = (a as i128, b as i128, c as i128, d as i128);
+                    let left_hi = b128.min(c128 - 1);
+                    let right_lo = a128.max(d128 + 1);
+                    let left_n = if left_hi >= a128 {
+                        (left_hi - a128 + 1) as u128
                     } else {
                         0
                     };
-                    let right_n = if b >= right_lo {
-                        (b as i128 - right_lo as i128 + 1) as u128
+                    let right_n = if b128 >= right_lo {
+                        (b128 - right_lo + 1) as u128
                     } else {
                         0
                     };
@@ -8062,14 +8171,17 @@ impl<'a> Gen<'a> {
                     }
                     let mut out = Vec::with_capacity((left_n + right_n) as usize);
                     if left_n > 0 {
-                        out.extend((a..=left_hi).map(CV::Int));
+                        out.extend((a..=(left_hi as i64)).map(CV::Int));
                     }
                     if right_n > 0 {
-                        out.extend((right_lo..=b).map(CV::Int));
+                        out.extend(((right_lo as i64)..=b).map(CV::Int));
                     }
                     Ok(CV::Set(out))
                 }
                 (Some((lo, hi)), None) => {
+                    if hi < lo {
+                        return Ok(CV::Set(vec![]));
+                    }
                     let iv = CV::Sym(Box::new(Sym::Interval(lo, hi)));
                     let mut removed = std::collections::BTreeSet::new();
                     for e in y.elems()? {
@@ -15065,8 +15177,7 @@ impl<'a> Gen<'a> {
         let key = ctx_key(cx, key);
         // a value computed only where its staging's conds hold is no value where they may not
         if let Some(m) = cx
-            .memo
-            .get(&key)
+            .memo_get(&key)
             .filter(|m| !m.reach || cx.conds.starts_with(&m.conds))
             .cloned()
         {
@@ -15149,12 +15260,14 @@ impl<'a> Gen<'a> {
         // cached by an expression LET
         if cx.raised == raised + log.count
             && cx.unlogged == unlogged
-            && self.builtins.uncached() == uncached
-            && (cache_rt || !rt_volatile)
+            && (cache_rt
+                || (self.builtins.uncached() == uncached
+                    && !rt_volatile
+                    && cx.memo_len() < MAX_CX_MEMO))
         {
             let read_state = self.state_reads.get() != reads;
             let checks = self.fold_errors(cx, log.entries);
-            cx.memo.insert(
+            cx.memo_insert(
                 key,
                 Memo {
                     v: v.clone(),
@@ -16388,9 +16501,12 @@ impl<'a> Gen<'a> {
         cond: impl Fn(&mut Cx, T) -> R<(V, A)>,
         mut val: impl FnMut(&mut Cx, A) -> R<V>,
     ) -> R<V> {
-        let mut acc: Option<V> = None;
+        let mut results: Vec<(V, V)> = Vec::new();
         let mut failed = None;
         for case in cases {
+            if self.over_temps() {
+                return Err(self.over_temps_err());
+            }
             let (cond, a) = cond(cx, case)?;
             // checks staged inside a case hold only on that case's path
             let pushed = if let V::B(c) = &cond {
@@ -16404,10 +16520,11 @@ impl<'a> Gen<'a> {
                 cx.conds.pop();
             }
             // a case that does not stage, such as a function applied outside its domain,
-            // is an error if a state ever takes it; the cases that do stage give the value
+            // is an error if a state ever takes it; the cases that do stage give the value.
+            // Generator limits (temporaries, candidate caps, unsupported ops) propagate.
             let v = match v {
                 Ok(v) => v,
-                Err(m) if !matches!(cond, V::C(_)) => {
+                Err(m) if !matches!(cond, V::C(_)) && m.starts_with(crate::cv::EVAL_ERROR) => {
                     failed.get_or_insert(m);
                     let ok = self.not(cx, cond)?;
                     self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
@@ -16415,12 +16532,65 @@ impl<'a> Gen<'a> {
                 }
                 Err(m) => return Err(m),
             };
-            acc = Some(match acc {
-                None => v,
-                Some(rest) => self.select(cx, &cond, v, rest)?,
-            });
+            results.push((cond, v));
         }
-        acc.ok_or_else(|| failed.unwrap_or_else(|| "empty case split".into()))
+        if results.is_empty() {
+            return Err(failed.unwrap_or_else(|| "empty case split".into()));
+        }
+        if results.len() == 1 {
+            return Ok(results.pop().unwrap().1);
+        }
+        // When cases are mutually exclusive guarded/listed sets, guard each case's members once
+        // by its own condition in O(N) instead of O(K * N) nested `guarded_select` calls
+        let is_guarded_like = |v: &V| match v {
+            V::X(sx) => matches!(**sx, SetX::Guarded(_)),
+            V::C(CV::Set(_)) | V::Elems(_) => true,
+            _ => false,
+        };
+        let any_guarded = results
+            .iter()
+            .any(|(_, v)| matches!(v, V::X(sx) if matches!(**sx, SetX::Guarded(_))));
+        if any_guarded && results.iter().all(|(_, v)| is_guarded_like(v)) {
+            let mut out = Vec::new();
+            for (c, side) in results.into_iter().rev() {
+                if self.over_temps() {
+                    return Err(self.over_temps_err());
+                }
+                if matches!(c, V::C(CV::Bool(false))) {
+                    continue;
+                }
+                let ms: Vec<(V, V)> = match side {
+                    V::X(sx) => match *sx {
+                        SetX::Guarded(ms) => ms,
+                        _ => unreachable!(),
+                    },
+                    V::C(CV::Set(xs)) => xs
+                        .into_iter()
+                        .map(|x| (V::C(x), V::C(CV::Bool(true))))
+                        .collect(),
+                    V::Elems(xs) => xs.into_iter().map(|x| (x, V::C(CV::Bool(true)))).collect(),
+                    _ => unreachable!(),
+                };
+                for (m, g) in ms {
+                    let g = self.and(cx, c.clone(), g)?;
+                    if !matches!(g, V::C(CV::Bool(false))) {
+                        out.push((m, g));
+                        if out.len() > MAX_RANGE {
+                            return Err(format!(
+                                "ranging over a runtime set of over {MAX_RANGE} candidates"
+                            ));
+                        }
+                    }
+                }
+            }
+            return Ok(V::X(Box::new(SetX::Guarded(out))));
+        }
+        let mut iter = results.into_iter();
+        let mut acc = iter.next().unwrap().1;
+        for (c, v) in iter {
+            acc = self.select(cx, &c, v, acc)?;
+        }
+        Ok(acc)
     }
 
     /// The filter `e`, `{f \in [S -> T] : P}` where S names a runtime set of few values,
@@ -17758,6 +17928,9 @@ impl<'a> Gen<'a> {
             for p in parts {
                 let mut next = Vec::new();
                 for (xs, g0) in &out {
+                    if g.over_temps() {
+                        return Err(g.over_temps_err());
+                    }
                     for (x, gx) in &p {
                         let gg = g.and(cx, g0.clone(), gx.clone())?;
                         if matches!(gg, V::C(CV::Bool(false))) {
@@ -17837,19 +18010,22 @@ impl<'a> Gen<'a> {
                 };
                 let mut out = Vec::new();
                 for (dk, hit) in doms {
+                    if self.over_temps() {
+                        return Err(self.over_temps_err());
+                    }
                     let keys = dk.elems()?;
                     let parts = keys.iter().map(|_| dc.clone()).collect();
                     for (xs, g) in product(self, cx, parts)? {
                         let g = self.and(cx, hit.clone(), g)?;
                         if !matches!(g, V::C(CV::Bool(false))) {
                             out.push((CV::fun(keys.iter().cloned().zip(xs).collect()), g));
+                            if out.len() > MAX_RANGE {
+                                return Err(format!(
+                                    "ranging over a runtime set of over {MAX_RANGE} candidates"
+                                ));
+                            }
                         }
                     }
-                }
-                if out.len() > MAX_RANGE {
-                    return Err(format!(
-                        "ranging over a runtime set of over {MAX_RANGE} candidates"
-                    ));
                 }
                 Ok(out)
             }
@@ -17883,6 +18059,9 @@ impl<'a> Gen<'a> {
                 }
                 let mut out = Vec::new();
                 for m in 0u32..(1 << elems.len()) {
+                    if self.over_temps() {
+                        return Err(self.over_temps_err());
+                    }
                     let mut g = V::C(CV::Bool(true));
                     let mut pick = Vec::new();
                     for (i, (x, gx)) in elems.iter().enumerate() {
@@ -20274,6 +20453,13 @@ impl<'a> Gen<'a> {
         self.tmp.get() > MAX_TEMPS
     }
 
+    /// The refusal message when staging passes [`MAX_TEMPS`] temporaries
+    pub fn over_temps_err(&self) -> String {
+        format!(
+            "staged code passed {MAX_TEMPS} temporaries: runtime set operations unroll per element"
+        )
+    }
+
     pub fn ev(&self, cx: &mut Cx, env: &Env<'a>, e: &'a Ast) -> R<V> {
         if let Some(v) = self.take_known(e) {
             return Ok(v);
@@ -20418,7 +20604,12 @@ impl<'a> Gen<'a> {
         cx.fn_origins.clear();
         let before = self.state_reads.get();
         let raised = (cx.raised, cx.unlogged);
+        let uncached_before = self.builtins.uncached();
+        let rt_reads = self.rt.reads();
+        let rt_sets = self.rt.sets();
         let rt_uses = self.rt.uses();
+        let fx_run = cx.effects.run().len();
+        let fx_start = cx.effects.start().len();
         let v = self.ev_node(cx, env, e)?;
         cx.read_of = None;
         if !matches!(e, Ast::FuncCons(..)) {
@@ -20429,16 +20620,22 @@ impl<'a> Gen<'a> {
         }
         // a filter over a constant set TLC keeps lazy is as much the constants' value as a
         // listed set, and is the one costly to compute again: an Init over millions of
-        // records stages it once before the layout and once after. Its predicate is TLC's
-        // to evaluate again wherever the set is enumerated, so it is kept only where that
-        // reads no register TLC's runtime operators may have written since
-        let lazy_filter = self.rt.uses() == rt_uses
-            && match &v {
-                V::X(sx) => matches!(&**sx, SetX::Filter(base, kept)
-                    if matches!(**base, V::C(_)) && matches!(**kept, V::C(_))),
-                _ => false,
-            };
+        // records stages it once before the layout and once after. Neither a constant value
+        // nor a lazy filter may be memoized when staging it touched any runtime operator,
+        // print, register, draw or I/O effect that TLC evaluates again at each call
+        let rt_clean = self.rt.reads() == rt_reads
+            && self.rt.sets() == rt_sets
+            && self.rt.uses() == rt_uses
+            && cx.effects.run().len() == fx_run
+            && cx.effects.start().len() == fx_start;
+        let lazy_filter = match &v {
+            V::X(sx) => matches!(&**sx, SetX::Filter(base, kept)
+                if matches!(**base, V::C(_)) && matches!(**kept, V::C(_))),
+            _ => false,
+        };
         if (matches!(v, V::C(_)) || lazy_filter)
+            && rt_clean
+            && self.builtins.uncached() == uncached_before
             && self.state_reads.get() == before
             && (cx.raised, cx.unlogged) == raised
         {
@@ -24346,12 +24543,7 @@ impl<'a> Gen<'a> {
             over,
             cache: cx.cache.clone(),
             // a value that read a primed variable read the outer action's successor
-            memo: cx
-                .memo
-                .iter()
-                .filter(|(_, m)| !m.used_prime)
-                .map(|(k, m)| (k.clone(), m.clone()))
-                .collect(),
+            memo: cx.memo_filtered(|_, m| !m.used_prime),
             conds: cx.conds.clone(),
             cursor: Some(self.loop_cursor()),
             witness: true,
@@ -24445,12 +24637,7 @@ impl<'a> Gen<'a> {
             stmts: Vec::new(),
             src: cx.src,
             cache: cx.cache.clone(),
-            memo: cx
-                .memo
-                .iter()
-                .filter(|(_, m)| !m.used_prime)
-                .map(|(k, m)| (k.clone(), m.clone()))
-                .collect(),
+            memo: cx.memo_filtered(|_, m| !m.used_prime),
             // A runs only where the step reaches the composition, so its effects are under the
             // guards before it as well as the conditions it is under
             conds: cx

@@ -1526,7 +1526,12 @@ fn simulate(
                 report.trace = r.json.get("trace").cloned();
                 report.trace_text = Some(r.text.trim_end().to_string());
             }
-            Err(NoTrace::Final(note)) => note_to(report, opts, note),
+            Err(NoTrace::Final(note)) => {
+                if matches!(ended, Ended::Failed { .. }) {
+                    gpu_sim::adjust_next_overflow_generated(report, &verdict);
+                }
+                note_to(report, opts, note);
+            }
             Err(NoTrace::Gpu(why)) => {
                 let behavior = match ended {
                     Ended::Passed => None,
@@ -1562,6 +1567,8 @@ fn simulate(
                 );
             }
         }
+    } else if matches!(ended, Ended::Failed { .. }) {
+        gpu_sim::adjust_next_overflow_generated(report, &verdict);
     }
     report.timings.run_s = start.elapsed().as_secs_f64();
     Ok(Stage::Done(verdict))

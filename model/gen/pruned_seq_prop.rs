@@ -687,12 +687,10 @@ pub mod live {
     /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
     /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
     pub fn step_fault(s: &State, t: &State) -> u32 {
-        {
-            let v106: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v107: u64 = v106 & 0xf;
-            if !(!(true) || (v107 < 12)) {
-                return FAULT_OVERFLOW;
-            }
+        let v106: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+        let v107: u64 = v106 & 0xf;
+        if !((!(true) || (v107 < 12))) {
+            return FAULT_OVERFLOW;
         }
         0
     }
@@ -704,7 +702,7 @@ pub mod live {
         if k == 0 {
             let v106: u64 = (s[0] >> 0) & 0xffffffffffffffff;
             let v107: u64 = v106 & 0xf;
-            if !(!(true) || (v107 < 12)) {
+            if !((!(true) || (v107 < 12))) {
                 return FAULT_OVERFLOW;
             }
         }

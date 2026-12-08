@@ -737,7 +737,7 @@ pub mod live {
             let v8: bool = !v7;
             let v9: i64 = v6.wrapping_sub(2i64);
             let v10: bool = !v8;
-            if !(!v10 || (v9 != 0)) {
+            if !((!v10 || (v9 != 0))) {
                 return FAULT_EVAL | FAULT_MODULE;
             }
         }

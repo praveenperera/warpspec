@@ -744,7 +744,7 @@ pub mod live {
         if k == 0 {
             let v18: u64 = (s[0] >> 0) & 0x1f;
             let v19: i64 = (v18 as i64) + 0;
-            if !(v19 != 0) {
+            if !((v19 != 0)) {
                 return FAULT_EVAL | FAULT_MODULE;
             }
         }

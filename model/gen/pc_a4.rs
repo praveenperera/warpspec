@@ -785,20 +785,20 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1199: bool = !v1198;
             let v1200: bool = !v1199;
             let v1201: bool = v1191 && v1193;
-            let v1203: i64 = if v1191 { 0i64 } else { 1i64 };
-            let v1204: bool = (v1153 == 0x2u64);
-            let v1206: bool = v1204;
-            let v1207: bool = v1201 | v1206;
-            let v1208: i64 = if v1204 { 0i64 } else { v1203 };
-            let v1209: bool = (v1153 == 0x1u64);
-            let v1210: u64 = 0x1u64 & !v1153;
-            let v1211: bool = (v1210 == 0x0u64);
-            let v1212: bool = !v1211;
-            let v1213: bool = !v1212;
-            let v1214: bool = v1209;
-            let v1215: i64 = if v1209 { (-1i64) } else { v1208 };
-            let v1216: bool = (v1153 == 0x0u64);
-            let v1217: i64 = if v1216 { (-1i64) } else { v1215 };
+            let v1203: bool = (v1153 == 0x2u64);
+            let v1205: bool = v1203;
+            let v1206: bool = v1201 | v1205;
+            let v1207: bool = (v1153 == 0x1u64);
+            let v1208: u64 = 0x1u64 & !v1153;
+            let v1209: bool = (v1208 == 0x0u64);
+            let v1210: bool = !v1209;
+            let v1211: bool = !v1210;
+            let v1212: bool = v1207;
+            let v1213: bool = (v1153 == 0x0u64);
+            let v1214: i64 = if v1191 { 0i64 } else { 1i64 };
+            let v1215: i64 = if v1203 { 0i64 } else { v1214 };
+            let v1216: i64 = if v1207 { (-1i64) } else { v1215 };
+            let v1217: i64 = if v1213 { (-1i64) } else { v1216 };
             let v1219: bool = v1217 == (-1i64);
             let v1220: bool = (-1i64) == v1217;
             let v1221: bool = v812 & v1220;
@@ -903,7 +903,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let km0: u64 = 1u64;
             let km1: u64 = (km0 * ((v843) as u64).min(1073741824u64)).min(1073741824u64);
             let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
-            if !((!v1160 || (v1159)) && (!v1165 || (v1164)) && (!v1190 || (v1169)) && (!v1175 || (!v1171)) && (!v1181 || (v1180)) && (!v1196 || (v1195)) && (!v1207 || (v1200)) && (!v1214 || (v1213)) && (!v1381 || (v1380))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !((!v1160 || (v1159)) && (!v1165 || (v1164)) && (!v1190 || (v1169)) && (!v1175 || (!v1171)) && (!v1181 || (v1180)) && (!v1196 || (v1195)) && (!v1206 || (v1200)) && (!v1212 || (v1211)) && (!v1381 || (v1380))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
             if !(!v1381 || (v1383 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(!v1381 || (v1391 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(v1462) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
@@ -996,20 +996,20 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1898: bool = !v1897;
             let v1899: bool = !v1898;
             let v1900: bool = v1890 && v1892;
-            let v1902: i64 = if v1890 { 0i64 } else { 1i64 };
-            let v1903: bool = (v1852 == 0x2u64);
-            let v1905: bool = v1903;
-            let v1906: bool = v1900 | v1905;
-            let v1907: i64 = if v1903 { 0i64 } else { v1902 };
-            let v1908: bool = (v1852 == 0x1u64);
-            let v1909: u64 = 0x1u64 & !v1852;
-            let v1910: bool = (v1909 == 0x0u64);
-            let v1911: bool = !v1910;
-            let v1912: bool = !v1911;
-            let v1913: bool = v1908;
-            let v1914: i64 = if v1908 { (-1i64) } else { v1907 };
-            let v1915: bool = (v1852 == 0x0u64);
-            let v1916: i64 = if v1915 { (-1i64) } else { v1914 };
+            let v1902: bool = (v1852 == 0x2u64);
+            let v1904: bool = v1902;
+            let v1905: bool = v1900 | v1904;
+            let v1906: bool = (v1852 == 0x1u64);
+            let v1907: u64 = 0x1u64 & !v1852;
+            let v1908: bool = (v1907 == 0x0u64);
+            let v1909: bool = !v1908;
+            let v1910: bool = !v1909;
+            let v1911: bool = v1906;
+            let v1912: bool = (v1852 == 0x0u64);
+            let v1913: i64 = if v1890 { 0i64 } else { 1i64 };
+            let v1914: i64 = if v1902 { 0i64 } else { v1913 };
+            let v1915: i64 = if v1906 { (-1i64) } else { v1914 };
+            let v1916: i64 = if v1912 { (-1i64) } else { v1915 };
             let v1918: bool = v1916 == (-1i64);
             let v1919: bool = (-1i64) == v1916;
             let v1920: bool = v1511 & v1919;
@@ -1114,7 +1114,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let km0: u64 = 1u64;
             let km1: u64 = (km0 * ((v1542) as u64).min(1073741824u64)).min(1073741824u64);
             let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
-            if !((!v1859 || (v1858)) && (!v1864 || (v1863)) && (!v1889 || (v1868)) && (!v1874 || (!v1870)) && (!v1880 || (v1879)) && (!v1895 || (v1894)) && (!v1906 || (v1899)) && (!v1913 || (v1912)) && (!v2080 || (v2079))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !((!v1859 || (v1858)) && (!v1864 || (v1863)) && (!v1889 || (v1868)) && (!v1874 || (!v1870)) && (!v1880 || (v1879)) && (!v1895 || (v1894)) && (!v1905 || (v1899)) && (!v1911 || (v1910)) && (!v2080 || (v2079))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
             if !(!v2080 || (v2082 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(!v2080 || (v2090 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(v2161) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
@@ -1207,20 +1207,20 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v2597: bool = !v2596;
             let v2598: bool = !v2597;
             let v2599: bool = v2589 && v2591;
-            let v2601: i64 = if v2589 { 0i64 } else { 1i64 };
-            let v2602: bool = (v2551 == 0x2u64);
-            let v2604: bool = v2602;
-            let v2605: bool = v2599 | v2604;
-            let v2606: i64 = if v2602 { 0i64 } else { v2601 };
-            let v2607: bool = (v2551 == 0x1u64);
-            let v2608: u64 = 0x1u64 & !v2551;
-            let v2609: bool = (v2608 == 0x0u64);
-            let v2610: bool = !v2609;
-            let v2611: bool = !v2610;
-            let v2612: bool = v2607;
-            let v2613: i64 = if v2607 { (-1i64) } else { v2606 };
-            let v2614: bool = (v2551 == 0x0u64);
-            let v2615: i64 = if v2614 { (-1i64) } else { v2613 };
+            let v2601: bool = (v2551 == 0x2u64);
+            let v2603: bool = v2601;
+            let v2604: bool = v2599 | v2603;
+            let v2605: bool = (v2551 == 0x1u64);
+            let v2606: u64 = 0x1u64 & !v2551;
+            let v2607: bool = (v2606 == 0x0u64);
+            let v2608: bool = !v2607;
+            let v2609: bool = !v2608;
+            let v2610: bool = v2605;
+            let v2611: bool = (v2551 == 0x0u64);
+            let v2612: i64 = if v2589 { 0i64 } else { 1i64 };
+            let v2613: i64 = if v2601 { 0i64 } else { v2612 };
+            let v2614: i64 = if v2605 { (-1i64) } else { v2613 };
+            let v2615: i64 = if v2611 { (-1i64) } else { v2614 };
             let v2617: bool = v2615 == (-1i64);
             let v2618: bool = (-1i64) == v2615;
             let v2619: bool = v2210 & v2618;
@@ -1325,7 +1325,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let km0: u64 = 1u64;
             let km1: u64 = (km0 * ((v2241) as u64).min(1073741824u64)).min(1073741824u64);
             let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
-            if !((!v2558 || (v2557)) && (!v2563 || (v2562)) && (!v2588 || (v2567)) && (!v2573 || (!v2569)) && (!v2579 || (v2578)) && (!v2594 || (v2593)) && (!v2605 || (v2598)) && (!v2612 || (v2611)) && (!v2779 || (v2778))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !((!v2558 || (v2557)) && (!v2563 || (v2562)) && (!v2588 || (v2567)) && (!v2573 || (!v2569)) && (!v2579 || (v2578)) && (!v2594 || (v2593)) && (!v2604 || (v2598)) && (!v2610 || (v2609)) && (!v2779 || (v2778))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
             if !(!v2779 || (v2781 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(!v2779 || (v2789 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(v2860) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
@@ -1418,20 +1418,20 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v3296: bool = !v3295;
             let v3297: bool = !v3296;
             let v3298: bool = v3288 && v3290;
-            let v3300: i64 = if v3288 { 0i64 } else { 1i64 };
-            let v3301: bool = (v3250 == 0x2u64);
-            let v3303: bool = v3301;
-            let v3304: bool = v3298 | v3303;
-            let v3305: i64 = if v3301 { 0i64 } else { v3300 };
-            let v3306: bool = (v3250 == 0x1u64);
-            let v3307: u64 = 0x1u64 & !v3250;
-            let v3308: bool = (v3307 == 0x0u64);
-            let v3309: bool = !v3308;
-            let v3310: bool = !v3309;
-            let v3311: bool = v3306;
-            let v3312: i64 = if v3306 { (-1i64) } else { v3305 };
-            let v3313: bool = (v3250 == 0x0u64);
-            let v3314: i64 = if v3313 { (-1i64) } else { v3312 };
+            let v3300: bool = (v3250 == 0x2u64);
+            let v3302: bool = v3300;
+            let v3303: bool = v3298 | v3302;
+            let v3304: bool = (v3250 == 0x1u64);
+            let v3305: u64 = 0x1u64 & !v3250;
+            let v3306: bool = (v3305 == 0x0u64);
+            let v3307: bool = !v3306;
+            let v3308: bool = !v3307;
+            let v3309: bool = v3304;
+            let v3310: bool = (v3250 == 0x0u64);
+            let v3311: i64 = if v3288 { 0i64 } else { 1i64 };
+            let v3312: i64 = if v3300 { 0i64 } else { v3311 };
+            let v3313: i64 = if v3304 { (-1i64) } else { v3312 };
+            let v3314: i64 = if v3310 { (-1i64) } else { v3313 };
             let v3316: bool = v3314 == (-1i64);
             let v3317: bool = (-1i64) == v3314;
             let v3318: bool = v2909 & v3317;
@@ -1536,7 +1536,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let km0: u64 = 1u64;
             let km1: u64 = (km0 * ((v2940) as u64).min(1073741824u64)).min(1073741824u64);
             let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
-            if !((!v3257 || (v3256)) && (!v3262 || (v3261)) && (!v3287 || (v3266)) && (!v3272 || (!v3268)) && (!v3278 || (v3277)) && (!v3293 || (v3292)) && (!v3304 || (v3297)) && (!v3311 || (v3310)) && (!v3478 || (v3477))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !((!v3257 || (v3256)) && (!v3262 || (v3261)) && (!v3287 || (v3266)) && (!v3272 || (!v3268)) && (!v3278 || (v3277)) && (!v3293 || (v3292)) && (!v3303 || (v3297)) && (!v3309 || (v3308)) && (!v3478 || (v3477))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
             if !(!v3478 || (v3480 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(!v3478 || (v3488 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(v3559) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
@@ -1640,20 +1640,20 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v4416: bool = !v4415;
             let v4417: bool = !v4416;
             let v4418: bool = v4408 && v4410;
-            let v4420: i64 = if v4408 { 0i64 } else { 1i64 };
-            let v4421: bool = (v4370 == 0x2u64);
-            let v4423: bool = v4421;
-            let v4424: bool = v4418 | v4423;
-            let v4425: i64 = if v4421 { 0i64 } else { v4420 };
-            let v4426: bool = (v4370 == 0x1u64);
-            let v4427: u64 = 0x1u64 & !v4370;
-            let v4428: bool = (v4427 == 0x0u64);
-            let v4429: bool = !v4428;
-            let v4430: bool = !v4429;
-            let v4431: bool = v4426;
-            let v4432: i64 = if v4426 { (-1i64) } else { v4425 };
-            let v4433: bool = (v4370 == 0x0u64);
-            let v4434: i64 = if v4433 { (-1i64) } else { v4432 };
+            let v4420: bool = (v4370 == 0x2u64);
+            let v4422: bool = v4420;
+            let v4423: bool = v4418 | v4422;
+            let v4424: bool = (v4370 == 0x1u64);
+            let v4425: u64 = 0x1u64 & !v4370;
+            let v4426: bool = (v4425 == 0x0u64);
+            let v4427: bool = !v4426;
+            let v4428: bool = !v4427;
+            let v4429: bool = v4424;
+            let v4430: bool = (v4370 == 0x0u64);
+            let v4431: i64 = if v4408 { 0i64 } else { 1i64 };
+            let v4432: i64 = if v4420 { 0i64 } else { v4431 };
+            let v4433: i64 = if v4424 { (-1i64) } else { v4432 };
+            let v4434: i64 = if v4430 { (-1i64) } else { v4433 };
             let v4436: bool = v4434 == (-1i64);
             let v4437: bool = (-1i64) == v4434;
             let v4438: bool = v4029 & v4437;
@@ -1758,7 +1758,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let km0: u64 = 1u64;
             let km1: u64 = (km0 * ((v4060) as u64).min(1073741824u64)).min(1073741824u64);
             let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
-            if !((!v4377 || (v4376)) && (!v4382 || (v4381)) && (!v4407 || (v4386)) && (!v4392 || (!v4388)) && (!v4398 || (v4397)) && (!v4413 || (v4412)) && (!v4424 || (v4417)) && (!v4431 || (v4430)) && (!v4598 || (v4597))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !((!v4377 || (v4376)) && (!v4382 || (v4381)) && (!v4407 || (v4386)) && (!v4392 || (!v4388)) && (!v4398 || (v4397)) && (!v4413 || (v4412)) && (!v4423 || (v4417)) && (!v4429 || (v4428)) && (!v4598 || (v4597))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
             if !(!v4598 || (v4600 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(!v4598 || (v4608 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(v4679) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
@@ -1850,20 +1850,20 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v5114: bool = !v5113;
             let v5115: bool = !v5114;
             let v5116: bool = v5106 && v5108;
-            let v5118: i64 = if v5106 { 0i64 } else { 1i64 };
-            let v5119: bool = (v5068 == 0x2u64);
-            let v5121: bool = v5119;
-            let v5122: bool = v5116 | v5121;
-            let v5123: i64 = if v5119 { 0i64 } else { v5118 };
-            let v5124: bool = (v5068 == 0x1u64);
-            let v5125: u64 = 0x1u64 & !v5068;
-            let v5126: bool = (v5125 == 0x0u64);
-            let v5127: bool = !v5126;
-            let v5128: bool = !v5127;
-            let v5129: bool = v5124;
-            let v5130: i64 = if v5124 { (-1i64) } else { v5123 };
-            let v5131: bool = (v5068 == 0x0u64);
-            let v5132: i64 = if v5131 { (-1i64) } else { v5130 };
+            let v5118: bool = (v5068 == 0x2u64);
+            let v5120: bool = v5118;
+            let v5121: bool = v5116 | v5120;
+            let v5122: bool = (v5068 == 0x1u64);
+            let v5123: u64 = 0x1u64 & !v5068;
+            let v5124: bool = (v5123 == 0x0u64);
+            let v5125: bool = !v5124;
+            let v5126: bool = !v5125;
+            let v5127: bool = v5122;
+            let v5128: bool = (v5068 == 0x0u64);
+            let v5129: i64 = if v5106 { 0i64 } else { 1i64 };
+            let v5130: i64 = if v5118 { 0i64 } else { v5129 };
+            let v5131: i64 = if v5122 { (-1i64) } else { v5130 };
+            let v5132: i64 = if v5128 { (-1i64) } else { v5131 };
             let v5134: bool = v5132 == (-1i64);
             let v5135: bool = (-1i64) == v5132;
             let v5136: bool = v4727 & v5135;
@@ -1968,7 +1968,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let km0: u64 = 1u64;
             let km1: u64 = (km0 * ((v4758) as u64).min(1073741824u64)).min(1073741824u64);
             let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
-            if !((!v5075 || (v5074)) && (!v5080 || (v5079)) && (!v5105 || (v5084)) && (!v5090 || (!v5086)) && (!v5096 || (v5095)) && (!v5111 || (v5110)) && (!v5122 || (v5115)) && (!v5129 || (v5128)) && (!v5296 || (v5295))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !((!v5075 || (v5074)) && (!v5080 || (v5079)) && (!v5105 || (v5084)) && (!v5090 || (!v5086)) && (!v5096 || (v5095)) && (!v5111 || (v5110)) && (!v5121 || (v5115)) && (!v5127 || (v5126)) && (!v5296 || (v5295))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
             if !(!v5296 || (v5298 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(!v5296 || (v5306 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(v5377) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
@@ -2060,20 +2060,20 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v5812: bool = !v5811;
             let v5813: bool = !v5812;
             let v5814: bool = v5804 && v5806;
-            let v5816: i64 = if v5804 { 0i64 } else { 1i64 };
-            let v5817: bool = (v5766 == 0x2u64);
-            let v5819: bool = v5817;
-            let v5820: bool = v5814 | v5819;
-            let v5821: i64 = if v5817 { 0i64 } else { v5816 };
-            let v5822: bool = (v5766 == 0x1u64);
-            let v5823: u64 = 0x1u64 & !v5766;
-            let v5824: bool = (v5823 == 0x0u64);
-            let v5825: bool = !v5824;
-            let v5826: bool = !v5825;
-            let v5827: bool = v5822;
-            let v5828: i64 = if v5822 { (-1i64) } else { v5821 };
-            let v5829: bool = (v5766 == 0x0u64);
-            let v5830: i64 = if v5829 { (-1i64) } else { v5828 };
+            let v5816: bool = (v5766 == 0x2u64);
+            let v5818: bool = v5816;
+            let v5819: bool = v5814 | v5818;
+            let v5820: bool = (v5766 == 0x1u64);
+            let v5821: u64 = 0x1u64 & !v5766;
+            let v5822: bool = (v5821 == 0x0u64);
+            let v5823: bool = !v5822;
+            let v5824: bool = !v5823;
+            let v5825: bool = v5820;
+            let v5826: bool = (v5766 == 0x0u64);
+            let v5827: i64 = if v5804 { 0i64 } else { 1i64 };
+            let v5828: i64 = if v5816 { 0i64 } else { v5827 };
+            let v5829: i64 = if v5820 { (-1i64) } else { v5828 };
+            let v5830: i64 = if v5826 { (-1i64) } else { v5829 };
             let v5832: bool = v5830 == (-1i64);
             let v5833: bool = (-1i64) == v5830;
             let v5834: bool = v5425 & v5833;
@@ -2178,7 +2178,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let km0: u64 = 1u64;
             let km1: u64 = (km0 * ((v5456) as u64).min(1073741824u64)).min(1073741824u64);
             let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
-            if !((!v5773 || (v5772)) && (!v5778 || (v5777)) && (!v5803 || (v5782)) && (!v5788 || (!v5784)) && (!v5794 || (v5793)) && (!v5809 || (v5808)) && (!v5820 || (v5813)) && (!v5827 || (v5826)) && (!v5994 || (v5993))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !((!v5773 || (v5772)) && (!v5778 || (v5777)) && (!v5803 || (v5782)) && (!v5788 || (!v5784)) && (!v5794 || (v5793)) && (!v5809 || (v5808)) && (!v5819 || (v5813)) && (!v5825 || (v5824)) && (!v5994 || (v5993))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
             if !(!v5994 || (v5996 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(!v5994 || (v6004 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(v6075) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
@@ -2270,20 +2270,20 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v6510: bool = !v6509;
             let v6511: bool = !v6510;
             let v6512: bool = v6502 && v6504;
-            let v6514: i64 = if v6502 { 0i64 } else { 1i64 };
-            let v6515: bool = (v6464 == 0x2u64);
-            let v6517: bool = v6515;
-            let v6518: bool = v6512 | v6517;
-            let v6519: i64 = if v6515 { 0i64 } else { v6514 };
-            let v6520: bool = (v6464 == 0x1u64);
-            let v6521: u64 = 0x1u64 & !v6464;
-            let v6522: bool = (v6521 == 0x0u64);
-            let v6523: bool = !v6522;
-            let v6524: bool = !v6523;
-            let v6525: bool = v6520;
-            let v6526: i64 = if v6520 { (-1i64) } else { v6519 };
-            let v6527: bool = (v6464 == 0x0u64);
-            let v6528: i64 = if v6527 { (-1i64) } else { v6526 };
+            let v6514: bool = (v6464 == 0x2u64);
+            let v6516: bool = v6514;
+            let v6517: bool = v6512 | v6516;
+            let v6518: bool = (v6464 == 0x1u64);
+            let v6519: u64 = 0x1u64 & !v6464;
+            let v6520: bool = (v6519 == 0x0u64);
+            let v6521: bool = !v6520;
+            let v6522: bool = !v6521;
+            let v6523: bool = v6518;
+            let v6524: bool = (v6464 == 0x0u64);
+            let v6525: i64 = if v6502 { 0i64 } else { 1i64 };
+            let v6526: i64 = if v6514 { 0i64 } else { v6525 };
+            let v6527: i64 = if v6518 { (-1i64) } else { v6526 };
+            let v6528: i64 = if v6524 { (-1i64) } else { v6527 };
             let v6530: bool = v6528 == (-1i64);
             let v6531: bool = (-1i64) == v6528;
             let v6532: bool = v6123 & v6531;
@@ -2388,7 +2388,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let km0: u64 = 1u64;
             let km1: u64 = (km0 * ((v6154) as u64).min(1073741824u64)).min(1073741824u64);
             let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
-            if !((!v6471 || (v6470)) && (!v6476 || (v6475)) && (!v6501 || (v6480)) && (!v6486 || (!v6482)) && (!v6492 || (v6491)) && (!v6507 || (v6506)) && (!v6518 || (v6511)) && (!v6525 || (v6524)) && (!v6692 || (v6691))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !((!v6471 || (v6470)) && (!v6476 || (v6475)) && (!v6501 || (v6480)) && (!v6486 || (!v6482)) && (!v6492 || (v6491)) && (!v6507 || (v6506)) && (!v6517 || (v6511)) && (!v6523 || (v6522)) && (!v6692 || (v6691))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
             if !(!v6692 || (v6694 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(!v6692 || (v6702 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(v6773) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
@@ -3538,20 +3538,20 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1199: bool = !v1198;
             let v1200: bool = !v1199;
             let v1201: bool = v1191 && v1193;
-            let v1203: i64 = if v1191 { 0i64 } else { 1i64 };
-            let v1204: bool = (v1153 == 0x2u64);
-            let v1206: bool = v1204;
-            let v1207: bool = v1201 | v1206;
-            let v1208: i64 = if v1204 { 0i64 } else { v1203 };
-            let v1209: bool = (v1153 == 0x1u64);
-            let v1210: u64 = 0x1u64 & !v1153;
-            let v1211: bool = (v1210 == 0x0u64);
-            let v1212: bool = !v1211;
-            let v1213: bool = !v1212;
-            let v1214: bool = v1209;
-            let v1215: i64 = if v1209 { (-1i64) } else { v1208 };
-            let v1216: bool = (v1153 == 0x0u64);
-            let v1217: i64 = if v1216 { (-1i64) } else { v1215 };
+            let v1203: bool = (v1153 == 0x2u64);
+            let v1205: bool = v1203;
+            let v1206: bool = v1201 | v1205;
+            let v1207: bool = (v1153 == 0x1u64);
+            let v1208: u64 = 0x1u64 & !v1153;
+            let v1209: bool = (v1208 == 0x0u64);
+            let v1210: bool = !v1209;
+            let v1211: bool = !v1210;
+            let v1212: bool = v1207;
+            let v1213: bool = (v1153 == 0x0u64);
+            let v1214: i64 = if v1191 { 0i64 } else { 1i64 };
+            let v1215: i64 = if v1203 { 0i64 } else { v1214 };
+            let v1216: i64 = if v1207 { (-1i64) } else { v1215 };
+            let v1217: i64 = if v1213 { (-1i64) } else { v1216 };
             let v1219: bool = v1217 == (-1i64);
             let v1220: bool = (-1i64) == v1217;
             let v1221: bool = v812 & v1220;
@@ -3659,8 +3659,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             if !(!v1175 || (!v1171)) { break 'b FAULT_EVAL; }
             if !(!v1181 || (v1180)) { break 'b FAULT_EVAL; }
             if !(!v1196 || (v1195)) { break 'b FAULT_EVAL; }
-            if !(!v1207 || (v1200)) { break 'b FAULT_EVAL; }
-            if !(!v1214 || (v1213)) { break 'b FAULT_EVAL; }
+            if !(!v1206 || (v1200)) { break 'b FAULT_EVAL; }
+            if !(!v1212 || (v1211)) { break 'b FAULT_EVAL; }
             if !(!v1381 || (v1380)) { break 'b FAULT_EVAL; }
             if !(!v1381 || (v1383 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
             if !(!v1381 || (v1391 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
@@ -3751,20 +3751,20 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v1898: bool = !v1897;
             let v1899: bool = !v1898;
             let v1900: bool = v1890 && v1892;
-            let v1902: i64 = if v1890 { 0i64 } else { 1i64 };
-            let v1903: bool = (v1852 == 0x2u64);
-            let v1905: bool = v1903;
-            let v1906: bool = v1900 | v1905;
-            let v1907: i64 = if v1903 { 0i64 } else { v1902 };
-            let v1908: bool = (v1852 == 0x1u64);
-            let v1909: u64 = 0x1u64 & !v1852;
-            let v1910: bool = (v1909 == 0x0u64);
-            let v1911: bool = !v1910;
-            let v1912: bool = !v1911;
-            let v1913: bool = v1908;
-            let v1914: i64 = if v1908 { (-1i64) } else { v1907 };
-            let v1915: bool = (v1852 == 0x0u64);
-            let v1916: i64 = if v1915 { (-1i64) } else { v1914 };
+            let v1902: bool = (v1852 == 0x2u64);
+            let v1904: bool = v1902;
+            let v1905: bool = v1900 | v1904;
+            let v1906: bool = (v1852 == 0x1u64);
+            let v1907: u64 = 0x1u64 & !v1852;
+            let v1908: bool = (v1907 == 0x0u64);
+            let v1909: bool = !v1908;
+            let v1910: bool = !v1909;
+            let v1911: bool = v1906;
+            let v1912: bool = (v1852 == 0x0u64);
+            let v1913: i64 = if v1890 { 0i64 } else { 1i64 };
+            let v1914: i64 = if v1902 { 0i64 } else { v1913 };
+            let v1915: i64 = if v1906 { (-1i64) } else { v1914 };
+            let v1916: i64 = if v1912 { (-1i64) } else { v1915 };
             let v1918: bool = v1916 == (-1i64);
             let v1919: bool = (-1i64) == v1916;
             let v1920: bool = v1511 & v1919;
@@ -3872,8 +3872,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             if !(!v1874 || (!v1870)) { break 'b FAULT_EVAL; }
             if !(!v1880 || (v1879)) { break 'b FAULT_EVAL; }
             if !(!v1895 || (v1894)) { break 'b FAULT_EVAL; }
-            if !(!v1906 || (v1899)) { break 'b FAULT_EVAL; }
-            if !(!v1913 || (v1912)) { break 'b FAULT_EVAL; }
+            if !(!v1905 || (v1899)) { break 'b FAULT_EVAL; }
+            if !(!v1911 || (v1910)) { break 'b FAULT_EVAL; }
             if !(!v2080 || (v2079)) { break 'b FAULT_EVAL; }
             if !(!v2080 || (v2082 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
             if !(!v2080 || (v2090 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
@@ -3964,20 +3964,20 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v2597: bool = !v2596;
             let v2598: bool = !v2597;
             let v2599: bool = v2589 && v2591;
-            let v2601: i64 = if v2589 { 0i64 } else { 1i64 };
-            let v2602: bool = (v2551 == 0x2u64);
-            let v2604: bool = v2602;
-            let v2605: bool = v2599 | v2604;
-            let v2606: i64 = if v2602 { 0i64 } else { v2601 };
-            let v2607: bool = (v2551 == 0x1u64);
-            let v2608: u64 = 0x1u64 & !v2551;
-            let v2609: bool = (v2608 == 0x0u64);
-            let v2610: bool = !v2609;
-            let v2611: bool = !v2610;
-            let v2612: bool = v2607;
-            let v2613: i64 = if v2607 { (-1i64) } else { v2606 };
-            let v2614: bool = (v2551 == 0x0u64);
-            let v2615: i64 = if v2614 { (-1i64) } else { v2613 };
+            let v2601: bool = (v2551 == 0x2u64);
+            let v2603: bool = v2601;
+            let v2604: bool = v2599 | v2603;
+            let v2605: bool = (v2551 == 0x1u64);
+            let v2606: u64 = 0x1u64 & !v2551;
+            let v2607: bool = (v2606 == 0x0u64);
+            let v2608: bool = !v2607;
+            let v2609: bool = !v2608;
+            let v2610: bool = v2605;
+            let v2611: bool = (v2551 == 0x0u64);
+            let v2612: i64 = if v2589 { 0i64 } else { 1i64 };
+            let v2613: i64 = if v2601 { 0i64 } else { v2612 };
+            let v2614: i64 = if v2605 { (-1i64) } else { v2613 };
+            let v2615: i64 = if v2611 { (-1i64) } else { v2614 };
             let v2617: bool = v2615 == (-1i64);
             let v2618: bool = (-1i64) == v2615;
             let v2619: bool = v2210 & v2618;
@@ -4085,8 +4085,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             if !(!v2573 || (!v2569)) { break 'b FAULT_EVAL; }
             if !(!v2579 || (v2578)) { break 'b FAULT_EVAL; }
             if !(!v2594 || (v2593)) { break 'b FAULT_EVAL; }
-            if !(!v2605 || (v2598)) { break 'b FAULT_EVAL; }
-            if !(!v2612 || (v2611)) { break 'b FAULT_EVAL; }
+            if !(!v2604 || (v2598)) { break 'b FAULT_EVAL; }
+            if !(!v2610 || (v2609)) { break 'b FAULT_EVAL; }
             if !(!v2779 || (v2778)) { break 'b FAULT_EVAL; }
             if !(!v2779 || (v2781 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
             if !(!v2779 || (v2789 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
@@ -4177,20 +4177,20 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v3296: bool = !v3295;
             let v3297: bool = !v3296;
             let v3298: bool = v3288 && v3290;
-            let v3300: i64 = if v3288 { 0i64 } else { 1i64 };
-            let v3301: bool = (v3250 == 0x2u64);
-            let v3303: bool = v3301;
-            let v3304: bool = v3298 | v3303;
-            let v3305: i64 = if v3301 { 0i64 } else { v3300 };
-            let v3306: bool = (v3250 == 0x1u64);
-            let v3307: u64 = 0x1u64 & !v3250;
-            let v3308: bool = (v3307 == 0x0u64);
-            let v3309: bool = !v3308;
-            let v3310: bool = !v3309;
-            let v3311: bool = v3306;
-            let v3312: i64 = if v3306 { (-1i64) } else { v3305 };
-            let v3313: bool = (v3250 == 0x0u64);
-            let v3314: i64 = if v3313 { (-1i64) } else { v3312 };
+            let v3300: bool = (v3250 == 0x2u64);
+            let v3302: bool = v3300;
+            let v3303: bool = v3298 | v3302;
+            let v3304: bool = (v3250 == 0x1u64);
+            let v3305: u64 = 0x1u64 & !v3250;
+            let v3306: bool = (v3305 == 0x0u64);
+            let v3307: bool = !v3306;
+            let v3308: bool = !v3307;
+            let v3309: bool = v3304;
+            let v3310: bool = (v3250 == 0x0u64);
+            let v3311: i64 = if v3288 { 0i64 } else { 1i64 };
+            let v3312: i64 = if v3300 { 0i64 } else { v3311 };
+            let v3313: i64 = if v3304 { (-1i64) } else { v3312 };
+            let v3314: i64 = if v3310 { (-1i64) } else { v3313 };
             let v3316: bool = v3314 == (-1i64);
             let v3317: bool = (-1i64) == v3314;
             let v3318: bool = v2909 & v3317;
@@ -4298,8 +4298,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             if !(!v3272 || (!v3268)) { break 'b FAULT_EVAL; }
             if !(!v3278 || (v3277)) { break 'b FAULT_EVAL; }
             if !(!v3293 || (v3292)) { break 'b FAULT_EVAL; }
-            if !(!v3304 || (v3297)) { break 'b FAULT_EVAL; }
-            if !(!v3311 || (v3310)) { break 'b FAULT_EVAL; }
+            if !(!v3303 || (v3297)) { break 'b FAULT_EVAL; }
+            if !(!v3309 || (v3308)) { break 'b FAULT_EVAL; }
             if !(!v3478 || (v3477)) { break 'b FAULT_EVAL; }
             if !(!v3478 || (v3480 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
             if !(!v3478 || (v3488 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
@@ -4398,20 +4398,20 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v4416: bool = !v4415;
             let v4417: bool = !v4416;
             let v4418: bool = v4408 && v4410;
-            let v4420: i64 = if v4408 { 0i64 } else { 1i64 };
-            let v4421: bool = (v4370 == 0x2u64);
-            let v4423: bool = v4421;
-            let v4424: bool = v4418 | v4423;
-            let v4425: i64 = if v4421 { 0i64 } else { v4420 };
-            let v4426: bool = (v4370 == 0x1u64);
-            let v4427: u64 = 0x1u64 & !v4370;
-            let v4428: bool = (v4427 == 0x0u64);
-            let v4429: bool = !v4428;
-            let v4430: bool = !v4429;
-            let v4431: bool = v4426;
-            let v4432: i64 = if v4426 { (-1i64) } else { v4425 };
-            let v4433: bool = (v4370 == 0x0u64);
-            let v4434: i64 = if v4433 { (-1i64) } else { v4432 };
+            let v4420: bool = (v4370 == 0x2u64);
+            let v4422: bool = v4420;
+            let v4423: bool = v4418 | v4422;
+            let v4424: bool = (v4370 == 0x1u64);
+            let v4425: u64 = 0x1u64 & !v4370;
+            let v4426: bool = (v4425 == 0x0u64);
+            let v4427: bool = !v4426;
+            let v4428: bool = !v4427;
+            let v4429: bool = v4424;
+            let v4430: bool = (v4370 == 0x0u64);
+            let v4431: i64 = if v4408 { 0i64 } else { 1i64 };
+            let v4432: i64 = if v4420 { 0i64 } else { v4431 };
+            let v4433: i64 = if v4424 { (-1i64) } else { v4432 };
+            let v4434: i64 = if v4430 { (-1i64) } else { v4433 };
             let v4436: bool = v4434 == (-1i64);
             let v4437: bool = (-1i64) == v4434;
             let v4438: bool = v4029 & v4437;
@@ -4519,8 +4519,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             if !(!v4392 || (!v4388)) { break 'b FAULT_EVAL; }
             if !(!v4398 || (v4397)) { break 'b FAULT_EVAL; }
             if !(!v4413 || (v4412)) { break 'b FAULT_EVAL; }
-            if !(!v4424 || (v4417)) { break 'b FAULT_EVAL; }
-            if !(!v4431 || (v4430)) { break 'b FAULT_EVAL; }
+            if !(!v4423 || (v4417)) { break 'b FAULT_EVAL; }
+            if !(!v4429 || (v4428)) { break 'b FAULT_EVAL; }
             if !(!v4598 || (v4597)) { break 'b FAULT_EVAL; }
             if !(!v4598 || (v4600 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
             if !(!v4598 || (v4608 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
@@ -4610,20 +4610,20 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v5114: bool = !v5113;
             let v5115: bool = !v5114;
             let v5116: bool = v5106 && v5108;
-            let v5118: i64 = if v5106 { 0i64 } else { 1i64 };
-            let v5119: bool = (v5068 == 0x2u64);
-            let v5121: bool = v5119;
-            let v5122: bool = v5116 | v5121;
-            let v5123: i64 = if v5119 { 0i64 } else { v5118 };
-            let v5124: bool = (v5068 == 0x1u64);
-            let v5125: u64 = 0x1u64 & !v5068;
-            let v5126: bool = (v5125 == 0x0u64);
-            let v5127: bool = !v5126;
-            let v5128: bool = !v5127;
-            let v5129: bool = v5124;
-            let v5130: i64 = if v5124 { (-1i64) } else { v5123 };
-            let v5131: bool = (v5068 == 0x0u64);
-            let v5132: i64 = if v5131 { (-1i64) } else { v5130 };
+            let v5118: bool = (v5068 == 0x2u64);
+            let v5120: bool = v5118;
+            let v5121: bool = v5116 | v5120;
+            let v5122: bool = (v5068 == 0x1u64);
+            let v5123: u64 = 0x1u64 & !v5068;
+            let v5124: bool = (v5123 == 0x0u64);
+            let v5125: bool = !v5124;
+            let v5126: bool = !v5125;
+            let v5127: bool = v5122;
+            let v5128: bool = (v5068 == 0x0u64);
+            let v5129: i64 = if v5106 { 0i64 } else { 1i64 };
+            let v5130: i64 = if v5118 { 0i64 } else { v5129 };
+            let v5131: i64 = if v5122 { (-1i64) } else { v5130 };
+            let v5132: i64 = if v5128 { (-1i64) } else { v5131 };
             let v5134: bool = v5132 == (-1i64);
             let v5135: bool = (-1i64) == v5132;
             let v5136: bool = v4727 & v5135;
@@ -4731,8 +4731,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             if !(!v5090 || (!v5086)) { break 'b FAULT_EVAL; }
             if !(!v5096 || (v5095)) { break 'b FAULT_EVAL; }
             if !(!v5111 || (v5110)) { break 'b FAULT_EVAL; }
-            if !(!v5122 || (v5115)) { break 'b FAULT_EVAL; }
-            if !(!v5129 || (v5128)) { break 'b FAULT_EVAL; }
+            if !(!v5121 || (v5115)) { break 'b FAULT_EVAL; }
+            if !(!v5127 || (v5126)) { break 'b FAULT_EVAL; }
             if !(!v5296 || (v5295)) { break 'b FAULT_EVAL; }
             if !(!v5296 || (v5298 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
             if !(!v5296 || (v5306 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
@@ -4822,20 +4822,20 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v5812: bool = !v5811;
             let v5813: bool = !v5812;
             let v5814: bool = v5804 && v5806;
-            let v5816: i64 = if v5804 { 0i64 } else { 1i64 };
-            let v5817: bool = (v5766 == 0x2u64);
-            let v5819: bool = v5817;
-            let v5820: bool = v5814 | v5819;
-            let v5821: i64 = if v5817 { 0i64 } else { v5816 };
-            let v5822: bool = (v5766 == 0x1u64);
-            let v5823: u64 = 0x1u64 & !v5766;
-            let v5824: bool = (v5823 == 0x0u64);
-            let v5825: bool = !v5824;
-            let v5826: bool = !v5825;
-            let v5827: bool = v5822;
-            let v5828: i64 = if v5822 { (-1i64) } else { v5821 };
-            let v5829: bool = (v5766 == 0x0u64);
-            let v5830: i64 = if v5829 { (-1i64) } else { v5828 };
+            let v5816: bool = (v5766 == 0x2u64);
+            let v5818: bool = v5816;
+            let v5819: bool = v5814 | v5818;
+            let v5820: bool = (v5766 == 0x1u64);
+            let v5821: u64 = 0x1u64 & !v5766;
+            let v5822: bool = (v5821 == 0x0u64);
+            let v5823: bool = !v5822;
+            let v5824: bool = !v5823;
+            let v5825: bool = v5820;
+            let v5826: bool = (v5766 == 0x0u64);
+            let v5827: i64 = if v5804 { 0i64 } else { 1i64 };
+            let v5828: i64 = if v5816 { 0i64 } else { v5827 };
+            let v5829: i64 = if v5820 { (-1i64) } else { v5828 };
+            let v5830: i64 = if v5826 { (-1i64) } else { v5829 };
             let v5832: bool = v5830 == (-1i64);
             let v5833: bool = (-1i64) == v5830;
             let v5834: bool = v5425 & v5833;
@@ -4943,8 +4943,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             if !(!v5788 || (!v5784)) { break 'b FAULT_EVAL; }
             if !(!v5794 || (v5793)) { break 'b FAULT_EVAL; }
             if !(!v5809 || (v5808)) { break 'b FAULT_EVAL; }
-            if !(!v5820 || (v5813)) { break 'b FAULT_EVAL; }
-            if !(!v5827 || (v5826)) { break 'b FAULT_EVAL; }
+            if !(!v5819 || (v5813)) { break 'b FAULT_EVAL; }
+            if !(!v5825 || (v5824)) { break 'b FAULT_EVAL; }
             if !(!v5994 || (v5993)) { break 'b FAULT_EVAL; }
             if !(!v5994 || (v5996 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
             if !(!v5994 || (v6004 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
@@ -5034,20 +5034,20 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v6510: bool = !v6509;
             let v6511: bool = !v6510;
             let v6512: bool = v6502 && v6504;
-            let v6514: i64 = if v6502 { 0i64 } else { 1i64 };
-            let v6515: bool = (v6464 == 0x2u64);
-            let v6517: bool = v6515;
-            let v6518: bool = v6512 | v6517;
-            let v6519: i64 = if v6515 { 0i64 } else { v6514 };
-            let v6520: bool = (v6464 == 0x1u64);
-            let v6521: u64 = 0x1u64 & !v6464;
-            let v6522: bool = (v6521 == 0x0u64);
-            let v6523: bool = !v6522;
-            let v6524: bool = !v6523;
-            let v6525: bool = v6520;
-            let v6526: i64 = if v6520 { (-1i64) } else { v6519 };
-            let v6527: bool = (v6464 == 0x0u64);
-            let v6528: i64 = if v6527 { (-1i64) } else { v6526 };
+            let v6514: bool = (v6464 == 0x2u64);
+            let v6516: bool = v6514;
+            let v6517: bool = v6512 | v6516;
+            let v6518: bool = (v6464 == 0x1u64);
+            let v6519: u64 = 0x1u64 & !v6464;
+            let v6520: bool = (v6519 == 0x0u64);
+            let v6521: bool = !v6520;
+            let v6522: bool = !v6521;
+            let v6523: bool = v6518;
+            let v6524: bool = (v6464 == 0x0u64);
+            let v6525: i64 = if v6502 { 0i64 } else { 1i64 };
+            let v6526: i64 = if v6514 { 0i64 } else { v6525 };
+            let v6527: i64 = if v6518 { (-1i64) } else { v6526 };
+            let v6528: i64 = if v6524 { (-1i64) } else { v6527 };
             let v6530: bool = v6528 == (-1i64);
             let v6531: bool = (-1i64) == v6528;
             let v6532: bool = v6123 & v6531;
@@ -5155,8 +5155,8 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             if !(!v6486 || (!v6482)) { break 'b FAULT_EVAL; }
             if !(!v6492 || (v6491)) { break 'b FAULT_EVAL; }
             if !(!v6507 || (v6506)) { break 'b FAULT_EVAL; }
-            if !(!v6518 || (v6511)) { break 'b FAULT_EVAL; }
-            if !(!v6525 || (v6524)) { break 'b FAULT_EVAL; }
+            if !(!v6517 || (v6511)) { break 'b FAULT_EVAL; }
+            if !(!v6523 || (v6522)) { break 'b FAULT_EVAL; }
             if !(!v6692 || (v6691)) { break 'b FAULT_EVAL; }
             if !(!v6692 || (v6694 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
             if !(!v6692 || (v6702 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
@@ -6360,20 +6360,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1199: bool = !v1198;
             let v1200: bool = !v1199;
             let v1201: bool = v1191 && v1193;
-            let v1203: i64 = if v1191 { 0i64 } else { 1i64 };
-            let v1204: bool = (v1153 == 0x2u64);
-            let v1206: bool = v1204;
-            let v1207: bool = v1201 | v1206;
-            let v1208: i64 = if v1204 { 0i64 } else { v1203 };
-            let v1209: bool = (v1153 == 0x1u64);
-            let v1210: u64 = 0x1u64 & !v1153;
-            let v1211: bool = (v1210 == 0x0u64);
-            let v1212: bool = !v1211;
-            let v1213: bool = !v1212;
-            let v1214: bool = v1209;
-            let v1215: i64 = if v1209 { (-1i64) } else { v1208 };
-            let v1216: bool = (v1153 == 0x0u64);
-            let v1217: i64 = if v1216 { (-1i64) } else { v1215 };
+            let v1203: bool = (v1153 == 0x2u64);
+            let v1205: bool = v1203;
+            let v1206: bool = v1201 | v1205;
+            let v1207: bool = (v1153 == 0x1u64);
+            let v1208: u64 = 0x1u64 & !v1153;
+            let v1209: bool = (v1208 == 0x0u64);
+            let v1210: bool = !v1209;
+            let v1211: bool = !v1210;
+            let v1212: bool = v1207;
+            let v1213: bool = (v1153 == 0x0u64);
+            let v1214: i64 = if v1191 { 0i64 } else { 1i64 };
+            let v1215: i64 = if v1203 { 0i64 } else { v1214 };
+            let v1216: i64 = if v1207 { (-1i64) } else { v1215 };
+            let v1217: i64 = if v1213 { (-1i64) } else { v1216 };
             let v1219: bool = v1217 == (-1i64);
             let v1220: bool = (-1i64) == v1217;
             let v1221: bool = v812 & v1220;
@@ -6478,7 +6478,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let km0: u64 = 1u64;
             let km1: u64 = (km0 * ((v843) as u64).min(1073741824u64)).min(1073741824u64);
             let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
-            if !((!v1160 || (v1159)) && (!v1165 || (v1164)) && (!v1190 || (v1169)) && (!v1175 || (!v1171)) && (!v1181 || (v1180)) && (!v1196 || (v1195)) && (!v1207 || (v1200)) && (!v1214 || (v1213)) && (!v1381 || (v1380))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !((!v1160 || (v1159)) && (!v1165 || (v1164)) && (!v1190 || (v1169)) && (!v1175 || (!v1171)) && (!v1181 || (v1180)) && (!v1196 || (v1195)) && (!v1206 || (v1200)) && (!v1212 || (v1211)) && (!v1381 || (v1380))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
             if !(!v1381 || (v1383 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(!v1381 || (v1391 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(v1462) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
@@ -6594,20 +6594,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1898: bool = !v1897;
             let v1899: bool = !v1898;
             let v1900: bool = v1890 && v1892;
-            let v1902: i64 = if v1890 { 0i64 } else { 1i64 };
-            let v1903: bool = (v1852 == 0x2u64);
-            let v1905: bool = v1903;
-            let v1906: bool = v1900 | v1905;
-            let v1907: i64 = if v1903 { 0i64 } else { v1902 };
-            let v1908: bool = (v1852 == 0x1u64);
-            let v1909: u64 = 0x1u64 & !v1852;
-            let v1910: bool = (v1909 == 0x0u64);
-            let v1911: bool = !v1910;
-            let v1912: bool = !v1911;
-            let v1913: bool = v1908;
-            let v1914: i64 = if v1908 { (-1i64) } else { v1907 };
-            let v1915: bool = (v1852 == 0x0u64);
-            let v1916: i64 = if v1915 { (-1i64) } else { v1914 };
+            let v1902: bool = (v1852 == 0x2u64);
+            let v1904: bool = v1902;
+            let v1905: bool = v1900 | v1904;
+            let v1906: bool = (v1852 == 0x1u64);
+            let v1907: u64 = 0x1u64 & !v1852;
+            let v1908: bool = (v1907 == 0x0u64);
+            let v1909: bool = !v1908;
+            let v1910: bool = !v1909;
+            let v1911: bool = v1906;
+            let v1912: bool = (v1852 == 0x0u64);
+            let v1913: i64 = if v1890 { 0i64 } else { 1i64 };
+            let v1914: i64 = if v1902 { 0i64 } else { v1913 };
+            let v1915: i64 = if v1906 { (-1i64) } else { v1914 };
+            let v1916: i64 = if v1912 { (-1i64) } else { v1915 };
             let v1918: bool = v1916 == (-1i64);
             let v1919: bool = (-1i64) == v1916;
             let v1920: bool = v1511 & v1919;
@@ -6712,7 +6712,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let km0: u64 = 1u64;
             let km1: u64 = (km0 * ((v1542) as u64).min(1073741824u64)).min(1073741824u64);
             let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
-            if !((!v1859 || (v1858)) && (!v1864 || (v1863)) && (!v1889 || (v1868)) && (!v1874 || (!v1870)) && (!v1880 || (v1879)) && (!v1895 || (v1894)) && (!v1906 || (v1899)) && (!v1913 || (v1912)) && (!v2080 || (v2079))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !((!v1859 || (v1858)) && (!v1864 || (v1863)) && (!v1889 || (v1868)) && (!v1874 || (!v1870)) && (!v1880 || (v1879)) && (!v1895 || (v1894)) && (!v1905 || (v1899)) && (!v1911 || (v1910)) && (!v2080 || (v2079))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
             if !(!v2080 || (v2082 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(!v2080 || (v2090 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(v2161) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
@@ -6828,20 +6828,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v2597: bool = !v2596;
             let v2598: bool = !v2597;
             let v2599: bool = v2589 && v2591;
-            let v2601: i64 = if v2589 { 0i64 } else { 1i64 };
-            let v2602: bool = (v2551 == 0x2u64);
-            let v2604: bool = v2602;
-            let v2605: bool = v2599 | v2604;
-            let v2606: i64 = if v2602 { 0i64 } else { v2601 };
-            let v2607: bool = (v2551 == 0x1u64);
-            let v2608: u64 = 0x1u64 & !v2551;
-            let v2609: bool = (v2608 == 0x0u64);
-            let v2610: bool = !v2609;
-            let v2611: bool = !v2610;
-            let v2612: bool = v2607;
-            let v2613: i64 = if v2607 { (-1i64) } else { v2606 };
-            let v2614: bool = (v2551 == 0x0u64);
-            let v2615: i64 = if v2614 { (-1i64) } else { v2613 };
+            let v2601: bool = (v2551 == 0x2u64);
+            let v2603: bool = v2601;
+            let v2604: bool = v2599 | v2603;
+            let v2605: bool = (v2551 == 0x1u64);
+            let v2606: u64 = 0x1u64 & !v2551;
+            let v2607: bool = (v2606 == 0x0u64);
+            let v2608: bool = !v2607;
+            let v2609: bool = !v2608;
+            let v2610: bool = v2605;
+            let v2611: bool = (v2551 == 0x0u64);
+            let v2612: i64 = if v2589 { 0i64 } else { 1i64 };
+            let v2613: i64 = if v2601 { 0i64 } else { v2612 };
+            let v2614: i64 = if v2605 { (-1i64) } else { v2613 };
+            let v2615: i64 = if v2611 { (-1i64) } else { v2614 };
             let v2617: bool = v2615 == (-1i64);
             let v2618: bool = (-1i64) == v2615;
             let v2619: bool = v2210 & v2618;
@@ -6946,7 +6946,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let km0: u64 = 1u64;
             let km1: u64 = (km0 * ((v2241) as u64).min(1073741824u64)).min(1073741824u64);
             let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
-            if !((!v2558 || (v2557)) && (!v2563 || (v2562)) && (!v2588 || (v2567)) && (!v2573 || (!v2569)) && (!v2579 || (v2578)) && (!v2594 || (v2593)) && (!v2605 || (v2598)) && (!v2612 || (v2611)) && (!v2779 || (v2778))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !((!v2558 || (v2557)) && (!v2563 || (v2562)) && (!v2588 || (v2567)) && (!v2573 || (!v2569)) && (!v2579 || (v2578)) && (!v2594 || (v2593)) && (!v2604 || (v2598)) && (!v2610 || (v2609)) && (!v2779 || (v2778))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
             if !(!v2779 || (v2781 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(!v2779 || (v2789 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(v2860) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
@@ -7062,20 +7062,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v3296: bool = !v3295;
             let v3297: bool = !v3296;
             let v3298: bool = v3288 && v3290;
-            let v3300: i64 = if v3288 { 0i64 } else { 1i64 };
-            let v3301: bool = (v3250 == 0x2u64);
-            let v3303: bool = v3301;
-            let v3304: bool = v3298 | v3303;
-            let v3305: i64 = if v3301 { 0i64 } else { v3300 };
-            let v3306: bool = (v3250 == 0x1u64);
-            let v3307: u64 = 0x1u64 & !v3250;
-            let v3308: bool = (v3307 == 0x0u64);
-            let v3309: bool = !v3308;
-            let v3310: bool = !v3309;
-            let v3311: bool = v3306;
-            let v3312: i64 = if v3306 { (-1i64) } else { v3305 };
-            let v3313: bool = (v3250 == 0x0u64);
-            let v3314: i64 = if v3313 { (-1i64) } else { v3312 };
+            let v3300: bool = (v3250 == 0x2u64);
+            let v3302: bool = v3300;
+            let v3303: bool = v3298 | v3302;
+            let v3304: bool = (v3250 == 0x1u64);
+            let v3305: u64 = 0x1u64 & !v3250;
+            let v3306: bool = (v3305 == 0x0u64);
+            let v3307: bool = !v3306;
+            let v3308: bool = !v3307;
+            let v3309: bool = v3304;
+            let v3310: bool = (v3250 == 0x0u64);
+            let v3311: i64 = if v3288 { 0i64 } else { 1i64 };
+            let v3312: i64 = if v3300 { 0i64 } else { v3311 };
+            let v3313: i64 = if v3304 { (-1i64) } else { v3312 };
+            let v3314: i64 = if v3310 { (-1i64) } else { v3313 };
             let v3316: bool = v3314 == (-1i64);
             let v3317: bool = (-1i64) == v3314;
             let v3318: bool = v2909 & v3317;
@@ -7180,7 +7180,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let km0: u64 = 1u64;
             let km1: u64 = (km0 * ((v2940) as u64).min(1073741824u64)).min(1073741824u64);
             let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
-            if !((!v3257 || (v3256)) && (!v3262 || (v3261)) && (!v3287 || (v3266)) && (!v3272 || (!v3268)) && (!v3278 || (v3277)) && (!v3293 || (v3292)) && (!v3304 || (v3297)) && (!v3311 || (v3310)) && (!v3478 || (v3477))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !((!v3257 || (v3256)) && (!v3262 || (v3261)) && (!v3287 || (v3266)) && (!v3272 || (!v3268)) && (!v3278 || (v3277)) && (!v3293 || (v3292)) && (!v3303 || (v3297)) && (!v3309 || (v3308)) && (!v3478 || (v3477))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
             if !(!v3478 || (v3480 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(!v3478 || (v3488 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(v3559) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
@@ -7330,20 +7330,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v4416: bool = !v4415;
             let v4417: bool = !v4416;
             let v4418: bool = v4408 && v4410;
-            let v4420: i64 = if v4408 { 0i64 } else { 1i64 };
-            let v4421: bool = (v4370 == 0x2u64);
-            let v4423: bool = v4421;
-            let v4424: bool = v4418 | v4423;
-            let v4425: i64 = if v4421 { 0i64 } else { v4420 };
-            let v4426: bool = (v4370 == 0x1u64);
-            let v4427: u64 = 0x1u64 & !v4370;
-            let v4428: bool = (v4427 == 0x0u64);
-            let v4429: bool = !v4428;
-            let v4430: bool = !v4429;
-            let v4431: bool = v4426;
-            let v4432: i64 = if v4426 { (-1i64) } else { v4425 };
-            let v4433: bool = (v4370 == 0x0u64);
-            let v4434: i64 = if v4433 { (-1i64) } else { v4432 };
+            let v4420: bool = (v4370 == 0x2u64);
+            let v4422: bool = v4420;
+            let v4423: bool = v4418 | v4422;
+            let v4424: bool = (v4370 == 0x1u64);
+            let v4425: u64 = 0x1u64 & !v4370;
+            let v4426: bool = (v4425 == 0x0u64);
+            let v4427: bool = !v4426;
+            let v4428: bool = !v4427;
+            let v4429: bool = v4424;
+            let v4430: bool = (v4370 == 0x0u64);
+            let v4431: i64 = if v4408 { 0i64 } else { 1i64 };
+            let v4432: i64 = if v4420 { 0i64 } else { v4431 };
+            let v4433: i64 = if v4424 { (-1i64) } else { v4432 };
+            let v4434: i64 = if v4430 { (-1i64) } else { v4433 };
             let v4436: bool = v4434 == (-1i64);
             let v4437: bool = (-1i64) == v4434;
             let v4438: bool = v4029 & v4437;
@@ -7448,7 +7448,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let km0: u64 = 1u64;
             let km1: u64 = (km0 * ((v4060) as u64).min(1073741824u64)).min(1073741824u64);
             let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
-            if !((!v4377 || (v4376)) && (!v4382 || (v4381)) && (!v4407 || (v4386)) && (!v4392 || (!v4388)) && (!v4398 || (v4397)) && (!v4413 || (v4412)) && (!v4424 || (v4417)) && (!v4431 || (v4430)) && (!v4598 || (v4597))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !((!v4377 || (v4376)) && (!v4382 || (v4381)) && (!v4407 || (v4386)) && (!v4392 || (!v4388)) && (!v4398 || (v4397)) && (!v4413 || (v4412)) && (!v4423 || (v4417)) && (!v4429 || (v4428)) && (!v4598 || (v4597))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
             if !(!v4598 || (v4600 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(!v4598 || (v4608 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(v4679) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
@@ -7563,20 +7563,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v5114: bool = !v5113;
             let v5115: bool = !v5114;
             let v5116: bool = v5106 && v5108;
-            let v5118: i64 = if v5106 { 0i64 } else { 1i64 };
-            let v5119: bool = (v5068 == 0x2u64);
-            let v5121: bool = v5119;
-            let v5122: bool = v5116 | v5121;
-            let v5123: i64 = if v5119 { 0i64 } else { v5118 };
-            let v5124: bool = (v5068 == 0x1u64);
-            let v5125: u64 = 0x1u64 & !v5068;
-            let v5126: bool = (v5125 == 0x0u64);
-            let v5127: bool = !v5126;
-            let v5128: bool = !v5127;
-            let v5129: bool = v5124;
-            let v5130: i64 = if v5124 { (-1i64) } else { v5123 };
-            let v5131: bool = (v5068 == 0x0u64);
-            let v5132: i64 = if v5131 { (-1i64) } else { v5130 };
+            let v5118: bool = (v5068 == 0x2u64);
+            let v5120: bool = v5118;
+            let v5121: bool = v5116 | v5120;
+            let v5122: bool = (v5068 == 0x1u64);
+            let v5123: u64 = 0x1u64 & !v5068;
+            let v5124: bool = (v5123 == 0x0u64);
+            let v5125: bool = !v5124;
+            let v5126: bool = !v5125;
+            let v5127: bool = v5122;
+            let v5128: bool = (v5068 == 0x0u64);
+            let v5129: i64 = if v5106 { 0i64 } else { 1i64 };
+            let v5130: i64 = if v5118 { 0i64 } else { v5129 };
+            let v5131: i64 = if v5122 { (-1i64) } else { v5130 };
+            let v5132: i64 = if v5128 { (-1i64) } else { v5131 };
             let v5134: bool = v5132 == (-1i64);
             let v5135: bool = (-1i64) == v5132;
             let v5136: bool = v4727 & v5135;
@@ -7681,7 +7681,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let km0: u64 = 1u64;
             let km1: u64 = (km0 * ((v4758) as u64).min(1073741824u64)).min(1073741824u64);
             let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
-            if !((!v5075 || (v5074)) && (!v5080 || (v5079)) && (!v5105 || (v5084)) && (!v5090 || (!v5086)) && (!v5096 || (v5095)) && (!v5111 || (v5110)) && (!v5122 || (v5115)) && (!v5129 || (v5128)) && (!v5296 || (v5295))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !((!v5075 || (v5074)) && (!v5080 || (v5079)) && (!v5105 || (v5084)) && (!v5090 || (!v5086)) && (!v5096 || (v5095)) && (!v5111 || (v5110)) && (!v5121 || (v5115)) && (!v5127 || (v5126)) && (!v5296 || (v5295))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
             if !(!v5296 || (v5298 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(!v5296 || (v5306 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(v5377) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
@@ -7796,20 +7796,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v5812: bool = !v5811;
             let v5813: bool = !v5812;
             let v5814: bool = v5804 && v5806;
-            let v5816: i64 = if v5804 { 0i64 } else { 1i64 };
-            let v5817: bool = (v5766 == 0x2u64);
-            let v5819: bool = v5817;
-            let v5820: bool = v5814 | v5819;
-            let v5821: i64 = if v5817 { 0i64 } else { v5816 };
-            let v5822: bool = (v5766 == 0x1u64);
-            let v5823: u64 = 0x1u64 & !v5766;
-            let v5824: bool = (v5823 == 0x0u64);
-            let v5825: bool = !v5824;
-            let v5826: bool = !v5825;
-            let v5827: bool = v5822;
-            let v5828: i64 = if v5822 { (-1i64) } else { v5821 };
-            let v5829: bool = (v5766 == 0x0u64);
-            let v5830: i64 = if v5829 { (-1i64) } else { v5828 };
+            let v5816: bool = (v5766 == 0x2u64);
+            let v5818: bool = v5816;
+            let v5819: bool = v5814 | v5818;
+            let v5820: bool = (v5766 == 0x1u64);
+            let v5821: u64 = 0x1u64 & !v5766;
+            let v5822: bool = (v5821 == 0x0u64);
+            let v5823: bool = !v5822;
+            let v5824: bool = !v5823;
+            let v5825: bool = v5820;
+            let v5826: bool = (v5766 == 0x0u64);
+            let v5827: i64 = if v5804 { 0i64 } else { 1i64 };
+            let v5828: i64 = if v5816 { 0i64 } else { v5827 };
+            let v5829: i64 = if v5820 { (-1i64) } else { v5828 };
+            let v5830: i64 = if v5826 { (-1i64) } else { v5829 };
             let v5832: bool = v5830 == (-1i64);
             let v5833: bool = (-1i64) == v5830;
             let v5834: bool = v5425 & v5833;
@@ -7914,7 +7914,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let km0: u64 = 1u64;
             let km1: u64 = (km0 * ((v5456) as u64).min(1073741824u64)).min(1073741824u64);
             let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
-            if !((!v5773 || (v5772)) && (!v5778 || (v5777)) && (!v5803 || (v5782)) && (!v5788 || (!v5784)) && (!v5794 || (v5793)) && (!v5809 || (v5808)) && (!v5820 || (v5813)) && (!v5827 || (v5826)) && (!v5994 || (v5993))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !((!v5773 || (v5772)) && (!v5778 || (v5777)) && (!v5803 || (v5782)) && (!v5788 || (!v5784)) && (!v5794 || (v5793)) && (!v5809 || (v5808)) && (!v5819 || (v5813)) && (!v5825 || (v5824)) && (!v5994 || (v5993))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
             if !(!v5994 || (v5996 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(!v5994 || (v6004 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(v6075) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
@@ -8029,20 +8029,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v6510: bool = !v6509;
             let v6511: bool = !v6510;
             let v6512: bool = v6502 && v6504;
-            let v6514: i64 = if v6502 { 0i64 } else { 1i64 };
-            let v6515: bool = (v6464 == 0x2u64);
-            let v6517: bool = v6515;
-            let v6518: bool = v6512 | v6517;
-            let v6519: i64 = if v6515 { 0i64 } else { v6514 };
-            let v6520: bool = (v6464 == 0x1u64);
-            let v6521: u64 = 0x1u64 & !v6464;
-            let v6522: bool = (v6521 == 0x0u64);
-            let v6523: bool = !v6522;
-            let v6524: bool = !v6523;
-            let v6525: bool = v6520;
-            let v6526: i64 = if v6520 { (-1i64) } else { v6519 };
-            let v6527: bool = (v6464 == 0x0u64);
-            let v6528: i64 = if v6527 { (-1i64) } else { v6526 };
+            let v6514: bool = (v6464 == 0x2u64);
+            let v6516: bool = v6514;
+            let v6517: bool = v6512 | v6516;
+            let v6518: bool = (v6464 == 0x1u64);
+            let v6519: u64 = 0x1u64 & !v6464;
+            let v6520: bool = (v6519 == 0x0u64);
+            let v6521: bool = !v6520;
+            let v6522: bool = !v6521;
+            let v6523: bool = v6518;
+            let v6524: bool = (v6464 == 0x0u64);
+            let v6525: i64 = if v6502 { 0i64 } else { 1i64 };
+            let v6526: i64 = if v6514 { 0i64 } else { v6525 };
+            let v6527: i64 = if v6518 { (-1i64) } else { v6526 };
+            let v6528: i64 = if v6524 { (-1i64) } else { v6527 };
             let v6530: bool = v6528 == (-1i64);
             let v6531: bool = (-1i64) == v6528;
             let v6532: bool = v6123 & v6531;
@@ -8147,7 +8147,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let km0: u64 = 1u64;
             let km1: u64 = (km0 * ((v6154) as u64).min(1073741824u64)).min(1073741824u64);
             let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
-            if !((!v6471 || (v6470)) && (!v6476 || (v6475)) && (!v6501 || (v6480)) && (!v6486 || (!v6482)) && (!v6492 || (v6491)) && (!v6507 || (v6506)) && (!v6518 || (v6511)) && (!v6525 || (v6524)) && (!v6692 || (v6691))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !((!v6471 || (v6470)) && (!v6476 || (v6475)) && (!v6501 || (v6480)) && (!v6486 || (!v6482)) && (!v6492 || (v6491)) && (!v6507 || (v6506)) && (!v6517 || (v6511)) && (!v6523 || (v6522)) && (!v6692 || (v6691))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
             if !(!v6692 || (v6694 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(!v6692 || (v6702 != u64::MAX)) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             if !(v6773) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }

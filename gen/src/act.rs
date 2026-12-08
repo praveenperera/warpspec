@@ -110,6 +110,68 @@ impl From<Vec<Cx>> for Walk<'_> {
 /// interned values walks the set in one family slot rather than a slot per member
 const FAMILY_CONST_MIN: usize = 64;
 
+/// Structural equality of two staged values on branches sharing the same prefix, conservative
+/// (returns false for complex wrappers so callers fall back to `select`)
+fn same_staged(a: &V, b: &V) -> bool {
+    match (a, b) {
+        (V::C(x), V::C(y)) => x == y,
+        (V::I(x), V::I(y)) | (V::B(x), V::B(y)) | (V::H(x), V::H(y)) => x == y,
+        (V::E(ux, x), V::E(uy, y)) => Rc::ptr_eq(ux, uy) && x == y,
+        (V::Set(ux, x), V::Set(uy, y)) => Rc::ptr_eq(ux, uy) && x == y,
+        (V::Seq(tx, x, rx), V::Seq(ty, y, ry)) => Rc::ptr_eq(tx, ty) && x == y && rx == ry,
+        (V::Sparse(tx, cx, sx), V::Sparse(ty, cy, sy)) => {
+            Rc::ptr_eq(tx, ty) && cx == cy && sx == sy
+        }
+        (V::Tup(xs), V::Tup(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_staged(x, y))
+        }
+        (V::Rec(xs), V::Rec(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|((kx, vx), (ky, vy))| kx == ky && same_staged(vx, vy))
+        }
+        (V::Fun(xs), V::Fun(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|((kx, vx), (ky, vy))| kx == ky && same_staged(vx, vy))
+        }
+        (V::Var(ux, ix, xs), V::Var(uy, iy, ys)) => {
+            Rc::ptr_eq(ux, uy)
+                && ix == iy
+                && xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|((kx, vx), (ky, vy))| kx == ky && same_staged(vx, vy))
+        }
+        (
+            V::Map {
+                keys: kx,
+                dom: dx,
+                vals: vx,
+                repr: rx,
+            },
+            V::Map {
+                keys: ky,
+                dom: dy,
+                vals: vy,
+                repr: ry,
+            },
+        ) => {
+            Rc::ptr_eq(kx, ky)
+                && dx == dy
+                && rx == ry
+                && vx.len() == vy.len()
+                && vx.iter().zip(vy).all(|(x, y)| same_staged(x, y))
+        }
+        _ => false,
+    }
+}
+
 /// The code of an integer value
 fn int_code(v: &V) -> String {
     match v {
@@ -886,6 +948,7 @@ impl<'a> Gen<'a> {
         if (may <= unroll && copies() <= FAMILY_COPY_BYTES) || br.family.len() >= FAMILY_LEVELS {
             if may > WITNESS_ELEMS && br.cursor.is_none() {
                 self.unrolled_members.set(true);
+                crate::stage::UNROLLED_MEMBERS.with(|u| u.set(true));
             }
             return Ok(None);
         }
@@ -1200,6 +1263,7 @@ impl<'a> Gen<'a> {
             return Ok(out.into());
         };
         for x in init {
+            self.charge_clone(&br)?;
             out.extend(self.force(self.enumerate_cont(x, env, br.clone(), cont)?)?);
             self.within_cap(&out)?;
         }
@@ -1319,15 +1383,69 @@ impl<'a> Gen<'a> {
             && self.rt.probe(|| self.h_bounds(br, env, bounds)).0 == Ok(true)
     }
 
-    /// Fails, and sets `over_cap`, where a conjunction has forked into more branches than
-    /// `branch_cap` allows
+    /// Fails, and sets `over_cap`, where a conjunction has forked into more branches or more
+    /// staged statements than the active cap allows, or where staging has passed `MAX_TEMPS`
     pub(super) fn within_cap(&self, brs: &[Cx]) -> R<()> {
+        let step_fallback = self.branch_cap.get() < usize::MAX;
         if brs.len() > self.branch_cap.get() {
             self.over_cap.set(true);
             return Err(format!(
                 "a conjunction forks into over {} branches",
                 self.branch_cap.get()
             ));
+        }
+        if self.over_temps() {
+            return Err(self.over_temps_err());
+        }
+        if brs.first().is_some_and(|b| b.init) {
+            return Ok(());
+        }
+        let stmts: usize = brs.iter().map(|b| b.stmts.len()).sum();
+        if stmts > self.branch_stmt_cap.get() {
+            if step_fallback {
+                self.over_cap.set(true);
+                return Err(format!(
+                    "a conjunction forks into over {} staged statements across {} branches",
+                    self.branch_stmt_cap.get(),
+                    brs.len()
+                ));
+            }
+            return Err(format!(
+                "staged code passed {} temporaries across {} branches: runtime set operations unroll per element",
+                self.branch_stmt_cap.get(),
+                brs.len()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Charges cloning `br` against the walk's cumulative statement-clone budget so repeated
+    /// forks over heavy contexts stop before exhausting memory
+    fn charge_clone(&self, br: &Cx) -> R<()> {
+        if br.init {
+            return Ok(());
+        }
+        let step_fallback = self.branch_cap.get() < usize::MAX;
+        let limit = if step_fallback {
+            self.branch_stmt_cap.get().saturating_mul(2)
+        } else {
+            crate::stage::MAX_BRANCH_WORK
+        };
+        let work = self.branch_work.get().saturating_add(br.stmts.len() + 1);
+        self.branch_work.set(work);
+        if work > limit {
+            if step_fallback {
+                self.over_cap.set(true);
+                return Err(format!(
+                    "a conjunction cloned over {limit} staged statements"
+                ));
+            }
+            return Err(format!(
+                "staged code passed {limit} cloned temporaries across action branches: runtime set operations unroll per element"
+            ));
+        }
+        if self.over_temps() {
+            return Err(self.over_temps_err());
         }
         Ok(())
     }
@@ -1520,7 +1638,7 @@ impl<'a> Gen<'a> {
         br.assigns = pinned;
         // a value staged reading the primed variables read the assignments before the
         // composition, which A does not see
-        br.memo.retain(|_, m| !m.used_prime());
+        br.memo_retain(|_, m| !m.used_prime());
         let levels = br.step_levels;
         br.step_levels = levels.first();
         // TLC builds A's successors with its successor walk, under ENABLED too, and searches
@@ -1597,7 +1715,7 @@ impl<'a> Gen<'a> {
             b0.changed = changed;
             b0.step_levels = levels.second();
             b0.src = None;
-            b0.memo.clear();
+            b0.memo_clear();
             b0.used_prime = false;
             // the conjuncts after the composition, which `cont` runs next, are outside B and
             // may compose again, though uncounted as in A's walk
@@ -1690,11 +1808,13 @@ impl<'a> Gen<'a> {
         let (outer, witness) = (br.family.len(), br.witness);
         if let Some((b, e2)) = fam {
             let snap = self.snap_enum();
+            let base = (!witness && !br.init).then(|| b.clone());
             let new: Vec<usize> = b.family[outer..].iter().map(|l| l.id).collect();
             // each branch is a slot that walks the domain on its own, all its members before
             // the next branch's, where TLC tries every branch at a member before the next
             // member; running with `cont` ensures a branching later conjunct or `\A` instance
-            // splits `new` here and forces unrolling in TLC's per-member order
+            // splits `new` here and either folds into an inner arm level or unrolls in TLC's
+            // per-member order
             let one_slot = |out: &[Cx]| {
                 witness
                     || new.iter().all(|&id| {
@@ -1711,16 +1831,24 @@ impl<'a> Gen<'a> {
             self.in_family_trial.set(was_trial);
             if let Ok(out) = res
                 && !out.iter().any(|b| b.collapsed || b.failed.is_some())
-                && one_slot(&out)
             {
-                if !self.cont.get() && !was_trial {
-                    for b in &out {
-                        if !b.dead && b.failed.is_none() && !b.witness && !b.ghost {
-                            b.touch_assigned();
+                let kept = if one_slot(&out) {
+                    Some(out)
+                } else if let Some(base) = &base {
+                    self.fold_family_branches(base, outer, site, out)?
+                } else {
+                    None
+                };
+                if let Some(out) = kept {
+                    if !self.cont.get() && !was_trial {
+                        for b in &out {
+                            if !b.dead && b.failed.is_none() && !b.witness && !b.ghost {
+                                b.touch_assigned();
+                            }
                         }
                     }
+                    return Ok(out.into());
                 }
-                return Ok(out.into());
             }
             self.restore_enum(&snap);
         }
@@ -1741,12 +1869,14 @@ impl<'a> Gen<'a> {
         let mut out = Vec::new();
         let n = combos.len();
         for (i, (e2, g, lab)) in combos.into_iter().enumerate() {
+            self.charge_clone(&b0)?;
             let constant = matches!(g, V::C(CV::Bool(true)));
             let Some(mut b) = self.guard(b0.clone(), g)? else {
                 continue;
             };
             if b.dead {
                 out.push(b);
+                self.within_cap(&out)?;
                 continue;
             }
             b.label.extend(lab);
@@ -1757,8 +1887,244 @@ impl<'a> Gen<'a> {
                 return Ok(Walk::after(out, w));
             }
             out.extend(self.force(w)?);
+            self.within_cap(&out)?;
         }
         Ok(out.into())
+    }
+
+    /// Folds the `k >= 2` branches produced by a family-loop trial into a single family slot
+    /// by adding an innermost odometer level `arm \in 0..k-1`, so the slot visits
+    /// `(member_0, arm_0), ..., (member_0, arm_{k-1}), (member_1, arm_0), ...` in TLC's
+    /// exact per-member order without unrolling the outer domain. Returns `Ok(None)` when
+    /// any branch uses a feature that cannot be multiplexed across arms, letting the caller
+    /// fall back to unrolling
+    fn fold_family_branches(
+        &self,
+        base: &Cx,
+        outer: usize,
+        site: usize,
+        out: Vec<Cx>,
+    ) -> R<Option<Vec<Cx>>> {
+        if base.init || base.witness || base.cursor.is_some() {
+            return Ok(None);
+        }
+        let mut live = Vec::with_capacity(out.len());
+        for b in out {
+            if b.family.len() != base.family.len()
+                || !b.family.iter().zip(&base.family).all(|(x, y)| x.id == y.id)
+            {
+                return Ok(None);
+            }
+            if b.dead {
+                if !b.err_at.is_empty()
+                    || !b.effects.run().is_empty()
+                    || !b.effects.start().is_empty()
+                {
+                    return Ok(None);
+                }
+                continue;
+            }
+            live.push(b);
+        }
+        if live.len() <= 1 {
+            return Ok(Some(live));
+        }
+        const MAX_FOLD_ARMS: usize = 64;
+        if live.len() > MAX_FOLD_ARMS || base.family.len() >= FAMILY_LEVELS {
+            return Ok(None);
+        }
+        if base.err_at.iter().any(|e| e.3 > outer) {
+            return Ok(None);
+        }
+        let first_act = &live[0].act.name;
+        let base_fn_norms = base.fn_norms.as_ref().map(Rc::as_ptr);
+        for b in &live {
+            if b.ghost
+                || b.probe
+                || b.collapsed
+                || b.failed.is_some()
+                || !b.effects.run().is_empty()
+                || !b.effects.start().is_empty()
+                || !b.mult.is_empty()
+                || b.composed_from.is_some()
+                || b.cdot_second
+                || b.cdot_inner
+                || b.truncs != base.truncs
+                || b.cut.len() != base.cut.len()
+                || b.stored_fn_norms.len() != base.stored_fn_norms.len()
+                || b.fn_norms.as_ref().map(Rc::as_ptr) != base_fn_norms
+                || &b.act.name != first_act
+                || (self.has_view && b.view_assigned_deps.is_some())
+                || b.stmts.len() < base.stmts.len()
+                || b.checks.len() < base.checks.len()
+                || b.pre.len() < base.pre.len()
+                || b.post.len() < base.post.len()
+                || b.err_at.len() < base.err_at.len()
+            {
+                return Ok(None);
+            }
+            if b.stmts[base.stmts.len()..].iter().any(|s| !s.reusable) {
+                return Ok(None);
+            }
+            let b_full = (
+                b.pre.len(),
+                b.post.len(),
+                b.family.len(),
+                b.effects.run().len(),
+            );
+            if b.err_at[base.err_at.len()..]
+                .iter()
+                .any(|e| (e.1, e.2, e.3, e.4) != b_full)
+            {
+                return Ok(None);
+            }
+            if b.assigns.len() != live[0].assigns.len()
+                || !b.assigns.keys().eq(live[0].assigns.keys())
+            {
+                return Ok(None);
+            }
+        }
+
+        let mut merged = base.clone();
+        merged.memo_clear();
+        merged.cache.clear();
+        let mut seen_temps: HashSet<crate::stage::temp::Temp> =
+            merged.stmts.iter().map(|s| s.name).collect();
+        for b in &live {
+            for s in &b.stmts[base.stmts.len()..] {
+                if seen_temps.insert(s.name) {
+                    merged.stmts.push(s.clone());
+                }
+            }
+            merged.vars_read.extend(b.vars_read.iter().cloned());
+            merged.used_prime |= b.used_prime;
+        }
+
+        let j = merged.family.len();
+        let hi = (live.len() - 1) as i64;
+        let arm_v = self.ti(
+            &mut merged,
+            format!("if it[{j}] == 0 {{ 0i64 }} else {{ (it[{j}] - 1) as i64 }}"),
+            Some((0, hi)),
+        );
+        let V::I(arm) = &arm_v else { unreachable!() };
+        let arm = arm.clone();
+        let next = format!("if {arm} < {hi}i64 {{ ({arm} + 2) as u64 }} else {{ 0u64 }}");
+        merged
+            .family
+            .push(self.loop_level(site, arm.clone(), "true".into(), next));
+
+        let mut arm_guard: Option<String> = None;
+        for (i, b) in live.iter().enumerate().rev() {
+            let extra: Vec<&str> = b.pre[base.pre.len()..]
+                .iter()
+                .chain(&b.post[base.post.len()..])
+                .map(String::as_str)
+                .collect();
+            let g = if extra.is_empty() {
+                "true".to_string()
+            } else {
+                format!("({})", extra.join(" && "))
+            };
+            arm_guard = Some(match arm_guard {
+                None => g,
+                Some(rest) => format!("if {arm} == {i}i64 {{ {g} }} else {{ {rest} }}"),
+            });
+        }
+        if let Some(g) = arm_guard
+            && g != "true"
+        {
+            let g_tmp = self.t(&mut merged, "bool", g);
+            merged.post.push(g_tmp);
+        }
+
+        let full_after = (
+            merged.pre.len(),
+            merged.post.len(),
+            merged.family.len(),
+            merged.effects.run().len(),
+        );
+        for (i, b) in live.iter().enumerate() {
+            for (idx, (c, kind)) in b.checks.iter().enumerate() {
+                let is_new = idx >= base.checks.len() || b.checks[idx] != base.checks[idx];
+                if !is_new || c == "true" {
+                    continue;
+                }
+                let guarded = self.t(&mut merged, "bool", format!("({arm} != {i}i64) || ({c})"));
+                let check_ix = merged.checks.len();
+                merged.checks.push((guarded.clone(), *kind));
+                if kind.raises() {
+                    merged.err_at.push((
+                        guarded,
+                        full_after.0,
+                        full_after.1,
+                        full_after.2,
+                        full_after.3,
+                        *kind,
+                        check_ix,
+                    ));
+                }
+            }
+        }
+
+        let vars: Vec<String> = live[0].assigns.keys().cloned().collect();
+        merged.assigns.clear();
+        merged.keeps.clear();
+        merged.assigned_sets.clear();
+        for var in vars {
+            let vals: Vec<&V> = live.iter().map(|b| &b.assigns[&var]).collect();
+            let all_same = vals.windows(2).all(|w| same_staged(w[0], w[1]));
+            if all_same {
+                merged.assigns.insert(var.clone(), vals[0].clone());
+                if live.iter().all(|b| b.keeps.contains(&var)) {
+                    merged.keeps.insert(var.clone());
+                }
+                if let Some(a0) = live[0].assigned_sets.get(&var) {
+                    let all_same_set = live.iter().all(|b| match (a0, b.assigned_sets.get(&var)) {
+                        (AssignedSet::Built(x), Some(AssignedSet::Built(y))) => Rc::ptr_eq(x, y),
+                        (AssignedSet::Held(x), Some(AssignedSet::Held(y))) => Rc::ptr_eq(x, y),
+                        (AssignedSet::LazyFlat, Some(AssignedSet::LazyFlat))
+                        | (AssignedSet::Normalized, Some(AssignedSet::Normalized))
+                        | (AssignedSet::Opaque, Some(AssignedSet::Opaque)) => true,
+                        _ => false,
+                    });
+                    let all_flat = live.iter().all(|b| {
+                        matches!(
+                            b.assigned_sets.get(&var),
+                            Some(
+                                AssignedSet::Built(_)
+                                    | AssignedSet::LazyFlat
+                                    | AssignedSet::Normalized
+                            )
+                        )
+                    });
+                    if all_same_set {
+                        merged.assigned_sets.insert(var, a0.clone());
+                    } else if all_flat {
+                        merged.assigned_sets.insert(var, AssignedSet::LazyFlat);
+                    } else {
+                        merged.assigned_sets.insert(var, AssignedSet::Opaque);
+                    }
+                }
+            } else {
+                if vals.iter().any(|v| self.has_deferred_set(v)) {
+                    return Ok(None);
+                }
+                let mut acc = vals[live.len() - 1].clone();
+                for i in (0..live.len() - 1).rev() {
+                    let eq = self.t(&mut merged, "bool", format!("{arm} == {i}i64"));
+                    acc = match self.select(&mut merged, &V::B(eq), vals[i].clone(), acc) {
+                        Ok(v) => v,
+                        Err(_) => return Ok(None),
+                    };
+                }
+                merged.assigns.insert(var.clone(), acc);
+                if live.iter().any(|b| b.assigned_sets.contains_key(&var)) {
+                    merged.assigned_sets.insert(var, AssignedSet::Opaque);
+                }
+            }
+        }
+        Ok(Some(vec![merged]))
     }
 
     // TLC walks an action-level \A as the conjunction of its instances, each one
@@ -1825,6 +2191,7 @@ impl<'a> Gen<'a> {
                     return Ok(Walk::after(out, self.enumerate_cont(x, env, b, cont)?));
                 }
                 out.extend(self.force(self.enumerate_cont(x, env, b, cont)?)?);
+                self.within_cap(&out)?;
             }
             let ncv = self.not(&mut b0, cv)?;
             b0.used_prime = used;
@@ -2272,8 +2639,10 @@ impl<'a> Gen<'a> {
             V::C(CV::Bool(false)) => other(b0),
             _ => {
                 let mut out = Vec::new();
+                self.charge_clone(&b0)?;
                 if let Some(x) = self.guard(b0.clone(), cv.clone())? {
                     out.extend(self.force(self.enumerate_cont(a, env, x, cont)?)?);
+                    self.within_cap(&out)?;
                 }
                 let used = b0.used_prime;
                 let mut b1 = b0;
@@ -2402,6 +2771,7 @@ impl<'a> Gen<'a> {
             let first = self.and(&mut b0, none_before.clone(), g.clone())?;
             let ng = self.not(&mut b0, g)?;
             none_before = self.and(&mut b0, none_before, ng)?;
+            self.charge_clone(&b0)?;
             let Some(b) = self.guard(b0.clone(), first)? else {
                 continue;
             };

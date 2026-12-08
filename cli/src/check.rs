@@ -2546,6 +2546,9 @@ pub(crate) fn without_trace(
     }
     match found {
         Some(found) => {
+            if found.replay.is_some() {
+                crate::gpu_sim::adjust_next_overflow_generated(report, &found.verdict);
+            }
             note_to(
                 report,
                 opts,

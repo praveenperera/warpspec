@@ -739,24 +739,22 @@ pub mod live {
     /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
     /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
     pub fn step_fault(s: &State, t: &State) -> u32 {
-        {
-            let v124: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v125: u64 = v124 & 0xf;
-            let v126: u64 = ((((v124 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v125) as u32))) | (v125 + 1)) & 0xffffffffffffffff);
-            let v127: u64 = (s[1] >> 0) & 0xf;
-            let v128: i64 = (v127 as i64) + 1;
-            let v129: i64 = (v126 & 0xf) as i64;
-            let v130: bool = v128 <= v129;
-            let v131: u64 = v126.wrapping_shr(((4 + 5 * (v128 - 1)) as u32)) & 0x1f;
-            let v132: i64 = (v131 as i64) + -16;
-            let v133: bool = v132 == 1i64;
-            let v134: bool = !v133;
-            if !(!(true) || (!(true) || (v130))) {
-                return FAULT_EVAL;
-            }
-            if !(!(v134) || (!(true) || (v125 < 12))) {
-                return FAULT_OVERFLOW;
-            }
+        let v124: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+        let v125: u64 = v124 & 0xf;
+        let v126: u64 = ((((v124 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v125) as u32))) | (v125 + 1)) & 0xffffffffffffffff);
+        let v127: u64 = (s[1] >> 0) & 0xf;
+        let v128: i64 = (v127 as i64) + 1;
+        let v129: i64 = (v126 & 0xf) as i64;
+        let v130: bool = v128 <= v129;
+        let v131: u64 = v126.wrapping_shr(((4 + 5 * (v128 - 1)) as u32)) & 0x1f;
+        let v132: i64 = (v131 as i64) + -16;
+        let v133: bool = v132 == 1i64;
+        let v134: bool = !v133;
+        if !((!(true) || (!(true) || (v130)))) {
+            return FAULT_EVAL;
+        }
+        if !((!(v134) || (!(true) || (v125 < 12)))) {
+            return FAULT_OVERFLOW;
         }
         0
     }
@@ -777,10 +775,10 @@ pub mod live {
             let v132: i64 = (v131 as i64) + -16;
             let v133: bool = v132 == 1i64;
             let v134: bool = !v133;
-            if !(!(true) || (!(true) || (v130))) {
+            if !((!(true) || (!(true) || (v130)))) {
                 return FAULT_EVAL;
             }
-            if !(!(v134) || (!(true) || (v125 < 12))) {
+            if !((!(v134) || (!(true) || (v125 < 12)))) {
                 return FAULT_OVERFLOW;
             }
         }

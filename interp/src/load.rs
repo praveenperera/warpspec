@@ -1771,14 +1771,31 @@ impl<'a> Loader<'a> {
     }
 
     /// Whether `d` of module `m` is a named theorem's statement, `T!:`, the name `T` that
-    /// reads it, or a named assumption, none of which is an operator definition
+    /// reads it, a named assumption, or a subexpression selection (`T!1`, `A!1`, `Op!1`, ...)
+    /// lowered from one, none of which is an operator definition TLC computes at startup
     fn is_statement(&self, m: &Module, d: &Def) -> bool {
-        d.name.ends_with(lower::THEOREM_STATEMENT)
-            || m.assumes.iter().any(|a| a.name.as_ref() == Some(&d.name))
-            || self
-                .index
-                .get(&format!("{}{}", d.name, lower::THEOREM_STATEMENT))
-                .is_some_and(|&t| self.defs[t as usize].body == d.body)
+        let is_thm = |name: &str| {
+            m.defs
+                .iter()
+                .any(|t| t.name == format!("{name}{}", lower::THEOREM_STATEMENT))
+        };
+        let is_assume = |name: &str| m.assumes.iter().any(|a| a.name.as_deref() == Some(name));
+        if d.name.ends_with(lower::THEOREM_STATEMENT)
+            || is_assume(&d.name)
+            || m.defs.iter().any(|t| {
+                t.name == format!("{}{}", d.name, lower::THEOREM_STATEMENT) && t.body == d.body
+            })
+        {
+            return true;
+        }
+        let mut rest = d.name.as_str();
+        while let Some((prefix, _)) = rest.rsplit_once('!') {
+            if is_thm(prefix) || is_assume(prefix) || m.defs.iter().any(|x| x.name == prefix) {
+                return true;
+            }
+            rest = prefix;
+        }
+        false
     }
 
     /// SANY's level of the zero-argument definition `id` in the module it is in, the least
@@ -3291,14 +3308,22 @@ fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> V
                 matches!(reach(bi), Some(Reach::Writes | Reach::Runs))
             })
         });
-    let shows = ops_reaching(ops, |bi| match bi {
+    let mut shows = ops_reaching(ops, |bi| match bi {
         Bi::Print | Bi::PrintT | Bi::TlcSet => true,
         // without -seed, TLC seeds RandomElement at random per run, so discarding an extra
-        // draw for an extending module is unobservable; under -seed it would shift later draws
+        // draw for an extending module is unobservable unless it also makes strings whose
+        // interning order would shift; under -seed an extra draw would shift later draws
         Bi::RandomElement => seeded,
         Bi::Java(j) => !matches!(j.reach(), Reach::Pure | Reach::Reads),
         _ => false,
     });
+    if !seeded {
+        let draws = ops_reaching(ops, |bi| matches!(bi, Bi::RandomElement));
+        let strings = op_makes_strings(ops);
+        for ((s, &d), &st) in shows.iter_mut().zip(&draws).zip(&strings) {
+            *s |= d && st;
+        }
+    }
     if !changes_files {
         return shows;
     }
@@ -3717,5 +3742,95 @@ fn outer(s: Slot, inner: u32) -> Slot {
     Slot {
         depth: s.depth - inner,
         idx: s.idx,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_case(
+        tag: &str,
+        files: &[(&str, &str)],
+        main: &str,
+        cfg: &str,
+    ) -> Result<Program, Stop> {
+        let dir =
+            std::env::temp_dir().join(format!("warpspec-interp-load-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        for (name, body) in files {
+            std::fs::write(dir.join(format!("{name}.tla")), body).expect("write tla");
+        }
+        let spec = dir.join(format!("{main}.tla"));
+        let cfg_path = dir.join(format!("{main}.cfg"));
+        std::fs::write(&cfg_path, cfg).expect("write cfg");
+        let res = load(
+            &spec,
+            &cfg_path,
+            &Options {
+                effects: EffectPolicy::Perform,
+                ..Options::default()
+            },
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn extended_constant_sub_with_unseeded_random_and_to_string_is_refused() {
+        let base =
+            "---- MODULE Base ----\nEXTENDS Naturals, TLC\nCONSTANT S\nTest == S = S\n====\n";
+        let main = "---- MODULE M ----\nEXTENDS Base\nDraw == ToString(RandomElement(1..4))\nASSUME Test\n====\n";
+        let err = match load_case(
+            "random_to_string",
+            &[("Base", base), ("M", main)],
+            "M",
+            "CONSTANT S <- Draw\n",
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("expected refusal when random draw creates strings across modules"),
+        };
+        assert!(
+            matches!(err, Stop::Unsupported(ref m) if m.contains("for the constant S of the extended module Base")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn theorem_and_assume_selections_and_other_module_theorems_are_scoped_cleanly() {
+        let base =
+            "---- MODULE Base ----\nEXTENDS Naturals, TLC\nTHEOREM Foo == PrintT(\"foo\")\n====\n";
+        let main = "---- MODULE M ----\nEXTENDS Naturals, TLC\nB == INSTANCE Base\nVARIABLE x\nTHEOREM T == PrintT(\"t1\") /\\ PrintT(\"t2\")\nASSUME A == PrintT(\"a1\") /\\ PrintT(\"a2\")\nFoo == PrintT(\"foo\")\nDef == PrintT(\"d1\") /\\ PrintT(\"d2\")\nInit == x = 0 /\\ (IF x = 1 THEN T!1 /\\ A!1 /\\ Def!1 ELSE TRUE)\nNext == x' = x\n====\n";
+        let prog = load_case(
+            "theorem_scope",
+            &[("Base", base), ("M", main)],
+            "M",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("loads");
+        let defined_at_startup: Vec<&str> = prog
+            .startup
+            .steps
+            .iter()
+            .filter_map(|s| match s.kind {
+                StartupKind::Define(id) => Some(prog.ops[id as usize].name.as_str()),
+                StartupKind::Substitute { .. } => None,
+            })
+            .collect();
+        assert!(
+            defined_at_startup.contains(&"Foo"),
+            "{defined_at_startup:?}"
+        );
+        assert!(
+            defined_at_startup.contains(&"Def"),
+            "{defined_at_startup:?}"
+        );
+        for skipped in ["T", "T!:", "T!1", "A", "A!1", "Def!1", "B!Foo", "B!Foo!:"] {
+            assert!(
+                !defined_at_startup.contains(&skipped),
+                "{skipped} must not run at startup: {defined_at_startup:?}"
+            );
+        }
     }
 }

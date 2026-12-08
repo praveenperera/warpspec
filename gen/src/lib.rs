@@ -2986,14 +2986,32 @@ fn startup_plan<'g>(
 }
 
 /// Whether `d` of module `m` is a named theorem's statement, `T!:`, the name `T` that reads
-/// it, or a named assumption, none of which is an operator definition
+/// it, a named assumption, or a subexpression selection (`T!1`, `A!1`, `Op!1`, ...) lowered
+/// from one, none of which is an operator definition TLC computes at startup
 fn is_statement(m: &Module, d: &Def) -> bool {
     use warpspec_syntax::lower::THEOREM_STATEMENT;
-    d.name.ends_with(THEOREM_STATEMENT)
-        || m.assumes.iter().any(|a| a.name.as_ref() == Some(&d.name))
+    let is_thm = |name: &str| {
+        m.defs
+            .iter()
+            .any(|t| t.name == format!("{name}{THEOREM_STATEMENT}"))
+    };
+    let is_assume = |name: &str| m.assumes.iter().any(|a| a.name.as_deref() == Some(name));
+    if d.name.ends_with(THEOREM_STATEMENT)
+        || is_assume(&d.name)
         || m.defs
             .iter()
             .any(|t| t.name == format!("{}{THEOREM_STATEMENT}", d.name) && t.body == d.body)
+    {
+        return true;
+    }
+    let mut rest = d.name.as_str();
+    while let Some((prefix, _)) = rest.rsplit_once('!') {
+        if is_thm(prefix) || is_assume(prefix) || m.defs.iter().any(|x| x.name == prefix) {
+            return true;
+        }
+        rest = prefix;
+    }
+    false
 }
 
 /// The names the definitions and ASSUMEs of `modules` read, and those the cfg names for TLC
@@ -4253,6 +4271,7 @@ fn compile(
                 .any(|(t, x)| !extra.get(t).is_some_and(|s| s.contains(x)))
         });
         let will_retry_loops = !args.member_loops
+            && stage::UNROLLED_MEMBERS.with(|u| u.get())
             && res
                 .as_ref()
                 .is_err_and(|e| format!("{e}").contains("temporaries"));
@@ -4754,6 +4773,7 @@ fn builtins_config(
             None => const_eval::RunMode::Bfs,
         },
         jvm: jvm_properties(args)?,
+        tlc_ints: args.tlc_ints,
     })
 }
 
@@ -4876,6 +4896,8 @@ fn new_gen<'a>(
         unrolled_members: std::cell::Cell::new(false),
         subset_walk: std::cell::Cell::new(false),
         branch_cap: std::cell::Cell::new(usize::MAX),
+        branch_stmt_cap: std::cell::Cell::new(stage::MAX_BRANCH_STMTS),
+        branch_work: std::cell::Cell::new(0),
         over_cap: std::cell::Cell::new(false),
         unroll_sites: Default::default(),
         in_family_trial: std::cell::Cell::new(false),
@@ -5091,6 +5113,8 @@ pub(crate) fn new_option_gen<'a>(
         unrolled_members: std::cell::Cell::new(false),
         subset_walk: std::cell::Cell::new(false),
         branch_cap: std::cell::Cell::new(usize::MAX),
+        branch_stmt_cap: std::cell::Cell::new(stage::MAX_BRANCH_STMTS),
+        branch_work: std::cell::Cell::new(0),
         over_cap: std::cell::Cell::new(false),
         unroll_sites: Default::default(),
         in_family_trial: std::cell::Cell::new(false),
@@ -6669,6 +6693,7 @@ fn compile_staged(
         g.dead_actions.borrow_mut().clear();
         g.view_flat_deps.borrow_mut().clear();
         g.view_flat_flow.borrow_mut().clear();
+        g.branch_work.set(0);
         g.note_action(&cx);
         brs = if no_next {
             // TLC's TLC_STATES_AND_NO_NEXT_ACTION, raised on the first state it would explore
@@ -6989,7 +7014,7 @@ fn compile_staged(
             // composition
             if b.over.take().is_some() {
                 b.src = Some("s");
-                b.memo.clear();
+                b.memo_clear();
             }
             b.step_levels = stage::StepLevels::default();
             if !rt_checks {
@@ -8118,9 +8143,11 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
     loop {
         stage::DYN_WANT.with(|w| w.borrow_mut().clear());
         stage::SPARSIFIED.with(|s| s.borrow_mut().clear());
+        stage::UNROLLED_MEMBERS.with(|u| u.set(false));
         let res = generate(&args);
         let wanted = stage::DYN_WANT.with(|w| w.take());
         let sparse = stage::SPARSIFIED.with(|s| s.take());
+        let unrolled = stage::UNROLLED_MEMBERS.with(|u| u.get());
         let mut grew = false;
         for (v, why) in wanted {
             if let Entry::Vacant(e) = args.dyn_vars.entry(v) {
@@ -8185,7 +8212,7 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
         if let Some(e) = err {
             if grew {
                 // a variable flagged during the failed run may be what failed it
-            } else if !args.member_loops && format!("{e}").contains("temporaries") {
+            } else if !args.member_loops && unrolled && format!("{e}").contains("temporaries") {
                 // staging an action's `\E` per member can pass the limit where a loop stays
                 // within it
                 args.member_loops = true;
@@ -14417,5 +14444,183 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
         let (out, gpu) = (dir.join("m.rs"), via_sub("gpu.json"));
         distinct_outputs(&inputs, &[("OUT", &out), ("--gpu-eligibility", &gpu)]).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A runtime `SUBSET` family loop whose continuation forks into multiple disjuncts folds
+    /// into one family slot with an inner arm odometer level instead of unrolling `2^N`
+    /// subsets, while an arm with runtime effects still declines folding
+    #[test]
+    fn family_loop_with_forking_continuation_folds_into_arm_odometer() {
+        let body = "\
+EXTENDS Naturals, FiniteSets
+VARIABLES s, pc, rcvd
+Init == s = 1..10 /\\ pc = \"V0\" /\\ rcvd = {}
+Step == /\\ \\E m \\in SUBSET s : rcvd' = rcvd \\cup m
+        /\\ \\/ (pc = \"V0\" /\\ Cardinality(rcvd') >= 4 /\\ pc' = \"SE\")
+           \\/ (pc = \"V0\" /\\ Cardinality(rcvd') >= 7 /\\ pc' = \"AC\")
+           \\/ (pc = \"SE\" /\\ Cardinality(rcvd') >= 7 /\\ pc' = \"AC\")
+           \\/ (pc = \"AC\" /\\ pc' = \"AC\")
+Next == (Step /\\ UNCHANGED s) \\/ UNCHANGED <<s, pc, rcvd>>
+TypeOK == s \\subseteq 1..10 /\\ pc \\in {\"V0\", \"SE\", \"AC\"} /\\ rcvd \\subseteq 1..10
+";
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+        let (slots, levels, src_len) = std::thread::Builder::new()
+            .stack_size(crate::GEN_STACK)
+            .spawn(move || {
+                let (m, rep) = compile_model("foldfam", &[("Main", body)], cfg).expect("generates");
+                let src = crate::emit::file(&m, &rep);
+                let max_levels = m.slots.iter().map(|s| s.cx.family.len()).max().unwrap_or(0);
+                (m.slots.len(), max_levels, src.len())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(slots, 2, "expected 1 folded Step slot + 1 UNCHANGED slot");
+        assert_eq!(levels, 2, "expected outer SUBSET level + inner arm level");
+        assert!(
+            src_len < 128 * 1024,
+            "folded model should stay compact, got {src_len} bytes"
+        );
+    }
+
+    /// A runtime-domain function-set comprehension that explodes candidate count stops cleanly
+    /// at the staging budget without exhausting memory or retrying pointless member loops
+    #[test]
+    fn runtime_funcset_explosion_stops_within_staging_budget() {
+        let body = "\
+EXTENDS Naturals
+Nodes == 1..5
+VARIABLES a, b
+Init == a \\in SUBSET Nodes /\\ b \\in SUBSET Nodes
+Next == \\E f \\in {g \\in [a -> b] : \\A v \\in a : g[v] \\in b} :
+          \\/ (a' = a /\\ b' = {f[v] : v \\in a})
+          \\/ (a' = b /\\ b' = a)
+TypeOK == a \\subseteq Nodes /\\ b \\subseteq Nodes
+";
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+        let err = std::thread::Builder::new()
+            .stack_size(crate::GEN_STACK)
+            .spawn(move || {
+                in_spec_dir("funcsetcap", &[("Main", body)], cfg, &[], crate::run)
+                    .expect_err("exploding runtime FuncSet must be refused within budget")
+                    .to_string()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(
+            err.contains("temporaries") || err.contains("candidates"),
+            "expected staging budget refusal, got: {err}"
+        );
+    }
+
+    /// Pure `Cx::memo` entries stay capped while volatile expression-LET entries (such as
+    /// `PrintT`) are always kept so TLC's once-per-LET semantics stays intact even after
+    /// `MAX_CX_MEMO` pure entries are cached
+    #[test]
+    fn cx_memo_preserves_volatile_expression_let_under_heavy_memoization() {
+        let body = "\
+EXTENDS Naturals, TLC
+VARIABLE x
+Id(k) == k + x
+Init == x = 0
+Next == x' = LET s == {Id(k) : k \\in 1..1200}
+                 r == PrintT(\"once\")
+             IN  IF (1 \\in s) /\\ r /\\ r THEN 1 ELSE 0
+TypeOK == x \\in 0..1
+";
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+        let (slots, effects) = std::thread::Builder::new()
+            .stack_size(crate::GEN_STACK)
+            .spawn(move || {
+                let (m, _) = compile_model("memocap", &[("Main", body)], cfg).expect("generates");
+                (m.slots.len(), m.slots[0].cx.effects.run().len())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(slots, 1);
+        // `s` fills `Cx::memo` to `MAX_CX_MEMO` first, then `r` is referenced twice in
+        // `r /\ r`; TLC evaluates an expression LET once, so only one `PrintT` effect is staged
+        assert_eq!(
+            effects, 1,
+            "volatile expression LET must still be cached once despite >1024 pure calls"
+        );
+    }
+
+    #[test]
+    fn interval_difference_at_i64_endpoints_is_exact() {
+        use crate::cv::{CV, Sym};
+        use crate::{CfgValues, Uses, cfg, const_eval, new_gen, stage};
+        use std::collections::HashMap;
+        let modules = Vec::new();
+        let mut uses = Uses::default();
+        let cfg = cfg::Base {
+            spec: None,
+            init: None,
+            next: None,
+            constants: Vec::new(),
+            substitutions: Vec::new(),
+            scoped_substitutions: Vec::new(),
+            tables: Vec::new(),
+            invariants: Vec::new(),
+            properties: Vec::new(),
+            constraints: Vec::new(),
+            action_constraints: Vec::new(),
+            symmetry: None,
+            view: None,
+            alias: None,
+            postconditions: Vec::new(),
+            possible: Vec::new(),
+            check_deadlock: true,
+        };
+        let order = stage::TlcOrder::default();
+        let builtins = Rc::new(const_eval::Builtins::default());
+        let g = new_gen(
+            &modules,
+            &mut uses,
+            &cfg,
+            CfgValues {
+                scoped: &[],
+                tables: &[],
+                java_methods: HashMap::new(),
+                skipped_defs: HashMap::new(),
+            },
+            true,
+            order,
+            builtins,
+        );
+        let iv = |lo, hi| CV::Sym(Box::new(Sym::Interval(lo, hi)));
+
+        assert_eq!(
+            g.interval_diff(&iv(i64::MIN, i64::MIN + 10), &iv(i64::MIN, i64::MIN + 10))
+                .unwrap(),
+            CV::Set(vec![])
+        );
+        assert_eq!(
+            g.interval_diff(&iv(i64::MAX - 10, i64::MAX), &iv(i64::MAX - 10, i64::MAX))
+                .unwrap(),
+            CV::Set(vec![])
+        );
+        assert_eq!(
+            g.interval_diff(&iv(i64::MIN, i64::MAX), &iv(i64::MIN, i64::MAX))
+                .unwrap(),
+            CV::Set(vec![])
+        );
+        assert_eq!(
+            g.interval_diff(&iv(i64::MIN, i64::MAX), &iv(i64::MIN + 1, i64::MAX - 1))
+                .unwrap(),
+            CV::Set(vec![CV::Int(i64::MIN), CV::Int(i64::MAX)])
+        );
+        assert_eq!(
+            g.interval_diff(&iv(i64::MIN, i64::MIN + 2), &iv(i64::MIN + 1, i64::MAX))
+                .unwrap(),
+            CV::Set(vec![CV::Int(i64::MIN)])
+        );
+        assert_eq!(
+            g.interval_diff(&iv(i64::MAX - 2, i64::MAX), &iv(i64::MIN, i64::MAX - 1))
+                .unwrap(),
+            CV::Set(vec![CV::Int(i64::MAX)])
+        );
     }
 }

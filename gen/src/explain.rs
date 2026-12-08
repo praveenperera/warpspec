@@ -384,7 +384,7 @@ fn successor_error<'a>(
     // an ACTION_CONSTRAINT's unprimed variables are the source state's, even after a
     // composition, and its primed ones the successor's
     b.over = Some(state.clone());
-    b.memo.clear();
+    b.memo_clear();
     b.checks.clear();
     b.failed = None;
     match holds(g, b, action_constraints, "an ACTION_CONSTRAINT") {

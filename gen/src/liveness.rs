@@ -1108,6 +1108,9 @@ enum Form {
 /// The most branches a liveness step's action is walked into before it is staged as one
 /// Boolean (`action`)
 const STEP_BRANCHES: usize = 4096;
+/// The most staged statements held across branches of a liveness step's action walk before it
+/// falls back to staging the action as one Boolean
+const STEP_BRANCH_STMTS: usize = 200_000;
 
 /// Stages the PROPERTY's `[][A]_v` conjunct `at` on the step to the successor whose values
 /// `base` assigns, as TLC checks it on each transition it generates, a pruned one included;
@@ -1181,17 +1184,24 @@ fn action<'a>(
     // Below that the branches are kept, which stage less code than the Boolean's disjunctions
     let brs = if step {
         let cap = g.branch_cap.replace(STEP_BRANCHES);
+        let stmt_cap = g.branch_stmt_cap.replace(STEP_BRANCH_STMTS);
+        let work = g.branch_work.replace(0);
         let brs = g.isolated(|| g.enumerate(at.ast, &at.env, base.clone()));
         g.branch_cap.set(cap);
+        g.branch_stmt_cap.set(stmt_cap);
+        g.branch_work.set(work);
         if g.over_cap.replace(false) {
             None
         } else {
             Some(brs?)
         }
     } else {
-        Some(g.with_enabled_sub(unch, &at.env, || {
+        let work = g.branch_work.replace(0);
+        let brs = g.with_enabled_sub(unch, &at.env, || {
             g.isolated(|| g.enumerate(at.ast, &at.env, base.clone()))
-        })?)
+        });
+        g.branch_work.set(work);
+        Some(brs?)
     };
     let Some(brs) = brs else {
         let mut b = base;
