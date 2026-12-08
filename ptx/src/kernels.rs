@@ -5,12 +5,13 @@
 //! way: `ws_seed`, `ws_expand`, `ws_step` and `ws_rehash` of the batched search,
 //! `ws_fingerprints`, `ws_filter` and `ws_vinsert` over the compact visited set, and the
 //! counterexample kernels `ws_tr_eval`, `ws_tr_count` and `ws_tr_emit` ([`crate::trace`]).
-//! Where bfs.cuh inlines the emit path at its one call site, here it is a device function,
-//! `ws_emit`, which the seed and the expand call: it inserts the state's fingerprint, checks
-//! the invariants of a new state and appends it to the next frontier, and returns what it did
-//! packed in a u64 ([`BfsSink::emit_result`] unpacks it). The model's `fingerprint` and
-//! `invariants_hold` are device functions too, taking the state's words as registers;
-//! `successors` is inlined into `ws_expand`, its sink calls into [`BfsSink`]'s counters
+//! As in bfs.cuh, `ws_seed` and `ws_expand` inline the emit path directly at their single
+//! emit site: it inserts the state's fingerprint, checks the invariants of a new state and
+//! appends it to the next frontier, updating [`BfsSink`]'s counters in place so ptxas
+//! allocates registers across the emit path jointly with the caller. The model's
+//! `fingerprint` and `invariants_hold` are device functions taking the state's words as
+//! registers; `successors` is inlined into `ws_expand`, its sink calls into [`BfsSink`]'s
+//! counters
 //!
 //! A model lowered with the checks on the states CONSTRAINT or ACTION_CONSTRAINT prunes
 //! reports each failed one to the sink, which never inserts or appends a pruned state: a
@@ -72,10 +73,6 @@ pub mod abi {
     pub const FLAG_DEFER_INV: u64 = 2;
 }
 
-/// The emit function, which inserts a state and reports what it did
-pub(crate) const EMIT_FN: &str = "ws_emit";
-/// The emit function's parameters before the state: the sink's context
-pub(crate) const EMIT_CTX: usize = 7;
 pub(crate) const FINGERPRINT_FN: &str = "ws_fingerprint";
 pub(crate) const INVARIANTS_FN: &str = "ws_invariants";
 const CSET_HAS_FN: &str = "ws_cset_has";
@@ -110,7 +107,6 @@ pub(crate) fn module(m: &Module, target: Target, ordered_seed: bool) -> R<Ptx> {
     let funcs = vec![
         k.state_fn(&mut data, FINGERPRINT_FN, "fingerprint", Class::B64)?,
         k.state_fn(&mut data, INVARIANTS_FN, "invariants_hold", Class::B32)?,
-        k.emit_fn(),
         k.cset_has_fn(),
         k.cset_add_fn(),
         if ordered_seed {
@@ -525,6 +521,70 @@ impl BfsSink {
         }
     }
 
+    /// Inlines bfs.cuh's `DevSink::emit`: counts the state, skips probing when the table is
+    /// already known full, inserts its fingerprint, checks invariants unless deferred, and
+    /// appends a new state to the next frontier. Inlining at the single emit site of `ws_seed`
+    /// and `ws_expand` avoids a `.func` call boundary and lets ptxas allocate registers across
+    /// the emit path jointly with the caller
+    fn emit_inline(&self, b: &mut Body, state: Vec<Reg>) {
+        let [table, cap, next, next_len, next_cap, err_word, flags] = self.ctx[..] else {
+            unreachable!("BfsSink::emit_inline expects the 7 level-sink context registers");
+        };
+        let w = state.len() as u64;
+        update(b, Op2::Add, It::U64, self.gen_in, 1);
+        let full_bit = b.op2(Op2::And, It::U64, self.err, ERR_TABLE_FULL);
+        let stopped = b.setp(Cmp::Ne, It::U64, full_bit, 0);
+        let done = b.label();
+        b.branch(stopped, true, done);
+
+        let fp = b
+            .call(FINGERPRINT_FN, Some(Class::B64), state.clone())
+            .expect("a return register");
+
+        // insert, as bfs.cuh's ws_insert; a duplicate jumps straight to `done`
+        let (full, added) = (b.label(), b.label());
+        insert(b, table, cap, fp, Some(err_word), done, added, full);
+        b.place(full);
+        publish_full(b, err_word);
+        update(b, Op2::Or, It::U64, self.err, ERR_TABLE_FULL);
+        b.goto(done);
+
+        // a new state: count it, check its invariants unless deferred, then append to `next`
+        b.place(added);
+        update(b, Op2::Add, It::U64, self.added, 1);
+        let checked = b.label();
+        let d = b.op2(Op2::And, It::U64, flags, abi::FLAG_DEFER_INV);
+        let defer = b.setp(Cmp::Ne, It::U64, d, 0);
+        b.branch(defer, true, checked);
+        let c = b
+            .call(INVARIANTS_FN, Some(Class::B32), state.clone())
+            .expect("a return register");
+        let failed = b.setp(Cmp::Ne, It::U32, c, 0);
+        let e = b.selp(It::U64, ERR_INVARIANT, 0, failed);
+        update(b, Op2::Or, It::U64, self.err, e);
+        fold_first_failure(b, self.inv, c);
+        b.place(checked);
+
+        let k = b.reg(Class::B64);
+        b.push(Inst::Atom {
+            op: Atom::Add,
+            d: k,
+            a: next_len,
+            off: 0,
+            b: Src::Imm(1),
+            c: None,
+        });
+        let over = b.label();
+        let fits = b.setp(Cmp::Lt, It::U64, k, next_cap);
+        b.branch(fits, false, over);
+        let at = entry_addr(b, next, k, w);
+        store_state(b, at, &state);
+        b.goto(done);
+        b.place(over);
+        update(b, Op2::Or, It::U64, self.err, ERR_FRONTIER_FULL);
+        b.place(done);
+    }
+
     /// Emits `state` through the emit function `func`, which takes the sink's context before
     /// the state, unless the table is full: that stops the level, which runs again or ends
     /// the search, and near full each probe walks the whole window
@@ -557,9 +617,9 @@ impl BfsSink {
         update(b, Op2::Or, It::U64, self.err, f);
     }
 
-    /// Adds what one emit did, as the emit function's result packs it ([`Kernels::emit_fn`]),
-    /// to the counters: bit 0 a new state, bits 8..16 error bits, the high word an invariant
-    /// code; [`BfsSink::emit_through`] counts the generated state
+    /// Adds what one emit did, as an emit function's result packs it, to the counters: bit 0 a
+    /// new state, bits 8..16 error bits, the high word an invariant code;
+    /// [`BfsSink::emit_through`] counts the generated state
     pub(crate) fn emit_result(&self, b: &mut Body, r: Reg) {
         let new = b.op2(Op2::And, It::U64, r, 1);
         update(b, Op2::Add, It::U64, self.added, new);
@@ -582,7 +642,7 @@ impl Sink for BfsSink {
     }
 
     fn emit(&self, b: &mut Body, state: Vec<Reg>) {
-        self.emit_through(b, EMIT_FN, state);
+        self.emit_inline(b, state);
     }
 
     /// A pruned successor is never inserted or appended: a sequence cut short is an
@@ -725,73 +785,6 @@ impl Kernels<'_, '_> {
             return Err(format!("{model_fn} returns no scalar"));
         }
         Ok(f)
-    }
-
-    /// `ws_emit(table, cap, next, next_len, next_cap, err_word, flags, words...)`: the emit
-    /// path of bfs.cuh's DevSink. Returns 1 for a new state, error bits from bit 8, and the
-    /// state's failed invariant code in the high word, none under [`abi::FLAG_DEFER_INV`]
-    fn emit_fn(&self) -> Function {
-        let w = self.w as usize;
-        let mut classes = vec![Class::B64; EMIT_CTX];
-        classes.extend(vec![Class::B64; w]);
-        let (mut f, p, r) = func(EMIT_FN, &classes, Some(Class::B64));
-        let ret = r.expect("a return register");
-        let b = &mut f.body;
-        let [table, cap, next, next_len, next_cap, err_word, flags] =
-            [p[0], p[1], p[2], p[3], p[4], p[5], p[6]];
-        let s = p[EMIT_CTX..].to_vec();
-        let fp = b
-            .call(FINGERPRINT_FN, Some(Class::B64), s.clone())
-            .expect("a return register");
-
-        // insert, as bfs.cuh's ws_insert
-        let (full, present, added) = (b.label(), b.label(), b.label());
-        insert(b, table, cap, fp, Some(err_word), present, added, full);
-        b.place(full);
-        publish_full(b, err_word);
-        ret_with(b, ret, ERR_TABLE_FULL << 8);
-        b.place(present);
-        ret_with(b, ret, 0);
-
-        // a new state: its invariants unless deferred, then the next frontier
-        b.place(added);
-        let c = b.imm(Class::B32, 0);
-        let checked = b.label();
-        let d = b.op2(Op2::And, It::U64, flags, abi::FLAG_DEFER_INV);
-        let defer = b.setp(Cmp::Ne, It::U64, d, 0);
-        b.branch(defer, true, checked);
-        let v = b
-            .call(INVARIANTS_FN, Some(Class::B32), s.clone())
-            .expect("a return register");
-        mov(b, c, v);
-        b.place(checked);
-        let failed = b.setp(Cmp::Ne, It::U32, c, 0);
-        let err = b.selp(It::U64, ERR_INVARIANT, 0, failed);
-        let k = b.reg(Class::B64);
-        b.push(Inst::Atom {
-            op: Atom::Add,
-            d: k,
-            a: next_len,
-            off: 0,
-            b: Src::Imm(1),
-            c: None,
-        });
-        let (over, done) = (b.label(), b.label());
-        let fits = b.setp(Cmp::Lt, It::U64, k, next_cap);
-        b.branch(fits, false, over);
-        let at = entry_addr(b, next, k, self.w);
-        store_state(b, at, &s);
-        b.goto(done);
-        b.place(over);
-        update(b, Op2::Or, It::U64, err, ERR_FRONTIER_FULL);
-        b.place(done);
-        let c64 = b.cvt(It::U64, It::U32, c);
-        let hi = b.op2(Op2::Shl, It::U64, c64, 32);
-        let e = b.op2(Op2::Shl, It::U64, err, 8);
-        let v = b.op2(Op2::Or, It::U64, hi, e);
-        let v = b.op2(Op2::Or, It::U64, v, 1);
-        ret_with(b, ret, v);
-        f
     }
 
     /// The seed and expand kernels' parameters. `p_ctl` is the control words ([`abi`]),
