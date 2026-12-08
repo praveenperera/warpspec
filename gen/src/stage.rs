@@ -759,6 +759,16 @@ impl Kind {
         )
     }
 
+    /// Whether this check guards a sequence cut short at its capacity (`Truncated`,
+    /// `Why::SeqCut`, or `Why::Cut`), whose truncated length can make a downstream condition
+    /// fold to an otherwise-unreachable error arm
+    pub fn is_cut(self) -> bool {
+        matches!(
+            self.class(),
+            CheckClass::Truncated | CheckClass::Overflow(Why::SeqCut | Why::Cut)
+        )
+    }
+
     pub fn class(self) -> CheckClass {
         match self {
             Kind::Constrained => CheckClass::Constrained,
