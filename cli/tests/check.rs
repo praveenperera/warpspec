@@ -4351,16 +4351,36 @@ mod metal {
 
     #[test]
     fn violation_on_metal_names_the_invariant_with_its_gpu_trace() {
+        // a single-invariant check settles and traces on the GPU alone, building no CPU runner
+        let dir = tempfile::tempdir().expect("temp dir");
+        let one_inv = dir.path().join("OneInv.cfg");
+        std::fs::write(&one_inv, "INIT Init\nNEXT Next\nINVARIANT NotSolved\n").expect("write cfg");
+        let gpu_only = run(&[
+            "check",
+            "cli/tests/specs/Jugs.tla",
+            one_inv.to_str().expect("utf-8"),
+            "--gpu",
+            "--json",
+        ]);
+        assert_eq!(gpu_only.status.code(), Some(12), "{}", stdout(&gpu_only));
+        let v = json(&gpu_only);
+        assert_eq!(v["backend"], "metal", "{v}");
+        assert_eq!(v["violation"]["property"], "NotSolved", "{v}");
+        let steps = v["trace"].as_array().expect("trace array");
+        assert_eq!(steps.len(), 7, "{v}");
+        assert_eq!(steps[6]["vars"]["big"], 4, "{v}");
+        assert!(v["cache"].is_null(), "{v}");
+
+        // with multiple invariants, Metal runs the search and hands TLC-order settling and the
+        // trace to the CPU runner while keeping Metal as the reported backend
         let out = run(&["check", "cli/tests/specs/Jugs.tla", "--gpu", "--json"]);
         assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
         let v = json(&out);
-        assert_eq!(v["backend"], "metal");
+        assert_eq!(v["backend"], "metal", "{v}");
         assert_eq!(v["violation"]["property"], "NotSolved");
         let steps = v["trace"].as_array().expect("trace array");
         assert_eq!(steps.len(), 7, "{v}");
         assert_eq!(steps[6]["vars"]["big"], 4, "{v}");
-        // no runner was built to trace it
-        assert!(v["cache"].is_null(), "{v}");
 
         let bare = run(&[
             "check",
@@ -4371,6 +4391,7 @@ mod metal {
         ]);
         assert_eq!(bare.status.code(), Some(12));
         let v = json(&bare);
+        assert_eq!(v["backend"], "metal", "{v}");
         assert_eq!(v["violation"]["property"], "NotSolved");
         assert!(v["trace"].is_null(), "{v}");
     }
@@ -4480,7 +4501,7 @@ State 5: <Send>
 /\ info = [count |-> 1, last |-> p1, ok |-> TRUE]
 /\ seen = <<TRUE, TRUE>>
 /\ pair = <<0, "x">>
-/\ trail = <<[n |-> 0, who |-> p1]>>
+/\ trail = <<[who |-> p1, n |-> 0]>>
 /\ hist = (p1 :> {0, 7} @@ p2 :> {} @@ p3 :> {})
 
 State 6: <Send>
@@ -4490,7 +4511,7 @@ State 6: <Send>
 /\ info = [count |-> 2, last |-> p2, ok |-> TRUE]
 /\ seen = <<TRUE, FALSE>>
 /\ pair = <<0, "x">>
-/\ trail = <<[n |-> 0, who |-> p1], [n |-> 0, who |-> p2]>>
+/\ trail = <<[who |-> p1, n |-> 0], [who |-> p2, n |-> 0]>>
 /\ hist = (p1 :> {0, 7} @@ p2 :> {1, 7} @@ p3 :> {})
 "#
         );
@@ -4591,23 +4612,48 @@ State 6: <Send>
         let dir = tempfile::tempdir().expect("temp dir");
         let spec = long_seq_spec(dir.path());
         let spec = spec.to_str().expect("utf-8 temp dir");
-        let note = "no counterexample trace: the GPU cannot decode this model's states (variable x: a sequence of up to 65538 elements, past the 65536 a state can hold); rerun with --cpu for the CPU runner's trace";
+        let decode_why = "the GPU cannot decode this model's states (variable x: a sequence of up to 65538 elements, past the 65536 a state can hold)";
 
-        let traced = run(&["check", spec, "--gpu", "--json"]);
+        // with two invariants, neither Metal nor the zero-rustc CPU runner can decode the state
+        // layout to settle which invariant TLC meets first, so the check refuses instead of
+        // guessing
+        let two_inv = run(&["check", spec, "--gpu", "--json"]);
+        assert_eq!(two_inv.status.code(), Some(1), "{}", stdout(&two_inv));
+        let v = json(&two_inv);
+        assert_eq!(v["backend"], "metal", "{v}");
+        assert_eq!(v["error"]["kind"], "generation", "{v}");
+
+        // with a single invariant, Metal's verdict is settled on the GPU even though no trace
+        // can be decoded
+        let one_inv = dir.path().join("LongSeqOneInv.cfg");
+        std::fs::write(
+            &one_inv,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("write cfg");
+        let one_inv = one_inv.to_str().expect("utf-8 temp dir");
+
+        let traced = run(&["check", spec, one_inv, "--gpu", "--json"]);
         assert_eq!(traced.status.code(), Some(12), "{}", stdout(&traced));
         let v = json(&traced);
         assert_eq!(v["backend"], "metal", "{v}");
         assert_eq!(v["violation"]["property"], "Inv", "{v}");
         assert!(v["trace"].is_null(), "{v}");
+        let notes = v["notes"].as_array().expect("notes");
         assert!(
-            v["notes"]
-                .as_array()
-                .expect("notes")
-                .contains(&Value::from(note)),
+            notes
+                .iter()
+                .any(|n| n.as_str().is_some_and(|s| s.contains(decode_why))),
+            "{v}"
+        );
+        assert!(
+            notes.iter().any(|n| n
+                .as_str()
+                .is_some_and(|s| s.starts_with("no counterexample trace:"))),
             "{v}"
         );
 
-        let untraced = run(&["check", spec, "--gpu", "--json", "--no-trace"]);
+        let untraced = run(&["check", spec, one_inv, "--gpu", "--json", "--no-trace"]);
         assert_eq!(untraced.status.code(), Some(12), "{}", stdout(&untraced));
         let v = json(&untraced);
         assert_eq!(v["backend"], "metal", "{v}");
@@ -4805,20 +4851,43 @@ State 6: <Send>
             "{text}"
         );
 
-        // an action PROPERTY fails on Metal with no runner at all
-        let action = run(&[
+        // an action PROPERTY violation keeps no within-depth order on Metal, so --gpu refuses
+        // it and the default backend hands it to the CPU runner for TLC's first failure
+        let action_gpu = run(&[
             "check",
             "specs/regress/LiveCounter.tla",
             "specs/regress/LiveCounterAction.cfg",
             "--gpu",
             "--json",
         ]);
-        assert_eq!(action.status.code(), Some(13), "{}", stdout(&action));
-        let v = json(&action);
+        assert_eq!(action_gpu.status.code(), Some(1), "{}", stdout(&action_gpu));
+        let v = json(&action_gpu);
         assert_eq!(v["backend"], "metal", "{v}");
-        assert_eq!(v["violation"]["kind"], "action");
-        assert_eq!(v["violation"]["property"], "OnlyInc");
-        // the GPU recording leads to the step as the CPU pass does
+        assert_eq!(v["error"]["kind"], "usage", "{v}");
+        assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("OnlyInc") && m.contains("keeps no order")),
+            "{v}"
+        );
+        let action_auto = run(&[
+            "check",
+            "specs/regress/LiveCounter.tla",
+            "specs/regress/LiveCounterAction.cfg",
+            "--json",
+        ]);
+        assert_eq!(
+            action_auto.status.code(),
+            Some(13),
+            "{}",
+            stdout(&action_auto)
+        );
+        let v = json(&action_auto);
+        assert_eq!(v["backend"], "cpu", "{v}");
+        assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
+        assert_eq!(v["violation"]["kind"], "action", "{v}");
+        assert_eq!(v["violation"]["property"], "OnlyInc", "{v}");
         assert_eq!(
             super::action_trace(&v),
             ["Initial predicate", "Inc", "Inc", "Inc", "Reset"]
@@ -5110,8 +5179,9 @@ State 6: <Send>
         for (spec, code) in [
             ("cli/tests/specs/Jugs.tla", 12),
             ("cli/tests/specs/Countdown.tla", 11),
-            // an overflow computing a successor, whose trace names the action
-            ("specs/regress/TraceOverflow.tla", 75),
+            // a standard-module division by zero computing a successor, whose trace names the
+            // action and exits 255 as TLC does
+            ("specs/regress/TraceOverflow.tla", 255),
         ] {
             let cpu = sim(spec, &["--cpu"], code);
             for backend in [&["--gpu"][..], &[]] {

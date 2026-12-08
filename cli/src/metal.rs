@@ -1285,21 +1285,20 @@ pub fn stage(
         crate::cuda::Settles::Gpu
     };
     // the CPU runner, rerun for the trace, settles the failure among those the GPU's last
-    // level found, in TLC's order
-    let to_cpu_trace = |report: &mut Draft, verdict: Verdict| {
-        describe(report, opts, &Backend::Cpu);
+    // level found, in TLC's order; the report keeps Metal as the backend that ran the search
+    let to_cpu_trace = |verdict: Verdict| {
         Stage::Trace(crate::cuda::Found {
             gpu: crate::eligibility::Gpu::Metal,
             level: crate::cuda::level_verdicts(&model.meta, &ran.stderr, stop_err),
             verdict,
             replay: None,
             view: model.meta.view,
-            level_overflow: report.level_overflow,
+            level_overflow,
             settles,
         })
     };
     if ambiguous {
-        return Ok(to_cpu_trace(report, verdict));
+        return Ok(to_cpu_trace(verdict));
     }
     let failed = ran
         .stop
@@ -1316,7 +1315,7 @@ pub fn stage(
              overflowed the encoding, which only the CPU runner's trace does; checking on the CPU"
                 .to_string(),
         );
-        return Ok(to_cpu_trace(report, verdict));
+        return Ok(to_cpu_trace(verdict));
     }
     if let Some(f) = failed {
         let start = std::time::Instant::now();
@@ -1345,7 +1344,7 @@ pub fn stage(
                 if gpu_trace::first_failure_unsettled(&model.meta, &verdict) =>
             {
                 note_to(report, opts, gpu_trace::settled_on_cpu(&note));
-                return Ok(to_cpu_trace(report, verdict));
+                return Ok(to_cpu_trace(verdict));
             }
             Err(NoTrace::Final(note)) => note_to(report, opts, note),
             Err(NoTrace::Gpu(why)) => {
@@ -1358,7 +1357,7 @@ pub fn stage(
                         "the GPU could not trace the violation ({why}); the CPU runner traces it"
                     ),
                 );
-                return Ok(to_cpu_trace(report, verdict));
+                return Ok(to_cpu_trace(verdict));
             }
         }
     }
@@ -1540,7 +1539,6 @@ fn simulate(
                             "the GPU could not trace the violation ({why}); the CPU runner traces it"
                         ),
                     );
-                    describe(report, opts, &Backend::Cpu);
                     return Ok(Stage::Trace(crate::cuda::Found {
                         gpu: crate::eligibility::Gpu::Metal,
                         level: vec![verdict.clone()],
