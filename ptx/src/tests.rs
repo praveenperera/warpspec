@@ -17,7 +17,9 @@ use warpspec_lir::ir::{Int, Module};
 
 use crate::Target;
 use crate::isa::{Body, Class, Function, Inst, It, Kind, Module as Ptx, Reg, Src};
-use crate::kernels::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, abi};
+use crate::kernels::{
+    ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_TABLE_FULL, abi,
+};
 use crate::lower::{DataSet, ModuleCx, Val, reg_bits, translate};
 use crate::test_support::{Machine, Stop};
 use crate::wide;
@@ -223,15 +225,22 @@ struct Outcome {
     successors: Option<([u64; 5], Vec<Vec<u64>>)>,
 }
 
-/// What the emit function returns for the `k`th emit of a state, made up so the expand
-/// kernel's unpacking of it is checked too: (result, new, error bits, invariant code). A full
-/// table (8) comes after every invariant code and the full frontier (2), since the kernel
-/// makes no emit after it
-fn made_up(k: u64) -> (u64, u64, u64, u64) {
-    let added = k % 2;
-    let err = if k % 7 == 6 { 8 } else { 0 } | if k % 5 == 4 { 2 } else { 0 };
-    let code = [0, 3, 0, 1 << 30 | 2, 5][(k % 5) as usize];
-    (code << 32 | err << 8 | added, added, err, code)
+/// Synthetic fingerprints and invariant codes for the `k`th emit of a state on a 4-slot table
+/// with a 2-slot frontier, so `ws_expand`'s inlined emit path exercises new states, duplicates,
+/// invariant failure folding (including high-bit eval errors), frontier overflow, table full,
+/// and skipping probes once the table fills
+const OUTCOME_TABLE_CAP: u64 = 4;
+const OUTCOME_NEXT_CAP: u64 = 2;
+
+fn made_up_fp(k: u64) -> u64 {
+    match k {
+        0 | 1 => 1,
+        _ => k,
+    }
+}
+
+fn made_up_inv(added_idx: u64) -> u64 {
+    [0, 1 << 30 | 2, 5, 3][(added_idx % 4) as usize]
 }
 
 fn interp_outcome(m: &Module, it: &Interp, s: &[u64]) -> Outcome {
@@ -239,19 +248,34 @@ fn interp_outcome(m: &Module, it: &Interp, s: &[u64]) -> Outcome {
     let successors = interp_call(it, "successors", s, Some(&mut rec)).map(|n| {
         let mut st = [rec.generated, rec.emitted.len() as u64, 0, 0, 0];
         let mut inv = 0;
-        // the kernel counts every emit, but makes none once the table is full
-        let mut emitted = rec.emitted;
-        let made = (0..emitted.len())
-            .position(|k| made_up(k as u64).2 & ERR_TABLE_FULL != 0)
-            .map_or(emitted.len(), |k| k + 1);
-        emitted.truncate(made);
-        for k in 0..made as u64 {
-            let (_, added, err, code) = made_up(k);
-            st[2] += added;
-            st[3] |= err;
+        let mut table = HashSet::new();
+        let mut next_len = 0u64;
+        // the kernel counts every emit, but skips probing once the table is full
+        let mut emitted = Vec::new();
+        for (k, t) in rec.emitted.into_iter().enumerate() {
+            if st[3] & ERR_TABLE_FULL != 0 {
+                break;
+            }
+            emitted.push(t);
+            let fp = made_up_fp(k as u64);
+            if table.contains(&fp) {
+                continue;
+            }
+            if table.len() as u64 >= OUTCOME_TABLE_CAP {
+                st[3] |= ERR_TABLE_FULL;
+                continue;
+            }
+            table.insert(fp);
+            let code = made_up_inv(st[2]);
+            st[2] += 1;
             if code != 0 {
+                st[3] |= ERR_INVARIANT;
                 inv = if inv == 0 { code } else { inv.min(code) };
             }
+            if next_len >= OUTCOME_NEXT_CAP {
+                st[3] |= ERR_FRONTIER_FULL;
+            }
+            next_len += 1;
         }
         if rec.overflow {
             st[3] |= ERR_ENCODING;
@@ -273,28 +297,49 @@ fn interp_outcome(m: &Module, it: &Interp, s: &[u64]) -> Outcome {
 
 fn ptx_outcome(p: &Ptx, w: u64, flags: u64, s: &[u64]) -> Outcome {
     let emitted = RefCell::new(Vec::new());
+    let checked = std::cell::Cell::new(0u64);
     let mut mc = Machine::new(p);
-    mc.hook(
-        crate::kernels::EMIT_FN,
-        Box::new(|_, args| {
-            let mut e = emitted.borrow_mut();
-            e.push(args[crate::kernels::EMIT_CTX..].to_vec());
-            made_up(e.len() as u64 - 1).0
-        }),
-    );
     let fingerprint = sim(mc.call("ws_fingerprint", s)).map(|v| v.expect("a value"));
     let invariants = sim(mc.call("ws_invariants", s)).map(|v| v.expect("a value"));
+    mc.hook(
+        crate::kernels::FINGERPRINT_FN,
+        Box::new(|_, args| {
+            let mut e = emitted.borrow_mut();
+            let k = e.len() as u64;
+            e.push(args.to_vec());
+            made_up_fp(k)
+        }),
+    );
+    mc.hook(
+        crate::kernels::INVARIANTS_FN,
+        Box::new(|_, _| {
+            let n = checked.get();
+            checked.set(n + 1);
+            made_up_inv(n)
+        }),
+    );
     let cur = mc.mem.buffer(w);
     mc.mem.write_words(cur, s);
     let (next, next_len, table, stats) = (
+        mc.mem.buffer(OUTCOME_NEXT_CAP * w),
         mc.mem.buffer(1),
-        mc.mem.buffer(1),
-        mc.mem.buffer(1),
+        mc.mem.buffer(OUTCOME_TABLE_CAP),
         mc.mem.buffer(5),
     );
     let ran = sim(mc.launch(
         "ws_expand",
-        &[cur, 1, next, next_len, 0, table, 1, stats, 0, flags],
+        &[
+            cur,
+            1,
+            next,
+            next_len,
+            OUTCOME_NEXT_CAP,
+            table,
+            OUTCOME_TABLE_CAP,
+            stats,
+            0,
+            flags,
+        ],
         1,
     ));
     let successors = ran.map(|()| {
@@ -1348,14 +1393,14 @@ fn liveness_modules_emit_and_assemble() {
     assert!(emitted >= 15, "{emitted} liveness modules");
 }
 
-/// The emit function checks a new state's invariants unless `FLAG_DEFER_INV` leaves them to
-/// `ws_check`, which takes the lowest failed code across its states grid-stride; a probe
+/// The inlined emit path checks a new state's invariants unless `FLAG_DEFER_INV` leaves them
+/// to `ws_check`, which takes the lowest failed code across its states grid-stride; a probe
 /// that fills the table publishes it in the error bits at once, a probe 256 slots long stops
 /// once they say the table is full, and an expand thread that finds it full there makes no
 /// more emits, its successors still counted
 #[test]
 fn deferred_invariants_and_a_full_table_stop_the_probes() {
-    use crate::kernels::{EMIT_FN, FINGERPRINT_FN, INVARIANTS_FN};
+    use crate::kernels::{FINGERPRINT_FN, INVARIANTS_FN};
     use std::cell::Cell;
 
     // a model whose first initial state has two successors or more
@@ -1384,9 +1429,22 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
     let w = m.meta.words;
     let s = m.meta.init[..w as usize].to_vec();
 
-    // the emit function on its own, every state failing invariant 3
+    // ws_seed on one state, every state failing invariant 3
     let failed = Cell::new(0u64);
+    let publish_during_fp = Cell::new(false);
     let mut mc = Machine::new(&p);
+    let fp = sim(mc.call(FINGERPRINT_FN, &s))
+        .flatten()
+        .expect("a fingerprint");
+    const CAP: u64 = 1024;
+    let (cur, table, next, next_len, stats) = (
+        mc.mem.buffer(w),
+        mc.mem.buffer(CAP),
+        mc.mem.buffer(4 * w),
+        mc.mem.buffer(1),
+        mc.mem.buffer(5),
+    );
+    mc.mem.write_words(cur, &s);
     mc.hook(
         INVARIANTS_FN,
         Box::new(|_, _| {
@@ -1394,15 +1452,16 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
             3
         }),
     );
-    let fp = sim(mc.call(FINGERPRINT_FN, &s))
-        .flatten()
-        .expect("a fingerprint");
-    const CAP: u64 = 1024;
-    let (table, next, next_len, err) = (
-        mc.mem.buffer(CAP),
-        mc.mem.buffer(4 * w),
-        mc.mem.buffer(1),
-        mc.mem.buffer(1),
+    mc.hook(
+        FINGERPRINT_FN,
+        Box::new(|mem, _| {
+            // simulates another warp publishing ERR_TABLE_FULL after adopt_full ran and right
+            // before insert begins probing, so insert's 256-probe poll must stop it
+            if publish_during_fp.get() {
+                mem.write_words(stats + 24, &[ERR_TABLE_FULL]);
+            }
+            fp
+        }),
     );
     let start = ((fp >> 32) * CAP) >> 32;
     // every slot taken by another key but `hole`
@@ -1417,21 +1476,24 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
         mc.mem.write_words(table, &keys);
         mc.mem.zero(next_len, 1);
     };
-    let emit = |mc: &mut Machine, err_bits: u64, flags: u64| {
-        mc.mem.write_words(err, &[err_bits]);
-        let mut args = vec![table, CAP, next, next_len, 4, err, flags];
-        args.extend(&s);
-        let r = sim(mc.call(EMIT_FN, &args)).flatten().expect("a result");
-        (r, mc.mem.words(err, 1)[0])
+    let seed_one = |mc: &mut Machine, err_bits: u64, flags: u64| {
+        mc.mem.write_words(stats, &[0, 0, 0, err_bits, 0]);
+        let args = [cur, 1, next, next_len, 4, table, CAP, stats, 0, flags];
+        sim(mc.launch("ws_seed", &args, 1)).expect("the seed runs");
+        mc.mem.words(stats, 5)
     };
     mc.mem.zero(table, CAP);
-    let (r, _) = emit(&mut mc, 0, 0);
-    assert_eq!(r, 3 << 32 | ERR_INVARIANT << 8 | 1, "{name}: checked");
+    let st = seed_one(&mut mc, 0, 0);
+    assert_eq!(
+        st,
+        [0, 1, 1, ERR_INVARIANT, 0xffff_ffff - 3],
+        "{name}: checked"
+    );
     assert_eq!(failed.get(), 1);
     mc.mem.zero(table, CAP);
     mc.mem.zero(next_len, 1);
-    let (r, _) = emit(&mut mc, 0, abi::FLAG_DEFER_INV);
-    assert_eq!(r, 1, "{name}: deferred");
+    let st = seed_one(&mut mc, 0, abi::FLAG_DEFER_INV);
+    assert_eq!(st, [0, 1, 1, 0, 0], "{name}: deferred");
     assert_eq!(
         failed.get(),
         1,
@@ -1439,22 +1501,25 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
     );
 
     // 300 probes find the hole, unless the error bits say the table filled
-    let hole = Some((start + 300) % CAP);
-    fill(&mut mc, hole);
-    let (r, _) = emit(&mut mc, 0, abi::FLAG_DEFER_INV);
-    assert_eq!(r, 1, "{name}: the hole");
-    fill(&mut mc, hole);
-    let (r, e) = emit(&mut mc, ERR_TABLE_FULL, abi::FLAG_DEFER_INV);
+    let hole_idx = (start + 300) % CAP;
+    fill(&mut mc, Some(hole_idx));
+    let st = seed_one(&mut mc, 0, abi::FLAG_DEFER_INV);
+    assert_eq!(st, [0, 1, 1, 0, 0], "{name}: the hole");
+    fill(&mut mc, Some(hole_idx));
+    publish_during_fp.set(true);
+    let st = seed_one(&mut mc, 0, abi::FLAG_DEFER_INV);
+    publish_during_fp.set(false);
+    assert_eq!(st, [0, 1, 0, ERR_TABLE_FULL, 0], "{name}: the poll");
     assert_eq!(
-        (r, e),
-        (ERR_TABLE_FULL << 8, ERR_TABLE_FULL),
-        "{name}: the poll"
+        mc.mem.words(table + 8 * hole_idx, 1)[0],
+        0,
+        "{name}: poll stopped before the hole"
     );
     fill(&mut mc, None);
-    let (r, e) = emit(&mut mc, ERR_INVARIANT, abi::FLAG_DEFER_INV);
+    let st = seed_one(&mut mc, ERR_INVARIANT, abi::FLAG_DEFER_INV);
     assert_eq!(
-        (r, e),
-        (ERR_TABLE_FULL << 8, ERR_INVARIANT | ERR_TABLE_FULL),
+        st,
+        [0, 1, 0, ERR_INVARIANT | ERR_TABLE_FULL, 0],
         "{name}: published"
     );
     drop(mc);
