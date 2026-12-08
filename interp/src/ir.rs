@@ -158,6 +158,18 @@ pub struct OpDef {
     pub read_once: Vec<bool>,
 }
 
+/// A variable of an instantiated module that an `ENABLED` the module states primes as a
+/// variable of its own, as TLC does even where the INSTANCE substitutes an expression for it
+/// or makes two of its variables one (`specs/regress/EnabledLetScope.tla`)
+#[derive(Debug)]
+pub struct FreshVar {
+    /// Its slot in an ENABLED's witness, past the state's variables
+    /// ([`crate::load::Program::fresh`])
+    pub slot: u32,
+    /// Its substitution, which it reads in any state that is no such witness
+    pub sub: Expr,
+}
+
 /// The temporal forms, which only a PROPERTY or SPECIFICATION holds
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Temporal {
@@ -185,6 +197,9 @@ pub enum Expr {
     Primed(u32),
     /// `e'` for any other `e`: `e` evaluated in the next state
     Prime(Box<Expr>),
+    /// A variable of an instantiated module that an enclosing `ENABLED` primes apart: its
+    /// slot where the state read is that ENABLED's witness, else its substitution
+    Fresh(Box<FreshVar>),
     /// A global operator applied
     Call(OpId, Vec<Expr>),
     /// A LET operator, an operator parameter or a LAMBDA applied
@@ -243,6 +258,7 @@ impl Expr {
             | Expr::Primed(_)
             | Expr::OpRef(_) => {}
             Expr::Lambda(l) => f(&l.body),
+            Expr::Fresh(v) => f(&v.sub),
             Expr::Prime(x)
             | Expr::Not(x)
             | Expr::Field(x, _)

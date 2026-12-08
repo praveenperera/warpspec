@@ -11,7 +11,7 @@
 //! refuses what it does not check as TLC does
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -22,7 +22,7 @@ use warpspec_syntax::{Library, SearchDir, check_file};
 
 use crate::bundled;
 use crate::check::Stop;
-use crate::compile::{Compiler, Globals};
+use crate::compile::{Compiler, DefScope, FreshScopes, Globals, Scope};
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Env, SubstMemo, lookup};
 use crate::ir::{Bi, Expr, OpDef, OpId, PathEl, Slot};
@@ -78,6 +78,10 @@ pub struct Program {
     pub(crate) interner: Interner,
     /// The state variables, in TLC's order
     pub(crate) vars: Vec<String>,
+    /// The variables an instance's ENABLED primes apart from what the instance substitutes
+    /// for them, each named as [`Apart`] names it, whose slots in an ENABLED's witness follow
+    /// `vars`' ([`crate::ir::FreshVar`])
+    pub(crate) fresh: Vec<String>,
     pub(crate) ops: Vec<OpDef>,
     /// The initial predicate, none where the SPECIFICATION conjoins no state predicate, which
     /// TLC reports once it has checked `spec_checks`
@@ -587,10 +591,12 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
         sources: &sources,
         clashes: &clashes,
         scoping: Scoping::default(),
+        apart: Apart::new(),
         substitutions: HashSet::new(),
     };
     load_module(&mut scope, checked.root(), &mut out)?;
     let scoping = scope.scoping;
+    let apart = scope.apart;
     let substitutions = scope.substitutions;
     let locals = local_names(&sources, checked.root());
     // the cfg sees only what the root module defines or imports, never another module's
@@ -646,6 +652,7 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
             .collect(),
     };
     let mut loader = Loader::new(&cfg, &out, scoping, &locals, hidden, standard, interner)?;
+    loader.bind_scopes(&apart);
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.sany_levels = sany_levels(&checked);
     loader.substitutions = substitutions;
@@ -852,12 +859,22 @@ fn cfg_names(cfg: &Config) -> impl Iterator<Item = String> + '_ {
     names.into_iter()
 }
 
+/// The substituted variables an `ENABLED` stated in a definition an INSTANCE copied primes as
+/// variables of their own, by the module holding the copy and its name there: those of each
+/// instance that encloses the statement, as TLC primes an instantiated module's own variables
+/// apart from what the instance substitutes for them (`gen`'s `Uses::fresh`). A variable an
+/// instance substitutes is named by its substitution's definition, `I!__sub_x`, and one it
+/// substitutes implicitly by a definition or constant of the same name by that name
+type Apart = HashMap<(String, String), BTreeSet<String>>;
+
 /// What [`load_module`] reads across the modules it loads
 struct LoadScope<'s> {
     sources: &'s HashMap<String, Result<Module, String>>,
     clashes: &'s locals::Clashes<'s>,
     /// What it records as it loads them
     scoping: Scoping,
+    /// The variables each copy's ENABLED primes apart
+    apart: Apart,
     /// Definitions an expansion makes for an instance's substitutions (`I!__sub_x`, and their
     /// copies in an enclosing instance)
     substitutions: HashSet<String>,
@@ -875,7 +892,8 @@ struct Scoping {
 
 /// Loads module `name` and those it extends into `out`, expanding its instances; one that
 /// does not expand is named in `scope.scoping.skipped`, so its uses are refused where they are
-/// evaluated, and substitution definitions are named in `scope.substitutions`
+/// evaluated, the variables each copy's ENABLED primes apart are recorded in `scope.apart`,
+/// and substitution definitions are named in `scope.substitutions`
 fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> L<()> {
     let sources = scope.sources;
     if out.iter().any(|m| m.name == name) || STANDARD.contains(&name) {
@@ -918,7 +936,7 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
             inst.name.clone()
         };
         let mut group = Vec::new();
-        if load_module(scope, &inst.module, &mut group).is_err() || primes_apart(&inst, &group) {
+        if load_module(scope, &inst.module, &mut group).is_err() {
             scope.scoping.skipped.insert(key);
             continue;
         }
@@ -934,6 +952,7 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
         };
         match expanded {
             Ok(x) => {
+                record_apart(&inst, &group, &m, out, &x.defs, &mut scope.apart);
                 // the expansion renames the group's definitions with the instance's prefix,
                 // a substitution's among them
                 let prefix = if inst.name.is_empty() {
@@ -965,6 +984,38 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
         }
     }
     locals::rename_local_clashes(&mut m, &imported, scope.clashes, &mut scope.scoping.renamed);
+    // Keep `apart` keyed by each definition's renamed name when a local or bare LOCAL INSTANCE
+    // definition was renamed apart within `m`.
+    let renamed_here: HashMap<&str, &str> = scope
+        .scoping
+        .renamed
+        .iter()
+        .filter(|(_, (mod_name, _))| mod_name == &m.name)
+        .map(|(new_name, (_, old_name))| (old_name.as_str(), new_name.as_str()))
+        .collect();
+    if !renamed_here.is_empty() {
+        let moved: Vec<_> = scope
+            .apart
+            .keys()
+            .filter(|(mod_name, _)| mod_name == &m.name)
+            .cloned()
+            .collect();
+        for key in moved {
+            let set = scope.apart.remove(&key).expect("present");
+            let new_key_name = renamed_here
+                .get(key.1.as_str())
+                .map_or(key.1, |n| (*n).to_string());
+            let new_set: BTreeSet<String> = set
+                .into_iter()
+                .map(|v| {
+                    renamed_here
+                        .get(v.as_str())
+                        .map_or(v, |n| (*n).to_string())
+                })
+                .collect();
+            scope.apart.insert((key.0, new_key_name), new_set);
+        }
+    }
     // lowering the module alone resolved the operator symbols it binds itself; those the
     // modules it extends or instantiates bind are resolved here
     let visible: HashSet<String> = out
@@ -997,37 +1048,79 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
     Ok(())
 }
 
-/// Whether instance `inst` of the modules `group` evaluates an ENABLED, stated or implied by
-/// a `WF` or `SF`, that TLC takes over the instantiated module's own variables, which a
-/// substitution making two of them one, or one an expression, primes apart
-/// (`specs/regress/EnabledLetScope.tla`, `specs/regress/FairScope.tla`); the interpreter
-/// does not model that, so it refuses such an instance's uses
-fn primes_apart(inst: &lower::Instance, group: &[Module]) -> bool {
-    let vars: HashSet<&String> = group.iter().flat_map(|g| &g.variables).collect();
-    let mut onto = HashSet::new();
-    let mut merged = false;
-    for v in &vars {
-        let target = match inst.subs.iter().find(|(n, _)| n == *v) {
-            Some((_, Ast::Ident(x))) => x.as_str(),
-            Some(_) => {
-                merged = true;
-                continue;
+/// Records in `apart` the variables an ENABLED stated in each definition instance `inst` of
+/// the modules `group` copies into module `m` primes apart (see [`Apart`]): the instance's
+/// own substituted variables, and those of the instances the copied definition's module
+/// made, renamed as the copy names them. The substitutions' definitions are stated in `m`,
+/// so none is recorded for them
+fn record_apart(
+    inst: &lower::Instance,
+    group: &[Module],
+    m: &Module,
+    out: &[Module],
+    copies: &[Rc<Def>],
+    apart: &mut Apart,
+) {
+    let owner = if inst.name.is_empty() {
+        &inst.module
+    } else {
+        &inst.name
+    };
+    let prefix = if inst.name.is_empty() {
+        String::new()
+    } else {
+        format!("{}!", inst.name)
+    };
+    // the modules whose names the instance sees: `m` and those it extends
+    let mut here: Vec<&Module> = vec![m];
+    let mut k = 0;
+    while k < here.len() {
+        for e in &here[k].extends {
+            if let Some(x) = out.iter().find(|x| x.name == *e)
+                && !here.iter().any(|h| h.name == x.name)
+            {
+                here.push(x);
             }
-            // an implicit substitution, by the variable of the same name
-            None => v.as_str(),
-        };
-        merged |= !onto.insert(target);
+        }
+        k += 1;
     }
-    merged
-        && group
+    let vars: BTreeSet<&String> = group.iter().flat_map(|g| &g.variables).collect();
+    let mut direct = BTreeSet::new();
+    for v in vars {
+        if inst.subs.iter().any(|(x, _)| x == v) {
+            direct.insert(format!("{owner}!__sub_{v}"));
+        } else if here.iter().any(|h| {
+            h.constants.contains(v) || h.defs.iter().any(|d| d.name == *v && d.params.is_empty())
+        }) {
+            // substituted implicitly by a constant or definition of the same name; one by a
+            // variable of the same name is that variable, primed as it is anyway
+            direct.insert(v.clone());
+        }
+    }
+    let own: HashSet<String> = inst
+        .subs
+        .iter()
+        .map(|(x, _)| format!("{owner}!__sub_{x}"))
+        .collect();
+    for d in copies {
+        let Some(inner) = d.name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if own.contains(&d.name) {
+            continue;
+        }
+        let carried = group
             .iter()
-            .flat_map(|g| &g.defs)
-            .any(|d| has_enabled(&d.body))
-}
-
-fn has_enabled(a: &Ast) -> bool {
-    matches!(a, Ast::Temporal("ENABLED" | "WF" | "SF", _))
-        || lower::children(a).into_iter().any(has_enabled)
+            .find(|g| g.defs.iter().any(|gd| gd.name == inner))
+            .and_then(|g| apart.get(&(g.name.clone(), inner.to_string())))
+            .into_iter()
+            .flatten()
+            .map(|v| format!("{prefix}{v}"));
+        let set: BTreeSet<String> = direct.iter().cloned().chain(carried).collect();
+        if !set.is_empty() {
+            apart.insert((m.name.clone(), d.name.clone()), set);
+        }
+    }
 }
 
 /// The definition a cfg substitution (`C <- D`) makes for the declared constant `C`: a copy
@@ -1055,6 +1148,8 @@ struct Loader<'a> {
     /// The loaded module each definition is first defined in, by its place in `modules`,
     /// where TLC's startup reaches it; `None` for a copy a substitution makes
     homes: Vec<Option<usize>>,
+    /// The variables an ENABLED stated in each definition primes apart ([`Apart`])
+    scopes: Vec<DefScope>,
     index: HashMap<String, OpId>,
     ambiguous: HashMap<String, String>,
     vars: HashMap<String, u32>,
@@ -1109,6 +1204,7 @@ impl<'a> Loader<'a> {
             origins: Vec::new(),
             copied: Vec::new(),
             homes: Vec::new(),
+            scopes: Vec::new(),
             index: HashMap::new(),
             ambiguous: HashMap::new(),
             vars: HashMap::new(),
@@ -1205,6 +1301,36 @@ impl<'a> Loader<'a> {
         }
         l.bind_constants(cfg)?;
         Ok(l)
+    }
+
+    /// Binds the scope of each definition, before any copy a substitution makes: where two
+    /// modules define a name alike inside different instances, whose ENABLEDs would prime
+    /// different variables apart, neither is read there ([`DefScope::Ambiguous`])
+    fn bind_scopes(&mut self, apart: &Apart) {
+        let mut scopes: Vec<Option<DefScope>> = vec![None; self.defs.len()];
+        for m in self.modules {
+            for d in &m.defs {
+                let Some(&id) = self.index.get(&d.name) else {
+                    continue;
+                };
+                if *self.defs[id as usize] != **d {
+                    continue;
+                }
+                let scope = match apart.get(&(m.name.clone(), d.name.clone())) {
+                    Some(vs) => DefScope::Inside(Rc::new(vs.clone())),
+                    None => DefScope::Outside,
+                };
+                let at = &mut scopes[id as usize];
+                *at = match at.take() {
+                    Some(was) if was != scope => Some(DefScope::Ambiguous),
+                    _ => Some(scope),
+                };
+            }
+        }
+        self.scopes = scopes
+            .into_iter()
+            .map(|s| s.unwrap_or(DefScope::Outside))
+            .collect();
     }
 
     /// The cfg's `X = v` and `X <- Y`, after checking every declared constant has one
@@ -1688,9 +1814,108 @@ impl<'a> Loader<'a> {
         self.origins.push(origin);
         self.copied.push(false);
         self.homes.push(None);
+        let scope = self.scopes[by as usize].clone();
+        self.scopes.push(scope);
         self.index.insert(x.to_string(), id);
         self.replace.remove(x);
         id
+    }
+
+    /// The variables the instances' ENABLEDs prime apart, each with its slot past the state's
+    /// variables, the scope of each definition and of each ENABLED, WF and SF in one, and the
+    /// copies of the definitions such an ENABLED reaches that read one of them: a definition
+    /// `h` reached where the variables `f` are primed apart is read as its copy under those of
+    /// `f` its own scope holds, where it or a definition it reaches reads one. Each copy is
+    /// listed with the definition it copies and the variables it reads apart, its id the
+    /// definitions' count plus its place in the list
+    fn fresh_scopes(&self) -> (FreshScopes, Vec<(OpId, Scope)>) {
+        let first = self.var_names.len() as u32;
+        let names: BTreeSet<&String> = self
+            .scopes
+            .iter()
+            .filter_map(|s| match s {
+                DefScope::Inside(vs) => Some(vs.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let slots: HashMap<String, u32> = names
+            .into_iter()
+            .enumerate()
+            .map(|(k, n)| (n.clone(), first + k as u32))
+            .collect();
+        let mut at = HashMap::new();
+        let mut roots: Vec<(&Ast, Scope)> = Vec::new();
+        for (d, scope) in self.defs.iter().zip(&self.scopes) {
+            if *scope != DefScope::Outside {
+                stated_apart(&d.body, scope, &mut at, &mut roots);
+            }
+        }
+        let mut reach = ApartReach {
+            loader: self,
+            pairs: Vec::new(),
+            index: HashMap::new(),
+            reads: Vec::new(),
+            calls: Vec::new(),
+            todo: Vec::new(),
+        };
+        for (a, f) in &roots {
+            for c in lower::children(a) {
+                reach.visit(c, f, None);
+            }
+        }
+        while let Some(j) = reach.todo.pop() {
+            let (h, f) = reach.pairs[j].clone();
+            reach.visit(&self.defs[h as usize].body, &f, Some(j));
+        }
+        // a copy reads a variable apart where its body does or a copy it calls does
+        let mut reads = reach.reads.clone();
+        loop {
+            let mut changed = false;
+            for i in 0..reads.len() {
+                if !reads[i] && reach.calls[i].iter().any(|&j| reads[j]) {
+                    reads[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut specials = Vec::new();
+        let mut special = HashMap::new();
+        for (i, (h, f)) in reach.pairs.iter().enumerate() {
+            let id = if reads[i] {
+                specials.push((*h, f.clone()));
+                (self.defs.len() + specials.len() - 1) as OpId
+            } else {
+                *h
+            };
+            special.insert((*h, (**f).clone()), id);
+        }
+        let scopes = FreshScopes {
+            slots,
+            ops: self.scopes.clone(),
+            at,
+            special,
+        };
+        (scopes, specials)
+    }
+
+    /// The definition a name `n` means past the cfg's replacements, as the compiler resolves
+    /// it, unless two loaded modules define it differently
+    fn resolve_op(&self, n: &str) -> Option<OpId> {
+        let mut n = n;
+        for _ in 0..16 {
+            if self.ambiguous.contains_key(n) {
+                return None;
+            }
+            match self.replace.get(n) {
+                Some(r) => n = r,
+                None => break,
+            }
+        }
+        self.index.get(n).copied()
     }
 
     fn finish(mut self, cfg: &Config, opts: &Options, fresh: &HashSet<String>) -> L<Program> {
@@ -1769,6 +1994,14 @@ impl<'a> Loader<'a> {
                     .then(|| (name.clone(), (Bi::Java(op), op_params[id as usize].clone())))
             })
             .collect();
+        let (fresh_scopes, specials) = self.fresh_scopes();
+        let mut fresh_names: Vec<(u32, String)> = fresh_scopes
+            .slots
+            .iter()
+            .map(|(n, &k)| (k, n.clone()))
+            .collect();
+        fresh_names.sort();
+        let fresh_names: Vec<String> = fresh_names.into_iter().map(|(_, n)| n).collect();
         let g = Globals {
             vars: &self.vars,
             consts: &self.consts,
@@ -1779,13 +2012,17 @@ impl<'a> Loader<'a> {
             natives: &natives,
             skipped: &self.skipped,
             interner: &self.interner,
+            fresh: &fresh_scopes,
         };
-        let mut ops: Vec<OpDef> = self
-            .defs
-            .iter()
-            .zip(&self.origins)
-            .zip(&op_params)
-            .map(|((d, (om, on)), params)| {
+        // each definition, then each copy an instance's ENABLED reads its variables apart in
+        let compiled = (0..self.defs.len()).map(|id| (id, None)).chain(
+            specials
+                .iter()
+                .map(|(id, f)| (*id as usize, Some(f.clone()))),
+        );
+        let mut ops: Vec<OpDef> = compiled
+            .map(|(id, apart): (usize, Option<Scope>)| {
+                let (d, (om, on), params) = (&self.defs[id], &self.origins[id], &op_params[id]);
                 let java = bundled::refused(om, on)
                     || JAVA_DIFFERS.iter().any(|(m, o)| m == om && o == on);
                 let body = match crate::compile::java_override(om, on) {
@@ -1805,7 +2042,10 @@ impl<'a> Loader<'a> {
                     Some(_) => Expr::Unsupported(Rc::from(format!(
                         "{om}!{on}, which TLC computes in Java, defined with other parameters"
                     ))),
-                    None => Compiler::new(&g).def(d),
+                    None => match apart {
+                        Some(f) => Compiler::primed_apart(&g, f).def(d),
+                        None => Compiler::new(&g).def(d),
+                    },
                 };
                 let read_once = crate::compile::read_once(&body, params);
                 OpDef {
@@ -1835,15 +2075,22 @@ impl<'a> Loader<'a> {
         let effectful = op_effectful(&ops);
         for (i, ((op, &l), &v)) in ops.iter_mut().zip(&levels).zip(&volatile).enumerate() {
             op.constant = l == 0;
+            // a copy reading variables apart is never computed at startup, as TLC computes
+            // the definition it copies
             op.kept = op.constant
                 && !v
+                && i < self.defs.len()
                 && !copy_ids.contains(&(i as OpId))
                 && (self.copied[i] || !fresh.contains(&self.origins[i].0));
             // a substitution by a variable, or by a constant, costs less to read than to keep
             op.subst = (!op.constant
                 && op.params.is_empty()
+                && i < self.defs.len()
                 && !effectful[i]
-                && !matches!(op.body, Expr::Var(_) | Expr::Primed(_) | Expr::Lit(_))
+                && !matches!(
+                    op.body,
+                    Expr::Var(_) | Expr::Primed(_) | Expr::Fresh(_) | Expr::Lit(_)
+                )
                 && self.substitutions.contains(&op.name))
             .then(SubstMemo::default);
         }
@@ -1901,10 +2148,12 @@ impl<'a> Loader<'a> {
                 }
                 // TLC reports a missing initial predicate once it has checked the constant
                 // conjuncts, so the check does
+                // each conjunct compiled where it is written, which decides what an ENABLED in
+                // it primes apart
                 let init = match inits.len() {
                     0 => None,
                     1 => Some(top(inits[0])),
-                    _ => Some(top(&Ast::And(inits.into_iter().cloned().collect()))),
+                    _ => Some(Expr::And(inits.into_iter().map(top).collect())),
                 };
                 (init, top(next))
             }
@@ -2351,6 +2600,7 @@ impl<'a> Loader<'a> {
             interned_at_load,
             interner,
             vars: var_names,
+            fresh: fresh_names,
             ops,
             init,
             next,
@@ -2867,6 +3117,79 @@ impl<'a> Loader<'a> {
     }
 }
 
+/// Records the scope of each ENABLED, WF and SF in `a`, a body stated in `scope`, by its
+/// address, and lists those inside an instance with the variables they prime apart
+fn stated_apart<'b>(
+    a: &'b Ast,
+    scope: &DefScope,
+    at: &mut HashMap<usize, DefScope>,
+    roots: &mut Vec<(&'b Ast, Scope)>,
+) {
+    if FreshScopes::primes_apart(a) {
+        at.insert(a as *const Ast as usize, scope.clone());
+        if let DefScope::Inside(f) = scope {
+            roots.push((a, f.clone()));
+        }
+    }
+    for c in lower::children(a) {
+        stated_apart(c, scope, at, roots);
+    }
+}
+
+/// The definitions an ENABLED that primes variables apart reaches, each with the variables of
+/// its own scope it primes apart, which the compiler reads as a copy of the definition
+struct ApartReach<'l, 'a> {
+    loader: &'l Loader<'a>,
+    /// Each definition reached, with those variables
+    pairs: Vec<(OpId, Scope)>,
+    index: HashMap<(OpId, BTreeSet<String>), usize>,
+    /// Whether each one's body names one of its variables
+    reads: Vec<bool>,
+    /// The ones each one's body reaches
+    calls: Vec<Vec<usize>>,
+    /// The ones whose bodies are still to walk
+    todo: Vec<usize>,
+}
+
+impl ApartReach<'_, '_> {
+    /// Walks `a`, where the variables `f` are primed apart, in the body of the definition
+    /// `from` lists, or in the ENABLED itself where `from` is none. A nested ENABLED, which
+    /// the compiler refuses, is not walked
+    fn visit(&mut self, a: &Ast, f: &Scope, from: Option<usize>) {
+        if FreshScopes::primes_apart(a) {
+            return;
+        }
+        if let Ast::Ident(n) | Ast::Apply(n, _) = a {
+            if f.contains(n) {
+                if let Some(i) = from {
+                    self.reads[i] = true;
+                }
+            } else if let Some(h) = self.loader.resolve_op(n)
+                && let Some(both) = self.loader.scopes[h as usize].narrowed(f)
+            {
+                let j = match self.index.get(&(h, both.clone())) {
+                    Some(&j) => j,
+                    None => {
+                        let j = self.pairs.len();
+                        self.pairs.push((h, Rc::new(both.clone())));
+                        self.index.insert((h, both), j);
+                        self.reads.push(false);
+                        self.calls.push(Vec::new());
+                        self.todo.push(j);
+                        j
+                    }
+                };
+                if let Some(i) = from {
+                    self.calls[i].push(j);
+                }
+            }
+        }
+        for c in lower::children(a) {
+            self.visit(c, f, from);
+        }
+    }
+}
+
 /// The value of a built-in constant a cfg may name as a replacement (`C <- FALSE`)
 fn literal(n: &str) -> Option<R<Value>> {
     match n {
@@ -3242,7 +3565,8 @@ pub(crate) fn op_levels(ops: &[OpDef]) -> Vec<u8> {
 /// The level of `e`, operators' levels taken from `levels`
 pub(crate) fn level_of(e: &Expr, levels: &[u8]) -> u8 {
     let own = match e {
-        Expr::Var(_) | Expr::Enabled(_) => 1,
+        // a variable an ENABLED primes apart reads a state where its substitution does not
+        Expr::Var(_) | Expr::Fresh(_) | Expr::Enabled(_) => 1,
         // TLC's Java for these declares a least level of 1, so a definition reaching one is
         // not computed at startup or kept, but run at each use
         Expr::Builtin(Bi::Java(j), _) if j.reach() == Reach::Runs => 1,
@@ -3261,6 +3585,16 @@ pub(crate) fn level_of(e: &Expr, levels: &[u8]) -> u8 {
 }
 
 impl Program {
+    /// The name the instantiated module gives the variable an ENABLED primes apart in `slot`
+    pub(crate) fn fresh_name(&self, slot: u32) -> &str {
+        let n = &self.fresh[slot as usize - self.vars.len()];
+        // `I!__sub_x` names the substitution of x
+        match n.rsplit_once("__sub_") {
+            Some((_, x)) => x,
+            None => crate::compile::unqualified(n),
+        }
+    }
+
     /// Whether `e`, in the frames `env`, reads no state: TLC splits an action over a domain
     /// it can evaluate before any state, and names an operator call's action by the call
     /// only when the arguments are such
@@ -3275,6 +3609,7 @@ impl Program {
         let all = |xs: &[Expr], inner: u32| xs.iter().all(|x| self.konst(x, env, inner, fuel + 1));
         match e {
             Expr::Var(_)
+            | Expr::Fresh(_)
             | Expr::Primed(_)
             | Expr::Prime(_)
             | Expr::Unchanged(_)

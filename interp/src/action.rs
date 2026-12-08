@@ -109,9 +109,11 @@ impl Act {
     }
 }
 
-/// A part of an `UNCHANGED`: a variable, or another expression in its scope
+/// A part of an `UNCHANGED`: a variable, a variable an instance's ENABLED primes apart, with
+/// its substitution in its scope, or another expression in its scope
 enum Same<'p> {
     Var(u32),
+    Fresh(u32, &'p Expr, Env<'p>),
     Expr(&'p Expr, Env<'p>),
 }
 
@@ -330,7 +332,8 @@ pub(crate) fn witnesses<'p>(
     s: &[Value],
     found: &mut dyn FnMut(St<'_>) -> R<bool>,
 ) -> R<()> {
-    let mut next = vec![None; m.prog.vars.len()];
+    // the variables an instance's ENABLED primes apart follow the state's own
+    let mut next = vec![None; m.prog.vars.len() + m.prog.fresh.len()];
     let mut e = Enum {
         m,
         s,
@@ -468,13 +471,23 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         Ok((e, env))
     }
 
+    /// Whether `v` is a variable this walk primes apart: it searches an ENABLED's witness,
+    /// which holds a slot for it
+    fn apart(&self, v: &crate::ir::FreshVar) -> bool {
+        !self.init && (v.slot as usize) < self.next.len()
+    }
+
     /// The variable `e` names, and whether primed: through zero-argument definitions (such as
     /// an INSTANCE substitution), local LET aliases in their own frames, and operator
-    /// arguments such as `Set(x')` passing `x'` for `p` to assign in `p = 1`
+    /// arguments such as `Set(x')` passing `x'` for `p` to assign in `p = 1`. A variable an
+    /// instance's ENABLED primes apart is its own slot of the witness where primed, and
+    /// otherwise its substitution
     fn var_of(&self, e: &'p Expr, env: &Env<'p>, primed: bool) -> R<Option<(u32, bool)>> {
         let (e, env) = self.resolve_alias(e, env.clone())?;
         match e {
             Expr::Var(i) => Ok(Some((*i, primed))),
+            Expr::Fresh(v) if primed && self.apart(v) => Ok(Some((v.slot, true))),
+            Expr::Fresh(v) => self.var_of(&v.sub, &env, primed),
             Expr::Primed(i) => {
                 if primed {
                     return Err(Fault::unsupported("a primed expression inside a prime"));
@@ -957,6 +970,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         let (e, eenv) = self.resolve_alias(x, env.clone())?;
         match e {
             Expr::Var(i) => out.push(Same::Var(*i)),
+            Expr::Fresh(v) if self.apart(v) => out.push(Same::Fresh(v.slot, &v.sub, eenv)),
+            Expr::Fresh(v) => self.flatten_unchanged(&v.sub, &eenv, out)?,
             Expr::Tuple(xs) => {
                 for y in xs {
                     self.flatten_unchanged(y, &eenv, out)?;
@@ -987,6 +1002,29 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     self.unchanged(more, k, act)
                 } else {
                     Ok(true)
+                }
+            }
+            // its value in the current state is its substitution's
+            Same::Fresh(i, sub, env) => {
+                let now = {
+                    let cx = self.cx();
+                    self.m.eval(sub, env, &cx)?.normalized(self.m.budget())?
+                };
+                let i = *i as usize;
+                match &self.next[i] {
+                    None => {
+                        self.next[i] = Some(now);
+                        let r = self.unchanged(more, k, act);
+                        self.next[i] = None;
+                        r
+                    }
+                    Some(v) => {
+                        if value::eq(v, &now, self.m.budget())? {
+                            self.unchanged(more, k, act)
+                        } else {
+                            Ok(true)
+                        }
+                    }
                 }
             }
             &Same::Var(i) => match &self.next[i as usize] {

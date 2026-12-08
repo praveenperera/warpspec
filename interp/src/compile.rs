@@ -5,12 +5,12 @@
 //! not know compile to [`Expr::Unsupported`], which fails only when evaluated, so a spec
 //! whose unused definitions hold such things still checks
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use warpspec_syntax::lower::{Ast, Bound, Def, PathEl as LPathEl};
 
-use crate::ir::{Bi, Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot, Temporal};
+use crate::ir::{Bi, Bind, Expr, FreshVar, Lambda, LetDef, LetGroup, OpId, PathEl, Slot, Temporal};
 use crate::java::{Java, Reach};
 use crate::value::{Interner, Value};
 
@@ -34,6 +34,63 @@ pub(crate) struct Globals<'a> {
     /// names are refused rather than read as the standard operator of the same name
     pub skipped: &'a std::collections::HashSet<String>,
     pub interner: &'a Interner,
+    /// The variables the instances' ENABLEDs prime apart, and where
+    pub fresh: &'a FreshScopes,
+}
+
+/// The variables an ENABLED stated in an instantiated module's definition primes as its own:
+/// the substituted variables of the instances that enclose the statement, each named by its
+/// substitution's definition (`I!__sub_x`) or, substituted implicitly, by its own name
+pub(crate) type Scope = Rc<BTreeSet<String>>;
+
+/// Where a definition is stated, as it decides which variables an ENABLED in it primes apart
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DefScope {
+    /// In no instance that substitutes a variable
+    Outside,
+    /// In instances that substitute these variables
+    Inside(Scope),
+    /// In two loaded modules that define it alike, inside different instances, which one
+    /// namespace cannot tell apart, so an ENABLED in it or reaching it is refused
+    Ambiguous,
+}
+
+impl DefScope {
+    /// The variables of `f` a definition stated here primes apart too, none where it is
+    /// stated outside every instance
+    pub(crate) fn narrowed(&self, f: &BTreeSet<String>) -> Option<BTreeSet<String>> {
+        match self {
+            DefScope::Inside(s) => {
+                let both: BTreeSet<String> = f.intersection(s).cloned().collect();
+                (!both.is_empty()).then_some(both)
+            }
+            DefScope::Outside | DefScope::Ambiguous => None,
+        }
+    }
+}
+
+/// The variables the instances' ENABLEDs prime apart (see [`Scope`]), and the operators that
+/// read them so
+pub(crate) struct FreshScopes {
+    /// Each such variable's slot in an ENABLED's witness, past the state's variables
+    pub slots: HashMap<String, u32>,
+    /// Each global operator's [`DefScope`], by its id
+    pub ops: Vec<DefScope>,
+    /// The scope of each ENABLED, WF and SF a definition stated inside an instance holds, by
+    /// the node's address in that definition's body, which the loader keeps for the whole
+    /// compilation; an ENABLED not listed is stated outside every instance
+    pub at: HashMap<usize, DefScope>,
+    /// The operator an operator `h` is read as under an ENABLED priming apart the variables
+    /// `f` of those `h`'s scope holds: `h`'s copy that reads them as its own, or `h` itself
+    /// where none of the operators it reaches reads one
+    pub special: HashMap<(OpId, BTreeSet<String>), OpId>,
+}
+
+impl FreshScopes {
+    /// Whether `a` is an ENABLED, or a WF or SF whose ENABLED it implies
+    pub fn primes_apart(a: &Ast) -> bool {
+        matches!(a, Ast::Temporal("ENABLED" | "WF" | "SF", _))
+    }
 }
 
 #[derive(Clone)]
@@ -54,6 +111,9 @@ struct Frame {
 pub(crate) struct Compiler<'a> {
     g: &'a Globals<'a>,
     frames: Vec<Frame>,
+    /// Inside an ENABLED, WF or SF an instance states: the variables it primes apart, which
+    /// the code being compiled reads as such
+    fresh: Option<Scope>,
 }
 
 fn unsupported(why: impl Into<String>) -> Expr {
@@ -166,7 +226,59 @@ impl<'a> Compiler<'a> {
         Compiler {
             g,
             frames: Vec::new(),
+            fresh: None,
         }
+    }
+
+    /// A compiler of the code an ENABLED priming `fresh` apart reaches
+    pub fn primed_apart(g: &'a Globals<'a>, fresh: Scope) -> Self {
+        Compiler {
+            g,
+            frames: Vec::new(),
+            fresh: Some(fresh),
+        }
+    }
+
+    /// The operator global operator `id` is read as here: inside an ENABLED that primes
+    /// variables apart, its copy that reads those of its own scope as such
+    fn op_here(&self, id: OpId, name: &str) -> Result<OpId, Expr> {
+        let Some(f) = &self.fresh else {
+            return Ok(id);
+        };
+        let scope = &self.g.fresh.ops[id as usize];
+        if *scope == DefScope::Ambiguous {
+            return Err(unsupported(format!(
+                "{name}, which two loaded modules define alike inside different instances, \
+                 reached from an ENABLED an instance states"
+            )));
+        }
+        match scope.narrowed(f) {
+            None => Ok(id),
+            Some(both) => self.g.fresh.special.get(&(id, both)).copied().ok_or_else(|| {
+                unsupported(format!(
+                    "{name}, reached from an ENABLED an instance states where the loader did not \
+                     look for it"
+                ))
+            }),
+        }
+    }
+
+    /// The variable `name` an enclosing ENABLED primes apart, when it is one
+    fn fresh_var(&mut self, name: &str) -> Option<Expr> {
+        let f = self.fresh.as_ref()?;
+        if !f.contains(name) {
+            return None;
+        }
+        let Some(&slot) = self.g.fresh.slots.get(name) else {
+            return Some(unsupported(format!(
+                "{name}, a variable an ENABLED primes apart that has no slot"
+            )));
+        };
+        // the substitution is the instantiating module's, where no ENABLED primes apart
+        let was = self.fresh.take();
+        let sub = self.ident(name);
+        self.fresh = was;
+        Some(Expr::Fresh(Box::new(FreshVar { slot, sub })))
     }
 
     /// A definition's body, its parameters in one frame; one without parameters opens none
@@ -273,6 +385,9 @@ impl<'a> Compiler<'a> {
             let _ = e;
             return Expr::Local(slot);
         }
+        if let Some(fresh) = self.fresh_var(name) {
+            return fresh;
+        }
         if let Some(&i) = self.g.vars.get(name) {
             return Expr::Var(i);
         }
@@ -290,10 +405,14 @@ impl<'a> Compiler<'a> {
             return Expr::Builtin(*bi, Vec::new());
         }
         if let Some(id) = global {
+            let here = match self.op_here(id, name) {
+                Ok(h) => h,
+                Err(refused) => return refused,
+            };
             return if self.g.op_params[id as usize].is_empty() {
-                Expr::Call(id, Vec::new())
+                Expr::Call(here, Vec::new())
             } else {
-                Expr::OpRef(id)
+                Expr::OpRef(here)
             };
         }
         if name == warpspec_syntax::lower::UNBOUNDED {
@@ -325,7 +444,12 @@ impl<'a> Compiler<'a> {
                     return Expr::Local(slot);
                 }
                 match self.global_op(n) {
-                    Ok(Some(id)) => return Expr::OpRef(id),
+                    Ok(Some(id)) => {
+                        return match self.op_here(id, n) {
+                            Ok(h) => Expr::OpRef(h),
+                            Err(refused) => refused,
+                        };
+                    }
                     Ok(None) => {}
                     Err(refused) => return refused,
                 }
@@ -393,13 +517,17 @@ impl<'a> Compiler<'a> {
             return Expr::Builtin(*bi, args);
         }
         if let Some(id) = global {
+            let here = match self.op_here(id, name) {
+                Ok(h) => h,
+                Err(refused) => return refused,
+            };
             let arities = self.g.op_params[id as usize].clone();
             let args = args
                 .iter()
                 .enumerate()
                 .map(|(i, a)| self.arg(a, arities.get(i).copied().unwrap_or(0)))
                 .collect();
-            return Expr::Call(id, args);
+            return Expr::Call(here, args);
         }
         if name == warpspec_syntax::lower::DECIMAL {
             return unsupported("a decimal number");
@@ -434,7 +562,10 @@ impl<'a> Compiler<'a> {
                 if self.lookup(n).is_none() {
                     match self.global_op(n) {
                         Ok(Some(id)) if !self.g.op_params[id as usize].is_empty() => {
-                            return Expr::OpRef(id);
+                            return match self.op_here(id, n) {
+                                Ok(h) => Expr::OpRef(h),
+                                Err(refused) => refused,
+                            };
                         }
                         Ok(_) => {}
                         Err(refused) => return refused,
@@ -469,6 +600,39 @@ impl<'a> Compiler<'a> {
     }
 
     fn expr(&mut self, a: &Ast) -> Expr {
+        if FreshScopes::primes_apart(a) {
+            return self.primes_apart(a);
+        }
+        self.plain(a)
+    }
+
+    /// An ENABLED, or a WF or SF, whose ENABLED primes apart the variables of the instances
+    /// enclosing the definition that states it, as TLC does; the arguments of a WF or SF are
+    /// read as the ENABLED reads them, where a step of the behavior, whose states are no
+    /// witness, reads each variable as its substitution
+    fn primes_apart(&mut self, a: &Ast) -> Expr {
+        let scope = self.g.fresh.at.get(&(a as *const Ast as usize));
+        if self.fresh.is_some() {
+            return unsupported(
+                "an ENABLED, WF or SF inside one that primes an instance's variables apart",
+            );
+        }
+        match scope {
+            None | Some(DefScope::Outside) => self.plain(a),
+            Some(DefScope::Ambiguous) => unsupported(
+                "an ENABLED, WF or SF in a definition two loaded modules define alike inside \
+                 different instances",
+            ),
+            Some(DefScope::Inside(s)) => {
+                self.fresh = Some(s.clone());
+                let e = self.plain(a);
+                self.fresh = None;
+                e
+            }
+        }
+    }
+
+    fn plain(&mut self, a: &Ast) -> Expr {
         match a {
             Ast::Num(n) => Expr::Lit(Value::Int(*n)),
             Ast::Str(s) => Expr::Lit(Value::Str(self.g.interner.atom(s))),
@@ -738,6 +902,7 @@ fn count_reads(e: &Expr, depth: u32, again: bool, reads: &mut [u8]) {
 fn reads_beyond_values(e: &Expr, depth: u32) -> bool {
     match e {
         Expr::Primed(_)
+        | Expr::Fresh(_)
         | Expr::Prime(_)
         | Expr::Unchanged(_)
         | Expr::Enabled(_)
