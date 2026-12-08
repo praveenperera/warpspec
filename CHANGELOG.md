@@ -53,6 +53,7 @@ warpspec is now a single `warpspec` binary: the generator that shipped as `tla-g
 - A string in a spec can no longer change a verdict by mimicking the generator's output, a sequence bound past `2^16` no longer wraps the layout into a false pass, and a local copy of a standard or CommunityModules module is accepted only when token-identical to the built-in module and otherwise refused instead of silently replaced.
 - `--compact` and `--spill` no longer check an initial state that `SYMMETRY` folds into an earlier one.
 - Prints and file writes in constant definitions and `ASSUME`s happen once, a speculative run has no side effects, and `--build-only` skips them.
+- Closed-node expression memoization preserves `PrintT`, `TLCSet`, `RandomElement` and IO side effects, interval differences and `RandomElement` draws handle `i64::MIN`/`i64::MAX` and wide intervals without overflow, `--tlc-ints` narrower-room fallback restores its overflow site table before code emission, and multi-arm `SUBSET` family loops fold into a single bounded slot instead of exploding generator memory.
 - Child processes started by IO operators are cleaned up on `SIGTERM` and `SIGINT`, and with Job Objects on Windows.
 
 ## [0.2.1] - 2026-12-03
