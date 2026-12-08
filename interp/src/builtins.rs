@@ -766,7 +766,9 @@ impl<'p> Machine<'p> {
             // TLC draws anew each time it evaluates the call: once for what it computes at
             // startup, which any draw stands for as TLC seeds at random, and for each state
             // during the search, whose draws would make other states than TLC's
-            Bi::RandomElement if self.stage.get() == crate::eval::Stage::Startup => {
+            Bi::RandomElement
+                if self.stage.get() == crate::eval::Stage::Startup && self.prog.seed.is_none() =>
+            {
                 let s = ev(0)?;
                 if !s.is_set() {
                     return Err(Fault::unsupported(format!(

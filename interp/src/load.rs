@@ -1663,9 +1663,10 @@ impl<'a> Loader<'a> {
         copies: &[Substitution],
         overrides: &HashMap<String, OpId>,
         assumes: &[(String, Expr)],
+        seeded: bool,
     ) -> L<Startup> {
         let effects = op_effects(ops);
-        let repeat_shows = op_repeat_shows(ops, assumes);
+        let repeat_shows = op_repeat_shows(ops, assumes, seeded);
         let makes_strings = op_makes_strings(ops);
         let shows = |id: OpId| effects[id as usize] || makes_strings[id as usize];
         // a definition that draws is computed in its place too, as the search refuses a draw
@@ -2497,7 +2498,7 @@ impl<'a> Loader<'a> {
                 )));
             }
         }
-        let startup = self.startup(&ops, &copies, &overrides, &assumes)?;
+        let startup = self.startup(&ops, &copies, &overrides, &assumes, opts.seed.is_some())?;
         // TLC computes a cfg substitution's definition once for it, then each definition
         // of each module in its own order, so a write happens once more, or in another
         // order, than the root module's order tier 0 follows
@@ -3270,7 +3271,7 @@ fn op_effects(ops: &[OpDef]) -> Vec<bool> {
 /// the spec may write a file or start a process. TLC evaluates nothing but what its
 /// definitions without parameters and the `assumes` reach, and the definitions the cfg names
 /// are among them
-fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)]) -> Vec<bool> {
+fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> Vec<bool> {
     let reach = |bi: &Bi| match bi {
         Bi::Java(j) => Some(j.reach()),
         _ => None,
@@ -3288,7 +3289,10 @@ fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)]) -> Vec<bool> {
             })
         });
     let shows = ops_reaching(ops, |bi| match bi {
-        Bi::Print | Bi::PrintT | Bi::TlcSet | Bi::RandomElement => true,
+        Bi::Print | Bi::PrintT | Bi::TlcSet => true,
+        // without -seed, TLC seeds RandomElement at random per run, so discarding an extra
+        // draw for an extending module is unobservable; under -seed it would shift later draws
+        Bi::RandomElement => seeded,
         Bi::Java(j) => !matches!(j.reach(), Reach::Pure | Reach::Reads),
         _ => false,
     });
