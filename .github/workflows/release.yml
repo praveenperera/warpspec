@@ -10,7 +10,7 @@
 # anything is built.
 #
 # Asset names match scripts/install.sh, scripts/install.ps1 and the [package.metadata.binstall]
-# sections of cli/Cargo.toml and gen/Cargo.toml, each archive with a .sha256 beside it:
+# section of cli/Cargo.toml, each archive with a .sha256 beside it:
 #   warpspec-<tag>-x86_64-unknown-linux-gnu.tar.gz
 #   warpspec-<tag>-aarch64-unknown-linux-gnu.tar.gz
 #   warpspec-<tag>-aarch64-apple-darwin.tar.gz

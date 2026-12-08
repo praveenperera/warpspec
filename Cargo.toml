@@ -25,7 +25,7 @@ repository = "https://github.com/praveenperera/warpspec"
 [workspace.dependencies]
 warpspec-cachefile = { path = "cachefile", version = "=0.3.0" }
 warpspec-gen = { path = "gen", version = "=0.3.0" }
-warpspec-intern = { path = "intern", version = "0.2.1" }
+warpspec-intern = { path = "intern", version = "0.3.0" }
 warpspec-lir = { path = "lir", version = "=0.3.0" }
 warpspec-modules = { path = "gen/modules", version = "=0.3.0" }
 warpspec-ptx = { path = "ptx", version = "=0.3.0" }

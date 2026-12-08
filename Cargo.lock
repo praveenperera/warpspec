@@ -1519,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "warpspec-intern"
-version = "0.2.1"
+version = "0.3.0"
 
 [[package]]
 name = "warpspec-interp"

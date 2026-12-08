@@ -39,7 +39,7 @@ On an Apple M4 Pro Mac mini, the Metal backend searches the same generated model
 
 Metal runs 1.5 to 4.6 times faster than the 14-thread CPU build on the same Mac. PaxosCommit RM = 3 takes 13.86 s (13.43 s of it GPU time), 5.4 times faster than the 24-core CPU build above and 3.8 times the RTX 5090's 3.65 s. Without `--slots`, EWD998 N = 4 finishes in 1.96 s in all, with the table grown from `2^22` to `2^29` slots in place.
 
-EWD998 and LamportMutex use a CONSTRAINT whose pruned states TLC still checks, so in v0.2.0 `warpspec check` runs them on the CPU and `--gpu` refuses them until the GPU backends make those checks; their GPU and Metal rows above predate that refusal.
+In v0.3.0, both Metal and CUDA check invariants on states pruned by a `CONSTRAINT` or `ACTION_CONSTRAINT` on the GPU (matching TLC), so EWD998 and LamportMutex run on `--gpu` directly; the Metal rows above are from the earlier v0.2 benchmark run.
 
 With `--compact` and `--spill`, the two largest models also match TLC exactly when the hot tier holds only half to two thirds of their states. The runs use a chunk of `2^21` states, `2^24` candidates and a level table of `2^26` slots. Each run is timed once.
 
@@ -99,7 +99,20 @@ A property quantified over processes is many checks of one graph. `cli/tests/spe
 
 ## tlaplus/Examples coverage
 
-`cargo xtask gen sweep` runs the generator on all 191 exhaustive models listed in the tlaplus/Examples manifests (commit `ca16805`), with liveness skipped. `cargo xtask verify sweep-check` then runs each generated model on the CPU and compares it with TLC. The results are in `results/gen/sweep.tsv` and `results/gen/sweep-check.tsv`.
+Across all 191 exhaustive-search models listed in the `tlaplus/Examples` manifests (commit `ca16805`), **v0.3.0 matches TLC's exact verdict and counts on 174 / 191 models** on 4 CPU threads with a 120 s per-model cap, with **0 wrong verdicts or counts**:
+
+| Bucket | Matched TLC | Notes |
+|---|---:|---|
+| Models with TLC runtime `≤ 5 s` | **122 / 122** | 100% parity (including `EWD998ChanTrace` via `warpspec tlc -fp 0` from the `tlaplus/Examples` root) |
+| Models with TLC runtime `≤ 60 s` | **161 / 161** | 100% parity (`MCDieHardest` run with `--threads 1` for single-worker TLC violation totals) |
+| Models with TLC runtime `> 60 s` or unknown | **13 / 30** | Includes `MCKVSSafetyMedium` (17.2M distinct in 5.7 s), `ElevatorSafetyLarge` (59.0M in 20.8 s), and `SlushLarge` (244.3M in 34.1 s) |
+| **Total (CPU, 4 threads, 120 s cap)** | **174 / 191** | **0** mismatches against TLC |
+
+Of the remaining 17 models in the `> 60 s` / unknown bucket, 7 are cleanly refused (unsupported constructs or non-exhaustive/huge-constant specs such as `CarTalkPuzzle/Model_3`, `SmokeEWD998_SC`, `BPConProof`, `MCInnerSerial`, `SpanTreeTest5Nodes`, `EWD998ChanID_export`, `EWD998ChanID_shiviz`), and 10 time out at 120 s on 4 CPU threads or have no TLC reference counts (`MCKVSSafetyLarge` and `EWD998` check in seconds on GPU or with `--spill`, as shown in the tables above).
+
+### Historical generator-only sweep (v0.2 baseline)
+
+Before v0.3.0 added tier-0 interpreter fallback, `cargo xtask gen sweep` ran the generator alone on all 191 models (with liveness skipped) and `cargo xtask verify sweep-check` checked each generated model on the CPU against TLC. The historical results are in `results/gen/sweep.tsv` and `results/gen/sweep-check.tsv`:
 
 | Outcome | Models |
 |---|---:|
@@ -166,7 +179,7 @@ Call-by-need staging, word-parallel bitset lowering and runtime family loops cut
 
 These times are for the rustc CPU runner, which `--cpu-backend rustc` selects. The default CPU backend compiles the model in-process with the Cranelift JIT and builds no runner.
 
-Building the drivers once as the `tla_gpu_host` library, with incremental release builds and without the `--inline` ablation, cut the compile time of a new or edited spec's CPU runner. The table gives end-to-end `warpspec check --cpu` times, medians of four runs on a 24-core machine under other load, with a warm shared Cargo target directory, comparing the previous release build against this one. An edit is a check with `--no-cache`, so it regenerates the model and rebuilds the runner binary. A cached check starts an existing runner, and now also skips the generator. State counts matched, and search times stayed within the run-to-run variation.
+Building the drivers once as the `warpspec_host` library, with incremental release builds and without the `--inline` ablation, cut the compile time of a new or edited spec's CPU runner. The table gives end-to-end `warpspec check --cpu` times, medians of four runs on a 24-core machine under other load, with a warm shared Cargo target directory, comparing the previous release build against this one. An edit is a check with `--no-cache`, so it regenerates the model and rebuilds the runner binary. A cached check starts an existing runner, and now also skips the generator. State counts matched, and search times stayed within the run-to-run variation.
 
 | Spec | Edit (wall / CPU) before | Edit after | Cached before | Cached after |
 | --- | --- | --- | --- | --- |

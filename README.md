@@ -105,7 +105,7 @@ Search time on an NVIDIA RTX 5090 and a 24-core Intel Core Ultra 7 270K Plus, wi
 | KeyValueStore `MCKVSSafetyLarge` (SYMMETRY) | 594,616,815 | not run | not run | 3.93 s |
 | EWD998, N = 4, pending ≤ 5, compact visited set | 2,127,805,446 | not run | not run | 3.91 s |
 
-Of the 191 exhaustive-search models in [tlaplus/Examples](https://github.com/tlaplus/Examples), 174 check with TLC's verdict and counts (122/122 of the ≤ 5 s models and 161/161 of the ≤ 60 s models), and none gives a count or verdict that differs from TLC's. [docs/benchmarks.md](docs/benchmarks.md) has the methodology, the Metal and liveness numbers, and the per-model breakdown.
+Of the 191 exhaustive-search models in [tlaplus/Examples](https://github.com/tlaplus/Examples), 174 check with TLC's verdict and counts on 4 CPU threads within 120 s (122/122 of the ≤ 5 s models and 161/161 of the ≤ 60 s models, including `EWD998ChanTrace` via `warpspec tlc -fp 0` and `MCDieHardest` under `--threads 1`), and none gives a count or verdict that differs from TLC's. [docs/benchmarks.md](docs/benchmarks.md) has the methodology, the Metal and liveness numbers, and the per-model breakdown.
 
 ## Limitations
 
