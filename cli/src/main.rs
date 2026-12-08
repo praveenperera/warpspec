@@ -87,7 +87,7 @@ struct Cli {
 enum Cmd {
     /// Model-check a TLA+ spec
     Check(Box<CheckArgs>),
-    /// Run with TLC's CLI flags and exit codes
+    /// Model-check with TLC's command line and exit codes
     #[command(disable_help_flag = true)]
     Tlc(PassedArgs),
     /// Check a JSON Lines state log against a spec
@@ -98,7 +98,7 @@ enum Cmd {
     /// Parse and check TLA+ modules without Java
     #[command(disable_help_flag = true)]
     Sany(PassedArgs),
-    /// Drop-in replacement for java running tlc2.TLC, tla2sany.SANY, or pcal.trans
+    /// Run java command lines for tlc2.TLC, tla2sany.SANY, or pcal.trans
     #[command(disable_help_flag = true)]
     Java(PassedArgs),
     /// Generate the Rust model for a spec and cfg
@@ -155,7 +155,7 @@ struct InstallNvrtcArgs {
     /// Output JSON instead of text
     #[arg(long)]
     json: bool,
-    /// Cache directory for NVRTC [default: check cache dir]
+    /// Cache directory for NVRTC [default: $WARPSPEC_CACHE_DIR or OS cache dir]
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
     /// Download NVRTC even if one is already installed
@@ -184,7 +184,7 @@ enum CacheCmd {
 
 #[derive(Args)]
 struct CacheDirArgs {
-    /// Cache directory to operate on [default: check cache dir]
+    /// Cache directory to operate on [default: $WARPSPEC_CACHE_DIR or OS cache dir]
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
     /// Output JSON instead of text
@@ -242,7 +242,7 @@ struct DoctorArgs {
     /// Output JSON instead of text
     #[arg(long)]
     json: bool,
-    /// Cache directory to check [default: check cache dir]
+    /// Cache directory to check [default: $WARPSPEC_CACHE_DIR or OS cache dir]
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
 }
@@ -325,10 +325,6 @@ struct CheckArgs {
     #[arg(long, conflicts_with = "gpu")]
     cpu: bool,
     /// CPU execution backend [default: $WARPSPEC_CPU_BACKEND or auto]
-    ///
-    /// `auto` starts in the interpreter on cold checks and promotes to the Cranelift JIT without
-    /// invoking cargo or rustc. `interp` stays in the interpreter, `jit` compiles with Cranelift,
-    /// and `rustc` builds a cached Rust runner.
     #[arg(long, value_name = "BACKEND", value_enum, conflicts_with = "gpu")]
     cpu_backend: Option<CpuBackendChoice>,
     /// Require GPU execution on Metal or CUDA
@@ -364,7 +360,7 @@ struct CheckArgs {
     /// Save CPU BFS checkpoints to DIR; resume with --recover DIR
     ///
     /// Saves at level boundaries every --checkpoint-interval seconds and on Ctrl-C or SIGTERM,
-    /// exiting 3.
+    /// exiting 3. Checks safety only, so it takes neither --continue nor --dfid.
     #[arg(long, value_name = "DIR", conflicts_with_all = ["gpu", "continue_search", "dfid"])]
     checkpoint: Option<PathBuf>,
     /// Minimum seconds between checkpoints; 0 saves every level [default: 300]
@@ -483,7 +479,7 @@ struct ConformArgs {
     /// Number of matched and nearest states shown on a mismatch
     #[arg(long, value_name = "N", default_value_t = 3)]
     nearest: usize,
-    /// CPU compiler backend: auto, jit, or rustc [default: $WARPSPEC_CPU_BACKEND or auto]
+    /// CPU backend that compiles the model; `interp` means `auto` here [default: $WARPSPEC_CPU_BACKEND or auto]
     #[arg(long, value_name = "BACKEND", value_enum)]
     cpu_backend: Option<CpuBackendChoice>,
     #[command(flatten)]

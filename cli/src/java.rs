@@ -35,7 +35,7 @@ const TLA2TOOLS_JAR: &str = "tla2tools.jar";
 const USAGE: &str = "Usage: warpspec java [JVM_OPTIONS] MAIN_CLASS [ARGS]...";
 
 const HELP: &str = "\
-Run TLA+ Java tool command lines with warpspec.
+Run TLA+ Java tool command lines with warpspec
 
 Usage: warpspec java [JVM_OPTIONS] MAIN_CLASS [ARGS]...
 

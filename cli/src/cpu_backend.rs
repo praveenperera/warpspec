@@ -7,16 +7,14 @@ use std::fmt;
 /// The CPU backend a check asks for
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum CpuBackendChoice {
-    /// The interpreter first on a cold check, up to its limits, then Cranelift, with the
-    /// interpreter again for a model Cranelift cannot run; never cargo or rustc
+    /// Interpreter on cold checks, then Cranelift; never runs cargo or rustc
     Auto,
-    /// Cranelift only: refuses a model it cannot compile
+    /// Cranelift only; refuses models it cannot compile
     #[value(alias = "cranelift")]
     Jit,
-    /// The tier-0 interpreter only, with no state or time limit: refuses a spec it does not
-    /// evaluate, and stops short of the memory it may hold
+    /// Interpreter only, with no state or time limit
     Interp,
-    /// The rustc runner, as every check ran before the zero-rustc backend
+    /// A cached runner built by cargo and rustc
     Rustc,
 }
 

@@ -86,7 +86,7 @@ const SYMMETRY_LIVENESS_WARNING: &str = "Declaring symmetry during liveness chec
 const USAGE: &str = "Usage: warpspec tlc [-option] SPEC[.tla]";
 
 const HELP: &str = "\
-Model-check a TLA+ spec using TLC's command line and exit codes.
+Model-check a TLA+ spec with TLC's command line and exit codes
 
 Usage: warpspec tlc [-option] SPEC[.tla]
 

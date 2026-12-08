@@ -50,7 +50,7 @@ pub struct UpgradeArgs {
     /// Skip confirmation prompts before replacing warpspec
     #[arg(long, short = 'y')]
     yes: bool,
-    /// Replace a binary in cargo's bin directory anyway
+    /// Replace a binary in cargo's bin directory anyway, leaving cargo's install record stale
     #[arg(long)]
     force: bool,
     /// Print whether this build uses a built-in or companion generator

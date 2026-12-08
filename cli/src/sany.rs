@@ -29,7 +29,7 @@ pub const TLA_PATH: &str = "TLA_PATH";
 const USAGE: &str = "Usage: warpspec sany [--lib DIR]... [--json] SPEC[.tla]...";
 
 const HELP: &str = "\
-Parse and check TLA+ modules without Java.
+Parse and check TLA+ modules without Java
 
 Usage: warpspec sany [--lib DIR]... [--json] SPEC[.tla]...
 
