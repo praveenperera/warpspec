@@ -18,7 +18,8 @@
 #            one the Metal backend accepts, the Metal crate's smoke tests and check.rs's Metal
 #            module; without one, the tests named for Metal skip
 #   windows  the generator's tests, the cache-file crate's tests (junctions included),
-#            warpspec's unit tests and the same CLI suites on Windows
+#            warpspec's unit tests and the same CLI suites on Windows, split into two
+#            parallel jobs (core and tlc) so each finishes well inside the job timeout
 #   action   the repository's action.yml installs the released warpspec on Linux, macOS and
 #            Windows and checks the skill's example with it
 #
@@ -51,8 +52,9 @@ env:
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
   # warpspec's integration suites that read only cli/tests/specs and specs/, not the corpus,
-  # the cache suites among them; tlc.rs skips its TLC comparisons without tla2tools.jar
-  CLI_TESTS: --test alias --test cache_doctor --test cache_eviction --test code_cache --test conform --test dfid --test metamorphic --test progress --test schema --test seq_errors --test single_binary --test tlc --test upgrade
+  # the cache suites among them; tlc.rs skips its TLC comparisons without tla2tools.jar and
+  # runs in its own parallel Windows job
+  CLI_TESTS_CORE: --test alias --test cache_doctor --test cache_eviction --test code_cache --test conform --test dfid --test metamorphic --test progress --test schema --test seq_errors --test single_binary --test upgrade
   # the tests named real_rustc compile a runner with cargo from a cold cache, which takes
   # minutes on the macOS and Windows runners; Linux runs them in its workspace pass
   SKIP_SLOW: --skip real_rustc
@@ -281,7 +283,7 @@ jobs:
           # shellcheck disable=SC2086 # the list is words
           cargo test --locked -p warpspec-metal --lib -- $SKIP
           # shellcheck disable=SC2086 # the lists are words
-          cargo test --locked -p warpspec $CLI_TESTS -- $SKIP $SKIP_SLOW
+          cargo test --locked -p warpspec $CLI_TESTS_CORE --test tlc -- $SKIP $SKIP_SLOW
 
       - name: Metal tests
         if: steps.metal.outputs.supported == 'true'
@@ -293,6 +295,15 @@ jobs:
           cargo test --locked -p warpspec --test check metal:: -- --test-threads 2
 
   windows:
+    name: windows (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: core
+            save: true
+          - part: tlc
+            save: false
     runs-on: windows-latest
     timeout-minutes: 60
     defaults:
@@ -311,16 +322,23 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: windows
+          save-if: ${{ matrix.save }}
 
-      - name: Generator, unit and CLI tests
+      - name: Generator, unit and CLI tests (${{ matrix.part }})
         env:
           WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
+          PART: ${{ matrix.part }}
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
-          cargo test --locked -p warpspec-gen
-          cargo test --locked -p warpspec-cachefile
-          # shellcheck disable=SC2086 # the list is words
-          cargo test --locked -p warpspec --bins $CLI_TESTS -- $SKIP_SLOW
+          if [ "$PART" = "core" ]; then
+            cargo test --locked -p warpspec-gen
+            cargo test --locked -p warpspec-cachefile
+            # shellcheck disable=SC2086 # the lists are words
+            cargo test --locked -p warpspec --bins $CLI_TESTS_CORE -- $SKIP_SLOW
+          else
+            # shellcheck disable=SC2086 # the list is words
+            cargo test --locked -p warpspec --test tlc -- $SKIP_SLOW
+          fi
 
   # the action as a workflow uses it, from this checkout: it installs the release matching
   # the workspace version (or the latest one before that version is released), and runs it

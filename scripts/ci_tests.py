@@ -47,6 +47,10 @@ SHARD_OPTIONS = {"--test-threads", "--color", "--format", "--shuffle-seed", "-Z"
 # ran a 16 GB hosted runner out of memory (exit 143), so check runs one test at a time
 SHARD_THREADS = {"check": 1}
 
+# unsharded CLI suites that spawn multiple concurrent cargo/rustc builds per test and OOM
+# a 16 GB hosted runner (exit 143) at default parallelism; run one test at a time inside `cli`
+SERIAL_CLI = {"cache_eviction"}
+
 SUMMARY = re.compile(
     r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; "
     r"(\d+) filtered out"
@@ -81,12 +85,12 @@ def test_targets(package, manifest="Cargo.toml"):
 
 
 def cli_suites():
-    """warpspec's integration suites, refusing a SHARDED suite that no longer exists, whose
-    tests would otherwise run nowhere"""
+    """warpspec's integration suites, refusing a SHARDED or SERIAL_CLI suite that no longer exists,
+    whose tests would otherwise run nowhere"""
     suites = test_targets("warpspec")
-    missing = sorted(set(SHARDED) - set(suites))
+    missing = sorted((set(SHARDED) | SERIAL_CLI) - set(suites))
     if missing:
-        fail(f"SHARDED names suites warpspec does not have: {', '.join(missing)}")
+        fail(f"SHARDED/SERIAL_CLI names suites warpspec does not have: {', '.join(missing)}")
     return suites
 
 
@@ -196,9 +200,15 @@ def run(part, shard, extra):
     if part == "crates":
         cargo("test", "--locked", "--workspace", "--exclude", "warpspec", *tail)
     elif part == "cli":
-        suites = [s for s in cli_suites() if s not in SHARDED]
-        tests = [arg for s in suites for arg in ("--test", s)]
+        all_suites = [s for s in cli_suites() if s not in SHARDED]
+        parallel_suites = [s for s in all_suites if s not in SERIAL_CLI]
+        serial_suites = [s for s in all_suites if s in SERIAL_CLI]
+        tests = [arg for s in parallel_suites for arg in ("--test", s)]
         cargo("test", "--locked", "-p", "warpspec", "--bins", *tests, *tail)
+        has_threads = any(a.split("=", 1)[0] == "--test-threads" for a in extra)
+        serial_extra = extra if has_threads else [*extra, "--test-threads=1"]
+        for s in serial_suites:
+            cargo("test", "--locked", "-p", "warpspec", "--test", s, "--", *serial_extra)
     elif part == "xtask":
         suites = [s for s in test_targets("xtask", "xtask/Cargo.toml") if s not in XTASK_NEEDS_TLC]
         tests = [arg for s in suites for arg in ("--test", s)]
