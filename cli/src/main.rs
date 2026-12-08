@@ -76,7 +76,7 @@ use crate::symmetry_liveness::SymmetryRequest;
 #[command(
     name = "warpspec",
     version,
-    about = "Explicit-state TLA+ model checking on an NVIDIA or Apple silicon GPU, or every CPU core"
+    about = "Explicit-state TLA+ model checker for GPUs and CPUs"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -85,54 +85,46 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Check a spec: generate, compile (cached) and run the model checker
+    /// Model-check a TLA+ spec
     Check(Box<CheckArgs>),
-    /// Check a spec with TLC's command line: `warpspec tlc [-option] SPEC[.tla]` takes
-    /// TLC's options, prints TLC's messages (framed for tools with -tool) and exits with TLC's
-    /// exit codes; `warpspec tlc -help` lists the options
+    /// Run with TLC's CLI flags and exit codes
     #[command(disable_help_flag = true)]
     Tlc(PassedArgs),
-    /// Check that a log of a system's states is a behavior of the spec: each line of the
-    /// JSON Lines log a full or partial state, with the action that reached it if known. Exits
-    /// 0 when it conforms, 20 when its first line matches no initial state, 21 when a later
-    /// line matches no state the spec reaches, 22 when an invariant or PROPERTY fails along it
+    /// Check a JSON Lines state log against a spec
+    ///
+    /// Exits 0 if the log conforms, 20 if the first line matches no initial state, 21 if a later
+    /// line matches no reachable state, and 22 on an invariant or property violation.
     Conform(Box<ConformArgs>),
-    /// Parse and check TLA+ modules as SANY does, with no Java: `warpspec sany [--lib DIR]
-    /// [--json] SPEC[.tla]...` prints each error as FILE:LINE:COL and exits with SANY's codes
-    /// (0 accepted, 4 a semantic or level error, 255 a parse error); `warpspec sany --help`
-    /// lists the options
+    /// Parse and check TLA+ modules without Java
     #[command(disable_help_flag = true)]
     Sany(PassedArgs),
-    /// Run a `java` command line for the TLA+ tools with warpspec: `warpspec java [JVM
-    /// options] tlc2.TLC ...` runs `warpspec tlc`, `... tla2sany.SANY ...` runs `warpspec sany`
-    /// and `... pcal.trans ...` runs `warpspec pcal`, skipping JVM options but keeping
-    /// -DTLA-Library; `warpspec java -help` says more
+    /// Drop-in replacement for java running tlc2.TLC, tla2sany.SANY, or pcal.trans
     #[command(disable_help_flag = true)]
     Java(PassedArgs),
-    /// Only generate the Rust model for a spec and cfg (what `check` compiles)
+    /// Generate the Rust model for a spec and cfg
     Gen(GenArgs),
-    /// Download NVRTC, CUDA's runtime compiler, from NVIDIA into the cache, for the NVIDIA GPU
-    /// checks that compile with it (a model the built-in PTX emitter refuses, or
-    /// WARPSPEC_CUDA_BACKEND=nvrtc) without the CUDA toolkit: the pinned release this machine's
-    /// driver and GPU can use, checked against its SHA-256, under NVIDIA's CUDA Toolkit EULA
+    /// Download NVIDIA NVRTC into the cache
+    ///
+    /// Downloads the pinned NVRTC release matching this machine's CUDA driver and GPU, verified by
+    /// SHA-256, under NVIDIA's CUDA Toolkit EULA.
     InstallNvrtc(InstallNvrtcArgs),
-    /// Translate the PlusCal algorithm in a .tla file to TLA+, as pcal.trans 1.12 does, with no
-    /// Java: rewrites the translation between `\* BEGIN TRANSLATION` and `\* END TRANSLATION`,
-    /// keeps the old file as File.old and writes File.cfg. pcal.trans's single-dash options
-    /// (-wf, -termination, -nocfg, ...) work too
+    /// Translate a PlusCal algorithm to TLA+
+    ///
+    /// Rewrites the translation between `\* BEGIN TRANSLATION` and `\* END TRANSLATION`, saves
+    /// File.old, and writes File.cfg. Accepts pcal.trans single-dash options such as -wf and -nocfg.
     Pcal(Box<pcal::PcalArgs>),
-    /// Report or empty the cache `check` fills: generated models, compiled runners, build
-    /// directories, GPU kernels and downloaded NVRTC
+    /// Inspect, clean, or prune the cache
     #[command(subcommand)]
     Cache(CacheCmd),
-    /// Report whether this machine can check specs: warpspec and its built-in generator, the CPU and
-    /// Cranelift, the GPU (Metal, or the CUDA driver and NVRTC), Rust and the cache. Exits 0
-    /// when a CPU check can run, which needs no GPU and no Rust toolchain, and 1 when
-    /// this build has no embedded runtime sources or the cache is not writable
+    /// Check system GPU, CPU, and cache setup
+    ///
+    /// Exits 0 when CPU model checking can run, and 1 when embedded runtime sources are missing or
+    /// the cache is not writable.
     Doctor(DoctorArgs),
-    /// Replace warpspec with the latest GitHub release's (or `--version TAG`'s),
-    /// checked against the release's SHA-256 sums first; `--check` only reports whether one is
-    /// newer. An install Homebrew, cargo or npm manages is left to it, with the command to run
+    /// Update warpspec to the latest release
+    ///
+    /// Downloads the GitHub release archive and verifies its SHA-256 before replacing the binary.
+    /// Installs managed by Homebrew, cargo, or npm print the manager's update command instead.
     Upgrade(upgrade::UpgradeArgs),
     /// Runs the CPU drivers in this process over a model compiled without rustc; `check`
     /// starts it, with the command line a rustc-built runner takes
@@ -153,61 +145,49 @@ enum Cmd {
 /// in for does: TLC's for `tlc`, SANY's for `sany`, java's for `java`
 #[derive(Args)]
 struct PassedArgs {
-    /// The tool's options and arguments, as it takes them
+    /// Arguments passed through to the tool
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     args: Vec<OsString>,
 }
 
 #[derive(Args)]
 struct InstallNvrtcArgs {
-    /// Print one JSON object on stdout instead of lines of text
+    /// Output JSON instead of text
     #[arg(long)]
     json: bool,
-    /// Where NVRTC goes, under nvrtc/ [default: as for check]
+    /// Cache directory for NVRTC [default: check cache dir]
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
-    /// Download NVIDIA's NVRTC even when an NVRTC found elsewhere, such as the CUDA
-    /// toolkit's, already compiles for the GPU
+    /// Download NVRTC even if one is already installed
     #[arg(long)]
     force: bool,
 }
 
 #[derive(Subcommand)]
 enum CacheCmd {
-    /// Show the cache's path, size by area, entry count and oldest and newest entries
+    /// Show cache path, size by area, and entry counts
     Status(CacheStatusArgs),
-    /// Remove cached entries. With no area flag, everything warpspec writes except the
-    /// downloaded NVRTC: models/ and inputs/ (generated models and runners), code/ (the
-    /// native code Cranelift compiled for them), targets/,
-    /// target-oxide/ and target/ (build directories), runtime/ and bundled/, ptx/ and cuda/
-    /// (GPU kernels), and tmp/, spill/ and digests/, both in the cache's layout (v1/) and
-    /// where releases before it wrote them, directly in the cache directory. Area flags pick
-    /// only those areas, --legacy only what older releases wrote, and --all adds nvrtc/. Only
-    /// entries named as warpspec names them are removed: lock files and anything else in
-    /// those directories are kept, and a missing cache directory is not an error. Refuses,
-    /// exiting 1, while any warpspec process is using the cache, and keeps what older releases
-    /// wrote while one of them is building; releases 0.2 and earlier take no lock while they
-    /// read the cache, so stop them first
+    /// Remove cached entries
+    ///
+    /// Removes all warpspec cache areas except downloaded NVRTC unless area flags or --all are
+    /// passed. Refuses to run while another warpspec process is using the cache.
     Clean(CacheCleanArgs),
-    /// Remove managed entries of the cache's layout (models/, code/, inputs/, ptx/, cuda/,
-    /// digests/, build directories, and stale runtime/bundled versions under v1/), stale
-    /// versions first, then for a byte limit any entry larger than it by itself, then least
-    /// recently used first, until the rest fit --max-age, --max-bytes, or
-    /// the configured cache cap ($WARPSPEC_CACHE_MAX, default 128 MiB). Stale versions and the
-    /// partial files dead writers left go whatever the limit. Never touches nvrtc/,
-    /// active runtime/bundled trees, tmp/, spill/, locks, foreign files, or what releases before
-    /// the layout wrote (`warpspec cache clean --legacy` removes that). Refuses, exiting 1, while
-    /// any warpspec process is using the cache
+    /// Trim managed cache entries by age or size
+    ///
+    /// Removes stale versions first, then least recently used entries until the cache fits
+    /// --max-age, --max-bytes, or $WARPSPEC_CACHE_MAX [default: 128 MiB]. Leaves NVRTC, active
+    /// runtime files, and pre-v0.3 legacy entries alone; use `warpspec cache clean --legacy` for
+    /// legacy entries. Refuses to run while another warpspec process is using the cache.
     #[command(group(ArgGroup::new("limit").args(["max_age", "max_bytes"])))]
     Prune(CachePruneArgs),
 }
 
 #[derive(Args)]
 struct CacheDirArgs {
-    /// The cache to work on [default: as for check]
+    /// Cache directory to operate on [default: check cache dir]
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
-    /// Print one JSON object on stdout instead of lines of text
+    /// Output JSON instead of text
     #[arg(long)]
     json: bool,
 }
@@ -222,23 +202,22 @@ struct CacheStatusArgs {
 struct CacheCleanArgs {
     #[command(flatten)]
     common: CacheDirArgs,
-    /// Remove generated models and runners (models/, inputs/)
+    /// Remove generated models and runners
     #[arg(long)]
     models: bool,
-    /// Remove the native code Cranelift compiled for models (code/)
+    /// Remove Cranelift-compiled model code
     #[arg(long)]
     code: bool,
-    /// Remove the build directories (targets/, target-oxide/, target/)
+    /// Remove Cargo build directories
     #[arg(long)]
     target: bool,
-    /// Remove the NVRTC `warpspec install-nvrtc` or `check --install-nvrtc` downloaded (nvrtc/)
+    /// Remove downloaded NVRTC
     #[arg(long)]
     nvrtc: bool,
-    /// Remove only what releases before the cache's layout (v1/) wrote directly in the cache
-    /// directory, of the areas picked or of every area but nvrtc/
+    /// Remove only legacy entries written by releases before v0.3
     #[arg(long, conflicts_with = "nvrtc")]
     legacy: bool,
-    /// Remove every area, NVRTC included
+    /// Remove every cache area, including NVRTC
     #[arg(long, conflicts_with_all = ["models", "code", "target", "nvrtc", "legacy"])]
     all: bool,
 }
@@ -247,25 +226,23 @@ struct CacheCleanArgs {
 struct CachePruneArgs {
     #[command(flatten)]
     common: CacheDirArgs,
-    /// Remove managed entries last used more than DAYS days ago
+    /// Remove managed entries unused for more than DAYS days
     #[arg(long, value_name = "DAYS", allow_hyphen_values = true, value_parser = cache_cmd::parse_days)]
     max_age: Option<cache_cmd::MaxAge>,
-    /// Remove stale versions and the least recently used managed entries until the rest take at
-    /// most BYTES (a number, or one with K, M, G or T for powers of 1024, such as 128M or 2G;
-    /// defaults to $WARPSPEC_CACHE_MAX or 128M when neither --max-age nor --max-bytes is given)
+    /// Shrink managed cache to at most BYTES, e.g. 128M or 2G [default: $WARPSPEC_CACHE_MAX or 128M]
     #[arg(long, value_name = "BYTES", allow_hyphen_values = true, value_parser = cache_cmd::parse_bytes)]
     max_bytes: Option<u64>,
-    /// Only list what would be removed
+    /// Show what would be removed without deleting files
     #[arg(long)]
     dry_run: bool,
 }
 
 #[derive(Args)]
 struct DoctorArgs {
-    /// Print one JSON object on stdout instead of lines of text
+    /// Output JSON instead of text
     #[arg(long)]
     json: bool,
-    /// The cache to look at [default: as for check]
+    /// Cache directory to check [default: check cache dir]
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
 }
@@ -299,36 +276,28 @@ impl RunnerArgs {
 
 #[derive(Args)]
 struct GeneratorFlags {
-    /// Extra directory to look for EXTENDS and INSTANCE modules in, such as
-    /// CommunityModules/modules (repeatable)
+    /// Extra directory to search for EXTENDS and INSTANCE modules; repeatable
     #[arg(long = "lib", value_name = "DIR")]
     libs: Vec<PathBuf>,
-    /// Bits for an integer whose type and constraints leave a side unbounded: 1 to 32, as
-    /// TLC's integers are 32-bit
+    /// Bit width for unbounded integers, 1 to 32
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=32))]
     int_bits: Option<u32>,
-    /// TLC's 32-bit integers: an integer whose type and constraints leave a side open is
-    /// encoded out to TLC's bound on that side, a counterexample that ends in an error of
-    /// TLC's integer arithmetic (an overflow, `0^0`, a negative exponent) is reported as TLC
-    /// reports it (`Overflow when computing 2147483647+1`) with TLC's exit code (255 in an
-    /// action, 75 computing the initial states, 76 in an invariant) rather than as an
-    /// encoding overflow, and a numeral past TLC's integers in the spec or cfg is TLC's error
-    /// (exit 255). `warpspec tlc` always uses it
+    /// Use TLC's 32-bit integer semantics and overflow exit codes
+    ///
+    /// Matches TLC's signed 32-bit integer bounds, arithmetic overflow errors, and exit codes.
+    /// Always enabled by `warpspec tlc`.
     #[arg(long, conflicts_with = "int_bits")]
     tlc_ints: bool,
-    /// Words, of 64 bits, a sequence whose type and constraints leave its length unbounded may
-    /// fill: 1 to 16 [default: one, or two when one holds fewer than 8 elements]
+    /// 64-bit words reserved per unbounded sequence, 1 to 16
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
     seq_words: Option<u32>,
-    /// Give a sequence a CONSTRAINT's `Len(s) <= k` caps room for one element past k, so a
-    /// successor the CONSTRAINT prunes keeps the element TLC still reads on it (its
-    /// invariants, ACTION_CONSTRAINTs and guards), with the CONSTRAINT checked as the model
-    /// runs; `check` sets it itself when a successor is cut short at the cap
+    /// Reserve one extra element in sequences capped by a CONSTRAINT
+    ///
+    /// Lets invariants and guards inspect the extra element on a pruned successor before the
+    /// CONSTRAINT drops it. Enabled automatically by `check` when needed.
     #[arg(long)]
     seq_cap_room: bool,
-    /// Skip liveness, action and initial-state PROPERTY checks (required for --compact, and
-    /// for --gpu on NVIDIA when NVRTC builds the kernels; Metal and the direct PTX build check
-    /// them on the GPU)
+    /// Skip liveness, action, and initial-state PROPERTY checks
     #[arg(long)]
     skip_liveness: bool,
 }
@@ -348,102 +317,71 @@ impl GeneratorFlags {
 #[derive(Args)]
 #[command(group(ArgGroup::new("checkpointing").args(["checkpoint", "recover"]).multiple(true)))]
 struct CheckArgs {
-    /// The spec's root module
+    /// Root TLA+ module
     spec: PathBuf,
-    /// The TLC config; defaults to the .cfg next to the spec with the same name
+    /// TLC config file [default: SPEC.cfg]
     cfg: Option<PathBuf>,
-    /// Run on the CPU even when a GPU is available
+    /// Force CPU execution even when a GPU is available
     #[arg(long, conflicts_with = "gpu")]
     cpu: bool,
-    /// What runs a CPU check: `interp` checks the spec in process with the tier-0
-    /// interpreter, no generator or compiler; `jit` compiles the model in process with
-    /// Cranelift, `rustc` into a cached runner; `auto` runs the interpreter first on a cold
-    /// check (no cached model, or --no-cache) until it passes WARPSPEC_TIER0_MAX_STATES
-    /// distinct states or WARPSPEC_TIER0_MAX_MS milliseconds, then takes the JIT, and never
-    /// runs cargo or rustc: a model the JIT cannot run, such as one whose state is wider
-    /// than 512 words, or a spec the generator refuses, is checked by the interpreter, and
-    /// one the interpreter refuses too stops with a hint to pass `rustc` (WARPSPEC_TIER0=off
-    /// turns the interpreter off) [default: $WARPSPEC_CPU_BACKEND, else auto]
+    /// CPU execution backend [default: $WARPSPEC_CPU_BACKEND or auto]
+    ///
+    /// `auto` starts in the interpreter on cold checks and promotes to the Cranelift JIT without
+    /// invoking cargo or rustc. `interp` stays in the interpreter, `jit` compiles with Cranelift,
+    /// and `rustc` builds a cached Rust runner.
     #[arg(long, value_name = "BACKEND", value_enum, conflicts_with = "gpu")]
     cpu_backend: Option<CpuBackendChoice>,
-    /// Run on the GPU: Metal on Apple silicon Macs, else NVIDIA GPU 0; fails with a setup hint
-    /// when no GPU is found. NVIDIA GPUs need only the driver: warpspec writes the model's kernels as PTX
-    /// itself, and compiles with NVRTC (CUDA's runtime compiler) only a model it refuses and
-    /// --simulate
+    /// Require GPU execution on Metal or CUDA
     #[arg(long)]
     gpu: bool,
-    /// NVIDIA GPUs: when a check compiles with NVRTC (CUDA's runtime compiler), for a model the
-    /// built-in PTX emitter refuses or WARPSPEC_CUDA_BACKEND=nvrtc, and none is
-    /// installed, download NVIDIA's into the cache without asking, as `warpspec install-nvrtc`
-    /// does (also WARPSPEC_INSTALL_NVRTC set to 1, true or yes). Otherwise only an interactive
-    /// terminal is asked, so --json and a non-interactive run download only with this flag or
-    /// that variable
+    /// Download NVIDIA NVRTC into the cache without prompting if needed
     #[arg(long, conflicts_with = "cpu")]
     install_nvrtc: bool,
     /// CPU worker threads, or `auto` for one per core
     #[arg(long, value_name = "N|auto", default_value = "auto", value_parser = check::parse_threads)]
     threads: check::Threads,
-    /// Fingerprint-table slots, 8 bytes each (a number or 2^k): a fixed table that stops with
-    /// `table full` once full; with --compact, the per-level table's. Without it, CPU runs
-    /// start with 2^20 slots, double the table as it fills, and past half the memory available
-    /// keep checking with the compact set, spilling to files under the cache directory; GPU
-    /// runs start with 2^22 slots and grow the table as far as GPU memory allows
+    /// Fixed fingerprint-table capacity in 8-byte slots, e.g. 2^24
+    ///
+    /// Stops with `table full` once filled. Without it, the table grows automatically and spills
+    /// to disk past half of available RAM on CPU.
     #[arg(long, value_name = "N", value_parser = check::parse_slots)]
     slots: Option<u64>,
-    /// Keep the visited set in a compact table of this many 64-byte buckets (a number or
-    /// 2^k), about 6 bytes a state, instead of 8-byte slots
+    /// Use a compact visited table of BUCKETS 64-byte buckets, ~6 bytes per state
     #[arg(long, value_name = "BUCKETS", value_parser = check::parse_count)]
     compact: Option<u64>,
-    /// GPU runs: a fixed capacity of each of the two frontier buffers, in states (a number or
-    /// 2^k). Without it the frontiers grow as levels widen (with --compact on CUDA, 2^24);
-    /// with --compact it also sizes the candidate buffer, and on Metal a frontier chunk is an
-    /// eighth of it
+    /// Fixed GPU frontier capacity in states, e.g. 2^24
     #[arg(long, value_name = "N", value_parser = check::parse_count, conflicts_with = "cpu")]
     frontier: Option<u64>,
-    /// NVIDIA GPUs: the CUDA device to check on, numbered from 0 as the driver numbers them
-    /// after CUDA_VISIBLE_DEVICES (`nvidia-smi -L` lists the GPUs) [default: 0]
+    /// CUDA device index [default: 0]
     #[arg(long, value_name = "N", value_parser = check::parse_gpu_device, conflicts_with = "cpu")]
     gpu_device: Option<usize>,
-    /// With --compact: once the visited set or the frontier outgrows the compact set (on the
-    /// GPU, device memory), keep the rest in host memory and then in files under DIR. Without
-    /// it: run the CPU liveness pass, which keeps its state graph and product in memory up to
-    /// --spill-ram and the rest in files under DIR (without --spill it spills under the cache
-    /// directory once past 3/4 of the memory available)
+    /// Directory for spilling visited sets or liveness graphs to disk
     #[arg(long, value_name = "DIR")]
     spill: Option<PathBuf>,
-    /// Host memory --spill may fill before it writes to files, such as 512M or 64G; 0 sends
-    /// everything it can to files [default: half the memory available when the run starts, on
-    /// Metal once its buffers are taken]
+    /// Host RAM limit before spilling to disk, e.g. 512M or 64G
     #[arg(long, value_name = "BYTES", requires = "spill", value_parser = check::parse_bytes)]
     spill_ram: Option<u64>,
-    /// Save the CPU search into DIR at level boundaries, every --checkpoint-interval seconds
-    /// and when Ctrl-C or SIGTERM pauses the check (exit 3; a second Ctrl-C stops it at once).
-    /// Resume it with --recover DIR. Runs the CPU's breadth-first search and checks safety
-    /// only, so it takes neither --continue nor --dfid
+    /// Save CPU BFS checkpoints to DIR; resume with --recover DIR
+    ///
+    /// Saves at level boundaries every --checkpoint-interval seconds and on Ctrl-C or SIGTERM,
+    /// exiting 3.
     #[arg(long, value_name = "DIR", conflicts_with_all = ["gpu", "continue_search", "dfid"])]
     checkpoint: Option<PathBuf>,
-    /// Least seconds between checkpoints; 0 saves after every level [default: 300]
+    /// Minimum seconds between checkpoints; 0 saves every level [default: 300]
     #[arg(long, value_name = "SECS", requires = "checkpointing")]
     checkpoint_interval: Option<u64>,
-    /// Resume the check whose checkpoint DIR holds, from the same spec, cfg and generator
-    /// flags; it keeps checkpointing into DIR unless --checkpoint names another directory
+    /// Resume a checkpoint saved in DIR
     #[arg(long, value_name = "DIR", conflicts_with_all = ["gpu", "continue_search", "dfid"])]
     recover: Option<PathBuf>,
     #[command(flatten)]
     generator: GeneratorFlags,
-    /// Under the cfg's SYMMETRY, check temporal PROPERTIES over the symmetry-reduced graph, as
-    /// TLC does, instead of over every state. Faster on large symmetry groups (up to N! fewer
-    /// states), but unsound: it can miss a violation or report a behavior the spec does not
-    /// have, as TLC warns. A PROPERTY that needs a tableau (`<>P`, `P ~> Q`) is still checked
-    /// over every state, since TLC's verdict on it depends on its own search order. Runs on
-    /// the CPU, as every liveness check under SYMMETRY does
+    /// Check temporal PROPERTIES on the symmetry-reduced graph like TLC
+    ///
+    /// Faster under large SYMMETRY groups, but unsound: it can miss violations or report
+    /// spurious counterexamples. Tableau properties still run on the full graph.
     #[arg(long, conflicts_with = "skip_liveness")]
     unsafe_symmetry_liveness: bool,
-    /// Search depth first with iterative deepening, as TLC's `-dfid MAX_DEPTH` does: check
-    /// every behavior of at most MAX_DEPTH states (Init's counting as the first) against the
-    /// invariants, and its first MAX_DEPTH - 1 states for deadlock, on one CPU thread with no
-    /// frontier; stop early once no state is left. PROPERTIES other than []P need
-    /// --skip-liveness
+    /// Depth-first iterative deepening up to MAX_DEPTH states
     #[arg(
         long,
         value_name = "MAX_DEPTH",
@@ -451,173 +389,130 @@ struct CheckArgs {
         conflicts_with_all = ["gpu", "compact", "spill", "spill_ram", "frontier", "slots", "trace_limit", "continue_search"]
     )]
     dfid: Option<std::num::NonZeroU32>,
-    /// Walk random behaviors instead of searching every reachable state, as TLC's -simulate
-    /// does, to hunt for deep bugs in models too large to search; a failing behavior is its
-    /// own counterexample. Checks invariants and deadlock, on the GPU (Metal, or NVIDIA through
-    /// NVRTC) when the model is GPU-eligible, else on the CPU; a seed walks the same behaviors
-    /// on either. The cfg's PROPERTIES (`[][A]_v`, initial-state and temporal ones, fairness
-    /// included) are checked on each behavior on the CPU, unless --skip-liveness
+    /// Explore random behaviors instead of exhaustive BFS
     #[arg(
         long,
         conflicts_with_all = ["slots", "compact", "frontier", "spill", "trace_limit", "continue_search", "dfid", "checkpoint", "recover"]
     )]
     simulate: bool,
-    /// With --simulate: behaviors to walk (a number or 2^k), TLC's `-simulate num=N`
-    /// [default: 10000]
+    /// Number of random behaviors to walk with --simulate [default: 10000]
     #[arg(long, alias = "traces", value_name = "N", value_parser = check::parse_traces, requires = "simulate")]
     num_traces: Option<u64>,
-    /// With --simulate: the most steps a behavior takes after its initial state (a number or
-    /// 2^k) [default: 100]
+    /// Maximum steps per behavior with --simulate [default: 100]
     #[arg(long, value_name = "N", value_parser = check::parse_sim_depth, requires = "simulate")]
     depth: Option<u64>,
-    /// With --simulate: the seed every random choice derives from, so a run repeats exactly
-    /// [default: a random seed, which the report prints]
+    /// Random seed for --simulate
     #[arg(long, value_name = "N", requires = "simulate")]
     seed: Option<u64>,
-    /// With --simulate and --seed: walk behavior N (counting from 0) of that run alone, on the
-    /// CPU, exactly as the whole run walks it, such as the failing behavior a report names
+    /// Replay a single behavior index N from a --simulate --seed run
     #[arg(long, value_name = "N", requires_all = ["simulate", "seed"], conflicts_with = "gpu")]
     replay: Option<u64>,
-    /// Report no deadlock, whatever the cfg's CHECK_DEADLOCK says; the cached runner is
-    /// reused, as this is a runtime flag
+    /// Disable deadlock checking even if CHECK_DEADLOCK is true in the cfg
     #[arg(long)]
     no_deadlock: bool,
-    /// Stop on an encoding overflow computing a successor, an invariant or a liveness atom
-    /// instead of checking again with a wider --int-bits or --seq-words. Without it, a check whose integer or unbounded
-    /// sequence outgrew its encoding reruns from scratch with that flag doubled, up to 32
-    /// and 16, and the report lists each widening; --checkpoint and --recover never widen,
-    /// as a checkpoint holds states of one layout
+    /// Stop on encoding overflow instead of widening --int-bits or --seq-words
     #[arg(long)]
     no_auto_widen: bool,
-    /// Do not reconstruct or print a counterexample trace on a violation, a deadlock or an
-    /// overflow computing a successor
+    /// Skip counterexample trace reconstruction
     #[arg(long)]
     no_trace: bool,
-    /// Maximum states the counterexample trace search may keep (a number or 2^k)
+    /// Maximum states kept during trace reconstruction, e.g. 2^20
     #[arg(long, value_name = "N", value_parser = check::parse_count)]
     trace_limit: Option<u64>,
-    /// Keep searching past invariant violations, deadlocks and encoding overflows, then
-    /// report each with a shortest trace (TLC's -continue); runs on the CPU
+    /// Keep checking past violations and report all shortest traces
     #[arg(long = "continue")]
     continue_search: bool,
-    /// Write the explored state graph to PATH as Graphviz DOT, as TLC's `-dump dot,actionlabels`
-    /// does: initial states filled, one edge per generated transition labeled with its action.
-    /// CPU only; runs a deterministic search that labels every transition
+    /// Write the explored state graph to PATH in Graphviz DOT format
     #[arg(long, value_name = "PATH", conflicts_with_all = ["gpu", "compact", "continue_search", "dfid", "simulate", "checkpoint", "recover", "slots"])]
     dump_dot: Option<PathBuf>,
-    /// Write every distinct state to PATH as TLC's plain `-dump` does: `State n:` and its
-    /// variables, numbered in the order the search meets them. CPU only; runs the same
-    /// deterministic search as --dump-dot
+    /// Write all distinct states to PATH in TLC dump format
     #[arg(long, value_name = "PATH", conflicts_with_all = ["dump_dot", "gpu", "compact", "continue_search", "dfid", "simulate", "checkpoint", "recover", "slots"])]
     dump_states: Option<PathBuf>,
-    /// Report how many states each action generated and how many were new, as TLC's
-    /// `-coverage` does, each action where the spec defines it and flagged when it generated
-    /// none, one the generator finds can never be taken listed at 0:0 as TLC lists it. TLC's
-    /// counts of each subexpression, variable and invariant are not reported. CPU only
+    /// Report generated and distinct state counts per action
     #[arg(long, conflicts_with_all = ["gpu", "compact", "continue_search", "dfid", "simulate", "checkpoint", "recover", "slots"])]
     coverage: bool,
-    /// Print each counterexample state after the first with only the variables whose values
-    /// changed, as TLC's `-difftrace` does; a trace that ends at a failing state prints that
-    /// state whole
+    /// Show only changed variables after the first state in traces
     #[arg(long)]
     diff_trace: bool,
-    /// Write the counterexample to PATH as JSON, as TLC's `-dumpTrace json` does, when an
-    /// invariant or property is violated or the spec deadlocks. TLC writes no file under
-    /// `-continue` or `-dfid`, so neither combines with it
+    /// Write the counterexample trace to PATH as JSON
     #[arg(long, value_name = "PATH", conflicts_with_all = ["continue_search", "dfid"])]
     dump_trace_json: Option<PathBuf>,
-    /// Write the counterexample to PATH as a TLA+ module defining `CounterExample`, as TLC's
-    /// `-dumpTrace tla` does, when an invariant or property is violated or the spec deadlocks;
-    /// the module is named after the file, so the file's name must be a TLA+ module name
+    /// Write the counterexample trace to PATH as a TLA+ module
     #[arg(long, value_name = "PATH", value_parser = trace_dump::module_path, conflicts_with_all = ["continue_search", "dfid"])]
     dump_trace_tla: Option<PathBuf>,
-    /// Print one JSON object on stdout instead of the human-readable summary; implies --quiet
+    /// Output JSON instead of text; implies --quiet
     #[arg(long)]
     json: bool,
-    /// Print no notes and no live progress on stderr. Without it, a search that runs longer
-    /// than 2 seconds shows its depth, states and rate on stderr, redrawn in place each second
-    /// on a terminal and every 10 seconds otherwise (WARPSPEC_PROGRESS_INTERVAL=SECS changes
-    /// that)
+    /// Suppress notes and live progress on stderr
     #[arg(long, short = 'q')]
     quiet: bool,
-    /// Where generated models, compiled runners and the shared build directory live
-    /// [default: $WARPSPEC_CACHE_DIR, else $XDG_CACHE_HOME/warpspec, else ~/.cache/warpspec,
-    /// or %LOCALAPPDATA%\warpspec on Windows]
+    /// Cache directory [default: $WARPSPEC_CACHE_DIR or OS cache dir]
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
-    /// Maximum total size of managed cache areas (models, code, inputs, GPU kernels, build
-    /// directories and digests), such as 128M, 2G, 0 or unlimited [default: $WARPSPEC_CACHE_MAX,
-    /// else 128M]
+    /// Managed cache size cap, e.g. 128M, 2G, 0, or unlimited [default: $WARPSPEC_CACHE_MAX or 128M]
     #[arg(long, value_name = "BYTES|unlimited", allow_hyphen_values = true, value_parser = cache::parse_limit)]
     cache_max: Option<cache::CacheLimit>,
-    /// Regenerate and recompile the model in a scratch directory instead of reusing or
-    /// storing a cached runner (dependencies stay cached)
+    /// Build in a scratch directory without reading or writing the cache
     #[arg(long)]
     no_cache: bool,
-    /// Generate and compile the runner (and, with --gpu, its kernels) into the cache without
-    /// running it, so a later check starts at once; WARPSPEC_ARCH=sm_XX builds GPU kernels on
-    /// a machine without the GPU
+    /// Generate and compile the model into the cache without running it
     #[arg(long, conflicts_with = "no_cache")]
     build_only: bool,
 }
 
 #[derive(Args)]
 struct ConformArgs {
-    /// The spec's root module
+    /// Root TLA+ module
     spec: PathBuf,
-    /// The TLC config
+    /// TLC config file
     cfg: PathBuf,
-    /// The log: one JSON object per line, either the observed variables
-    /// (`{"x": 1, "action": "Inc"}`) or an envelope (`{"state": {"x": 1}, "action": "Inc"}`).
-    /// Variables a line leaves out match any value; `action` is optional
+    /// JSON Lines log of observed states and optional action names
     log: PathBuf,
-    /// Unobserved steps of Next the system may take before each logged step
+    /// Maximum unobserved Next steps allowed before each logged state
     #[arg(long, value_name = "N", default_value_t = 0)]
     hidden: u32,
-    /// Require each line after the first to be a step of Next; by default a line may also
-    /// repeat the state before it, a stuttering step
+    /// Disallow stuttering steps between consecutive log lines
     #[arg(long)]
     no_stutter: bool,
-    /// Check neither the cfg's invariants nor its initial-state and [][A]_v PROPERTIES along
-    /// the log
+    /// Skip invariant and property checks along the log
     #[arg(long)]
     no_invariants: bool,
-    /// The most spec states one line may match, and one hidden step may reach (a number or
-    /// 2^k)
+    /// Maximum spec states matched per line or hidden step
     #[arg(long, value_name = "N", default_value = "2^20", value_parser = check::parse_count)]
     max_frontier: u64,
-    /// How many matched states and nearest candidate states a mismatch shows
+    /// Number of matched and nearest states shown on a mismatch
     #[arg(long, value_name = "N", default_value_t = 3)]
     nearest: usize,
-    /// What compiles the model: `jit`, `rustc` or `auto`, as for check; conform always
-    /// compiles it, so `interp` is `auto` here [default: $WARPSPEC_CPU_BACKEND, else auto]
+    /// CPU compiler backend: auto, jit, or rustc [default: $WARPSPEC_CPU_BACKEND or auto]
     #[arg(long, value_name = "BACKEND", value_enum)]
     cpu_backend: Option<CpuBackendChoice>,
     #[command(flatten)]
     generator: GeneratorFlags,
-    /// Print one JSON object on stdout instead of a report
+    /// Output JSON instead of text
     #[arg(long)]
     json: bool,
-    /// Where generated models and runners are cached [default: $WARPSPEC_CACHE_DIR, else the
-    /// user cache directory]
+    /// Cache directory [default: $WARPSPEC_CACHE_DIR or OS cache dir]
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
-    /// Maximum total size of managed cache areas, such as 128M, 2G, 0 or unlimited
-    /// [default: $WARPSPEC_CACHE_MAX, else 128M]
+    /// Managed cache size cap, e.g. 128M, 2G, 0, or unlimited [default: $WARPSPEC_CACHE_MAX or 128M]
     #[arg(long, value_name = "BYTES|unlimited", allow_hyphen_values = true, value_parser = cache::parse_limit)]
     cache_max: Option<cache::CacheLimit>,
-    /// Build in scratch space and leave the cache untouched
+    /// Build in a scratch directory without reading or writing the cache
     #[arg(long)]
     no_cache: bool,
 }
 
 #[derive(Args)]
 struct GenArgs {
+    /// Root TLA+ module
     spec: PathBuf,
+    /// TLC config file
     cfg: PathBuf,
+    /// Output directory for the generated Rust model
     out: PathBuf,
     #[command(flatten)]
     generator: GeneratorFlags,
+    /// Cache directory [default: $WARPSPEC_CACHE_DIR or OS cache dir]
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
 }

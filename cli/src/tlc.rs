@@ -86,79 +86,53 @@ const SYMMETRY_LIVENESS_WARNING: &str = "Declaring symmetry during liveness chec
 const USAGE: &str = "Usage: warpspec tlc [-option] SPEC[.tla]";
 
 const HELP: &str = "\
-warpspec tlc: check a spec with TLC's command line
+Model-check a TLA+ spec using TLC's command line and exit codes.
 
 Usage: warpspec tlc [-option] SPEC[.tla]
 
-Runs `warpspec check` on SPEC.tla with the cfg beside it, printing TLC's messages and exiting
-with TLC's exit codes: 0 no error, 10 assumption, 11 deadlock, 12 safety, 13 liveness or an
-initial-state or action property, 14 a false Assert in an action or action property, 75 an
-error evaluating Init or an action, 76 one evaluating an invariant, 255 another error evaluating
-an action property, 150 a spec SANY rejects, 151 a cfg TLC rejects, and 1 for anything else
-that stopped the check. Under -continue, violated
-invariants do not set the exit code, as TLC's, so a search that found nothing else exits 0.
+Exit codes: 0 ok, 10 assumption, 11 deadlock, 12 safety, 13 liveness or property,
+14 false Assert, 75 Init/action error, 76 invariant error, 150 SANY error,
+151 cfg error, 255 action property or module error, 1 other failure.
 
 Options:
-  -config FILE        the cfg [default: SPEC.cfg]
-  -deadlock           do not check for deadlock
-  -workers N|auto     CPU worker threads [default: auto, where TLC's is 1; 1 under a VIEW]
-  -continue           keep checking past violations
-  -dfid N             depth-first iterative deepening to behaviors of at most N states
-  -simulate [num=N]   walk N random behaviors [default: 10000, where TLC's is unbounded]
-  -depth N            with -simulate, the most steps a behavior takes [default: 100]
-  -seed N             with -simulate, TLC's seed: a walk that reaches a random choice
-                      is refused, as TLC draws its own; a search reports it as the
-                      config record's seed, and without -seed refuses to read it, as
-                      TLC picks one at random
-  -fp N               which of TLC's 131 fingerprint polynomials the config record's
-                      fingerprint reports; warpspec fingerprints states its own way, and
-                      without -fp refuses to read it, as TLC picks one at random
-  -checkpoint MIN     save the search every MIN minutes into -metadir; 0 saves none
-                      [default: 0, where TLC's is 30]
-  -recover DIR        resume the search a checkpoint in DIR saved
-  -metadir DIR        where -checkpoint saves [default: SPEC's directory/states/TIME]
-  -tool               frame each message for tools, as TLC's -tool does
-  -nowarning          print no warnings, and, as TLC then does, walk the conjuncts of Next
-                      left once every variable is assigned as actions, not as Booleans
-  -coverage MIN       report each action's coverage once the search ends (warpspec reports
-                      it once, not every MIN minutes)
-  -dump FILE          write every distinct state to FILE (.dump added)
+  -config FILE        TLC config file [default: SPEC.cfg]
+  -deadlock           Disable deadlock checking
+  -workers N|auto     CPU worker threads [default: auto; 1 under VIEW]
+  -continue           Keep checking past violations
+  -dfid N             Depth-first iterative deepening up to N states
+  -simulate [num=N]   Walk N random behaviors [default: 10000]
+  -depth N            Maximum steps per simulated behavior [default: 100]
+  -seed N             Seed reported in TLC's config record
+  -fp N               Fingerprint polynomial index reported in TLC's config record
+  -checkpoint MIN     Save checkpoints every MIN minutes into -metadir; 0 disables [default: 0]
+  -recover DIR        Resume a checkpoint from DIR
+  -metadir DIR        Checkpoint directory [default: SPEC_DIR/states/TIME]
+  -tool               Frame output for tools like TLC -tool
+  -nowarning          Suppress warnings and match TLC -nowarning action handling
+  -coverage MIN       Report action coverage once when checking finishes
+  -dump FILE          Write distinct states to FILE.dump
   -dump dot[,actionlabels][,colorize] FILE
-                      write the state graph to FILE as DOT (.dot added)
+                      Write the state graph to FILE.dot
   -dumpTrace json|tla FILE
-                      write the counterexample to FILE as JSON or as a TLA+ module; may be
-                      given once per format
-  -difftrace          print each counterexample state after the first with only the
-                      variables that changed
-  -view               print each counterexample state as the cfg's VIEW of it, unless the
-                      cfg names an ALIAS
+                      Write the counterexample trace to FILE as JSON or TLA+
+  -difftrace          Show only changed variables after the first trace state
+  -view               Print trace states through VIEW unless ALIAS is set
   -postCondition MOD!OP
-                      once the check is done, check operator OP of module MOD, which is
-                      added to the spec's EXTENDS, before the cfg's _POSSIBLE predicates and
-                      POSTCONDITIONs; may be given more than once
-  -userFile FILE      write what Print and PrintT print to FILE instead of stdout
-  -maxSetSize N       maximum size of a constructed enumerated set, and the most
-                      successors one action may generate as TLC recovers a
-                      counterexample's earlier states [default: 1000000]
-  -lncheck WHEN       final or seqfinal: check liveness once the state graph is complete,
-                      as warpspec always does; off is refused, and any other strategy is
-                      ignored with a warning
+                      Check MOD!OP after search finishes; repeatable
+  -userFile FILE      Write Print and PrintT output to FILE
+  -maxSetSize N       Maximum enumerated set size [default: 1000000]
+  -lncheck WHEN       Accepts final or seqfinal; off is refused
   -cleanup, -terse, -gzip, -fpbits N, -fpmem X, -noGenerateSpecTE,
   -teSpecOutDir DIR, -aril N
-                      accepted and ignored with a warning: they tune TLC itself
+                      Ignored with a warning
   -generateSpecTE, -debugger
-                      refused: warpspec has no counterpart yet
+                      Unsupported; exits with an error
 
-warpspec's own options, which TLC does not have:
+Warpspec options:
   --sound-symmetry-liveness
-                      under the cfg's SYMMETRY, check temporal PROPERTIES over every state, as
-                      `warpspec check` does, instead of over the symmetry-reduced graph as TLC
-                      does (which can miss a violation, as TLC warns)
+                      Check temporal PROPERTIES on the full state graph under SYMMETRY
 
-Modules are looked up as TLC looks them up: in the working directory, then the spec's
-directory, then the CommunityModules, TLC and TLAPS modules built into warpspec.
-The backend is chosen as `warpspec check` chooses it: the GPU when there is one, else the CPU.
-`warpspec check --help` lists warpspec's own options.";
+Run `warpspec check --help` for warpspec's native options.";
 
 /// What an option TLC reads takes after it, which TLC parses as it reads the command line
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

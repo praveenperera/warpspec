@@ -29,24 +29,19 @@ pub const TLA_PATH: &str = "TLA_PATH";
 const USAGE: &str = "Usage: warpspec sany [--lib DIR]... [--json] SPEC[.tla]...";
 
 const HELP: &str = "\
-warpspec sany: parse and check TLA+ modules as SANY does, with no Java
+Parse and check TLA+ modules without Java.
 
 Usage: warpspec sany [--lib DIR]... [--json] SPEC[.tla]...
 
-Checks each SPEC in order, with every module it extends or instantiates: syntax, name
-resolution, arities and levels, stopping at the first spec rejected. Prints each error and
-warning on stderr as FILE:LINE:COL, so an accepted spec prints nothing unless it has warnings.
-Exits with SANY's -error-codes codes: 0 accepted, 4 a semantic or level error, 255 a spec
-that is missing or does not parse, and 1 for a bad command line.
-
-Modules resolve from the spec's directory, then each --lib DIR, then each TLA_PATH directory,
-then the built-in CommunityModules, TLC and TLAPS modules, then SANY's standard modules.
+Checks syntax, name resolution, arities, and levels for each SPEC and its dependencies.
+Prints diagnostics to stderr as FILE:LINE:COL and exits with SANY codes:
+0 accepted, 4 semantic or level error, 255 missing file or parse error, 1 bad CLI args.
 
 Options:
-  --lib DIR           another directory to look for modules in (repeatable)
-  --json              print one JSON object on stdout instead of diagnostics on stderr
-  -error-codes        accepted: warpspec always exits non-zero on an error
-  -h, -help, --help   print this help";
+  --lib DIR           Extra directory to search for modules; repeatable
+  --json              Output JSON on stdout instead of stderr diagnostics
+  -error-codes        Accepted for compatibility; warpspec always exits non-zero on error
+  -h, -help, --help   Print this help";
 
 /// SANY switches warpspec has no counterpart for, refused because ignoring them would lose
 /// what they ask for, with why

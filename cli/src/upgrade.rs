@@ -38,26 +38,22 @@ const GEN: &str = "tla-gpu-gen";
 
 #[derive(Args)]
 pub struct UpgradeArgs {
-    /// Only report whether a newer release exists; nothing is downloaded or replaced
+    /// Check for a newer release without downloading or replacing anything
     #[arg(long)]
     check: bool,
-    /// Install this release tag, such as v0.3.0, instead of the latest; an older one is
-    /// installed too
+    /// Install a specific release tag, e.g. v0.3.0
     #[arg(long = "version", value_name = "TAG")]
     tag: Option<String>,
-    /// Remove a tla-gpu-gen left beside warpspec by an older release once the new release no
-    /// longer ships one; without it a terminal asks, and anything else keeps it
+    /// Remove a leftover pre-v0.3 tla-gpu-gen binary beside warpspec
     #[arg(long)]
     remove_legacy_gen: bool,
-    /// Do not ask before replacing the binaries. Never removes tla-gpu-gen by itself
+    /// Skip confirmation prompts before replacing warpspec
     #[arg(long, short = 'y')]
     yes: bool,
-    /// Replace a binary under cargo's bin directory anyway, which leaves cargo's own record of
-    /// the install stale. Homebrew and npm installs are never replaced
+    /// Replace a binary in cargo's bin directory anyway
     #[arg(long)]
     force: bool,
-    /// Print whether this warpspec runs a tla-gpu-gen beside it or has the generator built in,
-    /// which an older warpspec reads before it lets an upgrade drop tla-gpu-gen
+    /// Print whether this build uses a built-in or companion generator
     #[arg(long, hide = true)]
     print_generator: bool,
 }

@@ -35,37 +35,23 @@ const TLA2TOOLS_JAR: &str = "tla2tools.jar";
 const USAGE: &str = "Usage: warpspec java [JVM_OPTIONS] MAIN_CLASS [ARGS]...";
 
 const HELP: &str = "\
-warpspec java: run the TLA+ tools' Java command lines with warpspec
+Run TLA+ Java tool command lines with warpspec.
 
 Usage: warpspec java [JVM_OPTIONS] MAIN_CLASS [ARGS]...
 
-Takes the command line a script or editor gives `java` and runs the main class's warpspec
-counterpart, with the same arguments and exit codes:
-
-  tlc2.TLC        warpspec tlc   (also `-jar tla2tools.jar`, whose main class it is)
+Dispatches the main class to its warpspec equivalent with the same arguments and exit codes:
+  tlc2.TLC        warpspec tlc   [also -jar tla2tools.jar]
   tla2sany.SANY   warpspec sany
   pcal.trans      warpspec pcal
 
-Modules are looked up as the Java tools look them up: in the working directory, then (TLC
-only) the spec's directory, then the directories of the last -DTLA-Library=DIRS, then
-tla2sany/StandardModules under each classpath directory, then the CommunityModules, TLC and
-TLAPS modules built into warpspec, then SANY's standard modules. A spec not found where its
-path points is looked up the same way.
+Module search order: working directory, spec directory for TLC, -DTLA-Library directories,
+tla2sany/StandardModules under classpath directories, built-in CommunityModules/TLC/TLAPS,
+and standard modules.
 
-System properties (-Dname=value) are kept for TLCGet(\"-Dname\") to read, as TLC reads them,
-from JAVA_TOOL_OPTIONS, JDK_JAVA_OPTIONS, the command line and _JAVA_OPTIONS in that order,
-the last value of a name winning. Only the properties given are set, as in plain java:
-TLCGet(\"-Dtlc2.tool.impl.Tool.cdot\") reads the key itself unless one sets it, and a spec
-that reaches action composition (\\cdot) without -Dtlc2.tool.impl.Tool.cdot=true exits 1
-with an error, as TLC evaluates it only with that property. A property the JVM owns, such
-as java.version, always exits 1 with an error when TLCGet reads it, even when -D sets it,
-as the JVM sets or overrides its value itself; another property TLC sets itself exits 1
-with an error unless -D sets it.
-Other JVM options (-X..., -XX:..., -ea, -server, --add-opens, ...) are skipped. An argument
-file (@FILE), options file (-XX:VMOptionsFile=, -XX:Flags=, -Xoptionsfile=), or startup
-agent (-javaagent:, -agentlib:, -agentpath:, -Xrun), on the command line or in those
-variables, exits 1 with an error, as it may set or mutate properties warpspec cannot read. An
-unknown option, or any other main class, such as tlc2.REPL, exits 1 with an error.";
+-Dname=value properties are forwarded to TLCGet from JAVA_TOOL_OPTIONS, JDK_JAVA_OPTIONS,
+the command line, and _JAVA_OPTIONS, with the last value winning. Standard JVM flags such as
+-X*, -XX:*, -ea, and --add-opens are ignored. Argument files, VM option files, startup agents,
+unknown flags, and unsupported main classes exit 1.";
 
 /// The main classes warpspec runs
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

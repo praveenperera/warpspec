@@ -11,52 +11,51 @@ use warpspec_pcal::{FairnessOption, FileOptions, FileReport, Params, PcalError, 
 
 #[derive(Args)]
 pub struct PcalArgs {
-    /// The module holding the algorithm (`.tla` may be left off)
+    /// TLA+ module containing the PlusCal algorithm
     pub spec: PathBuf,
-    /// Conjoin weak fairness of each process's next-state action to Spec (`-wf`)
+    /// Conjoin weak fairness of each process action to Spec; alias -wf
     #[arg(long, group = "fairness")]
     pub wf: bool,
-    /// Conjoin strong fairness of each process's next-state action to Spec (`-sf`)
+    /// Conjoin strong fairness of each process action to Spec; alias -sf
     #[arg(long, group = "fairness")]
     pub sf: bool,
-    /// Conjoin weak fairness of the whole next-state action to Spec (`-wfNext`)
+    /// Conjoin weak fairness of Next to Spec; alias -wfNext
     #[arg(long, group = "fairness")]
     pub wf_next: bool,
-    /// Conjoin no fairness to Spec, even with --termination (`-nof`)
+    /// Omit fairness from Spec even with --termination; alias -nof
     #[arg(long, group = "fairness")]
     pub nof: bool,
-    /// Add `PROPERTY Termination` to the .cfg; the default fairness becomes --wf
-    /// (`-termination`)
+    /// Add `PROPERTY Termination` to the cfg and default to --wf; alias -termination
     #[arg(long)]
     pub termination: bool,
-    /// Do not write the .cfg (`-nocfg`)
+    /// Do not write a .cfg file; alias -nocfg
     #[arg(long)]
     pub nocfg: bool,
-    /// Do not keep the old text as File.old (`-noold`)
+    /// Do not save the previous file as File.old; alias -noold
     #[arg(long)]
     pub noold: bool,
-    /// Add missing labels instead of reporting them (`-label`)
+    /// Insert missing labels automatically; alias -label
     #[arg(long)]
     pub label: bool,
-    /// Add missing labels and list them (`-reportLabels`)
+    /// Insert missing labels and print them; alias -reportLabels
     #[arg(long)]
     pub report_labels: bool,
-    /// Name added labels ROOT1, ROOT2, ... [default: Lbl_] (`-labelRoot`)
+    /// Prefix for generated labels [default: Lbl_]; alias -labelRoot
     #[arg(long, value_name = "ROOT")]
     pub label_root: Option<String>,
-    /// The width translated lines try to fit, at least 60 [default: 78] (`-lineWidth`)
+    /// Target line width for translated TLA+, at least 60 [default: 78]; alias -lineWidth
     #[arg(long, value_name = "N")]
     pub line_width: Option<i32>,
-    /// No stuttering step once every process is done (`-noDoneDisjunct`)
+    /// Omit the stuttering disjunct when all processes finish; alias -noDoneDisjunct
     #[arg(long)]
     pub no_done_disjunct: bool,
-    /// The PlusCal version the algorithm is written for (`-version`)
+    /// PlusCal language version; alias -version
     #[arg(long, value_name = "VERSION")]
     pub pcal_version: Option<String>,
-    /// Only check that the file's translation is up to date: write nothing, exit 1 if not
+    /// Check that the translation is up to date without writing; exit 1 if stale
     #[arg(long)]
     pub check: bool,
-    /// Print one JSON object on stdout instead of lines of text
+    /// Output JSON instead of text
     #[arg(long)]
     pub json: bool,
 }
