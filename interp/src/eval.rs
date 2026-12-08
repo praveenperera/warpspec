@@ -493,6 +493,14 @@ impl<'p> Machine<'p> {
         self.expired.get()
     }
 
+    /// Runs `f` with no time limit, which holds again once it returns; cancellation still holds
+    pub(crate) fn untimed<T>(&self, f: impl FnOnce() -> T) -> T {
+        let deadline = self.cutoff.deadline.take();
+        let r = f();
+        self.cutoff.deadline.set(deadline);
+        r
+    }
+
     /// Whether the deadline has passed, noting that evaluation gives up
     pub fn past_deadline(&self) -> bool {
         if self.cutoff.passed() {

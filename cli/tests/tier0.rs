@@ -587,20 +587,23 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
         assert_eq!(counts(&v), (31, 86, 3), "{v}");
     }
 
-    // liveness under a VIEW, which tier 0 declines, runs on the JIT without reaching for rustc
+    // liveness under a VIEW, on tier 0 and past its limit on the JIT, without reaching for
+    // rustc
     let live = "cli/tests/specs/CountdownViewLive.cfg";
-    let (code, v) = check(
-        &["check", countdown, live, "--cpu", "--no-cache", "--json"],
-        &[],
-    );
-    assert_eq!(code, Some(13), "{v}");
-    assert_eq!(
-        (outcome(&v), &v["cpu_backend"]),
-        ("declined", &"jit".into()),
-        "{v}"
-    );
-    assert_eq!(v["violation"]["property"], "Done", "{v}");
-    assert_eq!(counts(&v), (2, 3, 2), "{v}");
+    for (env, how, backend) in [
+        (&stay[..], "checked", "interp"),
+        (&promote[..], "promoted", "jit"),
+    ] {
+        let (code, v) = check(
+            &["check", countdown, live, "--cpu", "--no-cache", "--json"],
+            env,
+        );
+        assert_eq!(code, Some(13), "{v}");
+        assert_eq!(outcome(&v), how, "{v}");
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+        assert_eq!(v["violation"]["property"], "Done", "{v}");
+        assert_eq!(counts(&v), (2, 3, 2), "{v}");
+    }
 
     // a spec both the interpreter and the generator refuse stops with the generator's reason
     // rather than reaching for rustc

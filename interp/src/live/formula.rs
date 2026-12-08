@@ -59,6 +59,17 @@ pub(crate) struct Fair {
     pub step: usize,
 }
 
+/// One liveness check: a disjunct of a temporal conjunct's negation, with the fairness that
+/// is neither WF nor SF
+pub(crate) struct Check {
+    /// The PROPERTY it is of
+    pub property: String,
+    pub tableau: Tableau,
+    /// Whether TLC checks it without a tableau ([`Tf::tableau_free`]), over the graph's own
+    /// nodes
+    pub tableau_free: bool,
+}
+
 /// The liveness checks of a program, ready for the search to record its graph for
 pub(crate) struct Plan<'p> {
     pub state: Vec<Atom<'p>>,
@@ -68,11 +79,14 @@ pub(crate) struct Plan<'p> {
     pub used_state: Vec<usize>,
     pub used_step: Vec<usize>,
     pub fair: Vec<Fair>,
-    /// Each check's PROPERTY and tableau, in the order they are checked
-    pub checks: Vec<(String, Tableau)>,
+    /// Each check, in the order they are checked
+    pub checks: Vec<Check>,
     /// The PROPERTIES with a check that needs a tableau, in the cfg's order, as the generator
     /// lists them for a SYMMETRY (`UnderSymmetry`)
     pub tableau_props: Vec<String>,
+    /// The state atoms the checks' tableaux read, ascending, which under a VIEW TLC tests on
+    /// each successor Next generates rather than on the state its view stands for
+    pub tableau_atoms: Vec<usize>,
 }
 
 /// The refusal of PROPERTYs whose temporal conjuncts all fold to TRUE
@@ -114,8 +128,20 @@ impl<'p> Plan<'p> {
                      checks them, which the compiled pipeline does",
                 ));
             }
+            // under a VIEW the lasso is TLC's replay of each view's first successor, which
+            // walks Next past the CONSTRAINTs and would run effects again
             if prog.view.is_some() {
-                return Err(refuse("temporal PROPERTIES under a VIEW"));
+                if !prog.constraints.is_empty() || !prog.action_constraints.is_empty() {
+                    return Err(refuse(
+                        "temporal PROPERTIES under a VIEW with a CONSTRAINT or ACTION_CONSTRAINT",
+                    ));
+                }
+                if prog.live_runtime {
+                    return Err(refuse(
+                        "temporal PROPERTIES under a VIEW in a spec that calls TLC's runtime \
+                         operators",
+                    ));
+                }
             }
         }
         Ok(plan)
@@ -189,8 +215,10 @@ impl<'m, 'p> Build<'m, 'p> {
             }
         }
         let (mut used_st, mut used_sp) = (BTreeSet::new(), BTreeSet::new());
+        let mut tableau_atoms = BTreeSet::new();
         for (_, f) in &checks_tf {
             f.atoms(&mut used_st, &mut used_sp);
+            f.tableau_atoms(&mut tableau_atoms);
         }
         for f in &fair {
             used_st.insert(f.enabled);
@@ -215,7 +243,11 @@ impl<'m, 'p> Build<'m, 'p> {
         for (name, f) in checks_tf {
             let t =
                 tableau_with(&f, &mut tick).map_err(|m| refuse(format!("PROPERTY {name}: {m}")))?;
-            checks.push((name, t));
+            checks.push(Check {
+                tableau_free: f.tableau_free(),
+                property: name,
+                tableau: t,
+            });
         }
         Ok(Some(Plan {
             state: self.state,
@@ -225,6 +257,7 @@ impl<'m, 'p> Build<'m, 'p> {
             fair,
             checks,
             tableau_props,
+            tableau_atoms: tableau_atoms.into_iter().collect(),
         }))
     }
 

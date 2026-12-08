@@ -3,6 +3,7 @@
 //! CONSTRAINT prunes included, and a level's failures reported once the level is expanded,
 //! a deadlock before a failed invariant before an error computing a successor
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use serde_json::{Map, Value as Json, json};
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
-use crate::eval::{Ctx, Machine, St};
+use crate::eval::{Ctx, Deferral, Effects, Machine, St};
 use crate::ir::Expr;
 use crate::list::List;
 use crate::live::{self, Plan, Recorder};
@@ -678,7 +679,7 @@ fn node_id(index: usize) -> R<u32> {
 /// Checks `prog` on a thread whose stack is `stack` bytes deep, giving up past `limits`
 pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop> {
     let cutoff = Cutoff {
-        deadline: limits.max_elapsed.map(|d| Instant::now() + d),
+        deadline: Cell::new(limits.max_elapsed.map(|d| Instant::now() + d)),
         cancel: limits.cancel.clone(),
     };
     let m = Machine::with_limits(prog, cutoff, limits.memory, stack);
@@ -890,7 +891,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
     // counts and the safety verdicts, as TLC's do (`host/src/liveness.rs` `search`)
     let (live, unreduced) = match plan {
         Some(p) if !perms.is_empty() => (None, Some(p)),
-        p => (p.map(Recorder::new), None),
+        p => (p.map(|p| Recorder::new(p, prog.view.is_some())), None),
     };
     // what TLC computes once at startup is done; what follows it computes for each state
     m.stage.set(crate::eval::Stage::Search);
@@ -926,7 +927,8 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
     // the temporal properties are checked once the search found every state, and nothing
     // else, as TLC checks them
     if let (Verdict::Passed, Some(g)) = (&verdict, &s.live)
-        && let Some((property, lasso)) = live::check(m, g).map_err(stop)?
+        && let Some((property, lasso)) =
+            live::check(m, g, Some(&ViewReplay::new(&s))).map_err(stop)?
     {
         verdict = Verdict::LivenessViolated { property, lasso };
     }
@@ -969,12 +971,12 @@ fn unreduced_liveness<'p>(
         past_slots: false,
         since_measured: 0,
         all_initial: None,
-        live: Some(Recorder::new(plan)),
+        live: Some(Recorder::new(plan, false)),
         checks: Checks::Temporal,
     };
-    let was = m
-        .effects
-        .replace(crate::eval::Effects::Deferred(crate::eval::Deferral::Unreduced));
+    let was = m.effects.replace(crate::eval::Effects::Deferred(
+        crate::eval::Deferral::Unreduced,
+    ));
     m.level.set(0);
     let r = s.search();
     m.effects.set(was);
@@ -995,7 +997,7 @@ fn unreduced_liveness<'p>(
         )));
     }
     let g = s.live.as_ref().expect("the search records the graph");
-    live::check(m, g).map_err(stop)
+    live::check(m, g, None).map_err(stop)
 }
 
 /// The SYMMETRY's permutations, each a map of model values; none for a set of fewer than two,
@@ -1918,7 +1920,7 @@ impl<'m, 'p> Search<'m, 'p> {
             };
             // the liveness graph's edge, the step Next took to a state it keeps
             if let Some(g) = &mut self.live {
-                g.edge(i, to, act.label());
+                g.edge(i, to, act.label(), || t.to_list());
             }
             went
         } else {
@@ -2351,6 +2353,161 @@ impl<'m, 'p> Search<'m, 'p> {
         Ok(())
     }
 
+    /// The first successor of `from` Next generates in kept node `to`'s view under the VIEW,
+    /// with its action, as TLC recovers a liveness counterexample's next state from its
+    /// fingerprint: action by action with no CONSTRAINT, each action's successors in full, the
+    /// first that fingerprints alike. What TLC's recovery fails on, an action generating more
+    /// than `-maxSetSize` or an error, is refused. The VIEW calls no runtime operator, and
+    /// any effect Next would run is refused rather than run again
+    fn first_of_view(&self, from: &List<Value>, to: u32) -> R<Option<(Label, List<Value>)>> {
+        let m = self.m;
+        let (prints, regs, level) = (
+            m.prints.borrow().len(),
+            m.regs.borrow().clone(),
+            m.level.get(),
+        );
+        let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
+        let r = self.first_of_view_in(from, to);
+        m.effects.set(was);
+        m.level.set(level);
+        m.prints.borrow_mut().truncate(prints);
+        *m.regs.borrow_mut() = regs;
+        r
+    }
+
+    /// [`Self::first_of_view`]'s walk over the successors
+    fn first_of_view_in(&self, from: &List<Value>, to: u32) -> R<Option<(Label, List<Value>)>> {
+        let (m, prog) = (self.m, self.prog);
+        let want = &self.seen.keys[to as usize];
+        let cap = prog.max_set_size;
+        let mut buf = vec![None; prog.vars.len()];
+        let start: Rc<str> = Rc::from("Next");
+        // the match and the action it is in, once found
+        let mut matched: Option<(u64, Label, List<Value>)> = None;
+        let mut action: Option<(u64, u64)> = None;
+        let mut problem: Option<&'static str> = None;
+        m.level.set(1);
+        let res = {
+            let (matched, action, problem) = (&mut matched, &mut action, &mut problem);
+            let mut emit = |t: Succ<'_>, act: &crate::action::Act, _: &Known| -> R<bool> {
+                let split = act.split();
+                if matched.as_ref().is_some_and(|(s, ..)| *s != split) {
+                    return Ok(false);
+                }
+                let count = match action {
+                    Some((s, n)) if *s == split => {
+                        *n += 1;
+                        *n
+                    }
+                    _ => {
+                        *action = Some((split, 1));
+                        1
+                    }
+                };
+                if count > cap {
+                    *problem = Some("an action generating more than -maxSetSize successors");
+                    return Ok(false);
+                }
+                if matched.is_some() {
+                    return Ok(true);
+                }
+                let t = t.to_list();
+                let key = self.key(&t, 2)?;
+                m.level.set(1);
+                if key == *want {
+                    *matched = Some((split, act.label(), t));
+                }
+                Ok(true)
+            };
+            let mut sink = Sink::new(&mut emit);
+            enumerate_named(m, &prog.next, &None, from, &mut buf, &start, &mut sink)
+        };
+        let split = matched.as_ref().map(|(s, ..)| *s);
+        match res {
+            Ok(()) => {}
+            // TLC never generates an action after the match's
+            Err(f) if split.is_some() && f.split.is_some() && f.split != split => {
+                if matches!(f.fault, Fault::Unsupported(_) | Fault::MaybeEval(_)) {
+                    return Err(f.fault);
+                }
+            }
+            Err(f) => return Err(recovered_fault(f.fault)),
+        }
+        if let Some(p) = problem {
+            return Err(recovery(p));
+        }
+        Ok(matched.map(|(_, l, t)| (l, t)))
+    }
+
+    /// Every successor of `from`, in the order Next generates them, with its action's split,
+    /// its action and the kept node of its view, if any, generated as
+    /// [`Self::first_of_view`] generates them; None where generating them fails, an action
+    /// generates more than `-maxSetSize`, or a VIEW raises an error, none of which TLC's
+    /// recovery of one step need meet
+    fn successors_by_view(&self, from: &List<Value>) -> Option<ViewSuccs> {
+        let m = self.m;
+        let (prints, regs, level) = (
+            m.prints.borrow().len(),
+            m.regs.borrow().clone(),
+            m.level.get(),
+        );
+        let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
+        let r = self.successors_by_view_in(from);
+        m.effects.set(was);
+        m.level.set(level);
+        m.prints.borrow_mut().truncate(prints);
+        *m.regs.borrow_mut() = regs;
+        r
+    }
+
+    /// [`Self::successors_by_view`]'s walk over the successors
+    fn successors_by_view_in(&self, from: &List<Value>) -> Option<ViewSuccs> {
+        let (m, prog) = (self.m, self.prog);
+        let cap = prog.max_set_size;
+        let mut buf = vec![None; prog.vars.len()];
+        let start: Rc<str> = Rc::from("Next");
+        let mut out: ViewSuccs = Vec::new();
+        let mut run: Option<(u64, u64)> = None;
+        let mut over = false;
+        m.level.set(1);
+        let res = {
+            let (out, run, over) = (&mut out, &mut run, &mut over);
+            let mut emit = |t: Succ<'_>, act: &crate::action::Act, _: &Known| -> R<bool> {
+                let split = act.split();
+                let count = match run {
+                    Some((s, n)) if *s == split => {
+                        *n += 1;
+                        *n
+                    }
+                    _ => {
+                        *run = Some((split, 1));
+                        1
+                    }
+                };
+                if count > cap {
+                    *over = true;
+                    return Ok(false);
+                }
+                let t = t.to_list();
+                let key = self.key(&t, 2)?;
+                m.level.set(1);
+                out.push((split, act.label(), t, self.node_of(&key)));
+                Ok(true)
+            };
+            let mut sink = Sink::new(&mut emit);
+            enumerate_named(m, &prog.next, &None, from, &mut buf, &start, &mut sink)
+        };
+        (res.is_ok() && !over).then_some(out)
+    }
+
+    /// The kept node whose key is `key`
+    fn node_of(&self, key: &Value) -> Option<u32> {
+        let seen = &self.seen;
+        seen.table
+            .find(key.hash64(), |&j| seen.keys[j as usize] == *key)
+            .copied()
+    }
+
     fn render(&self, path: &[Step], head: Head<'_>) -> Trace {
         self.render_with(path, None, head)
     }
@@ -2519,6 +2676,134 @@ enum Head<'a> {
 }
 
 /// `v` with every object's keys sorted, as the runner writes its JSON
+/// Each successor of a state with its action's split, its action and the node of its view
+type ViewSuccs = Vec<(u64, Label, List<Value>, Option<u32>)>;
+
+/// TLC's recovery of a liveness counterexample's states under a VIEW (`live::Replay`): the
+/// states it meets, numbered, and what it found from each, as the checks of the replay ask
+/// for the same step many times
+struct ViewReplay<'s, 'm, 'p> {
+    search: &'s Search<'m, 'p>,
+    states: RefCell<Vec<List<Value>>>,
+    /// The states' numbers, by their hash
+    numbers: RefCell<HashMap<u64, Vec<u32>>>,
+    /// Each state's successors in the order Next generates them, or none where generating
+    /// them all fails or one fingerprints with an error, which TLC's recovery may never
+    /// reach, so each step from it is recovered alone
+    succs: RefCell<HashMap<u32, Option<Rc<[ViewSucc]>>>>,
+    /// The steps recovered alone, by state and node
+    alone: RefCell<HashMap<(u32, u32), Option<Recovered>>>,
+}
+
+/// A step recovered: its action and the number of the state it reached
+type Recovered = (Label, u32);
+
+/// A successor Next generated: its action's split, the action, its number and the node of
+/// its view, if one was kept
+struct ViewSucc {
+    split: u64,
+    label: Label,
+    number: u32,
+    node: Option<u32>,
+}
+
+impl<'s, 'm, 'p> ViewReplay<'s, 'm, 'p> {
+    fn new(search: &'s Search<'m, 'p>) -> Self {
+        ViewReplay {
+            search,
+            states: RefCell::default(),
+            numbers: RefCell::default(),
+            succs: RefCell::default(),
+            alone: RefCell::default(),
+        }
+    }
+
+    /// The successors of the state numbered `from`, all of them, as [`ViewReplay::succs`]
+    /// keeps them
+    fn successors(&self, from: u32) -> Option<Rc<[ViewSucc]>> {
+        if let Some(hit) = self.succs.borrow().get(&from) {
+            return hit.clone();
+        }
+        let s = live::Replay::state(self, from);
+        let found = self.search.successors_by_view(&s).map(|all| {
+            all.into_iter()
+                .map(|(split, label, t, node)| ViewSucc {
+                    split,
+                    label,
+                    number: live::Replay::number(self, &t),
+                    node,
+                })
+                .collect::<Rc<[ViewSucc]>>()
+        });
+        self.succs.borrow_mut().insert(from, found.clone());
+        found
+    }
+}
+
+impl live::Replay for ViewReplay<'_, '_, '_> {
+    fn number(&self, s: &List<Value>) -> u32 {
+        let h = Value::seq_hash(s.iter());
+        let states = &mut *self.states.borrow_mut();
+        let mut numbers = self.numbers.borrow_mut();
+        let bucket = numbers.entry(h).or_default();
+        if let Some(&n) = bucket.iter().find(|&&n| states[n as usize] == *s) {
+            return n;
+        }
+        let n = states.len() as u32;
+        states.push(s.clone());
+        bucket.push(n);
+        n
+    }
+
+    fn state(&self, n: u32) -> List<Value> {
+        self.states.borrow()[n as usize].clone()
+    }
+
+    fn first_of_view(&self, from: u32, to: u32) -> R<Option<(Label, u32)>> {
+        if let Some(all) = self.successors(from) {
+            // TLC generates the actions one after another, each in full, up to the one the
+            // match is in, and fails where one of those generates more than -maxSetSize
+            let cap = self.search.prog.max_set_size;
+            let mut run: Option<(u64, u64)> = None;
+            let mut matched: Option<&ViewSucc> = None;
+            for x in all.iter() {
+                if matched.is_some_and(|m| m.split != x.split) {
+                    break;
+                }
+                let count = match &mut run {
+                    Some((split, n)) if *split == x.split => {
+                        *n += 1;
+                        *n
+                    }
+                    _ => {
+                        run = Some((x.split, 1));
+                        1
+                    }
+                };
+                if count > cap {
+                    return Err(recovery(
+                        "an action generating more than -maxSetSize successors",
+                    ));
+                }
+                if matched.is_none() && x.node == Some(to) {
+                    matched = Some(x);
+                }
+            }
+            return Ok(matched.map(|x| (x.label.clone(), x.number)));
+        }
+        if let Some(hit) = self.alone.borrow().get(&(from, to)) {
+            return Ok(hit.clone());
+        }
+        let s = self.state(from);
+        let r = self
+            .search
+            .first_of_view(&s, to)?
+            .map(|(l, t)| (l, self.number(&t)));
+        self.alone.borrow_mut().insert((from, to), r.clone());
+        Ok(r)
+    }
+}
+
 /// The refusal of a trace whose recovery from fingerprints meets `what`, as TLC's does
 fn recovery(what: &str) -> Fault {
     Fault::unsupported(format!(

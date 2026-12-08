@@ -132,6 +132,20 @@ impl Tf {
         }
     }
 
+    /// The state atoms TLC's tableau reads: those outside the `<>[]x` and `[]<>x` disjuncts'
+    /// conjuncts, with x free of temporal operators, which TLC checks without a tableau on the
+    /// states it explores (`Liveness.classifyExpr`). TLC tests a tableau node against each
+    /// successor as Next generates it, which under VIEW need not be the state its view stands
+    /// for
+    pub fn tableau_atoms(&self, out: &mut BTreeSet<usize>) {
+        match self {
+            Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.tableau_atoms(out)),
+            Tf::Eventually(x) if matches!(&**x, Tf::Always(y) if y.non_temporal()) => {}
+            Tf::Always(x) if matches!(&**x, Tf::Eventually(y) if y.non_temporal()) => {}
+            x => x.atoms(out, &mut BTreeSet::new()),
+        }
+    }
+
     /// Whether TLC checks this formula without a tableau: each term of its disjunctive normal
     /// form is a conjunction of `[]<>A` and `<>[]A` for non-temporal A, which TLC turns into
     /// conditions on the cycles of the state graph itself

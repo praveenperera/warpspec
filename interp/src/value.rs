@@ -36,14 +36,14 @@ pub const LIST_LIMIT: u64 = 1 << 22;
 /// When evaluation gives up for its caller: past a deadline, or once the caller cancels it
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Cutoff {
-    pub deadline: Option<Instant>,
+    pub deadline: Cell<Option<Instant>>,
     pub cancel: Option<crate::check::Cancel>,
 }
 
 impl Cutoff {
     /// Whether evaluation should give up now
     pub fn passed(&self) -> bool {
-        self.deadline.is_some_and(|d| Instant::now() > d)
+        self.deadline.get().is_some_and(|d| Instant::now() > d)
             || self
                 .cancel
                 .as_ref()

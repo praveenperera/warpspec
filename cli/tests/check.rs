@@ -2389,9 +2389,9 @@ fn view_liveness_finds_tlcs_counterexample() {
     );
 }
 
-/// Both CPU backends check liveness PROPERTIES on TLC's graph of views, so a VIEW model with
-/// them gives TLC's verdict, counts and lasso on the default backend, the JIT and the rustc
-/// runner alike, and `--skip-liveness` checks its safety alone
+/// Every CPU backend checks liveness PROPERTIES on TLC's graph of views, so a VIEW model with
+/// them gives TLC's verdict, counts and lasso on the default backend, the JIT, the rustc
+/// runner and tier 0 alike, and `--skip-liveness` checks its safety alone
 #[test]
 fn view_liveness_runs_on_every_cpu_backend() {
     let args = [
@@ -2426,6 +2426,13 @@ fn view_liveness_runs_on_every_cpu_backend() {
         assert_eq!(counts(&v), (2, 3, 2), "{backend:?}: {v}");
         assert_eq!(steps(&v), steps(&rustc), "{backend:?}: {v}");
     }
+    let out = run(&[&args[..], &["--cpu-backend", "interp"]].concat());
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(13), "{v}");
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+    assert_eq!(v["violation"]["property"], "Done", "{v}");
+    assert_eq!(counts(&v), (2, 3, 2), "{v}");
+    assert_eq!(steps(&v), steps(&rustc), "{v}");
     let out = run(&[&args[..], &["--skip-liveness"]].concat());
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");

@@ -7,6 +7,12 @@
 //! order the graph lists them, then the tableau its successors. Components come from Pearce's
 //! variant of Tarjan's algorithm, each judged as it is found, and every search for the lasso
 //! takes successors in that order, so the lasso is the compiled pipeline's, step for step
+//!
+//! Under a VIEW a node stands for its view, and the product follows TLC's graph of views as
+//! the compiled pipeline does: it refuses what TLC would expand otherwise or decide by its
+//! fingerprint order, stops at the first fair accepting component Tarjan's search completes,
+//! and gives what the replay of TLC's counterexample is checked against: every shortest stem
+//! into that component and every other fair accepting component
 
 use std::collections::VecDeque;
 
@@ -45,9 +51,16 @@ struct Product<'a, 'p> {
     g: &'a Recorder<'p>,
     nodes: &'a [TNode],
     /// Each tableau node's state literals and step literals, `atom << 2 | step << 1 |
-    /// positive`
+    /// positive`. Under a VIEW whose graph keeps the tableau atoms of the states its steps
+    /// reach, the literals over them are in `reached_lits`, tested on the state a step reached,
+    /// and the rest on the graph's state, which stands for its view, as TLC tests its tableau
+    /// on each successor and its other conditions on the states it explores
     state_lits: Vec<Vec<u32>>,
+    reached_lits: Vec<Vec<u32>>,
     step_lits: Vec<Vec<u32>>,
+    /// Whether the check reads a tableau atom: TLC checks one that reads none without a
+    /// tableau, and keeps its edges as [`Product::first_edge`] says
+    tableau: bool,
     /// Words of tableau-node bits per state
     kw: usize,
     /// The tableau nodes each state pairs with in the product
@@ -72,10 +85,55 @@ impl Product<'_, '_> {
         self.st.len()
     }
 
+    /// Whether node `q`'s literals hold in state `s` itself, as on an initial state, which
+    /// is the first of its view and so the one TLC tests
     fn state_ok(&self, q: usize, s: u32) -> bool {
+        let on_s = |l: &u32| self.g.state_bit(s, (l >> 2) as usize) == (l & 1 != 0);
+        self.state_lits[q].iter().all(on_s) && self.reached_lits[q].iter().all(on_s)
+    }
+
+    /// Whether node `q`'s literals hold where edge `e` to state `t` arrives
+    fn arrives(&self, q: usize, e: usize, t: u32) -> bool {
         self.state_lits[q]
             .iter()
-            .all(|&l| self.g.state_bit(s, (l >> 2) as usize) == (l & 1 != 0))
+            .all(|&l| self.g.state_bit(t, (l >> 2) as usize) == (l & 1 != 0))
+            && self.reached_ok(q, e)
+    }
+
+    /// Whether node `q`'s literals over the tableau atoms hold on the state edge `e` reached
+    fn reached_ok(&self, q: usize, e: usize) -> bool {
+        self.reached_lits[q]
+            .iter()
+            .all(|&l| self.g.reached_bit(e, (l >> 2) as usize) == (l & 1 != 0))
+    }
+
+    /// Whether edge `e` from state `s` to `t` is the edge the product keeps to the pair
+    /// (t, q2). Without a VIEW, edges to one state are one edge. Under one, TLC keeps an edge
+    /// per successor until a pair it reaches is in its graph, then only the first to it: with
+    /// a tableau a pair is in the graph once reached, so the first edge in the order Next
+    /// generates the successors, the stutter last, whose state meets q2 counts; without one a
+    /// state is in the graph once explored, so to a state explored before `s` only its first
+    /// edge counts. An edge the step literals refuse still comes first, as TLC reads the
+    /// step's atoms on the edge it kept
+    fn first_edge(&self, s: u32, e: usize, t: u32, q2: usize) -> bool {
+        let g = self.g;
+        if !g.view {
+            return true;
+        }
+        // edges to one state are next to each other, in that order
+        let start = g.edges(s).start;
+        let mut earlier = (start..e).rev().take_while(|&f| g.dst[f] == t);
+        if self.tableau {
+            earlier.all(|f| !self.reached_ok(q2, f))
+        } else {
+            t >= s || earlier.next().is_none()
+        }
+    }
+
+    /// Whether edge `e` from `s` reaches the pair (t, q2) and is the edge the product keeps
+    /// to it
+    fn edge_ok(&self, s: u32, e: usize, t: u32, q2: usize) -> bool {
+        !self.g.view || (self.arrives(q2, e, t) && self.first_edge(s, e, t, q2))
     }
 
     fn step_ok(&self, q: usize, e: usize) -> bool {
@@ -122,7 +180,9 @@ impl Product<'_, '_> {
             while c.j < succ.len() {
                 let q2 = succ[c.j];
                 c.j += 1;
-                if let Some(w) = self.held(t, q2) {
+                if let Some(w) = self.held(t, q2)
+                    && self.edge_ok(s, e, t, q2)
+                {
                     return Some((w, e, t));
                 }
             }
@@ -168,23 +228,25 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
         )));
     }
     let kw = k.div_ceil(64).max(1);
-    let split = |step: bool| -> Vec<Vec<u32>> {
+    let tableau_atom = |l: u32| l & 2 == 0 && g.plan.tableau_atoms.contains(&((l >> 2) as usize));
+    // a tableau atom's literal is tested where a step arrives only when the graph keeps the
+    // atoms of the states its steps reach
+    let reached = |l: u32| g.dw > 0 && tableau_atom(l);
+    let split = |keep: &dyn Fn(u32) -> bool| -> Vec<Vec<u32>> {
         nodes
             .iter()
-            .map(|node| {
-                node.lits
-                    .iter()
-                    .copied()
-                    .filter(|x| (x & 2 != 0) == step)
-                    .collect()
-            })
+            .map(|node| node.lits.iter().copied().filter(|&l| keep(l)).collect())
             .collect()
     };
     let mut p = Product {
         g,
         nodes,
-        state_lits: split(false),
-        step_lits: split(true),
+        state_lits: split(&|l| l & 2 == 0 && !reached(l)),
+        reached_lits: split(&reached),
+        step_lits: split(&|l| l & 2 != 0),
+        tableau: nodes
+            .iter()
+            .any(|node| node.lits.iter().any(|&l| tableau_atom(l))),
         kw,
         mask: vec![0; n * kw],
         base: Vec::new(),
@@ -212,7 +274,13 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
             let t = g.dst[e];
             for &q2 in &nodes[q].succ {
                 let at = t as usize * kw * 64 + q2;
-                if p.state_ok(q2, t) && p.mask[at / 64] >> (at % 64) & 1 == 0 {
+                if p.mask[at / 64] >> (at % 64) & 1 == 0
+                    && (if g.view {
+                        p.arrives(q2, e, t) && p.first_edge(s, e, t, q2)
+                    } else {
+                        p.state_ok(q2, t)
+                    })
+                {
                     p.mask[at / 64] |= 1 << (at % 64);
                     queue.push_back((t, q2));
                 }
@@ -253,10 +321,123 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
     Ok(p)
 }
 
+/// Refuses a product TLC would expand otherwise under a VIEW. TLC records a pair (view,
+/// tableau node) as a step reaches it, and expands it when it explores the view, from the
+/// state the view stands for; a pair first reached once its view is explored it expands at
+/// once, from the state the step reached, its successors and atoms that state's. The product
+/// takes every pair's from the view's state, so a pair a one-worker search reaches only after
+/// its view, through a step to another state of the view, is refused. A pair counts as
+/// reached in time where a pair reached in time steps to it from a view explored before its
+/// own, as a one-worker search explores views in id order; one only a late pair steps to
+/// counts as late, which may refuse a product TLC expands as this one does, never pass one it
+/// does not
+fn late_pairs_reach_their_views(p: &Product, clock: &mut Clock) -> R<bool> {
+    let g = p.g;
+    let kw = p.kw;
+    let mut timely = vec![0u64; g.states.len() * kw];
+    let set = |m: &mut [u64], at: usize| m[at / 64] |= 1 << (at % 64);
+    let bit = |m: &[u64], at: usize| m[at / 64] >> (at % 64) & 1 != 0;
+    let mut queue = VecDeque::new();
+    for v in p.inits() {
+        let (s, q) = (p.st[v as usize], p.q[v as usize]);
+        set(&mut timely, s as usize * kw * 64 + usize::from(q));
+        queue.push_back(v);
+    }
+    while let Some(v) = queue.pop_front() {
+        clock.tick()?;
+        let s = p.st[v as usize];
+        let mut next = Vec::new();
+        p.each(v, |w, _, t| {
+            let at = t as usize * kw * 64 + usize::from(p.q[w as usize]);
+            if t > s && !bit(&timely, at) {
+                next.push((w, at));
+            }
+        });
+        for (w, at) in next {
+            if !bit(&timely, at) {
+                set(&mut timely, at);
+                queue.push_back(w);
+            }
+        }
+    }
+    for v in 0..p.len() {
+        clock.tick()?;
+        let (s, q) = (p.st[v], p.q[v] as usize);
+        // every arriving edge, not only the one the product keeps, so an earlier edge to the
+        // view's own state cannot hide a parallel step to another state of it TLC may keep
+        for e in g.edges(s) {
+            if !p.step_ok(q, e) {
+                continue;
+            }
+            let t = g.dst[e];
+            for &q2 in &p.nodes[q].succ {
+                if p.held(t, q2).is_some()
+                    && p.arrives(q2, e, t)
+                    && !bit(&timely, t as usize * kw * 64 + q2)
+                    && !g.reaches_own(e)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether, under a VIEW, no state has two steps to the same (view, tableau node) that
+/// disagree on the step atoms the check reads (the tableau's step literals or the
+/// SPECIFICATION's fairness). TLC keeps only one of those edges, chosen by its fingerprint
+/// order rather than Next's, for every target when the check uses a tableau, and for a view
+/// explored already (`t < s`) without one, so TLC's own verdict can flip with `-fp`
+fn view_edges_agree(p: &Product, fair: &[Fair]) -> bool {
+    let g = p.g;
+    for v in 0..p.len() {
+        let (s, q) = (p.st[v], p.q[v] as usize);
+        let r = g.edges(s);
+        let mut a = r.start;
+        while a < r.end {
+            let t = g.dst[a];
+            let mut b = a + 1;
+            while b < r.end && g.dst[b] == t {
+                b += 1;
+            }
+            // without a tableau TLC keeps every edge to a view it has not explored, or itself
+            if b - a > 1 && (p.tableau || t < s) {
+                for &q2 in &p.nodes[q].succ {
+                    let mut first: Option<(bool, usize)> = None;
+                    for e in a..b {
+                        if !p.arrives(q2, e, t) {
+                            continue;
+                        }
+                        let ok = p.step_ok(q, e);
+                        match first {
+                            None => first = Some((ok, e)),
+                            Some((ok0, e0)) => {
+                                if ok != ok0
+                                    || (ok
+                                        && fair.iter().any(|f| {
+                                            g.step_bit(e, f.step) != g.step_bit(e0, f.step)
+                                        }))
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            a = b;
+        }
+    }
+    true
+}
+
 /// The components' search: Pearce's index per node, its root bit, each node's label and the
 /// nodes of fair accepting components. A pass searches the nodes whose label is its own; a
 /// component with a cycle takes a label of its own, and one that strong fairness prunes goes
-/// on `work` without the pruned nodes, for a pass of its own
+/// on `work` without the pruned nodes, for a pass of its own. Under `first_only` (VIEW) the
+/// search stops at the first fair accepting component in Tarjan's completion order, as TLC's
+/// does, searching a pruned component at once
 struct Scc {
     label: Vec<u32>,
     rindex: Vec<u32>,
@@ -264,6 +445,11 @@ struct Scc {
     found: Vec<bool>,
     next_label: u32,
     found_any: bool,
+    first_only: bool,
+    /// When collecting, the distinct graph states of each fair accepting component found
+    comps: Option<Vec<Vec<u32>>>,
+    /// When a target is given, the nodes from which the outer pass found it reachable
+    reaches_target: Option<Vec<bool>>,
 }
 
 /// What a component must meet: the tableau's acceptance sets, by tableau node, and the
@@ -282,6 +468,20 @@ struct Frame {
 }
 
 impl Scc {
+    fn new(n: usize, first_only: bool, collect: bool, target: bool) -> Self {
+        Scc {
+            label: vec![0; n],
+            rindex: vec![0; n],
+            root: vec![false; n],
+            found: vec![false; n],
+            next_label: 1,
+            found_any: false,
+            first_only,
+            comps: collect.then(Vec::new),
+            reaches_target: target.then(|| vec![false; n]),
+        }
+    }
+
     fn fresh_label(&mut self) -> R<u32> {
         let l = self.next_label;
         if l == u32::MAX {
@@ -293,12 +493,19 @@ impl Scc {
         Ok(l)
     }
 
-    /// One pass over the nodes labeled `lbl`, starting from each of `roots` not yet reached
+    fn done(&self) -> bool {
+        self.first_only && self.found_any
+    }
+
+    /// One pass over the nodes labeled `lbl`, starting from each of `roots` not yet reached;
+    /// on the outer pass, `target` marks the nodes whose reachers `reaches_target` records
+    #[allow(clippy::too_many_arguments)]
     fn pass(
         &mut self,
         p: &Product,
         roots: &[u32],
         lbl: u32,
+        target: Option<&[bool]>,
         rules: &Rules,
         work: &mut Vec<u32>,
         clock: &mut Clock,
@@ -311,6 +518,9 @@ impl Scc {
         let mut index = 1u32;
         let mut comp = u32::MAX;
         for &r in roots {
+            if self.done() {
+                return Ok(());
+            }
             if self.rindex[r as usize] != 0 {
                 continue;
             }
@@ -354,7 +564,28 @@ impl Scc {
                             }
                             self.rindex[v as usize] = comp;
                             comp -= 1;
-                            self.component(p, &members, looped, rules, work)?;
+                            if lbl == 0
+                                && let (Some(target), Some(reaches)) =
+                                    (target, self.reaches_target.as_mut())
+                            {
+                                let mut hits = false;
+                                for &u in &members {
+                                    hits = hits || target[u as usize] || {
+                                        let mut h = false;
+                                        p.each(u, |w, _, _| h |= reaches[w as usize]);
+                                        h
+                                    };
+                                }
+                                if hits {
+                                    for &u in &members {
+                                        reaches[u as usize] = true;
+                                    }
+                                }
+                            }
+                            self.component(p, &members, looped, rules, work, clock)?;
+                            if self.done() {
+                                return Ok(());
+                            }
                         } else {
                             stack.push(v);
                         }
@@ -396,6 +627,7 @@ impl Scc {
         looped: bool,
         rules: &Rules,
         work: &mut Vec<u32>,
+        clock: &mut Clock,
     ) -> R<()> {
         // a lone node has a cycle only through a step to itself
         if members.len() == 1 && !looped {
@@ -472,35 +704,146 @@ impl Scc {
             for &u in members {
                 self.found[u as usize] = true;
             }
+            if let Some(comps) = self.comps.as_mut() {
+                let mut st: Vec<u32> = members.iter().map(|&u| p.st[u as usize]).collect();
+                st.sort_unstable();
+                st.dedup();
+                comps.push(st);
+            }
             return Ok(());
         }
 
         // strong fairness holds on a cycle that avoids the states where its action is
-        // enabled, so what remains without them is searched again
-        let mut rest = 0u32;
-        for &u in members {
-            if !prune.iter().any(|&en| p.g.state_bit(p.st[u as usize], en)) {
-                work.push(u);
-                rest += 1;
+        // enabled, so what remains without them is searched again; under `first_only` (VIEW)
+        // at once, before the components upstream of it, as TLC does
+        let rest: Vec<u32> = members
+            .iter()
+            .copied()
+            .filter(|&u| !prune.iter().any(|&en| p.g.state_bit(p.st[u as usize], en)))
+            .collect();
+        if self.first_only {
+            let lbl = self.fresh_label()?;
+            for &u in &rest {
+                self.label[u as usize] = lbl;
+                self.rindex[u as usize] = 0;
             }
+            if !rest.is_empty() {
+                self.pass(p, &rest, lbl, None, rules, work, clock)?;
+            }
+            return Ok(());
         }
-        if rest > 0 {
-            work.push(rest);
+        if !rest.is_empty() {
+            work.extend_from_slice(&rest);
+            work.push(rest.len() as u32);
         }
         Ok(())
     }
 }
 
+/// Searches the product's components from its initial pairs `inits`, marking the nodes of
+/// fair accepting ones in `found`: under `first_only` (VIEW) it stops at the first in
+/// Tarjan's completion order, as TLC does, and under `collect` it records every one's graph
+/// states in `comps`
+fn search(
+    p: &Product,
+    rules: &Rules,
+    inits: &[u32],
+    first_only: bool,
+    collect: bool,
+    target: Option<&[bool]>,
+    clock: &mut Clock,
+) -> R<Scc> {
+    let n = p.len();
+    let mut scc = Scc::new(n, first_only, collect, target.is_some());
+    // the first pass searches every node, all labeled 0, from the initial pairs on, so the
+    // order components complete in is TLC's under a VIEW; each later one, a component strong
+    // fairness pruned: its nodes, then their count, on `work`
+    let mut work = Vec::new();
+    let roots: Vec<u32> = if p.g.view {
+        inits.iter().copied().chain(0..n as u32).collect()
+    } else {
+        (0..n as u32).collect()
+    };
+    scc.pass(p, &roots, 0, target, rules, &mut work, clock)?;
+    while let Some(len) = work.pop() {
+        let lbl = scc.fresh_label()?;
+        let mut set = Vec::with_capacity(len as usize);
+        for _ in 0..len {
+            let v = work
+                .pop()
+                .expect("a pruned component's nodes are under its count");
+            scc.label[v as usize] = lbl;
+            scc.rindex[v as usize] = 0;
+            set.push(v);
+        }
+        scc.pass(p, &set, lbl, None, rules, &mut work, clock)?;
+    }
+    Ok(scc)
+}
+
+/// What a check found
+pub(super) struct Outcome {
+    /// The graph states of a counterexample's stem and cycle
+    pub stem: Vec<u32>,
+    pub cycle: Vec<u32>,
+    /// Under a VIEW, the distinct graph states of the selected accepting component
+    pub comp_states: Vec<u32>,
+    /// Under a VIEW, the distinct graph states of every fair accepting component, the
+    /// selected one among them: which one TLC selects depends on its fingerprint order, so
+    /// each must replay as TLC replays it
+    pub accepting: Vec<Vec<u32>>,
+    /// Under a VIEW, whether another fair accepting component can complete before the
+    /// selected one in some order of Tarjan's search, so that TLC's counterexample depends on
+    /// its fingerprint order
+    pub ambiguous: bool,
+    /// Under a VIEW, every shortest stem into the selected component
+    pub stems: Stems,
+}
+
+/// The product edges on a shortest stem, in behavior steps as `zero_one` counts them, from an
+/// initial pair to a node of the selected fair accepting component. Which one TLC's trace
+/// recovery takes depends on its fingerprint order, as its breadth-first search for a path to
+/// the cycle takes successors in that order, so each must replay as TLC replays it
+#[derive(Default)]
+pub(super) struct Stems {
+    /// The initial pairs that start one: (node, state)
+    pub roots: Vec<(u32, u32)>,
+    /// Their edges, (from node, from state, to node, to state), by from node
+    pub edges: Vec<(u32, u32, u32, u32)>,
+    /// The component's nodes, ascending
+    pub targets: Vec<u32>,
+}
+
+/// The refusal of a liveness check under a VIEW that TLC decides otherwise, in the compiled
+/// pipeline's words
+pub(super) fn view_refusal(why: impl std::fmt::Display) -> Fault {
+    Fault::unsupported(format!("liveness under the cfg's VIEW{why}"))
+}
+
 /// Searches one check's product for a fair accepting cycle; returns the lasso's stem and
-/// cycle as graph states when there is one
+/// cycle as graph states when there is one, and under a VIEW what its replay is checked
+/// against
 pub(super) fn check(
     m: &Machine<'_>,
     g: &Recorder<'_>,
+    property: &str,
     t: &Tableau,
     fair: &[Fair],
-) -> R<Option<(Vec<u32>, Vec<u32>)>> {
+) -> R<Option<Outcome>> {
     let mut clock = Clock { m, ticks: 0 };
     let p = build(g, &t.nodes, &mut clock)?;
+    if g.view {
+        if p.tableau && !late_pairs_reach_their_views(&p, &mut clock)? {
+            return Err(view_refusal(format!(
+                " is not supported here: a step reaches a view the search has explored at a state other than the one the view stands for: TLC expands {property}'s tableau there from that state, which the graph of views does not hold"
+            )));
+        }
+        if !view_edges_agree(&p, fair) {
+            return Err(view_refusal(format!(
+                " is not supported here: two steps from one state reach the same view with different action atoms, where TLC's verdict depends on which edge it keeps while checking {property}"
+            )));
+        }
+    }
     let n = p.len();
     if n == 0 {
         return Ok(None);
@@ -519,44 +862,22 @@ pub(super) fn check(
             .collect(),
         fair,
     };
-    let mut scc = Scc {
-        label: vec![0; n],
-        rindex: vec![0; n],
-        root: vec![false; n],
-        found: vec![false; n],
-        next_label: 1,
-        found_any: false,
-    };
-    // the first pass searches every node, all labeled 0; each later one, a component strong
-    // fairness pruned: its nodes, then their count, on `work`
-    let mut work = Vec::new();
-    let all: Vec<u32> = (0..n as u32).collect();
-    scc.pass(&p, &all, 0, &rules, &mut work, &mut clock)?;
-    while let Some(len) = work.pop() {
-        let lbl = scc.fresh_label()?;
-        let mut set = Vec::with_capacity(len as usize);
-        for _ in 0..len {
-            let v = work
-                .pop()
-                .expect("a pruned component's nodes are under its count");
-            scc.label[v as usize] = lbl;
-            scc.rindex[v as usize] = 0;
-            set.push(v);
-        }
-        scc.pass(&p, &set, lbl, &rules, &mut work, &mut clock)?;
-    }
+    let inits = p.inits();
+    let scc = search(&p, &rules, &inits, g.view, false, None, &mut clock)?;
     if !scc.found_any {
         return Ok(None);
     }
 
     // the stem: fewest behavior steps from an initial pair into any of the components
+    // (under a VIEW, `found` holds only the first fair accepting component the search
+    // completed)
     let Scc {
         label,
         mut rindex,
         found,
         ..
     } = scc;
-    let (parent, start) = zero_one(&p, &p.inits(), &found, &mut clock)?;
+    let (parent, start) = zero_one(&p, &inits, &found, &mut clock)?;
     let start = start.expect("an initial pair reaches every node of the product");
     let mut stem = path_back(&parent, start);
     // the cycle starts at `start`
@@ -579,7 +900,176 @@ pub(super) fn check(
         local: &rindex,
     };
     let cycle = lasso(&p, &k, &rules, start, &mut clock)?;
-    Ok(Some((stem, cycle)))
+    let mut out = Outcome {
+        stem,
+        cycle,
+        comp_states: Vec::new(),
+        accepting: Vec::new(),
+        ambiguous: false,
+        stems: Stems::default(),
+    };
+    if g.view {
+        out.stems = stems_into(&p, &inits, &found, &mut clock)?;
+        out.comp_states = comp.iter().map(|&v| p.st[v as usize]).collect();
+        out.comp_states.sort_unstable();
+        out.comp_states.dedup();
+        // the search stopped at the first component; another finds them all, recording
+        // which nodes reach the selected one
+        let all = search(&p, &rules, &inits, false, true, Some(&found), &mut clock)?;
+        out.accepting = all.comps.unwrap_or_default();
+        if out.accepting.len() > 1 {
+            let reaches = all.reaches_target.as_deref().expect("a target was given");
+            out.ambiguous = !unique_first_component(&p, &found, &all.found, reaches, &mut clock)?;
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Every shortest stem from the initial pairs `inits` into the nodes `found`, by behavior
+/// steps as `zero_one` counts them. A breadth-first search gives each node its distance; an
+/// edge is on a shortest stem when it adds exactly its cost and leads, by such edges, to a
+/// node of `found` no farther than the farthest
+fn stems_into(p: &Product, inits: &[u32], found: &[bool], clock: &mut Clock) -> R<Stems> {
+    let n = p.len();
+    let targets: Vec<u32> = (0..n as u32).filter(|&v| found[v as usize]).collect();
+    // distances plus 1, 0 for not yet reached, and the nodes settled, by distance
+    let (mut dist, mut settled) = (vec![0u32; n], vec![false; n]);
+    let mut seq: Vec<u32> = Vec::new();
+    let mut queue = VecDeque::new();
+    for &s in inits {
+        dist[s as usize] = 1;
+        queue.push_back(s);
+    }
+    let (mut left, mut far) = (targets.len(), 0);
+    while let Some(v) = queue.pop_front() {
+        clock.tick()?;
+        if settled[v as usize] {
+            continue;
+        }
+        let dv = dist[v as usize];
+        // past the farthest target no node is on a shortest stem to one
+        if left == 0 && dv > far {
+            break;
+        }
+        settled[v as usize] = true;
+        seq.push(v);
+        if found[v as usize] {
+            left -= 1;
+            far = dv;
+        }
+        let sv = p.st[v as usize];
+        p.each(v, |w, _, t| {
+            let c = cost(sv, t);
+            let d = dv + c;
+            if dist[w as usize] == 0 || d < dist[w as usize] {
+                dist[w as usize] = d;
+                if c == 0 {
+                    queue.push_front(w);
+                } else {
+                    queue.push_back(w);
+                }
+            }
+        });
+    }
+    let tight = |v: u32, w: u32, t: u32| {
+        settled[w as usize] && dist[w as usize] == dist[v as usize] + cost(p.st[v as usize], t)
+    };
+    // the nodes on a shortest stem, marked from the farthest back: a group of one distance
+    // is passed over again until no stuttering edge inside it marks another
+    let mut on = vec![false; n];
+    let mut hi = seq.len();
+    while hi > 0 {
+        let d = dist[seq[hi - 1] as usize];
+        let mut lo = hi;
+        while lo > 0 && dist[seq[lo - 1] as usize] == d {
+            lo -= 1;
+        }
+        loop {
+            let mut changed = false;
+            for &v in seq[lo..hi].iter().rev() {
+                clock.tick()?;
+                if on[v as usize] {
+                    continue;
+                }
+                let mut hit = found[v as usize];
+                if !hit {
+                    p.each(v, |w, _, t| hit |= tight(v, w, t) && on[w as usize]);
+                }
+                if hit {
+                    on[v as usize] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        hi = lo;
+    }
+    let roots = inits
+        .iter()
+        .filter(|&&v| on[v as usize])
+        .map(|&v| (v, p.st[v as usize]))
+        .collect();
+    let mut edges = Vec::new();
+    for &v in &seq {
+        if !on[v as usize] {
+            continue;
+        }
+        let sv = p.st[v as usize];
+        p.each(v, |w, _, t| {
+            // a node's edge to itself replays nothing
+            if w != v && tight(v, w, t) && on[w as usize] {
+                edges.push((v, sv, w, t));
+            }
+        });
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    Ok(Stems {
+        roots,
+        edges,
+        targets,
+    })
+}
+
+/// Under a VIEW, whether `first` is the unique minimal fair accepting component: every node
+/// of another fair accepting component reaches `first`, and no node of `first` reaches
+/// another, so every order of Tarjan's search (under any TLC `-fp` seed) completes `first`
+/// first
+fn unique_first_component(
+    p: &Product,
+    first: &[bool],
+    all: &[bool],
+    reaches_first: &[bool],
+    clock: &mut Clock,
+) -> R<bool> {
+    let n = p.len();
+    if (0..n).any(|v| all[v] && !first[v] && !reaches_first[v]) {
+        return Ok(false);
+    }
+    let mut seen = first.to_vec();
+    let mut queue: VecDeque<u32> = (0..n as u32).filter(|&v| first[v as usize]).collect();
+    while let Some(v) = queue.pop_front() {
+        clock.tick()?;
+        let mut next = Vec::new();
+        p.each(v, |w, _, _| {
+            if !seen[w as usize] {
+                next.push(w);
+            }
+        });
+        for w in next {
+            if seen[w as usize] {
+                continue;
+            }
+            if all[w as usize] && !first[w as usize] {
+                return Ok(false);
+            }
+            seen[w as usize] = true;
+            queue.push_back(w);
+        }
+    }
+    Ok(true)
 }
 
 /// A component: its label, its nodes in order and each node's place among them

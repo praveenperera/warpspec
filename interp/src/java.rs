@@ -101,6 +101,9 @@ pub enum Java {
     /// VectorClocks' CausalOrder, which TLC's Java sorts by the log's vector clocks where its
     /// definition CHOOSEs among every order of the log
     CausalOrder,
+    /// SequencesExt's LongestCommonPrefix, which TLC's Java computes over the set as it
+    /// normalizes it, where its definition CHOOSEs among every common prefix
+    LongestCommonPrefix,
 }
 
 /// What evaluating an operator does beyond computing its value
@@ -155,6 +158,12 @@ const TABLE: &[(&str, &str, Java, usize)] = &[
     ("SequencesExt", "SetToSeqs", Java::SetToSeqs, 1),
     ("DyadicRationals", "Reduce", Java::DyadicReduce, 1),
     (
+        "SequencesExt",
+        "LongestCommonPrefix",
+        Java::LongestCommonPrefix,
+        1,
+    ),
+    (
         "UndirectedGraphs",
         "ConnectedComponents",
         Java::ConnectedComponents,
@@ -201,7 +210,7 @@ impl Java {
         use Java::*;
         match self {
             Atoi | ToCbor | ChiSquare | SetToSeq | SetToSeqs | NodeOfRingNetwork | PointOnLine
-            | DyadicReduce | ConnectedComponents => true,
+            | DyadicReduce | ConnectedComponents | LongestCommonPrefix => true,
             // these build strings the check may not have interned yet, or apply operators
             // that may
             ToJson | ToJsonArray | ToJsonObject | FromCbor | SvgElemToString | TlcModelValue
@@ -226,7 +235,7 @@ impl Java {
             TlcGetOrDefault => Reach::Registers,
             Atoi | ToJson | ToJsonArray | ToJsonObject | ToCbor | FromCbor | SvgElemToString
             | NodeOfRingNetwork | PointOnLine | ChiSquare | SetToSeq | SetToSeqs | DyadicReduce
-            | ConnectedComponents | CausalOrder => Reach::Pure,
+            | ConnectedComponents | CausalOrder | LongestCommonPrefix => Reach::Pure,
         }
     }
 }
@@ -625,6 +634,7 @@ impl<'p> Machine<'p> {
                 Ok(Value::tuple(s.members(budget)?))
             }
             (Java::SetToSeqs, [s]) => self.set_to_seqs(s),
+            (Java::LongestCommonPrefix, [s]) => self.longest_common_prefix(s),
             (
                 Java::JsonSerialize
                 | Java::NdJsonSerialize
@@ -1242,6 +1252,53 @@ impl<'p> Machine<'p> {
     }
 
     /// SetToSeqs: every sequence holding each member of the finite set once, as a set
+    /// SequencesExt's LongestCommonPrefix as TLC's Java computes it: over the set's members in
+    /// the order TLC normalizes it, whose first is a shortest sequence, the prefix of the
+    /// first that every other shares. What the Java fails on, or computes otherwise than its
+    /// definition (strings, which TLC orders by when they were interned rather than by
+    /// length), is refused rather than worded as TLC words it
+    fn longest_common_prefix(&self, s: &Value) -> R<Value> {
+        let refuse = |why: &str| {
+            Err(Fault::unsupported(format!(
+                "LongestCommonPrefix of {s}, {why}, whose Java error tier 0 does not word as TLC does"
+            )))
+        };
+        if !s.is_set() {
+            return refuse("which is not a set");
+        }
+        let budget = self.budget();
+        if !matches!(crate::value::finite_val(s, budget), Ok(true)) {
+            return refuse("a set TLC cannot list");
+        }
+        let members = s.members(budget)?;
+        let mut seqs = Vec::with_capacity(members.len());
+        for m in members.iter() {
+            match m {
+                Value::Seq(xs, _) => seqs.push(xs.clone()),
+                _ => return refuse("a set of other values than sequences"),
+            }
+        }
+        let Some((first, rest)) = seqs.split_first() else {
+            return refuse("the empty set");
+        };
+        if rest.iter().any(|o| o.len() < first.len()) {
+            return refuse("whose first member as TLC orders it is not a shortest");
+        }
+        let mut upper = first.len();
+        for other in rest {
+            let mut idx = 0;
+            while idx < upper {
+                if !crate::value::eq(&first[idx], &other[idx], budget)? {
+                    upper = idx;
+                }
+                idx += 1;
+            }
+        }
+        Ok(Value::tuple(
+            budget.items_from(upper, first.iter().take(upper).cloned())?,
+        ))
+    }
+
     fn set_to_seqs(&self, s: &Value) -> R<Value> {
         if !s.is_set() {
             return Err(Fault::unsupported(format!(
