@@ -152,6 +152,10 @@ pub struct OpDef {
     /// zero-argument definition whose compiled body cannot show it, as one reaching an
     /// INSTANCE the interpreter does not expand, else 0
     pub least_level: u8,
+    /// What an INSTANCE substitution's pure, state-level definition keeps between uses
+    pub(crate) subst: Option<crate::eval::SubstMemo>,
+    /// For each parameter, whether evaluating the body reads it at most once
+    pub read_once: Vec<bool>,
 }
 
 /// The temporal forms, which only a PROPERTY or SPECIFICATION holds

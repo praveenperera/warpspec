@@ -97,6 +97,26 @@ impl Cancel {
     fn lock(&self) -> std::sync::MutexGuard<'_, Running> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// The bytes the running child holds resident, where the system reports them (Linux),
+    /// read under the lock that keeps the child from being reaped, so its id names it
+    pub fn child_resident(&self) -> Option<u64> {
+        let running = self.lock();
+        let killer = running.child.as_ref()?;
+        #[cfg(target_os = "linux")]
+        {
+            let statm = std::fs::read_to_string(format!("/proc/{}/statm", killer.0)).ok()?;
+            let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+            // SAFETY: sysconf reads a configuration value and has no other effect
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            pages.checked_mul(u64::try_from(page).ok()?)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = killer;
+            None
+        }
+    }
 }
 
 /// What kills a running child from another thread. It is set only between the spawn and the

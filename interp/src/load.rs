@@ -24,7 +24,7 @@ use crate::bundled;
 use crate::check::Stop;
 use crate::compile::{Compiler, Globals};
 use crate::error::{Fault, R};
-use crate::eval::{Binding, Closure, Env, lookup};
+use crate::eval::{Binding, Closure, Env, SubstMemo, lookup};
 use crate::ir::{Bi, Expr, OpDef, OpId, PathEl, Slot};
 use crate::java::{EffectPolicy, Java, Reach};
 use crate::value::{Atom, Budget, Interner, Items, Value};
@@ -570,9 +570,11 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
         sources: &sources,
         clashes: &clashes,
         scoping: Scoping::default(),
+        substitutions: HashSet::new(),
     };
     load_module(&mut scope, checked.root(), &mut out)?;
     let scoping = scope.scoping;
+    let substitutions = scope.substitutions;
     let locals = local_names(&sources, checked.root());
     // the cfg sees only what the root module defines or imports, never another module's
     // LOCAL definition
@@ -629,6 +631,7 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
     let mut loader = Loader::new(&cfg, &out, scoping, &locals, hidden, standard, interner)?;
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.sany_levels = sany_levels(&checked);
+    loader.substitutions = substitutions;
     loader.finish(&cfg, opts, &fresh)
 }
 
@@ -838,6 +841,9 @@ struct LoadScope<'s> {
     clashes: &'s locals::Clashes<'s>,
     /// What it records as it loads them
     scoping: Scoping,
+    /// Definitions an expansion makes for an instance's substitutions (`I!__sub_x`, and their
+    /// copies in an enclosing instance)
+    substitutions: HashSet<String>,
 }
 
 /// Which names of the loaded modules do not mean what they say in the one namespace
@@ -852,7 +858,7 @@ struct Scoping {
 
 /// Loads module `name` and those it extends into `out`, expanding its instances; one that
 /// does not expand is named in `scope.scoping.skipped`, so its uses are refused where they are
-/// evaluated
+/// evaluated, and substitution definitions are named in `scope.substitutions`
 fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> L<()> {
     let sources = scope.sources;
     if out.iter().any(|m| m.name == name) || STANDARD.contains(&name) {
@@ -911,6 +917,23 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
         };
         match expanded {
             Ok(x) => {
+                // the expansion renames the group's definitions with the instance's prefix,
+                // a substitution's among them
+                let prefix = if inst.name.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}!", inst.name)
+                };
+                let copies: Vec<String> = group
+                    .iter()
+                    .flat_map(|g| &g.defs)
+                    .filter(|d| scope.substitutions.contains(&d.name))
+                    .map(|d| format!("{prefix}{}", d.name))
+                    .collect();
+                scope.substitutions.extend(copies);
+                scope
+                    .substitutions
+                    .extend(x.defs[..inst.subs.len()].iter().map(|d| d.name.clone()));
                 let start = m.defs.len();
                 copied.push(start + inst.subs.len()..start + x.defs.len());
                 if inst.local && inst.name.is_empty() {
@@ -1030,6 +1053,8 @@ struct Loader<'a> {
     /// Whether a standard module the interpreter skips is loaded, whose definitions a cfg
     /// name the spec does not define may be
     proof: bool,
+    /// The definitions an INSTANCE expansion makes for its substitutions
+    substitutions: HashSet<String>,
     standard: StandardScope,
     interner: Interner,
     /// SANY's level of each zero-argument definition, by the loaded module it is in scope of
@@ -1077,6 +1102,7 @@ impl<'a> Loader<'a> {
             hidden,
             shared: HashMap::new(),
             proof: false,
+            substitutions: HashSet::new(),
             standard,
             interner,
             sany_levels: HashMap::new(),
@@ -1760,14 +1786,17 @@ impl<'a> Loader<'a> {
                     ))),
                     None => Compiler::new(&g).def(d),
                 };
+                let read_once = crate::compile::read_once(&body, params);
                 OpDef {
                     name: d.name.clone(),
                     params: params.clone(),
+                    read_once,
                     body,
                     constant: false,
                     kept: false,
                     memo: RefCell::new(None),
                     least_level: 0,
+                    subst: None,
                 }
             })
             .collect();
@@ -1782,12 +1811,20 @@ impl<'a> Loader<'a> {
         }
         let levels = op_levels(&ops);
         let volatile = op_volatile(&ops);
+        let effectful = op_effectful(&ops);
         for (i, ((op, &l), &v)) in ops.iter_mut().zip(&levels).zip(&volatile).enumerate() {
             op.constant = l == 0;
             op.kept = op.constant
                 && !v
                 && !copy_ids.contains(&(i as OpId))
                 && (self.copied[i] || !fresh.contains(&self.origins[i].0));
+            // a substitution by a variable, or by a constant, costs less to read than to keep
+            op.subst = (!op.constant
+                && op.params.is_empty()
+                && !effectful[i]
+                && !matches!(op.body, Expr::Var(_) | Expr::Primed(_) | Expr::Lit(_))
+                && self.substitutions.contains(&op.name))
+            .then(SubstMemo::default);
         }
         let top = |a: &Ast| Compiler::new(&g).top(a);
         let level = |e: &Expr| level_of(e, &levels);
@@ -3043,6 +3080,25 @@ fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
     ops_reaching(ops, |bi| matches!(bi, Bi::TlcGet | Bi::TlcSet))
 }
 
+/// Which operators may do or read something beyond the states they are evaluated in, or
+/// evaluate an ENABLED or a temporal formula, whose value depends on more than the
+/// variables those states assign: an effect (`Print`, `TLCSet`, a Java operator that is not
+/// pure), `TLCGet`, `RandomElement` or `JavaTime`, directly or through an operator they
+/// call or pass on
+fn op_effectful(ops: &[OpDef]) -> Vec<bool> {
+    ops_reaching_expr(ops, |e| match e {
+        Expr::Enabled(_) | Expr::Temporal(..) | Expr::Unsupported(_) => true,
+        Expr::Builtin(bi, _) => match bi {
+            Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime => {
+                true
+            }
+            Bi::Java(op) => op.reach() != Reach::Pure,
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
 /// Which operators may make a string when evaluated (`\o`, `Tail`, `SubSeq`, `ToString`),
 /// which TLC interns, ranking it, as it makes it: TLC makes the strings of a constant
 /// definition as it computes every one at startup, in their order, so a definition that
@@ -3060,9 +3116,15 @@ fn op_makes_strings(ops: &[OpDef]) -> Vec<bool> {
 /// Which operators reach a builtin `leaf` picks when evaluated, directly or through an
 /// operator they call or pass on
 fn ops_reaching(ops: &[OpDef], leaf: impl Fn(&Bi) -> bool + Copy) -> Vec<bool> {
-    fn reaches(e: &Expr, hit: &[bool], leaf: impl Fn(&Bi) -> bool + Copy) -> bool {
+    ops_reaching_expr(ops, |e| matches!(e, Expr::Builtin(bi, _) if leaf(bi)))
+}
+
+/// Which operators reach an expression `leaf` picks when evaluated, directly or through an
+/// operator they call or pass on
+fn ops_reaching_expr(ops: &[OpDef], leaf: impl Fn(&Expr) -> bool + Copy) -> Vec<bool> {
+    fn reaches(e: &Expr, hit: &[bool], leaf: impl Fn(&Expr) -> bool + Copy) -> bool {
         match e {
-            Expr::Builtin(bi, _) if leaf(bi) => true,
+            e if leaf(e) => true,
             Expr::Call(id, _) | Expr::OpRef(id) if hit[*id as usize] => true,
             _ => {
                 let mut any = false;

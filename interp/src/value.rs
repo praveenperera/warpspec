@@ -33,10 +33,28 @@ use crate::memory::{ADMIT_FROM, Gate};
 /// The most members a lazy set may list
 pub const LIST_LIMIT: u64 = 1 << 22;
 
+/// When evaluation gives up for its caller: past a deadline, or once the caller cancels it
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Cutoff {
+    pub deadline: Option<Instant>,
+    pub cancel: Option<crate::check::Cancel>,
+}
+
+impl Cutoff {
+    /// Whether evaluation should give up now
+    pub fn passed(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() > d)
+            || self
+                .cancel
+                .as_ref()
+                .is_some_and(crate::check::Cancel::cancelled)
+    }
+}
+
 /// Time and set-size limits checked while building, listing and sorting large sets
 #[derive(Clone, Copy)]
 pub(crate) struct Budget<'a> {
-    deadline: Option<Instant>,
+    cutoff: Option<&'a Cutoff>,
     ticks: Option<&'a Cell<u32>>,
     expired: Option<&'a Cell<bool>>,
     pub max_set_size: u64,
@@ -50,7 +68,7 @@ impl<'a> Budget<'a> {
     /// spec's evaluation always runs under its machine's budget, which carries the run's
     /// `-maxSetSize` and deadline
     pub const OUTSIDE_EVAL: Self = Budget {
-        deadline: None,
+        cutoff: None,
         ticks: None,
         expired: None,
         max_set_size: crate::load::DEFAULT_MAX_SET_SIZE,
@@ -58,14 +76,14 @@ impl<'a> Budget<'a> {
     };
 
     pub fn new(
-        deadline: Option<Instant>,
+        cutoff: &'a Cutoff,
         ticks: &'a Cell<u32>,
         expired: &'a Cell<bool>,
         max_set_size: u64,
         memory: &'a Gate,
     ) -> Self {
         Budget {
-            deadline,
+            cutoff: Some(cutoff),
             ticks: Some(ticks),
             expired: Some(expired),
             max_set_size,
@@ -90,8 +108,8 @@ impl<'a> Budget<'a> {
     /// of the memory the check may hold
     #[cold]
     fn clock(&self, t: u32) -> R<()> {
-        if let (Some(deadline), Some(expired)) = (self.deadline, self.expired) {
-            if Instant::now() > deadline {
+        if let (Some(cutoff), Some(expired)) = (self.cutoff, self.expired) {
+            if cutoff.passed() {
                 expired.set(true);
             }
             if expired.get() {
@@ -256,6 +274,9 @@ pub struct Atom(Rc<AtomData>);
 struct AtomData {
     rank: u32,
     text: Box<str>,
+    /// The type a model value of this name has ([`model_type`]), read as it is interned, as
+    /// every comparison of two model values reads it
+    model_type: Option<char>,
 }
 
 impl Atom {
@@ -337,6 +358,7 @@ impl Interner {
         let a = Atom(Rc::new(AtomData {
             rank: map.len() as u32,
             text: s.into(),
+            model_type: typed_name(s),
         }));
         map.insert(s.into(), a.clone());
         a
@@ -1350,7 +1372,12 @@ impl Ord for Value {
 
 /// The type TLC gives a model value named like `a_1`: its first letter
 pub fn model_type(m: &Atom) -> Option<char> {
-    let mut cs = m.as_str().chars();
+    m.0.model_type
+}
+
+/// The type a model value named `s` has: `c` for a name `c_...`, as TLC types model values
+fn typed_name(s: &str) -> Option<char> {
+    let mut cs = s.chars();
     match (cs.next(), cs.next(), cs.next()) {
         (Some(c), Some('_'), Some(_)) => Some(c),
         _ => None,

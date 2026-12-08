@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value as Json, json};
 
 use warpspec_interp::{
-    AfterAssigned, InitCount, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, Options,
-    PropertyKind, Pruner, Replay, Report, Stop, Verdict, check,
+    AfterAssigned, Cancel, InitCount, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause,
+    Options, PropertyKind, Pruner, Replay, Report, Stop, Verdict, check,
 };
 
 fn spec(name: &str) -> PathBuf {
@@ -216,9 +216,41 @@ fn the_limits_hold_inside_init_and_a_wide_fanout() {
     };
     for name in ["InitFan", "NextFan"] {
         let start = Instant::now();
-        let r = check(&spec(name), &cfg(name), &Options::default(), limits);
+        let r = check(&spec(name), &cfg(name), &Options::default(), limits.clone());
         assert!(matches!(r, Err(Stop::Limit(_))), "{name}: {r:?}");
         // a debug build stops within a few seconds rather than finishing the search
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{name}: {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+#[test]
+fn a_search_its_caller_gives_up_stops_with_its_limit() {
+    // with no state or time limit, InitFan's billion initial states run on until the caller
+    // gives the search up, from another thread or before it starts
+    for (name, early) in [("InitFan", false), ("InitFan", true)] {
+        let cancel = Cancel::default();
+        let limits = Limits {
+            cancel: Some(cancel.clone()),
+            ..Limits::default()
+        };
+        if early {
+            cancel.cancel();
+        }
+        let giver = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cancel.cancel();
+        });
+        let start = Instant::now();
+        let r = check(&spec(name), &cfg(name), &Options::default(), limits);
+        giver.join().expect("the thread giving the search up");
+        match r {
+            Err(Stop::Limit(why)) => assert_eq!(why, "given up by its caller", "{name}"),
+            r => panic!("{name}: {r:?}"),
+        }
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "{name}: {:?}",
@@ -563,6 +595,32 @@ fn a_let_keeps_its_values_only_where_tlc_reads_it_as_an_expression() {
     assert_eq!(passed("LetPrimed"), (2, 2, 2));
     let r = run("LetPrint").expect("LetPrint checks");
     assert_eq!(r.prints, vec![vec!["\"once\"".to_string()]]);
+}
+
+#[test]
+fn an_instance_substitution_kept_in_one_state_reaches_no_other() {
+    // `C <- x + 1`, read unprimed and primed in Next and twice in Inv: TLC 2026.11.28 finds 3
+    // distinct states, 4 generated, depth 3
+    assert_eq!(passed("SubstKept"), (3, 4, 3));
+}
+
+#[test]
+fn an_argument_is_evaluated_as_often_as_tlc_evaluates_it() {
+    // an argument read once, twice, in a quantifier's body, through a LET or by a nested
+    // call prints once a state in TLC 2026.11.28, as does one an action reads twice
+    let r = run("ReadOnce").expect("ReadOnce checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    let mut want = Vec::new();
+    for x in 0..2 {
+        for what in ["once", "twice", "loop", "let", "nested"] {
+            want.push(vec![format!("<<\"{what}\", {x}>>")]);
+        }
+        if x == 0 {
+            want.push(vec!["<<\"next\", 0>>".to_string()]);
+            want.push(vec!["<<\"next2\", 0>>".to_string()]);
+        }
+    }
+    assert_eq!(r.prints, want);
 }
 
 #[test]

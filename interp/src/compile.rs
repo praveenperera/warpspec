@@ -664,6 +664,74 @@ pub(crate) fn unqualified(name: &str) -> &str {
     name.rsplit('!').next().unwrap_or(name)
 }
 
+/// For each of a definition's parameters, of the arities `params`, whether evaluating its
+/// body `body` as an expression reads that parameter at most once: a value parameter the body
+/// names once, outside any binder, LET definition, LAMBDA, ENABLED, `[A]_v`, `<<A>>_v` or
+/// temporal formula, each of which may evaluate what it holds again. Its argument needs no
+/// kept value, as TLC's `LazyValue` keeps one only for a later read
+pub(crate) fn read_once(body: &Expr, params: &[u32]) -> Vec<bool> {
+    let mut reads = vec![0u8; params.len()];
+    count_reads(body, 0, false, &mut reads);
+    reads
+        .iter()
+        .zip(params)
+        .map(|(&n, &arity)| arity == 0 && n <= 1)
+        .collect()
+}
+
+/// Adds to `reads` the reads `e` makes of the parameters of the frame `depth` frames out, two
+/// for each read where `again` (one that may be evaluated more than once)
+fn count_reads(e: &Expr, depth: u32, again: bool, reads: &mut [u8]) {
+    let read = |s: &Slot, reads: &mut [u8]| {
+        if s.depth == depth
+            && let Some(n) = reads.get_mut(s.idx as usize)
+        {
+            *n = n.saturating_add(if again { 2 } else { 1 });
+        }
+    };
+    match e {
+        Expr::Local(s) => read(s, reads),
+        Expr::CallLocal(s, args) => {
+            read(s, reads);
+            args.iter()
+                .for_each(|a| count_reads(a, depth, again, reads));
+        }
+        Expr::Let(g, body) => {
+            for d in &g.defs {
+                let params = u32::from(!d.params.is_empty());
+                count_reads(&d.body, depth + 1 + params, true, reads);
+            }
+            count_reads(body, depth + 1, again, reads);
+        }
+        Expr::Quant(_, bs, body) | Expr::FuncCons(bs, body) | Expr::SetMap(body, bs) => {
+            for (k, b) in bs.iter().enumerate() {
+                count_reads(&b.set, depth, again || k > 0, reads);
+            }
+            count_reads(body, depth + bs.len() as u32, true, reads);
+        }
+        Expr::Choose(b, body) | Expr::SetFilter(b, body) => {
+            count_reads(&b.set, depth, again, reads);
+            count_reads(body, depth + 1, true, reads);
+        }
+        Expr::Lambda(l) => count_reads(&l.body, depth + 1, true, reads),
+        Expr::Except(f, ups) => {
+            count_reads(f, depth, again, reads);
+            for (path, x) in ups {
+                for el in path {
+                    if let PathEl::Idx(ix) = el {
+                        ix.iter().for_each(|i| count_reads(i, depth, again, reads));
+                    }
+                }
+                count_reads(x, depth + 1, again, reads);
+            }
+        }
+        Expr::Enabled(_) | Expr::SquareAct(..) | Expr::AngleAct(..) | Expr::Temporal(..) => {
+            e.each_child(&mut |c| count_reads(c, depth, true, reads));
+        }
+        _ => e.each_child(&mut |c| count_reads(c, depth, again, reads)),
+    }
+}
+
 /// Whether `e` may read a primed variable or a local that is not a plain value of a frame
 /// inside `e`, so its value can differ between two evaluations in one frame. `depth` counts
 /// the frames `e` opened around the point reached

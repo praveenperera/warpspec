@@ -4,14 +4,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
 
 use crate::check::MemoryLimit;
 use crate::error::{Fault, R};
 use crate::ir::{Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot};
 use crate::load::Program;
 use crate::memory::Gate;
-use crate::value::{self, Dom, Items, Lazy, Listed, Origin, Value};
+use crate::value::{self, Cutoff, Dom, Items, Lazy, Listed, Origin, Value};
 
 /// The frames of local names, innermost first
 pub(crate) type Env<'p> = Option<Rc<Frame<'p>>>;
@@ -110,6 +109,30 @@ fn width(st: St<'_>) -> usize {
     }
 }
 
+impl Kept {
+    /// `v`, computed in `cx`, with the states and control it was computed under
+    fn of(cx: &Ctx, v: &Value) -> Self {
+        let mut seen = Vec::with_capacity(width(cx.cur) + width(cx.next));
+        snapshot(cx.cur, &mut seen);
+        let split = seen.len();
+        snapshot(cx.next, &mut seen);
+        Kept {
+            value: v.clone(),
+            enabled: cx.enabled,
+            seen,
+            split,
+        }
+    }
+
+    /// The value, when it may be reused in `cx`: under the same control, where each
+    /// variable it was computed with holds the same value
+    fn reuse(&self, cx: &Ctx, budget: value::Budget<'_>) -> Option<Value> {
+        let (cur, next) = self.seen.split_at(self.split);
+        (self.enabled == cx.enabled && within(cur, cx.cur, budget) && within(next, cx.next, budget))
+            .then(|| self.value.clone())
+    }
+}
+
 impl Memo {
     /// The value kept for evaluating in `cx`, if one may be reused there. TLC evaluates a
     /// primed expression with no next state, where it never caches
@@ -117,11 +140,7 @@ impl Memo {
         if cx.primed {
             return None;
         }
-        let kept = self.0.borrow();
-        let k = kept.as_ref()?;
-        let (cur, next) = k.seen.split_at(k.split);
-        (k.enabled == cx.enabled && within(cur, cx.cur, budget) && within(next, cx.next, budget))
-            .then(|| k.value.clone())
+        self.0.borrow().as_ref()?.reuse(cx, budget)
     }
 
     /// Keeps `v`, computed in `cx`, in place of any value kept before
@@ -129,16 +148,35 @@ impl Memo {
         if cx.primed {
             return;
         }
-        let mut seen = Vec::with_capacity(width(cx.cur) + width(cx.next));
-        snapshot(cx.cur, &mut seen);
-        let split = seen.len();
-        snapshot(cx.next, &mut seen);
-        *self.0.borrow_mut() = Some(Kept {
-            value: v.clone(),
-            enabled: cx.enabled,
-            seen,
-            split,
-        });
+        *self.0.borrow_mut() = Some(Kept::of(cx, v));
+    }
+}
+
+/// The values an INSTANCE substitution's definition keeps, one computed unprimed and one
+/// primed, as TLC passes a substitution to the instantiated module's operators as a
+/// `LazyValue` that keeps its value. Only a definition that reaches no effect and no ENABLED
+/// keeps one ([`crate::load`]), so its value is the same wherever the states and control it
+/// was computed under are: keeping it longer than TLC's `LazyValue` does, and primed, saves
+/// evaluations and changes no value, print or error
+#[derive(Default)]
+pub(crate) struct SubstMemo([RefCell<Option<Kept>>; 2]);
+
+impl std::fmt::Debug for SubstMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SubstMemo")
+    }
+}
+
+impl SubstMemo {
+    fn get(&self, cx: &Ctx, budget: value::Budget<'_>) -> Option<Value> {
+        self.0[usize::from(cx.primed)]
+            .borrow()
+            .as_ref()?
+            .reuse(cx, budget)
+    }
+
+    fn put(&self, cx: &Ctx, v: &Value) {
+        *self.0[usize::from(cx.primed)].borrow_mut() = Some(Kept::of(cx, v));
     }
 }
 
@@ -161,6 +199,9 @@ pub(crate) enum Defer {
     EachUse,
     /// At its first use, kept after
     FirstUse,
+    /// Where the body reads it, which evaluating the body does at most once
+    /// ([`crate::compile::read_once`]), so a kept value would never be read again
+    Once,
 }
 
 /// An operator value
@@ -266,7 +307,7 @@ pub(crate) struct Machine<'p> {
     depth: Cell<u32>,
     /// When evaluation gives up for the caller's time limit, checked every few thousand
     /// steps, so no one enumeration or closure outlasts the limit by much
-    deadline: Option<Instant>,
+    cutoff: Cutoff,
     ticks: Cell<u32>,
     /// Whether evaluation gave up at the deadline
     expired: Cell<bool>,
@@ -386,11 +427,11 @@ pub(crate) fn push<'p>(env: &Env<'p>, slots: Vec<Binding<'p>>) -> Env<'p> {
 }
 
 impl<'p> Machine<'p> {
-    /// The machine on a thread whose stack is `stack` bytes deep, giving up once `deadline`
+    /// The machine on a thread whose stack is `stack` bytes deep, giving up once `cutoff`
     /// passes and short of the memory `memory` lets the check hold
-    pub fn with_limits(
+    pub(crate) fn with_limits(
         prog: &'p Program,
-        deadline: Option<Instant>,
+        cutoff: Cutoff,
         memory: MemoryLimit,
         stack: usize,
     ) -> Self {
@@ -400,7 +441,7 @@ impl<'p> Machine<'p> {
             regs: RefCell::new(HashMap::new()),
             level: Cell::new(0),
             depth: Cell::new(0),
-            deadline,
+            cutoff,
             ticks: Cell::new(0),
             expired: Cell::new(false),
             stack_base: stack_here(),
@@ -437,7 +478,7 @@ impl<'p> Machine<'p> {
     /// Time, set-size and memory limits for this machine
     pub(crate) fn budget(&self) -> value::Budget<'_> {
         value::Budget::new(
-            self.deadline,
+            &self.cutoff,
             &self.ticks,
             &self.expired,
             self.prog.max_set_size,
@@ -452,7 +493,7 @@ impl<'p> Machine<'p> {
 
     /// Whether the deadline has passed, noting that evaluation gives up
     pub fn past_deadline(&self) -> bool {
-        if self.deadline.is_some_and(|d| Instant::now() > d) {
+        if self.cutoff.passed() {
             self.expired.set(true);
         }
         self.expired.get()
@@ -1260,9 +1301,19 @@ impl<'p> Machine<'p> {
             return Err(Fault::unsupported("an expression passed for an operator"));
         }
         let _ = cx;
-        Ok(match defer {
-            Defer::EachUse => Binding::Thunk(a, env.clone()),
-            Defer::FirstUse => Binding::Arg(a, env.clone(), Memo::default()),
+        Ok(match (defer, a) {
+            (Defer::EachUse | Defer::Once, _) => Binding::Thunk(a, env.clone()),
+            // a literal or a variable reads the same value at each use as the one a kept
+            // value would hold, and fails alike, so keeping it saves nothing; a bound value
+            // is that value already
+            (Defer::FirstUse, Expr::Lit(_) | Expr::Var(_) | Expr::Primed(_)) => {
+                Binding::Thunk(a, env.clone())
+            }
+            (Defer::FirstUse, Expr::Local(s)) => match lookup(env, *s).0 {
+                Binding::Val(v) => Binding::Val(v.clone()),
+                _ => Binding::Arg(a, env.clone(), Memo::default()),
+            },
+            (Defer::FirstUse, _) => Binding::Arg(a, env.clone(), Memo::default()),
         })
     }
 
@@ -1307,6 +1358,14 @@ impl<'p> Machine<'p> {
                 *op.memo.borrow_mut() = Some(v.clone());
                 return Ok(v);
             }
+            if let Some(memo) = &op.subst {
+                if let Some(v) = memo.get(cx, self.budget()) {
+                    return Ok(v);
+                }
+                let v = self.eval(&op.body, &None, cx)?;
+                memo.put(cx, &v);
+                return Ok(v);
+            }
             return self.eval(&op.body, &None, cx);
         }
         if args.len() != op.params.len() {
@@ -1319,7 +1378,11 @@ impl<'p> Machine<'p> {
         let slots = args
             .iter()
             .zip(&op.params)
-            .map(|(a, &k)| self.arg_binding(a, k, env, cx, Defer::FirstUse))
+            .zip(&op.read_once)
+            .map(|((a, &k), &once)| {
+                let defer = if once { Defer::Once } else { Defer::FirstUse };
+                self.arg_binding(a, k, env, cx, defer)
+            })
             .collect::<R<Vec<_>>>()?;
         let fenv = push(&None, slots);
         self.eval(&op.body, &fenv, cx)

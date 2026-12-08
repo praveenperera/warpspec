@@ -30,11 +30,14 @@ fn mod_int(v: &Value) -> R<i64> {
 /// The integer value of `v` as an argument of the TLC override `method` of `Integers`, whose
 /// Java parameters are `IntValue`s: any other value fails the cast as TLC calls the method,
 /// a runtime exception (exit 75 computing a successor) rather than a module `EvalException`
-fn cast_int(v: &Value, method: &str) -> R<i64> {
+fn cast_int(v: &Value, method: impl FnOnce() -> String) -> R<i64> {
     match v {
         Value::Int(i) => Ok(*i),
+        // the signature is spelled out only on the error path, as every arithmetic step
+        // passes through here
         v => Err(Fault::eval(format!(
-            "Attempted to apply the operator overridden by the Java method\n{method},\nbut it produced the following error:\nCannot cast the {} {v} to an integer",
+            "Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\nCannot cast the {} {v} to an integer",
+            method(),
             v.describe()
         ))),
     }
@@ -173,7 +176,7 @@ impl<'p> Machine<'p> {
         let cast = |ret: &str, name: &str| -> R<(i64, i64)> {
             let (a, b) = both()?;
             let m = || int_method(ret, name, 2);
-            Ok((cast_int(&a, &m())?, cast_int(&b, &m())?))
+            Ok((cast_int(&a, m)?, cast_int(&b, m)?))
         };
         match bi {
             Bi::Plus => {
@@ -239,7 +242,10 @@ impl<'p> Machine<'p> {
                 let (a, b) = cast("IntervalValue", "DotDot")?;
                 Ok(Value::Lazy(Rc::new(Lazy::Interval(a, b))))
             }
-            Bi::Neg => int(-cast_int(&ev(0)?, &int_method("IntValue", "Neg", 1))?, "-"),
+            Bi::Neg => int(
+                -cast_int(&ev(0)?, || int_method("IntValue", "Neg", 1))?,
+                "-",
+            ),
             Bi::Nat => Ok(Value::Lazy(Rc::new(Lazy::Nat))),
             Bi::IntSet => Ok(Value::Lazy(Rc::new(Lazy::Int))),
             // TLC holds Real as a placeholder, which fails as a set in its own words
