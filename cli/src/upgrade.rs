@@ -166,7 +166,16 @@ struct Version {
     text: String,
 }
 
+/// The first release published to crates.io; `cargo install` builds older ones from their tag
+const FIRST_ON_CRATES_IO: (u64, u64, u64) = (0, 3, 1);
+
 impl Version {
+    /// Whether crates.io has this release: every release from [`FIRST_ON_CRATES_IO`] on, which
+    /// a prerelease of that version comes before
+    fn on_crates_io(&self) -> bool {
+        self.core > FIRST_ON_CRATES_IO || (self.core == FIRST_ON_CRATES_IO && self.pre.is_empty())
+    }
+
     /// Parses `v?MAJOR.MINOR.PATCH(-PRERELEASE)?` strictly: numbers without leading zeros and
     /// prerelease identifiers of `[0-9A-Za-z-]`. Build metadata is refused, as dropping it
     /// would fetch another release than the tag named
@@ -401,15 +410,16 @@ impl Owner {
             Self::Nix => "the Nix profile or configuration that installed it".to_owned(),
             // --root names this install, as CARGO_INSTALL_ROOT or install.root could send a
             // bare `cargo install` elsewhere
-            // from crates.io, where every release is published; a version without an
-            // operator installs exactly that version
+            // from crates.io, where every release from FIRST_ON_CRATES_IO on is published (a
+            // version without an operator installs exactly that version), else from the tag
             Self::Cargo { root } => {
-                let version = match wanted {
+                let source = match wanted {
                     Wanted::Latest => String::new(),
-                    Wanted::Tag(v) => format!(" --version {v}"),
+                    Wanted::Tag(v) if v.on_crates_io() => format!(" --version {v}"),
+                    Wanted::Tag(v) => format!(" --git https://github.com/{REPO} --tag {}", v.tag()),
                 };
                 format!(
-                    "cargo install --locked --force --root {}{version} warpspec",
+                    "cargo install --locked --force --root {}{source} warpspec",
                     quote(root)
                 )
             }
@@ -2530,6 +2540,8 @@ mod tests {
     #[test]
     fn upgrade_commands_name_the_install() {
         let pkg = "warpspec";
+        // releases before crates.io build from their tag
+        let git = "--git https://github.com/praveenperera/warpspec";
         let rc = Version::parse("v0.3.0-rc.1").unwrap();
         let cases = [
             (
@@ -2553,7 +2565,7 @@ mod tests {
                 },
                 format!("cargo install --locked --force --root /home/u/.cargo {pkg}"),
                 format!(
-                    "cargo install --locked --force --root /home/u/.cargo --version 0.3.0-rc.1 {pkg}"
+                    "cargo install --locked --force --root /home/u/.cargo {git} --tag v0.3.0-rc.1 {pkg}"
                 ),
             ),
             (
@@ -2562,7 +2574,7 @@ mod tests {
                 },
                 format!("cargo install --locked --force --root '/opt/my tools/it'\\''s' {pkg}"),
                 format!(
-                    "cargo install --locked --force --root '/opt/my tools/it'\\''s' --version 0.3.0-rc.1 {pkg}"
+                    "cargo install --locked --force --root '/opt/my tools/it'\\''s' {git} --tag v0.3.0-rc.1 {pkg}"
                 ),
             ),
             (
@@ -2599,6 +2611,22 @@ mod tests {
         for (owner, latest, tagged) in cases {
             assert_eq!(owner.upgrade_command(Wanted::Latest), latest, "{owner:?}");
             assert_eq!(owner.upgrade_command(Wanted::Tag(&rc)), tagged, "{owner:?}");
+        }
+        let cargo = Owner::Cargo {
+            root: PathBuf::from("/home/u/.cargo"),
+        };
+        for (tag, source) in [
+            ("v0.3.0", format!("{git} --tag v0.3.0")),
+            ("v0.3.1-rc.1", format!("{git} --tag v0.3.1-rc.1")),
+            ("v0.3.1", "--version 0.3.1".to_owned()),
+            ("v0.4.0-rc.1", "--version 0.4.0-rc.1".to_owned()),
+        ] {
+            let v = Version::parse(tag).unwrap();
+            assert_eq!(
+                cargo.upgrade_command(Wanted::Tag(&v)),
+                format!("cargo install --locked --force --root /home/u/.cargo {source} {pkg}"),
+                "{tag}"
+            );
         }
         assert_eq!(Owner::Nix.replace(), Replace::Never);
         assert_eq!(
