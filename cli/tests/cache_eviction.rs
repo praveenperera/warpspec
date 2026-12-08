@@ -3422,36 +3422,42 @@ fn prune_below_its_limit_still_sweeps_partial_files_dead_writers_left() {
     }
 }
 
-/// Concurrent cold-cache stress test: 16 simultaneous `warpspec check` processes sharing a
-/// brand-new empty cache directory must all install/share `v1/bundled/<hash>` cleanly with zero
-/// `missing embedded files` or lock failures
+/// Concurrent cold-cache stress test: multiple rounds of simultaneous `warpspec check` processes
+/// sharing a brand-new empty cache directory must all install/share `v1/bundled/<hash>` cleanly
+/// with zero `missing embedded files` or lock failures
 #[test]
 fn concurrent_cold_bundled_extraction_succeeds_across_many_processes() {
+    // 6 concurrent debug warpspec processes stay well within a 16 GB runner's RAM budget while
+    // repeating across 3 fresh cold caches exercises 18 racing extractions
+    const WORKERS: usize = 6;
+    const ROUNDS: usize = 3;
     let t = tempfile::tempdir().unwrap();
-    let cache = t.path().join("cold-cache");
     let tla = spec(t.path(), "ColdBundled", 4);
-    let outputs = race(
-        || {
-            let mut cmd = check_cmd(&tla, &cache);
-            cmd.args(["--threads", "1"]);
-            cmd
-        },
-        16,
-    );
-    for (i, o) in outputs.iter().enumerate() {
-        assert_eq!(
-            o.status.code(),
-            Some(0),
-            "worker {i} failed: stdout={} stderr={}",
-            stdout(o),
-            String::from_utf8_lossy(&o.stderr)
+    for round in 0..ROUNDS {
+        let cache = t.path().join(format!("cold-cache-{round}"));
+        let outputs = race(
+            || {
+                let mut cmd = check_cmd(&tla, &cache);
+                cmd.args(["--threads", "1"]);
+                cmd
+            },
+            WORKERS,
         );
-        let v = json(o);
-        assert_eq!(v["result"], "ok", "worker {i}: {v}");
+        for (i, o) in outputs.iter().enumerate() {
+            assert_eq!(
+                o.status.code(),
+                Some(0),
+                "round {round} worker {i} failed: stdout={} stderr={}",
+                stdout(o),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            let v = json(o);
+            assert_eq!(v["result"], "ok", "round {round} worker {i}: {v}");
+        }
+        let bundled_dir = only_file(&layout(&cache).join("bundled"));
+        assert!(bundled_dir.join(".complete").is_file());
+        assert!(bundled_dir.join("gen/modules/Bags.tla").is_file());
     }
-    let bundled_dir = only_file(&layout(&cache).join("bundled"));
-    assert!(bundled_dir.join(".complete").is_file());
-    assert!(bundled_dir.join("gen/modules/Bags.tla").is_file());
 }
 
 /// A malformed non-ASCII `generated.lowered` hash in `v1/inputs/*.json` (where byte index 20 falls
