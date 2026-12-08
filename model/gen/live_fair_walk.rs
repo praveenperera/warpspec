@@ -713,7 +713,7 @@ pub mod live {
             let v22: bool = !v19;
             let v15: bool = v3 == 0i64;
             let v24: bool = v15 & v22;
-            if !(!(v24) || (v3 != 0)) {
+            if !((!(v24) || (v3 != 0))) {
                 return FAULT_EVAL | FAULT_MODULE;
             }
         }
@@ -725,14 +725,12 @@ pub mod live {
             let v33: bool = v30 == v32;
             let v34: bool = !v33;
             let v35: bool = v30 == 0i64;
-            let v36: u64 = (s[0] >> 0) & 0x1f;
-            let v37: i64 = (v36 as i64) + 0;
-            let v38: bool = v37 == 0i64;
+            let v38: bool = v32 == 0i64;
             let v39: i64 = if v38 { 1i64 } else { 0i64 };
             let v40: bool = 0i64 < v39;
             let v41: bool = v40;
             let v47: bool = v35 & v34;
-            if !(!(v47) || (!v41 || (v37 != 0))) {
+            if !((!(v47) || (!v41 || (v32 != 0)))) {
                 return FAULT_EVAL | FAULT_MODULE;
             }
         }

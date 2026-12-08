@@ -685,7 +685,7 @@ pub mod live {
             let v2: u64 = (s[0] >> 0) & 0x1f;
             let v3: i64 = (v2 as i64) + 0;
             let v4: i64 = v3.wrapping_sub(v3);
-            if !(v4 != 0) {
+            if !((v4 != 0)) {
                 return FAULT_EVAL | FAULT_MODULE;
             }
         }

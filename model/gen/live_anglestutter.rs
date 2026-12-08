@@ -669,11 +669,8 @@ pub mod live {
             let v6: i64 = (v5 as i64) + 0;
             let v7: bool = v4 == v6;
             let v8: bool = !v7;
-            let v9: u64 = (s[0] >> 0) & 0x1f;
-            let v10: i64 = (v9 as i64) + 0;
-            let v11: bool = v4 == v10;
-            let v12: bool = v11 & v8;
-            if !(!(v12) || (false)) {
+            let v12: bool = v7 & v8;
+            if !((!(v12) || (false))) {
                 return FAULT_ASSERT;
             }
         }

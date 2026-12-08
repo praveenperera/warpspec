@@ -690,7 +690,7 @@ pub mod live {
             let v6: i64 = (v5 as i64) + 0;
             let v7: bool = v2 == v6;
             let v8: i64 = v2.wrapping_sub(v6);
-            if !(!(v7) || (v8 != 0)) {
+            if !((!(v7) || (v8 != 0))) {
                 return FAULT_EVAL | FAULT_MODULE;
             }
         }

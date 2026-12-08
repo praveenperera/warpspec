@@ -690,15 +690,8 @@ pub mod live {
             if v14 {
                 out[0] |= 1 << 0;
             }
-        }
-        if real {
-            let v16: u64 = (t[0] >> 0) & 0x1f;
-            let v17: i64 = (v16 as i64) + 0;
-            let v18: bool = v17 == 2i64;
-            let v19: u64 = (s[0] >> 0) & 0x1f;
-            let v20: i64 = (v19 as i64) + 0;
-            let v21: bool = v17 == v20;
-            let v23: bool = v18 | v21;
+            let v18: bool = v8 == 2i64;
+            let v23: bool = v18 | v12;
             if v23 {
                 out[0] |= 1 << 1;
             }
@@ -709,10 +702,6 @@ pub mod live {
     /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
     /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
     pub fn step_fault(s: &State, t: &State) -> u32 {
-        {
-        }
-        {
-        }
         0
     }
 

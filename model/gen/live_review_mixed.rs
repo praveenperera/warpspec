@@ -719,8 +719,6 @@ pub mod live {
     /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
     /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
     pub fn step_fault(s: &State, t: &State) -> u32 {
-        {
-        }
         0
     }
 
@@ -733,7 +731,7 @@ pub mod live {
             let v3: i64 = (v2 as i64) + 0;
             let v4: bool = v3 == 0i64;
             let v5: bool = !v4;
-            if !(!v5 || (false)) {
+            if !((!v5 || (false))) {
                 return FAULT_ASSERT;
             }
         }
