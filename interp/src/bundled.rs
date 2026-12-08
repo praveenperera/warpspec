@@ -49,7 +49,6 @@ const REFUSED: &[(&str, &[&str])] = &[
     ("SVG", &["NodesOfDirectedMultiGraph"]),
     // the Java's hash map order and TLC's trace
     ("GraphViz", &["DotDiGraph"]),
-    ("VectorClocks", &["CausalOrder"]),
     ("ShiViz", &["Host", "Clock"]),
     // TLC's FoldBag folds over a bag's keys in the order the function was built in, which
     // the interpreter does not keep

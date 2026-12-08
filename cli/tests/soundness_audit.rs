@@ -304,3 +304,6 @@ mod startup_scope;
 
 #[path = "soundness_audit/tier0_race.rs"]
 mod tier0_race;
+
+#[path = "soundness_audit/trace_validation.rs"]
+mod trace_validation;

@@ -823,6 +823,11 @@ impl<'p> Machine<'p> {
                     {
                         self.java_gated(*op, args, env, cx, crate::java::Taken::OneField)?
                     }
+                    // one field of the run's settings, some of which only TLC knows
+                    Expr::Builtin(crate::ir::Bi::TlcGet, args) if matches!(args.as_slice(), [Expr::Lit(Value::Str(s))] if s.as_str() == "config") =>
+                    {
+                        return self.config_field(a.as_str());
+                    }
                     _ => self.eval(r, env, cx)?,
                 };
                 match &rv {

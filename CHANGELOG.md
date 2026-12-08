@@ -45,6 +45,7 @@
 ### Language and TLC parity
 
 - `POSTCONDITION` is evaluated once the check is done, as in TLC, and TLCExt's `CounterExample`, `ToTrace` and `Trace` work.
+- Trace-validation specs such as `EWD998ChanTrace` check with TLC's verdict and counts. Tier 0 evaluates `POSTCONDITION` (including `TLCGet("stats")`) and `TLCGet("config")`, and a cfg substitution for a constant of an extended module is computed once when it only reads files the spec never changes. VectorClocks' `CausalOrder` orders concurrent lines as TLC's hash map does under `-fp N`; without `-fp`, a log whose order depends on TLC's random polynomial is refused, and `warpspec tlc -fp N` checks it.
 - The cfg's `_POSSIBLE` predicates are counted as TLC counts them, and `warpspec tlc` takes TLC's `-postCondition`, `-userFile`, `-view` and `-fp`. What warpspec cannot evaluate as TLC does is refused rather than answered differently: a simulation's `TLCGet("stats")` reads the fields TLC computes the same way and refuses the rest, and `-view` stops rather than print a state other than as TLC prints it.
 - Recursive operators and functions that recurse on a state's values run as loops instead of being unrolled, so `MCbtree` and `TLCSailfish1` now generate.
 - Subexpression selectors (`Q!(2)`, `Q!@`, labels, `!<<`, `!:`) evaluate as in TLC. Operator symbols a spec defines, binds or substitutes with `WITH` are the ones called, and named instances of standard modules (`Q == INSTANCE Sequences`) work.

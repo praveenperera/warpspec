@@ -5,8 +5,15 @@
 //!
 //! A module is looked up on the search path first, and only then here, so a copy on disk
 //! always wins
+//!
+//! [`causal_order`] holds the order TLC's Java gives VectorClocks' `CausalOrder`, which both
+//! the interpreter and the generator compute, and [`fp64`] the fingerprints and hash codes of
+//! TLC's values it orders hosts by
 
 use warpspec_syntax::{Library, is_standard_module};
+
+pub mod causal_order;
+pub mod fp64;
 
 macro_rules! bundle {
     ($($dir:literal / $name:literal),* $(,)?) => {

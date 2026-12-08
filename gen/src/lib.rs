@@ -2864,7 +2864,9 @@ enum StartupStep<'a> {
 /// substitution that reads, writes or prints is refused where the spec reads its constant,
 /// and so is a constant replacement of a definition (`F <- G`) where the spec reads `F`:
 /// TLC computes the constant or `F` anew at each use while keeping the replacement's first
-/// value, which the generator, keeping one value for both, does not follow. A substitution
+/// value, which the generator, keeping one value for both, does not follow. Computing one
+/// that only reads files the spec never changes again shows nothing (`shows_when_repeated`),
+/// so neither refusal applies to it. A substitution
 /// is computed in its place whatever its level, as TLC tries each; the per-use refusal of
 /// one above constant level goes to `per_use`, which stands after `check_substitutes`
 fn startup_plan<'g>(
@@ -2878,6 +2880,7 @@ fn startup_plan<'g>(
     let mut steps = Vec::new();
     let root = modules.last().map(|m| m.name.as_str());
     let mut used: Option<BTreeSet<&str>> = None;
+    let mut writes = None;
     for m in of {
         let mut subs = Vec::new();
         for c in &m.constants {
@@ -2897,17 +2900,20 @@ fn startup_plan<'g>(
             // and interns in this place; one that fails is refused by `check_substitutes`
             let effects = reach(by, g, &mut seen).0;
             let shows = effects || makes_strings(by, g, &mut strings);
-            if effects && Some(m.name.as_str()) != root {
+            if effects
+                && Some(m.name.as_str()) != root
+                && shows_when_repeated(by, g, &mut writes, modules)
+            {
                 return Err(format!(
-                    "the cfg substitutes {by}, which prints, draws or touches a file, for the constant {c} of the extended module {}, which TLC computes again for each module extending it",
+                    "the cfg substitutes {by}, which prints, draws, writes a file or reads one the spec may change, for the constant {c} of the extended module {}, which TLC computes again for each module extending it",
                     m.name
                 ));
             }
-            if touches_io(by, g, &mut io) {
+            if touches_io(by, g, &mut io) && shows_when_repeated(by, g, &mut writes, modules) {
                 let used = used.get_or_insert_with(|| names_read(g, modules));
                 if used.contains(c.as_str()) {
                     let m = format!(
-                        "the cfg substitutes {by}, which prints or touches a file, for the constant {c}, which TLC computes anew at each use while it keeps {by}'s first value"
+                        "the cfg substitutes {by}, which prints, writes a file or reads one the spec may change, for the constant {c}, which TLC computes anew at each use while it keeps {by}'s first value"
                     );
                     if g.defs
                         .get(by.as_str())
@@ -2954,11 +2960,15 @@ fn startup_plan<'g>(
             // TLC keeps the replacement's value on the replacement alone, so each use of
             // the replaced name computes its body anew, printing or reading the file again,
             // while the generator reads the value it kept
-            if name != d.name && !state && touches_io(name, g, &mut io) {
+            if name != d.name
+                && !state
+                && touches_io(name, g, &mut io)
+                && shows_when_repeated(name, g, &mut writes, modules)
+            {
                 let used = used.get_or_insert_with(|| names_read(g, modules));
                 if used.contains(d.name.as_str()) {
                     return Err(format!(
-                        "the cfg replaces {} by {name}, which prints or touches a file, and TLC computes {name} anew at each use of {} while it keeps {name}'s first value",
+                        "the cfg replaces {} by {name}, which prints, writes a file or reads one the spec may change, and TLC computes {name} anew at each use of {} while it keeps {name}'s first value",
                         d.name, d.name
                     ));
                 }
@@ -2988,6 +2998,58 @@ fn names_read<'m>(g: &'m Gen<'_>, modules: &'m [Module]) -> BTreeSet<&'m str> {
 /// Whether the definition named `n` may print or read or write a file as it is computed,
 /// through every name its body uses: one of `ACTS` but the draws
 fn touches_io(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
+    reaches_act(n, g, seen, |a| {
+        ACTS.contains(&a).then(|| !a.contains("Random"))
+    })
+}
+
+/// Whether TLC computing the definition named `n` once more may show: it prints, draws,
+/// reads the clock, writes a file, or reads one the spec may change (`changes_files`). One
+/// that only reads files the spec never changes gives the same value and leaves no mark each
+/// time TLC computes it, so the generator's one computation stands for all of them
+fn shows_when_repeated(n: &str, g: &Gen, writes: &mut Option<bool>, modules: &[Module]) -> bool {
+    let shows = |a: &str| ACTS.contains(&a).then(|| !READS.contains(&a));
+    let reads = |a: &str| ACTS.contains(&a).then(|| READS.contains(&a));
+    reaches_act(n, g, &mut HashMap::new(), shows)
+        || (reaches_act(n, g, &mut HashMap::new(), reads)
+            && *writes.get_or_insert_with(|| changes_files(g, modules)))
+}
+
+/// Whether TLC may write a file or start a process as it checks the spec: whether a
+/// definition without parameters of `modules`, which TLC computes at startup, an ASSUME, or a
+/// name the cfg gives TLC to evaluate reaches one of `CHANGES_FILES`, under any qualifier
+fn changes_files(g: &Gen, modules: &[Module]) -> bool {
+    let mut roots: BTreeSet<&str> = g.cfg_named.iter().map(String::as_str).collect();
+    for m in modules {
+        roots.extend(
+            m.defs
+                .iter()
+                .filter(|d| d.params.is_empty())
+                .map(|d| d.name.as_str()),
+        );
+        for a in &m.assumes {
+            idents(&a.expr, &mut roots);
+        }
+    }
+    let mut seen = HashMap::new();
+    roots.iter().any(|n| {
+        reaches_act(n, g, &mut seen, |a| {
+            CHANGES_FILES
+                .contains(&a.rsplit('!').next().unwrap_or(a))
+                .then_some(true)
+        })
+    })
+}
+
+/// Whether the definition named `n` reaches, through every name its body uses, one of TLC's
+/// own operators that `act` says it reaches: `act` names those it decides, and whether each
+/// counts
+fn reaches_act(
+    n: &str,
+    g: &Gen,
+    seen: &mut HashMap<String, bool>,
+    act: fn(&str) -> Option<bool>,
+) -> bool {
     if let Some(&r) = seen.get(n) {
         return r;
     }
@@ -2997,14 +3059,14 @@ fn touches_io(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
     }
     if let Some(r) = g.subst.get(n).filter(|r| *r != n) {
         seen.insert(n.to_string(), false);
-        let to = touches_io(r, g, seen);
+        let to = reaches_act(r, g, seen, act);
         seen.insert(n.to_string(), to);
         return to;
     }
     // TLC's own operator, as `reach` reads it
     let tlcs = !(STANDARD_OPS.contains(&n) && g.defs.contains_key(n));
-    if tlcs && ACTS.contains(&n) {
-        return !n.contains("Random");
+    if tlcs && let Some(r) = act(n) {
+        return r;
     }
     let Some(d) = g.defs.get(n) else {
         return false;
@@ -3012,7 +3074,7 @@ fn touches_io(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
     seen.insert(n.to_string(), false);
     let mut names = BTreeSet::new();
     idents(&d.body, &mut names);
-    let r = names.iter().any(|m| touches_io(m, g, seen));
+    let r = names.iter().any(|m| reaches_act(m, g, seen, act));
     seen.insert(n.to_string(), r);
     r
 }
@@ -3142,6 +3204,33 @@ fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> {
     }
     Ok(())
 }
+
+/// The operators of `ACTS` that only read a file, giving the same value each time while the
+/// file is unchanged
+const READS: &[&str] = &[
+    "JsonDeserialize",
+    "ndJsonDeserialize",
+    "Deserialize",
+    "CSVRead",
+    "CSVRecords",
+    "CBORDeserialize",
+];
+
+/// The operators of TLC's Java that write a file or start a process, which may write one
+const CHANGES_FILES: &[&str] = &[
+    "JsonSerialize",
+    "ndJsonSerialize",
+    "CSVWrite",
+    "CSVWriteRecord",
+    "IOSerialize",
+    "Serialize",
+    "CBORSerialize",
+    "SVGSerialize",
+    "IOExec",
+    "IOEnvExec",
+    "IOExecTemplate",
+    "IOEnvExecTemplate",
+];
 
 /// The operators that print, draw, or read or write a file through TLC's Java
 const ACTS: &[&str] = &[

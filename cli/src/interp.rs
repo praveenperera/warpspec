@@ -836,6 +836,9 @@ fn run(
                 warpspec_interp::SymmetryLiveness::Unreduced
             }
         },
+        fp: opts.generator.fp.map(crate::generator::FpIndex::get),
+        seed: opts.seed,
+        workers: opts.generator.workers.get(),
     };
     let res = warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits);
     let seconds = start.elapsed().as_secs_f64();

@@ -497,6 +497,16 @@ pub fn catches_argument_errors(op: &str) -> bool {
 
 const OVERRIDE_ERROR: &str = "is implemented by TLC in Java";
 
+/// The refused operators taking operator arguments whose Java the evaluator computes, with
+/// its own applications of those arguments
+pub const OPERATOR_ARGUMENTS: &[&str] = &["VectorClocks!CausalOrder"];
+
+/// The staging error for a call of refused operator `op` (`Module!Op`) the evaluator does not
+/// compute on these arguments, for the reason `why`
+pub fn override_refusal(op: &str, why: &str) -> String {
+    format!("{op} {OVERRIDE_ERROR}, {why}")
+}
+
 /// Why the generator does not reproduce the Java of refused operator `op` (`Module!Op`) for
 /// a call it cannot compute
 fn refusal_reason(op: &str) -> &'static str {
@@ -579,9 +589,13 @@ pub fn is_override_error(e: &str) -> bool {
 pub fn refuse_overrides(m: &mut Module) {
     for d in &mut m.defs {
         if refused(&m.name, &d.name) {
-            let mut args = vec![Ast::Str(format!("{}!{}", m.name, d.name))];
-            // an operator parameter is no value, so the call stays refused
-            if d.op_arity.iter().all(|&k| k == 0) {
+            let op = format!("{}!{}", m.name, d.name);
+            // an operator parameter is no value, so the call stays refused, but for the
+            // operators the evaluator applies its operator arguments for
+            let passed =
+                d.op_arity.iter().all(|&k| k == 0) || OPERATOR_ARGUMENTS.contains(&op.as_str());
+            let mut args = vec![Ast::Str(op)];
+            if passed {
                 args.extend(d.params.iter().map(|p| Ast::Ident(p.clone())));
             }
             *d = Rc::new(Def {

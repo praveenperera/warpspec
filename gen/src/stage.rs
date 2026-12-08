@@ -16406,6 +16406,139 @@ impl<'a> Gen<'a> {
         self.ev(cx, &env, body)
     }
 
+    /// VectorClocks' CausalOrder of the constant log `params[0]` by the operator arguments
+    /// `params[1..]` giving a line's vector clock, its host and a clock's hosts, applied in
+    /// the Java's order, line by line, and ordered by [`warpspec_modules::causal_order`]
+    /// under the run's `-fp`. Where the Java fails, or TLC's order is not known, it is
+    /// refused, as the generator does not reproduce the Java's exception text
+    fn causal_order(&self, cx: &mut Cx, env: &Env<'a>, params: &'a [Ast]) -> R<CV> {
+        use warpspec_modules::causal_order::{Line, causal_order};
+        use warpspec_modules::fp64::Key;
+        const OP: &str = "VectorClocks!CausalOrder";
+        let refuse = |why: String| crate::bundled::override_refusal(OP, &why);
+        let [log, clock, node, domain] = params else {
+            return Err(crate::bundled::override_error(OP));
+        };
+        let v = self.ev(cx, env, log)?;
+        let Some(log_cv) = self.const_cv(&v) else {
+            return Err(refuse(
+                "and the generator computes it only on a constant log".into(),
+            ));
+        };
+        // the Java takes the log only as a tuple
+        let xs = match log_cv {
+            CV::Tup(xs) if !self.built_as_function(HeldScope::Env(env), log, 0) => xs,
+            l => {
+                return Err(refuse(format!(
+                    "and the generator computes it only on a log TLC holds as a tuple, not {l}"
+                )));
+            }
+        };
+        let ops = [clock, node, domain].map(|p| match p {
+            Ast::Ident(n) => match lookup(env, n) {
+                Some(Bind::Op(ps, _, body, scope)) if ps.len() == 1 => {
+                    Some((&ps[0], *body, scope.clone()))
+                }
+                _ => None,
+            },
+            _ => None,
+        });
+        let [Some(clock), Some(node), Some(domain)] = ops else {
+            return Err(refuse("and the generator applies only an operator of one parameter passed for its operator arguments".into()));
+        };
+        // an operator argument's error is the Java's exception, whose text TLC wraps
+        let apply = |cx: &mut Cx,
+                     (p, body, scope): &(&'a String, &'a Ast, Env<'a>),
+                     x: &CV|
+         -> R<CV> {
+            let env = bind(scope, p, Bind::Val(V::C(x.clone())));
+            let v = self.ev(cx, &env, body).map_err(|e| {
+                refuse(format!(
+                    "and an operator argument fails ({}), which TLC reports as the Java's exception",
+                    crate::cv::unmarked(&e)
+                ))
+            })?;
+            self.const_cv(&v)
+                .ok_or_else(|| refuse("and an operator argument's value is not constant".into()))
+        };
+        let select = |vc: &CV, h: &CV| -> Option<i64> {
+            let t = match (vc, h) {
+                (CV::Rec(fs), CV::Str(k)) => fs.iter().find(|(f, _)| f == k).map(|(_, t)| t),
+                (CV::Tup(ts), CV::Int(i)) => usize::try_from(*i - 1).ok().and_then(|i| ts.get(i)),
+                (CV::Fun(kv), _) => kv.iter().find(|(k, _)| k == h).map(|(_, t)| t),
+                _ => None,
+            };
+            match t {
+                Some(CV::Int(t)) => Some(*t),
+                _ => None,
+            }
+        };
+        let no_time = |vc: &CV, h: &CV| {
+            refuse(format!(
+                "and a clock {vc} gives host {h} no integer time, where the Java fails"
+            ))
+        };
+        let mut hosts: Vec<CV> = Vec::new();
+        let mut lines = Vec::with_capacity(xs.len());
+        let mut clocks = Vec::with_capacity(xs.len());
+        for x in &xs {
+            let id = apply(cx, &node, x)?;
+            // TLC's ints are 32-bit, so a wider one is no value TLC holds
+            if !matches!(id, CV::Str(_)) && !matches!(id, CV::Int(n) if i32::try_from(n).is_ok()) {
+                return Err(refuse(format!(
+                    "and a host {id} is neither a string nor an integer"
+                )));
+            }
+            let vc = apply(cx, &clock, x)?;
+            let time = select(&vc, &id).ok_or_else(|| no_time(&vc, &id))?;
+            let CV::Set(dom) = apply(cx, &domain, &vc)? else {
+                return Err(refuse("and a clock's domain is no set listed".into()));
+            };
+            let host = match hosts.iter().position(|h| *h == id) {
+                Some(h) => h,
+                None => {
+                    hosts.push(id);
+                    hosts.len() - 1
+                }
+            };
+            let known = dom
+                .iter()
+                .map(|d| Ok((d.clone(), select(&vc, d).ok_or_else(|| no_time(&vc, d))?)))
+                .collect::<R<Vec<_>>>()?;
+            lines.push(Line {
+                host,
+                time,
+                clock: Vec::new(),
+            });
+            clocks.push(known);
+        }
+        // every host is known once the log is read, as the Java's map is
+        for (line, known) in lines.iter_mut().zip(clocks) {
+            for (d, t) in known {
+                let Some(h) = hosts.iter().position(|h| *h == d) else {
+                    return Err(refuse(format!(
+                        "and a clock names {d}, which logged no line, where the Java fails"
+                    )));
+                };
+                line.clock.push((h, t));
+            }
+        }
+        let keys = hosts
+            .iter()
+            .map(|h| match h {
+                CV::Str(s) => Ok(Key::Str(s.as_str())),
+                CV::Int(n) => Ok(Key::Int(*n as i32)),
+                h => Err(refuse(format!(
+                    "and a host {h} is neither a string nor an integer"
+                ))),
+            })
+            .collect::<R<Vec<_>>>()?;
+        let fp = self.builtins.fingerprint_index();
+        let order = causal_order(&lines, &keys, fp)
+            .map_err(|why| refuse(format!("and the generator does not order it {why}")))?;
+        Ok(CV::Tup(order.into_iter().map(|i| xs[i].clone()).collect()))
+    }
+
     /// The body and scope of a user operator call, if `n` names one
     pub fn user_call(
         &self,
@@ -16560,6 +16693,9 @@ impl<'a> Gen<'a> {
                 }
                 if crate::bundled::catches_argument_errors(op) {
                     return Err(crate::bundled::override_error(op));
+                }
+                if op == "VectorClocks!CausalOrder" {
+                    return self.causal_order(cx, env, params).map(V::C);
                 }
                 let mut args = Vec::new();
                 for p in params {

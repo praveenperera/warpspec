@@ -98,6 +98,9 @@ pub enum Java {
     /// UndirectedGraphs' ConnectedComponents, which TLC's Java computes by union-find where
     /// its definition quantifies over `Seq(S)`
     ConnectedComponents,
+    /// VectorClocks' CausalOrder, which TLC's Java sorts by the log's vector clocks where its
+    /// definition CHOOSEs among every order of the log
+    CausalOrder,
 }
 
 /// What evaluating an operator does beyond computing its value
@@ -157,6 +160,7 @@ const TABLE: &[(&str, &str, Java, usize)] = &[
         Java::ConnectedComponents,
         1,
     ),
+    ("VectorClocks", "CausalOrder", Java::CausalOrder, 4),
 ];
 
 impl Java {
@@ -198,10 +202,10 @@ impl Java {
         match self {
             Atoi | ToCbor | ChiSquare | SetToSeq | SetToSeqs | NodeOfRingNetwork | PointOnLine
             | DyadicReduce | ConnectedComponents => true,
-            // these build strings the check may not have interned yet
-            ToJson | ToJsonArray | ToJsonObject | FromCbor | SvgElemToString | TlcModelValue => {
-                false
-            }
+            // these build strings the check may not have interned yet, or apply operators
+            // that may
+            ToJson | ToJsonArray | ToJsonObject | FromCbor | SvgElemToString | TlcModelValue
+            | CausalOrder => false,
             IoEnv | IoEnvField | IoEnvHas | IoExec | IoEnvExec | IoExecTemplate
             | IoEnvExecTemplate | Serialize | Deserialize | CsvWrite | CsvWriteRecord | CsvRead
             | CsvRecords | JsonSerialize | JsonDeserialize | NdJsonSerialize
@@ -222,7 +226,7 @@ impl Java {
             TlcGetOrDefault => Reach::Registers,
             Atoi | ToJson | ToJsonArray | ToJsonObject | ToCbor | FromCbor | SvgElemToString
             | NodeOfRingNetwork | PointOnLine | ChiSquare | SetToSeq | SetToSeqs | DyadicReduce
-            | ConnectedComponents => Reach::Pure,
+            | ConnectedComponents | CausalOrder => Reach::Pure,
         }
     }
 }
@@ -421,6 +425,8 @@ impl<'p> Machine<'p> {
         match op {
             Java::Serialize => return self.serialize(args, env, cx),
             Java::Deserialize => return self.deserialize(args, env, cx),
+            // its last three arguments are operators, which it applies
+            Java::CausalOrder => return self.causal_order(args, env, cx),
             _ => {}
         }
         let vals = args
@@ -743,6 +749,118 @@ impl<'p> Machine<'p> {
     /// whose ends are both nodes; any other edge joins nothing. TLC reports a graph that is
     /// no record of node and edge sets in words tier 0 does not give, and compares values
     /// of different kinds by rules tier 0 does not follow, so it declines both
+    /// VectorClocks' CausalOrder of the log `args[0]` by the operators `args[1..]` giving a
+    /// line's vector clock, its host and a clock's hosts, applied in the Java's order, line by
+    /// line, and ordered by [`warpspec_modules::causal_order`] under the check's `-fp`. Where
+    /// the Java fails, or TLC's order is not known, it is refused, as tier 0 does not
+    /// reproduce the Java's exception text
+    fn causal_order(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        use warpspec_modules::causal_order::{Line, causal_order};
+        use warpspec_modules::fp64::Key;
+        let decline = |why: String| Fault::unsupported(format!("VectorClocks!CausalOrder {why}"));
+        let log = self.eval(&args[0], env, cx)?;
+        let [clock, node, domain] = [&args[1], &args[2], &args[3]];
+        let (clock, node, domain) = (
+            self.closure_of(clock, env)?,
+            self.closure_of(node, env)?,
+            self.closure_of(domain, env)?,
+        );
+        // the Java takes the log only as a tuple
+        match self.held_if_ambiguous(&log, &args[0], env) {
+            Held::Plain => {}
+            Held::Function | Held::Unknown => return Err(unheld(Java::CausalOrder, &log)),
+        }
+        let Value::Seq(xs, _) = &log else {
+            return Err(decline(format!("of {log}, which is no tuple")));
+        };
+        // an operator argument's error is the Java's exception, whose text TLC wraps
+        let apply = |c, v: Value| {
+            self.apply_closure(c, vec![v], cx).map_err(|f| match f {
+                u @ (Fault::Unsupported(_) | Fault::MaybeEval(_)) => u,
+                f => decline(format!(
+                    "with an operator argument failing ({}), which TLC reports as the Java's exception",
+                    f.message()
+                )),
+            })
+        };
+        let budget = self.budget();
+        // the hosts, as the Java's hash map keys them: strings and integers, which Java
+        // tells apart and compares as tier 0 does
+        let mut hosts: Vec<Value> = Vec::new();
+        let host_of = |hosts: &[Value], v: &Value| hosts.iter().position(|h| h == v);
+        let time_of = |vc: &Value, h: &Value| -> R<i64> {
+            match vc.apply(h, budget) {
+                Ok(Some(Value::Int(t))) => Ok(t),
+                _ => Err(decline(format!(
+                    "of a clock {vc} that gives host {h} no integer time, where the Java fails"
+                ))),
+            }
+        };
+        let mut lines = Vec::with_capacity(xs.len());
+        let mut clocks = Vec::with_capacity(xs.len());
+        for x in xs.iter() {
+            budget.tick()?;
+            let id = apply(&node, x.clone())?;
+            // TLC's ints are 32-bit, so a wider one is no value TLC holds
+            if !matches!(id, Value::Str(_))
+                && !matches!(id, Value::Int(n) if i32::try_from(n).is_ok())
+            {
+                return Err(decline(format!(
+                    "with a host {id} that is neither a string nor an integer"
+                )));
+            }
+            let vc = apply(&clock, x.clone())?;
+            let time = time_of(&vc, &id)?;
+            let dom = apply(&domain, vc.clone())?;
+            if !dom.is_set() {
+                return Err(decline(format!("with a clock domain {dom} that is no set")));
+            }
+            let host = match host_of(&hosts, &id) {
+                Some(h) => h,
+                None => {
+                    hosts.push(id.clone());
+                    hosts.len() - 1
+                }
+            };
+            let mut known = Vec::new();
+            for d in dom.members(budget)?.iter() {
+                known.push((d.clone(), time_of(&vc, d)?));
+            }
+            lines.push(Line {
+                host,
+                time,
+                clock: Vec::new(),
+            });
+            clocks.push(known);
+        }
+        // every host is known once the log is read, as the Java's map is
+        for (line, known) in lines.iter_mut().zip(clocks) {
+            for (d, t) in known {
+                let Some(h) = host_of(&hosts, &d) else {
+                    return Err(decline(format!(
+                        "with a clock naming {d}, which logged no line, where the Java fails"
+                    )));
+                };
+                line.clock.push((h, t));
+            }
+        }
+        let keys: Vec<Key<'_>> = hosts
+            .iter()
+            .map(|h| match h {
+                Value::Str(s) => Ok(Key::Str(s.as_str())),
+                Value::Int(n) => Ok(Key::Int(*n as i32)),
+                h => Err(decline(format!(
+                    "with a host {h} that is neither a string nor an integer"
+                ))),
+            })
+            .collect::<R<_>>()?;
+        let order = causal_order(&lines, &keys, self.prog.fp.map(usize::from)).map_err(decline)?;
+        Ok(Value::tuple(budget.items_from(
+            order.len(),
+            order.into_iter().map(|i| xs[i].clone()),
+        )?))
+    }
+
     fn connected_components(&self, g: &Value) -> R<Value> {
         let decline = |why: &str| {
             Err(Fault::unsupported(format!(

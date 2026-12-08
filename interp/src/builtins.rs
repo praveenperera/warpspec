@@ -96,6 +96,51 @@ enum Chars {
 }
 
 impl Machine<'_> {
+    /// Field `name` of `TLCGet("config")`, the settings of TLC's breadth-first run: its
+    /// mode, deadlock check and workers, and its seed and fingerprint polynomial where the
+    /// command line gives them, as TLC picks them at random otherwise. TLC's installation
+    /// directory, any other field and the record as a whole are refused, as tier 0 does not
+    /// know every field's value
+    pub(crate) fn config_field(&self, name: &str) -> R<Value> {
+        match self.effects.get() {
+            Effects::Run => {}
+            Effects::Label => return Err(Fault::eval("a trace label's argument with an effect")),
+            Effects::Deferred(at) => {
+                return Err(Fault::unsupported(format!(
+                    "TLCGet(\"config\") in {}",
+                    at.site()
+                )));
+            }
+        }
+        let i = &self.prog.interner;
+        // TLC reports its seed and polynomial as the Java longs they are
+        let long = |v: i64| Value::Str(i.atom(&v.to_string()));
+        let unknown = |what: &str, option: &str| {
+            Fault::unsupported(format!(
+                "TLCGet(\"config\").{name}: TLC picks its {what} at random unless the command line gives one, so the value it reports is not known; give warpspec tlc {option}"
+            ))
+        };
+        match name {
+            "mode" => Ok(Value::Str(i.atom("bfs"))),
+            "deadlock" => Ok(Value::Bool(self.prog.check_deadlock)),
+            "worker" => Ok(Value::Int(self.prog.workers.into())),
+            "seed" => self
+                .prog
+                .seed
+                .map(|s| long(s as i64))
+                .ok_or_else(|| unknown("seed", "-seed N")),
+            "fingerprint" => self
+                .prog
+                .fp
+                .and_then(|f| warpspec_modules::fp64::POLYS.get(usize::from(f)))
+                .map(|&p| long(p))
+                .ok_or_else(|| unknown("fingerprint polynomial", "-fp N")),
+            _ => Err(Fault::unsupported(format!(
+                "TLCGet(\"config\").{name}, a field of the run's settings tier 0 does not report"
+            ))),
+        }
+    }
+
     /// The string of the UTF-16 units `units`, interned when first built, as TLC interns
     /// the strings its operators build, which orders them. TLC keeps a lone surrogate, as
     /// `Tail` or `SubSeq` leave of a character outside the BMP, which no Rust string holds,

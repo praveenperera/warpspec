@@ -117,6 +117,12 @@ pub struct Program {
     pub(crate) startup: Startup,
     /// Whether the check writes files and starts processes
     pub(crate) effects: EffectPolicy,
+    /// TLC's `-fp` ([`Options::fp`])
+    pub(crate) fp: Option<u8>,
+    /// TLC's `-seed` ([`Options::seed`])
+    pub(crate) seed: Option<u64>,
+    /// TLC's `-workers` ([`Options::workers`])
+    pub(crate) workers: u32,
     /// The model values the cfg defines, which CBOR's decoder reads back
     pub(crate) model_values: HashSet<String>,
     /// How many strings and names were interned when the spec loaded, before evaluation
@@ -396,6 +402,14 @@ pub struct Options {
     pub effects: EffectPolicy,
     /// How the temporal PROPERTIES are checked under the cfg's SYMMETRY
     pub symmetry_liveness: SymmetryLiveness,
+    /// TLC's `-fp`, the fingerprint polynomial whose hash codes order TLC's Java hash maps
+    /// and `TLCGet("config").fingerprint` reports, at random where it is not given
+    pub fp: Option<u8>,
+    /// TLC's `-seed`, as the bits of its Java long, which `TLCGet("config").seed` reports, at
+    /// random where it is not given
+    pub seed: Option<u64>,
+    /// TLC's `-workers`, which `TLCGet("config").worker` reports
+    pub workers: u32,
 }
 
 /// How the temporal PROPERTIES are checked under a SYMMETRY
@@ -423,6 +437,9 @@ impl Default for Options {
             max_set_size: DEFAULT_MAX_SET_SIZE,
             effects: EffectPolicy::default(),
             symmetry_liveness: SymmetryLiveness::default(),
+            fp: None,
+            seed: None,
+            workers: 1,
         }
     }
 }
@@ -1513,14 +1530,18 @@ impl<'a> Loader<'a> {
     /// table of names, which neither the spec nor the cfg sets, so two of a module's that
     /// print, set a register or make a string are refused, as their order shows. It computes
     /// one for a constant an extended module declares again for each module extending it, so
-    /// one that prints or sets a register there is refused too
+    /// one that shows when computed again there is refused too ([`op_repeat_shows`]): one
+    /// that only reads files a spec that never changes one (`assumes` being its ASSUMEs)
+    /// reads gives the same value each time, and tier 0 computes it once
     fn startup(
         &self,
         ops: &[OpDef],
         copies: &[Substitution],
         overrides: &HashMap<String, OpId>,
+        assumes: &[(String, Expr)],
     ) -> L<Startup> {
         let effects = op_effects(ops);
+        let repeat_shows = op_repeat_shows(ops, assumes);
         let makes_strings = op_makes_strings(ops);
         let shows = |id: OpId| effects[id as usize] || makes_strings[id as usize];
         // a definition that draws is computed in its place too, as the search refuses a draw
@@ -1566,9 +1587,9 @@ impl<'a> Loader<'a> {
                 )));
             }
             for c in subs {
-                if mi != root && effects[c.of as usize] {
+                if mi != root && repeat_shows[c.of as usize] {
                     return Err(unsupported(format!(
-                        "the cfg substitutes {}, which prints or sets TLC's registers, for the constant {} of the extended module {}, which TLC computes again for each module extending it",
+                        "the cfg substitutes {}, which prints, sets TLC's registers, writes a file or reads one the spec may change, for the constant {} of the extended module {}, which TLC computes again for each module extending it",
                         c.by, c.constant, m.name
                     )));
                 }
@@ -1745,7 +1766,7 @@ impl<'a> Loader<'a> {
                 }
                 let (op, n) = Java::of(om, on)?;
                 (n == op_params[id as usize].len())
-                    .then(|| (name.clone(), (Bi::Java(op), vec![0; n])))
+                    .then(|| (name.clone(), (Bi::Java(op), op_params[id as usize].clone())))
             })
             .collect();
         let g = Globals {
@@ -1835,7 +1856,6 @@ impl<'a> Loader<'a> {
             ));
         }
         for (what, set) in [
-            ("POSTCONDITION", !cfg.postconditions.is_empty()),
             ("_POSSIBLE", !cfg.possible.is_empty()),
             ("_PERIODIC", cfg.periodic.is_some()),
         ] {
@@ -2230,7 +2250,7 @@ impl<'a> Loader<'a> {
                 )));
             }
         }
-        let startup = self.startup(&ops, &copies, &overrides)?;
+        let startup = self.startup(&ops, &copies, &overrides, &assumes)?;
         // TLC computes a cfg substitution's definition once for it, then each definition
         // of each module in its own order, so a write happens once more, or in another
         // order, than the root module's order tier 0 follows
@@ -2324,6 +2344,9 @@ impl<'a> Loader<'a> {
         Ok(Program {
             record_order,
             effects: opts.effects,
+            fp: opts.fp,
+            seed: opts.seed,
+            workers: opts.workers,
             model_values,
             interned_at_load,
             interner,
@@ -2899,6 +2922,41 @@ fn op_effects(ops: &[OpDef]) -> Vec<bool> {
     })
 }
 
+/// Whether computing each operator once more may show, as TLC computes a cfg substitution
+/// for each module extending the one declaring its constant: it reaches an effect
+/// [`op_effects`] finds other than a read of a file or the environment, or such a read while
+/// the spec may write a file or start a process. TLC evaluates nothing but what its
+/// definitions without parameters and the `assumes` reach, and the definitions the cfg names
+/// are among them
+fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)]) -> Vec<bool> {
+    let reach = |bi: &Bi| match bi {
+        Bi::Java(j) => Some(j.reach()),
+        _ => None,
+    };
+    let changes = ops_reaching(ops, |bi| {
+        matches!(reach(bi), Some(Reach::Writes | Reach::Runs))
+    });
+    let changes_files = ops
+        .iter()
+        .zip(&changes)
+        .any(|(op, &c)| c && op.params.is_empty())
+        || assumes.iter().any(|(_, e)| {
+            expr_reaches(e, &changes, |bi| {
+                matches!(reach(bi), Some(Reach::Writes | Reach::Runs))
+            })
+        });
+    let shows = ops_reaching(ops, |bi| match bi {
+        Bi::Print | Bi::PrintT | Bi::TlcSet | Bi::RandomElement => true,
+        Bi::Java(j) => !matches!(j.reach(), Reach::Pure | Reach::Reads),
+        _ => false,
+    });
+    if !changes_files {
+        return shows;
+    }
+    let reads = ops_reaching(ops, |bi| matches!(reach(bi), Some(Reach::Reads)));
+    shows.iter().zip(&reads).map(|(&s, &r)| s || r).collect()
+}
+
 /// Whether `e` is an operator with an effect [`has_effects`] looks for
 fn is_effect(e: &Expr) -> bool {
     match e {
@@ -3144,6 +3202,19 @@ fn ops_reaching_expr(ops: &[OpDef], leaf: impl Fn(&Expr) -> bool + Copy) -> Vec<
         }
         if !changed {
             return hit;
+        }
+    }
+}
+
+/// Whether `e` reaches a builtin `leaf` picks, or an operator `hit` marks
+fn expr_reaches(e: &Expr, hit: &[bool], leaf: impl Fn(&Bi) -> bool + Copy) -> bool {
+    match e {
+        Expr::Builtin(bi, _) if leaf(bi) => true,
+        Expr::Call(id, _) | Expr::OpRef(id) if hit[*id as usize] => true,
+        _ => {
+            let mut any = false;
+            e.each_child(&mut |c| any = any || expr_reaches(c, hit, leaf));
+            any
         }
     }
 }

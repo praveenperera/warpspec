@@ -2068,6 +2068,15 @@ impl Builtins {
         Some(v.map_err(Unknown::why))
     }
 
+    /// TLC's `-fp`, the index of the run's fingerprint polynomial, None where TLC picks one
+    /// at random
+    pub fn fingerprint_index(&self) -> Option<usize> {
+        let poly = self.config.fingerprint?;
+        warpspec_modules::fp64::POLYS
+            .iter()
+            .position(|&p| p == poly)
+    }
+
     /// The workers the run had, which TLC keeps a copy of each register for
     pub fn workers(&self) -> Workers {
         self.config.workers
