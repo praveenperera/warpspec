@@ -72,6 +72,7 @@ pub fn warpspec(args: &[&str]) -> Command {
         .env("WARPSPEC_CACHE_MAX", "2G")
         .env_remove("WARPSPEC_CACHE_DIR")
         .env_remove("WARPSPEC_CODE_CACHE_MAX")
+        .env_remove("WARPSPEC_TIER0_RACE")
         .current_dir(repo());
     if !cold {
         // the tests check the compiled pipeline, which tier 0 would stand in for on a cold

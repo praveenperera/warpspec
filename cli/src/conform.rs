@@ -269,10 +269,11 @@ fn run_into(opts: &ConformOptions, draft: &mut Draft) -> Result<Box<Run>, Stop> 
         &mut crate::generator::CheckGenerator::default(),
         draft,
         &mut after,
+        None,
     )? {
         Prep::Ready(r) => r,
         // a false ASSUME, or anything else the spec stops on before a runner runs
-        Prep::Done(v) => {
+        Prep::Done(v) | Prep::Settled(v) => {
             return Err(Stop::new(StopKind::Generation, crate::report::describe(&v)));
         }
     };

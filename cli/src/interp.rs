@@ -48,6 +48,10 @@ pub const ENV: &str = "WARPSPEC_TIER0";
 pub const ENV_MAX_STATES: &str = "WARPSPEC_TIER0_MAX_STATES";
 /// The most milliseconds a cold check searches before it hands the spec on
 pub const ENV_MAX_MS: &str = "WARPSPEC_TIER0_MAX_MS";
+/// Whether tier 0 races the compiled pipeline's generation once a cold check hands the spec
+/// on: `on` or `off`. Unset, it races only under the default limits, as a limit set by
+/// [`ENV_MAX_STATES`] or [`ENV_MAX_MS`] asks for the compiled pipeline past it
+pub const ENV_RACE: &str = "WARPSPEC_TIER0_RACE";
 
 /// The cold check's default limits. A cold Cranelift check spends roughly 25 to 270 ms
 /// generating and compiling before it searches, so promoting after 25 ms or 25,000 distinct
@@ -98,13 +102,12 @@ pub enum Met {
 }
 
 /// What became of a check tier 0 took part in, as the report's `tier0.outcome` names it
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// The interpreter gave the verdict
     Checked,
-    /// It passed its limit and the compiled pipeline took over
-    Promoted,
+    /// It passed a limit, or was given up, and the compiled pipeline took over
+    Promoted(Past),
     /// It does not evaluate the spec, or met an error the compiled pipeline reports
     Declined,
     /// The generator refused the spec and the interpreter checked it
@@ -113,11 +116,31 @@ pub enum Outcome {
     Refused,
 }
 
+/// What a cold check passed when it handed the spec to the compiled pipeline
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Past {
+    /// Its state or time limit, short of which it may still finish the check: the compiled
+    /// pipeline's generation races it ([`race`])
+    Limits,
+    /// The memory it may hold
+    Memory,
+    /// The table `--slots` fixes
+    Table,
+    /// Its race with the compiled pipeline's generation, which finished first
+    Race,
+}
+
+impl Serialize for Outcome {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_string())
+    }
+}
+
 impl std::fmt::Display for Outcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Checked => "checked",
-            Self::Promoted => "promoted",
+            Self::Promoted(_) => "promoted",
             Self::Declined => "declined",
             Self::Fallback => "fallback",
             Self::Refused => "refused",
@@ -130,6 +153,9 @@ impl std::fmt::Display for Outcome {
 enum Use {
     /// A cold check: up to the limits, then the compiled pipeline
     Cold,
+    /// A cold check past its limits, beside the compiled pipeline's generation: until the
+    /// generation is ready, as the cold check does everything else
+    Race,
     /// `--cpu-backend interp`: the interpreter alone
     Only,
     /// The generator refused the spec
@@ -146,7 +172,7 @@ enum Use {
 fn effect_policy(how: Use, report: &Draft, replays: bool) -> warpspec_interp::EffectPolicy {
     use warpspec_interp::EffectPolicy::{Decline, Perform, Performed, Withheld};
     match how {
-        Use::Cold => Decline,
+        Use::Cold | Use::Race => Decline,
         Use::Fallback
             if report
                 .generator_effects
@@ -404,10 +430,62 @@ pub(crate) fn before(
             max_distinct: Some(limit_var(ENV_MAX_STATES, MAX_STATES)),
             max_elapsed: Some(Duration::from_millis(limit_var(ENV_MAX_MS, MAX_MS))),
             memory: memory_limit(),
+            cancel: None,
         },
     };
     let how = if only { Use::Only } else { Use::Cold };
     run(opts, generator, report, after, &inputs, how, limits)
+}
+
+/// A cold check that passed only its state or time limit, so the interpreter may still check
+/// the spec before the compiled pipeline's generation is ready. Only the first run of a check
+/// takes one, from its own cold check ([`Race::after_cold`])
+#[derive(Debug)]
+pub(crate) struct Race(());
+
+impl Race {
+    /// The race the cold check `report` holds allows, if it passed only its limits and
+    /// [`ENV_RACE`] allows one
+    pub(crate) fn after_cold(report: &Draft) -> Option<Self> {
+        let wanted = match std::env::var(ENV_RACE).as_deref().map(str::trim) {
+            Ok("on") => true,
+            Ok("off") => false,
+            _ => {
+                std::env::var_os(ENV_MAX_STATES).is_none() && std::env::var_os(ENV_MAX_MS).is_none()
+            }
+        };
+        let past_limits = report
+            .tier0
+            .as_ref()
+            .is_some_and(|t| t.outcome == Outcome::Promoted(Past::Limits));
+        (wanted && past_limits).then_some(Race(()))
+    }
+}
+
+/// Tier 0's cold check once more, from the start with no state or time limit, while the
+/// compiled pipeline's generation runs beside it: its verdict where it reaches one first, as
+/// final as a cold check's; `None` once `ready` gives it up, as the generation finished, or
+/// where it hands the spec on as a cold check does, which records why in `report`. Like the
+/// cold check, it declines any effect, so giving it up loses no print or write. A generator
+/// stuck on a spec the interpreter checks (one enumerating a large set while it compiles)
+/// no longer holds the check up
+pub(crate) fn race(
+    _: Race,
+    opts: &CheckOptions,
+    generator: &mut generator::CheckGenerator,
+    report: &mut Draft,
+    after: &mut Option<AfterCheck>,
+    ready: warpspec_interp::Cancel,
+) -> Result<Option<Verdict>, Stop> {
+    let Ok(inputs) = Inputs::resolve(&opts.spec, opts.cfg.as_deref()) else {
+        return Ok(None);
+    };
+    let limits = warpspec_interp::Limits {
+        memory: memory_limit(),
+        cancel: Some(ready),
+        ..Default::default()
+    };
+    run(opts, generator, report, after, &inputs, Use::Race, limits)
 }
 
 /// Why the compiled pipeline's verdict `v` is one the interpreter may answer instead, and
@@ -539,6 +617,7 @@ pub(crate) fn fallback(
             max_distinct: Some(RECHECK_MAX_STATES),
             max_elapsed: None,
             memory: memory_limit(),
+            cancel: None,
         },
     };
     let found = run(
@@ -775,8 +854,15 @@ fn run(
     };
     let r = match (res, how) {
         (Ok(r), _) => r,
+        (Err(warpspec_interp::Stop::Limit(_)), Use::Race) => {
+            return declined(
+                report,
+                Outcome::Promoted(Past::Race),
+                "the compiled model was ready first".to_string(),
+            );
+        }
         (Err(warpspec_interp::Stop::Limit(why)), _) => {
-            return declined(report, Outcome::Promoted, why);
+            return declined(report, Outcome::Promoted(Past::Limits), why);
         }
         // past the memory it may hold: the interpreter alone stops with what it held, a cold
         // check goes on to the compiled pipeline, which keeps states compactly and spills
@@ -789,18 +875,18 @@ fn run(
             )
             .with_hint("use --cpu-backend auto or jit, whose search keeps states compactly and spills them to disk"));
         }
-        (Err(warpspec_interp::Stop::Memory(why)), Use::Cold) => {
-            return declined(report, Outcome::Promoted, why);
+        (Err(warpspec_interp::Stop::Memory(why)), Use::Cold | Use::Race) => {
+            return declined(report, Outcome::Promoted(Past::Memory), why);
         }
         (Err(warpspec_interp::Stop::Memory(why)), Use::Fallback) => {
             return declined(report, Outcome::Refused, why);
         }
         // a cold check hands a full table to the compiled checker, whose table fills at the
         // same state and whose report keeps what the search printed before it
-        (Err(warpspec_interp::Stop::TableFull), Use::Cold) => {
+        (Err(warpspec_interp::Stop::TableFull), Use::Cold | Use::Race) => {
             return declined(
                 report,
-                Outcome::Promoted,
+                Outcome::Promoted(Past::Table),
                 "the table --slots fixes is full".into(),
             );
         }
@@ -829,7 +915,7 @@ fn run(
                 "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
             ));
         }
-        (Err(warpspec_interp::Stop::MaybeEval(why)), Use::Cold) => {
+        (Err(warpspec_interp::Stop::MaybeEval(why)), Use::Cold | Use::Race) => {
             declined(report, Outcome::Declined, why.clone())?;
             if let Some(t) = report.tier0.as_mut() {
                 t.handed = Some(Handed {
@@ -889,7 +975,7 @@ fn run(
         | warpspec_interp::Verdict::InitError { .. }
         | warpspec_interp::Verdict::Assumption { .. } => true,
     };
-    if how == Use::Cold && handed {
+    if matches!(how, Use::Cold | Use::Race) && handed {
         declined(
             report,
             Outcome::Declined,
@@ -1154,7 +1240,7 @@ mod tests {
     #[test]
     fn a_tier0_report_names_its_outcome_and_reason() {
         let t = Tier0 {
-            outcome: Outcome::Promoted,
+            outcome: Outcome::Promoted(Past::Limits),
             reason: Some("more than 10 distinct states".into()),
             seconds: 0.5,
             handed: None,

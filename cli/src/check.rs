@@ -2,7 +2,7 @@
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
@@ -1002,33 +1002,40 @@ fn run_into(
     if let Err(s) = check_options(opts) {
         return Ran::Settled(Verdict::Stopped(s));
     }
-    match cold {
+    let race = match cold {
         Cold::Pending => {
             let first = crate::interp::before(opts, generator, report, after);
             *cold = Cold::HandedOn(report.tier0.clone());
             match first {
                 Ok(Some(v)) => return Ran::Settled(v),
                 Err(s) => return Ran::Settled(Verdict::Stopped(s)),
-                Ok(None) => {}
+                Ok(None) => crate::interp::Race::after_cold(report),
             }
         }
-        Cold::HandedOn(t) => report.tier0 = t.clone(),
+        Cold::HandedOn(t) => {
+            report.tier0 = t.clone();
+            None
+        }
+    };
+    let raced = race.is_some();
+    let ran = match prepare(opts, generator, report, after, race) {
+        Ok(Prep::Ready(ready)) => {
+            Ran::Compiled(run_ready(opts, report, *ready).unwrap_or_else(Verdict::Stopped))
+        }
+        Ok(Prep::Done(v)) => Ran::Compiled(v),
+        Ok(Prep::Settled(v)) => Ran::Settled(v),
+        Err(s) => Ran::Compiled(Verdict::Stopped(s)),
+    };
+    // the race ran tier 0 again, and what it handed on is what every later run keeps
+    if raced {
+        *cold = Cold::HandedOn(report.tier0.clone());
     }
-    Ran::Compiled(run_compiled(opts, generator, report, after).unwrap_or_else(Verdict::Stopped))
+    ran
 }
 
-/// [`run_into`] through the generator and a compiled runner
-fn run_compiled(
-    opts: &CheckOptions,
-    generator: &mut generator::CheckGenerator,
-    report: &mut Draft,
-    after: &mut Option<AfterCheck>,
-) -> Result<Verdict, Stop> {
-    // `ready` keeps the scratch space the runner reads until this function returns
-    let mut ready = match prepare(opts, generator, report, after)? {
-        Prep::Ready(r) => r,
-        Prep::Done(v) => return Ok(v),
-    };
+/// [`run_into`] through a compiled runner, once [`prepare`] made it `ready`, which keeps the
+/// scratch space the runner reads until this function returns
+fn run_ready(opts: &CheckOptions, report: &mut Draft, mut ready: Ready) -> Result<Verdict, Stop> {
     let (exe, gpu, cache) = (&ready.exe, ready.gpu, &ready.cache);
     let cuda_found = ready.cuda_found.take();
     if opts.build_only {
@@ -1199,6 +1206,9 @@ pub(crate) struct Ready {
 pub(crate) enum Prep {
     Ready(Box<Ready>),
     Done(Verdict),
+    /// Tier 0's verdict, which its race with the generation reached first: final, as a cold
+    /// check's is, never widened or handed to the fallback
+    Settled(Verdict),
 }
 
 /// Refuses the options no check can honor, before either tier reads the spec: a `--lib`
@@ -1220,12 +1230,15 @@ fn check_options(opts: &CheckOptions) -> Result<(), Stop> {
 }
 
 /// Resolves the inputs, generates the model with the check's `generator` and builds (or
-/// finds) what runs it, recording what it learns in `report`; `after` as for `run_into`
+/// finds) what runs it, recording what it learns in `report`; `after` as for `run_into`. With
+/// a `race`, tier 0 checks the spec again while the CPU's generation runs, and its verdict
+/// stands where it reaches one first ([`crate::interp::race`])
 pub(crate) fn prepare(
     opts: &CheckOptions,
-    generator: &mut generator::CheckGenerator,
+    check_generator: &mut generator::CheckGenerator,
     report: &mut Draft,
     after: &mut Option<AfterCheck>,
+    race: Option<crate::interp::Race>,
 ) -> Result<Prep, Stop> {
     let usage = |m: String| Stop::new(StopKind::Usage, m);
     report.simulation = opts.simulate.map(|plan| Simulation { plan, run: None });
@@ -1234,7 +1247,7 @@ pub(crate) fn prepare(
     report.cfg = Some(inputs.cfg.clone());
     check_options(opts)?;
     // one generator for the whole check: its generation and every evaluation after the search
-    let generator = generator.get()?;
+    let generator = check_generator.get()?;
     // --no-cache keeps nothing it builds, and so never trims what earlier checks cached
     let use_ = if opts.no_cache {
         CacheUse::Bypass
@@ -1286,15 +1299,28 @@ pub(crate) fn prepare(
         (BackendChoice::Auto, Some(_)) => BackendChoice::Cpu,
         (b, _) => b,
     };
-    if choice == BackendChoice::Auto && opts.cpu_backend.wants_lowering() {
+    // a race with tier 0 runs the CPU's generation as the probe's does, beside it
+    let beside = choice == BackendChoice::Auto || (choice == BackendChoice::Cpu && race.is_some());
+    if beside && opts.cpu_backend.wants_lowering() {
         let plan = plan.clone();
         let cancel = crate::proc::Cancel::default();
         let stop = cancel.clone();
+        let tier0 = warpspec_interp::Cancel::default();
+        let usable = tier0.clone();
         speculative = Some(Speculative {
             run: Some(std::thread::spawn(move || {
-                generate_for(&plan, &Backend::Cpu, true, Run::Speculative(&stop))
+                let outcome = generate_for(&plan, &Backend::Cpu, true, Run::Speculative(&stop));
+                // a generation the check can adopt ends tier 0's race with it
+                if outcome
+                    .as_ref()
+                    .is_ok_and(|g| !g.generated.effects.any_skipped())
+                {
+                    usable.cancel();
+                }
+                outcome
             })),
             cancel,
+            tier0,
         });
     }
     let setup = GpuSetup {
@@ -1343,13 +1369,22 @@ pub(crate) fn prepare(
     // and it skipped nothing; its deferred cache writes publish only now that the CPU path is
     // selected. Otherwise this check's own run prints and writes, once. A GPU check drops the
     // speculative thread without touching the cache
-    let generation = match speculative
-        .filter(|_| zero)
-        .and_then(Speculative::finish)
-        .and_then(|outcome| match outcome {
-            Ok(g) => adopt_speculative(g, &plan, &backend, zero).map(Ok),
-            Err(f) => Some(Err(f)),
-        }) {
+    let outcome = match (speculative.filter(|_| zero), race) {
+        (Some(s), Some(race)) => {
+            let tier0 =
+                |ready| crate::interp::race(race, opts, check_generator, report, after, ready);
+            match s.race(tier0) {
+                Raced::Tier0(v) => return Ok(Prep::Settled(v)),
+                Raced::Generation(outcome) => outcome.map(|o| o.map(|g| *g)),
+            }
+        }
+        (Some(s), None) => s.finish(),
+        (None, _) => None,
+    };
+    let generation = match outcome.and_then(|outcome| match outcome {
+        Ok(g) => adopt_speculative(g, &plan, &backend, zero).map(Ok),
+        Err(f) => Some(Err(f)),
+    }) {
         Some(g) => g,
         // constants that need what a skipped effect gives, such as IOExec's output, build
         // only by performing it; a print or write the build skipped changes nothing it
@@ -1724,14 +1759,73 @@ struct Generation {
     pending: PendingPublish,
 }
 
-/// The CPU's generation running beside the GPU probe. Dropped unused, it kills the generator
-/// and joins the thread, so its scratch space is gone and no generator outlives the choice
+/// The CPU's generation running beside the GPU probe, or beside tier 0's race. Dropped
+/// unused, it kills the generator and joins the thread, so its scratch space is gone and no
+/// generator outlives the choice
 struct Speculative {
     run: Option<std::thread::JoinHandle<Result<Generation, generator::Failed>>>,
     cancel: crate::proc::Cancel,
+    /// What gives tier 0's race up once the generation is one the check can adopt
+    tier0: warpspec_interp::Cancel,
 }
 
+/// Who answered a race between tier 0 and the CPU's generation
+enum Raced {
+    /// Tier 0 reached a verdict first, and the generation was dropped
+    Tier0(Verdict),
+    /// Tier 0 handed the spec on, and this is the generation's outcome, as
+    /// [`Speculative::finish`] gives it
+    Generation(Option<Result<Box<Generation>, generator::Failed>>),
+}
+
+/// The share of the memory available as a race starts that the generator may hold resident
+/// while tier 0 races it, and the most it may hold however much is available: past either
+/// the generator is killed and tier 0 checks on alone, as a generator enumerating a large set
+/// can grow by gigabytes a second
+const RACE_GENERATOR_SHARE: u64 = 4;
+const RACE_GENERATOR_MAX: u64 = 2 << 30;
+/// How often the race reads what the generator holds
+const RACE_WATCH_EVERY: Duration = Duration::from_millis(100);
+
 impl Speculative {
+    /// Runs `tier0` on this thread, handing it what gives it up once the generation is ready:
+    /// its verdict when it reaches one first, which drops the generation, else the
+    /// generation's outcome once it is done. While tier 0 runs, a generator that grows past
+    /// [`RACE_GENERATOR_SHARE`] of the memory available, or [`RACE_GENERATOR_MAX`], is killed; should tier 0 hand the
+    /// spec on after that, the outcome is none, so the check runs its own generation, as
+    /// before the race
+    fn race(
+        self,
+        tier0: impl FnOnce(warpspec_interp::Cancel) -> Result<Option<Verdict>, Stop>,
+    ) -> Raced {
+        let cap = warpspec_host::memory::available()
+            .map(|a| (a / RACE_GENERATOR_SHARE).min(RACE_GENERATOR_MAX));
+        let (done, watch) = std::sync::mpsc::channel::<()>();
+        let watched = self.cancel.clone();
+        let watchdog = cap.map(|cap| {
+            std::thread::spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    watch.recv_timeout(RACE_WATCH_EVERY)
+                {
+                    if watched.child_resident().is_some_and(|r| r > cap) {
+                        watched.cancel();
+                        return true;
+                    }
+                }
+                false
+            })
+        });
+        let answer = tier0(self.tier0.clone());
+        drop(done);
+        let killed = watchdog.is_some_and(|w| w.join().unwrap_or(false));
+        match answer {
+            Ok(Some(v)) => Raced::Tier0(v),
+            Err(s) => Raced::Tier0(Verdict::Stopped(s)),
+            Ok(None) if killed => Raced::Generation(None),
+            Ok(None) => Raced::Generation(self.finish().map(|o| o.map(Box::new))),
+        }
+    }
+
     /// Its outcome once the generator is done, when that stands for a run that performs the
     /// constants' prints and writes: it had none to skip
     fn finish(mut self) -> Option<Result<Generation, generator::Failed>> {

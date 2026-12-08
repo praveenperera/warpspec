@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hashbrown::HashTable;
@@ -18,18 +20,59 @@ use crate::ir::Expr;
 use crate::list::List;
 use crate::live::{self, Plan, Recorder};
 use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant, StartupKind};
-use crate::value::{self, Atom, Budget, Items, Lazy, Value};
+use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
 
 /// When the interpreter gives a search up for the compiled pipeline
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Limits {
     /// The most distinct states it keeps
     pub max_distinct: Option<u64>,
     /// The longest it searches
     pub max_elapsed: Option<Duration>,
+    /// What gives it up from another thread
+    pub cancel: Option<Cancel>,
     /// The memory it may hold, past which it stops with [`Stop::Memory`]
     pub memory: MemoryLimit,
 }
+
+impl Limits {
+    /// Why a search that ran out of time stopped: given up, or past its time limit
+    fn passed(&self) -> String {
+        if self.cancel.as_ref().is_some_and(Cancel::cancelled) {
+            "given up by its caller".to_string()
+        } else {
+            format!(
+                "longer than {} ms",
+                self.max_elapsed.unwrap_or_default().as_millis()
+            )
+        }
+    }
+}
+
+/// Gives a search up from another thread: once cancelled, the search stops with
+/// [`Stop::Limit`] within a few thousand evaluation steps, as it does past its time limit
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    /// Gives the search up
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the search was given up
+    pub fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl PartialEq for Cancel {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Cancel {}
 
 /// The memory a search may hold, checked against what the process holds as the search keeps
 /// states and as evaluation builds a large value (on Linux; elsewhere the search has no
@@ -634,9 +677,12 @@ fn node_id(index: usize) -> R<u32> {
 
 /// Checks `prog` on a thread whose stack is `stack` bytes deep, giving up past `limits`
 pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop> {
-    let deadline = limits.max_elapsed.map(|d| Instant::now() + d);
-    let m = Machine::with_limits(prog, deadline, limits.memory, stack);
-    let r = run_with(&m, prog, limits);
+    let cutoff = Cutoff {
+        deadline: limits.max_elapsed.map(|d| Instant::now() + d),
+        cancel: limits.cancel.clone(),
+    };
+    let m = Machine::with_limits(prog, cutoff, limits.memory, stack);
+    let r = run_with(&m, prog, limits.clone());
     // evaluation that stopped short of the memory it may hold stopped for it, whatever it
     // was evaluating and whatever caught the fault on the way out
     if let Some(why) = m.memory.stopped()
@@ -646,10 +692,7 @@ pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop>
     }
     // evaluation that gives up at the deadline passed the limit, whatever it was evaluating
     let (verdict, stats, trace, under_symmetry) = r.map_err(|e| match e {
-        Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => Stop::Limit(format!(
-            "longer than {} ms",
-            limits.max_elapsed.unwrap_or_default().as_millis()
-        )),
+        Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => Stop::Limit(limits.passed()),
         e => e,
     })?;
     Ok(Report {
@@ -860,7 +903,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         pool: Pool::default(),
         perms,
         stats: Stats::default(),
-        limits,
+        limits: limits.clone(),
         start,
         limit: None,
         full: false,
@@ -1515,13 +1558,19 @@ impl<'m, 'p> Search<'m, 'p> {
         self.nodes.last().map_or(1, |n| n.level.max(1))
     }
 
+    /// Whether the search ran past its time limit, or was given up
+    fn out_of_time(&self) -> bool {
+        self.limits
+            .max_elapsed
+            .is_some_and(|d| self.start.elapsed() > d)
+            || self.limits.cancel.as_ref().is_some_and(Cancel::cancelled)
+    }
+
     /// Stops the search past its limits
     fn within_limits(&mut self) -> R<()> {
-        let why = match (self.limits.max_distinct, self.limits.max_elapsed) {
-            (Some(n), _) if self.nodes.len() as u64 > n => format!("more than {n} distinct states"),
-            (_, Some(d)) if self.start.elapsed() > d => {
-                format!("longer than {} ms", d.as_millis())
-            }
+        let why = match self.limits.max_distinct {
+            Some(n) if self.nodes.len() as u64 > n => format!("more than {n} distinct states"),
+            _ if self.out_of_time() => self.limits.passed(),
             _ => return Ok(()),
         };
         self.limit = Some(why.clone());
@@ -1567,10 +1616,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 if let Some(n) = past {
                     *n += 1;
                     // a count that would hold tier 0 past its time is not one it knows
-                    let late = this
-                        .limits
-                        .max_elapsed
-                        .is_some_and(|d| this.start.elapsed() > d);
+                    let late = this.out_of_time();
                     if late {
                         *past = None;
                     }
