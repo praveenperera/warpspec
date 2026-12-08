@@ -208,11 +208,11 @@ fn pruned_0(s: &State, it: &[u64]) -> u32 {
     if !(v52) {
         return 1;
     }
+    if !((!(true) || (!(true) || (v55 < 12)))) {
+        return PRUNED_PROPERTY | INV_OVERFLOW | 1;
+    }
     if !((!(true) || (!(true) || (v60)))) {
         return PRUNED_PROPERTY | INV_EVAL_ERROR | 1;
-    }
-    if !((!(v64) || (!(true) || (v55 < 12)))) {
-        return PRUNED_PROPERTY | INV_OVERFLOW | 1;
     }
     if !(v64) {
         return PRUNED_PROPERTY | 1;
@@ -722,11 +722,7 @@ pub mod live {
             let v128: i64 = (v127 as i64) + 1;
             let v129: i64 = (v126 & 0xf) as i64;
             let v130: bool = v128 <= v129;
-            let v131: u64 = v126.wrapping_shr(((4 + 5 * (v128 - 1)) as u32)) & 0x1f;
-            let v132: i64 = (v131 as i64) + -16;
-            let v133: bool = v132 == 1i64;
-            let v134: bool = !v133;
-            if !((!(true) || (!(true) || (v130))) && (!(v134) || (!(true) || (v125 < 12)))) {
+            if !((!(true) || (!(true) || (v125 < 12))) && (!(true) || (!(true) || (v130)))) {
                 return 1;
             }
             if true {
@@ -747,15 +743,11 @@ pub mod live {
             let v128: i64 = (v127 as i64) + 1;
             let v129: i64 = (v126 & 0xf) as i64;
             let v130: bool = v128 <= v129;
-            let v131: u64 = v126.wrapping_shr(((4 + 5 * (v128 - 1)) as u32)) & 0x1f;
-            let v132: i64 = (v131 as i64) + -16;
-            let v133: bool = v132 == 1i64;
-            let v134: bool = !v133;
+            if !(!(true) || (!(true) || (v125 < 12))) {
+                return FAULT_OVERFLOW;
+            }
             if !(!(true) || (!(true) || (v130))) {
                 return FAULT_EVAL;
-            }
-            if !(!(v134) || (!(true) || (v125 < 12))) {
-                return FAULT_OVERFLOW;
             }
         }
         0
@@ -773,15 +765,11 @@ pub mod live {
             let v128: i64 = (v127 as i64) + 1;
             let v129: i64 = (v126 & 0xf) as i64;
             let v130: bool = v128 <= v129;
-            let v131: u64 = v126.wrapping_shr(((4 + 5 * (v128 - 1)) as u32)) & 0x1f;
-            let v132: i64 = (v131 as i64) + -16;
-            let v133: bool = v132 == 1i64;
-            let v134: bool = !v133;
+            if !(!(true) || (!(true) || (v125 < 12))) {
+                return FAULT_OVERFLOW;
+            }
             if !(!(true) || (!(true) || (v130))) {
                 return FAULT_EVAL;
-            }
-            if !(!(v134) || (!(true) || (v125 < 12))) {
-                return FAULT_OVERFLOW;
             }
         }
         0

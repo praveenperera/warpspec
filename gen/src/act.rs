@@ -221,16 +221,16 @@ impl<'a> Gen<'a> {
                     br.family.len(),
                     br.effects.run().len(),
                 );
-                for (code, kind) in &br.checks {
+                for (i, (code, kind)) in br.checks.iter().enumerate() {
                     if kind.overflows()
                         && code != "true"
                         && !br
                             .err_at
                             .iter()
-                            .any(|(eo, _, _, _, _, ek)| eo == code && ek == kind)
+                            .any(|(eo, _, _, _, _, ek, _)| eo == code && ek == kind)
                     {
                         br.err_at
-                            .push((code.clone(), pos.0, pos.1, pos.2, pos.3, *kind));
+                            .push((code.clone(), pos.0, pos.1, pos.2, pos.3, *kind, i));
                     }
                 }
                 br.dead = true;
@@ -288,6 +288,7 @@ impl<'a> Gen<'a> {
     fn guard_expr(&self, mut br: Cx, env: &Env<'a>, e: &'a Ast) -> R<Option<Cx>> {
         br.used_prime = false;
         let truncs = br.truncs;
+        let cut_from = br.cut.len();
         let (v, seen) = self.ev_watching(&mut br, env, e)?;
         match v {
             // the cap that cut the Append short also bounds its length, so a guard such as
@@ -299,7 +300,7 @@ impl<'a> Gen<'a> {
                     .into(),
             ),
             Some(v @ V::C(CV::Bool(_))) => {
-                self.raise_folded_cuts(&mut br, &seen);
+                self.raise_folded_cuts_from(&mut br, &seen, cut_from);
                 self.guard(br, v)
             }
             Some(v) => self.guard(br, v),
@@ -321,20 +322,6 @@ impl<'a> Gen<'a> {
             o.extend(seen.iter().cloned());
         }
         Ok((r?, seen))
-    }
-
-    /// Raises the cut of each value an Append cut short that a guard or IF condition, which
-    /// folded to a constant, read through the variables `seen` it read primed: the cap that cut
-    /// it, such as `Len(s') > N` past a cap of N, can decide the fold alone, so TLC may find
-    /// the other value, and the run stops where the guards before it hold
-    fn raise_folded_cuts(&self, br: &mut Cx, seen: &BTreeSet<String>) {
-        let held: Vec<V> = seen
-            .iter()
-            .filter_map(|n| br.assigns.get(n).cloned())
-            .collect();
-        self.raise_cuts(br, |stmts, t| {
-            held.iter().any(|v| crate::stage::v_reads(stmts, v, t))
-        });
     }
 
     /// Evaluates `e` in branch `br`, or ends the branch at a TLA+ evaluation error, which TLC
@@ -1791,10 +1778,15 @@ impl<'a> Gen<'a> {
         for (c, x) in arms {
             let Some(mut b0) = rest.take() else { break };
             b0.used_prime = false;
-            let Some(cv) = self.ev_branch(&mut b0, env, c)? else {
+            let cut_from = b0.cut.len();
+            let (cv, seen) = self.ev_watching(&mut b0, env, c)?;
+            let Some(cv) = cv else {
                 out.push(b0);
                 return Ok(out.into());
             };
+            if let V::C(CV::Bool(_)) = cv {
+                self.raise_folded_cuts_from(&mut b0, &seen, cut_from);
+            }
             let used = b0.used_prime;
             // a constant condition leaves one live side, which keeps the errors raised
             // so far, so the other side is dropped rather than kept as a dead branch
@@ -2236,12 +2228,13 @@ impl<'a> Gen<'a> {
         let mut b0 = br;
         b0.act.fixed = true;
         b0.used_prime = false;
+        let cut_from = b0.cut.len();
         let (cv, seen) = self.ev_watching(&mut b0, env, c)?;
         let Some(cv) = cv else {
             return Ok(vec![b0].into());
         };
         if let V::C(CV::Bool(_)) = cv {
-            self.raise_folded_cuts(&mut b0, &seen);
+            self.raise_folded_cuts_from(&mut b0, &seen, cut_from);
         }
         let other = |b1: Cx| match b {
             Some(b) => self.enumerate_cont(b, env, b1, cont),

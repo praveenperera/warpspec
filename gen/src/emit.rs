@@ -174,14 +174,24 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         .map(|c| c.ix)
         .filter(|&i| sl.cx.checks.get(i).is_some_and(|(_, k)| k.overflows()))
         .collect();
-    // each error check, each successor left incomplete, and each check of a value cut short,
-    // in the order the conjunction evaluates them, so the first that fails names both the
-    // fault and the site, and an error that reads a cut value leaves the cut's site; they all
-    // come before any pruning, as what the pruning reads of a value cut short is wrong, and
-    // TLC rejects an incomplete successor before its constraints
+    let err_at_ix: BTreeSet<usize> = sl
+        .cx
+        .err_at
+        .iter()
+        .map(|e| e.6)
+        .filter(|&i| sl.cx.checks.get(i).is_some_and(|(_, k)| k.overflows()))
+        .collect();
+    // each error check, each successor left incomplete, each check of a value cut short, and
+    // each early-stop semantic/form overflow, in the order the conjunction evaluates them, so
+    // the first that fails names both the fault and the site, and a later error or pruning
+    // cannot precede a value warpspec could not represent
     let stops_at = |i: usize| {
         let k = sl.cx.checks[i].1;
-        k.raises() || k == Kind::Incomplete || cut_at.contains(&i)
+        k.raises()
+            || k == Kind::Incomplete
+            || k.class() == crate::stage::CheckClass::Overflow(crate::stage::Why::Form)
+            || cut_at.contains(&i)
+            || err_at_ix.contains(&i)
     };
     let pick_stops = |range: std::ops::Range<usize>| -> Vec<(String, Kind, u64)> {
         range

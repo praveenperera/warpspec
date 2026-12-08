@@ -1639,13 +1639,14 @@ impl<'a> Gen<'a> {
     ) -> R<Vec<Walked<'a>>> {
         let mut b0 = br;
         let outer = std::mem::replace(&mut b0.used_prime, false);
+        let cut_from = b0.cut.len();
         let (cv, seen) = self.ev_watching(&mut b0, env, c)?;
         let Some(cv) = cv else {
             b0.used_prime |= outer;
             return Ok(vec![(b0, None)]);
         };
         if let V::C(CV::Bool(_)) = cv {
-            self.raise_folded_cuts(&mut b0, &seen);
+            self.raise_folded_cuts_from(&mut b0, &seen, cut_from);
         }
         match cv {
             V::C(CV::Bool(true)) => {

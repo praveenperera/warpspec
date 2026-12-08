@@ -6690,7 +6690,7 @@ fn compile_staged(
         // each error with whether it is raised inside an action composition
         type Errs = Vec<(String, stage::Kind, bool)>;
         let mut at: BTreeMap<(usize, usize, usize, usize), Errs> = BTreeMap::new();
-        for (i, (ok, np, nq, nf, ne, k)) in b.err_at.iter().enumerate() {
+        for (i, (ok, np, nq, nf, ne, k, _)) in b.err_at.iter().enumerate() {
             if b.dead || (*np, *nq, *nf, *ne) != full {
                 let composed = b.composed_err_from.is_some_and(|c| c <= i);
                 at.entry((*np, *nq, *nf, *ne)).or_default().push((

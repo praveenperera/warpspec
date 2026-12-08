@@ -667,7 +667,7 @@ impl<'a> Gen<'a> {
                 self.check(
                     cx,
                     "false".into(),
-                    overflow(Why::Value, "\\in", "a set TLC may search in either order"),
+                    overflow(Why::Form, "\\in", "a set TLC may search in either order"),
                 );
                 x.holds_in(m.s, &self.order)
             }
@@ -779,7 +779,7 @@ impl<'a> Gen<'a> {
             self.check(
                 cx,
                 bv(&ok)?,
-                overflow(Why::Value, "\\in", "a set TLC may search in either order"),
+                overflow(Why::Form, "\\in", "a set TLC may search in either order"),
             );
         }
         Ok(())
@@ -1002,7 +1002,7 @@ impl<'a> Gen<'a> {
                 cx,
                 bv(&ok)?,
                 overflow(
-                    Why::Value,
+                    Why::Form,
                     "\\subseteq",
                     "members TLC may test in either order",
                 ),
@@ -1126,7 +1126,7 @@ impl<'a> Gen<'a> {
                 cx,
                 bv(&ok)?,
                 overflow(
-                    Why::Value,
+                    Why::Form,
                     "\\subseteq",
                     "members TLC may test in either order",
                 ),
@@ -1151,7 +1151,7 @@ impl<'a> Gen<'a> {
             IntDomain::Listed | IntDomain::Record => return Ok(()),
             IntDomain::Interval => Kind::Error(Raise::Core),
             IntDomain::Unknown => overflow(
-                Why::Value,
+                Why::Form,
                 "EXCEPT",
                 "a key a function built on an interval takes for an integer",
             ),
@@ -1235,7 +1235,7 @@ impl<'a> Gen<'a> {
             (stop, Kind::Error(Raise::Core)),
             (
                 odd,
-                overflow(Why::Value, "\\in", "a set TLC may search in either order"),
+                overflow(Why::Form, "\\in", "a set TLC may search in either order"),
             ),
         ] {
             if vs.is_empty() {

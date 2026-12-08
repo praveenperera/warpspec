@@ -2755,7 +2755,7 @@ impl<'a> Gen<'a> {
                         let kind = if sorted {
                             Kind::Error(crate::stage::Raise::Core)
                         } else {
-                            overflow(Why::Value, "comparison", "values it orders")
+                            overflow(Why::Form, "comparison", "values it orders")
                         };
                         self.check(cx, bv(&ok)?, kind);
                     }
@@ -2768,7 +2768,7 @@ impl<'a> Gen<'a> {
                             let kind = if sorted && ms.len() == 2 {
                                 Kind::Error(crate::stage::Raise::Core)
                             } else {
-                                overflow(Why::Value, "comparison", "values it orders")
+                                overflow(Why::Form, "comparison", "values it orders")
                             };
                             let ok = self.not(cx, err)?;
                             self.check(cx, bv(&ok)?, kind);

@@ -263,7 +263,7 @@ struct Outer {
     stmts: Vec<crate::stage::Stmt>,
     checks: Vec<(String, Kind)>,
     check_ix: HashMap<(String, CheckClass), CheckIx>,
-    err_at: Vec<(String, usize, usize, usize, usize, Kind)>,
+    err_at: Vec<(String, usize, usize, usize, usize, Kind, usize)>,
     cut: Vec<Cut>,
     truncs: usize,
     effects: crate::rt::Effects,
