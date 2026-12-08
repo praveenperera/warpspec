@@ -229,9 +229,12 @@ fn a_search_past_the_limit_is_promoted_to_the_compiled_model() {
 
 #[test]
 fn forcing_the_interpreter_stops_on_what_it_does_not_evaluate() {
-    // a liveness property under SYMMETRY, which auto leaves to the compiled model
+    // a liveness property with no tableau under SYMMETRY checked over its orbits, which auto
+    // leaves to the compiled model
     let s = "cli/tests/specs/tier0_liveness/SymLive.tla";
-    let out = tier0(&["check", s, "--cpu", "--no-cache", "--json"])
+    let c = "cli/tests/specs/tier0_liveness/SymLiveOrbits.cfg";
+    let orbits = "--unsafe-symmetry-liveness";
+    let out = tier0(&["check", s, c, "--cpu", "--no-cache", "--json", orbits])
         .output()
         .expect("run warpspec");
     let v = json(&out);
@@ -239,7 +242,7 @@ fn forcing_the_interpreter_stops_on_what_it_does_not_evaluate() {
     assert_eq!(v["result"], "ok", "{v}");
     assert_eq!(counts(&v), (3, 4, 3));
 
-    let out = tier0(&["check", s, "--cpu-backend", "interp", "--json"])
+    let out = tier0(&["check", s, c, "--cpu-backend", "interp", "--json", orbits])
         .output()
         .expect("run warpspec");
     let v = json(&out);

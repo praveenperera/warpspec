@@ -283,9 +283,9 @@ fn leak_liveness(l: &LiveMeta) -> &'static LivenessTables {
         n_action: action.len(),
         checks: checks.as_ptr(),
         n_checks: checks.len(),
-        // the JIT runs no model with a VIEW, whose tableaux alone read these
-        tableau_atoms: std::ptr::null(),
-        n_tableau_atoms: 0,
+        // under a VIEW, the atoms `live_tableau` evaluates on each successor; empty otherwise
+        tableau_atoms: Vec::leak(l.tableau_atoms.clone()).as_ptr(),
+        n_tableau_atoms: l.tableau_atoms.len(),
     }))
 }
 
@@ -469,11 +469,15 @@ fn install_ready(ready: Ready) -> Result<()> {
             ));
         }
     };
-    // TLC checks PROPERTIES under a VIEW on its graph of views, whose tableau atoms only the
-    // rustc runner tests alone (`live_tableau`), so the generator never lowers such a model
-    if view && !liveness.is_null() {
+    // TLC checks PROPERTIES under a VIEW on its graph of views, testing only the tableaux's
+    // atoms on each successor, which `live_tableau` evaluates alone
+    let live_tableau = live.as_ref().and_then(LiveModel::tableau_entry);
+    if let (true, Some(Liveness::Lowered(tables))) = (view, &meta.liveness)
+        && !tables.tableau_atoms.is_empty()
+        && live_tableau.is_none()
+    {
         return Err(eyre!(
-            "the model checks liveness PROPERTIES under its VIEW, which only the rustc runner does"
+            "the model checks liveness PROPERTIES under its VIEW and its compiled atoms do not test the tableaux's alone"
         ));
     }
     let (var_names, n_vars) = leak_names(desc.layout.var_names());
@@ -529,8 +533,8 @@ fn install_ready(ready: Ready) -> Result<()> {
         overflow_slot: Some(overflow_slot),
         overflow_fault: Some(overflow_fault),
         action_fault: jit._live.as_ref().and_then(LiveModel::step_fault_entry),
-        // the JIT runs no liveness pass under a VIEW, the only one that tests tableau atoms alone
-        live_tableau: None,
+        // under a VIEW only: the runner tests the tableaux's atoms alone on each successor
+        live_tableau: if view { live_tableau } else { None },
         init_error: leak_str(&image_meta.init_error),
         runtime: match &meta.runtime {
             Some(rt) => Box::leak(Box::new(ModelRuntime {

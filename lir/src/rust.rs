@@ -336,7 +336,8 @@ struct LiveCode {
     step_atoms: u64,
     /// `state` and `step`, renamed `live_state` and `live_step`, with `out` given its length,
     /// `step_fault`, renamed `live_step_fault`, `init`, renamed `live_init` with `out` given its
-    /// length, and `atom_fault`, renamed `live_atom_fault`, where the model has them
+    /// length, `atom_fault`, renamed `live_atom_fault`, and, under a VIEW, `tableau`, renamed
+    /// `live_tableau` with `out` given its length, where the model has them
     fns: Vec<(ItemFn, Sig)>,
     tables: BTreeMap<String, Table>,
 }
@@ -374,6 +375,15 @@ impl LiveCode {
             tables.insert(
                 key.to_string(),
                 table(get(n)?).map_err(|e| format!("{n}: {e}"))?,
+            );
+        }
+        // the state atoms TLC's tableaux read, which only a VIEW's graph tests apart from the
+        // rest; a model generated before it lacks them
+        let view = m.consts.contains_key("VIEW") && m.int_const("VIEW")? != 0;
+        if view && let Some(e) = consts.get("TABLEAU_ATOMS") {
+            tables.insert(
+                "tableau_atoms".to_string(),
+                table(e).map_err(|e| format!("TABLEAU_ATOMS: {e}"))?,
             );
         }
         let mut fns = Vec::new();
@@ -434,6 +444,32 @@ impl LiveCode {
                     _ => None,
                 })
                 .ok_or_else(|| "live::init has no out parameter".to_string())?;
+            *out.ty = syn::parse_str::<Type>(&format!("&mut [u64; {}]", words(state_atoms)))
+                .map_err(|e| e.to_string())?;
+            let sig = m.sig(&f)?;
+            fns.push((f, sig));
+        }
+        // the tableaux's atoms alone, which TLC tests on each successor under a VIEW
+        if view
+            && tables.contains_key("tableau_atoms")
+            && let Some(f) = items.iter().find_map(|it| match it {
+                Item::Fn(f) if f.sig.ident == "tableau" => Some(f),
+                _ => None,
+            })
+        {
+            let mut f = (*f).clone();
+            f.sig.ident = syn::Ident::new("live_tableau", f.sig.ident.span());
+            let out = f
+                .sig
+                .inputs
+                .iter_mut()
+                .find_map(|a| match a {
+                    FnArg::Typed(pt) if matches!(&*pt.pat, Pat::Ident(i) if i.ident == "out") => {
+                        Some(pt)
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| "live::tableau has no out parameter".to_string())?;
             *out.ty = syn::parse_str::<Type>(&format!("&mut [u64; {}]", words(state_atoms)))
                 .map_err(|e| e.to_string())?;
             let sig = m.sig(&f)?;

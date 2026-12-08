@@ -16,7 +16,7 @@ use crate::eval::{
     Binding, Closure, Ctx, Defer, Deferral, Effects, Env, LetFrom, Machine, let_frame, lookup, push,
 };
 use crate::ir::{Expr, Slot, Temporal};
-use crate::load::op_levels;
+use crate::load::{SymmetryLiveness, op_levels};
 use crate::value::Value;
 
 /// How a formula reads the behavior
@@ -70,6 +70,9 @@ pub(crate) struct Plan<'p> {
     pub fair: Vec<Fair>,
     /// Each check's PROPERTY and tableau, in the order they are checked
     pub checks: Vec<(String, Tableau)>,
+    /// The PROPERTIES with a check that needs a tableau, in the cfg's order, as the generator
+    /// lists them for a SYMMETRY (`UnderSymmetry`)
+    pub tableau_props: Vec<String>,
 }
 
 /// The refusal of PROPERTYs whose temporal conjuncts all fold to TRUE
@@ -97,11 +100,18 @@ impl<'p> Plan<'p> {
         let r = Build::new(m).and_then(|b| b.plan());
         m.effects.set(was);
         let plan = r?;
-        if plan.is_some() {
-            if prog.symmetry.is_some() {
+        if let Some(p) = &plan {
+            // over every state the checks are the spec's without SYMMETRY, which the search
+            // makes once a search by orbits has given the counts and the safety verdicts;
+            // over the orbits, as TLC checks them, only a check needing no tableau is, and
+            // only the compiled pipeline checks that graph
+            if prog.symmetry.is_some()
+                && prog.symmetry_liveness == SymmetryLiveness::Orbits
+                && p.tableau_props.is_empty()
+            {
                 return Err(refuse(
-                    "temporal PROPERTIES under a SYMMETRY, which the compiled pipeline checks \
-                     over every state",
+                    "temporal PROPERTIES under a SYMMETRY checked over its orbits, as TLC \
+                     checks them, which the compiled pipeline does",
                 ));
             }
             if prog.view.is_some() {
@@ -172,6 +182,12 @@ impl<'m, 'p> Build<'m, 'p> {
         if checks_tf.is_empty() {
             return Err(tautology());
         }
+        let mut tableau_props: Vec<String> = Vec::new();
+        for (name, f) in &checks_tf {
+            if !f.tableau_free() && !tableau_props.contains(name) {
+                tableau_props.push(name.clone());
+            }
+        }
         let (mut used_st, mut used_sp) = (BTreeSet::new(), BTreeSet::new());
         for (_, f) in &checks_tf {
             f.atoms(&mut used_st, &mut used_sp);
@@ -208,6 +224,7 @@ impl<'m, 'p> Build<'m, 'p> {
             used_step: used_sp.into_iter().collect(),
             fair,
             checks,
+            tableau_props,
         }))
     }
 

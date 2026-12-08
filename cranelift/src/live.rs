@@ -1,5 +1,5 @@
 //! `live_state` and `live_step`: the liveness pass's atoms, which set one bit per atom that
-//! holds in a state or on a step
+//! holds in a state or on a step, and, under a VIEW, `live_tableau`, the tableaux's atoms alone
 //!
 //! Only a model whose PROPERTIES need the liveness pass has them, and only that pass calls
 //! them, so they are compiled apart from [`crate::CompiledModel`], as the generated Rust
@@ -19,6 +19,8 @@ const FAULT: &str = "live_step_fault";
 const INIT: &str = "live_init";
 /// The optional export that tells one atom's errors apart
 const ATOM_FAULT: &str = "live_atom_fault";
+/// The export, under a VIEW, that evaluates the tableaux's state atoms alone
+const TABLEAU: &str = "live_tableau";
 
 /// `live_state(ctx, s, init, out)`: sets bit k of `out` when state atom k holds in `s`, an
 /// initial state when `init` is set; returns 0, or 1 + the index of an atom whose evaluation
@@ -39,6 +41,10 @@ pub type LiveInitFn = unsafe extern "C" fn(*mut c_void, *const u64, *mut u64) ->
 /// `k`, the state atoms counted first: a state atom on `s`, a step atom on `s -> t`; 0 when
 /// none does. `ctx` is ignored, as [`LiveStateFn`]'s
 pub type LiveAtomFaultFn = unsafe extern "C" fn(*mut c_void, *const u64, *const u64, u32) -> u32;
+/// `live_tableau(ctx, s, out)`: sets bit k of `out` for each state atom k the tableaux read
+/// that holds in `s`, evaluating no other atom; returns as [`LiveStateFn`] on a state that is
+/// not initial. `ctx` is ignored, as [`LiveStateFn`]'s
+pub type LiveTableauFn = unsafe extern "C" fn(*mut c_void, *const u64, *mut u64) -> u32;
 
 /// A model's liveness atoms, compiled to native code
 pub struct LiveModel {
@@ -51,6 +57,7 @@ pub struct LiveModel {
     step_fault: Option<LiveStepFaultFn>,
     init: Option<LiveInitFn>,
     atom_fault: Option<LiveAtomFaultFn>,
+    tableau: Option<LiveTableauFn>,
 }
 
 // SAFETY: as CompiledModel's: the code is immutable once finalized
@@ -142,24 +149,30 @@ impl LiveImage {
                 ));
             }
         }
-        let init = live.funcs.iter().find(|f| f.name == INIT);
-        if let Some(f) = init {
+        // `live_init` and `live_tableau` both read one state and write the state atoms' bits
+        let one_state = |name: &'static str| -> Result<bool, Error> {
+            let Some(f) = live.funcs.iter().find(|f| f.name == name) else {
+                return Ok(false);
+            };
             let got: Vec<(Pass, Ty)> = f
                 .params
                 .iter()
                 .map(|p| Some((p.pass, f.locals.get(p.local.0 as usize)?.ty.clone())))
                 .collect::<Option<_>>()
-                .ok_or_else(|| Error::new(INIT, "a parameter local undeclared"))?;
+                .ok_or_else(|| Error::new(name, "a parameter local undeclared"))?;
             if f.sink
                 || f.ret != Ty::Int(Int::U32)
                 || got != [(Pass::Ref, state.clone()), (Pass::RefMut, words(sw))]
             {
                 return Err(Error::new(
-                    INIT,
+                    name,
                     "not the signature the liveness pass calls",
                 ));
             }
-        }
+            Ok(true)
+        };
+        let init = one_state(INIT)?;
+        let tableau = one_state(TABLEAU)?;
         let atom_fault = live.funcs.iter().find(|f| f.name == ATOM_FAULT);
         if let Some(f) = atom_fault {
             let got: Vec<(Pass, Ty)> = f
@@ -187,8 +200,11 @@ impl LiveImage {
         if fault.is_some() {
             exports.push(Export::abi(FAULT));
         }
-        if init.is_some() {
+        if init {
             exports.push(Export::abi(INIT));
+        }
+        if tableau {
+            exports.push(Export::abi(TABLEAU));
         }
         if atom_fault.is_some() {
             exports.push(Export::abi(ATOM_FAULT));
@@ -246,6 +262,12 @@ impl LiveImage {
             .then(|| jit.ptr(ATOM_FAULT))
             .transpose()?
             .map(|p| unsafe { std::mem::transmute::<*const u8, LiveAtomFaultFn>(p) });
+        // SAFETY: as above
+        let tableau = jit
+            .has(TABLEAU)
+            .then(|| jit.ptr(TABLEAU))
+            .transpose()?
+            .map(|p| unsafe { std::mem::transmute::<*const u8, LiveTableauFn>(p) });
         Ok(LiveModel {
             _code: jit.code,
             words: self.words,
@@ -256,6 +278,7 @@ impl LiveImage {
             step_fault,
             init,
             atom_fault,
+            tableau,
         })
     }
 
@@ -325,6 +348,22 @@ impl LiveModel {
     /// tells one atom's errors apart
     pub fn atom_fault_entry(&self) -> Option<LiveAtomFaultFn> {
         self.atom_fault
+    }
+
+    /// The raw `live_tableau`, valid while `self` lives, for a model with a VIEW whose
+    /// tableaux read state atoms
+    pub fn tableau_entry(&self) -> Option<LiveTableauFn> {
+        self.tableau
+    }
+
+    /// Ors the state atoms the tableaux read that hold in `s` into `out`, evaluating no other
+    /// atom; None for a model without `live_tableau`, else as [`LiveModel::live_state`]
+    pub fn live_tableau(&self, s: &[u64], out: &mut [u64]) -> Option<u32> {
+        assert_eq!(s.len(), self.words, "a state of the model's width");
+        assert_eq!(out.len(), self.state_words, "a word per 64 state atoms");
+        // SAFETY: `s` holds one state and `out` every state atom's bit
+        self.tableau
+            .map(|f| unsafe { f(std::ptr::null_mut(), s.as_ptr(), out.as_mut_ptr()) })
     }
 
     /// The `FAULT_*` code of the first check that fails in atom `k`, the state atoms counted

@@ -42,10 +42,10 @@ use std::path::{Path, PathBuf};
 
 pub use check::{
     InitCount, InitStep, InitTotals, InvariantErrorAt, Lasso, Limits, MemoryLimit, NextCause,
-    PropertyKind, Pruner, Replay, Report, Stats, Stop, Trace, Verdict,
+    PropertyKind, Pruner, Replay, Report, Stats, Stop, Trace, UnderSymmetry, Verdict,
 };
 pub use java::EffectPolicy;
-pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, Options};
+pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, Options, SymmetryLiveness};
 
 /// Loads and checks the spec `spec` under the cfg `cfg`, on a thread of its own with a stack
 /// deep enough for recursive definitions, or as deep as the address-space limit in `limits`

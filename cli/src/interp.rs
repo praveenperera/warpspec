@@ -37,6 +37,7 @@ use crate::outcome::{
 };
 use crate::report::Draft;
 use crate::runtime;
+use crate::symmetry_liveness::{SymmetryLiveness, SymmetryRun, UnderSymmetry};
 use warpspec_interp::{InvariantErrorAt, Replay};
 
 /// The variable that turns tier 0 off (`off`, `0` or `false`), cold checks and the fallback
@@ -750,6 +751,12 @@ fn run(
             .max_set_size
             .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE),
         effects: effect_policy(how, report, replays_after(opts, inputs)),
+        symmetry_liveness: match opts.symmetry_liveness.map(|r| r.mode) {
+            Some(SymmetryLiveness::Orbits) => warpspec_interp::SymmetryLiveness::Orbits,
+            Some(SymmetryLiveness::Unreduced) | None => {
+                warpspec_interp::SymmetryLiveness::Unreduced
+            }
+        },
     };
     let res = warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits);
     let seconds = start.elapsed().as_secs_f64();
@@ -918,6 +925,15 @@ fn run(
         .collect();
     for n in r.notes {
         crate::check::note_to(report, opts, n);
+    }
+    // the temporal PROPERTIES under the SYMMETRY were checked over every state, which the
+    // report and its note say as the compiled pipeline's do
+    report.symmetry_liveness = r.under_symmetry.and_then(|u| {
+        let under = UnderSymmetry { tableau: u.tableau };
+        SymmetryRun::resolve(opts.symmetry_liveness?, Some(&under))
+    });
+    if let Some(run) = report.symmetry_liveness.as_ref().filter(|r| r.announced()) {
+        crate::check::note_to(report, opts, run.note());
     }
     report.timings.run_s = seconds;
     report.timings.search_s = r.stats.seconds;

@@ -334,6 +334,9 @@ pub enum Deferral {
     /// A liveness atom or a constant part of a temporal formula, which TLC evaluates as it
     /// builds the behavior graph and its tableau, at times the interpreter does not follow
     Liveness,
+    /// The search over every state that checks the temporal PROPERTIES under a SYMMETRY once
+    /// the search by orbits is done, which TLC never makes
+    Unreduced,
 }
 
 impl Deferral {
@@ -348,6 +351,9 @@ impl Deferral {
             }
             Deferral::Liveness => {
                 "a liveness atom or temporal formula, which TLC evaluates as it builds the behavior graph"
+            }
+            Deferral::Unreduced => {
+                "the search over every state that checks the temporal PROPERTIES under a SYMMETRY, which TLC never makes"
             }
         }
     }

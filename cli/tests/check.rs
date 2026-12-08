@@ -2389,12 +2389,11 @@ fn view_liveness_finds_tlcs_counterexample() {
     );
 }
 
-/// Only the rustc runner checks liveness PROPERTIES on TLC's graph of views, and `auto` never
-/// runs cargo, so a VIEW model with them is refused under `auto` with the PROPERTY named and
-/// a hint to `--cpu-backend rustc`, which checks it, an explicit `--cpu-backend jit` refuses
-/// it, and `--skip-liveness` checks its safety on the JIT
+/// Both CPU backends check liveness PROPERTIES on TLC's graph of views, so a VIEW model with
+/// them gives TLC's verdict, counts and lasso on the default backend, the JIT and the rustc
+/// runner alike, and `--skip-liveness` checks its safety alone
 #[test]
-fn view_liveness_needs_the_rustc_runner() {
+fn view_liveness_runs_on_every_cpu_backend() {
     let args = [
         "check",
         "cli/tests/specs/Countdown.tla",
@@ -2402,33 +2401,31 @@ fn view_liveness_needs_the_rustc_runner() {
         "--cpu",
         "--json",
     ];
-    let out = run(&args);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert_eq!(v["error"]["kind"], "generation", "{v}");
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("PROPERTY Done needs the liveness pass")),
-        "{v}"
-    );
-    assert!(
-        v["error"]["hint"]
-            .as_str()
-            .is_some_and(|m| m.contains("--cpu-backend rustc")),
-        "{v}"
-    );
-    let v = json(&run(&[&args[..], &["--cpu-backend", "rustc"]].concat()));
-    assert_eq!(v["cpu_backend"], "rustc", "{v}");
-    let out = run(&[&args[..], &["--cpu-backend", "jit"]].concat());
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("VIEW")),
-        "{v}"
-    );
+    // each state of the lasso, the closing step last, by its variables and action
+    let steps = |v: &Value| -> Vec<(Value, Value)> {
+        let l = &v["lasso_trace"];
+        ["stem", "cycle"]
+            .iter()
+            .flat_map(|k| l[k].as_array().cloned().unwrap_or_default())
+            .map(|s| (s["vars"].clone(), s["action"].clone()))
+            .chain([(
+                l["back_to"]["state"].clone(),
+                l["back_to"]["action"].clone(),
+            )])
+            .collect()
+    };
+    let rustc = json(&run(&[&args[..], &["--cpu-backend", "rustc"]].concat()));
+    assert_eq!(rustc["cpu_backend"], "rustc", "{rustc}");
+    assert!(steps(&rustc).len() > 1, "{rustc}");
+    for backend in [&[][..], &["--cpu-backend", "jit"]] {
+        let out = run(&[&args[..], backend].concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(13), "{backend:?}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "{backend:?}: {v}");
+        assert_eq!(v["violation"]["property"], "Done", "{backend:?}: {v}");
+        assert_eq!(counts(&v), (2, 3, 2), "{backend:?}: {v}");
+        assert_eq!(steps(&v), steps(&rustc), "{backend:?}: {v}");
+    }
     let out = run(&[&args[..], &["--skip-liveness"]].concat());
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
@@ -2881,7 +2878,7 @@ fn view_collapses_states_with_one_view() {
         );
     }
 
-    // --coverage runs under a VIEW on the rustc runner, which tier 0 and the JIT leave to,
+    // --coverage runs under a VIEW on the rustc runner, which tier 0 and the JIT leave it to,
     // and lists what TLC 2026.12.01 lists for it
     let out = run(&[
         "check",
@@ -6160,12 +6157,7 @@ fn loops_wide_steps_and_view_liveness_match_tlc() {
     ] {
         let tla = format!("specs/regress/{spec}.tla");
         let cfg = format!("specs/regress/{cfg}.cfg");
-        // liveness under a VIEW is checked by the rustc runner only
-        let mut args = vec!["check", &tla, &cfg, "--cpu", "--threads", "1", "--json"];
-        if spec.starts_with("View") {
-            args.extend(["--cpu-backend", "rustc"]);
-        }
-        let o = run(&args);
+        let o = run(&["check", &tla, &cfg, "--cpu", "--threads", "1", "--json"]);
         let v = json(&o);
         assert_eq!(o.status.code(), Some(code), "{cfg}: {v}");
         match want {
@@ -6269,12 +6261,7 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
     ] {
         let tla = format!("specs/regress/{spec}.tla");
         let cfg = format!("specs/regress/{cfg}.cfg");
-        // liveness under a VIEW is checked by the rustc runner only
-        let mut args = vec!["check", &tla, &cfg, "--cpu", "--threads", "1", "--json"];
-        if spec.starts_with("View") {
-            args.extend(["--cpu-backend", "rustc"]);
-        }
-        let o = run(&args);
+        let o = run(&["check", &tla, &cfg, "--cpu", "--threads", "1", "--json"]);
         let v = json(&o);
         match want {
             Tlc::Pass(d, g, depth) => {

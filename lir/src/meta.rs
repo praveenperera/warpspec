@@ -214,6 +214,10 @@ pub struct LiveMeta {
     pub checks: Vec<Check>,
     /// TLC's liveness solutions (`OrderOfSolution[]`), in evaluation order
     pub solutions: Vec<Solution>,
+    /// Under a VIEW, the state atoms the tableaux read, which TLC tests on each successor as
+    /// Next generates it (`live_tableau`); empty otherwise
+    #[serde(default)]
+    pub tableau_atoms: Vec<u32>,
 }
 
 /// One TLC liveness solution: its `checkAction` entries (`atom << 1 | step`), its `checkState`
@@ -311,6 +315,9 @@ impl LiveMeta {
                 nd.succ.iter().try_for_each(node)?;
             }
             c.accept.iter().flatten().try_for_each(node)?;
+        }
+        for &a in &self.tableau_atoms {
+            atom(a, false, "the tableaux's atoms")?;
         }
         for (k, s) in self.solutions.iter().enumerate() {
             let what = format!("solution {k}");
@@ -942,6 +949,7 @@ mod tests {
                 init_nodes: 1,
                 nodes: vec![vec![0]],
             }],
+            tableau_atoms: vec![1],
         };
         assert_eq!(good.check(), Ok(()));
         let bad = |edit: fn(&mut LiveMeta)| {
@@ -962,6 +970,7 @@ mod tests {
         assert!(bad(|l| l.checks[0].accept[0][0] = 3).contains("node 3 of 1"));
         assert!(bad(|l| l.solutions[0].init_nodes = 2).contains("2 initial nodes of 1"));
         assert!(bad(|l| l.solutions[0].nodes[0][0] = 2 << 1).contains("state atom 2 of 2"));
+        assert!(bad(|l| l.tableau_atoms[0] = 2).contains("state atom 2 of 2"));
     }
 
     #[test]
@@ -1109,6 +1118,7 @@ mod tests {
             action: Vec::new(),
             checks: Vec::new(),
             solutions: Vec::new(),
+            tableau_atoms: Vec::new(),
         };
         // PropOrder: atom 0 false, atom 1 errored -> Violated(0) beats Error(2)
         assert_eq!(live.check_init_props(&[0], 2), InitPropCheck::Violated(0));

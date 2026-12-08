@@ -17,10 +17,11 @@ pub enum NoPass<'a> {
     /// the liveness atoms, for the reason given: only the rustc runner, which runs the
     /// generated Rust atoms, can check them
     Cpu(&'a str),
-    /// A lowering, for the target given, of a model whose cfg has the VIEW named: TLC checks
-    /// its PROPERTIES on the graph of views, testing a tableau's state atoms on each successor
-    /// as Next generates it, which only the rustc runner does (the model ABI's `live_tableau`)
-    View(Target, &'a str),
+    /// A GPU lowering, for the backend given, of a model whose cfg has the VIEW named: TLC
+    /// checks its PROPERTIES on the graph of views, testing a tableau's state atoms on each
+    /// successor as Next generates it, which only the CPU runners do (the model ABI's
+    /// `live_tableau`)
+    View(&'a str, &'a str),
 }
 
 /// One blocker for each PROPERTY whose liveness checks survived simplification, which the
@@ -56,14 +57,11 @@ pub fn liveness(model: &Model, src: Option<&Source>, off: NoPass) -> Vec<Blocker
             format!("and the {backend} lowering cannot translate its atoms: {w}"),
             skip.to_string(),
         ),
-        NoPass::View(target, view) => (
+        NoPass::View(backend, view) => (
             format!(
-                "which only the rustc runner checks under the cfg's VIEW {view}, testing the tableau's atoms on each successor as TLC does"
+                "which the {backend} backend does not run under the cfg's VIEW {view}: only the CPU tests the tableau's atoms on each successor as TLC does"
             ),
-            match target {
-                Target::Cpu => "rerun with --skip-liveness to check safety without rustc, leaving the liveness PROPERTIES unchecked".to_string(),
-                Target::Gpu(_) => skip.to_string(),
-            },
+            skip.to_string(),
         ),
         NoPass::Gpu(LiveOff::Symmetry, backend) => (
             format!(
@@ -129,13 +127,13 @@ pub fn interned(model: &Model, src: Option<&Source>) -> Vec<Blocker> {
 }
 
 /// The blockers for `target`'s lowering of a model whose cfg has a VIEW and PROPERTIES that
-/// survived simplification, one per PROPERTY: only the rustc runner checks those on TLC's graph
-/// of views, so the lowered backends check such a model's safety alone, under --skip-liveness;
-/// none otherwise
+/// survived simplification, one per PROPERTY: only the CPU runners check those on TLC's graph
+/// of views, so a GPU backend checks such a model's safety alone, under --skip-liveness; none
+/// otherwise
 pub(crate) fn view_properties(model: &Model, src: Option<&Source>, target: Target) -> Vec<Blocker> {
-    match &model.view {
-        Some(v) => liveness(model, src, NoPass::View(target, &v.name)),
-        None => Vec::new(),
+    match (&model.view, target) {
+        (Some(v), Target::Gpu(d)) => liveness(model, src, NoPass::View(d.backend(), &v.name)),
+        _ => Vec::new(),
     }
 }
 

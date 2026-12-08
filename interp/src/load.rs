@@ -107,6 +107,8 @@ pub struct Program {
     pub(crate) action_constraints: Vec<Expr>,
     pub(crate) view: Option<Expr>,
     pub(crate) symmetry: Option<Expr>,
+    /// How the temporal PROPERTIES are checked under `symmetry`
+    pub(crate) symmetry_liveness: SymmetryLiveness,
     /// Each ASSUME, with where it is (`line l, col c to ... of module M`)
     pub(crate) assumes: Vec<(String, Expr)>,
     /// TLC's startup, the definitions it computes before the cfg's checks in its order
@@ -390,6 +392,21 @@ pub struct Options {
     /// Whether the check writes files and starts processes as TLC does, or refuses the spec
     /// at the first operator that would
     pub effects: EffectPolicy,
+    /// How the temporal PROPERTIES are checked under the cfg's SYMMETRY
+    pub symmetry_liveness: SymmetryLiveness,
+}
+
+/// How the temporal PROPERTIES are checked under a SYMMETRY
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SymmetryLiveness {
+    /// Over every state, after a search by orbits that gives the counts and the safety
+    /// verdicts, so the verdict and counterexample are those of the spec without SYMMETRY, as
+    /// `warpspec check` checks them
+    #[default]
+    Unreduced,
+    /// Over the symmetry-reduced graph, as TLC checks them, where no check needs a tableau,
+    /// which the interpreter refuses; a check that needs one is still checked over every state
+    Orbits,
 }
 
 impl Default for Options {
@@ -403,6 +420,7 @@ impl Default for Options {
             after_assigned: AfterAssigned::default(),
             max_set_size: DEFAULT_MAX_SET_SIZE,
             effects: EffectPolicy::default(),
+            symmetry_liveness: SymmetryLiveness::default(),
         }
     }
 }
@@ -2172,6 +2190,7 @@ impl<'a> Loader<'a> {
             action_constraints,
             view,
             symmetry,
+            symmetry_liveness: opts.symmetry_liveness,
             assumes,
             startup,
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,

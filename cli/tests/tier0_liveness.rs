@@ -284,28 +284,54 @@ fn skip_liveness_checks_safety_only() {
     }
 }
 
+/// Under a SYMMETRY, tier 0 checks the temporal PROPERTIES over every state, as the compiled
+/// pipeline does by default, with the search by orbits' counts, and so it does under
+/// `--unsafe-symmetry-liveness` for a PROPERTY that needs a tableau (Full). Asked to check one
+/// that needs none (Recur) over the orbits, as TLC does, it declines it to the compiled
+/// pipeline. TLC passes both cfgs with 3 distinct states, 4 generated, depth 3
 #[test]
-fn liveness_under_symmetry_is_declined() {
-    // forced, the interpreter stops; cold, it leaves the check to the compiled pipeline,
-    // which reaches TLC's verdict and counts
-    let out = check("SymLive", "SymLive", &["--json", "--cpu-backend", "interp"]);
+fn liveness_under_symmetry_is_checked_over_every_state() {
+    for flags in [
+        &["--json", "--cpu-backend", "interp"][..],
+        &["--json"],
+        &["--json", "--unsafe-symmetry-liveness"],
+    ] {
+        let out = check("SymLive", "SymLive", flags);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{flags:?}: {v}");
+        assert_eq!(outcome(&v), "checked", "{flags:?}: {v}");
+        assert_eq!(v["cpu_backend"], "interp", "{flags:?}: {v}");
+        assert_eq!(counts(&v), (3, 4, 3), "{flags:?}: {v}");
+        assert_eq!(
+            v["symmetry_liveness"]["mode"], "unreduced",
+            "{flags:?}: {v}"
+        );
+    }
+
+    let orbits = ["--json", "--unsafe-symmetry-liveness"];
+    let out = check(
+        "SymLive",
+        "SymLiveOrbits",
+        &[&orbits[..], &["--cpu-backend", "interp"]].concat(),
+    );
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["error"]["kind"], "generation", "{v}");
     let msg = v["error"]["message"].as_str().expect("a message");
     assert!(
         msg.starts_with(
-            "unsupported by the tier-0 interpreter: liveness: temporal PROPERTIES under a SYMMETRY"
+            "unsupported by the tier-0 interpreter: liveness: temporal PROPERTIES under a SYMMETRY checked over its orbits"
         ),
         "{msg}"
     );
 
-    let out = check("SymLive", "SymLive", &["--json"]);
+    let out = check("SymLive", "SymLiveOrbits", &orbits);
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(outcome(&v), "declined", "{v}");
     assert_eq!(v["cpu_backend"], "jit", "{v}");
     assert_eq!(counts(&v), (3, 4, 3), "{v}");
+    assert_eq!(v["symmetry_liveness"]["mode"], "orbits", "{v}");
 }
 
 /// TLC stops with an error (exit 255, 2 states generated) where a fairness subscript reads a

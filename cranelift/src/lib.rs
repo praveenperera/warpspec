@@ -73,6 +73,7 @@ pub fn can_run_code() -> Result<(), Error> {
 pub use intern::Arena;
 pub use live::{
     LiveAtomFaultFn, LiveImage, LiveInitFn, LiveModel, LiveStateFn, LiveStepFaultFn, LiveStepFn,
+    LiveTableauFn,
 };
 pub use traced::{FirstFailure, TracedModel};
 

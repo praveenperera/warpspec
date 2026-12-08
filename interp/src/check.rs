@@ -370,6 +370,16 @@ pub struct Report {
     /// Whether the check wrote a file or started a process, as the startup definitions and
     /// ASSUMEs called for under [`crate::EffectPolicy::Perform`]
     pub changed_world: bool,
+    /// The temporal PROPERTIES under the cfg's SYMMETRY, which were checked over every state;
+    /// none without a SYMMETRY or a temporal PROPERTY
+    pub under_symmetry: Option<UnderSymmetry>,
+}
+
+/// The temporal PROPERTIES of a spec whose cfg has a SYMMETRY, as the generator lists them
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnderSymmetry {
+    /// The PROPERTIES with a check that needs a tableau, in the cfg's order
+    pub tableau: Vec<String>,
 }
 
 /// Why a check did not finish here
@@ -595,6 +605,20 @@ struct Search<'m, 'p> {
     all_initial: Option<u64>,
     /// The state graph the liveness checks search, recorded when the program has any
     live: Option<Recorder<'p>>,
+    /// What the search checks
+    checks: Checks,
+}
+
+/// What a search checks
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Checks {
+    /// What the cfg asks: the invariants, deadlock and every PROPERTY, the temporal ones over
+    /// the graph `live` records
+    All,
+    /// Only the temporal PROPERTIES, over every state of a spec whose SYMMETRY a search by
+    /// orbits has checked the rest under. TLC never meets the states of an orbit that do not
+    /// stand for it, so whatever fails on one is not TLC's to report, and the search declines
+    Temporal,
 }
 
 /// The id of the node at `index` of the search's nodes, refused past what a `u32` numbers
@@ -621,7 +645,7 @@ pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop>
         return Err(Stop::Memory(why));
     }
     // evaluation that gives up at the deadline passed the limit, whatever it was evaluating
-    let (verdict, stats, trace) = r.map_err(|e| match e {
+    let (verdict, stats, trace, under_symmetry) = r.map_err(|e| match e {
         Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => Stop::Limit(format!(
             "longer than {} ms",
             limits.max_elapsed.unwrap_or_default().as_millis()
@@ -635,10 +659,11 @@ pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop>
         prints: m.prints.take(),
         notes: prog.notes.clone(),
         changed_world: m.changed_world.get(),
+        under_symmetry,
     })
 }
 
-type Found = (Verdict, Stats, Option<Trace>);
+type Found = (Verdict, Stats, Option<Trace>, Option<UnderSymmetry>);
 
 /// An error outside the search's own handling: one the interpreter cannot rank as TLC does
 fn stop(f: Fault) -> Stop {
@@ -777,7 +802,14 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
     constant_checks(m, prog, CheckKind::ActionConstraint)?;
     // TLC builds the tableau, where it finds a tautology or a failing constant part, before
     // it checks the ASSUMEs
-    let live = Plan::new(m).map_err(stop)?.map(Recorder::new);
+    let plan = Plan::new(m).map_err(stop)?;
+    let under_symmetry = prog
+        .symmetry
+        .as_ref()
+        .and(plan.as_ref())
+        .map(|p| UnderSymmetry {
+            tableau: p.tableau_props.clone(),
+        });
     for (at, e) in &prog.assumes {
         let message = match m.eval(e, &None, &Ctx::CONSTANT) {
             Ok(Value::Bool(true)) => continue,
@@ -798,11 +830,24 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
             }
             Err(u) => return Err(stop(u)),
         };
-        return Ok((Verdict::Assumption { message }, Stats::default(), None));
+        return Ok((
+            Verdict::Assumption { message },
+            Stats::default(),
+            None,
+            under_symmetry,
+        ));
     }
     let perms = match &prog.symmetry {
         Some(e) => permutations(m, e).map_err(stop)?,
         None => Vec::new(),
+    };
+    // under a SYMMETRY a cycle of orbits need not be one of any behavior, and fairness can
+    // hold somewhere on it though no behavior through it meets it, so the temporal PROPERTIES
+    // are checked over every state, by a second search once the one by orbits has given the
+    // counts and the safety verdicts, as TLC's do (`host/src/liveness.rs` `search`)
+    let (live, unreduced) = match plan {
+        Some(p) if !perms.is_empty() => (None, Some(p)),
+        p => (p.map(Recorder::new), None),
     };
     // what TLC computes once at startup is done; what follows it computes for each state
     m.stage.set(crate::eval::Stage::Search);
@@ -823,6 +868,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         since_measured: 0,
         all_initial: None,
         live,
+        checks: Checks::All,
     };
     let r = s.search();
     if s.full {
@@ -841,8 +887,72 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
     {
         verdict = Verdict::LivenessViolated { property, lasso };
     }
-    s.stats.seconds = start.elapsed().as_secs_f64();
-    Ok((verdict, s.stats, trace))
+    let mut stats = std::mem::take(&mut s.stats);
+    drop(s);
+    if let (Verdict::Passed, Some(plan)) = (&verdict, unreduced)
+        && let Some((property, lasso)) = unreduced_liveness(m, prog, init, plan, limits, start)?
+    {
+        verdict = Verdict::LivenessViolated { property, lasso };
+    }
+    stats.seconds = start.elapsed().as_secs_f64();
+    Ok((verdict, stats, trace, under_symmetry))
+}
+
+/// The temporal PROPERTIES of `plan` checked over every state of a spec whose search by
+/// orbits passed: a second search, with no SYMMETRY, that records the graph and makes no
+/// other check, under the first one's limits from `start`. It runs no effect, as it expands
+/// the states a second time, and the counts stay the first search's, as TLC's are
+fn unreduced_liveness<'p>(
+    m: &Machine<'p>,
+    prog: &'p Program,
+    init: &'p Expr,
+    plan: Plan<'p>,
+    limits: Limits,
+    start: Instant,
+) -> Result<Option<(String, Lasso)>, Stop> {
+    let mut s = Search {
+        m,
+        prog,
+        init,
+        nodes: Vec::new(),
+        seen: Seen::default(),
+        pool: Pool::default(),
+        perms: Vec::new(),
+        stats: Stats::default(),
+        limits,
+        start,
+        limit: None,
+        full: false,
+        past_slots: false,
+        since_measured: 0,
+        all_initial: None,
+        live: Some(Recorder::new(plan)),
+        checks: Checks::Temporal,
+    };
+    let was = m
+        .effects
+        .replace(crate::eval::Effects::Deferred(crate::eval::Deferral::Unreduced));
+    m.level.set(0);
+    let r = s.search();
+    m.effects.set(was);
+    if let Some(why) = s.limit.take() {
+        return Err(Stop::Limit(why));
+    }
+    let met = match r.map_err(stop)?.0 {
+        Verdict::Passed => None,
+        Verdict::NextError { message, .. } => Some(format!("computing a successor, {message}")),
+        Verdict::InitError { message, .. } => Some(format!("computing Init, {message}")),
+        v => Some(format!("{v:?}")),
+    };
+    if let Some(met) = met {
+        return Err(Stop::Unsupported(format!(
+            "under the SYMMETRY, the search over every state for the temporal PROPERTIES met \
+             an error on a state the search by orbits did not stand for, which TLC never \
+             reaches: {met}"
+        )));
+    }
+    let g = s.live.as_ref().expect("the search records the graph");
+    live::check(m, g).map_err(stop)
 }
 
 /// The SYMMETRY's permutations, each a map of model values; none for a set of fewer than two,
@@ -1300,6 +1410,14 @@ impl<'m, 'p> Search<'m, 'p> {
         if let Some(bound) = self.prog.slots
             && index as u64 >= bound.max
         {
+            // the table the search by orbits filled no further is the compiled checker's,
+            // whose liveness pass keeps the states of every orbit apart from it
+            if self.checks == Checks::Temporal {
+                return Err(Fault::unsupported(
+                    "--slots with temporal PROPERTIES under a SYMMETRY, whose search over every \
+                     state keeps more states than the table holds",
+                ));
+            }
             match bound.on_full {
                 OnFull::Stop => return Err(self.table_full()),
                 OnFull::EndOfLevel => self.past_slots = true,
@@ -1624,7 +1742,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     };
                     return self.failed_after(f, replay);
                 }
-                if count == 0 && self.prog.check_deadlock {
+                if count == 0 && self.prog.check_deadlock && self.checks == Checks::All {
                     return self.failed(Failure::Deadlock(i));
                 }
                 if let Some(g) = &mut self.live {
@@ -1668,6 +1786,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 action: None,
             },
         };
+        if self.checks == Checks::Temporal {
+            return Ok(Initial::Checked(None));
+        }
         // TLC checks a new initial state's invariants, then the PROPERTY's state predicates
         if let Some((k, breach)) = self.invariants(St::Full(&t), 1)? {
             return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
@@ -1770,6 +1891,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 action: act.label(),
             },
         };
+        if self.checks == Checks::Temporal {
+            return Ok(None);
+        }
         // TLC checks the invariants of a state it has not seen, then the PROPERTY's
         // [][A]_v on every step it generates, at the level of the state the step leaves
         if !matches!(went, Went::Seen)

@@ -210,6 +210,9 @@ mod stop_order_totals;
 #[path = "soundness_audit/view_liveness.rs"]
 mod view_liveness;
 
+#[path = "soundness_audit/symmetry_liveness.rs"]
+mod symmetry_liveness;
+
 #[path = "soundness_audit/successor_order.rs"]
 mod successor_order;
 
