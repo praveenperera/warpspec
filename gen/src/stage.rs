@@ -3339,6 +3339,28 @@ pub fn site_id(site: Site) -> SiteId {
     })
 }
 
+/// Runs `f` with `sites` installed in `SITES` so emission reads the model's own overflow site
+/// table even after a later failed generation cleared the thread-local
+pub fn emitting_sites<T>(sites: &[Site], f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<(Vec<Site>, HashMap<Site, SiteId>)>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(was) = self.0.take() {
+                SITES.with(|t| {
+                    *t.borrow_mut() = was;
+                });
+            }
+        }
+    }
+    let ix = sites
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.clone(), SiteId((i + 1) as u32)))
+        .collect();
+    let _guard = Guard(Some(SITES.with(|t| t.replace((sites.to_vec(), ix)))));
+    f()
+}
+
 /// Files a request to widen the invariant bounds of an integer leaf that a value in
 /// `range` (None when unknown) is stored to and may cross, or to type again a leaf whose
 /// lower bound Init's values gave and an explicit `--int-bits` may reopen, when the value
