@@ -1,7 +1,7 @@
 //! The GPU liveness pass (`--liveness-engine coloring`): the state graph recorded during the
 //! search, then per liveness check a product reachability search, a coloring decomposition
 //! into strongly connected components, the fairness verdicts and a lasso, all as data-parallel
-//! steps (model/fair.rs). `gen-gpu-bfs` runs the steps as kernels; `gen-cpu-bfs` runs the same
+//! steps (host/src/shared/fair.rs). `gen-gpu-bfs` runs the steps as kernels; `gen-cpu-bfs` runs the same
 //! steps on CPU threads, which is how they are checked against the CPU pass
 //! (host/src/liveness.rs) without a GPU. `--liveness-engine cross` runs both CPU passes and
 //! fails unless they agree
@@ -1932,7 +1932,7 @@ pub mod gpu {
     }
 }
 
-#[cfg(all(test, not(feature = "sweep")))]
+#[cfg(all(test, warpspec_repo_models))]
 mod tests {
     use super::*;
     use crate::generated::{

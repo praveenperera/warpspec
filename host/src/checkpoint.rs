@@ -1326,7 +1326,7 @@ mod tests {
 
     /// A v1 checkpoint saved before `totals.init` existed must recover the seed count from the
     /// loaded model rather than defaulting to 0, while a malformed `totals.init` is rejected
-    #[cfg(not(feature = "sweep"))]
+    #[cfg(warpspec_repo_models)]
     #[test]
     fn legacy_v1_checkpoint_without_init_recovers_seed_count() {
         type P = crate::generated::trace_diehard::Params;

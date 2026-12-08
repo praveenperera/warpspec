@@ -1146,8 +1146,8 @@ fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, t: TraceArgs) -> Vec<V
     out
 }
 
-// the tests run the trace fixtures, which a sweep build leaves out
-#[cfg(all(test, not(feature = "sweep")))]
+// the tests run the trace fixtures, which only a non-sweep build in the repository lists
+#[cfg(all(test, warpspec_repo_models))]
 mod tests {
     use super::*;
     use crate::generated::{continue_all, trace_deadlock, trace_pruned, trace_pruned_init, trace_twoinv};

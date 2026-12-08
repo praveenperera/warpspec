@@ -1445,6 +1445,7 @@ dependencies = [
  "warpspec-metal",
  "warpspec-modules",
  "warpspec-pcal",
+ "warpspec-store",
  "warpspec-syntax",
  "warpspec-trace",
  "windows-sys",
@@ -1484,6 +1485,7 @@ dependencies = [
  "warpspec-cachefile",
  "warpspec-lir",
  "warpspec-ptx",
+ "warpspec-store",
  "warpspec-trace",
 ]
 
@@ -1505,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "warpspec-host"
-version = "0.0.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "color-eyre",
@@ -1514,6 +1516,7 @@ dependencies = [
  "memmap2",
  "serde_json",
  "warpspec-intern",
+ "warpspec-store",
  "windows-sys",
 ]
 
@@ -1555,6 +1558,7 @@ dependencies = [
  "sha2",
  "warpspec-cachefile",
  "warpspec-lir",
+ "warpspec-store",
  "warpspec-trace",
 ]
 
@@ -1579,6 +1583,14 @@ name = "warpspec-ptx"
 version = "0.3.0"
 dependencies = [
  "warpspec-lir",
+]
+
+[[package]]
+name = "warpspec-store"
+version = "0.3.0"
+dependencies = [
+ "eyre",
+ "serde_json",
 ]
 
 [[package]]

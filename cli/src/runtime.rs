@@ -1,5 +1,6 @@
-//! The host driver, shared model and kernel sources embedded at build time (build.rs),
-//! written out under the cache so `warpspec` needs no repository checkout to compile a runner
+//! The host driver, its storage and arena crates and the kernel sources embedded at build time
+//! (build.rs), written out under the cache so `warpspec` needs no repository checkout to
+//! compile a runner
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -19,14 +20,30 @@ pub fn hash() -> &'static str {
     HASH
 }
 
-/// Why this build cannot check specs: a packaged crate built outside the repository embeds no
-/// runtime sources
-pub const NOT_EMBEDDED: &str = "this warpspec was built from a packaged crate without the runtime sources; install a release binary (https://github.com/praveenperera/warpspec/releases) or build from the repository";
+/// Why this build cannot check specs: its build found no runtime sources to embed, as when a
+/// packaged dependency lost the manifest it was written with
+pub const NOT_EMBEDDED: &str = "this warpspec was built without the runtime sources, as its build script warned; install a release binary (https://github.com/praveenperera/warpspec/releases) or reinstall it with `cargo install warpspec`";
 
 /// Whether this build embedded the runtime sources every check writes into the cache, or why
 /// not; `check` and `doctor` both ask this
 pub fn embedded() -> Result<(), &'static str> {
     if EMBEDDED { Ok(()) } else { Err(NOT_EMBEDDED) }
+}
+
+/// Why this build cannot build cuda-oxide GPU runners: the kernel crate is never published, so
+/// a build from crates.io has none to embed
+pub const NO_CUDA_OXIDE_KERNELS: &str =
+    "this warpspec was built from crates.io, which carries no cuda-oxide kernel crate";
+
+/// Whether this build embedded the cuda-oxide kernel crate `WARPSPEC_CUDA_BACKEND=oxide`
+/// builds each GPU runner from, or why not. The direct PTX and NVRTC GPU paths and every CPU
+/// backend need no kernel crate
+pub fn cuda_oxide_kernels() -> Result<(), &'static str> {
+    if CUDA_OXIDE_KERNELS {
+        Ok(())
+    } else {
+        Err(NO_CUDA_OXIDE_KERNELS)
+    }
 }
 
 /// A directory holding the embedded files in the repository's layout
@@ -104,7 +121,7 @@ pub fn shared_host_dir(cache: &Cache) -> PathBuf {
 /// Which tree warpspec writes under a cache directory with a `warpspec-tree-v1` manifest
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeKind {
-    /// `runtime/<hash>/`: embedded host, intern, model and bundled module sources
+    /// `runtime/<hash>/`: embedded host, intern, store and bundled module sources
     Runtime,
     /// `bundled/<hash>/`: the generator's bundled `.tla` modules alone
     Bundled,
@@ -199,16 +216,16 @@ fn runtime_manifest_rel_ok(rel: &str) -> bool {
     let Some((head, rest)) = rel.split_once('/') else {
         return false;
     };
+    let source = |rest: &str| rest.starts_with("src/") && rest.ends_with(".rs");
     match head {
-        "host" => {
-            matches!(rest, "Cargo.toml" | "Cargo.lock")
-                || (rest.starts_with("src/") && rest.ends_with(".rs"))
-        }
+        "host" => matches!(rest, "Cargo.toml" | "Cargo.lock" | "build.rs") || source(rest),
         "intern" => {
-            rest == "Cargo.toml"
+            matches!(rest, "Cargo.toml" | "build.rs")
                 || ((rest.starts_with("src/") || rest.starts_with("benches/"))
                     && rest.ends_with(".rs"))
         }
+        "store" => matches!(rest, "Cargo.toml" | "build.rs") || source(rest),
+        // the shared model files trees before warpspec-store held at the root
         "model" => rest.ends_with(".rs"),
         "gen" => rest
             .strip_prefix("modules/")

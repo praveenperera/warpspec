@@ -16,30 +16,14 @@
 pub mod compile;
 pub mod driver;
 pub mod live;
-// the host memory the spill tier's default --spill-ram is half of, shared with host/
-#[rustfmt::skip]
-#[path = "../../host/src/memory.rs"]
-pub mod memory;
 pub mod nvrtc;
 pub mod search;
 pub mod sim;
 mod spill;
 pub mod trace;
 
-// model/spill.rs reports through crate::eyre
-pub(crate) use ::eyre;
-
-// model/cset.rs asks cuda-oxide to unroll its scan; the host only uses its geometry
-macro_rules! unroll_full {
-    () => {};
-}
-
 // the compact visited set the --compact search keeps, shared with host/ and kernels/
-// shared files keep host/'s formatting, so rustfmt leaves them to it
-#[rustfmt::skip]
-#[path = "../../model/cset.rs"]
-#[allow(dead_code)]
-mod cset;
+use warpspec_store::cset;
 
 pub use compile::{
     CompileError, Compiler, Kernels, compile, compile_direct, compile_direct_program,

@@ -41,11 +41,17 @@ pub struct Generator {
     pub error: Option<String>,
 }
 
-/// The runtime sources a check writes into the cache, which a build from a packaged crate lacks
+/// The runtime sources a check writes into the cache, and whether they hold the cuda-oxide
+/// kernel crate, which a build from crates.io lacks
 #[derive(Debug, Serialize)]
 pub struct Runtime {
     pub embedded: bool,
     pub error: Option<String>,
+    /// Whether `WARPSPEC_CUDA_BACKEND=oxide` can build GPU runners; the default direct PTX and
+    /// NVRTC GPU paths need no kernel crate
+    pub cuda_oxide_kernels: bool,
+    /// Why there is no cuda-oxide kernel crate
+    pub cuda_oxide_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -123,18 +129,27 @@ const RUST_NOTE: &str = "only needed for --cpu-backend rustc; the default backen
 
 /// Looks over this machine, with the cache at `cache_dir` or where checks put it
 pub fn run(cache_dir: Option<&Path>) -> Report {
-    run_with(cache_dir, crate::runtime::embedded())
+    run_with(
+        cache_dir,
+        crate::runtime::embedded(),
+        crate::runtime::cuda_oxide_kernels(),
+    )
 }
 
-/// [`run`], with `embedded` as whether this build has its runtime sources
-fn run_with(cache_dir: Option<&Path>, embedded: Result<(), &'static str>) -> Report {
+/// [`run`], with `embedded` as whether this build has its runtime sources and `kernels` as
+/// whether they hold the cuda-oxide kernel crate
+fn run_with(
+    cache_dir: Option<&Path>,
+    embedded: Result<(), &'static str>,
+    kernels: Result<(), &'static str>,
+) -> Report {
     let mut hints = Vec::new();
     let warpspec = Warpspec {
         version: env!("CARGO_PKG_VERSION"),
         path: std::env::current_exe().ok().map(|p| shown(&p)),
     };
     let generator = generator();
-    let runtime = runtime(embedded, &mut hints);
+    let runtime = runtime(embedded, kernels, &mut hints);
     let cpu = cpu(&mut hints);
     let (cache, root) = cache(cache_dir, &mut hints);
     let gpu = gpu(root.as_deref(), &mut hints);
@@ -156,22 +171,27 @@ fn run_with(cache_dir: Option<&Path>, embedded: Result<(), &'static str>) -> Rep
     }
 }
 
-/// Whether a check can write its runtime sources, as `check` decides it
-fn runtime(embedded: Result<(), &'static str>, hints: &mut Vec<String>) -> Runtime {
-    match embedded {
-        Ok(()) => Runtime {
-            embedded: true,
-            error: None,
-        },
+/// Whether a check can write its runtime sources, as `check` decides it, and whether they hold
+/// the cuda-oxide kernel crate, which no check needs unless `WARPSPEC_CUDA_BACKEND=oxide`
+fn runtime(
+    embedded: Result<(), &'static str>,
+    kernels: Result<(), &'static str>,
+    hints: &mut Vec<String>,
+) -> Runtime {
+    let (embedded, error) = match embedded {
+        Ok(()) => (true, None),
         Err(why) => {
             hints.push(
-                "install a release binary (https://github.com/praveenperera/warpspec/releases), which embeds the runtime sources, or build warpspec from the repository".to_string(),
+                "install a release binary (https://github.com/praveenperera/warpspec/releases), which embeds the runtime sources, or reinstall with `cargo install warpspec`".to_string(),
             );
-            Runtime {
-                embedded: false,
-                error: Some(why.to_string()),
-            }
+            (false, Some(why.to_string()))
         }
+    };
+    Runtime {
+        embedded,
+        error,
+        cuda_oxide_kernels: kernels.is_ok(),
+        cuda_oxide_error: kernels.err().map(str::to_string),
     }
 }
 
@@ -618,6 +638,14 @@ pub fn print(r: &Report) {
         None => println!("[ok  ] runtime sources embedded"),
         Some(e) => println!("[{}] runtime: {e}", mark(false)),
     }
+    // cuda-oxide builds run on Linux only, where the kernel crate matters
+    if cfg!(target_os = "linux")
+        && let Some(e) = &r.runtime.cuda_oxide_error
+    {
+        println!(
+            "[--  ] cuda-oxide kernels: {e}, so WARPSPEC_CUDA_BACKEND=oxide is unavailable; GPU checks write PTX directly or use NVRTC instead"
+        );
+    }
 
     let c = &r.cpu;
     let jit = match (&c.cranelift.target, &c.cranelift.error) {
@@ -723,7 +751,7 @@ mod tests {
     #[test]
     fn missing_runtime_fails_the_doctor() {
         let t = tempfile::tempdir().unwrap();
-        let report = run_with(Some(t.path()), Err(crate::runtime::NOT_EMBEDDED));
+        let report = run_with(Some(t.path()), Err(crate::runtime::NOT_EMBEDDED), Ok(()));
         assert!(!report.ok);
         assert!(!report.runtime.embedded);
         assert_eq!(
@@ -742,15 +770,39 @@ mod tests {
         assert_eq!(json["ok"], false);
         assert_eq!(json["runtime"]["embedded"], false);
         // the same cache, with the runtime there, is no reason to fail
-        let report = run_with(Some(t.path()), Ok(()));
+        let report = run_with(Some(t.path()), Ok(()), Ok(()));
         assert!(report.runtime.embedded);
         assert_eq!(report.runtime.error, None);
+    }
+
+    /// A build from crates.io has no cuda-oxide kernel crate, which only that one GPU path
+    /// needs: the doctor reports it without failing
+    #[test]
+    fn missing_cuda_oxide_kernels_are_reported_but_do_not_fail_the_doctor() {
+        let t = tempfile::tempdir().unwrap();
+        let report = run_with(
+            Some(t.path()),
+            Ok(()),
+            Err(crate::runtime::NO_CUDA_OXIDE_KERNELS),
+        );
+        assert!(report.ok, "{:?}", report.hints);
+        assert!(report.runtime.embedded);
+        assert!(!report.runtime.cuda_oxide_kernels);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["runtime"]["cuda_oxide_kernels"], false);
+        assert_eq!(
+            json["runtime"]["cuda_oxide_error"],
+            crate::runtime::NO_CUDA_OXIDE_KERNELS
+        );
+        let report = run_with(Some(t.path()), Ok(()), Ok(()));
+        assert!(report.runtime.cuda_oxide_kernels);
+        assert_eq!(report.runtime.cuda_oxide_error, None);
     }
 
     #[test]
     fn generator_reports_builtin() {
         let t = tempfile::tempdir().unwrap();
-        let report = run_with(Some(t.path()), Ok(()));
+        let report = run_with(Some(t.path()), Ok(()), Ok(()));
         assert!(report.generator.ok);
         assert!(report.generator.builtin);
         assert_eq!(

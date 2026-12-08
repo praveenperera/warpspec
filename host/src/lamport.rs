@@ -1,5 +1,5 @@
 //! Drivers for hand-compiled LamportMutex: a multi-threaded CPU BFS and a GPU BFS that
-//! share one successor function (model/lamport.rs) and one fingerprint-set design
+//! share one successor function (host/src/shared/lamport.rs) and one fingerprint-set design
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{Totals, check_err, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE};
 
-#[path = "../../model/lamport.rs"]
+#[path = "shared/lamport.rs"]
 mod model;
 
 use model::{Params, Sink, State, W};
@@ -197,7 +197,8 @@ pub mod gpu {
     use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
     use cudarc::nvrtc::Ptx;
 
-    const PTX: &str = include_str!("../../kernels/ptx/tla_gpu.sm_120.ptx");
+    // the cuda-oxide kernels' PTX beside this crate, which build.rs finds
+    const PTX: &str = include_str!(env!("WARPSPEC_KERNELS_PTX"));
     const BLOCK: u32 = 256;
 
     fn cfg(threads: u64) -> LaunchConfig {

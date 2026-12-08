@@ -1,6 +1,6 @@
 //! The generated model file
 //!
-//! Its API matches `model/lamport.rs` so the drivers stay the same: `State`, `Sink`,
+//! Its API matches `host/src/shared/lamport.rs` so the drivers stay the same: `State`, `Sink`,
 //! `enabled`, `successors` (the enabled-mask loop with one emit site, the shape the GPU
 //! needs), `successors_inline` (emit code at every slot, the ablation, with `--inline`; else
 //! `successors` again), `invariants_hold` and `fingerprint`. Constants are baked in, so `Params` is empty, and Init is a table

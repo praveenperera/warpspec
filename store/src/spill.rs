@@ -6,17 +6,9 @@
 //! kernels), so the CPU tests exercise the loop the GPU runs. docs/architecture.md, "Spilling
 //! to host memory and disk", has the design
 //!
-//! The file knows no model: a `Shape` gives it the state width, Init's states and how to turn
-//! a level's errors into the run's error, and an engine hands it states as packed words with
-//! their fingerprints. It is shared by path, as model/cset.rs is, so the includer provides at
-//! its crate root:
-//! - `mod cset`, model/cset.rs
-//! - `eyre`, the eyre crate or a re-export of it (`use color_eyre::eyre;` or `pub use eyre;`),
-//!   for `crate::eyre::{Report, Result, bail, eyre}`
-//! - the `serde_json` dependency
-//!
-//! It uses nothing else outside std, and declares no file modules of its own, since those would
-//! resolve against the includer's directory
+//! The module knows no model: a `Shape` gives it the state width, Init's states and how to
+//! turn a level's errors into the run's error, and an engine hands it states as packed words
+//! with their fingerprints
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -28,7 +20,7 @@ use serde_json::{Value, json};
 
 use self::pio::FileExt;
 use crate::cset;
-use crate::eyre::{Report, Result, bail, eyre};
+use eyre::{Report, Result, bail, eyre};
 
 /// Load past which the hot tier is flushed before a batch goes in; the compact set is designed
 /// for 0.9, so inserts below this rarely find their buckets full

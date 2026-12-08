@@ -5,7 +5,7 @@
 use warpspec_metal::bfs::{self, Options};
 use warpspec_metal::{GOLDEN_EWD998, Model, ModelMeta};
 
-/// Init's states of model/ewd998.rs for `n` nodes: every active and color map and token
+/// Init's states of host/src/shared/ewd998.rs for `n` nodes: every active and color map and token
 /// position, counters 0 and a black token with q = 0
 fn ewd998_init(n: u32) -> Vec<u64> {
     let put = |s: u64, off: u32, width: u32, v: u64| {

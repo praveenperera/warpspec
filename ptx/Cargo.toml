@@ -5,7 +5,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
 
 # pure Rust over the IR: no CUDA library, compiler or external crate is needed to write PTX
 [dependencies]

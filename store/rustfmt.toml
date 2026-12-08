@@ -1,0 +1,4 @@
+# host/ is outside the workspace and keeps its own hand-wrapped layout, which rustfmt never
+# checked; the CLI now links it as a path dependency, which `cargo fmt --all` would otherwise
+# reach and rewrite
+disable_all_formatting = true

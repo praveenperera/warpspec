@@ -253,7 +253,7 @@ fn unfit(opts: &CheckOptions) -> Option<&'static str> {
 fn memory_limit() -> warpspec_interp::MemoryLimit {
     warpspec_interp::MemoryLimit {
         address_space: address_space_limit(),
-        resident_growth: warpspec_host::memory::available().map(|a| a / 4 * 3),
+        resident_growth: warpspec_store::memory::available().map(|a| a / 4 * 3),
     }
 }
 

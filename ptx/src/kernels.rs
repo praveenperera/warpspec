@@ -78,7 +78,7 @@ pub(crate) const INVARIANTS_FN: &str = "ws_invariants";
 const CSET_HAS_FN: &str = "ws_cset_has";
 const CSET_ADD_FN: &str = "ws_cset_add";
 
-// the compact visited set, model/cset.rs
+// the compact visited set, store/src/cset.rs
 const CSET_WORDS: u64 = 8;
 const CSET_MAX_D: u64 = 7;
 const CSET_COUNT_SHIFT: u64 = 56;

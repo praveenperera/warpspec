@@ -1,15 +1,17 @@
 # The stable-Rust workspace: the `warpspec` CLI, the `warpspec-gen` generator, the
 # `warpspec-syntax` front end, the `warpspec-modules` built-in TLA+ modules, the
-# `warpspec-intern` value arena, the `warpspec-lir` IR the Metal and CUDA backends lower models
+# `warpspec-intern` value arena, the `warpspec-store` visited-set storage the CPU and GPU
+# searches share, the `warpspec-lir` IR the Metal and CUDA backends lower models
 # through, the `warpspec-metal` and `warpspec-cuda` backends, the `warpspec-trace`
 # counterexample decoder, the `warpspec-cranelift` CPU JIT, the `warpspec-ptx` direct PTX
 # emitter, the `warpspec-pcal` PlusCal translator, the `warpspec-interp` tier-0 interpreter
 # and the `warpspec-tableau` liveness tableaux the interpreter builds as the generator does. host/
 # stays standalone because `warpspec check` builds it against each generated model, and
-# kernels/ needs cuda-oxide's pinned nightly toolchain
+# kernels/ needs cuda-oxide's pinned nightly toolchain. Every crate here but kernels/ and xtask/
+# is published to crates.io; `cargo xtask publish-order` prints the order
 [workspace]
 resolver = "3"
-members = ["cachefile", "cli", "cranelift", "cuda", "gen", "gen/modules", "intern", "interp", "lir", "metal", "pcal", "ptx", "syntax", "tableau", "trace"]
+members = ["cachefile", "cli", "cranelift", "cuda", "gen", "gen/modules", "intern", "interp", "lir", "metal", "pcal", "ptx", "store", "syntax", "tableau", "trace"]
 exclude = ["host", "kernels"]
 
 [workspace.package]
@@ -18,17 +20,24 @@ edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/praveenperera/warpspec"
 
-# The workspace's own crates, each with the version `cargo package` needs on a path
-# dependency. Exact pins move with [workspace.package] (npm/scripts/npm.mjs version rewrites
-# them); warpspec-intern keeps its own spelled-out version, so it is pinned by caret. The
-# warpspec CLI keeps plain path dependencies, as it also needs warpspec-host, which is not packaged
+# The published crates, each with the exact version pin `cargo package` and crates.io need on
+# a path dependency. `node npm/scripts/npm.mjs version` moves every pin with [workspace.package],
+# and with the crates that spell out their own version because `warpspec check` builds them
+# outside this workspace (warpspec-host, warpspec-intern and warpspec-store)
 [workspace.dependencies]
 warpspec-cachefile = { path = "cachefile", version = "=0.3.0" }
+warpspec-cranelift = { path = "cranelift", version = "=0.3.0" }
+warpspec-cuda = { path = "cuda", version = "=0.3.0" }
 warpspec-gen = { path = "gen", version = "=0.3.0" }
-warpspec-intern = { path = "intern", version = "0.3.0" }
+warpspec-host = { path = "host", version = "=0.3.0" }
+warpspec-intern = { path = "intern", version = "=0.3.0" }
+warpspec-interp = { path = "interp", version = "=0.3.0" }
 warpspec-lir = { path = "lir", version = "=0.3.0" }
+warpspec-metal = { path = "metal", version = "=0.3.0" }
 warpspec-modules = { path = "gen/modules", version = "=0.3.0" }
+warpspec-pcal = { path = "pcal", version = "=0.3.0" }
 warpspec-ptx = { path = "ptx", version = "=0.3.0" }
+warpspec-store = { path = "store", version = "=0.3.0" }
 warpspec-syntax = { path = "syntax", version = "=0.3.0" }
 warpspec-tableau = { path = "tableau", version = "=0.3.0" }
 warpspec-trace = { path = "trace", version = "=0.3.0" }

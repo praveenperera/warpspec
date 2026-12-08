@@ -30,26 +30,15 @@ mod spill;
 #[cfg(target_os = "macos")]
 pub mod trace;
 
-// model/cset.rs asks cuda-oxide to unroll its scan; nothing to do on the host
-#[cfg(target_os = "macos")]
-macro_rules! unroll_full {
-    () => {};
-}
-
 /// The compact set's geometry, shared with the CPU and CUDA drivers; the host decodes a
 /// flushed bucket with it, and msl/compact.metal hashes and packs as it does
 #[cfg(target_os = "macos")]
-#[path = "../../model/cset.rs"]
-#[allow(dead_code)]
-#[rustfmt::skip]
-pub mod cset;
+pub use warpspec_store::cset;
 
-/// The physical memory available, shared with the CPU runner, which sizes `--spill-ram` by
-/// default
+// the physical memory available, shared with the CPU runner, which sizes `--spill-ram` by
+// default
 #[cfg(target_os = "macos")]
-#[path = "../../host/src/memory.rs"]
-#[rustfmt::skip]
-pub mod memory;
+use warpspec_store::memory;
 
 /// Types and helpers every model sees, after `#define WS_W <words>`
 pub const PRELUDE: &str = include_str!("../msl/prelude.metal");

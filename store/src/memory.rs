@@ -1,6 +1,5 @@
 //! The physical memory the system has available, which sizes the liveness graph's budget and
-//! the spill tier's default `--spill-ram`. warpspec-metal includes this file by path for the
-//! Metal spill tier's default
+//! the spill tier's default `--spill-ram` on every backend
 
 /// Bytes of physical memory available now on Linux: `MemAvailable` from `/proc/meminfo`, or
 /// less when the process's cgroup leaves it less, as a container's memory limit does

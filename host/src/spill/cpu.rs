@@ -324,7 +324,7 @@ pub(crate) fn run<P: Spec>(inline: bool, threads: usize, tables: Tables, cfg: &C
     Ok(crate::checkpoint::reported(ck, out, paused))
 }
 
-#[cfg(all(test, not(feature = "sweep")))]
+#[cfg(all(test, warpspec_repo_models))]
 mod tests {
     use std::path::PathBuf;
 

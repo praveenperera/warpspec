@@ -2367,8 +2367,8 @@ fn report<P: Spec>(
     out
 }
 
-// the tests run the liveness fixtures, which a sweep build leaves out
-#[cfg(all(test, not(feature = "sweep")))]
+// the tests run the liveness fixtures, which only a non-sweep build in the repository lists
+#[cfg(all(test, warpspec_repo_models))]
 mod tests {
     use serde_json::Value;
 

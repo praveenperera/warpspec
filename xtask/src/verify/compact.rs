@@ -1,4 +1,4 @@
-//! `cargo xtask verify compact`: checks the compact visited set (`model/cset.rs`) against
+//! `cargo xtask verify compact`: checks the compact visited set (`store/src/cset.rs`) against
 //! the 8-byte table. Runs each model with `gen-cpu-bfs` (or `gen-gpu-bfs` with `--gpu`)
 //! twice, plain and with `--compact` sized for a target load (the fewest buckets that hold
 //! the plain run's distinct count), and fails unless distinct, both generated counts, depth

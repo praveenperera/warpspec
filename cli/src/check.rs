@@ -1802,7 +1802,7 @@ impl Speculative {
         self,
         tier0: impl FnOnce(warpspec_interp::Cancel) -> Result<Option<Verdict>, Stop>,
     ) -> Raced {
-        let cap = warpspec_host::memory::available()
+        let cap = warpspec_store::memory::available()
             .map(|a| (a / RACE_GENERATOR_SHARE).min(RACE_GENERATOR_MAX));
         let (done, watch) = std::sync::mpsc::channel::<()>();
         let watched = self.cancel.clone();

@@ -1,4 +1,4 @@
-// Hand port of model/ewd998.rs (the hand-compiled EWD998 of the CUDA spike) to the model
+// Hand port of host/src/shared/ewd998.rs (the hand-compiled EWD998 of the CUDA spike) to the model
 // interface bfs.metal expects, the golden reference for the Metal runtime: it shares no code
 // with the Rust-to-MSL lowering. EWD_N is the node count, defined by the host
 

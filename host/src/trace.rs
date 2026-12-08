@@ -2058,8 +2058,8 @@ fn render_initial<P: Spec>(what: &str, state: Initial<'_, P::St>) -> Result<Rend
     })
 }
 
-// the tests run the trace fixtures, which a sweep build leaves out
-#[cfg(all(test, not(feature = "sweep")))]
+// the tests run the trace fixtures, which only a non-sweep build in the repository lists
+#[cfg(all(test, warpspec_repo_models))]
 pub(crate) mod tests {
     use std::collections::BTreeMap;
 

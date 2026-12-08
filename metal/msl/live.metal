@@ -22,7 +22,7 @@
 // 0 always means unset, so every array starts zeroed.
 //
 // Components come from coloring (Orzan; Slota, Rajamanickam and Madduri 2014), as in the CUDA
-// pass (model/fair.rs): every active cell takes its own id as its
+// pass (host/src/shared/fair.rs): every active cell takes its own id as its
 // color, colors spread forward by atomic max to a fixed point, each cell whose color is its own
 // id is a root, and the cells of its color that reach it, found by a mark spread backward, are
 // its strongly connected component. The rest take their color as a fresh label and go round

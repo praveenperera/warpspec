@@ -2048,19 +2048,25 @@ fn is_scratch_tree(name: &str, dir: &Path, stamped: bool) -> bool {
 }
 
 /// Whether `dir` is a partial or complete embedded tree staged under `tmp/runtime-*` or
-/// `tmp/runtime-stale-*`: only `.complete`, `host/`, `intern/`, `model/` and `gen/modules/`
-/// with warpspec's known file shapes and no symlinks or foreign files
+/// `tmp/runtime-stale-*`: only `.complete`, `host/`, `intern/`, `store/`, `gen/modules/` and the
+/// `model/` of releases before warpspec-store, with warpspec's known file shapes and no
+/// symlinks or foreign files
 fn is_staged_embedded_tree(dir: &Path) -> bool {
     each_child(dir, |kind, name, path| match (kind, name) {
         (FileKind::File, ".complete") => true,
         (FileKind::Dir, "host") => each_child(path, |kind, name, path| match (kind, name) {
-            (FileKind::File, "Cargo.toml" | "Cargo.lock") => true,
+            (FileKind::File, "Cargo.toml" | "Cargo.lock" | "build.rs") => true,
             (FileKind::Dir, "src") => only_rs_files(path),
             _ => false,
         }),
         (FileKind::Dir, "intern") => each_child(path, |kind, name, path| match (kind, name) {
-            (FileKind::File, "Cargo.toml") => true,
+            (FileKind::File, "Cargo.toml" | "build.rs") => true,
             (FileKind::Dir, "benches" | "src") => only_rs_files(path),
+            _ => false,
+        }),
+        (FileKind::Dir, "store") => each_child(path, |kind, name, path| match (kind, name) {
+            (FileKind::File, "Cargo.toml" | "build.rs") => true,
+            (FileKind::Dir, "src") => only_rs_files(path),
             _ => false,
         }),
         (FileKind::Dir, "model") => only_rs_files(path),

@@ -1,10 +1,10 @@
-// The compact visited set (model/cset.rs) on Metal, compiled after msl/bfs.metal only for a
+// The compact visited set (store/src/cset.rs) on Metal, compiled after msl/bfs.metal only for a
 // --compact search, so the plain search's library is unchanged. A level runs in three phases,
 // as in the CUDA compact search: ws_seed or ws_expand put a chunk's successors through the
 // level table into the candidate buffer, ws_cfilter keeps the candidates the compact set
 // lacks, and ws_cinsert adds the new states' fingerprints to it
 //
-// The set is `nb` buckets of eight 64-bit words, the layout and hashing of model/cset.rs bit for
+// The set is `nb` buckets of eight 64-bit words, the layout and hashing of store/src/cset.rs bit for
 // bit, so the host decodes a flushed bucket with `cset::Geo::keys`. Apple GPUs have no 64-bit
 // atomics, so each word is two uints: an insert claims an entry by a 32-bit CAS on the high
 // half of word 7, whose top byte is the count, and ORs the entry's bits into the halves it

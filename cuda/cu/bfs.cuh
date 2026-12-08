@@ -379,7 +379,7 @@ WS_KERNEL ws_fingerprints(const ws_u64* states, ws_u64 n, ws_u64* out) {
     }
 }
 
-// ---- the compact visited set (--compact), model/cset.rs on the device ----
+// ---- the compact visited set (--compact), store/src/cset.rs on the device ----
 
 #define WS_CSET_WORDS 8u
 #define WS_CSET_MAX_D 7ull

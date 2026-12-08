@@ -1,21 +1,19 @@
 //! The host's side of the spill tier (`--spill`): its command-line flags, the `Shape` a
-//! generated model gives the shared level loop in model/spill.rs, the checkpoint format the
-//! loop saves through, and the two engines it drives, the CPU twins of the kernels (`cpu.rs`)
-//! and the kernels themselves (`gpu.rs`). docs/architecture.md, "Spilling to host memory and
-//! disk", has the design
+//! generated model gives the shared level loop (warpspec-store's `spill`), the checkpoint
+//! format the loop saves through, and the two engines it drives, the CPU twins of the kernels
+//! (`cpu.rs`) and the kernels themselves (`gpu.rs`). docs/architecture.md, "Spilling to host
+//! memory and disk", has the design
 
 pub(crate) mod cpu;
 #[cfg(feature = "gpu")]
 pub(crate) mod gpu;
 
-// shared with the in-process CUDA backend, which has no Rust model
-#[path = "../../model/spill.rs"]
-mod tier;
-
 use std::path::PathBuf;
 
 use color_eyre::eyre::{Result, eyre};
 use serde_json::Value;
+// shared with the in-process CUDA backend, which has no Rust model
+use warpspec_store::spill as tier;
 
 use crate::Totals;
 use crate::checkpoint::{Kind, Loaded, Out, Session, Stage};

@@ -10,7 +10,7 @@
 //! go into an open-addressing set of u64 keys (linear probing, 64-bit CAS); a thread
 //! that adds a key checks the invariants on it and appends it to the next frontier
 //!
-//! With the compact visited set (model/cset.rs) that table is cleared every level and only
+//! With the compact visited set (store/src/cset.rs) that table is cleared every level and only
 //! deduplicates the level; a filter kernel then drops the candidates the compact set
 //! already holds, and an insert kernel adds the rest to it
 #![no_std]
@@ -21,26 +21,26 @@ use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU64};
 use cuda_device::{kernel, thread, warp};
 
 #[cfg(feature = "builtin-models")]
-#[path = "../../model/ewd998.rs"]
+#[path = "../../host/src/shared/ewd998.rs"]
 mod ewd998;
 
 #[cfg(feature = "builtin-models")]
-#[path = "../../model/lamport.rs"]
+#[path = "../../host/src/shared/lamport.rs"]
 mod lamport;
 
 // a full-unroll request for a loop in a plain helper, where `#[unroll]` doesn't apply; the
-// host defines it empty, since model/cset.rs is compiled there too
+// warpspec-store defines it empty, since store/src/cset.rs is compiled there too
 macro_rules! unroll_full {
     () => {
         cuda_device::thread::__unroll_config::<0>()
     };
 }
 
-#[path = "../../model/cset.rs"]
+#[path = "../../store/src/cset.rs"]
 mod cset;
 
 #[cfg(feature = "builtin-models")]
-#[path = "../../model/fair.rs"]
+#[path = "../../host/src/shared/fair.rs"]
 mod fair;
 
 #[cfg(feature = "builtin-models")]
@@ -811,7 +811,7 @@ macro_rules! gen_kernels {
     };
 }
 
-/// The device's atomics for the liveness pass's steps (model/fair.rs)
+/// The device's atomics for the liveness pass's steps (host/src/shared/fair.rs)
 #[cfg(feature = "builtin-models")]
 struct Dv;
 

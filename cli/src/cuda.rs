@@ -1065,7 +1065,7 @@ fn options(opts: &CheckOptions, meta: &ModelMeta) -> Result<Options, Stop> {
             dir: s.dir.clone(),
             ram: match s.ram {
                 Some(r) => r,
-                None => warpspec_cuda::memory::available()
+                None => warpspec_store::memory::available()
                     .map(|a| a / 2)
                     .ok_or_else(|| {
                         Stop::new(

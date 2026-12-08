@@ -1,7 +1,7 @@
 //! The liveness pass on the GPU (msl/live.metal): the state graph recorded during a
 //! breadth-first search, then per liveness check a product reachability search, a coloring
 //! decomposition into strongly connected components, the fairness verdicts and a lasso. It
-//! follows the CUDA coloring pass (`model/fair.rs`) step for step, with every atomic
+//! follows the CUDA coloring pass (`host/src/shared/fair.rs`) step for step, with every atomic
 //! 32 bits wide, and decides as the CPU pass (host/src/liveness.rs) does
 //!
 //! The caller sizes the recording: a safety search of the same model first (`bfs::run`) gives

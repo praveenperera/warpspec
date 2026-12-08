@@ -5,7 +5,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
 
 [dependencies]
 warpspec-cachefile = { workspace = true }
@@ -15,6 +14,7 @@ warpspec-lir = { workspace = true }
 # model metadata, so Linux builds and tests never see objc2
 [target.'cfg(target_os = "macos")'.dependencies]
 eyre = "0.6"
+warpspec-store = { workspace = true }
 warpspec-trace = { workspace = true }
 serde_json = { version = "1", features = ["preserve_order"] }
 objc2 = "0.6.5"

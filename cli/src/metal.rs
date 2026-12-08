@@ -583,7 +583,7 @@ const DEFAULT_CANDS: u64 = 1 << 24;
 /// The fewest candidates [`default_cands`] halves to before it leaves the capacity check to
 /// say what does not fit
 const MIN_DEFAULT_CANDS: u64 = 1 << 10;
-/// Fewest buckets a compact set takes, model/cset.rs's `MIN_NB`
+/// Fewest buckets a compact set takes, store/src/cset.rs's `MIN_NB`
 const MIN_BUCKETS: u64 = warpspec_metal::cset::MIN_NB;
 /// A frontier chunk of a compact search is this fraction of the candidate buffer, so a
 /// chunk's level-new successors mostly fit in one dispatch

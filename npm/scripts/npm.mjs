@@ -533,20 +533,79 @@ function workspacePins(cargoToml) {
 }
 
 /**
- * What a crate's pin must be: `=want` for a crate that inherits the workspace version, else
- * its own spelled-out version, which a caret or exact pin may name
+ * What a crate's pin must be: `=want`, as every published warpspec crate moves together; a
+ * crate that spells out its own version (one `warpspec check` builds outside the workspace)
+ * must spell out `want`
  * @param {WorkspacePin} pin @param {string} want
  */
 function pinProblem(pin, want) {
   if (pin.version === undefined) return `Cargo.toml's [workspace.dependencies] gives ${pin.name} no version`;
   if (pin.manifestError) return pin.manifestError;
-  if (pin.inheritsWorkspace) {
-    return pin.version === `=${want}` ? undefined : `Cargo.toml pins ${pin.name} at ${pin.version}, not =${want}`;
+  if (pin.version !== `=${want}`) return `Cargo.toml pins ${pin.name} at ${pin.version}, not =${want}`;
+  if (!pin.inheritsWorkspace && pin.ownVersion !== want) {
+    return `${path.relative(ROOT, pin.manifest)} is ${pin.ownVersion ?? "unversioned"}, not ${want}`;
   }
-  if (pin.ownVersion === undefined) return `${pin.manifest} has no version`;
-  return pin.version === pin.ownVersion || pin.version === `=${pin.ownVersion}`
-    ? undefined
-    : `Cargo.toml pins ${pin.name} at ${pin.version}, but the crate is ${pin.ownVersion}`;
+  return undefined;
+}
+
+/**
+ * The spelled-out versions in the manifests of the crates that cannot inherit the workspace's
+ * (`[package].version`, and the `version` each of their path dependencies on another pinned
+ * crate carries), as spans to rewrite and the problems they have against `want`
+ * @param {WorkspacePin[]} pins @param {string} want
+ */
+function standaloneVersions(pins, want) {
+  const names = new Set(pins.map((p) => p.name));
+  /** @type {{ file: string, text: string, edits: { start: number, end: number, replacement: string }[] }[]} */
+  const files = [];
+  /** @type {string[]} */
+  const problems = [];
+  for (const pin of pins) {
+    if (pin.inheritsWorkspace || pin.manifestError) continue;
+    const text = fs.readFileSync(pin.manifest, "utf8");
+    const parsed = parseToml(text, pin.manifest);
+    const rel = path.relative(ROOT, pin.manifest);
+    /** @type {{ start: number, end: number, replacement: string }[]} */
+    const edits = [];
+    const own = tomlGet(parsed, "package", "version");
+    if (own?.kind === "string") {
+      edits.push({ start: own.start, end: own.end, replacement: `${own.quote}${want}${own.quote}` });
+    }
+    for (const section of ["dependencies", "build-dependencies"]) {
+      const deps = tomlGet(parsed, section);
+      if (!deps || deps.kind !== "table") continue;
+      for (const [name, spec] of deps.entries) {
+        if (!names.has(name) || spec.kind !== "table") continue;
+        const ver = spec.entries.get("version");
+        if (ver?.kind !== "string") {
+          problems.push(`${rel} gives its path dependency ${name} no version`);
+          continue;
+        }
+        if (ver.value !== `=${want}`) problems.push(`${rel} pins ${name} at ${ver.value}, not =${want}`);
+        edits.push({ start: ver.start, end: ver.end, replacement: `${ver.quote}=${want}${ver.quote}` });
+      }
+    }
+    files.push({ file: pin.manifest, text, edits });
+  }
+  return { files, problems };
+}
+
+/**
+ * The Cargo.lock files beside the crates that build outside the workspace (host's), which
+ * `warpspec check` builds against with `--locked`
+ * @param {WorkspacePin[]} pins
+ */
+function standaloneLocks(pins) {
+  return pins
+    .filter((p) => !p.inheritsWorkspace && !p.manifestError)
+    .map((p) => path.join(path.dirname(p.manifest), "Cargo.lock"))
+    .filter((f) => fs.existsSync(f));
+}
+
+/** The version `lock` records for the package `name`, if it lists one */
+function lockedVersion(/** @type {string} */ lock, /** @type {string} */ name) {
+  const m = lock.match(new RegExp(`\\r?\\n\\[\\[package\\]\\]\\r?\\nname = "${name}"\\r?\\nversion = "([^"]*)"`));
+  return m ? m[1] : undefined;
 }
 
 /** Every mismatch between the crates, the packages and `want` */
@@ -560,14 +619,24 @@ function versionProblems(/** @type {string} */ want) {
     const problem = pinProblem(pin, want);
     if (problem) problems.push(problem);
   }
+  problems.push(...standaloneVersions(pins, want).problems);
   const crates = crateVersions();
   // cargo metadata --locked accepts a lockfile whose workspace entries are stale
   const lock = fs.readFileSync(path.join(ROOT, "Cargo.lock"), "utf8");
   for (const name of BINARIES) {
     if (crates[name] !== want) problems.push(`crate ${name} is ${crates[name] ?? "missing"}`);
-    const locked = lock.match(new RegExp(`\\r?\\n\\[\\[package\\]\\]\\r?\\nname = "${name}"\\r?\\nversion = "([^"]*)"`));
-    if (!locked || locked[1] !== want) {
-      problems.push(`Cargo.lock has ${name} at ${locked ? locked[1] : "no version"}`);
+  }
+  for (const name of [...BINARIES, ...pins.map((p) => p.name)]) {
+    const locked = lockedVersion(lock, name);
+    if (locked !== want) problems.push(`Cargo.lock has ${name} at ${locked ?? "no version"}`);
+  }
+  for (const file of standaloneLocks(pins)) {
+    const text = fs.readFileSync(file, "utf8");
+    for (const { name } of pins) {
+      const locked = lockedVersion(text, name);
+      if (locked !== undefined && locked !== want) {
+        problems.push(`${path.relative(ROOT, file)} has ${name} at ${locked}`);
+      }
     }
   }
   for (const dir of platformDirs()) {
@@ -638,21 +707,20 @@ function setVersion(/** @type {string | undefined} */ v) {
       preflight.push(`Cargo.toml's [workspace.dependencies] gives ${pin.name} no version`);
     } else if (pin.manifestError) {
       preflight.push(pin.manifestError);
-    } else if (!pin.inheritsWorkspace) {
-      const problem = pinProblem(pin, version);
-      if (problem) preflight.push(problem);
+    } else if (!pin.version.startsWith("=")) {
+      preflight.push(`Cargo.toml pins ${pin.name} at ${pin.version}, not an exact =version`);
     }
   }
   if (preflight.length) {
     die(`cannot set version to ${version}:\n  ${preflight.join("\n  ")}`);
   }
 
-  // rewrite only [workspace.package].version and the pins of crates that inherit the
-  // workspace version, leaving independent crate pins and registry dependencies untouched
+  // rewrite [workspace.package].version and every pin, and the spelled-out versions of the
+  // crates that build outside the workspace, leaving registry dependencies untouched
   /** @type {{ start: number, end: number, replacement: string }[]} */
   const edits = [{ start: wsVersion.start, end: wsVersion.end, replacement: `${wsVersion.quote}${version}${wsVersion.quote}` }];
   for (const pin of pins) {
-    if (pin.inheritsWorkspace && pin.versionSpan) {
+    if (pin.versionSpan) {
       edits.push({
         start: pin.versionSpan.start,
         end: pin.versionSpan.end,
@@ -661,6 +729,8 @@ function setVersion(/** @type {string | undefined} */ v) {
     }
   }
   const updated = applyEdits(text, edits);
+  const standalone = standaloneVersions(pins, version).files;
+  const standaloneLockFiles = standaloneLocks(pins);
 
   const lockFile = path.join(ROOT, "Cargo.lock");
   const xtaskManifest = path.join(ROOT, "xtask", "Cargo.toml");
@@ -668,7 +738,14 @@ function setVersion(/** @type {string | undefined} */ v) {
   const npmFiles = [MAIN, ...platformDirs()].map(manifestPath);
   // a missing file snapshots as `null`: cargo may create it during the bump (xtask's
   // lockfile, say), so rollback deletes it rather than leaving it at the failed version
-  const trackedFiles = [cargoTomlPath, lockFile, xtaskLockFile, ...npmFiles];
+  const trackedFiles = [
+    cargoTomlPath,
+    lockFile,
+    xtaskLockFile,
+    ...standalone.map((f) => f.file),
+    ...standaloneLockFiles,
+    ...npmFiles,
+  ];
   const snapshots = trackedFiles.map((file) => ({
     file,
     bytes: fs.existsSync(file) ? fs.readFileSync(file) : null,
@@ -682,10 +759,19 @@ function setVersion(/** @type {string | undefined} */ v) {
 
   try {
     fs.writeFileSync(cargoTomlPath, updated);
+    for (const f of standalone) fs.writeFileSync(f.file, applyEdits(f.text, f.edits));
     // rewrites only the workspace crates' entries in Cargo.lock, offline when the registry
     // cache allows it
     if (!cargoOfflineFirst(["update", "--workspace"])) {
       die("cargo update --workspace failed");
+    }
+    // host/ is its own workspace whose lockfile pins warpspec-intern and warpspec-store by
+    // path, so resolving it refreshes their entries and the runner build's --locked holds
+    for (const lock of standaloneLockFiles) {
+      const manifest = path.join(path.dirname(lock), "Cargo.toml");
+      if (!cargoOfflineFirst(["metadata", "--format-version", "1", "--manifest-path", manifest])) {
+        die(`cargo metadata on ${path.relative(ROOT, manifest)} failed`);
+      }
     }
     // xtask is its own workspace whose lockfile pins the root crates it uses by path, so
     // resolving it refreshes those entries and keeps CI's `cargo metadata --locked` passing

@@ -5,11 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
 
-# `cargo binstall --git https://github.com/praveenperera/warpspec warpspec`
-# installs the binary from the GitHub release archive (.github/workflows/release.yml),
-# which holds it at its root
+# `cargo binstall warpspec` installs the binary from the GitHub release archive
+# (.github/workflows/release.yml), which holds it at its root
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/warpspec-v{ version }-{ target }.tar.gz"
 bin-dir = "{ bin }{ binary-ext }"
@@ -39,25 +37,27 @@ sha2 = "0.10"
 toml = "1"
 # the CPU drivers, run in-process over models compiled without rustc (src/zero_rustc.rs); the
 # sweep feature keeps the repository's own models out, and lean the ablation drivers
-warpspec-host = { path = "../host", features = ["dynamic", "sweep", "lean"] }
-warpspec-cranelift = { path = "../cranelift" }
-# versioned even before the fold, so package-check gains no blocker for it
+warpspec-host = { workspace = true, features = ["dynamic", "sweep", "lean"] }
+warpspec-cranelift = { workspace = true }
 warpspec-cachefile = { workspace = true }
 warpspec-gen = { workspace = true }
-warpspec-cuda = { path = "../cuda" }
-warpspec-lir = { path = "../lir" }
+warpspec-cuda = { workspace = true }
+warpspec-lir = { workspace = true }
 # reads the cfg's ALIAS, which the traces are printed through, and the cfg's syntax before
 # the spec, as TLC does, when the spec is missing
-warpspec-syntax = { path = "../syntax" }
+warpspec-syntax = { workspace = true }
 # the built-in CommunityModules, TLC and TLAPS modules `warpspec sany` resolves, as the
 # generator does
-warpspec-modules = { path = "../gen/modules" }
+warpspec-modules = { workspace = true }
 # tier 0: cold and refused specs checked in process by the interpreter (src/interp.rs)
-warpspec-interp = { path = "../interp" }
-warpspec-trace = { path = "../trace" }
-warpspec-intern = { path = "../intern" }
+warpspec-interp = { workspace = true }
+warpspec-trace = { workspace = true }
+warpspec-intern = { workspace = true }
+# the memory probe, and the compact set and spill tier the runners build against, which
+# build.rs embeds from this direct dependency's sources (DEP_WARPSPEC_STORE_ROOT)
+warpspec-store = { workspace = true }
 # `warpspec pcal`: the PlusCal translator
-warpspec-pcal = { path = "../pcal" }
+warpspec-pcal = { workspace = true }
 
 # passing Ctrl-C and SIGTERM to a checkpointing runner, which pauses on them
 [target.'cfg(unix)'.dependencies]
@@ -76,11 +76,14 @@ windows-sys = { version = "0.61", features = [
 
 # the Metal backend exists only on macOS
 [target.'cfg(target_os = "macos")'.dependencies]
-warpspec-metal = { path = "../metal", optional = true }
+warpspec-metal = { workspace = true, optional = true }
 
 # names the embedded runtime by its hash at build time (build.rs)
 [build-dependencies]
 sha2 = "0.10"
+# reads the runtime packages' manifests and host's Cargo.lock when it embeds them from
+# packaged crates
+toml = "1"
 
 [dev-dependencies]
 tempfile = "3"

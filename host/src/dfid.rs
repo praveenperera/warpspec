@@ -625,8 +625,8 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
     Report::new(stop)
 }
 
-// the tests run the fixtures model/gen holds, which a sweep build leaves out
-#[cfg(all(test, not(feature = "sweep")))]
+// the tests run the fixtures model/gen holds, which only a non-sweep build in the repository lists
+#[cfg(all(test, warpspec_repo_models))]
 mod tests {
     use std::collections::HashSet;
 

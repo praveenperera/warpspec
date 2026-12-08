@@ -7,7 +7,10 @@ version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/praveenperera/warpspec"
-publish = false
+# build.rs reports this package's source directory, from which the warpspec CLI's build script
+# embeds these sources for the runners it builds
+links = "warpspec_intern"
+build = "build.rs"
 
 [dependencies]
 

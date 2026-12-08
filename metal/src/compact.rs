@@ -1,5 +1,5 @@
 //! The compact search on Metal (`--compact`, and `--spill` on top of it): the visited set is
-//! the compact set of model/cset.rs in a GPU buffer, and the level loop of `spill.rs` drives
+//! the compact set of store/src/cset.rs in a GPU buffer, and the level loop of `spill.rs` drives
 //! the kernels chunk by chunk. A span of a chunk runs in one command buffer: the plain
 //! search's `ws_seed` or `ws_expand` put its successors through a level table into the
 //! candidate buffer, and msl/compact.metal's `ws_cfilter` keeps those the compact set lacks.

@@ -260,11 +260,13 @@ pub fn no_gpu_env() -> Option<Blocker> {
 /// The compiler `WARPSPEC_CUDA_BACKEND` (`var`) picks, or why the CUDA backend it picks
 /// cannot run the check. A simulation is refused cuda-oxide, which writes no simulation
 /// kernels, before any toolchain is looked for, as installing one would not help; so is a
-/// check that may run no compiler (`no_compiler`), before any `rustc` probe
+/// build with no cuda-oxide kernel crate (`kernels`, [`crate::runtime::cuda_oxide_kernels`]) and
+/// a check that may run no compiler (`no_compiler`), before any `rustc` probe
 fn compiler_choice(
     var: Option<&str>,
     simulate: bool,
     no_compiler: bool,
+    kernels: Result<(), &'static str>,
 ) -> Result<Compiler, Blocker> {
     let compiler = match var {
         None | Some("") => Compiler::Default,
@@ -281,6 +283,14 @@ fn compiler_choice(
     };
     match compiler {
         Compiler::Oxide if simulate => return Err(crate::gpu_sim::oxide_blocker()),
+        Compiler::Oxide if let Err(why) = kernels => {
+            return Err(Blocker::new(
+                Kind::Mode,
+                format!("WARPSPEC_CUDA_BACKEND=oxide builds the model's kernels from the cuda-oxide kernel crate, but {why}"),
+                "unset WARPSPEC_CUDA_BACKEND to write the kernels as PTX, or build warpspec from the repository to use cuda-oxide",
+            )
+            .about(SubjectKind::Env, "WARPSPEC_CUDA_BACKEND"));
+        }
         Compiler::Oxide if no_compiler => {
             return Err(Blocker::new(
                 Kind::Mode,
@@ -314,6 +324,7 @@ pub fn detect_gpu(setup: GpuSetup) -> Result<GpuToolchain, NoGpu> {
         std::env::var("WARPSPEC_CUDA_BACKEND").ok().as_deref(),
         setup.simulate,
         setup.no_compiler,
+        crate::runtime::cuda_oxide_kernels(),
     )?;
 
     // WARPSPEC_ARCH builds for that arch without probing a GPU, so a machine without one can
@@ -783,19 +794,52 @@ mod tests {
     /// default compiler, found before any cuda-oxide toolchain is looked for, so it never asks
     /// for an install that could not run it; direct PTX and NVRTC simulate
     fn compiler_choice_(var: Option<&str>, simulate: bool) -> Result<Compiler, Blocker> {
-        compiler_choice(var, simulate, false)
+        compiler_choice(var, simulate, false, Ok(()))
     }
 
     /// The default backend never runs cargo or rustc, so its GPU probe refuses cuda-oxide
     /// before any toolchain probe, and the check goes on on the CPU; `--gpu` builds with it
     #[test]
     fn oxide_is_refused_where_no_compiler_may_run() {
-        let b = compiler_choice(Some("oxide"), false, true).expect_err("no cargo or rustc");
+        let b = compiler_choice(Some("oxide"), false, true, Ok(())).expect_err("no cargo or rustc");
         assert_eq!(b.kind, Kind::Mode, "{b}");
         assert!(b.reason.contains("never runs"), "{b}");
         assert!(b.hint.contains("--gpu"), "{b}");
-        assert_eq!(compiler_choice(Some("ptx"), false, true), Ok(Compiler::Ptx));
-        assert_eq!(compiler_choice(None, false, true), Ok(Compiler::Default));
+        assert_eq!(
+            compiler_choice(Some("ptx"), false, true, Ok(())),
+            Ok(Compiler::Ptx)
+        );
+        assert_eq!(
+            compiler_choice(None, false, true, Ok(())),
+            Ok(Compiler::Default)
+        );
+    }
+
+    /// A build from crates.io has no cuda-oxide kernel crate: cuda-oxide is refused before any
+    /// toolchain is looked for, while direct PTX and NVRTC, which need none, still run
+    #[test]
+    fn oxide_needs_the_kernel_crate_but_ptx_and_nvrtc_do_not() {
+        let none = Err(crate::runtime::NO_CUDA_OXIDE_KERNELS);
+        let b = compiler_choice(Some("oxide"), false, false, none).expect_err("no kernel crate");
+        assert_eq!(b.kind, Kind::Mode, "{b}");
+        assert_eq!(
+            b.subject.as_ref().map(|s| s.name.as_str()),
+            Some("WARPSPEC_CUDA_BACKEND")
+        );
+        assert!(b.reason.contains("crates.io"), "{b}");
+        assert!(!b.hint.contains("cargo-oxide"), "{b}");
+        assert_eq!(
+            compiler_choice(Some("ptx"), false, false, none),
+            Ok(Compiler::Ptx)
+        );
+        assert_eq!(
+            compiler_choice(Some("nvrtc"), false, false, none),
+            Ok(Compiler::Nvrtc)
+        );
+        assert_eq!(
+            compiler_choice(None, false, false, none),
+            Ok(Compiler::Default)
+        );
     }
 
     #[test]

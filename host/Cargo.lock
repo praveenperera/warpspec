@@ -458,7 +458,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "warpspec-host"
-version = "0.0.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "color-eyre",
@@ -468,12 +468,21 @@ dependencies = [
  "memmap2",
  "serde_json",
  "warpspec-intern",
+ "warpspec-store",
  "windows-sys",
 ]
 
 [[package]]
 name = "warpspec-intern"
 version = "0.3.0"
+
+[[package]]
+name = "warpspec-store"
+version = "0.3.0"
+dependencies = [
+ "eyre",
+ "serde_json",
+]
 
 [[package]]
 name = "windows-link"

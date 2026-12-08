@@ -5,7 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+# build.rs reports this package's source directory, from which the warpspec CLI's build script
+# embeds the bundled modules the generator reads from disk
+links = "warpspec_modules"
+build = "build.rs"
 
 # the module sources sit beside this manifest, where the CLI embeds Bags.tla for the generator
 [lib]

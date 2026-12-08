@@ -4,8 +4,8 @@
 //! facts from its metadata instead of its Rust code
 //!
 //! Three searches share the kernels: the plain one keeps every fingerprint in one table;
-//! `--compact` keeps the visited set in the compact set (model/cset.rs) and uses the table
-//! only within a level; `--spill` adds the spill tier (model/spill.rs) behind the compact set
+//! `--compact` keeps the visited set in the compact set (store/src/cset.rs) and uses the table
+//! only within a level; `--spill` adds the spill tier (store/src/spill.rs) behind the compact set
 //!
 //! The plain search queues [`Options::batch`] levels at a time with no round trip between
 //! them: each level's expand reads its size from the control words that `ws_step` writes

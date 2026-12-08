@@ -1,5 +1,5 @@
 //! The host driver as a library: drivers for the hand-compiled EWD998 checker (a
-//! multi-threaded CPU BFS and a GPU BFS that share one successor function, model/ewd998.rs)
+//! multi-threaded CPU BFS and a GPU BFS that share one successor function, src/shared/ewd998.rs)
 //! and a GPU fingerprint-set insert benchmark; `lm-*` commands run hand-compiled
 //! LamportMutex (src/lamport.rs) the same way, and `gen-*` commands run models warpspec-gen
 //! wrote (src/generated.rs). Each prints one JSON object; a run paused at a checkpoint
@@ -9,18 +9,19 @@
 //! [`main`] with the registry that writes. The drivers are generic over the model, so a
 //! runner compiles only its models and their instances of the drivers; everything else is
 //! compiled once here. Without the `sweep` feature the library lists the repository's
-//! models (model/gen) itself, as [`generated::Models`]
+//! models (model/gen) itself, as [`generated::Models`], when it is built in a checkout
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-// model/spill.rs reaches eyre as `crate::eyre`
-use color_eyre::eyre;
 use color_eyre::eyre::{Result, bail};
 use serde_json::{Value, json};
+use warpspec_store::cset;
+// the arena the generated models whose states hold handles name, compiled into each runner
+use warpspec_intern as _;
 
-#[path = "../../model/ewd998.rs"]
+#[path = "shared/ewd998.rs"]
 mod ewd998;
 
 use ewd998::{Params, Sink};
@@ -37,7 +38,7 @@ pub mod generated;
 pub mod init_order;
 mod lamport;
 mod liveness;
-pub mod memory;
+use warpspec_store::memory;
 pub mod progress;
 pub mod rt;
 mod simulate;
@@ -52,18 +53,10 @@ pub use color_eyre::eyre::Result as ModelResult;
 pub use color_eyre::eyre::Report as ModelError;
 pub use generated::{Registry, WithModel};
 
-// model/cset.rs asks cuda-oxide to unroll its scan; nothing to do on the CPU
-macro_rules! unroll_full {
-    () => {};
-}
-
-#[path = "../../model/cset.rs"]
-mod cset;
-
 // the GPU liveness pass's steps, which the kernels run too; some items serve only them, or
 // only the gpu feature
 #[allow(dead_code)]
-#[path = "../../model/fair.rs"]
+#[path = "shared/fair.rs"]
 mod fairstep;
 
 #[derive(Parser)]
@@ -159,7 +152,7 @@ enum Cmd {
         #[arg(long)]
         slots: Option<u64>,
         /// Keep the visited set in a compact table of this many 64-byte buckets
-        /// (model/cset.rs; 12 states a bucket at >= 2^28 buckets) instead of 8-byte slots
+        /// (store/src/cset.rs; 12 states a bucket at >= 2^28 buckets) instead of 8-byte slots
         #[arg(long)]
         compact: Option<u64>,
         #[command(flatten)]
@@ -557,7 +550,8 @@ mod gpu {
     use cudarc::driver::{CudaContext, DevicePtr, LaunchConfig, PushKernelArg};
     use cudarc::nvrtc::Ptx;
 
-    const PTX: &str = include_str!("../../kernels/ptx/tla_gpu.sm_120.ptx");
+    // the cuda-oxide kernels' PTX beside this crate, which build.rs finds
+    const PTX: &str = include_str!(env!("WARPSPEC_KERNELS_PTX"));
     const BLOCK: u32 = 256;
 
     fn cfg(threads: u64) -> LaunchConfig {

@@ -76,7 +76,7 @@ fn the_repo_kernels_crate_gates_its_builtin_models() {
         "#[cfg(feature = \"{KERNELS_BUILTIN_FEATURE}\")]\ngen_kernels! {{\n    ewd998_n3 =>"
     )));
     assert!(lib.contains(&format!(
-        "#[cfg(feature = \"{KERNELS_BUILTIN_FEATURE}\")]\n#[path = \"../../model/lamport.rs\"]\nmod lamport;"
+        "#[cfg(feature = \"{KERNELS_BUILTIN_FEATURE}\")]\n#[path = \"../../host/src/shared/lamport.rs\"]\nmod lamport;"
     )));
     // the built-in live_* models' recording kernels too, which name those models' modules
     assert!(lib.contains(&format!(

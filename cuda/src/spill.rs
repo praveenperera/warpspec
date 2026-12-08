@@ -1,8 +1,8 @@
-//! `--spill` on the GPU: the spill tier shared with the per-spec runner (model/spill.rs), whose
-//! level loop drives the compact search's kernels through this engine. The tier keys runs by
-//! fingerprint, which this crate cannot compute on the host (it has no Rust model), so the
-//! misses' fingerprints come from the `ws_fingerprints` kernel beside their states. Device
-//! memory is fixed by `--compact`, `--slots` and `--frontier`, whatever the level width
+//! `--spill` on the GPU: the spill tier shared with the per-spec runner (warpspec-store's `spill`),
+//! whose level loop drives the compact search's kernels through this engine. The tier keys runs by
+//! fingerprint, which this crate cannot compute on the host (it has no Rust model), so the misses'
+//! fingerprints come from the `ws_fingerprints` kernel beside their states. Device memory is fixed
+//! by `--compact`, `--slots` and `--frontier`, whatever the level width
 
 use std::cell::Cell;
 use std::time::Instant;
@@ -11,23 +11,15 @@ use serde_json::json;
 
 use crate::cset;
 use crate::driver::Buffer;
-use crate::eyre::{Result, bail};
 use crate::search::{
     Defer, ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL,
     ERR_TABLE_FULL, Gpu, Options, R, SearchError, Searched, SpillConfig, Totals, finish, inv_code,
 };
 use crate::{Model, ModelMeta, Stop};
-
-// the tier's checkpoint traits serve the per-spec runner's --checkpoint, which this backend
-// does not offer
-// host/'s formatting, which rustfmt leaves to it
-#[rustfmt::skip]
-#[path = "../../model/spill.rs"]
-#[allow(dead_code)]
-mod tier;
-
-use tier::{
-    Config, Counts, Engine, Expanded, Faults, Misses, Overflowed, SeedChecks, Shape, decode,
+use eyre::{Result, bail};
+use warpspec_store::spill::{
+    self as tier, Config, Counts, Engine, Expanded, Faults, Misses, Overflowed, SeedChecks, Shape,
+    decode,
 };
 
 /// The device side of the tier: the hot tier (the compact set), the level table, and the

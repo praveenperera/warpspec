@@ -905,8 +905,8 @@ fn stopped<P: Spec>(safety: crate::init_order::Safety, initial: bool, states: Ve
     Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), raised_on: if initial { RaisedOn::Initial } else { RaisedOn::Kept }, pruned_state: None, rebuild: None, init_item: None, cutoff: None })
 }
 
-// the tests run compiled-in generated models, which a sweep build leaves out
-#[cfg(all(test, not(feature = "sweep")))]
+// the tests run compiled-in generated models, which only a non-sweep build in the repository lists
+#[cfg(all(test, warpspec_repo_models))]
 mod tests {
     use super::*;
 

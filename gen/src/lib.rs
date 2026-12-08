@@ -1,5 +1,5 @@
 //! warpspec-gen: compiles a TLA+ spec and its .cfg into a `no_std` Rust model file in
-//! the shape of the hand-compiled `model/lamport.rs`, which the CPU and GPU drivers run
+//! the shape of the hand-compiled `host/src/shared/lamport.rs`, which the CPU and GPU drivers run
 //!
 //!   warpspec-gen SPEC.tla CFG.cfg OUT.rs [--int-bits N] [--lib DIR]...
 //!

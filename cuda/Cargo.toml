@@ -5,7 +5,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
 
 # NVRTC and the CUDA driver are loaded at run time, so the crate builds on every platform
 # and links nothing of CUDA
@@ -17,6 +16,7 @@ sha2 = "0.10"
 warpspec-cachefile = { workspace = true }
 warpspec-lir = { workspace = true }
 warpspec-ptx = { workspace = true }
+warpspec-store = { workspace = true }
 warpspec-trace = { workspace = true }
 
 [dev-dependencies]

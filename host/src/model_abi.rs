@@ -1916,8 +1916,8 @@ macro_rules! with_width {
 }
 pub(crate) use with_width;
 
-// the tests export compiled-in generated models through the ABI, which a sweep build leaves out
-#[cfg(all(test, not(feature = "sweep")))]
+// the tests export compiled-in generated models through the ABI, which only a non-sweep build in the repository lists
+#[cfg(all(test, warpspec_repo_models))]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::AtomicBool;
