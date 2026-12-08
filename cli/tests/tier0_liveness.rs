@@ -359,10 +359,15 @@ fn a_fairness_subscript_the_action_leaves_unassigned_is_declined() {
 /// The tableau of a wide disjunction of `<>[]` takes seconds to expand, which a cold check's
 /// tier 0 gives up on at its deadline as it gives up on evaluation: it promotes the spec well
 /// within a second, and the compiled pipeline gives TLC's pass (1 distinct of 2 generated,
-/// depth 1)
+/// depth 1). The post-promotion tier-0 race is turned off here so the assertion checks the
+/// 25 ms deadline promotion rather than racing the compiler to finish the tableau.
 #[test]
 fn a_cold_check_stops_building_a_wide_tableau_at_its_deadline() {
-    let out = check("WideTableau", "WideTableau", &["--json"]);
+    let (s, c) = paths("WideTableau", "WideTableau");
+    let out = tier0(&["check", &s, &c, "--cpu", "--no-cache", "--json"])
+        .env("WARPSPEC_TIER0_RACE", "off")
+        .output()
+        .expect("run warpspec");
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(outcome(&v), "promoted", "{v}");
