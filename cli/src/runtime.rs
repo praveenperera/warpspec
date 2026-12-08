@@ -624,6 +624,18 @@ pub(crate) fn is_owned_tree(
     }
 }
 
+/// Runtime sources a 0.2 `gpu-src/` tree holds at paths this layout moved: the files host,
+/// cuda and metal share now live in the warpspec-store crate, and host's own models in
+/// `host/src/shared/`
+const MOVED_02_FILES: &[&str] = &[
+    "host/src/memory.rs",
+    "model/cset.rs",
+    "model/ewd998.rs",
+    "model/fair.rs",
+    "model/lamport.rs",
+    "model/spill.rs",
+];
+
 /// Whether `dir` is provably a `models/<key>/gpu-src/` tree warpspec wrote, with no unexpected
 /// files, user edits or symlinks. Used by both `gpu_build::tree` and cache maintenance
 pub(crate) fn is_owned_gpu_src_tree(dir: &Path, stamped: bool) -> bool {
@@ -641,7 +653,11 @@ pub(crate) fn is_owned_gpu_src_tree(dir: &Path, stamped: bool) -> bool {
     if !EMBEDDED {
         return false;
     }
-    let allowed_files: BTreeSet<&str> = FILES.iter().map(|(rel, _)| *rel).collect();
+    let allowed_files: BTreeSet<&str> = FILES
+        .iter()
+        .map(|(rel, _)| *rel)
+        .chain(MOVED_02_FILES.iter().copied())
+        .collect();
     let mut allowed_dirs: BTreeSet<String> = BTreeSet::new();
     for rel in &allowed_files {
         let mut cur = *rel;
@@ -1206,9 +1222,9 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::{
-        BUNDLED_FILES, FILES, Step, TreeKind, bundled, bundled_file, embedded_tree_manifest, hash,
-        install, is_complete, is_owned_gpu_src_tree, is_owned_tree, render_tree_manifest, shared,
-        shared_file, write_files, write_gpu_src_manifest, write_into,
+        BUNDLED_FILES, FILES, MOVED_02_FILES, Step, TreeKind, bundled, bundled_file,
+        embedded_tree_manifest, hash, install, is_complete, is_owned_gpu_src_tree, is_owned_tree,
+        render_tree_manifest, shared, shared_file, write_files, write_gpu_src_manifest, write_into,
     };
     use crate::cache::{Cache, Provenance};
 
@@ -1597,6 +1613,19 @@ mod tests {
             &stale,
             Provenance::Layout
         ));
+
+        // a 0.2 gpu-src, with no manifest, holds the shared sources at their old paths
+        let legacy = dir.path().join("legacy-gpu-src");
+        write_into(&legacy).unwrap();
+        for moved in MOVED_02_FILES {
+            let path = legacy.join(moved);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "// 0.2\n").unwrap();
+        }
+        assert!(is_owned_gpu_src_tree(&legacy, false));
+        assert!(!is_owned_gpu_src_tree(&legacy, true));
+        std::fs::write(legacy.join("model/experiment.rs"), "pub fn keep() {}\n").unwrap();
+        assert!(!is_owned_gpu_src_tree(&legacy, false));
 
         // gpu-src with manifest rejects unexpected experiment.rs
         let gpu_src = dir.path().join("gpu-src");
