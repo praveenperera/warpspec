@@ -143,3 +143,134 @@ fn an_extended_constant_substituted_by_unseeded_random_draw_checks_on_tier0() {
         Verdict::Ok(0, 0),
     );
 }
+
+/// Closed subexpressions inside parameterized operators that call `TLCSet` or `PrintT` must
+/// not be memoized across calls in `ASSUME`, `Init` or `Next` (confirmed with TLC: `Inc`
+/// exits 0 with 1 distinct, 2 generated; `Say` exits 0 with 2 distinct, 2 generated and
+/// prints `"hi"` four times)
+#[test]
+fn closed_node_memoization_preserves_assume_tlcset_and_print() {
+    let inc = "---- MODULE M ----\nEXTENDS Naturals, TLC, TLCExt\nVARIABLE x\nInc(k) == (\\A i \\in {1} : TLCSet(1, TLCGetOrDefault(1, 0) + 1)) /\\ k = k\nASSUME Inc(1) /\\ Inc(2) /\\ TLCGet(1) = 2\nInit == x = 0\nNext == x' = x\n====\n";
+    assert_verdict("closed_tlcset", inc, NO_INV_CFG, &[], Verdict::Ok(1, 2));
+
+    let say = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nSay(k) == (\\A i \\in {1} : PrintT(\"hi\")) /\\ k = k\nASSUME Say(1) /\\ Say(2)\nInit == Say(3) /\\ x = 0\nNext == x = 0 /\\ Say(4) /\\ x' = 1\n====\n";
+    for b in BACKENDS {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (spec, conf) = write_spec(dir.path(), "M", say, NO_INV_CFG);
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--json",
+        ]);
+        let (code, v) = (out.status.code(), json(&out));
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(counts(&v), (2, 2, 2), "{b}: {v}");
+        assert_eq!(
+            v["prints"],
+            serde_json::json!(["\"hi\"", "\"hi\"", "\"hi\"", "\"hi\""]),
+            "{b}: {v}"
+        );
+    }
+}
+
+/// Large-interval set difference at TLC's `i32::MIN` and `i32::MAX` endpoints evaluates
+/// to the empty set (confirmed with TLC: exit 0, 1 distinct, 2 generated)
+#[test]
+fn interval_difference_at_endpoints_matches_exact_set() {
+    let tla = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nLo == -2147483647 - 1\nHi == 2147483647\nASSUME (Lo..(Lo + 1000005)) \\ (Lo..(Lo + 1000005)) = {}\nASSUME ((Hi - 1000005)..Hi) \\ ((Hi - 1000005)..Hi) = {}\nASSUME (Lo..Hi) \\ ((Lo + 1)..(Hi - 1)) = {Lo, Hi}\nInit == x = 0\nNext == x' = x\n====\n";
+    assert_verdict(
+        "interval_diff_endpoints",
+        tla,
+        NO_INV_CFG,
+        &[],
+        Verdict::Ok(1, 2),
+    );
+}
+
+/// A cold check whose `ASSUME` depends on an unseeded `RandomElement` must never report a
+/// cross-backend dispute when tier 0 and the compiled pipeline draw differently: both exit 0
+/// and exit 10 are valid TLC outcomes
+#[test]
+fn unseeded_random_draw_in_assume_never_disputes_on_cold_check() {
+    for target in [0, 1] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nC == RandomElement({{0, 1}})\nASSUME C = {target}\nInit == x = 0\nNext == x' = x\n====\n"
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (spec, conf) = write_spec(dir.path(), "M", &tla, NO_INV_CFG);
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            "auto",
+            "--no-cache",
+            "--json",
+        ]);
+        let (code, v) = (out.status.code(), json(&out));
+        assert!(
+            code == Some(0) || code == Some(10),
+            "target {target}: expected valid TLC exit 0 or 10 (no dispute), got {code:?}: {v}"
+        );
+        assert!(
+            !v.to_string().contains("the two disagree"),
+            "target {target}: unexpected dispute: {v}"
+        );
+    }
+}
+
+/// Subexpression selections (`T!1`, `A!1`, `Def!1`) are not operator definitions TLC computes
+/// at startup, and a theorem in an instantiated module does not hide an operator of the same
+/// name in the root module (confirmed with TLC: `d1`, `d2`, `a1`, `a2`; and `foo`)
+#[test]
+fn selections_are_not_computed_at_startup_and_theorems_stay_module_scoped() {
+    let tla = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nTHEOREM T == PrintT(\"t1\") /\\ PrintT(\"t2\")\nASSUME A == PrintT(\"a1\") /\\ PrintT(\"a2\")\nDef == PrintT(\"d1\") /\\ PrintT(\"d2\")\nInit == x = 0 /\\ (IF x = 1 THEN T!1 /\\ A!1 /\\ Def!1 ELSE TRUE)\nNext == x' = x\n====\n";
+    for b in BACKENDS {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (spec, conf) = write_spec(dir.path(), "M", tla, NO_INV_CFG);
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--json",
+        ]);
+        let (code, v) = (out.status.code(), json(&out));
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{b}: {v}");
+        assert_eq!(
+            v["prints"],
+            serde_json::json!(["\"d1\"", "\"d2\"", "\"a1\"", "\"a2\""]),
+            "{b}: {v}"
+        );
+    }
+
+    let base =
+        "---- MODULE Base ----\nEXTENDS Naturals, TLC\nTHEOREM Foo == PrintT(\"foo\")\n====\n";
+    let main = "---- MODULE M ----\nEXTENDS Naturals, TLC\nB == INSTANCE Base\nVARIABLE x\nFoo == PrintT(\"foo\")\nInit == x = 0\nNext == x' = x\n====\n";
+    for b in BACKENDS {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("Base.tla"), base).expect("write Base");
+        let (spec, conf) = write_spec(dir.path(), "M", main, NO_INV_CFG);
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--json",
+        ]);
+        let (code, v) = (out.status.code(), json(&out));
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{b}: {v}");
+        assert_eq!(v["prints"], serde_json::json!(["\"foo\""]), "{b}: {v}");
+    }
+}

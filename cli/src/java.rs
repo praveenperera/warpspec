@@ -481,7 +481,7 @@ pub fn main(args: &[OsString]) -> ExitCode {
         // java prints its version on stderr, where a script that probes it looks
         Err(ArgError::Version) => {
             eprintln!(
-                "warpspec {}: runs tlc2.TLC and tla2sany.SANY without Java",
+                "warpspec {}: runs tlc2.TLC, tla2sany.SANY and pcal.trans without Java",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS

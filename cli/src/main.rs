@@ -13,7 +13,8 @@
 //! `warpspec tlc` takes TLC's own command line (`-config`, `-workers`, `-tool`, ...) and prints
 //! TLC's messages; see `tlc.rs`. `warpspec sany` parses and checks specs as SANY does, in
 //! process with no Java (`sany.rs`), and `warpspec java` takes a `java` command line that runs
-//! `tlc2.TLC` or `tla2sany.SANY` and runs `warpspec tlc` or `warpspec sany` (`java.rs`)
+//! `tlc2.TLC`, `tla2sany.SANY` or `pcal.trans` and runs `warpspec tlc`, `warpspec sany` or
+//! `warpspec pcal` (`java.rs`)
 //!
 //! On macOS the GPU is Metal: the generator also lowers the model to MSL, which the CLI
 //! compiles and searches in-process, so a GPU check needs no rustc (`metal` feature, on by
@@ -103,8 +104,9 @@ enum Cmd {
     #[command(disable_help_flag = true)]
     Sany(PassedArgs),
     /// Run a `java` command line for the TLA+ tools with warpspec: `warpspec java [JVM
-    /// options] tlc2.TLC ...` runs `warpspec tlc` and `... tla2sany.SANY ...` runs `warpspec
-    /// sany`, skipping JVM options but keeping -DTLA-Library; `warpspec java -help` says more
+    /// options] tlc2.TLC ...` runs `warpspec tlc`, `... tla2sany.SANY ...` runs `warpspec sany`
+    /// and `... pcal.trans ...` runs `warpspec pcal`, skipping JVM options but keeping
+    /// -DTLA-Library; `warpspec java -help` says more
     #[command(disable_help_flag = true)]
     Java(PassedArgs),
     /// Only generate the Rust model for a spec and cfg (what `check` compiles)

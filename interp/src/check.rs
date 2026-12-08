@@ -417,6 +417,9 @@ pub struct Report {
     /// The temporal PROPERTIES under the cfg's SYMMETRY, which were checked over every state;
     /// none without a SYMMETRY or a temporal PROPERTY
     pub under_symmetry: Option<UnderSymmetry>,
+    /// Whether this check made an unseeded `RandomElement` draw at startup, so a handoff's
+    /// outcome may legitimately differ from the compiled pipeline's independent draw
+    pub drew_random: bool,
 }
 
 /// The temporal PROPERTIES of a spec whose cfg has a SYMMETRY, as the generator lists them
@@ -691,9 +694,12 @@ pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop>
     {
         return Err(Stop::Memory(why));
     }
-    // evaluation that gives up at the deadline passed the limit, whatever it was evaluating
+    // evaluation that gives up at the deadline passed the limit, whatever it was evaluating;
+    // an unseeded RandomElement draw can steer execution onto a branch the compiled pipeline's
+    // own independent draw does not take, so do not record a cross-backend dispute there
     let (verdict, stats, trace, under_symmetry) = r.map_err(|e| match e {
         Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => Stop::Limit(limits.passed()),
+        Stop::MaybeEval(why) if m.drew.get() => Stop::Unsupported(why),
         e => e,
     })?;
     Ok(Report {
@@ -704,6 +710,7 @@ pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop>
         notes: prog.notes.clone(),
         changed_world: m.changed_world.get(),
         under_symmetry,
+        drew_random: m.drew.get(),
     })
 }
 

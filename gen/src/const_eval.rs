@@ -59,6 +59,8 @@ pub struct Config {
     pub mode: RunMode,
     /// The Java system properties `TLCGet("-D...")` reads
     pub jvm: JvmProperties,
+    /// Whether `--tlc-ints` enforces TLC's 32-bit integer and interval-size bounds
+    pub tlc_ints: bool,
 }
 
 /// Whether a generator run may change what lies outside the spec
@@ -153,6 +155,7 @@ impl Default for Config {
             max_set_size: crate::cv::DEFAULT_MAX_SET_SIZE,
             mode: RunMode::Bfs,
             jvm: JvmProperties::default(),
+            tlc_ints: false,
         }
     }
 }
@@ -1453,6 +1456,7 @@ impl Builtins {
     }
 
     fn effect(&self, e: Effect) {
+        self.uncached.set(self.uncached.get() + 1);
         let mut io = self.io.borrow_mut();
         if !io.effects.contains(&e) {
             io.effects.push(e);
@@ -1480,6 +1484,7 @@ impl Builtins {
 
     /// Records a print: kept with its frame, or noted as not shown outside every frame
     fn print(&self, line: String, op: &str) {
+        self.uncached.set(self.uncached.get() + 1);
         match self.frames.borrow_mut().last_mut() {
             Some(f) => f.prints.push(line),
             None => self.note(format!(
@@ -1570,6 +1575,7 @@ impl Builtins {
     /// Notes that a print outside every frame, whose value is known only for each state, is
     /// not shown
     pub fn print_skipped(&self, op: &str) {
+        self.uncached.set(self.uncached.get() + 1);
         self.skipped_prints.set(self.skipped_prints.get() + 1);
         if !self.in_frame() {
             self.note(format!(
@@ -1677,6 +1683,9 @@ impl Builtins {
         }
         self.seeded("RandomElement")?;
         let v = self.draw(s)?;
+        if matches!(self.config.seed, Seed::Random) {
+            self.effect(Effect::Reads("a random seed (RandomElement)".into()));
+        }
         self.mark_drawn("RandomElement");
         Ok(v)
     }
@@ -1733,8 +1742,18 @@ impl Builtins {
                     Ok(CV::fun(domain.into_iter().zip(xs).collect()))
                 }
                 Sym::Interval(lo, hi) if hi >= lo => {
-                    let span = (*hi as i128 - *lo as i128 + 1) as u64;
-                    Ok(CV::Int(*lo + self.below(span) as i64))
+                    let span: u128 = (*hi as i128 - *lo as i128 + 1) as u128;
+                    if self.config.tlc_ints && span > i32::MAX as u128 {
+                        return Err(eval_error(format!(
+                            "Size of interval value exceeds the maximum representable size (32bits): {lo}..{hi}."
+                        )));
+                    }
+                    let v = if span == (1u128 << 64) {
+                        self.next_u64() as i64
+                    } else {
+                        (*lo as i128 + self.below(span as u64) as i128) as i64
+                    };
+                    Ok(CV::Int(v))
                 }
                 Sym::Interval(..) => Err(eval_error("RandomElement of the empty set".into())),
                 _ => Err(eval_error(format!("RandomElement of the infinite set {s}"))),
@@ -2023,6 +2042,8 @@ impl Builtins {
         // constant, unless it computed the definition at startup
         if !(named && in_def) {
             self.volatile();
+        } else {
+            self.uncached.set(self.uncached.get() + 1);
         }
         // TLCSet("exit", TRUE) stops a search, and there is none yet
         if matches!(k, CV::Int(_)) || named {
@@ -3242,6 +3263,9 @@ impl Builtins {
             ));
         }
         self.seeded(op)?;
+        if matches!(self.config.seed, Seed::Random) {
+            self.effect(Effect::Reads(format!("a random seed ({op})")));
+        }
         self.mark_drawn(op);
         Ok(())
     }
@@ -5590,5 +5614,141 @@ mod tests {
         assert_eq!(native.get("-Dtlc2.tool.impl.Tool.cdot").unwrap(), s("true"));
         assert!(native.cdot_disabled().is_none());
         assert!(native.get("-Djava.version").is_err());
+    }
+
+    #[test]
+    fn random_element_large_interval_and_tlc_ints() {
+        let draw_with = |cfg: Config, lo: i64, hi: i64| {
+            let b = Builtins::new(cfg, TlcOrder::default());
+            b.enter(FrameKind::Assume, "ASSUME");
+            let iv = CV::Sym(Box::new(Sym::Interval(lo, hi)));
+            let r = b.tlc("RandomElement", &[iv], &[]).unwrap();
+            let _ = b.leave(r.is_ok(), "ASSUME");
+            r
+        };
+
+        // full 64-bit interval (span = 2^64) draws cleanly without div-by-zero
+        let v1 = draw_with(
+            Config {
+                seed: Seed::Picked(1),
+                ..Config::default()
+            },
+            i64::MIN,
+            i64::MAX,
+        )
+        .unwrap();
+        let v2 = draw_with(
+            Config {
+                seed: Seed::Picked(2),
+                ..Config::default()
+            },
+            i64::MIN,
+            i64::MAX,
+        )
+        .unwrap();
+        assert!(matches!(v1, CV::Int(_)));
+        assert!(matches!(v2, CV::Int(_)));
+        assert_ne!(v1, v2);
+
+        // wide signed interval spanning > i64::MAX stays within [lo, hi]
+        let lo = -5_000_000_000_000_000_000i64;
+        let hi = 5_000_000_000_000_000_000i64;
+        for seed in 0..16u64 {
+            let CV::Int(v) = draw_with(
+                Config {
+                    seed: Seed::Picked(seed),
+                    ..Config::default()
+                },
+                lo,
+                hi,
+            )
+            .unwrap() else {
+                panic!("expected integer");
+            };
+            assert!(
+                (lo..=hi).contains(&v),
+                "seed {seed} drew {v} outside {lo}..{hi}"
+            );
+        }
+
+        // under --tlc-ints, 0..2147483647 exceeds TLC's 32-bit IntervalValue.size()
+        let err = draw_with(
+            Config {
+                tlc_ints: true,
+                ..Config::default()
+            },
+            0,
+            i32::MAX as i64,
+        )
+        .unwrap_err();
+        assert!(err.starts_with(EVAL_ERROR), "{err}");
+        assert!(
+            err.contains("Size of interval value exceeds the maximum representable size (32bits): 0..2147483647."),
+            "{err}"
+        );
+
+        // 1..2147483647 has size i32::MAX and succeeds under --tlc-ints
+        let CV::Int(v) = draw_with(
+            Config {
+                tlc_ints: true,
+                ..Config::default()
+            },
+            1,
+            i32::MAX as i64,
+        )
+        .unwrap() else {
+            panic!("expected integer");
+        };
+        assert!((1..=i32::MAX as i64).contains(&v), "{v}");
+    }
+
+    #[test]
+    fn unseeded_random_element_records_read_effect_and_prints_bump_uncached() {
+        let b = Builtins::new(Config::default(), TlcOrder::default());
+        b.enter(FrameKind::Assume, "ASSUME");
+        let u0 = b.uncached();
+        b.print_t(&s("hi"));
+        let u1 = b.uncached();
+        assert!(u1 > u0, "print_t must advance uncached");
+        b.print2(&s("a"), &CV::Int(1));
+        let u2 = b.uncached();
+        assert!(u2 > u1, "print2 must advance uncached");
+        let _ = b
+            .tlc(
+                "RandomElement",
+                &[CV::set(vec![CV::Int(1), CV::Int(2)])],
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        b.leave(true, "ASSUME").unwrap();
+        let io = b.take_io();
+        assert!(
+            io.effects
+                .iter()
+                .any(|e| matches!(e, Effect::Reads(m) if m.contains("RandomElement"))),
+            "unseeded RandomElement must record a read effect: {:?}",
+            io.effects
+        );
+
+        // a picked seed stays cacheable under its seed flag (no extra random read effect)
+        let b_seeded = Builtins::new(
+            Config {
+                seed: Seed::Picked(42),
+                ..Config::default()
+            },
+            TlcOrder::default(),
+        );
+        b_seeded.enter(FrameKind::Assume, "ASSUME");
+        let _ = b_seeded
+            .tlc(
+                "RandomElement",
+                &[CV::set(vec![CV::Int(1), CV::Int(2)])],
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        b_seeded.leave(true, "ASSUME").unwrap();
+        assert!(b_seeded.take_io().effects.is_empty());
     }
 }

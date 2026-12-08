@@ -343,6 +343,8 @@ pub(crate) struct Machine<'p> {
     /// The state of the generator `RandomElement` draws from at startup, seeded at random as
     /// TLC seeds its own without `-seed`
     rng: Cell<u64>,
+    /// Whether this check drew from `rng` (an unseeded `RandomElement` at startup)
+    pub(crate) drew: Cell<bool>,
 }
 
 /// What TLC is computing
@@ -462,11 +464,13 @@ impl<'p> Machine<'p> {
                     .build_hasher()
                     .finish()
             }),
+            drew: Cell::new(false),
         }
     }
 
     /// A number drawn uniformly below `n`, which is not zero, from the startup generator
     pub(crate) fn draw_below(&self, n: u64) -> u64 {
+        self.drew.set(true);
         // SplitMix64, as simulation draws; the modulo bias is below 2^-32 for any set of
         // fewer than 2^32 members, which is all tier 0 lists
         let s = self.rng.get().wrapping_add(0x9e37_79b9_7f4a_7c15);

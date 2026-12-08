@@ -1045,7 +1045,12 @@ fn simulate(
                     settles: Settles::Gpu,
                 }),
             ),
-            None => Stage::Done(parsed.verdict),
+            None => {
+                if matches!(ended, Ended::Failed { .. }) {
+                    gpu_sim::adjust_next_overflow_generated(report, &parsed.verdict);
+                }
+                Stage::Done(parsed.verdict)
+            }
         },
     )
 }

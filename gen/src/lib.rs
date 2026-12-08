@@ -2986,14 +2986,32 @@ fn startup_plan<'g>(
 }
 
 /// Whether `d` of module `m` is a named theorem's statement, `T!:`, the name `T` that reads
-/// it, or a named assumption, none of which is an operator definition
+/// it, a named assumption, or a subexpression selection (`T!1`, `A!1`, `Op!1`, ...) lowered
+/// from one, none of which is an operator definition TLC computes at startup
 fn is_statement(m: &Module, d: &Def) -> bool {
     use warpspec_syntax::lower::THEOREM_STATEMENT;
-    d.name.ends_with(THEOREM_STATEMENT)
-        || m.assumes.iter().any(|a| a.name.as_ref() == Some(&d.name))
+    let is_thm = |name: &str| {
+        m.defs
+            .iter()
+            .any(|t| t.name == format!("{name}{THEOREM_STATEMENT}"))
+    };
+    let is_assume = |name: &str| m.assumes.iter().any(|a| a.name.as_deref() == Some(name));
+    if d.name.ends_with(THEOREM_STATEMENT)
+        || is_assume(&d.name)
         || m.defs
             .iter()
             .any(|t| t.name == format!("{}{THEOREM_STATEMENT}", d.name) && t.body == d.body)
+    {
+        return true;
+    }
+    let mut rest = d.name.as_str();
+    while let Some((prefix, _)) = rest.rsplit_once('!') {
+        if is_thm(prefix) || is_assume(prefix) || m.defs.iter().any(|x| x.name == prefix) {
+            return true;
+        }
+        rest = prefix;
+    }
+    false
 }
 
 /// The names the definitions and ASSUMEs of `modules` read, and those the cfg names for TLC
@@ -4754,6 +4772,7 @@ fn builtins_config(
             None => const_eval::RunMode::Bfs,
         },
         jvm: jvm_properties(args)?,
+        tlc_ints: args.tlc_ints,
     })
 }
 
@@ -14417,5 +14436,81 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
         let (out, gpu) = (dir.join("m.rs"), via_sub("gpu.json"));
         distinct_outputs(&inputs, &[("OUT", &out), ("--gpu-eligibility", &gpu)]).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interval_difference_at_i64_endpoints_is_exact() {
+        use crate::cv::{CV, Sym};
+        use crate::{CfgValues, Uses, cfg, const_eval, new_gen, stage};
+        use std::collections::HashMap;
+        let modules = Vec::new();
+        let mut uses = Uses::default();
+        let cfg = cfg::Base {
+            spec: None,
+            init: None,
+            next: None,
+            constants: Vec::new(),
+            substitutions: Vec::new(),
+            scoped_substitutions: Vec::new(),
+            tables: Vec::new(),
+            invariants: Vec::new(),
+            properties: Vec::new(),
+            constraints: Vec::new(),
+            action_constraints: Vec::new(),
+            symmetry: None,
+            view: None,
+            alias: None,
+            postconditions: Vec::new(),
+            possible: Vec::new(),
+            check_deadlock: true,
+        };
+        let order = stage::TlcOrder::default();
+        let builtins = Rc::new(const_eval::Builtins::default());
+        let g = new_gen(
+            &modules,
+            &mut uses,
+            &cfg,
+            CfgValues {
+                scoped: &[],
+                tables: &[],
+                java_methods: HashMap::new(),
+                skipped_defs: HashMap::new(),
+            },
+            true,
+            order,
+            builtins,
+        );
+        let iv = |lo, hi| CV::Sym(Box::new(Sym::Interval(lo, hi)));
+
+        assert_eq!(
+            g.interval_diff(&iv(i64::MIN, i64::MIN + 10), &iv(i64::MIN, i64::MIN + 10))
+                .unwrap(),
+            CV::Set(vec![])
+        );
+        assert_eq!(
+            g.interval_diff(&iv(i64::MAX - 10, i64::MAX), &iv(i64::MAX - 10, i64::MAX))
+                .unwrap(),
+            CV::Set(vec![])
+        );
+        assert_eq!(
+            g.interval_diff(&iv(i64::MIN, i64::MAX), &iv(i64::MIN, i64::MAX))
+                .unwrap(),
+            CV::Set(vec![])
+        );
+        assert_eq!(
+            g.interval_diff(&iv(i64::MIN, i64::MAX), &iv(i64::MIN + 1, i64::MAX - 1))
+                .unwrap(),
+            CV::Set(vec![CV::Int(i64::MIN), CV::Int(i64::MAX)])
+        );
+        assert_eq!(
+            g.interval_diff(&iv(i64::MIN, i64::MIN + 2), &iv(i64::MIN + 1, i64::MAX))
+                .unwrap(),
+            CV::Set(vec![CV::Int(i64::MIN)])
+        );
+        assert_eq!(
+            g.interval_diff(&iv(i64::MAX - 2, i64::MAX), &iv(i64::MIN, i64::MAX - 1))
+                .unwrap(),
+            CV::Set(vec![CV::Int(i64::MAX)])
+        );
     }
 }
