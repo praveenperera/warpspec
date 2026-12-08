@@ -424,9 +424,11 @@ impl Owner {
                     Wanted::Tag(v) if v.on_crates_io() => format!(" --version {v}"),
                     Wanted::Tag(v) => format!(" --git https://github.com/{REPO} --tag {}", v.tag()),
                 };
-                // a release with no built-in generator runs the tla-gpu-gen package beside it
+                // a release with no built-in generator runs the tla-gpu-gen package beside it.
+                // cargo installs packages in the order named, so tla-gpu-gen goes first: a
+                // failure partway leaves the working warpspec, which ignores a stray generator
                 let packages = match wanted {
-                    Wanted::Tag(v) if !v.builtin_generator() => format!("warpspec {GEN}"),
+                    Wanted::Tag(v) if !v.builtin_generator() => format!("{GEN} warpspec"),
                     _ => "warpspec".to_owned(),
                 };
                 format!(
@@ -2627,7 +2629,7 @@ mod tests {
             root: PathBuf::from("/home/u/.cargo"),
         };
         // releases before 0.3.0 run the tla-gpu-gen package beside warpspec
-        let with_gen = "warpspec tla-gpu-gen";
+        let with_gen = "tla-gpu-gen warpspec";
         for (tag, source, packages) in [
             ("v0.2.0", format!("{git} --tag v0.2.0"), with_gen),
             ("v0.2.1", format!("{git} --tag v0.2.1"), with_gen),
