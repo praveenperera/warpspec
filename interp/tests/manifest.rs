@@ -30,10 +30,16 @@ fn models() -> Vec<Want> {
     for m in v["modules"].as_array().expect("modules") {
         for md in m["models"].as_array().expect("models") {
             let n = |k: &str| md[k].as_u64();
+            // Models whose SYMMETRY liveness TLC checks over orbits unsafely record the sound
+            // unreduced verdict as `soundResult`, which the interpreter matches by default.
+            let result = md["soundResult"]
+                .as_str()
+                .unwrap_or_else(|| md["result"].as_str().expect("a result"))
+                .to_string();
             out.push(Want {
                 spec: m["path"].as_str().expect("a path").to_string(),
                 cfg: md["path"].as_str().expect("a path").to_string(),
-                result: md["result"].as_str().expect("a result").to_string(),
+                result,
                 counts: n("distinctStates")
                     .zip(n("totalStates"))
                     .zip(n("stateDepth"))
