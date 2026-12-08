@@ -2237,7 +2237,7 @@ macro_rules! models {
                     $(stringify!($name) => Ok(f.run::<$name::Params>()),)*
                     other => {
                         // a registry with no models (`models! {}`) never runs `f`
-                        drop(f);
+                        ::core::mem::drop(f);
                         Err($crate::generated::unknown_model(other, Self::NAMES))
                     }
                 }
@@ -5146,9 +5146,10 @@ mod tests {
     use super::*;
 
     // the registry a build with no models of its own lists, as the packaged crate's default
-    // build does, under the release build's `-D warnings`
+    // build does, under the release build's `-D warnings`, beside a caller's own `drop`
     mod empty_registry {
         #![deny(warnings)]
+        pub fn drop(_: ()) {}
         crate::models! {}
     }
 
@@ -5161,6 +5162,7 @@ mod tests {
                 unreachable!("an empty registry runs no model")
             }
         }
+        empty_registry::drop(());
         assert!(<empty_registry::Models as Registry>::NAMES.is_empty());
         let e = <empty_registry::Models as Registry>::with("ewd998_n3", Never).unwrap_err();
         assert_eq!(e.to_string(), "unknown generated model ewd998_n3; have ");
