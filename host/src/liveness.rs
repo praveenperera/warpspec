@@ -1143,6 +1143,20 @@ fn atom_raised<P: Spec>(raised: AtomRaised<P::St>, src: u32, g: Rec, tot: &Total
     Ok(out)
 }
 
+/// Stops the run as an encoding overflow when a state atom that failed on an initial state
+/// actually left warpspec's encoding (such as a cut-short sequence), so a wider layout may
+/// check it rather than reporting a false temporal or property evaluation error
+fn init_atom_overflow<P: Spec>(item: crate::init_order::Item, code: u32) -> Result<()> {
+    if let crate::init_order::Item::Kept(i) = item
+        && let Some(k) = code.checked_sub(1)
+        && let Some(s) = P::init().get(i)
+        && Fault::from_code(P::atom_fault(s, s, k)) == Some(Fault::Overflow)
+    {
+        return Err(atom_overflow::<P>(0, code));
+    }
+    Ok(())
+}
+
 /// What a run with a liveness pass reports when Init's walk ([`crate::init_order::live_init`])
 /// ends it, or None when every initial state passed. An error stops the run as `Err`, as TLC
 /// stops inside Init. A false initial property, and a temporal atom's error, are the run's JSON
@@ -1166,7 +1180,10 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
         LiveInit::Passed => Ok(None),
         LiveInit::Failed(stop) => match stop.fail {
             Live::Safety(f) => check_init::<P>(crate::init_order::Stop { at: stop.at, item: stop.item, fail: f }).map(|()| None),
-            Live::Error(code) => Err(stop.property_error::<P>(code).into()),
+            Live::Error(code) => {
+                init_atom_overflow::<P>(stop.item, code)?;
+                Err(stop.property_error::<P>(code).into())
+            }
             Live::Property(k) => {
                 let name = live.init[k].0;
                 let v = Violation { status: "property_violated", kind: "initial", property: name, lasso: None };
@@ -1176,6 +1193,7 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
             }
         },
         LiveInit::Raised { atom, replay, cutoff } => {
+            init_atom_overflow::<P>(atom.item, atom.fail)?;
             let name = live.atom_names.get(atom.fail as usize - 1).copied().unwrap_or("?");
             let mut status = json!({"status": "init_atom_error", "atom": name, "stopped_bfs": cutoff.stopped_bfs()});
             let mut rendered = None;
@@ -1211,6 +1229,7 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
                             return check_init_with::<P>(crate::init_order::Stop { at: r.at, item: r.item, fail: f }, Some(cutoff)).map(|()| None);
                         }
                         (LiveFail::Check(Live::Error(code)) | LiveFail::Temporal(code), _) => {
+                            init_atom_overflow::<P>(r.item, code)?;
                             return Err(crate::init_order::PropertyError::at::<P>(code, cutoff).into());
                         }
                     }
@@ -1492,8 +1511,11 @@ fn explore<P: Spec>(
     // its errors last, so it stops here, before printing anything, rather than print in
     // another order
     let prints = P::meta().runtime.is_some_and(|r| r.prints) || crate::rt::init_prints();
-    if matches!(end, Some(LiveInit::Raised { .. })) && prints {
-        bail!("{INIT_REPLAY_PRINTS}");
+    if let Some(LiveInit::Raised { atom, .. }) = end {
+        init_atom_overflow::<P>(atom.item, atom.fail)?;
+        if prints {
+            bail!("{INIT_REPLAY_PRINTS}");
+        }
     }
     let fx = ordered.then(|| InitFx { places: &places, stop: end.and_then(|e| e.stop_at()) });
     let got = admit::<P>(&mut g, 0, threads, safety, ordered, sw, fx)?;

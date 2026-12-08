@@ -7034,6 +7034,14 @@ fn compile_staged(
             b.pre = pre;
             b.post.splice(0..0, dep);
         }
+        for (_, _, _, _, _, k, check_ix) in &b.err_at {
+            if *k == stage::Kind::Truncated
+                && let Some((_, ck)) = b.checks.get_mut(*check_ix)
+                && *ck == stage::Kind::Truncated
+            {
+                *ck = k.stopping();
+            }
+        }
         let ac_from = ac_from.unwrap_or(b.checks.len());
         let fp_from = fp_from.unwrap_or(b.checks.len());
         let fp_to = fp_to.unwrap_or(fp_from);
@@ -7142,14 +7150,13 @@ fn compile_staged(
         // earlier invariant cached keeps that one's checks, which run first anyway
         let first = cx.checks.len();
         cx.check_floor = first;
-        let errs = cx.err_at.len();
         let effects_from = cx.effects.run().len();
         let value = match g.ev(&mut cx, &env, body) {
             // an error TLC raises evaluating it wherever it is checked, which stops the run
-            // as TLC's does, after the invariants before it pass
+            // as TLC's does, after the invariants before it pass; keep earlier checks (such as
+            // an encoding overflow or cut-short sequence in a guard) ahead of the error so an
+            // unreachable error arm cannot shadow them
             Err(m) if m.starts_with(cv::EVAL_ERROR) => {
-                cx.checks.truncate(first);
-                cx.err_at.truncate(errs);
                 cx.checks
                     .push(("false".into(), stage::Kind::Error(stage::Raise::Core)));
                 V::C(CV::Bool(true))
@@ -7161,10 +7168,8 @@ fn compile_staged(
             V::C(CV::Bool(false)) => "false".to_string(),
             V::B(c) => c,
             // TLC expects a Boolean and stops with an evaluation error on the first state
-            // it checks, as for an error raised evaluating it
+            // it checks, as for an error raised evaluating it; keep earlier checks ahead of it
             v if !stage::may_be_bool(&v) => {
-                cx.checks.truncate(first);
-                cx.err_at.truncate(errs);
                 cx.checks
                     .push(("false".into(), stage::Kind::Error(stage::Raise::Core)));
                 "true".to_string()
@@ -7700,14 +7705,17 @@ fn stage_pruned<'a>(
             Ok(v) => bail!("invariant {n} is not a boolean: {v:?}"),
             // the successor's values are known here, so an error TLC raises evaluating this
             // invariant on them can be found while staging; the invariants before it are
-            // checked first, and TLC evaluates none after it
+            // checked first, earlier overflows/cuts in this invariant still win, and TLC
+            // evaluates none after it
             Err(m) if m.starts_with(EVAL_ERROR) => {
-                cx.checks.truncate(first);
+                cx.checks
+                    .push(("false".into(), stage::Kind::Error(stage::Raise::Core)));
+                let (errors, overflows) = invariant_checks(&cx.checks[first..]);
                 each.push(Invariant {
                     name: n.clone(),
                     holds: "true".into(),
-                    errors: vec!["(false)".into()],
-                    overflows: Vec::new(),
+                    errors,
+                    overflows,
                 });
                 break;
             }

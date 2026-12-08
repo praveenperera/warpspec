@@ -349,15 +349,15 @@ impl<'a> Gen<'a> {
         let in_init = br.when == crate::rt::When::Init;
         // a primed variable read before Next assigns it is the spec's error wherever the read
         // is reached, as TLC finds it on the first state it expands; an error reached after an
-        // earlier overflow or check in the same expression is guarded by those checks passing
-        let has_prior_stop = br.checks[mark.0..]
-            .iter()
-            .any(|(_, k)| k.overflows() || k.raises())
-            || br.err_at.len() > mark.1;
+        // earlier overflow or cut in the same expression is guarded by those checks passing
+        let has_prior_overflow = br.checks[mark.0..].iter().any(|(_, k)| k.overflows())
+            || br.err_at[mark.1..]
+                .iter()
+                .any(|(_, _, _, _, _, k, _)| !k.raises());
         let guarded = br.witness
             || overflow
             || in_init
-            || has_prior_stop
+            || has_prior_overflow
             || crate::stage::is_unassigned_prime(&m)
             || !(br.pre.is_empty() && br.post.is_empty());
         if !(m.starts_with(EVAL_ERROR) && guarded) {

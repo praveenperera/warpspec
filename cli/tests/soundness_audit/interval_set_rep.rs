@@ -481,3 +481,140 @@ fn cut_short_sequence_beats_disjunction_guards_errors_and_incomplete() {
         }
     }
 }
+
+#[test]
+fn cut_short_sequence_in_invariant_pruned_and_liveness_beats_unreachable_error() {
+    const SPEC: &str = r#"---- MODULE CutInvLive ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLES s, y, ok
+TypeOK == s \in Seq(0..15) /\ y \in {0, 1} /\ ok \in BOOLEAN
+Inv == ok
+Init == s = <<1,1,1,1,1,1,1,1,1,1,1,1,1,1,1>> /\ y = 0 /\ ok = TRUE
+Stay == UNCHANGED <<s, y, ok>>
+Flip == s' = s /\ y' = y /\ ok' = FALSE
+LenBound == Len(s) <= 15
+Cut == Len(Append(s, 1)) > 15
+InlineInv == IF Cut THEN TRUE ELSE Head(<<>>) = 1
+InlineBadInv == IF Cut THEN TRUE ELSE 1
+Test == Cut \/ Assert(FALSE, "unreachable")
+MemoNext == IF (IF y = 1 THEN Test ELSE Test) THEN Flip ELSE Stay
+ACCut == IF Cut THEN TRUE ELSE Assert(FALSE, "unreachable")
+Prune == y' = 1
+LiveProp == <>InlineInv
+LiveBadProp == <>InlineBadInv
+====
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    // Each case verifies that an unreachable error or non-boolean arm reached through a
+    // cut-short sequence condition stops with encoding_overflow under --no-auto-widen (never
+    // falsely exiting 75), and with auto-widen matches TLC's verdict or stays encoding_overflow.
+    let cases = [
+        (
+            "Inv",
+            "INIT Init\nNEXT Stay\nINVARIANT TypeOK InlineInv\nCHECK_DEADLOCK FALSE\n",
+            Some(0),
+            None,
+        ),
+        (
+            "BadInv",
+            "INIT Init\nNEXT Stay\nINVARIANT TypeOK InlineBadInv\nCHECK_DEADLOCK FALSE\n",
+            None,
+            None,
+        ),
+        (
+            "Pruned",
+            "INIT Init\nNEXT Flip\nINVARIANT TypeOK InlineInv\nACTION_CONSTRAINT Prune\nCHECK_DEADLOCK FALSE\n",
+            Some(0),
+            None,
+        ),
+        (
+            "ConPruned",
+            "INIT Init\nNEXT Flip\nINVARIANT TypeOK InlineInv\nCONSTRAINT LenBound\nACTION_CONSTRAINT Prune\nCHECK_DEADLOCK FALSE\n",
+            Some(0),
+            None,
+        ),
+        (
+            "Memo",
+            "INIT Init\nNEXT MemoNext\nINVARIANT TypeOK Inv\nCHECK_DEADLOCK FALSE\n",
+            Some(12),
+            Some("seq_len"),
+        ),
+        (
+            "AC",
+            "INIT Init\nNEXT Flip\nINVARIANT TypeOK Inv\nCONSTRAINT LenBound\nACTION_CONSTRAINT ACCut\nCHECK_DEADLOCK FALSE\n",
+            Some(12),
+            Some("cut"),
+        ),
+        (
+            "Live",
+            "INIT Init\nNEXT Stay\nINVARIANT TypeOK\nPROPERTY LiveProp\nCHECK_DEADLOCK FALSE\n",
+            Some(0),
+            None,
+        ),
+        (
+            "LiveBad",
+            "INIT Init\nNEXT Stay\nINVARIANT TypeOK\nPROPERTY LiveBadProp\nCHECK_DEADLOCK FALSE\n",
+            None,
+            None,
+        ),
+    ];
+    for (tag, cfg, widen_code, expected_cause) in cases {
+        let name = format!("CutInvLive_{tag}");
+        let src = SPEC.replace("CutInvLive", &name);
+        let (p, c) = write_spec(dir.path(), &name, &src, cfg);
+        for backend in ["jit", "rustc"] {
+            let (code, v) = check(
+                &p,
+                &c,
+                backend,
+                &[
+                    "--no-cache".into(),
+                    "--seq-words".into(),
+                    "1".into(),
+                    "--no-auto-widen".into(),
+                ],
+            );
+            assert_eq!(code, Some(1), "{name} no-widen on {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{name} on {backend}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "encoding_overflow",
+                "{name} on {backend}: {v}"
+            );
+            if let Some(cause) = expected_cause {
+                assert_eq!(
+                    v["error"]["cause"]["kind"], cause,
+                    "{name} on {backend}: {v}"
+                );
+            }
+
+            let (code, v) = check(
+                &p,
+                &c,
+                backend,
+                &["--no-cache".into(), "--seq-words".into(), "1".into()],
+            );
+            match widen_code {
+                Some(0) => {
+                    assert_eq!(code, Some(0), "{name} widen on {backend}: {v}");
+                    assert_eq!(v["result"], "ok", "{name} on {backend}: {v}");
+                }
+                Some(12) => {
+                    assert_eq!(code, Some(12), "{name} widen on {backend}: {v}");
+                    assert_eq!(v["result"], "violation", "{name} on {backend}: {v}");
+                    assert_eq!(
+                        v["violation"]["property"], "Inv",
+                        "{name} on {backend}: {v}"
+                    );
+                }
+                None => {
+                    assert_eq!(code, Some(1), "{name} widen on {backend}: {v}");
+                    assert_eq!(
+                        v["error"]["kind"], "encoding_overflow",
+                        "{name} on {backend}: {v}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}

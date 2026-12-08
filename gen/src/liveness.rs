@@ -2590,29 +2590,30 @@ impl<'a> Live<'a> {
             let lowered = match at.kind {
                 AtomKind::Pred => match g.ev(&mut cx, &at.env, at.ast) {
                     Ok(v) => {
-                        // a value that is no Boolean is TLC's error evaluating the predicate
+                        let mut oks: Vec<(String, Kind)> = cx.checks[first..]
+                            .iter()
+                            .filter(|(_, k)| *k != Kind::Constrained)
+                            .map(|(c, k)| (format!("({c})"), *k))
+                            .collect();
+                        // a value that is no Boolean is TLC's error evaluating the predicate;
+                        // keep earlier checks (such as encoding overflows) ahead of it
                         if !crate::stage::may_be_bool(&v) {
-                            Ok((
-                                "true".to_string(),
-                                vec![("(false)".to_string(), Kind::Error(Raise::Core))],
-                            ))
+                            oks.push(("(false)".to_string(), Kind::Error(Raise::Core)));
+                            Ok(("true".to_string(), oks))
                         } else {
-                            let oks = cx.checks[first..]
-                                .iter()
-                                .filter(|(_, k)| *k != Kind::Constrained)
-                                .map(|(c, k)| (format!("({c})"), *k))
-                                .collect();
                             Ok((code(v)?, oks))
                         }
                     }
                     // an error TLC raises evaluating the predicate, which stops the run on the
-                    // state where the predicate is evaluated
+                    // state where the predicate is evaluated; keep earlier checks ahead of it
                     Err(m) if m.starts_with(EVAL_ERROR) => {
-                        cx.checks.truncate(first);
-                        Ok((
-                            "true".to_string(),
-                            vec![("(false)".to_string(), Kind::Error(Raise::Core))],
-                        ))
+                        let mut oks: Vec<(String, Kind)> = cx.checks[first..]
+                            .iter()
+                            .filter(|(_, k)| *k != Kind::Constrained)
+                            .map(|(c, k)| (format!("({c})"), *k))
+                            .collect();
+                        oks.push(("(false)".to_string(), Kind::Error(Raise::Core)));
+                        Ok(("true".to_string(), oks))
                     }
                     Err(m) => Err(m),
                 },
