@@ -1,6 +1,6 @@
 {
   "name": "warpspec",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Explicit-state TLA+ model checking on an NVIDIA or Apple Silicon GPU, or every CPU core",
   "keywords": [
     "tla+",
@@ -33,10 +33,10 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "@warpspec/linux-x64-gnu": "0.2.1",
-    "@warpspec/linux-arm64-gnu": "0.2.1",
-    "@warpspec/darwin-arm64": "0.2.1",
-    "@warpspec/darwin-x64": "0.2.1",
-    "@warpspec/win32-x64-msvc": "0.2.1"
+    "@warpspec/linux-x64-gnu": "0.3.0",
+    "@warpspec/linux-arm64-gnu": "0.3.0",
+    "@warpspec/darwin-arm64": "0.3.0",
+    "@warpspec/darwin-x64": "0.3.0",
+    "@warpspec/win32-x64-msvc": "0.3.0"
   }
 }

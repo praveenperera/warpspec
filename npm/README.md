@@ -18,8 +18,8 @@ The platform packages sit under the `@warpspec` scope, because npm's spam check 
 Needs Node 18 or newer, npm, cargo and tar (and `unzip` for `prepare`, which unpacks the Windows zip), and no npm dependencies. On Windows it runs npm and npx through `cmd.exe`, as their `.cmd` scripts need.
 
 ```bash
-node npm/scripts/npm.mjs version 0.2.1               # the workspace crates, Cargo.lock and every package
-node npm/scripts/npm.mjs check-versions [v0.2.1]     # all agree (and match the tag)
+node npm/scripts/npm.mjs version 0.3.0               # the workspace crates, Cargo.lock and every package
+node npm/scripts/npm.mjs check-versions [v0.3.0]     # all agree (and match the tag)
 cargo build --release -p warpspec
 node npm/scripts/npm.mjs stage x86_64-unknown-linux-gnu target/release   # x86_64-pc-windows-msvc on Windows
 node npm/scripts/npm.mjs smoke                       # pack, install, run Lock.tla and Jugs.tla

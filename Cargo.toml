@@ -13,7 +13,7 @@ members = ["cachefile", "cli", "cranelift", "cuda", "gen", "gen/modules", "inter
 exclude = ["host", "kernels"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/praveenperera/warpspec"
@@ -23,12 +23,12 @@ repository = "https://github.com/praveenperera/warpspec"
 # them); warpspec-intern keeps its own spelled-out version, so it is pinned by caret. The
 # warpspec CLI keeps plain path dependencies, as it also needs warpspec-host, which is not packaged
 [workspace.dependencies]
-warpspec-cachefile = { path = "cachefile", version = "=0.2.1" }
-warpspec-gen = { path = "gen", version = "=0.2.1" }
+warpspec-cachefile = { path = "cachefile", version = "=0.3.0" }
+warpspec-gen = { path = "gen", version = "=0.3.0" }
 warpspec-intern = { path = "intern", version = "0.2.1" }
-warpspec-lir = { path = "lir", version = "=0.2.1" }
-warpspec-modules = { path = "gen/modules", version = "=0.2.1" }
-warpspec-ptx = { path = "ptx", version = "=0.2.1" }
-warpspec-syntax = { path = "syntax", version = "=0.2.1" }
-warpspec-tableau = { path = "tableau", version = "=0.2.1" }
-warpspec-trace = { path = "trace", version = "=0.2.1" }
+warpspec-lir = { path = "lir", version = "=0.3.0" }
+warpspec-modules = { path = "gen/modules", version = "=0.3.0" }
+warpspec-ptx = { path = "ptx", version = "=0.3.0" }
+warpspec-syntax = { path = "syntax", version = "=0.3.0" }
+warpspec-tableau = { path = "tableau", version = "=0.3.0" }
+warpspec-trace = { path = "trace", version = "=0.3.0" }
