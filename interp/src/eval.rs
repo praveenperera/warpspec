@@ -177,6 +177,8 @@ pub(crate) enum Closure<'p> {
 pub(crate) enum St<'a> {
     None,
     Full(&'a [Value]),
+    /// A successor being built, one slot per variable; an ENABLED's witness holds after them
+    /// one slot per variable an instance's ENABLED primes apart ([`crate::ir::FreshVar`])
     Partial(&'a [Option<Value>]),
 }
 
@@ -515,6 +517,19 @@ impl<'p> Machine<'p> {
             Expr::Local(s) => self.local(*s, env, cx),
             Expr::Var(i) => self.var(cx.cur, *i, cx.primed),
             Expr::Primed(i) => self.var(cx.next, *i, true),
+            Expr::Fresh(v) => match cx.cur {
+                // an ENABLED's witness, which holds the variables it primes apart after the
+                // state's own
+                St::Partial(w) if (v.slot as usize) < w.len() => {
+                    w[v.slot as usize].clone().ok_or_else(|| {
+                        Fault::eval(format!(
+                            "In evaluation, the identifier {}' is either undefined or not an operator",
+                            self.prog.fresh_name(v.slot)
+                        ))
+                    })
+                }
+                _ => self.eval(&v.sub, env, cx),
+            },
             Expr::Prime(x) => {
                 if cx.primed {
                     return Err(Fault::unsupported("a primed expression inside a prime"));
@@ -842,8 +857,10 @@ impl<'p> Machine<'p> {
                 }
                 match cx.cur {
                     St::Full(s) => self.enabled(a, env, s).map(Value::Bool),
-                    // a successor checked where the enumeration holds it
-                    St::Partial(p) if p.iter().all(Option::is_some) => {
+                    // a successor checked where the enumeration holds it, never a witness
+                    St::Partial(p)
+                        if p.len() == self.prog.vars.len() && p.iter().all(Option::is_some) =>
+                    {
                         let s: Vec<Value> = p.iter().flatten().cloned().collect();
                         self.enabled(a, env, &s).map(Value::Bool)
                     }
