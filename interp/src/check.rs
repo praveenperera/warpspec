@@ -903,7 +903,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         pool: Pool::default(),
         perms,
         stats: Stats::default(),
-        limits,
+        limits: limits.clone(),
         start,
         limit: None,
         full: false,
