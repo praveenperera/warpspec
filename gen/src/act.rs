@@ -196,14 +196,11 @@ impl<'a> Gen<'a> {
         let mut br = br;
         Ok(match v {
             V::C(CV::Bool(true)) => Some(br),
-            // errors, early/cut encoding overflows and effects run before a guard that never
+            // errors, early encoding overflows and effects run before a guard that never
             // holds are still reached along the prefix before it
             V::C(CV::Bool(false))
                 if br.err_at.is_empty()
-                    && !br
-                        .checks
-                        .iter()
-                        .any(|(_, k)| k.early_overflow() || k.is_cut())
+                    && !br.checks.iter().any(|(_, k)| k.early_overflow())
                     && br.effects.run().is_empty()
                     && br.effects.start().is_empty() =>
             {
@@ -216,7 +213,7 @@ impl<'a> Gen<'a> {
                 None
             }
             V::C(CV::Bool(false)) => {
-                // promote any early/cut overflow checks not yet in err_at so the dead branch
+                // promote any early overflow checks not yet in err_at so the dead branch
                 // still stops the run wherever the prefix guards before this false guard hold
                 let pos = (
                     br.pre.len(),
@@ -225,7 +222,7 @@ impl<'a> Gen<'a> {
                     br.effects.run().len(),
                 );
                 for (i, (code, kind)) in br.checks.iter().enumerate() {
-                    if (kind.early_overflow() || kind.is_cut())
+                    if kind.early_overflow()
                         && code != "true"
                         && !br
                             .err_at
