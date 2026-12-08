@@ -558,15 +558,21 @@ jobs:
       # warpspec crate is `publish = false` and which has no publish xtask, publishes nothing
       - name: Check the tag publishes to crates.io
         id: tag
+        shell: bash
         run: |
-          publish=$(cargo metadata --no-deps --format-version 1 --locked \
-            | jq -c '.packages[] | select(.name == "warpspec") | .publish')
-          if [ "$publish" = "null" ]; then
-            echo "publishes=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::$TAG predates crates.io publishing, so there is nothing to publish"
-            echo "publishes=false" >> "$GITHUB_OUTPUT"
-          fi
+          metadata=$(cargo metadata --no-deps --format-version 1 --locked)
+          publish=$(jq -c '.packages[] | select(.name == "warpspec") | .publish' <<< "$metadata")
+          case "$publish" in
+            null) echo "publishes=true" >> "$GITHUB_OUTPUT" ;;
+            "[]")
+              echo "::notice::$TAG predates crates.io publishing, so there is nothing to publish"
+              echo "publishes=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::warpspec's publish field is ${publish:-missing}, expected null or []"
+              exit 1
+              ;;
+          esac
 
       - name: Publish order
         if: steps.tag.outputs.publishes == 'true'
