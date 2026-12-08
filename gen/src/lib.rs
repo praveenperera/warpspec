@@ -1778,6 +1778,7 @@ fn rename_local_clashes(
                 .iter()
                 .map(|a| {
                     Ok(Assume {
+                        name: a.name.clone(),
                         expr: rename(&a.expr, &x, &y)?,
                         range: a.range,
                     })
@@ -2943,8 +2944,12 @@ fn startup_plan<'g>(
                 .map(|&(_, by, _)| StartupStep::Substitute { by }),
         );
         for d in &m.defs {
-            // a definition a later module overrides is not the one TLC computes under its name
-            if !d.params.is_empty() || !g.defs.get(&d.name).is_some_and(|x| std::ptr::eq(*x, &**d))
+            // a definition a later module overrides is not the one TLC computes under its name,
+            // and a theorem's or assumption's statement is no operator definition, which alone
+            // TLC computes
+            if !d.params.is_empty()
+                || !g.defs.get(&d.name).is_some_and(|x| std::ptr::eq(*x, &**d))
+                || is_statement(m, d)
             {
                 continue;
             }
@@ -2978,6 +2983,17 @@ fn startup_plan<'g>(
         }
     }
     Ok(steps)
+}
+
+/// Whether `d` of module `m` is a named theorem's statement, `T!:`, the name `T` that reads
+/// it, or a named assumption, none of which is an operator definition
+fn is_statement(m: &Module, d: &Def) -> bool {
+    use warpspec_syntax::lower::THEOREM_STATEMENT;
+    d.name.ends_with(THEOREM_STATEMENT)
+        || m.assumes.iter().any(|a| a.name.as_ref() == Some(&d.name))
+        || m.defs
+            .iter()
+            .any(|t| t.name == format!("{}{THEOREM_STATEMENT}", d.name) && t.body == d.body)
 }
 
 /// The names the definitions and ASSUMEs of `modules` read, and those the cfg names for TLC

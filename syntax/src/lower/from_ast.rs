@@ -482,6 +482,7 @@ impl Lowerer<'_> {
                     self.add_selections(&Target::statement(n, expr), false, out)?;
                 }
                 out.assumes.push(Assume {
+                    name: name.as_ref().map(|n| n.name.to_string()),
                     expr: e,
                     range: expr.range,
                 });

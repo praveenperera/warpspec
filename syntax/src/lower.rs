@@ -229,6 +229,9 @@ pub enum Decl {
 /// An ASSUME of a module
 #[derive(Clone, Debug, PartialEq)]
 pub struct Assume {
+    /// The name of a named assumption, `ASSUME A == e`, which also names `e` as a definition
+    /// that TLC never computes as an operator's
+    pub name: Option<String>,
     /// What is assumed
     pub expr: Ast,
     /// Where the assumed expression is, which TLC names a false assumption by

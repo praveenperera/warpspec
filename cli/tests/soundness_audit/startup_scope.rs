@@ -37,12 +37,12 @@ fn a_local_or_locally_instantiated_definition_stays_in_its_module() {
     );
 }
 
-/// TLC never computes a THEOREM's statement, so its print and unbounded `\A` never happen,
-/// while it computes the operator `Plain` at startup and prints once (exit 0, 1 distinct, 2
-/// generated)
+/// TLC computes only operator definitions at startup: `Plain` prints there and a named
+/// `ASSUME` prints once as TLC checks it, while a theorem's statement never runs (exit 0, 1
+/// distinct, 2 generated)
 #[test]
 fn a_theorem_is_never_computed_at_startup() {
-    let tla = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nTHEOREM Shown == PrintT(\"theorem\") /\\ \\A S : S = S\nPlain == PrintT(\"plain\")\nInit == x = 0\nNext == x' = x\n====\n";
+    let tla = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nTHEOREM Shown == PrintT(\"theorem\") /\\ \\A S : S = S\nTHEOREM PlainTheorem == PrintT(\"theorem2\")\nASSUME NamedAssume == PrintT(\"assume\")\nPlain == PrintT(\"plain\")\nInit == x = 0\nNext == x' = x\n====\n";
     for b in BACKENDS {
         let dir = tempfile::tempdir().expect("temp dir");
         let (spec, conf) = write_spec(dir.path(), "M", tla, NO_INV_CFG);
@@ -58,7 +58,11 @@ fn a_theorem_is_never_computed_at_startup() {
         let (code, v) = (out.status.code(), json(&out));
         assert_eq!(code, Some(0), "{b}: {v}");
         assert_eq!(counts(&v), (1, 2, 1), "{b}: {v}");
-        assert_eq!(v["prints"], serde_json::json!(["\"plain\""]), "{b}: {v}");
+        assert_eq!(
+            v["prints"],
+            serde_json::json!(["\"plain\"", "\"assume\""]),
+            "{b}: {v}"
+        );
     }
 }
 

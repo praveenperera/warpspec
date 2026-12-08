@@ -1731,8 +1731,9 @@ impl<'a> Loader<'a> {
                 at += 1;
             }
             for (id, d) in self.defs.iter().enumerate() {
-                // a theorem's statement is no operator definition, which alone TLC computes
-                if self.homes[id] != Some(mi) || !d.params.is_empty() || self.is_theorem(d) {
+                // a theorem's or assumption's statement is no operator definition, which alone
+                // TLC computes
+                if self.homes[id] != Some(mi) || !d.params.is_empty() || self.is_statement(m, d) {
                     continue;
                 }
                 // a value the cfg gives the definition is what TLC holds for it, and a
@@ -1768,9 +1769,11 @@ impl<'a> Loader<'a> {
         Ok(startup)
     }
 
-    /// Whether `d` is a named theorem's statement, `T!:`, or the name `T` that reads it
-    fn is_theorem(&self, d: &Def) -> bool {
+    /// Whether `d` of module `m` is a named theorem's statement, `T!:`, the name `T` that
+    /// reads it, or a named assumption, none of which is an operator definition
+    fn is_statement(&self, m: &Module, d: &Def) -> bool {
         d.name.ends_with(lower::THEOREM_STATEMENT)
+            || m.assumes.iter().any(|a| a.name.as_ref() == Some(&d.name))
             || self
                 .index
                 .get(&format!("{}{}", d.name, lower::THEOREM_STATEMENT))
