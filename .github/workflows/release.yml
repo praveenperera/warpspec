@@ -554,18 +554,36 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install stable --profile minimal
 
+      # a manual run for a tag from before crates.io publishing (0.3.0 and earlier), whose
+      # warpspec crate is `publish = false` and which has no publish xtask, publishes nothing
+      - name: Check the tag publishes to crates.io
+        id: tag
+        run: |
+          publish=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -c '.packages[] | select(.name == "warpspec") | .publish')
+          if [ "$publish" = "null" ]; then
+            echo "publishes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$TAG predates crates.io publishing, so there is nothing to publish"
+            echo "publishes=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish order
+        if: steps.tag.outputs.publishes == 'true'
         run: cargo xtask publish-order
 
       # before any token is requested: fails naming each crate crates.io doesn't have yet
       - name: Check every crate exists on crates.io
+        if: steps.tag.outputs.publishes == 'true'
         run: cargo xtask publish --dry-run
 
       - name: Authenticate with crates.io
+        if: steps.tag.outputs.publishes == 'true'
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish
+        if: steps.tag.outputs.publishes == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo xtask publish
