@@ -2235,7 +2235,11 @@ macro_rules! models {
             fn with<F: $crate::generated::WithModel>(name: &str, f: F) -> $crate::ModelResult<F::Out> {
                 match name {
                     $(stringify!($name) => Ok(f.run::<$name::Params>()),)*
-                    other => Err($crate::generated::unknown_model(other, Self::NAMES)),
+                    other => {
+                        // a registry with no models (`models! {}`) never runs `f`
+                        drop(f);
+                        Err($crate::generated::unknown_model(other, Self::NAMES))
+                    }
                 }
             }
         }
@@ -5140,6 +5144,27 @@ pub mod gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // the registry a build with no models of its own lists, as the packaged crate's default
+    // build does, under the release build's `-D warnings`
+    mod empty_registry {
+        #![deny(warnings)]
+        crate::models! {}
+    }
+
+    #[test]
+    fn an_empty_registry_names_no_model_and_refuses_every_name() {
+        struct Never;
+        impl WithModel for Never {
+            type Out = ();
+            fn run<P: Spec>(self) {
+                unreachable!("an empty registry runs no model")
+            }
+        }
+        assert!(<empty_registry::Models as Registry>::NAMES.is_empty());
+        let e = <empty_registry::Models as Registry>::with("ewd998_n3", Never).unwrap_err();
+        assert_eq!(e.to_string(), "unknown generated model ewd998_n3; have ");
+    }
 
     #[test]
     fn a_failure_past_the_replay_limit_stops_without_totals() {
