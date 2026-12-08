@@ -986,7 +986,11 @@ fn run(
         )?;
         let exit = verdict(r.verdict.clone(), &r.stats, opts.generator.ints).exit_code(report.mode);
         let totals = stopped(&r.verdict, &r.stats);
-        if let Some(t) = report.tier0.as_mut() {
+        // When tier 0 drew from an unseeded RandomElement, its error may depend on that draw,
+        // whereas the compiled pipeline draws independently and both outcomes are valid TLC runs
+        if !r.drew_random
+            && let Some(t) = report.tier0.as_mut()
+        {
             t.handed = Some(Handed {
                 message: error_message(&r.verdict),
                 met: Met::Raised { exit, totals },

@@ -3399,6 +3399,28 @@ pub fn site_id(site: Site) -> SiteId {
     })
 }
 
+/// Runs `f` with `sites` installed in `SITES` so emission reads the model's own overflow site
+/// table even after a later failed generation cleared the thread-local
+pub fn emitting_sites<T>(sites: &[Site], f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<(Vec<Site>, HashMap<Site, SiteId>)>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(was) = self.0.take() {
+                SITES.with(|t| {
+                    *t.borrow_mut() = was;
+                });
+            }
+        }
+    }
+    let ix = sites
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.clone(), SiteId((i + 1) as u32)))
+        .collect();
+    let _guard = Guard(Some(SITES.with(|t| t.replace((sites.to_vec(), ix)))));
+    f()
+}
+
 /// Files a request to widen the invariant bounds of an integer leaf that a value in
 /// `range` (None when unknown) is stored to and may cross, or to type again a leaf whose
 /// lower bound Init's values gave and an explicit `--int-bits` may reopen, when the value
@@ -8059,6 +8081,11 @@ impl<'a> Gen<'a> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn interval_diff(&self, x: &CV, y: &CV) -> R<CV> {
+        self.interval_set_op("\\", x, y, SetBuild::Listed)
+    }
+
     /// Constant `\cup`, `\cap`, or `\` when at least one side is a large `Sym::Interval`
     fn interval_set_op(&self, op: &str, x: &CV, y: &CV, build: SetBuild) -> R<CV> {
         let as_iv = |c: &CV| match c {
@@ -8116,15 +8143,26 @@ impl<'a> Gen<'a> {
             },
             _ => match (as_iv(x), as_iv(y)) {
                 (Some((a, b)), Some((c, d))) => {
-                    let left_hi = b.min(c.saturating_sub(1));
-                    let right_lo = a.max(d.saturating_add(1));
-                    let left_n = if left_hi >= a {
-                        (left_hi as i128 - a as i128 + 1) as u128
+                    if b < a {
+                        return Ok(CV::Set(vec![]));
+                    }
+                    if d < c {
+                        let n = (b as i128 - a as i128 + 1) as u128;
+                        if n > self.value_vec_bound() as u128 {
+                            return Err(over());
+                        }
+                        return Ok(CV::Set((a..=b).map(CV::Int).collect()));
+                    }
+                    let (a128, b128, c128, d128) = (a as i128, b as i128, c as i128, d as i128);
+                    let left_hi = b128.min(c128 - 1);
+                    let right_lo = a128.max(d128 + 1);
+                    let left_n = if left_hi >= a128 {
+                        (left_hi - a128 + 1) as u128
                     } else {
                         0
                     };
-                    let right_n = if b >= right_lo {
-                        (b as i128 - right_lo as i128 + 1) as u128
+                    let right_n = if b128 >= right_lo {
+                        (b128 - right_lo + 1) as u128
                     } else {
                         0
                     };
@@ -8133,14 +8171,17 @@ impl<'a> Gen<'a> {
                     }
                     let mut out = Vec::with_capacity((left_n + right_n) as usize);
                     if left_n > 0 {
-                        out.extend((a..=left_hi).map(CV::Int));
+                        out.extend((a..=(left_hi as i64)).map(CV::Int));
                     }
                     if right_n > 0 {
-                        out.extend((right_lo..=b).map(CV::Int));
+                        out.extend(((right_lo as i64)..=b).map(CV::Int));
                     }
                     Ok(CV::Set(out))
                 }
                 (Some((lo, hi)), None) => {
+                    if hi < lo {
+                        return Ok(CV::Set(vec![]));
+                    }
                     let iv = CV::Sym(Box::new(Sym::Interval(lo, hi)));
                     let mut removed = std::collections::BTreeSet::new();
                     for e in y.elems()? {
@@ -15219,9 +15260,10 @@ impl<'a> Gen<'a> {
         // cached by an expression LET
         if cx.raised == raised + log.count
             && cx.unlogged == unlogged
-            && self.builtins.uncached() == uncached
-            && (cache_rt || !rt_volatile)
-            && (rt_volatile || cx.memo_len() < MAX_CX_MEMO)
+            && (cache_rt
+                || (self.builtins.uncached() == uncached
+                    && !rt_volatile
+                    && cx.memo_len() < MAX_CX_MEMO))
         {
             let read_state = self.state_reads.get() != reads;
             let checks = self.fold_errors(cx, log.entries);
@@ -20562,7 +20604,12 @@ impl<'a> Gen<'a> {
         cx.fn_origins.clear();
         let before = self.state_reads.get();
         let raised = (cx.raised, cx.unlogged);
+        let uncached_before = self.builtins.uncached();
+        let rt_reads = self.rt.reads();
+        let rt_sets = self.rt.sets();
         let rt_uses = self.rt.uses();
+        let fx_run = cx.effects.run().len();
+        let fx_start = cx.effects.start().len();
         let v = self.ev_node(cx, env, e)?;
         cx.read_of = None;
         if !matches!(e, Ast::FuncCons(..)) {
@@ -20573,16 +20620,22 @@ impl<'a> Gen<'a> {
         }
         // a filter over a constant set TLC keeps lazy is as much the constants' value as a
         // listed set, and is the one costly to compute again: an Init over millions of
-        // records stages it once before the layout and once after. Its predicate is TLC's
-        // to evaluate again wherever the set is enumerated, so it is kept only where that
-        // reads no register TLC's runtime operators may have written since
-        let lazy_filter = self.rt.uses() == rt_uses
-            && match &v {
-                V::X(sx) => matches!(&**sx, SetX::Filter(base, kept)
-                    if matches!(**base, V::C(_)) && matches!(**kept, V::C(_))),
-                _ => false,
-            };
+        // records stages it once before the layout and once after. Neither a constant value
+        // nor a lazy filter may be memoized when staging it touched any runtime operator,
+        // print, register, draw or I/O effect that TLC evaluates again at each call
+        let rt_clean = self.rt.reads() == rt_reads
+            && self.rt.sets() == rt_sets
+            && self.rt.uses() == rt_uses
+            && cx.effects.run().len() == fx_run
+            && cx.effects.start().len() == fx_start;
+        let lazy_filter = match &v {
+            V::X(sx) => matches!(&**sx, SetX::Filter(base, kept)
+                if matches!(**base, V::C(_)) && matches!(**kept, V::C(_))),
+            _ => false,
+        };
         if (matches!(v, V::C(_)) || lazy_filter)
+            && rt_clean
+            && self.builtins.uncached() == uncached_before
             && self.state_reads.get() == before
             && (cx.raised, cx.unlogged) == raised
         {

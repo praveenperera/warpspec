@@ -833,7 +833,9 @@ pub fn init_runs(states: &[Vec<u64>]) -> Vec<(&[u64], Vec<u64>, u64)> {
 /// The generated Rust file of model `m`, which defines the helpers on wide sequences its
 /// staging and this emission call
 pub fn file(m: &Model, r: &Report) -> String {
-    let staged = crate::stage::emitting_word_helpers(&m.word_helpers, || file_in(m, r));
+    let staged = crate::stage::emitting_sites(&m.sites, || {
+        crate::stage::emitting_word_helpers(&m.word_helpers, || file_in(m, r))
+    });
     temp::spell(&staged)
 }
 
