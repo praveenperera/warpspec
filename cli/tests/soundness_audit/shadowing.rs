@@ -201,6 +201,55 @@ fn unmodified_or_theorem_only_local_copies_check_as_the_built_in_modules() {
     }
 }
 
+/// A local copy that differs from the built-in module only in its comments, as the
+/// Examples' `ewd998/Folds.tla` drops CommunityModules' header comment, is the module TLC
+/// loads either way, so it checks as the built-in one does: Counter finds 4 distinct of 4
+/// generated states, depth 4, and `IsInjective` holds (1 distinct of 2 generated, depth 1).
+/// Moving one token a column, which may move a junction list's bullet, is still a modified
+/// copy and refused
+#[test]
+fn comment_only_local_copies_check_as_the_built_in_modules() {
+    let naturals = warpspec_syntax::standard_source("Naturals").expect("the built-in Naturals");
+    let header = naturals.find('\n').expect("the module header") + 1;
+    let commented = format!(
+        "{}(* a note on the copy *)\n\\* and another\n{}",
+        &naturals[..header],
+        &naturals[header..]
+    );
+    let functions = std::fs::read_to_string(
+        crate::harness::repo().join("third_party/CommunityModules/modules/Functions.tla"),
+    )
+    .expect("CommunityModules' Functions");
+    let start = functions.find("(****").expect("the header comment");
+    let end = functions.find("EXTENDS").expect("the EXTENDS");
+    let trimmed = format!("{}{}", &functions[..start], &functions[end..]);
+    let func_spec = "---- MODULE Counter ----\nEXTENDS Naturals, Functions\nVARIABLE x\nInit == x = [i \\in 1..2 |-> i]\nNext == UNCHANGED x\nInv == IsInjective(x)\n====\n";
+    let shifted = modified("Naturals", "a+b       == {a, b}", "a+b        == {a, b}");
+    for backend in BACKENDS.into_iter().chain([AUTO, INTERP]) {
+        let (code, v) = beside("Naturals", &commented, COUNTER, backend);
+        assert_eq!(code, Some(0), "commented Naturals on {backend}: {v}");
+        assert_eq!(
+            counts(&v),
+            (4, 4, 4),
+            "commented Naturals on {backend}: {v}"
+        );
+        let (code, v) = beside("Functions", &trimmed, func_spec, backend);
+        assert_eq!(code, Some(0), "trimmed Functions on {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "trimmed Functions on {backend}: {v}");
+        let refused = beside("Naturals", &shifted, COUNTER, backend);
+        if backend == INTERP {
+            assert_interp_refused("Naturals", refused);
+        } else {
+            assert_refused(
+                "Naturals",
+                refused,
+                "local copy of standard module Naturals differs from the built-in one",
+                backend,
+            );
+        }
+    }
+}
+
 /// A LOCAL definition is its own module's: `LOCAL Len(s) == 0` in a helper the spec extends
 /// leaves the spec's Len Sequences', so x = Len(<<1>>) is 1 and violates Inv on the initial
 /// state (exit 12), where one namespace once read the helper's Len everywhere and passed.

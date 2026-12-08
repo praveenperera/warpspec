@@ -11213,14 +11213,27 @@ mod tests {
             cfg,
         )
         .expect("a theorem-only local proof module compiles");
-        // the built-in text on disk, as is or with CRLF line endings, is the built-in module;
-        // any other change to its whitespace is refused, as it may move a junction's bullets
+        // the built-in text on disk, as is, with CRLF line endings, trailing whitespace or
+        // another comment, is the built-in module; whitespace that moves a token is refused,
+        // as it may move a junction's bullets
         let naturals = warpspec_syntax::standard_source("Naturals").unwrap();
         let tlaps_text = warpspec_modules::source("TLAPS").unwrap();
         let copies = [
             ("Naturals", naturals.to_string(), nat, true),
             ("Naturals", naturals.replace('\n', "\r\n"), nat, true),
-            ("Naturals", naturals.replacen('\n', " \n", 1), nat, false),
+            ("Naturals", naturals.replacen('\n', " \n", 1), nat, true),
+            (
+                "Naturals",
+                naturals.replacen('\n', "\n(* a note *)\n", 1),
+                nat,
+                true,
+            ),
+            (
+                "Naturals",
+                naturals.replacen("a+b       ==", "a+b        ==", 1),
+                nat,
+                false,
+            ),
             ("TLAPS", tlaps_text.to_string(), tlaps, true),
         ];
         for (module, text, main, accepted) in copies {

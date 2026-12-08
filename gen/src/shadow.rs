@@ -32,8 +32,9 @@ const PROOF: &[&str] = &[
 pub enum Loaded {
     /// A module outside `STANDARD`, lowered from its source
     Lowered,
-    /// A `STANDARD` module with its built-in text, read from the built-in module or from an
-    /// unmodified copy on disk, which the generator stands in for
+    /// A `STANDARD` module with its built-in text, read from the built-in module or from a
+    /// copy on disk that differs from it only in comments and layout that moves no token
+    /// (`warpspec_syntax::same_module_text`), which the generator stands in for
     BuiltIn,
     /// A local proof module whose text differs from the built-in one but holds only
     /// theorems, proofs and definitions of names the evaluator computes no operator for, so a
@@ -106,11 +107,11 @@ impl Loaded {
     }
 }
 
-/// Whether two module texts are the same lines, so a copy whose only change is CRLF line
-/// endings or the final newline still counts as the built-in text: TLA+ reads a line ending
-/// as whitespace either way, while any other whitespace may move a junction list's bullets
+/// Whether two module texts are the same module, so a copy whose only change is its
+/// comments, blank lines or line endings still counts as the built-in text, while any change
+/// of a token or its column, which may move a junction list's bullets, does not
 fn same_text(a: &str, b: &str) -> bool {
-    a.lines().eq(b.lines())
+    warpspec_syntax::same_module_text(a, b)
 }
 
 /// The first unit of proof module `file` whose meaning TLC evaluates or the generator would

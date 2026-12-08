@@ -461,6 +461,33 @@ impl Library {
     }
 }
 
+/// Whether two module texts read as the same module to SANY: the same tokens, spelled the
+/// same, each at the same column and each starting a line where the other's does, so the
+/// texts differ only in comments, blank lines, trailing whitespace, line endings or the text
+/// outside the outermost module
+///
+/// Columns are compared because a junction list's bullets are read by column, and line starts
+/// because they are the only other layout SANY could read. A text that does not lex is the
+/// same as another only when the two are the same lines
+pub fn same_module_text(a: &str, b: &str) -> bool {
+    if a.lines().eq(b.lines()) {
+        return true;
+    }
+    let (la, lb) = (lexer::lex(a), lexer::lex(b));
+    if la.error.is_some() || lb.error.is_some() || la.tokens.len() != lb.tokens.len() {
+        return false;
+    }
+    let starts_line =
+        |toks: &[lexer::Token], i: usize| i == 0 || toks[i - 1].end_line < toks[i].begin_line;
+    (0..la.tokens.len()).all(|i| {
+        let (x, y) = (&la.tokens[i], &lb.tokens[i]);
+        x.kind == y.kind
+            && x.text(a) == y.text(b)
+            && x.begin_col == y.begin_col
+            && starts_line(&la.tokens, i) == starts_line(&lb.tokens, i)
+    })
+}
+
 /// Whether `name` is one of the standard modules built into this crate, the ones
 /// `tla2tools.jar` ships under `tla2sany/StandardModules`
 pub fn is_standard_module(name: &str) -> bool {

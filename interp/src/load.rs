@@ -474,14 +474,15 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
         return Err(Stop::Spec(errors.join("\n")));
     }
     // the interpreter evaluates a STANDARD module natively or skips it, so a local copy TLC
-    // would load in its place is refused unless it is the built-in text, as the generator
-    // refuses one (`gen/src/shadow.rs`), whose refusal or verdict then stands
+    // would load in its place is refused unless it is the built-in text up to comments and
+    // layout (`warpspec_syntax::same_module_text`), as the generator refuses one
+    // (`gen/src/shadow.rs`), whose refusal or verdict then stands
     if let Some(file) = checked.sources().iter().find(|f| {
         STANDARD.contains(&&*f.name)
             && !f.standard
             && !warpspec_syntax::standard_source(&f.name)
                 .or_else(|| bundled::source(&f.name))
-                .is_some_and(|b| b.lines().eq(f.text.lines()))
+                .is_some_and(|b| warpspec_syntax::same_module_text(b, &f.text))
     }) {
         return Err(unsupported(format!(
             "the local copy of the standard module {}, which differs from the built-in one the interpreter evaluates in its place",
@@ -494,7 +495,8 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
     // leaves any copy that is not the built-in text to the compiled pipeline
     if let Some(file) = checked.sources().iter().find(|f| {
         !STANDARD.contains(&&*f.name)
-            && bundled::source(&f.name).is_some_and(|b| !b.lines().eq(f.text.lines()))
+            && bundled::source(&f.name)
+                .is_some_and(|b| !warpspec_syntax::same_module_text(b, &f.text))
     }) {
         return Err(unsupported(format!(
             "the local copy of the module {}, which differs from the built-in one whose operators TLC computes in Java",

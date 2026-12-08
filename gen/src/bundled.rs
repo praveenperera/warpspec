@@ -439,10 +439,12 @@ pub fn evaluated_natively(op: &str) -> bool {
     BUILTIN.iter().any(|(_, o)| *o == op) || NATIVE.iter().any(|(_, o, _)| *o == op)
 }
 
-/// Whether `src`, the source of module `name`, is the built-in text. Line endings are not
-/// compared, so a copy checked out with CRLF line endings, as git does on Windows, still is
+/// Whether `src`, the source of module `name`, is the built-in text. Comments, blank lines
+/// and line endings are not compared (`warpspec_syntax::same_module_text`), so a copy checked
+/// out with CRLF line endings, as git does on Windows, or with its header comment trimmed
+/// still is
 pub fn is_builtin_text(name: &str, src: &str) -> bool {
-    source(name).is_some_and(|b| b.lines().eq(src.lines()))
+    source(name).is_some_and(|b| warpspec_syntax::same_module_text(b, src))
 }
 
 /// The operators of `NATIVE` whose definition in scope is their module's own: the last
@@ -629,14 +631,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_text_ignores_line_endings() {
+    fn builtin_text_ignores_line_endings_and_comments() {
         let lf = source("Folds").expect("Folds is bundled");
         let crlf = lf.replace("\r\n", "\n").replace('\n', "\r\n");
         assert!(is_builtin_text("Folds", lf));
         assert!(is_builtin_text("Folds", &crlf));
+        // the header comment names MapThenFoldSet before its definition does
+        let comment = lf.replacen("MapThenFoldSet", "MapThenFold", 1);
+        assert_ne!(comment, lf);
+        assert!(is_builtin_text("Folds", &comment));
         assert!(!is_builtin_text(
             "Folds",
-            &lf.replacen("MapThenFoldSet", "MapThenFold", 1)
+            &lf.replacen("MapThenFoldSet(", "MapThenFold(", 1)
         ));
         assert!(!is_builtin_text("Folds", ""));
     }
