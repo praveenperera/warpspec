@@ -1009,11 +1009,7 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
                 .map_or(key.1, |n| (*n).to_string());
             let new_set: BTreeSet<String> = set
                 .into_iter()
-                .map(|v| {
-                    renamed_here
-                        .get(v.as_str())
-                        .map_or(v, |n| (*n).to_string())
-                })
+                .map(|v| renamed_here.get(v.as_str()).map_or(v, |n| (*n).to_string()))
                 .collect();
             scope.apart.insert((key.0, new_key_name), new_set);
         }
