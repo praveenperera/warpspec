@@ -281,10 +281,12 @@ fn cache(flag: Option<&Path>, hints: &mut Vec<String>) -> (CacheCheck, Option<Pa
     let legacy_bytes = status.as_ref().map_or(0, |s| s.legacy_bytes);
     if legacy_bytes > 0 {
         hints.push(format!(
-            "{} in {} was written by a warpspec release before the cache layout and is never \
-             trimmed: once no older warpspec is running, `warpspec cache clean --legacy` removes it",
+            "{} in {} was written by a warpspec release before the cache layout: a check that \
+             writes to the cache removes what has gone {} days unchanged, and once no older \
+             warpspec is running, `warpspec cache clean --legacy` removes it all now",
             human_bytes(legacy_bytes),
-            path.display()
+            path.display(),
+            crate::cache::LEGACY_GRACE.as_secs() / 86_400
         ));
     }
     let ok = writable && errors.is_empty();

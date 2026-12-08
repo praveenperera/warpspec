@@ -11,7 +11,9 @@
 //! `nvrtc/` (unless `--nvrtc` / `--all` is passed to `clean`). Both `clean` and `prune` take the
 //! layout's in-use lock exclusively first, and refuse while any check holds it. `prune` covers
 //! only the layout; `clean` also removes legacy entries once no lock an older process could hold
-//! is held, as releases 0.2 and earlier read warm trees under no lock at all.
+//! is held, as releases 0.2 and earlier read warm trees under no lock at all. A check that wrote
+//! to the cache removes the legacy entries `clean --legacy` would under the same locks, but only
+//! those unchanged for [`cache::LEGACY_GRACE`] ([`sweep_legacy`]).
 //!
 //! An entry's size is the apparent size of every file under it, without following symlinks,
 //! and its time is the newest modification time of a file under it. A check writes `source.txt`
@@ -86,7 +88,8 @@ pub enum Layout {
     /// In the lock-coordinated layout `v1/`, `nvrtc/` beside it, or foreign
     Current,
     /// Written directly under the cache directory by a release before the layout, which takes
-    /// no `cache.lock`; never trimmed or pruned, removed only by `cache clean`
+    /// no `cache.lock`; never trimmed or pruned, removed only by `cache clean` and the legacy
+    /// sweep after a check
     Legacy,
 }
 
@@ -415,9 +418,16 @@ pub struct Status {
     /// Bytes across non-evicted areas (`nvrtc/`, `tmp/`, `spill/`, locks, foreign files)
     pub non_evicted_bytes: u64,
     /// Bytes releases before the layout wrote directly under the cache directory, which no
-    /// trim or prune removes, only `cache clean`; `total_bytes` is managed, non-evicted and
-    /// legacy bytes together
+    /// trim or prune removes, only `cache clean` and the legacy sweep after a check that wrote;
+    /// `total_bytes` is managed, non-evicted and legacy bytes together
     pub legacy_bytes: u64,
+    /// Days a legacy entry must go unchanged before the sweep after a check removes it
+    pub legacy_grace_days: u64,
+    /// Legacy bytes past the grace period, which the next sweep removes unless an older
+    /// warpspec holds one of its locks then
+    pub legacy_expired_bytes: u64,
+    /// When the last legacy entry still within the grace period passes it, None when none is
+    pub legacy_fresh_until: Option<Stamp>,
     /// Bytes of downloaded NVRTC (`nvrtc/`), which auto-eviction and `prune` never remove
     pub nvrtc_bytes: u64,
     pub total_files: u64,
@@ -450,6 +460,10 @@ pub fn status(root: &Root) -> io::Result<Status> {
     let mut managed_bytes = 0u64;
     let mut non_evicted_bytes = 0u64;
     let mut legacy_bytes = 0u64;
+    let mut legacy_expired_bytes = 0u64;
+    let mut legacy_fresh_until: Option<SystemTime> = None;
+    let legacy_plan = legacy_plan();
+    let now = SystemTime::now();
     let mut nvrtc_bytes = 0u64;
     for e in &entries {
         let table = match e.layout {
@@ -468,6 +482,17 @@ pub fn status(root: &Root) -> io::Result<Status> {
         a.3.insert(top);
         if e.layout == Layout::Legacy {
             legacy_bytes = legacy_bytes.saturating_add(e.bytes);
+            if legacy_plan.selects(e) {
+                match LegacyAge::of(e.modified, now, cache::LEGACY_GRACE) {
+                    LegacyAge::Expired => {
+                        legacy_expired_bytes = legacy_expired_bytes.saturating_add(e.bytes);
+                    }
+                    LegacyAge::FreshUntil(t) => {
+                        legacy_fresh_until = Some(legacy_fresh_until.map_or(t, |u| u.max(t)));
+                    }
+                    LegacyAge::Unknown => {}
+                }
+            }
         } else if e.area.is_managed() {
             managed_bytes = managed_bytes.saturating_add(e.bytes);
         } else {
@@ -519,6 +544,9 @@ pub fn status(root: &Root) -> io::Result<Status> {
         managed_bytes,
         non_evicted_bytes,
         legacy_bytes,
+        legacy_grace_days: cache::LEGACY_GRACE.as_secs() / 86_400,
+        legacy_expired_bytes,
+        legacy_fresh_until: legacy_fresh_until.map(Stamp::of),
         nvrtc_bytes,
         total_files: entries
             .iter()
@@ -573,12 +601,26 @@ pub fn print_status(s: &Status) {
         human_bytes(s.non_evicted_bytes),
         human_bytes(s.nvrtc_bytes)
     );
-    if !s.legacy_areas.is_empty() {
+    // lock files older releases left stay after their entries go, and are not worth a line
+    if s.legacy_areas.iter().any(|a| a.name != Area::Locks.name()) {
+        let pending = match &s.legacy_fresh_until {
+            Some(until) => format!(
+                "{} unchanged that long now, the rest after {}",
+                human_bytes(s.legacy_expired_bytes),
+                until.utc
+            ),
+            None => format!(
+                "{} unchanged that long now",
+                human_bytes(s.legacy_expired_bytes)
+            ),
+        };
         println!(
-            "legacy: {} written by releases before {}, never trimmed or pruned; \
-             `warpspec cache clean --legacy` removes it",
+            "legacy: {} written by releases before {}; a check that writes to the cache \
+             removes entries unchanged for {} days while no older warpspec holds a cache lock \
+             ({pending}); `warpspec cache clean --legacy` removes it now",
             human_bytes(s.legacy_bytes),
-            s.layout_dir
+            s.layout_dir,
+            s.legacy_grace_days
         );
     }
     let stamp = |t: &Option<Stamp>| t.as_ref().map_or("-", |t| t.utc.as_str()).to_string();
@@ -843,9 +885,8 @@ fn clean_with(root: &Root, plan: &CleanPlan, locked: impl FnOnce()) -> io::Resul
                 Level::Layout => top != cache::NVRTC,
                 Level::Base => (top == cache::NVRTC && nvrtc) || (top != cache::NVRTC && legacy),
             };
-            let top_path = parent.join(top);
-            if ours && std::fs::symlink_metadata(&top_path).is_ok_and(|m| m.is_dir()) {
-                let _ = std::fs::remove_dir(&top_path);
+            if ours {
+                remove_if_empty_dir(&parent.join(top));
             }
         }
     }
@@ -855,6 +896,134 @@ fn clean_with(root: &Root, plan: &CleanPlan, locked: impl FnOnce()) -> io::Resul
         .iter()
         .fold(0u64, |acc, r| acc.saturating_add(r.bytes));
     Ok(out)
+}
+
+/// Removes `path` when it is a real directory with nothing left in it, never a symlink
+fn remove_if_empty_dir(path: &Path) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::remove_dir(path);
+    }
+}
+
+/// Where a legacy entry stands against the grace period the automatic sweep waits out
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyAge {
+    /// Nothing under it has changed for the grace period, so the next sweep removes it
+    Expired,
+    /// Something under it changed within the grace period, so the sweep keeps it until then
+    FreshUntil(SystemTime),
+    /// No modification time could be read, so only `cache clean --legacy` removes it
+    Unknown,
+}
+
+impl LegacyAge {
+    /// The age of an entry whose newest modification time is `modified`, at `now`. A time in
+    /// the future counts from itself, so a skewed clock keeps an entry rather than expire it
+    pub fn of(modified: Option<SystemTime>, now: SystemTime, grace: Duration) -> Self {
+        let Some(modified) = modified else {
+            return Self::Unknown;
+        };
+        match modified.checked_add(grace) {
+            Some(until) if until <= now => Self::Expired,
+            Some(until) => Self::FreshUntil(until),
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// The legacy entries the automatic sweep and `cache clean --legacy` consider: every area but
+/// the downloaded NVRTC, which is never legacy, and never locks or foreign entries
+fn legacy_plan() -> CleanPlan {
+    CleanSelection {
+        legacy: true,
+        ..CleanSelection::default()
+    }
+    .plan()
+}
+
+/// What one automatic sweep of legacy entries did. Nothing here fails a check: the sweep runs
+/// after the check's result is final, and an entry it could not remove waits for a later sweep
+#[derive(Debug, PartialEq, Eq)]
+pub enum LegacySweep {
+    /// No legacy entry had passed the grace period, so no lock was taken and nothing removed
+    NothingDue,
+    /// An older release (or another sweep) held one of the locks legacy entries are removed
+    /// under, so nothing was removed
+    Busy,
+    /// Reading the cache directory or taking a lock failed, so nothing was removed
+    Unreadable(io::ErrorKind),
+    /// The expired entries were removed, but for `failed` of them
+    Swept {
+        removed: u64,
+        freed_bytes: u64,
+        failed: u64,
+    },
+}
+
+/// Removes the legacy entries directly under the cache directory `base` that have gone `grace`
+/// unchanged at `now` ([`LegacyAge::Expired`]), the same entries `cache clean --legacy` would,
+/// while it holds every lock a release before the layout builds or installs under
+/// ([`cache::legacy_maintenance`]). It reads nothing in the layout or `nvrtc/`, and takes no
+/// lock unless an entry has expired
+///
+/// Ages are the newest modification time under an entry, as `cache status` and eviction use.
+/// Access times are not, since warpspec's own classification reads files such as `.complete`,
+/// which would keep every entry it looked at fresh
+pub fn sweep_legacy(base: &Path, now: SystemTime, grace: Duration) -> LegacySweep {
+    sweep_legacy_with(base, now, grace, || {})
+}
+
+/// [`sweep_legacy`], calling `locked` once it holds the legacy locks and before it scans again,
+/// where a test runs another process's work
+fn sweep_legacy_with(
+    base: &Path,
+    now: SystemTime,
+    grace: Duration,
+    locked: impl FnOnce(),
+) -> LegacySweep {
+    let root = Root::Dir(base.to_path_buf());
+    let plan = legacy_plan();
+    let due = |e: &Entry| {
+        e.layout == Layout::Legacy
+            && plan.selects(e)
+            && LegacyAge::of(e.modified, now, grace) == LegacyAge::Expired
+    };
+    match scan_with(&root, LayoutScan::Excluded) {
+        Ok(entries) if entries.iter().any(due) => {}
+        Ok(_) => return LegacySweep::NothingDue,
+        Err(e) => return LegacySweep::Unreadable(e.kind()),
+    }
+    let _held = match cache::legacy_maintenance(base) {
+        Ok(Maintenance::Held(locks)) => locks,
+        Ok(Maintenance::Busy) => return LegacySweep::Busy,
+        Err(e) => return LegacySweep::Unreadable(e.kind()),
+    };
+    locked();
+    // an older release may have written since the first scan, so ages are read again under
+    // the locks it writes under
+    let entries = match scan_with(&root, LayoutScan::Excluded) {
+        Ok(entries) => entries,
+        Err(e) => return LegacySweep::Unreadable(e.kind()),
+    };
+    let mut removed = Vec::new();
+    let mut failed = Vec::new();
+    for e in entries.iter().filter(|e| due(e)) {
+        remove(e, &mut removed, &mut failed);
+    }
+    if !removed.is_empty() {
+        for top in plan.areas.iter().flat_map(|a| a.dirs()) {
+            if top != cache::NVRTC {
+                remove_if_empty_dir(&base.join(top));
+            }
+        }
+    }
+    LegacySweep::Swept {
+        removed: removed.len() as u64,
+        freed_bytes: removed
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.bytes)),
+        failed: failed.len() as u64,
+    }
 }
 
 /// `nvrtc/install.lock` taken without waiting, when `nvrtc/` exists as a real directory
@@ -1097,8 +1266,72 @@ pub fn print_prune(p: &Prune) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CleanSelection, Root, clean_with, human_bytes, parse_bytes, parse_days, utc};
-    use crate::cache::Area;
+    use std::time::{Duration, SystemTime};
+
+    use super::{
+        CleanSelection, LegacyAge, LegacySweep, Root, clean_with, human_bytes, parse_bytes,
+        parse_days, sweep_legacy_with, utc,
+    };
+    use crate::cache::{Area, LEGACY_GRACE};
+
+    /// The legacy sweep removes only what has gone the grace period unchanged when it reads ages
+    /// again under the legacy locks: an entry an older release wrote to after the first scan
+    /// stays, as do fresh entries, foreign files and the locks
+    #[test]
+    fn the_legacy_sweep_rereads_ages_under_the_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let model = |key: char| {
+            let path = base.join("models").join(key.to_string().repeat(20));
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("model.rs"), "// model\n").unwrap();
+            path
+        };
+        let (old, touched, fresh) = (model('a'), model('b'), model('c'));
+        let foreign = base.join("models/notes.txt");
+        std::fs::write(&foreign, "mine\n").unwrap();
+        std::fs::write(base.join("build.lock"), "").unwrap();
+        // everything was written just now, so a sweep a month on finds it expired, except what
+        // carries a time within the grace period of then
+        let now = SystemTime::now() + 30 * LEGACY_GRACE;
+        let set = |path: &std::path::Path, t: SystemTime| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        set(&fresh.join("model.rs"), now - Duration::from_secs(3600));
+        assert_eq!(
+            LegacyAge::of(Some(now - Duration::from_secs(3600)), now, LEGACY_GRACE),
+            LegacyAge::FreshUntil(now - Duration::from_secs(3600) + LEGACY_GRACE)
+        );
+        assert_eq!(LegacyAge::of(None, now, LEGACY_GRACE), LegacyAge::Unknown);
+
+        let out = sweep_legacy_with(base, now, LEGACY_GRACE, || {
+            // an older release rebuilding this model between the sweep's two scans
+            set(&touched.join("model.rs"), now);
+        });
+        assert_eq!(
+            out,
+            LegacySweep::Swept {
+                removed: 1,
+                freed_bytes: 9,
+                failed: 0
+            }
+        );
+        assert!(!old.exists());
+        assert!(touched.join("model.rs").is_file());
+        assert!(fresh.join("model.rs").is_file());
+        assert!(foreign.is_file());
+        assert!(base.join("build.lock").is_file());
+        // with nothing left expired, a sweep takes no lock and removes nothing
+        assert_eq!(
+            sweep_legacy_with(base, now, LEGACY_GRACE, || panic!("locked")),
+            LegacySweep::NothingDue
+        );
+    }
 
     /// A `cache clean` that started before the layout existed never reads or deletes what a check
     /// then created there and holds `cache.lock` shared over, while one that starts after refuses

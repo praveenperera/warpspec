@@ -1719,43 +1719,39 @@ fn foreign_tree_in_targets_and_other_cache_areas_survives_trim_prune_and_clean()
 }
 
 /// Plants, directly under the cache directory `cache`, what a release before the layout (0.2.1)
-/// leaves there: aged trees of its runtime, bundled modules, runner build, a model, its record,
-/// compiled code, a kernel and a digest memo, with the legacy locks it builds under
-fn plant_legacy_release(cache: &Path) -> Vec<PathBuf> {
+/// leaves there: trees of its runtime, bundled modules, runner build, a model, its record,
+/// compiled code, a kernel and a digest memo, last modified `ago`
+fn plant_legacy_release(cache: &Path, ago: Duration) -> Vec<PathBuf> {
     vec![
-        plant_runtime(cache, "0000000000000000", 4096, 2 * DAY),
-        plant_bundled(cache, "0000000000000000", 4096, 2 * DAY),
-        plant_legacy_host_target(cache, "0000000000000000", 8192, 2 * DAY),
-        write_aged(cache, "models/aaaaaaaaaaaaaaaaaaaa/model.rs", 4096, 2 * DAY),
-        write_aged(
-            cache,
-            &format!("inputs/{}.json", "a".repeat(64)),
-            512,
-            2 * DAY,
-        ),
+        plant_runtime(cache, "0000000000000000", 4096, ago),
+        plant_bundled(cache, "0000000000000000", 4096, ago),
+        plant_legacy_host_target(cache, "0000000000000000", 8192, ago),
+        write_aged(cache, "models/aaaaaaaaaaaaaaaaaaaa/model.rs", 4096, ago),
+        write_aged(cache, &format!("inputs/{}.json", "a".repeat(64)), 512, ago),
         write_aged(
             cache,
             &format!("code/0000000000000000-{}.wscode", "a".repeat(40)),
             4096,
-            2 * DAY,
+            ago,
         ),
-        write_aged(cache, "ptx/44444444444444444444.ptx", 1024, 2 * DAY),
-        write_aged(cache, &format!("digests/{}", "e".repeat(32)), 64, 2 * DAY),
-        write_aged(cache, "tmp/gen-123-456-0/model.rs", 64, 2 * DAY),
+        write_aged(cache, "ptx/44444444444444444444.ptx", 1024, ago),
+        write_aged(cache, &format!("digests/{}", "e".repeat(32)), 64, ago),
+        write_aged(cache, "tmp/gen-123-456-0/model.rs", 64, ago),
     ]
 }
 
 /// A release before the layout (0.2.1) takes no `cache.lock` and reads a warm `bundled/`,
-/// `runtime/`, `models/` or `targets/` tree with no lock and no timestamp update, so no age or
-/// lock proves it has stopped reading one. Everything it wrote sits outside the layout, which no
-/// trim or prune looks at, under the default cap or `--cache-max 0`, aged or not; only `cache
-/// clean` removes it, once none of the locks such a release builds under is held
+/// `runtime/`, `models/` or `targets/` tree with no lock and no timestamp update, so no lock
+/// proves it has stopped reading one. Everything it wrote sits outside the layout, which no trim
+/// or prune looks at, under the default cap or `--cache-max 0`; what changed within the grace
+/// period stays after a check too, and `cache clean` removes it, once none of the locks such a
+/// release builds under is held
 #[test]
 fn legacy_entries_outside_the_layout_are_never_trimmed_or_pruned() {
     let t = tempfile::tempdir().unwrap();
     let cache = t.path().join("cache");
     let v1 = layout(&cache);
-    let legacy = plant_legacy_release(&cache);
+    let legacy = plant_legacy_release(&cache, 2 * DAY);
     let legacy_bytes = status_json(&cache, None)["legacy_bytes"].as_u64().unwrap();
     assert!(legacy_bytes > 25_000, "{legacy_bytes}");
     let nvrtc = write_aged(
@@ -1881,6 +1877,115 @@ fn legacy_entries_outside_the_layout_are_never_trimmed_or_pruned() {
         assert!(cache.join(lock).exists(), "clean removed {lock}");
     }
     assert_eq!(status_json(&cache, None)["legacy_bytes"], 0);
+}
+
+/// Holds `rel` under the cache directory `cache` exclusively, as an older release building or
+/// installing there would, until the returned file is dropped
+fn hold_lock(cache: &Path, rel: &str) -> File {
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cache.join(rel))
+        .unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+/// A check that wrote to the cache sweeps, after its trim, what releases before the layout
+/// wrote once nothing under it has changed for the grace period (7 days), and only while it
+/// holds every lock such a release builds or installs under. Entries changed within the grace
+/// period, foreign files under the cache directory, `nvrtc/` and the layout stay, a `--no-cache`
+/// check sweeps nothing, and the check's verdict is the same whatever the sweep does. `cache
+/// clean --legacy` still removes a fresh legacy entry at once
+#[test]
+fn a_check_sweeps_legacy_entries_unchanged_for_the_grace_period() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+    let expired = plant_legacy_release(&cache, 30 * DAY);
+    let fresh = write_aged(&cache, "models/bbbbbbbbbbbbbbbbbbbb/model.rs", 4096, DAY);
+    let foreign = [
+        write_aged(&cache, "notes.txt", 64, 30 * DAY),
+        write_aged(&cache, "models/notes.txt", 64, 30 * DAY),
+        // a model directory holding a module is a user's, not warpspec's
+        write_aged(&cache, "models/cccccccccccccccccccc/model.rs", 64, 30 * DAY),
+        write_aged(&cache, "models/cccccccccccccccccccc/Spec.tla", 64, 30 * DAY),
+    ];
+    let nvrtc = write_aged(
+        &cache,
+        "nvrtc/12.9.86-linux-x86_64/lib/libnvrtc.so",
+        1024,
+        30 * DAY,
+    );
+    stamp_nvrtc(&cache.join("nvrtc/12.9.86-linux-x86_64"));
+    let layout_model = write_aged(&v1, "models/dddddddddddddddddddd/model.rs", 64, 30 * DAY);
+
+    let st = status_json(&cache, None);
+    assert_eq!(st["legacy_grace_days"], 7, "{st}");
+    assert_eq!(
+        st["legacy_bytes"].as_u64().unwrap(),
+        st["legacy_expired_bytes"].as_u64().unwrap() + 4096,
+        "{st}"
+    );
+    assert!(st["legacy_fresh_until"]["utc"].is_string(), "{st}");
+    let text = stdout(&run_ok(
+        bare(&["cache", "status", "--cache-dir"]).arg(&cache),
+    ));
+    assert!(text.contains("unchanged for 7 days"), "{text}");
+
+    // an older release building, or holding the cache directory's own `cache.lock`, keeps
+    // everything it wrote, and the check passes as it would without the sweep
+    for (n, rel) in [(3, "cache.lock"), (4, "build.lock")] {
+        let lock = hold_lock(&cache, rel);
+        let tla = spec(t.path(), &format!("LegacyLocked{n}"), n);
+        assert_eq!(
+            counts(&json(&run_ok(&mut check_cmd(&tla, &cache)))).0,
+            n as u64
+        );
+        for kept in &expired {
+            assert!(kept.exists(), "{rel}: the sweep removed {}", kept.display());
+        }
+        drop(lock);
+    }
+    // a `--no-cache` check never sweeps
+    let tla = spec(t.path(), "LegacyBypass", 5);
+    let out = json(&run_ok(check_cmd(&tla, &cache).arg("--no-cache")));
+    assert_eq!(counts(&out).0, 5);
+    for kept in &expired {
+        assert!(kept.exists(), "--no-cache swept {}", kept.display());
+    }
+
+    let tla = spec(t.path(), "LegacyFree", 6);
+    assert_eq!(counts(&json(&run_ok(&mut check_cmd(&tla, &cache)))).0, 6);
+    for gone in &expired {
+        assert!(!gone.exists(), "the sweep kept {}", gone.display());
+    }
+    assert!(
+        !cache.join("targets").exists(),
+        "the sweep kept an empty targets/"
+    );
+    for kept in foreign.iter().chain([&fresh, &nvrtc, &layout_model]) {
+        assert!(kept.exists(), "the sweep removed {}", kept.display());
+    }
+    for lock in ["cache.lock", "build.lock"] {
+        assert!(cache.join(lock).is_file(), "the sweep removed {lock}");
+    }
+    let st = status_json(&cache, None);
+    assert_eq!(st["legacy_bytes"], 4096, "{st}");
+    assert_eq!(st["legacy_expired_bytes"], 0, "{st}");
+
+    let v = json(&run_ok(
+        bare(&["cache", "clean", "--legacy", "--json", "--cache-dir"]).arg(&cache),
+    ));
+    assert_eq!(v["removed_count"], 1, "{v}");
+    assert!(!fresh.exists(), "clean --legacy kept a fresh legacy model");
+    for kept in foreign.iter().chain([&nvrtc, &layout_model]) {
+        assert!(kept.exists(), "clean --legacy removed {}", kept.display());
+    }
+    let st = status_json(&cache, None);
+    assert_eq!(st["legacy_bytes"], 0, "{st}");
+    assert_eq!(st["legacy_fresh_until"], Value::Null, "{st}");
 }
 
 /// A `code/` that is a symlink to a directory outside the cache, in the layout or where releases

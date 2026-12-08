@@ -16,8 +16,11 @@
 //! (0.2 and earlier) wrote the same areas directly under the cache directory, take no
 //! `cache.lock`, and read a warm tree without a lock or a timestamp update, so nothing can
 //! prove one of them is not reading an entry there. Those legacy entries are never trimmed
-//! or pruned; only `warpspec cache clean` removes them, when asked. No release before the
-//! layout opens anything under `v1/`, so a trim there never races one of them
+//! or pruned. A check that wrote to the cache sweeps them after its trim
+//! ([`crate::cache_cmd::sweep_legacy`]): it removes only an entry unchanged for
+//! [`LEGACY_GRACE`], and only while it holds every lock such a release builds or installs under
+//! ([`legacy_maintenance`]); `warpspec cache clean` removes them at once, when asked. No release
+//! before the layout opens anything under `v1/`, so a trim there never races one of them
 //!
 //! All managed cache areas of the layout (`models/`, `inputs/`, `code/`, `targets/`,
 //! `target-oxide/`, `target/`, `runtime/`, `bundled/`, `ptx/`, `cuda/`, `digests/`) are kept
@@ -45,6 +48,12 @@ use warpspec_cachefile::{CacheDir, ExistingLock, Replace};
 
 use crate::generator::Generated;
 use crate::zero_rustc::code_cache::{self, CodeCache, CodeEntry};
+
+/// How long nothing under a legacy entry (one a release before the layout wrote) must have
+/// changed before the end of a check removes it. Those releases read a warm tree without a lock
+/// or a timestamp update, so only a week without a write suggests none of them still uses it;
+/// `cache clean --legacy` ignores it
+pub const LEGACY_GRACE: Duration = Duration::from_secs(7 * 86_400);
 
 /// Environment variable configuring the total managed cache cap (bytes with optional K, M, G, T
 /// suffix, `0`, or `unlimited`)
@@ -193,14 +202,16 @@ pub enum CacheUse {
     Bypass,
 }
 
-/// What the end of a session does to the managed cache areas
+/// What the end of a session does to the cache: trim the layout to its cap and sweep expired
+/// legacy entries ([`crate::cache_cmd::sweep_legacy`])
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Trim {
-    /// Never trims: a bypass session, an unlimited cap, or a cache this process does not hold
+enum Upkeep {
+    /// Never trims or sweeps: a bypass session, or a cache this process does not hold
     Never,
-    /// Trims nothing, as the session has written nothing yet
+    /// Does nothing, as the session has written nothing yet
     Clean,
-    /// Wrote to a managed area, so trims to the cap when the session ends
+    /// Wrote to a managed area, so trims to the cap (unless it is unlimited) and sweeps expired
+    /// legacy entries when the session ends
     Pending,
 }
 
@@ -222,21 +233,21 @@ pub struct Cache {
 
 #[derive(Debug)]
 struct Session {
+    /// The cache directory, where releases before the layout wrote
+    base: PathBuf,
     root: PathBuf,
     policy: CachePolicy,
     /// The shared hold on `cache.lock`, None for a cache built for a test
     in_use: Option<File>,
     /// Canonical entry roots this session read or wrote, which its own trim keeps
     active: Mutex<BTreeSet<PathBuf>>,
-    trim: Mutex<Trim>,
+    upkeep: Mutex<Upkeep>,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let trim = *self.trim.get_mut().unwrap_or_else(|p| p.into_inner());
-        let (Trim::Pending, Some(lock), CacheLimit::Bytes(cap)) =
-            (trim, &self.in_use, self.policy.total)
-        else {
+        let upkeep = *self.upkeep.get_mut().unwrap_or_else(|p| p.into_inner());
+        let (Upkeep::Pending, Some(lock)) = (upkeep, &self.in_use) else {
             return;
         };
         // a shared hold cannot become exclusive in place, so it is released first; any process
@@ -246,8 +257,14 @@ impl Drop for Session {
         if lock.unlock().is_err() || lock.try_lock().is_err() {
             return;
         }
-        let active = std::mem::take(self.active.get_mut().unwrap_or_else(|p| p.into_inner()));
-        evict::trim(&self.root, cap, &active);
+        if let CacheLimit::Bytes(cap) = self.policy.total {
+            let active = std::mem::take(self.active.get_mut().unwrap_or_else(|p| p.into_inner()));
+            evict::trim(&self.root, cap, &active);
+        }
+        // the legacy sweep runs only after a trim pass, so no more often than one, but under
+        // its own locks, so checks starting now need not wait for it
+        let _ = lock.unlock();
+        let _ = crate::cache_cmd::sweep_legacy(&self.base, SystemTime::now(), LEGACY_GRACE);
     }
 }
 
@@ -295,11 +312,11 @@ impl Cache {
         .wrap_err_with(|| format!("open {}", root.join(IN_USE_LOCK).display()))?;
         lock.lock_shared()
             .wrap_err_with(|| format!("lock {}", root.join(IN_USE_LOCK).display()))?;
-        let trim = match (use_, policy.total) {
-            (CacheUse::Bypass, _) | (_, CacheLimit::Unlimited) => Trim::Never,
-            (CacheUse::Reuse, CacheLimit::Bytes(_)) => Trim::Clean,
+        let upkeep = match use_ {
+            CacheUse::Bypass => Upkeep::Never,
+            CacheUse::Reuse => Upkeep::Clean,
         };
-        Ok(Self::with_session(base, root, policy, Some(lock), trim))
+        Ok(Self::with_session(base, root, policy, Some(lock), upkeep))
     }
 
     fn with_session(
@@ -307,17 +324,18 @@ impl Cache {
         root: PathBuf,
         policy: CachePolicy,
         in_use: Option<File>,
-        trim: Trim,
+        upkeep: Upkeep,
     ) -> Self {
         Self {
-            base,
             session: Arc::new(Session {
+                base: base.clone(),
                 root: root.clone(),
                 policy,
                 in_use,
                 active: Mutex::new(BTreeSet::new()),
-                trim: Mutex::new(trim),
+                upkeep: Mutex::new(upkeep),
             }),
+            base,
             root,
         }
     }
@@ -330,7 +348,7 @@ impl Cache {
             root,
             CachePolicy::default_policy(),
             None,
-            Trim::Never,
+            Upkeep::Never,
         )
     }
 
@@ -350,12 +368,16 @@ impl Cache {
         }
     }
 
-    /// Records that this session wrote to a managed area, so it trims the cache to its cap when
-    /// it ends; a no-op for a bypass session or an unlimited cap
+    /// Records that this session wrote to a managed area, so it trims the cache to its cap and
+    /// sweeps expired legacy entries when it ends; a no-op for a bypass session
     pub fn note_write(&self) {
-        let mut trim = self.session.trim.lock().unwrap_or_else(|p| p.into_inner());
-        if *trim == Trim::Clean {
-            *trim = Trim::Pending;
+        let mut upkeep = self
+            .session
+            .upkeep
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if *upkeep == Upkeep::Clean {
+            *upkeep = Upkeep::Pending;
         }
     }
 
@@ -1137,7 +1159,7 @@ pub enum Provenance {
     /// `.complete`) and every file entry holds content in the format warpspec writes there
     Layout,
     /// Directly under the cache directory, where releases before the layout wrote without
-    /// stamps; only `cache clean` removes these, when asked
+    /// stamps; only `cache clean` and the legacy sweep after a check remove these
     Legacy,
 }
 
@@ -1153,7 +1175,7 @@ pub fn child_area(top: &str, name: &str, kind: FileKind, path: &Path) -> Area {
 
 /// Like [`child_area`], for legacy entries written directly under the cache directory by releases
 /// before the `v1/` layout, which wrote no ownership stamps. Legacy entries are never
-/// auto-evicted or pruned; only `cache clean` removes them
+/// auto-evicted or pruned; only `cache clean` and the legacy sweep after a check remove them
 pub fn legacy_child_area(top: &str, name: &str, kind: FileKind, path: &Path) -> Area {
     child_area_of(Provenance::Legacy, top, name, kind, path)
 }
@@ -2634,9 +2656,9 @@ pub enum Maintenance {
 
 /// Takes, without waiting, every lock a process before the layout could hold on the cache
 /// directory `base`: the `cache.lock` unreleased builds held there and the existing legacy locks
-/// ([`try_acquire_legacy_locks`]), for `cache clean` deleting legacy entries. Releases 0.2 and
-/// earlier read a warm tree under no lock at all, which no lock can exclude, so only an explicit
-/// `cache clean` deletes legacy entries
+/// ([`try_acquire_legacy_locks`]), for `cache clean` and the legacy sweep deleting legacy
+/// entries. Releases 0.2 and earlier read a warm tree under no lock at all, which no lock can
+/// exclude, so the sweep also leaves an entry alone until it has gone [`LEGACY_GRACE`] unchanged
 pub fn legacy_maintenance(base: &Path) -> std::io::Result<Maintenance> {
     let Some(file) = try_exclusive(base, Path::new(IN_USE_LOCK))? else {
         return Ok(Maintenance::Busy);

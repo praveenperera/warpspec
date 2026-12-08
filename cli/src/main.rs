@@ -176,8 +176,9 @@ enum CacheCmd {
     ///
     /// Removes stale versions first, then least recently used entries until the cache fits
     /// --max-age, --max-bytes, or $WARPSPEC_CACHE_MAX [default: 128 MiB]. Leaves NVRTC, active
-    /// runtime files, and pre-v0.3 legacy entries alone; use `warpspec cache clean --legacy` for
-    /// legacy entries. Refuses to run while another warpspec process is using the cache.
+    /// runtime files, and pre-v0.3 legacy entries alone; checks remove legacy entries unchanged
+    /// for 7 days, and `warpspec cache clean --legacy` removes them now. Refuses to run while
+    /// another warpspec process is using the cache.
     #[command(group(ArgGroup::new("limit").args(["max_age", "max_bytes"])))]
     Prune(CachePruneArgs),
 }
@@ -214,7 +215,7 @@ struct CacheCleanArgs {
     /// Remove downloaded NVRTC
     #[arg(long)]
     nvrtc: bool,
-    /// Remove only legacy entries written by releases before v0.3
+    /// Remove only legacy entries written by releases before v0.3, without waiting 7 days
     #[arg(long, conflicts_with = "nvrtc")]
     legacy: bool,
     /// Remove every cache area, including NVRTC
