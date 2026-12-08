@@ -73,6 +73,17 @@ fn may_be_empty_set(v: &V) -> bool {
 }
 
 /// Whether `v` is the empty function, in any form
+/// Whether constant `c` is or holds the empty function, where `Gen::record_cv` records a form
+fn cv_holds_empty_fcn(c: &CV) -> bool {
+    match c {
+        CV::Tup(xs) if xs.is_empty() => true,
+        CV::Tup(xs) | CV::Set(xs) => xs.iter().any(cv_holds_empty_fcn),
+        CV::Fun(kv) => kv.iter().any(|(_, x)| cv_holds_empty_fcn(x)),
+        CV::Rec(fs) => fs.iter().any(|(_, x)| cv_holds_empty_fcn(x)),
+        CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) | CV::Sym(_) => false,
+    }
+}
+
 fn is_empty_fcn(v: &V) -> bool {
     match v {
         V::Map { keys, .. } => keys.is_empty(),
@@ -2496,6 +2507,26 @@ pub fn bound_before_enabled(env: &Env<'_>, name: &str, cx: &Cx) -> bool {
     cx.fresh.is_some() && lookup_frame(env, name).is_some_and(|f| f.id <= cx.enabled_at)
 }
 
+/// The constant a single bound name holds in `env`, its innermost frame, moved out where no
+/// other scope shares the frame, which is what `Gen::const_cv` of it would copy; else `env`
+/// back
+fn take_bound_const<'a>(env: Env<'a>, b: &Bound) -> Result<CV, Env<'a>> {
+    let Some(f) = env else {
+        return Err(None);
+    };
+    if b.tuple || f.name != b.names[0] || !matches!(f.b, Bind::Val(V::C(_))) {
+        return Err(Some(f));
+    }
+    match Rc::try_unwrap(f) {
+        Ok(Frame {
+            b: Bind::Val(V::C(c)),
+            ..
+        }) => Ok(c),
+        Ok(_) => unreachable!("checked a constant above"),
+        Err(f) => Err(Some(f)),
+    }
+}
+
 fn lookup_frame<'e, 'a>(env: &'e Env<'a>, name: &str) -> Option<&'e Frame<'a>> {
     let mut e = env;
     while let Some(f) = e {
@@ -2639,6 +2670,11 @@ pub struct Gen<'a> {
     pub memo_lazy: RefCell<HashMap<String, LazyDom>>,
     /// Cached function origins for pure constant entries cached in `self.memo`
     pub(crate) memo_origins: RefCell<HashMap<String, OriginTree>>,
+    /// Closed memoizable subexpressions (`memo_node`) whose value is TLC's lazy
+    /// `SetPredValue` over a constant set with constant members kept, which `self.memo`'s
+    /// constants cannot hold apart from a listed set; their metadata shares `memo_lazy` and
+    /// `memo_origins`
+    pub(crate) memo_filters: RefCell<HashMap<String, V>>,
     /// Global constant definitions normalized by TLC (startup, ASSUME/Init, or conditionally)
     pub(crate) global_fn_norms: RefCell<HashMap<CacheId, GlobalNorm>>,
     /// Global constant definitions already used via an unnormalized `FcnLambdaValue` path
@@ -4166,6 +4202,9 @@ impl TlcOrder {
                 Ordering::Equal => self.cmp_list(a, b)?,
                 o => o,
             },
+            // records on the same fields, as the members of a set of records are, have equal
+            // domains, so they compare by their values in the fields' order
+            (CV::Rec(a), CV::Rec(b)) if let Some(o) = self.cmp_same_fields(a, b) => o?,
             // by domain size, then the domains in order, then the values
             (CV::Tup(_) | CV::Rec(_) | CV::Fun(_), CV::Tup(_) | CV::Rec(_) | CV::Fun(_)) => {
                 let (g, h) = (x.graph().unwrap(), y.graph().unwrap());
@@ -4191,6 +4230,31 @@ impl TlcOrder {
             _ if x.kind() != y.kind() => x.kind().cmp(&y.kind()),
             _ => x.cmp(y),
         })
+    }
+
+    /// Records `a` and `b` compared as `cmp` compares them, where they hold the same fields
+    /// in the same places and TLC ranks each field's name apart: their domains are then
+    /// equal, and their values compare in the order of those ranks. None where that does not
+    /// hold, for `cmp` to compare their graphs
+    fn cmp_same_fields(&self, a: &[(String, CV)], b: &[(String, CV)]) -> Option<Option<Ordering>> {
+        if a.len() != b.len() || a.iter().zip(b).any(|(x, y)| x.0 != y.0) {
+            return None;
+        }
+        let mut order = Vec::with_capacity(a.len());
+        for (i, (n, _)) in a.iter().enumerate() {
+            order.push((self.rank(n)?, i));
+        }
+        order.sort_unstable();
+        if order.windows(2).any(|w| w[0].0 == w[1].0) {
+            return None;
+        }
+        for (_, i) in order {
+            match self.cmp(&a[i].1, &b[i].1) {
+                Some(Ordering::Equal) => {}
+                o => return Some(o),
+            }
+        }
+        Some(Some(Ordering::Equal))
     }
 
     /// Two lists compared element by element
@@ -8192,6 +8256,15 @@ impl<'a> Gen<'a> {
     /// (including lazy `SetX` sets and un-folded `V::Elems` literals). An empty function of
     /// any form (one value with one fingerprint) folds to `CV::Tup([])`, which notes the
     /// forms it drops (`lose_forms`)
+    /// [`Gen::const_cv`] borrowing a value that is already constant rather than copying it,
+    /// for loops over millions of initial states
+    pub fn const_cv_ref<'v>(&self, v: &'v V) -> Option<std::borrow::Cow<'v, CV>> {
+        match v {
+            V::C(c) => Some(std::borrow::Cow::Borrowed(c)),
+            v => self.const_cv(v).map(std::borrow::Cow::Owned),
+        }
+    }
+
     pub fn const_cv(&self, v: &V) -> Option<CV> {
         match v {
             V::C(c) => Some(c.clone()),
@@ -12334,6 +12407,16 @@ impl<'a> Gen<'a> {
                 }
             }
             Lay::Sparse(t, n, ps) => self.pack_sparse(t, n, ps, v, words)?,
+            // a record's graph is its fields in the order it holds them, so it is packed in
+            // place rather than copied, as for each of millions of initial states
+            Lay::Rec(fs) if let CV::Rec(rs) = v => {
+                if rs.len() != fs.len() || rs.iter().zip(fs).any(|((a, _), (b, _))| a != b) {
+                    return Err(format!("{v} does not match its layout"));
+                }
+                for ((_, x), (_, l)) in rs.iter().zip(fs) {
+                    self.pack_const(l, x, words)?;
+                }
+            }
             Lay::Rec(_) | Lay::Fun(_) => {
                 let kl: Vec<(CV, &Lay)> = match lay {
                     Lay::Rec(fs) => fs.iter().map(|(n, l)| (CV::Str(n.clone()), l)).collect(),
@@ -12561,6 +12644,13 @@ impl<'a> Gen<'a> {
     /// at each place in it. A constant's empty functions, and an enum's or handle's, have the
     /// forms of a value that carries none
     pub fn record_var(&self, var: &str, v: &V) {
+        // a constant holding no empty function records nothing (`record_cv`), which spares
+        // the places of every one of millions of initial states
+        if let V::C(c) = v
+            && !cv_holds_empty_fcn(c)
+        {
+            return;
+        }
         self.record_at(&Place::root(var), v);
     }
 
@@ -20308,7 +20398,11 @@ impl<'a> Gen<'a> {
         // unroll again at each one; its value is that of the spec's constants alone when
         // staging it read no state and raised no check, as for a definition (`ident`)
         let key = format!("X{:x}", e as *const Ast as usize);
-        if let Some(c) = self.memo.borrow().get(&key) {
+        let hit = match self.memo.borrow().get(&key) {
+            Some(c) => Some(V::C(c.clone())),
+            None => self.memo_filters.borrow().get(&key).cloned(),
+        };
+        if let Some(v) = hit {
             cx.read_of = None;
             cx.lazy_dom = self.memo_lazy.borrow().get(&key).cloned();
             cx.fn_origins = self
@@ -20317,13 +20411,14 @@ impl<'a> Gen<'a> {
                 .get(&key)
                 .cloned()
                 .unwrap_or_default();
-            return Ok(V::C(c.clone()));
+            return Ok(v);
         }
         cx.read_of = None;
         cx.lazy_dom = None;
         cx.fn_origins.clear();
         let before = self.state_reads.get();
         let raised = (cx.raised, cx.unlogged);
+        let rt_uses = self.rt.uses();
         let v = self.ev_node(cx, env, e)?;
         cx.read_of = None;
         if !matches!(e, Ast::FuncCons(..)) {
@@ -20332,7 +20427,18 @@ impl<'a> Gen<'a> {
         if !tracks_origins(e) {
             Self::untracked_origins(cx, &v);
         }
-        if let V::C(c) = &v
+        // a filter over a constant set TLC keeps lazy is as much the constants' value as a
+        // listed set, and is the one costly to compute again: an Init over millions of
+        // records stages it once before the layout and once after. Its predicate is TLC's
+        // to evaluate again wherever the set is enumerated, so it is kept only where that
+        // reads no register TLC's runtime operators may have written since
+        let lazy_filter = self.rt.uses() == rt_uses
+            && match &v {
+                V::X(sx) => matches!(&**sx, SetX::Filter(base, kept)
+                    if matches!(**base, V::C(_)) && matches!(**kept, V::C(_))),
+                _ => false,
+            };
+        if (matches!(v, V::C(_)) || lazy_filter)
             && self.state_reads.get() == before
             && (cx.raised, cx.unlogged) == raised
         {
@@ -20344,7 +20450,14 @@ impl<'a> Gen<'a> {
                     .borrow_mut()
                     .insert(key.clone(), cx.fn_origins.clone());
             }
-            self.memo.borrow_mut().insert(key, c.clone());
+            match &v {
+                V::C(c) => {
+                    self.memo.borrow_mut().insert(key, c.clone());
+                }
+                v => {
+                    self.memo_filters.borrow_mut().insert(key, v.clone());
+                }
+            }
         }
         Ok(v)
     }
@@ -21118,22 +21231,27 @@ impl<'a> Gen<'a> {
                     continue;
                 }
                 // the element a bound names, or the tuple a tuple bound takes apart
-                let mut parts = Vec::new();
-                for n in &b.names {
-                    let Some(Bind::Val(x)) = lookup(&e2, n) else {
-                        unreachable!()
-                    };
-                    // an empty function the set holds in some form is kept as `<<>>`, which
-                    // notes that form as dropped (`const_cv`)
-                    let Some(x) = self.const_cv(x) else {
-                        unreachable!()
-                    };
-                    parts.push(x);
-                }
-                let x = if b.tuple {
-                    CV::Tup(parts)
-                } else {
-                    parts.swap_remove(0)
+                let x = match take_bound_const(e2, b) {
+                    Ok(x) => x,
+                    Err(e2) => {
+                        let mut parts = Vec::new();
+                        for n in &b.names {
+                            let Some(Bind::Val(x)) = lookup(&e2, n) else {
+                                unreachable!()
+                            };
+                            // an empty function the set holds in some form is kept as `<<>>`,
+                            // which notes that form as dropped (`const_cv`)
+                            let Some(x) = self.const_cv(x) else {
+                                unreachable!()
+                            };
+                            parts.push(x);
+                        }
+                        if b.tuple {
+                            CV::Tup(parts)
+                        } else {
+                            parts.swap_remove(0)
+                        }
+                    }
                 };
                 // a member surely kept is held without its guard
                 match ok {
@@ -21579,6 +21697,26 @@ impl<'a> Gen<'a> {
             cx.lazy_dom = None;
             cx.fn_origins = OriginTree::default();
             return Ok(V::C(v?));
+        }
+        // a name bound to a constant with no cached function in reach is read in place: `ev`
+        // of the name would copy the whole record only to take one field, once for each of
+        // the millions of members a filter an Init ranges over may test. What that `ev`
+        // leaves in `cx` is what is set here: no read, lazy domain or origins
+        if let Ast::Ident(n) = &**r
+            && !n.starts_with(STANDARD)
+            && self.known.borrow().is_empty()
+            && !self.over_temps()
+            && let Some(fr) = lookup_frame(env, n)
+            && let Bind::Val(rv @ V::C(_)) = &fr.b
+            && fr.origins.is_empty()
+        {
+            cx.read_of = None;
+            cx.lazy_dom = None;
+            cx.fn_origins = OriginTree::default();
+            let out = self.field(cx, rv, f)?;
+            cx.lazy_dom = None;
+            cx.fn_origins = OriginTree::default();
+            return Ok(out);
         }
         let rv = self.ev(cx, env, r)?;
         let r_lazy = cx.lazy_dom.take();

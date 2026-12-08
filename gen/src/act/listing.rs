@@ -623,7 +623,7 @@ impl<'a> Gen<'a> {
                 out.push(b);
                 continue;
             };
-            let w = self.assign_held(e, b, (v, env, rhs), &h, &elem, cont)?;
+            let w = self.assign_held(e, b, (v, env, rhs), h, &elem, cont)?;
             if i + 1 == n {
                 return Ok(Walk::after(out, w));
             }
@@ -640,18 +640,20 @@ impl<'a> Gen<'a> {
         e: &'a Ast,
         mut b0: Cx,
         (v, env, rhs): (&str, &Env<'a>, &'a Ast),
-        h: &Held<'a>,
+        h: Held<'a>,
         elem: &ElemForm,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
+        // the set is moved rather than copied, as an Init may range over millions of members
         match h {
             Held::Built(s, sb) => {
                 sb.touch();
-                self.assign_value(e, b0, (v, env, rhs), s.clone(), elem, cont)
+                self.assign_value(e, b0, (v, env, rhs), s, elem, cont)
             }
-            Held::Lazy(s) => self.assign_value(e, b0, (v, env, rhs), s.clone(), elem, cont),
-            Held::Normalized(s) => self.assign_value(e, b0, (v, env, rhs), s.clone(), elem, cont),
-            _ => {
+            Held::Lazy(s) | Held::Normalized(s) => {
+                self.assign_value(e, b0, (v, env, rhs), s, elem, cont)
+            }
+            h => {
                 // TLC runs the conjuncts after `v' \in S` before it tests a lazy filter's next
                 // candidate, which a walk that does not carry them cannot order
                 if h.has_filter() && self.cont.get() {
@@ -759,6 +761,24 @@ impl<'a> Gen<'a> {
                     && let Some(inner) = unlisted(kept) =>
             {
                 V::C(inner)
+            }
+            s => s,
+        };
+        // an Init's last conjunct over a filter TLC keeps lazy over a constant base ranges
+        // over the members it keeps in value order, as listing them does: they are taken as
+        // the listed set below takes its own rather than copied and sorted again
+        let s = match s {
+            V::X(sx)
+                if b0.init
+                    && !self.cont.get()
+                    && !has_conj(cont)
+                    && let SetX::Filter(_, kept) = &*sx
+                    && matches!(&**kept, V::C(CV::Set(xs)) if xs.len() > 1) =>
+            {
+                let SetX::Filter(_, kept) = *sx else {
+                    unreachable!()
+                };
+                *kept
             }
             s => s,
         };
@@ -2082,6 +2102,7 @@ impl<'a> Gen<'a> {
         pred: &'a Ast,
         x: Held<'a>,
     ) -> R<Held<'a>> {
+        let reads_before = self.state_reads.get();
         match x {
             Held::Built(v, sb) => {
                 sb.touch();
@@ -2161,8 +2182,17 @@ impl<'a> Gen<'a> {
             }
             // a SetPredValue over a constant set yielding each member once in value order, with
             // a predicate that holds no error or effect for any member, yields the filtered set
-            // in that order whenever its predicate runs
-            Held::Lazy(V::C(_)) if let Some(out @ V::C(_)) = self.probe_const(cx, env, whole) => {
+            // in that order whenever its predicate runs. Over a base TLC keeps lazy its value is
+            // that SetPredValue holding the constant members it keeps, taken as it is: an Init
+            // ranging over millions of records would otherwise walk the base again, testing
+            // the predicate on each member once more. A predicate reading a TLC register keeps
+            // the walk, since TLC tests each member only when the walk reaches it, after what
+            // ran before then may have set the register
+            Held::Lazy(V::C(_))
+                if let Some(out) = self.probe_const(cx, env, whole)
+                    && Self::const_filtered(&out)
+                    && (matches!(out, V::C(_)) || self.state_reads.get() == reads_before) =>
+            {
                 Ok(Held::Lazy(out))
             }
             base => Ok(Held::Filter {
@@ -2171,6 +2201,16 @@ impl<'a> Gen<'a> {
                 bound,
                 pred,
             }),
+        }
+    }
+
+    /// Whether a filter evaluated to `v` holds only constant members: a constant set, or the
+    /// SetPredValue over a lazy base whose kept members are constant
+    fn const_filtered(v: &V) -> bool {
+        match v {
+            V::C(_) => true,
+            V::X(sx) => matches!(&**sx, SetX::Filter(_, kept) if matches!(**kept, V::C(_))),
+            _ => false,
         }
     }
 

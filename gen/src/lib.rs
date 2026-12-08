@@ -4916,6 +4916,7 @@ fn new_gen<'a>(
         var_nested_reps: Default::default(),
         memo_lazy: Default::default(),
         memo_origins: Default::default(),
+        memo_filters: Default::default(),
         global_fn_norms: Default::default(),
         global_fn_lazy_used: Default::default(),
         const_fn_startup: Default::default(),
@@ -5136,6 +5137,7 @@ pub(crate) fn new_option_gen<'a>(
         var_nested_reps: Default::default(),
         memo_lazy: Default::default(),
         memo_origins: Default::default(),
+        memo_filters: Default::default(),
         global_fn_norms: Default::default(),
         global_fn_lazy_used: Default::default(),
         const_fn_startup: Default::default(),
@@ -6187,20 +6189,22 @@ fn compile_staged(
             // lazy \cap or \ satisfies that check only for its own variable
             for (n, _) in &lay.vars {
                 match assigns.get(n) {
-                    Some(v) if g.const_cv(v).is_some() => {}
+                    Some(v) if g.const_cv_ref(v).is_some() => {}
                     Some(v) if g.has_deferred_set(v) && stage::Gen::is_const_or_deferred(v) => {}
                     _ => bail!("Init leaves {n} unassigned or not constant"),
                 }
             }
             let mut words = vec![0u64; lay.words];
-            // TLC evaluates an initial state's CONSTRAINT before it fingerprints the state
-            let mut cx = Cx {
+            // TLC evaluates an initial state's CONSTRAINT before it fingerprints the state; with
+            // none there is nothing to evaluate it in, which spares an Init of millions of
+            // states a copy of each
+            let mut cx = (!constraints.is_empty()).then(|| Cx {
                 init: true,
                 when: rt::When::InitState,
                 assigns: assigns.clone().into_owned(),
                 pre_fingerprint: true,
                 ..Default::default()
-            };
+            });
             let at = emitted.min(u32::MAX as u64) as u32;
             emitted = emitted.saturating_add(1);
             let mut ok = true;
@@ -6214,11 +6218,10 @@ fn compile_staged(
                 if !ok {
                     break;
                 }
-                match g.ev(
-                    &mut cx,
-                    &None,
-                    checked(&g, &cfg_written, &named, c).unwrap(),
-                ) {
+                let Some(cx) = cx.as_mut() else {
+                    unreachable!("made for every CONSTRAINT")
+                };
+                match g.ev(cx, &None, checked(&g, &cfg_written, &named, c).unwrap()) {
                     Ok(V::C(CV::Bool(x))) => ok &= x,
                     Err(m) => match cv::eval_message(&m) {
                         Some(why) => {
@@ -6251,8 +6254,9 @@ fn compile_staged(
             // the CONSTRAINT's effects on this state, which TLC's -dfid does only once Init
             // is computed
             start.extend(
-                cx.effects
-                    .take_start()
+                cx.as_mut()
+                    .map(|cx| cx.effects.take_start())
+                    .unwrap_or_default()
                     .into_iter()
                     .map(|x| (u64::from(at) | rt::CHECK_EFFECT, x)),
             );
@@ -6293,7 +6297,7 @@ fn compile_staged(
                 cut = Some(i + 1);
                 break 'brs;
             }
-            if let Some((c, _)) = cx.checks.first() {
+            if let Some((c, _)) = cx.as_ref().and_then(|cx| cx.checks.first()) {
                 bail!("a CONSTRAINT on an initial state raises a check that may fail: {c}");
             }
             // TLC fingerprints an initial state the CONSTRAINT keeps, which evaluates any lazy
@@ -6340,7 +6344,7 @@ fn compile_staged(
             }
             if !lazy_raises {
                 for (n, _) in &lay.vars {
-                    if !assigns.get(n).is_some_and(|v| g.const_cv(v).is_some()) {
+                    if !assigns.get(n).is_some_and(|v| g.const_cv_ref(v).is_some()) {
                         bail!("Init leaves {n} unassigned or not constant")
                     }
                 }
@@ -6440,7 +6444,7 @@ fn compile_staged(
             // depends on where its sort fails, which the generator does not reproduce
             if view_def.is_none() {
                 for (n, _) in &lay.vars {
-                    if let Some(v) = assigns.get(n).and_then(|x| g.const_cv(x))
+                    if let Some(v) = assigns.get(n).and_then(|x| g.const_cv_ref(x))
                         && g.unfingerprintable_cv(&v)
                     {
                         bail!(
@@ -6528,7 +6532,7 @@ fn compile_staged(
                     unreachable!()
                 };
                 g.record_var(n, raw);
-                let Some(v) = g.const_cv(raw) else {
+                let Some(v) = g.const_cv_ref(raw) else {
                     unreachable!()
                 };
                 g.pack_const(l, &v, &mut words).map_err(e)?;
@@ -10950,6 +10954,61 @@ mod tests {
         .expect("InitGuard generates");
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!((guard.init.len(), guard.init_generated), (1, 1));
+    }
+
+    /// An Init whose last conjunct ranges over a filter of a record set TLC keeps lazy lists
+    /// the members the filter keeps as one branch, filtering the record set once for both
+    /// enumerations of Init; it lists the same initial states in the same order as the same
+    /// Init written as a quantifier, which takes the generic walk one member at a time
+    #[test]
+    fn a_filtered_record_set_init_lists_the_states_tlc_lists() {
+        let dir =
+            std::env::temp_dir().join(format!("tla-gpu-gen-filtered-init-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = |name: &str, init: &str| {
+            std::fs::write(
+                dir.join(format!("{name}.tla")),
+                format!(
+                    "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE can\n\
+                     Can == [black : 0..40, white : 0..40]\nInit == {init}\n\
+                     Next == UNCHANGED can\nTypeOK == can \\in Can\n====\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join(format!("{name}.cfg")),
+                "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+            )
+            .unwrap();
+            let args = Args::parse_from([
+                "tla-gpu-gen",
+                dir.join(format!("{name}.tla")).to_str().unwrap(),
+                dir.join(format!("{name}.cfg")).to_str().unwrap(),
+                dir.join(format!("{name}.rs")).to_str().unwrap(),
+            ]);
+            compile(
+                &args,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &mut BTreeSet::new(),
+            )
+            .unwrap_or_else(|e| panic!("{name} generates: {e:#}"))
+            .0
+        };
+        let filtered = model(
+            "FilteredInit",
+            "can \\in {c \\in Can : c.black + c.white \\in 1..40}",
+        );
+        let walked = model(
+            "WalkedInit",
+            "\\E c \\in Can : c.black + c.white \\in 1..40 /\\ can = c",
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        // TLC: 860 initial states, each generated once (41 * 42 / 2 - 1 cans of 1 to 40 beans)
+        assert_eq!((filtered.init.len(), filtered.init_generated), (860, 860));
+        assert_eq!(filtered.init, walked.init);
+        assert_eq!(filtered.init_at, walked.init_at);
+        assert_eq!(filtered.init_generated, walked.init_generated);
     }
 
     /// A CONSTRAINT that raises TLC's error on an initial state after the first stops the run
