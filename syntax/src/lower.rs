@@ -41,6 +41,8 @@
 
 mod from_ast;
 mod instance;
+pub mod pinst;
+mod rename;
 mod symbols;
 
 use std::collections::{HashMap, HashSet};
@@ -53,6 +55,7 @@ pub use from_ast::{
     AstStep, Selections, Step, ast_path, canonical_name, expr_range, selection_name, spelling,
 };
 pub use instance::{Expanded, constant_arity, expand, operator_substitute};
+pub use rename::rename;
 pub use symbols::{resolve_def_symbols, resolve_symbols};
 
 /// The set an unbounded `CHOOSE x : P`, `\A x : P` or `\E x : P` ranges over; no TLA+ name

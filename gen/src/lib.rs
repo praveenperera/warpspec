@@ -26,7 +26,7 @@ mod level;
 mod liveness;
 mod locate;
 mod meta;
-mod pinst;
+use warpspec_syntax::lower::{pinst, rename};
 mod possible;
 mod postcondition;
 mod rt;
@@ -9990,53 +9990,6 @@ fn rename_standard_uses(
         }
     }
     Ok(())
-}
-
-/// `a` with every free use of the name x renamed y; a binder of x inside is refused, and so is
-/// one of y, which would capture the y the cfg means
-fn rename(a: &Ast, x: &str, y: &str) -> std::result::Result<Ast, String> {
-    let named = |n: &str| n == x || n == y;
-    let shadows = match a {
-        Ast::Quant(_, bs, _) | Ast::SetMap(_, bs) | Ast::FuncCons(bs, _) => {
-            bs.iter().any(|b| b.names.iter().any(|n| named(n)))
-        }
-        Ast::Choose(b, _) | Ast::SetFilter(b, _) => b.names.iter().any(|n| named(n)),
-        Ast::Lambda(ps, _) => ps.iter().any(|p| named(p)),
-        Ast::Let(ds, _) => ds
-            .iter()
-            .any(|d| named(&d.name) || d.params.iter().any(|p| named(p))),
-        _ => false,
-    };
-    if shadows {
-        return Err(format!(
-            "a binder of {x} or {y} inside would change what it names"
-        ));
-    }
-    let mut err = None;
-    let out = match a {
-        Ast::Ident(n) if n == x => Ast::Ident(y.to_string()),
-        Ast::Apply(n, args) if n == x => Ast::Apply(
-            y.to_string(),
-            args.iter()
-                .map(|e| {
-                    rename(e, x, y).unwrap_or_else(|w| {
-                        err.get_or_insert(w);
-                        e.clone()
-                    })
-                })
-                .collect(),
-        ),
-        _ => warpspec_syntax::lower::map_children(a, &mut |e| {
-            rename(e, x, y).unwrap_or_else(|w| {
-                err.get_or_insert(w);
-                e.clone()
-            })
-        }),
-    };
-    match err {
-        Some(w) => Err(w),
-        None => Ok(out),
-    }
 }
 
 /// The type of `v \in SUBSET Seq(S)` when invariant conjuncts `\A x \in v : Len(x) op k`

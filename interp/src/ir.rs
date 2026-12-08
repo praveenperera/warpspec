@@ -148,6 +148,10 @@ pub struct OpDef {
     pub kept: bool,
     /// The kept value of a constant zero-argument definition
     pub memo: RefCell<Option<Value>>,
+    /// The least level of its body (0 constant, 1 state, 2 action, 3 temporal): SANY's for a
+    /// zero-argument definition whose compiled body cannot show it, as one reaching an
+    /// INSTANCE the interpreter does not expand, else 0
+    pub least_level: u8,
 }
 
 /// The temporal forms, which only a PROPERTY or SPECIFICATION holds

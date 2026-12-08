@@ -298,3 +298,6 @@ mod constant_subscript;
 
 #[path = "soundness_audit/interval_set_rep.rs"]
 mod interval_set_rep;
+
+#[path = "soundness_audit/startup_scope.rs"]
+mod startup_scope;

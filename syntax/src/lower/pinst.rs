@@ -11,16 +11,17 @@
 //! parameters too when `e` reads one, so `v` reads `e` with the instance's arguments, `v' = e2`
 //! assigns the variable `e` names through them, and `UNCHANGED v` keeps it
 
+use super::{
+    Ast, Bound, Def, Expanded, Instance, Module, children, constant_arity, map_children,
+    operator_substitute, rename,
+};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use warpspec_syntax::lower::Expanded;
-use warpspec_syntax::lower::{Ast, Def, Instance, Module, constant_arity, operator_substitute};
 
 /// Every name `a` binds: quantified, CHOOSE, set and function variables, LAMBDA parameters, and
 /// LET definitions with their parameters
 fn bound_names(a: &Ast, out: &mut HashSet<String>) {
-    let mut bs =
-        |v: &[warpspec_syntax::lower::Bound]| out.extend(v.iter().flat_map(|b| b.names.clone()));
+    let mut bs = |v: &[Bound]| out.extend(v.iter().flat_map(|b| b.names.clone()));
     match a {
         Ast::Quant(_, v, _) | Ast::SetMap(_, v) | Ast::FuncCons(v, _) => bs(v),
         Ast::Choose(b, _) | Ast::SetFilter(b, _) => bs(std::slice::from_ref(&**b)),
@@ -33,17 +34,14 @@ fn bound_names(a: &Ast, out: &mut HashSet<String>) {
         }
         _ => {}
     }
-    for c in warpspec_syntax::lower::children(a) {
+    for c in children(a) {
         bound_names(c, out);
     }
 }
 
 /// Whether `a` calls `n` with arguments
 fn applies(a: &Ast, n: &str) -> bool {
-    matches!(a, Ast::Apply(x, _) if x == n)
-        || warpspec_syntax::lower::children(a)
-            .into_iter()
-            .any(|c| applies(c, n))
+    matches!(a, Ast::Apply(x, _) if x == n) || children(a).into_iter().any(|c| applies(c, n))
 }
 
 /// Refuses an instance whose expansion (`lower::expand`) would not mean what TLA+ does: a
@@ -84,9 +82,7 @@ pub fn check_group(inst: &Instance, group: &[Module]) -> Result<(), String> {
 /// Whether `a` holds the name `n` anywhere, bound or free
 pub fn mentions(a: &Ast, n: &str) -> bool {
     matches!(a, Ast::Ident(x) | Ast::Apply(x, _) if x == n)
-        || warpspec_syntax::lower::children(a)
-            .into_iter()
-            .any(|c| mentions(c, n))
+        || children(a).into_iter().any(|c| mentions(c, n))
 }
 
 /// The name the definitions of the parameterized instance `inst` take its parameter `p`
@@ -125,7 +121,7 @@ pub fn variable_params(
         let explicit = inst.subs.iter().any(|(x, _)| x == p);
         let fresh = format!("{p}!");
         for (x, e) in &mut inst.subs {
-            *e = crate::rename(e, p, &fresh).map_err(|w| format!("WITH {x}: {w}"))?;
+            *e = rename(e, p, &fresh).map_err(|w| format!("WITH {x}: {w}"))?;
         }
         if !explicit {
             inst.subs.push((p.clone(), Ast::Ident(fresh.clone())));
@@ -184,7 +180,7 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
         .filter(|(_, e)| !ps.iter().any(|p| mentions(e, p)))
         .map(|(x, _)| format!("{}!__sub_{x}", inst.name))
         .collect();
-    let x = warpspec_syntax::lower::expand(inst, group)?;
+    let x = super::expand(inst, group)?;
     let arity: HashMap<String, usize> = x
         .defs
         .iter()
@@ -213,7 +209,7 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
         let mut body = d.body.clone();
         for (p, q) in ps.iter().zip(&qs) {
             if subs.contains(&d.name) || consts.contains(p.as_str()) {
-                body = crate::rename(&body, p, q).map_err(|w| format!("{}: {w}", d.name))?;
+                body = rename(&body, p, q).map_err(|w| format!("{}: {w}", d.name))?;
             }
         }
         let body = thread(&body, &qs, &arity);
@@ -278,6 +274,6 @@ fn thread(a: &Ast, ps: &[String], arity: &HashMap<String, usize>) -> Ast {
             n.clone(),
             args(xs.iter().map(|x| thread(x, ps, arity)).collect()),
         ),
-        _ => warpspec_syntax::lower::map_children(a, &mut |x| thread(x, ps, arity)),
+        _ => map_children(a, &mut |x| thread(x, ps, arity)),
     }
 }

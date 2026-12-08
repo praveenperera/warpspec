@@ -1360,3 +1360,28 @@ fn keeps_units(parsed: &warpspec_syntax::ast::Module, lowered: &Module) -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn rename_renames_free_uses_and_refuses_a_capturing_binder() {
+    let m = lower_src(
+        r#"---- MODULE Test ----
+EXTENDS Naturals
+Sum(f) == f[1] + f[2]
+Total(f) == Sum(f) + Sum(<<1, 2>>)
+Bound == \A Sum \in {1} : Sum = 1
+Taken == \E Sum2 \in {1} : Sum2 = 1
+===="#,
+    );
+    let total = lower::rename(body(&m, "Total"), "Sum", "Sum2").expect("Total renames");
+    assert_eq!(
+        total,
+        bin(
+            "+",
+            apply("Sum2", vec![id("f")]),
+            apply("Sum2", vec![Ast::Tuple(vec![num(1), num(2)])])
+        )
+    );
+    // a binder of the old name or of the new one would change what a use names
+    assert!(lower::rename(body(&m, "Bound"), "Sum", "Sum2").is_err());
+    assert!(lower::rename(body(&m, "Taken"), "Sum", "Sum2").is_err());
+}

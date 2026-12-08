@@ -297,6 +297,9 @@ pub(crate) struct Machine<'p> {
     /// Whether the check wrote a file or started a process, which an evaluation after it
     /// would read past
     pub changed_world: Cell<bool>,
+    /// The state of the generator `RandomElement` draws from at startup, seeded at random as
+    /// TLC seeds its own without `-seed`
+    rng: Cell<u64>,
 }
 
 /// What TLC is computing
@@ -410,7 +413,25 @@ impl<'p> Machine<'p> {
             made_models: RefCell::new(std::collections::HashSet::new()),
             read_stateless: Cell::new(false),
             changed_world: Cell::new(false),
+            rng: Cell::new({
+                use std::hash::{BuildHasher, Hasher};
+                std::collections::hash_map::RandomState::new()
+                    .build_hasher()
+                    .finish()
+            }),
         }
+    }
+
+    /// A number drawn uniformly below `n`, which is not zero, from the startup generator
+    pub(crate) fn draw_below(&self, n: u64) -> u64 {
+        // SplitMix64, as simulation draws; the modulo bias is below 2^-32 for any set of
+        // fewer than 2^32 members, which is all tier 0 lists
+        let s = self.rng.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
+        self.rng.set(s);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % n
     }
 
     /// Time, set-size and memory limits for this machine

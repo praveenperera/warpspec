@@ -635,16 +635,17 @@ fn a_boxed_property_is_an_invariant_only_one_box_deep() {
 }
 
 #[test]
-fn an_operator_argument_named_in_two_modules_is_refused() {
-    // `Apply(F, x)` in the root passes its own F, `Helper(x)` the helper's LOCAL F, which
-    // one namespace cannot tell apart (TLC: exit 12 at x = 1, and exit 12 on Bad at x = 0)
-    for name in ["HigherScope", "HigherScopeOwn"] {
-        let m = refused(name);
-        assert!(
-            m.contains("F, which two loaded modules define differently"),
-            "{name}: {m}"
-        );
-    }
+fn an_operator_argument_named_in_two_modules_reads_each_module_s_own() {
+    // `Apply(F, x)` in the root passes its own F, `Helper(x)` the helper's LOCAL F, which is
+    // renamed apart in the helper (TLC: exit 12 on Safe at x = 1, and exit 12 on Bad at x = 0)
+    let r = run("HigherScope");
+    let trace = r.as_ref().ok().map(trace_xs);
+    assert_eq!(violated(r), "Safe");
+    assert_eq!(trace, Some(vec![json!(0), json!(1)]));
+    let r = run("HigherScopeOwn");
+    let trace = r.as_ref().ok().map(trace_xs);
+    assert_eq!(violated(r), "Bad");
+    assert_eq!(trace, Some(vec![json!(0)]));
 }
 
 #[test]
@@ -1837,4 +1838,32 @@ fn a_union_tlc_keeps_unbuilt_is_assigned_operand_by_operand() {
         let (v, dd, gg, _) = lazy_cup(config);
         assert_eq!((v, dd, gg), (Verdict::Passed, d, g), "{config}");
     }
+}
+
+#[test]
+fn a_definition_a_module_sees_alone_keeps_its_module() {
+    // ScopeClashHelper's LOCAL `Sum` and the `Twice` and Java `SetToSeqs` its LOCAL INSTANCEs
+    // bring stay its own beside the root's definitions of those names (TLC 2026.11.28: exit 0,
+    // 3 distinct, 3 generated, depth 3)
+    let r = run("ScopeClash").unwrap_or_else(|e| panic!("ScopeClash checks: {e:?}"));
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (3, 3, 3)
+    );
+}
+
+#[test]
+fn startup_computes_operators_and_parameterized_instances_but_no_theorem() {
+    // TLC 2026.11.28 never computes the THEOREM's print and unbounded `\A`, prints `Plain`'s
+    // once, and passes (1 distinct, 2 generated)
+    let r = run("ScopeTheorem").unwrap_or_else(|e| panic!("ScopeTheorem checks: {e:?}"));
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(r.prints, vec![vec!["\"plain\"".to_string()]]);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+    // the ASSUME applies the parameterized instance P(c) for each c (TLC: 1 distinct, 2
+    // generated)
+    let r = run("ScopeParam").unwrap_or_else(|e| panic!("ScopeParam checks: {e:?}"));
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
 }

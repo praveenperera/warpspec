@@ -29,6 +29,8 @@ use crate::ir::{Bi, Expr, OpDef, OpId, PathEl, Slot};
 use crate::java::{EffectPolicy, Java, Reach};
 use crate::value::{Atom, Budget, Interner, Items, Value};
 
+mod locals;
+
 /// Modules TLC builds in, whose operators are evaluated natively and never read from source
 const STANDARD: &[&str] = &[
     "Naturals",
@@ -562,9 +564,15 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
         sources.entry(file.name.to_string()).or_insert(lowered);
     }
 
+    let clashes = locals::Clashes::of(&sources, checked.root());
     let mut out = Vec::new();
-    let mut skipped = HashSet::new();
-    load_module(&sources, checked.root(), &mut out, &mut skipped)?;
+    let mut scope = LoadScope {
+        sources: &sources,
+        clashes: &clashes,
+        scoping: Scoping::default(),
+    };
+    load_module(&mut scope, checked.root(), &mut out)?;
+    let scoping = scope.scoping;
     let locals = local_names(&sources, checked.root());
     // the cfg sees only what the root module defines or imports, never another module's
     // LOCAL definition
@@ -618,9 +626,34 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
             })
             .collect(),
     };
-    let mut loader = Loader::new(&cfg, &out, skipped, &locals, hidden, standard, interner)?;
+    let mut loader = Loader::new(&cfg, &out, scoping, &locals, hidden, standard, interner)?;
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
+    loader.sany_levels = sany_levels(&checked);
     loader.finish(&cfg, opts, &fresh)
+}
+
+/// SANY's level of each zero-argument definition in scope of each loaded module, by the
+/// module and the definition's name there, which stands for the level bound TLC computes to
+/// tell the constant definitions it computes at startup (`SpecProcessor.processConstantDefns`)
+fn sany_levels(checked: &warpspec_syntax::Checked) -> HashMap<(String, String), u8> {
+    use warpspec_syntax::resolved::Level;
+    let Some(spec) = checked.spec() else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for m in spec.modules() {
+        for d in m.definitions().filter(|d| d.arity() == 0) {
+            let Some(level) = d.level() else { continue };
+            let l = match level {
+                Level::Constant => 0,
+                Level::State => 1,
+                Level::Action => 2,
+                Level::Temporal => 3,
+            };
+            out.insert((m.name().to_string(), d.name().to_string()), l);
+        }
+    }
+    out
 }
 
 /// The modules whose definitions TLC computes anew at each use rather than once at startup:
@@ -799,15 +832,29 @@ fn cfg_names(cfg: &Config) -> impl Iterator<Item = String> + '_ {
     names.into_iter()
 }
 
-/// Loads module `name` and those it extends into `out`, expanding its instances; a
-/// parameterized instance or one that does not expand is named in `skipped`, so its uses
-/// are refused where they are evaluated
-fn load_module(
-    sources: &HashMap<String, Result<Module, String>>,
-    name: &str,
-    out: &mut Vec<Module>,
-    skipped: &mut HashSet<String>,
-) -> L<()> {
+/// What [`load_module`] reads across the modules it loads
+struct LoadScope<'s> {
+    sources: &'s HashMap<String, Result<Module, String>>,
+    clashes: &'s locals::Clashes<'s>,
+    /// What it records as it loads them
+    scoping: Scoping,
+}
+
+/// Which names of the loaded modules do not mean what they say in the one namespace
+#[derive(Default)]
+struct Scoping {
+    /// The instances that do not expand, whose uses are refused where they are evaluated
+    skipped: HashSet<String>,
+    /// Each definition a module other than the root sees alone renamed apart, by its new
+    /// name: that module and the definition's name there
+    renamed: HashMap<String, (String, String)>,
+}
+
+/// Loads module `name` and those it extends into `out`, expanding its instances; one that
+/// does not expand is named in `scope.scoping.skipped`, so its uses are refused where they are
+/// evaluated
+fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> L<()> {
+    let sources = scope.sources;
     if out.iter().any(|m| m.name == name) || STANDARD.contains(&name) {
         return Ok(());
     }
@@ -834,40 +881,50 @@ fn load_module(
         .collect();
     m.defs.extend(theorems);
     for e in m.extends.clone() {
-        load_module(sources, &e, out, skipped)?;
+        load_module(scope, &e, out)?;
     }
     // the definitions an expansion copied from the instantiated modules, whose symbols are
     // resolved there already
     let mut copied: Vec<Range<usize>> = Vec::new();
+    // the names a bare LOCAL INSTANCE copied in, which `m` alone sees
+    let mut imported: Vec<String> = Vec::new();
     for inst in m.instances.clone() {
         let key = if inst.name.is_empty() {
             inst.module.clone()
         } else {
             inst.name.clone()
         };
-        if !inst.params.is_empty() {
-            skipped.insert(key);
-            continue;
-        }
         let mut group = Vec::new();
-        if load_module(sources, &inst.module, &mut group, skipped).is_err()
-            || primes_apart(&inst, &group)
-        {
-            skipped.insert(key);
+        if load_module(scope, &inst.module, &mut group).is_err() || primes_apart(&inst, &group) {
+            scope.scoping.skipped.insert(key);
             continue;
         }
-        match lower::expand(&inst, &group) {
+        // a parameterized instance's definitions take its parameters first; one of a module
+        // with variables is left unexpanded, as a parameter may then stand for a variable,
+        // which the substitutions here do not thread through
+        let expanded = if inst.params.is_empty() {
+            lower::expand(&inst, &group)
+        } else if group.iter().any(|g| !g.variables.is_empty()) {
+            Err(format!("INSTANCE {} declares variables", inst.module))
+        } else {
+            lower::pinst::expand(&inst, &inst.params, &group)
+        };
+        match expanded {
             Ok(x) => {
                 let start = m.defs.len();
                 copied.push(start + inst.subs.len()..start + x.defs.len());
+                if inst.local && inst.name.is_empty() {
+                    imported.extend(x.defs[inst.subs.len()..].iter().map(|d| d.name.clone()));
+                }
                 m.defs.extend(x.defs);
                 m.origins.extend(x.origins);
             }
             Err(_) => {
-                skipped.insert(key);
+                scope.scoping.skipped.insert(key);
             }
         }
     }
+    locals::rename_local_clashes(&mut m, &imported, scope.clashes, &mut scope.scoping.renamed);
     // lowering the module alone resolved the operator symbols it binds itself; those the
     // modules it extends or instantiates bind are resolved here
     let visible: HashSet<String> = out
@@ -975,6 +1032,12 @@ struct Loader<'a> {
     proof: bool,
     standard: StandardScope,
     interner: Interner,
+    /// SANY's level of each zero-argument definition, by the loaded module it is in scope of
+    /// and its name there (0 constant, 1 state, 2 action, 3 temporal)
+    sany_levels: HashMap<(String, String), u8>,
+    /// Each definition a module other than the root sees alone renamed apart, by its new
+    /// name: that module and the definition's name there
+    renamed: HashMap<String, (String, String)>,
 }
 
 /// What a cfg replacement of a standard operator, `Seq <- LimitedSeq`, may reach
@@ -991,12 +1054,13 @@ impl<'a> Loader<'a> {
     fn new(
         cfg: &Config,
         modules: &'a [Module],
-        skipped: HashSet<String>,
+        scoping: Scoping,
         locals: &HashSet<String>,
         hidden: HashSet<String>,
         standard: StandardScope,
         interner: Interner,
     ) -> L<Self> {
+        let Scoping { skipped, renamed } = scoping;
         let mut l = Loader {
             modules,
             defs: Vec::new(),
@@ -1015,6 +1079,8 @@ impl<'a> Loader<'a> {
             proof: false,
             standard,
             interner,
+            sany_levels: HashMap::new(),
+            renamed,
         };
         for (mi, m) in modules.iter().enumerate() {
             // an INSTANCE copies a definition apart from the one a module extending the
@@ -1025,11 +1091,17 @@ impl<'a> Loader<'a> {
                     .or_insert_with(|| format!("{on}, which an INSTANCE copies from {om}"));
             }
             for d in &m.defs {
-                let origin = m
+                let (om, on) = m
                     .origins
                     .get(&d.name)
                     .cloned()
                     .unwrap_or_else(|| (m.name.clone(), d.name.clone()));
+                // a LOCAL definition renamed apart is still its module's, by the name it was
+                // written as, which a scoped override names
+                let origin = match l.renamed.get(&on) {
+                    Some((owner, x)) if *owner == om => (om, x.clone()),
+                    _ => (om, on),
+                };
                 match l.index.get(&d.name) {
                     // two modules defining a name alike share one definition here, where
                     // TLC keeps a declaration in each
@@ -1425,6 +1497,8 @@ impl<'a> Loader<'a> {
         let effects = op_effects(ops);
         let makes_strings = op_makes_strings(ops);
         let shows = |id: OpId| effects[id as usize] || makes_strings[id as usize];
+        // a definition that draws is computed in its place too, as the search refuses a draw
+        let draws = ops_reaching(ops, |bi| matches!(bi, Bi::RandomElement));
         // TLC computes every step at startup, used or not, so one that reaches what the
         // interpreter does not evaluate, such as `W == CSVWrite(..)`, may write, read or raise
         // there what the interpreter cannot follow
@@ -1486,7 +1560,8 @@ impl<'a> Loader<'a> {
                 at += 1;
             }
             for (id, d) in self.defs.iter().enumerate() {
-                if self.homes[id] != Some(mi) || !d.params.is_empty() {
+                // a theorem's statement is no operator definition, which alone TLC computes
+                if self.homes[id] != Some(mi) || !d.params.is_empty() || self.is_theorem(d) {
                     continue;
                 }
                 // a value the cfg gives the definition is what TLC holds for it, and a
@@ -1509,7 +1584,7 @@ impl<'a> Loader<'a> {
                     }
                     let keep = &mut startup.keeps_at[e as usize];
                     *keep = (*keep).min(at);
-                    if shows(e) {
+                    if shows(e) || draws[e as usize] {
                         startup.steps.push(StartupStep {
                             at,
                             kind: StartupKind::Define(e),
@@ -1520,6 +1595,34 @@ impl<'a> Loader<'a> {
             }
         }
         Ok(startup)
+    }
+
+    /// Whether `d` is a named theorem's statement, `T!:`, or the name `T` that reads it
+    fn is_theorem(&self, d: &Def) -> bool {
+        d.name.ends_with(lower::THEOREM_STATEMENT)
+            || self
+                .index
+                .get(&format!("{}{}", d.name, lower::THEOREM_STATEMENT))
+                .is_some_and(|&t| self.defs[t as usize].body == d.body)
+    }
+
+    /// SANY's level of the zero-argument definition `id` in the module it is in, the least
+    /// its compiled body may have; 0 where SANY gives none, as for a copy a cfg substitution
+    /// makes
+    fn sany_level(&self, id: usize) -> u8 {
+        let d = &self.defs[id];
+        let Some(home) = self.homes[id].filter(|_| d.params.is_empty()) else {
+            return 0;
+        };
+        let module = &self.modules[home].name;
+        let name = match self.renamed.get(&d.name) {
+            Some((_, x)) => x,
+            None => &d.name,
+        };
+        self.sany_levels
+            .get(&(module.clone(), name.clone()))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Pushes a copy of the definition `by` named `x`, which `x` names from now on in place
@@ -1608,7 +1711,10 @@ impl<'a> Loader<'a> {
             .filter(|(name, _)| !self.replace.contains_key(*name))
             .filter_map(|(name, &id)| {
                 let (om, on) = &self.origins[id as usize];
-                if crate::compile::unqualified(name) != on.as_str() {
+                // a definition a module sees alone keeps its Java under the name it took apart
+                let base = crate::compile::unqualified(name);
+                let written = self.renamed.get(base).map_or(base, |(_, x)| x.as_str());
+                if written != on.as_str() {
                     return None;
                 }
                 let (op, n) = Java::of(om, on)?;
@@ -1661,9 +1767,19 @@ impl<'a> Loader<'a> {
                     constant: false,
                     kept: false,
                     memo: RefCell::new(None),
+                    least_level: 0,
                 }
             })
             .collect();
+        // the level of a body that reaches what the interpreter does not compile, such as an
+        // INSTANCE it does not expand, is SANY's, by which TLC tells what it computes at
+        // startup; any other body shows its level
+        let unevaluated = op_unevaluated(&ops);
+        for (i, op) in ops.iter_mut().enumerate() {
+            if unevaluated[i].is_some() {
+                op.least_level = self.sany_level(i);
+            }
+        }
         let levels = op_levels(&ops);
         let volatile = op_volatile(&ops);
         for (i, ((op, &l), &v)) in ops.iter_mut().zip(&levels).zip(&volatile).enumerate() {
@@ -2973,7 +3089,7 @@ fn ops_reaching(ops: &[OpDef], leaf: impl Fn(&Bi) -> bool + Copy) -> Vec<bool> {
 /// Each operator's level, as TLC bounds it with its parameters taken as constants: 0 for a
 /// constant, 1 for a state function, 2 for an action, 3 for a temporal formula
 pub(crate) fn op_levels(ops: &[OpDef]) -> Vec<u8> {
-    let mut levels = vec![0u8; ops.len()];
+    let mut levels: Vec<u8> = ops.iter().map(|op| op.least_level).collect();
     // levels only rise, and at most three times per operator
     loop {
         let mut changed = false;
