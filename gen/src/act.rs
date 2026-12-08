@@ -196,9 +196,11 @@ impl<'a> Gen<'a> {
         let mut br = br;
         Ok(match v {
             V::C(CV::Bool(true)) => Some(br),
-            // errors raised and effects run before a guard that never holds are still TLC's
+            // errors, encoding overflows and effects run before a guard that never holds are
+            // still reached along the prefix before it
             V::C(CV::Bool(false))
                 if br.err_at.is_empty()
+                    && !br.checks.iter().any(|(_, k)| k.overflows())
                     && br.effects.run().is_empty()
                     && br.effects.start().is_empty() =>
             {
@@ -211,6 +213,26 @@ impl<'a> Gen<'a> {
                 None
             }
             V::C(CV::Bool(false)) => {
+                // promote any overflow checks not yet in err_at so the dead branch still stops
+                // the run wherever the prefix guards before this false guard hold
+                let pos = (
+                    br.pre.len(),
+                    br.post.len(),
+                    br.family.len(),
+                    br.effects.run().len(),
+                );
+                for (code, kind) in &br.checks {
+                    if kind.overflows()
+                        && code != "true"
+                        && !br
+                            .err_at
+                            .iter()
+                            .any(|(eo, _, _, _, _, ek)| eo == code && ek == kind)
+                    {
+                        br.err_at
+                            .push((code.clone(), pos.0, pos.1, pos.2, pos.3, *kind));
+                    }
+                }
                 br.dead = true;
                 Some(br)
             }

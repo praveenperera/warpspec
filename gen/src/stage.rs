@@ -4971,7 +4971,10 @@ impl<'a> Gen<'a> {
         // where no successor is built, an Append past a CONSTRAINT cap prunes nothing, and the
         // guards after it would read the value it cut short: it stops the run wherever the
         // guards before it hold, as an error does
-        let err_ix = if kind.raises() || (kind == Kind::Truncated && cx.builds_nothing()) {
+        let err_ix = if kind.raises()
+            || kind.class() == CheckClass::Overflow(Why::Value)
+            || (kind == Kind::Truncated && cx.builds_nothing())
+        {
             let ei = cx.err_at.len();
             cx.err_at
                 .push((code.clone(), pos.0, pos.1, pos.2, pos.3, kind));
@@ -8261,7 +8264,7 @@ impl<'a> Gen<'a> {
                 SetX::Guarded(_) => SetRep::Enum,
                 SetX::Tagged { rep, .. } => match rep {
                     TaggedSet::Interval => SetRep::Interval,
-                    TaggedSet::EnumOrInterval => SetRep::Enum,
+                    TaggedSet::EnumOrInterval => SetRep::EnumOrInterval,
                     TaggedSet::Subset
                     | TaggedSet::EmptyOrSubset
                     | TaggedSet::EnumOrSubset(_)
@@ -13727,6 +13730,7 @@ impl<'a> Gen<'a> {
             V::C(CV::Set(xs)) if xs.is_empty() => VarSetRep::Empty,
             V::C(CV::Set(_)) | V::Set(..) | V::Elems(_) | V::Sparse(..) => VarSetRep::Enum,
             V::C(CV::Sym(s)) => match **s {
+                Sym::Interval(..) => VarSetRep::Interval,
                 Sym::Subset(_) => VarSetRep::Subset,
                 Sym::Perms(_) => VarSetRep::Enum,
                 _ => VarSetRep::ConstLazy(Box::new(v.clone())),
@@ -13784,6 +13788,7 @@ impl<'a> Gen<'a> {
         };
         let rep = match rep {
             Some(SetRep::Interval) => TaggedSet::Interval,
+            Some(SetRep::EnumOrInterval) => TaggedSet::EnumOrInterval,
             Some(SetRep::Lazy) | None => TaggedSet::Unknown,
             Some(SetRep::Enum) => return v,
         };
@@ -13805,6 +13810,7 @@ impl<'a> Gen<'a> {
         let rep = match self.member_rep(Some(var), env, s, MEMBER_REP_DEPTH) {
             Some(SetRep::Enum) => return x,
             Some(SetRep::Interval) => TaggedSet::Interval,
+            Some(SetRep::EnumOrInterval) => TaggedSet::EnumOrInterval,
             Some(SetRep::Lazy) | None => TaggedSet::Unknown,
         };
         V::X(Box::new(SetX::Tagged {
@@ -13836,6 +13842,7 @@ impl<'a> Gen<'a> {
             Some(SetRep::Enum) if empty => VarSetRep::Empty,
             Some(SetRep::Enum) => VarSetRep::Enum,
             Some(SetRep::Interval) => VarSetRep::Interval,
+            Some(SetRep::EnumOrInterval) => VarSetRep::EnumOrInterval,
             Some(SetRep::Lazy) | None => VarSetRep::Unknown,
         };
         let mut out = any_set_rep(first_empty);
@@ -23343,7 +23350,7 @@ impl<'a> Gen<'a> {
             [b] if !b.tuple && b.names.len() == 1 => match self.set_rep(env, &b.set) {
                 Some(SetRep::Interval) => IntDomain::Interval,
                 Some(SetRep::Enum | SetRep::Lazy) => IntDomain::Listed,
-                None => IntDomain::Unknown,
+                Some(SetRep::EnumOrInterval) | None => IntDomain::Unknown,
             },
             _ => IntDomain::Listed,
         }
@@ -23555,10 +23562,7 @@ impl<'a> Gen<'a> {
                 SetRep::Lazy => SetRep::Lazy,
                 _ => SetRep::Enum,
             },
-            Ast::If(_, x, y) => match (rep(x)?, rep(y)?) {
-                (p, q) if p == q => p,
-                _ => return None,
-            },
+            Ast::If(_, x, y) => rep(x)?.join(rep(y)?)?,
             Ast::Let(defs, body) => {
                 let e2 = self.bind_let(&env, defs);
                 return self.set_rep_at(&e2, body, depth);
@@ -23567,17 +23571,17 @@ impl<'a> Gen<'a> {
                 let mut out: Option<SetRep> = None;
                 for (_, body) in arms {
                     let r = rep(body)?;
-                    match out {
-                        Some(o) if o != r => return None,
-                        _ => out = Some(r),
-                    }
+                    out = Some(match out {
+                        Some(o) => o.join(r)?,
+                        None => r,
+                    });
                 }
                 if let Some(o) = other {
                     let r = rep(o)?;
-                    match out {
-                        Some(prev) if prev != r => return None,
-                        _ => out = Some(r),
-                    }
+                    out = Some(match out {
+                        Some(prev) => prev.join(r)?,
+                        None => r,
+                    });
                 }
                 out?
             }
@@ -23648,9 +23652,9 @@ impl<'a> Gen<'a> {
                     return match self.var_set_rep(r) {
                         VarSetRep::Empty | VarSetRep::Enum => Some(SetRep::Enum),
                         VarSetRep::Interval => Some(SetRep::Interval),
+                        VarSetRep::EnumOrInterval => Some(SetRep::EnumOrInterval),
                         VarSetRep::Subset | VarSetRep::ConstLazy(_) => Some(SetRep::Lazy),
-                        VarSetRep::EnumOrInterval
-                        | VarSetRep::EmptyOrSubset
+                        VarSetRep::EmptyOrSubset
                         | VarSetRep::EnumOrSubset(_)
                         | VarSetRep::Unknown => None,
                     };
@@ -24065,7 +24069,13 @@ impl<'a> Gen<'a> {
             oks.push((format!("!({all}) || (false)"), Kind::Error(Raise::Core)));
         }
         for (ok, k) in &b.checks {
-            if matches!(k, Kind::Overflow(_)) && ok != "true" {
+            if matches!(k, Kind::Overflow(_))
+                && ok != "true"
+                && !b
+                    .err_at
+                    .iter()
+                    .any(|(eo, _, _, _, _, ek)| eo == ok && ek == k)
+            {
                 oks.push((format!("!({all}) || ({ok})"), *k));
             }
         }

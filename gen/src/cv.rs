@@ -86,6 +86,8 @@ pub enum SetRep {
     /// A literal, a set map, a filter or a `\cap` or `\` of a reducible set, or a union
     /// of two reducible sets: a `SetEnumValue`
     Enum,
+    /// Either a `SetEnumValue` or an `IntervalValue`, both of which are reducible
+    EnumOrInterval,
     /// Any other set, such as SUBSET, a product, a function or record set or a union with
     /// a lazy part, which TLC tests with the set's own membership test
     Lazy,
@@ -106,20 +108,34 @@ impl SetRep {
 
     /// Whether TLC merges this set with another reducible one in a union (`Reducible`)
     pub fn reducible(self) -> bool {
-        matches!(self, SetRep::Interval | SetRep::Enum)
+        matches!(
+            self,
+            SetRep::Interval | SetRep::Enum | SetRep::EnumOrInterval
+        )
+    }
+
+    /// Joins two set representations when a branch may take either; None if one may be lazy
+    /// while the other is reducible
+    pub fn join(self, other: SetRep) -> Option<SetRep> {
+        match (self, other) {
+            (a, b) if a == b => Some(a),
+            (a, b) if a.reducible() && b.reducible() => Some(SetRep::EnumOrInterval),
+            _ => None,
+        }
     }
 
     /// The representation of `a \cup b`: TLC merges two reducible sets into a literal,
     /// unless the left one is empty, which gives the right one itself, and holds a union
     /// with a lazy operand lazily (an empty reducible operand gives the lazy one itself).
-    /// None where an operand's representation, or whether a reducible left one is empty
-    /// beside an interval right one, is not known
+    /// None where an operand's representation is not known
     pub fn cup(a: Option<SetRep>, a_empty: Option<bool>, b: Option<SetRep>) -> Option<SetRep> {
         match (a?, b?) {
             (a, SetRep::Enum) if a.reducible() => Some(SetRep::Enum),
-            (a, b) if a.reducible() && b.reducible() => {
-                Some(if a_empty? { b } else { SetRep::Enum })
-            }
+            (a, b) if a.reducible() && b.reducible() => Some(match a_empty {
+                Some(true) => b,
+                Some(false) => SetRep::Enum,
+                None => SetRep::EnumOrInterval,
+            }),
             _ => Some(SetRep::Lazy),
         }
     }

@@ -292,3 +292,6 @@ mod fuzztla;
 
 #[path = "soundness_audit/constant_subscript.rs"]
 mod constant_subscript;
+
+#[path = "soundness_audit/interval_set_rep.rs"]
+mod interval_set_rep;

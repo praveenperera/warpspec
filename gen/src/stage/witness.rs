@@ -136,7 +136,13 @@ impl<'a> Gen<'a> {
                 ));
             }
             for (ok, k) in &b.checks {
-                if k.overflows() && ok != "true" {
+                if k.overflows()
+                    && ok != "true"
+                    && !b
+                        .err_at
+                        .iter()
+                        .any(|(eo, _, _, _, _, ek)| eo == ok && ek == k)
+                {
                     mine.push((format!("{all} && !({ok})"), codes.of(*k)));
                 }
             }
