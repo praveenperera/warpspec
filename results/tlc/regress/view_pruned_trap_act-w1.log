@@ -1,0 +1,46 @@
+# java -XX:+UseParallelGC -Xmx1g -cp <repo>/tools/tla2tools.jar tlc2.TLC -workers 1 -fp 0 -seed 1 -config specs/regress/ViewPrunedTrapAct.cfg -nowarning -cleanup -metadir /var/tmp/tlc-oracle/view_pruned specs/regress/ViewPrunedTrap.tla
+TLC2 Version 2026.11.28.004411 (rev: 40a7882)
+Running breadth-first search Model-Checking with fp 0 and seed 1 with 1 worker on 32 cores with 910MB heap and 64MB offheap memory [pid: 1751937] (Linux 7.0.0-44-generic amd64, Ubuntu 25.0.5.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file <repo>/specs/regress/ViewPrunedTrap.tla
+Parsing file /tmp/tlc-12881414373655815114/Naturals.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-12881414373655815114/_TLCTrace.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-12881414373655815114/TLC.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-12881414373655815114/TLCExt.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file /tmp/tlc-12881414373655815114/Sequences.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-12881414373655815114/FiniteSets.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-12881414373655815114/Integers.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module Integers
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module ViewPrunedTrap
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module ViewPrunedTrap
+Starting... (2026-12-08 03:08:39)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 2 states generated, with 1 of them distinct at 2026-12-08 03:08:39.
+Progress(2) at 2026-12-08 03:08:39: 5 states generated, 2 distinct states found, 0 states left on queue.
+Checking temporal properties for the complete state space with 2 total distinct states at (2026-12-08 03:08:39)
+Error: Temporal property Live was violated.
+
+Error: The following behavior constitutes a counter-example:
+
+State 1: <Initial predicate>
+/\ x = 0
+/\ y = 0
+
+State 2: <A line 8, col 6 to line 8, col 30 of module ViewPrunedTrap>
+/\ x = 1
+/\ y = 1
+
+Error: TLC threw an unexpected exception.
+This was probably caused by an error in the spec or model.
+See the User Output or TLC Console for clues to what happened.
+The exception was a tlc2.tool.EvalException
+: Failed to recover the next state from its fingerprint.
+# exit 1

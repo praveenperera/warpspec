@@ -2375,6 +2375,55 @@ impl<'m, 'p> Search<'m, 'p> {
         r
     }
 
+    /// The first state Init generates in kept initial node `to`'s view under the VIEW, as TLC
+    /// recovers a liveness counterexample's first state from its fingerprint: with no
+    /// CONSTRAINT, so it may be one the CONSTRAINT prunes, ahead of the state `to` stands
+    /// for. An error fingerprinting a state before the match, which TLC's recovery raises
+    /// too, is refused, as is any effect Init would run again
+    fn first_initial_of_view(&self, to: u32) -> R<List<Value>> {
+        let m = self.m;
+        let (prints, regs, level) = (
+            m.prints.borrow().len(),
+            m.regs.borrow().clone(),
+            m.level.get(),
+        );
+        let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
+        let r = self.first_initial_of_view_in(to);
+        m.effects.set(was);
+        m.level.set(level);
+        m.prints.borrow_mut().truncate(prints);
+        *m.regs.borrow_mut() = regs;
+        r
+    }
+
+    /// [`Self::first_initial_of_view`]'s walk over Init's states
+    fn first_initial_of_view_in(&self, to: u32) -> R<List<Value>> {
+        let (m, prog) = (self.m, self.prog);
+        let want = &self.seen.keys[to as usize];
+        let mut buf = vec![None; prog.vars.len()];
+        let mut found: Option<List<Value>> = None;
+        m.level.set(0);
+        let res = {
+            let found = &mut found;
+            let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
+                let t = t.to_list();
+                let key = self.key(&t, 1)?;
+                m.level.set(0);
+                if key == *want {
+                    *found = Some(t);
+                    return Ok(false);
+                }
+                Ok(true)
+            };
+            let mut sink = Sink::new(&mut emit);
+            enumerate_init(m, self.init, &mut buf, &mut sink)
+        };
+        if let Err(f) = res {
+            return Err(recovered_fault(f.fault));
+        }
+        found.ok_or_else(|| recovery("an initial state Init does not give again"))
+    }
+
     /// [`Self::first_of_view`]'s walk over the successors
     fn first_of_view_in(&self, from: &List<Value>, to: u32) -> R<Option<(Label, List<Value>)>> {
         let (m, prog) = (self.m, self.prog);
@@ -2693,6 +2742,8 @@ struct ViewReplay<'s, 'm, 'p> {
     succs: RefCell<HashMap<u32, Option<Rc<[ViewSucc]>>>>,
     /// The steps recovered alone, by state and node
     alone: RefCell<HashMap<(u32, u32), Option<Recovered>>>,
+    /// The number of the first state Init generates in each initial node's view, by node
+    initial: RefCell<HashMap<u32, u32>>,
 }
 
 /// A step recovered: its action and the number of the state it reached
@@ -2715,6 +2766,7 @@ impl<'s, 'm, 'p> ViewReplay<'s, 'm, 'p> {
             numbers: RefCell::default(),
             succs: RefCell::default(),
             alone: RefCell::default(),
+            initial: RefCell::default(),
         }
     }
 
@@ -2757,6 +2809,27 @@ impl live::Replay for ViewReplay<'_, '_, '_> {
 
     fn state(&self, n: u32) -> List<Value> {
         self.states.borrow()[n as usize].clone()
+    }
+
+    fn initial(&self, node: u32) -> R<u32> {
+        let search = self.search;
+        let kept = &search.nodes[node as usize].state;
+        // with no CONSTRAINT Init's first state in a view is the one the search kept for it
+        if search.prog.constraints.is_empty() {
+            return Ok(self.number(kept));
+        }
+        if let Some(&hit) = self.initial.borrow().get(&node) {
+            return Ok(hit);
+        }
+        let t = search.first_initial_of_view(node)?;
+        let n = self.number(&t);
+        self.initial.borrow_mut().insert(node, n);
+        Ok(n)
+    }
+
+    fn complete(&self) -> bool {
+        let prog = self.search.prog;
+        prog.constraints.is_empty() && prog.action_constraints.is_empty()
     }
 
     fn first_of_view(&self, from: u32, to: u32) -> R<Option<(Label, u32)>> {

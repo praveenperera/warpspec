@@ -1,0 +1,48 @@
+# java -XX:+UseParallelGC -Xmx1g -cp <repo>/tools/tla2tools.jar tlc2.TLC -workers 1 -fp 34 -seed 1 -config specs/regress/ViewPrunedSuccAct.cfg -nowarning -cleanup -metadir /var/tmp/tlc-oracle/view_pruned specs/regress/ViewPrunedSucc.tla
+TLC2 Version 2026.11.28.004411 (rev: 40a7882)
+Running breadth-first search Model-Checking with fp 34 and seed 1 with 1 worker on 32 cores with 910MB heap and 64MB offheap memory [pid: 1750876] (Linux 7.0.0-44-generic amd64, Ubuntu 25.0.5.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file <repo>/specs/regress/ViewPrunedSucc.tla
+Parsing file /tmp/tlc-18159959322741929301/Naturals.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-18159959322741929301/_TLCTrace.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-18159959322741929301/TLC.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-18159959322741929301/TLCExt.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file /tmp/tlc-18159959322741929301/Sequences.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-18159959322741929301/FiniteSets.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-18159959322741929301/Integers.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module Integers
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module ViewPrunedSucc
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module ViewPrunedSucc
+Starting... (2026-12-08 03:08:37)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 2 states generated, with 1 of them distinct at 2026-12-08 03:08:37.
+Progress(2) at 2026-12-08 03:08:37: 5 states generated, 2 distinct states found, 0 states left on queue.
+Checking temporal properties for the complete state space with 2 total distinct states at (2026-12-08 03:08:37)
+Error: Temporal property Live was violated.
+
+Error: The following behavior constitutes a counter-example:
+
+State 1: <Initial predicate>
+/\ x = 0
+/\ y = 0
+
+State 2: <A line 9, col 6 to line 9, col 30 of module ViewPrunedSucc>
+/\ x = 1
+/\ y = 1
+
+Back to state 1: <C line 11, col 6 to line 11, col 30 of module ViewPrunedSucc>
+
+Finished checking temporal properties in 00s at 2026-12-08 03:08:37
+5 states generated, 2 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 2.
+Finished in 00s at (2026-12-08 03:08:37)
+Trace exploration spec path: specs/regress/ViewPrunedSucc_TTrace_1796720917.tla
+# exit 13

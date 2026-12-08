@@ -409,3 +409,138 @@ fn unbounded_sequences_under_a_view_check_their_liveness_on_tier_0() {
         assert_eq!(lasso["back_to"]["call"], "Copy(n3)", "{at}: {v}");
     }
 }
+
+/// The lasso's states as (action, x, y)
+fn xy_states(v: &Value, at: &str) -> Vec<(Value, Value, Value)> {
+    let lasso = &v["lasso_trace"];
+    ["stem", "cycle"]
+        .iter()
+        .flat_map(|k| {
+            lasso[k]
+                .as_array()
+                .unwrap_or_else(|| panic!("a lasso trace: {at}: {v}"))
+                .clone()
+        })
+        .map(|s| {
+            (
+                s["action"].clone(),
+                s["vars"]["x"].clone(),
+                s["vars"]["y"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// TLC's replay of a lasso under a VIEW walks Init and Next with no CONSTRAINT or
+/// ACTION_CONSTRAINT, so it starts from and steps to the first state in each view, pruned or
+/// not. TLC `-workers 1`, under `-fp 0` and `-fp 34`, prints Live violated through the pruned
+/// `<<1, 1>>`, 5 states generated, 2 distinct, depth 2 for ViewPrunedSucc
+/// (results/tlc/regress/view_pruned_succ-w1.log, view_pruned_succ_act-w1.log), and from the
+/// pruned initial `<<0, 0>>`, 4 generated, 2 distinct, depth 2 for ViewPrunedInit
+/// (view_pruned_init-w1.log), whose ACTION_CONSTRAINT prunes nothing
+/// (view_pruned_init_act-w1.log). The compiled pipeline's model generates the kept states
+/// alone, and once its search pruned one it refuses the counterexample rather than print a
+/// trace through the kept states, as it once did; tier 0 replays the pruned states as TLC does
+#[test]
+fn a_view_lasso_replays_through_states_the_constraints_prune() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let i = |n: i64| Value::from(n);
+    let s = |a: &str| Value::from(a);
+    let cases = [
+        ("ViewPrunedSucc", "ViewPrunedSucc", (2, 5, 2), true),
+        ("ViewPrunedSucc", "ViewPrunedSuccAct", (2, 5, 2), true),
+        ("ViewPrunedInit", "ViewPrunedInit", (2, 4, 2), true),
+        ("ViewPrunedInit", "ViewPrunedInitAct", (2, 4, 2), false),
+    ];
+    for (spec, cfg, want, pruned) in cases {
+        let expected = [(s("Initial predicate"), i(0), i(0)), (s("A"), i(1), i(1))];
+        for backend in BACKENDS {
+            for mode in modes(dir.path(), backend) {
+                let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+                let (code, v) = check(spec, cfg, backend, &mode);
+                let at = format!("{cfg} {backend} {mode:?}");
+                let compiled = backend == "jit" || backend == "rustc" || !mode.is_empty();
+                if pruned && compiled {
+                    assert_eq!(code, Some(1), "{at}: {v}");
+                    assert_ne!(v["result"], "violation", "{at}: {v}");
+                    let message = v["error"]["message"].as_str().unwrap_or_default();
+                    assert!(
+                        message.contains("VIEW") && message.contains("CONSTRAINT"),
+                        "{at}: {v}"
+                    );
+                    continue;
+                }
+                assert_eq!(code, Some(13), "{at}: {v}");
+                assert_eq!(v["violation"]["property"], "Live", "{at}: {v}");
+                assert_eq!(counts(&v), want, "{at}: {v}");
+                assert_tier0(backend, &mode, &v, &at);
+                assert_eq!(xy_states(&v, &at), expected, "{at}: {v}");
+                assert_eq!(v["lasso_trace"]["back_to"]["state"], 1, "{at}: {v}");
+                assert_eq!(v["lasso_trace"]["back_to"]["action"], "C", "{at}: {v}");
+            }
+        }
+    }
+}
+
+/// ViewPrunedTrap's replay steps to the pruned `<<1, 1>>`, from which no successor is in the
+/// initial view: TLC `-workers 1` prints Live violated, then fails to recover the next state
+/// and exits 1 under `-fp 0` and `-fp 34` (results/tlc/regress/view_pruned_trap-w1.log,
+/// view_pruned_trap_act-w1.log). ViewPrunedCycle's replay through `<<1, 1>>` replays back to
+/// the initial view, but one that takes the step to the third view, which only the kept
+/// `<<1, 2>>` has, fails (TLC exits 13 there, view_pruned_cycle-w1.log, with a cycle its
+/// fingerprint order picks). Every CPU backend stops with an error on both, never printing a
+/// trace through the kept states
+#[test]
+fn a_view_lasso_whose_replay_through_pruned_states_can_fail_is_refused() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (spec, cfg) in [
+        ("ViewPrunedTrap", "ViewPrunedTrap"),
+        ("ViewPrunedTrap", "ViewPrunedTrapAct"),
+        ("ViewPrunedCycle", "ViewPrunedCycle"),
+        ("ViewPrunedCycle", "ViewPrunedCycleAct"),
+    ] {
+        for backend in BACKENDS {
+            for mode in modes_with(dir.path(), backend, &["--no-trace"]) {
+                let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+                let (code, v) = check(spec, cfg, backend, &mode);
+                let at = format!("{cfg} {backend} {mode:?}");
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_ne!(v["result"], "violation", "{at}: {v}");
+                let message = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    message.contains("VIEW") && message.contains("replay"),
+                    "{at}: {v}"
+                );
+            }
+        }
+    }
+}
+
+/// EWD998ChanID checks EWD998ChanSpec and EWD998Live under a VIEW that drops the message
+/// ids, with a CONSTRAINT: TLC `-workers 1` exits 0 with 15 states generated, 14 distinct,
+/// depth 14 (results/tlc/examples/ewd998_ewd998chanid-w1.log). Tier 0 answers it, alone and
+/// on a cold default check
+#[test]
+fn liveness_under_a_view_with_a_constraint_checks_on_tier_0() {
+    let dir = repo().join("corpus/examples/specifications/ewd998");
+    let tla = dir.join("EWD998ChanID.tla");
+    let cfg = dir.join("EWD998ChanID.cfg");
+    for backend in ["interp", AUTO_COLD] {
+        let out = run(&[
+            "check",
+            arg(&tla),
+            arg(&cfg),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        let at = format!("EWD998ChanID {backend}");
+        assert_eq!(out.status.code(), Some(0), "{at}: {v}");
+        assert_eq!(counts(&v), (14, 15, 14), "{at}: {v}");
+        assert_tier0(backend, &[], &v, &at);
+    }
+}

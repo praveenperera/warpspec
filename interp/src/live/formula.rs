@@ -129,19 +129,13 @@ impl<'p> Plan<'p> {
                 ));
             }
             // under a VIEW the lasso is TLC's replay of each view's first successor, which
-            // walks Next past the CONSTRAINTs and would run effects again
-            if prog.view.is_some() {
-                if !prog.constraints.is_empty() || !prog.action_constraints.is_empty() {
-                    return Err(refuse(
-                        "temporal PROPERTIES under a VIEW with a CONSTRAINT or ACTION_CONSTRAINT",
-                    ));
-                }
-                if prog.live_runtime {
-                    return Err(refuse(
-                        "temporal PROPERTIES under a VIEW in a spec that calls TLC's runtime \
-                         operators",
-                    ));
-                }
+            // would run Next's effects again; it evaluates no CONSTRAINT or ACTION_CONSTRAINT,
+            // so what they call is not run again
+            if prog.view.is_some() && prog.live_runtime {
+                return Err(refuse(
+                    "temporal PROPERTIES under a VIEW in a spec that calls TLC's runtime \
+                     operators",
+                ));
             }
         }
         Ok(plan)

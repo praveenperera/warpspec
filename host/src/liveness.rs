@@ -1919,6 +1919,20 @@ fn explore<P: Spec>(
             // fair accepting component TLC's search completes first depends on its
             // fingerprint order, so every one is checked, not only the one selected here
             if P::meta().view {
+                // TLC's replay walks Init and Next with no CONSTRAINT or ACTION_CONSTRAINT, so
+                // it may start from or step to a state they prune ahead of a kept one in its
+                // view. The model's traced successors and initial states are the kept ones
+                // alone, so once the search generated a state it does not hold (Init's count
+                // also takes in its repeats) the replay is not one it can make
+                let init_listed = P::init().len() as u64;
+                let init_dropped = P::meta().init_generated > init_listed;
+                let next_dropped = tot.gen_all.saturating_sub(P::meta().init_generated) > tot.gen_in.saturating_sub(init_listed);
+                if init_dropped || next_dropped {
+                    bail!(
+                        "liveness under the cfg's VIEW: {} is violated, but TLC's replay of its counterexample walks Init and Next with no CONSTRAINT or ACTION_CONSTRAINT, through states they prune that the compiled model does not generate (--cpu-backend interp replays them)",
+                        c.0
+                    );
+                }
                 let max_returns = (P::meta().live.fair.len() + c.2.iter().filter(|acc| acc.len() < c.1.len()).count()).max(1);
                 let stem_entries = check_view_stem_replay::<P>(&g, &view, &r.stems, &r.comp_states, c.0)?;
                 check_view_component_replay::<P>(&g, &view, &r.comp_states, Some(&stem_entries), max_returns, c.0)?;

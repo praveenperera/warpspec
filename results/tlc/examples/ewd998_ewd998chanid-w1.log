@@ -1,0 +1,67 @@
+# java -XX:+UseParallelGC -Xmx1g -DTLA-Library=<repo>/third_party/CommunityModules/modules:<repo>/tools/tlapm-src/library -cp <repo>/tools/tla2tools.jar tlc2.TLC -workers 1 -config EWD998ChanID.cfg -nowarning -cleanup -metadir /var/tmp/tlc-oracle/ewd998_ewd998chanid EWD998ChanID.tla
+TLC2 Version 2026.11.28.004411 (rev: 40a7882)
+Running breadth-first search Model-Checking with fp 89 and seed -4758567512878086130 with 1 worker on 32 cores with 910MB heap and 64MB offheap memory [pid: 1758376] (Linux 7.0.0-44-generic amd64, Ubuntu 25.0.5.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file <repo>/corpus/examples/specifications/ewd998/EWD998ChanID.tla
+Parsing file /tmp/tlc-1478062179940532729/Integers.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /tmp/tlc-1478062179940532729/Sequences.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file <repo>/third_party/CommunityModules/modules/SequencesExt.tla
+Parsing file <repo>/tools/tlapm-src/library/FiniteSets.tla
+Parsing file /tmp/tlc-1478062179940532729/Naturals.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file <repo>/corpus/examples/specifications/ewd998/Utils.tla
+Parsing file /tmp/tlc-1478062179940532729/_TLCTrace.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file <repo>/third_party/CommunityModules/modules/FiniteSetsExt.tla
+Parsing file <repo>/corpus/examples/specifications/ewd998/Folds.tla
+Parsing file <repo>/third_party/CommunityModules/modules/Functions.tla
+Parsing file <repo>/tools/tlapm-src/library/Bags.tla
+Parsing file /tmp/tlc-1478062179940532729/TLC.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file <repo>/corpus/examples/specifications/ewd998/EWD998Chan.tla
+Parsing file /tmp/tlc-1478062179940532729/TLCExt.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file <repo>/corpus/examples/specifications/ewd998/EWD998.tla
+Parsing file <repo>/tools/tlapm-src/library/TLAPS.tla
+Parsing file <repo>/corpus/examples/specifications/ewd998/AsyncTerminationDetection.tla
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module Folds
+Semantic processing of module Functions
+Semantic processing of module FiniteSetsExt
+Semantic processing of module Bags
+Semantic processing of module TLC
+Semantic processing of module SequencesExt
+Semantic processing of module Utils
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module TLAPS
+Semantic processing of module AsyncTerminationDetection
+Semantic processing of module EWD998
+Semantic processing of module EWD998Chan
+Semantic processing of module EWD998ChanID
+Linting of module Folds
+Linting of module Functions
+Linting of module FiniteSetsExt
+Linting of module SequencesExt
+Linting of module Utils
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module TLAPS
+Linting of module AsyncTerminationDetection
+Linting of module EWD998
+Linting of module EWD998Chan
+Linting of module EWD998ChanID
+Starting... (2026-12-08 03:08:53)
+Implied-temporal checking--satisfiability problem has 2 branches.
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-08 03:08:53.
+Progress(14) at 2026-12-08 03:08:53: 15 states generated, 14 distinct states found, 0 states left on queue.
+Checking 2 branches of temporal properties for the complete state space with 28 total distinct states at (2026-12-08 03:08:53)
+Finished checking temporal properties in 00s at 2026-12-08 03:08:53
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 7.6E-19
+15 states generated, 14 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 14.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 1 and the 95th percentile is 1).
+Finished in 00s at (2026-12-08 03:08:53)
+# exit 0

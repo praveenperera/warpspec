@@ -9,9 +9,10 @@
 //!
 //! Under a VIEW the graph is one of views, and a counterexample is TLC's replay of it: from
 //! each state shown, the first successor Next generates in the next node's view, which need
-//! not be the state that view stands for. Where that replay can fail, or where TLC's
-//! counterexample depends on its fingerprint order, the check is declined as the compiled
-//! pipeline refuses it
+//! not be the state that view stands for. TLC's replay applies no CONSTRAINT or
+//! ACTION_CONSTRAINT, so under one it may step to, and start from, a state they prune. Where
+//! that replay can fail, or where TLC's counterexample depends on its fingerprint order, the
+//! check is declined as the compiled pipeline refuses it
 
 mod formula;
 mod graph;
@@ -40,6 +41,15 @@ pub(crate) trait Replay {
     fn number(&self, s: &List<Value>) -> u32;
     /// The state numbered `n`
     fn state(&self, n: u32) -> List<Value>;
+    /// The number of the first state Init generates in initial node `node`'s view, as TLC
+    /// recovers a counterexample's first state from its fingerprint with no CONSTRAINT: the
+    /// state the node stands for unless the CONSTRAINT prunes an earlier one in its view
+    fn initial(&self, node: u32) -> R<u32>;
+    /// Whether the graph holds a step for every successor Next generates from a state it
+    /// expands, as no CONSTRAINT or ACTION_CONSTRAINT prunes one. Without it a successor
+    /// pruned ahead of a kept one in its view is the one TLC's replay steps to, so no step's
+    /// replay is read off the graph's edges
+    fn complete(&self) -> bool;
     /// The first successor of the state numbered `from` that Next generates in node `to`'s
     /// view, with the action that gives it, as TLC recovers a trace's next state from its
     /// fingerprint; None where Next gives none
@@ -97,7 +107,7 @@ fn replay_views(
             ": {property} is violated in multiple fair accepting components, where TLC's counterexample depends on its fingerprint order"
         )));
     }
-    render_views(m, g, rp, property, out.stem, out.cycle).map_err(|e| {
+    render_views(m, rp, property, out.stem, out.cycle).map_err(|e| {
         view_refusal(format!(
             ": {property} is violated, but TLC's concrete replay fails on its counterexample: {}",
             e.message()
@@ -192,7 +202,7 @@ impl Replayed<'_, '_, '_> {
             Ok(())
         };
         for &(v, s) in &stems.roots {
-            reach(&mut at, &mut work, v, s, self.own(s))?;
+            reach(&mut at, &mut work, v, s, rp.initial(s)?)?;
         }
         while let Some((v, c)) = work.pop() {
             let from = stems.edges.partition_point(|e| e.0 < v);
@@ -297,7 +307,9 @@ impl Walk {
                 .binary_search(&s)
                 .expect("the walk holds only the component's views")
         };
-        if !has_alias && seeds.iter().all(|&(s, c)| c == own[place(s)]) {
+        // a graph some successors were pruned from says nothing of where a replay steps
+        let complete = rp.complete();
+        if complete && !has_alias && seeds.iter().all(|&(s, c)| c == own[place(s)]) {
             return Ok(());
         }
         // the fewest returns each (view, state) was reached with: as the walk goes breadth
@@ -321,7 +333,7 @@ impl Walk {
             }
             while let Some((s, c, returns, steps)) = queue.pop_front() {
                 let idx = place(s);
-                let is_own = c == own[idx];
+                let is_own = complete && c == own[idx];
                 for &(t, all_own) in &adj[idx] {
                     let next = if is_own && all_own {
                         own[place(t)]
@@ -433,13 +445,12 @@ fn render(
 }
 
 /// The lasso through `stem` into `cycle`, graph states of a graph of views, as TLC recovers
-/// and prints it: its first state the first stem view's own, each later one the first
+/// and prints it: its first state Init's first in the first stem view, each later one the first
 /// successor of the state shown before it in the next view, and the cycle closing on the
 /// first successor in its first state's view. Stuttering steps are dropped as [`render`]
 /// drops them. Fails where a state shown has no successor in the next view
 fn render_views(
     m: &Machine<'_>,
-    g: &Recorder<'_>,
     rp: &dyn Replay,
     property: &str,
     mut stem: Vec<u32>,
@@ -463,8 +474,9 @@ fn render_views(
     let mut shown: Vec<(List<Value>, Option<Label>)> = Vec::with_capacity(all.len());
     for (i, &s) in all.iter().enumerate() {
         if i == 0 {
-            numbers.push(rp.number(&g.states[s as usize]));
-            shown.push((g.states[s as usize].clone(), None));
+            let n = rp.initial(s)?;
+            numbers.push(n);
+            shown.push((rp.state(n), None));
             continue;
         }
         let (label, t) = rp
