@@ -401,13 +401,15 @@ impl Owner {
             Self::Nix => "the Nix profile or configuration that installed it".to_owned(),
             // --root names this install, as CARGO_INSTALL_ROOT or install.root could send a
             // bare `cargo install` elsewhere
+            // from crates.io, where every release is published; a version without an
+            // operator installs exactly that version
             Self::Cargo { root } => {
-                let tag = match wanted {
+                let version = match wanted {
                     Wanted::Latest => String::new(),
-                    Wanted::Tag(v) => format!(" --tag {}", v.tag()),
+                    Wanted::Tag(v) => format!(" --version {v}"),
                 };
                 format!(
-                    "cargo install --locked --force --root {} --git https://github.com/{REPO}{tag} warpspec",
+                    "cargo install --locked --force --root {}{version} warpspec",
                     quote(root)
                 )
             }
@@ -1557,7 +1559,7 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
         return Err(msg);
     }
     let target = Target::current().ok_or_else(|| {
-        "no release binary is built for this platform; build with: cargo install --locked --git https://github.com/praveenperera/warpspec warpspec".to_owned()
+        "no release binary is built for this platform; build with: cargo install --locked warpspec".to_owned()
     })?;
 
     let source = Source::from_env();
@@ -2527,7 +2529,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn upgrade_commands_name_the_install() {
-        let git = "--git https://github.com/praveenperera/warpspec";
         let pkg = "warpspec";
         let rc = Version::parse("v0.3.0-rc.1").unwrap();
         let cases = [
@@ -2550,20 +2551,18 @@ mod tests {
                 Owner::Cargo {
                     root: PathBuf::from("/home/u/.cargo"),
                 },
-                format!("cargo install --locked --force --root /home/u/.cargo {git} {pkg}"),
+                format!("cargo install --locked --force --root /home/u/.cargo {pkg}"),
                 format!(
-                    "cargo install --locked --force --root /home/u/.cargo {git} --tag v0.3.0-rc.1 {pkg}"
+                    "cargo install --locked --force --root /home/u/.cargo --version 0.3.0-rc.1 {pkg}"
                 ),
             ),
             (
                 Owner::Cargo {
                     root: PathBuf::from("/opt/my tools/it's"),
                 },
+                format!("cargo install --locked --force --root '/opt/my tools/it'\\''s' {pkg}"),
                 format!(
-                    "cargo install --locked --force --root '/opt/my tools/it'\\''s' {git} {pkg}"
-                ),
-                format!(
-                    "cargo install --locked --force --root '/opt/my tools/it'\\''s' {git} --tag v0.3.0-rc.1 {pkg}"
+                    "cargo install --locked --force --root '/opt/my tools/it'\\''s' --version 0.3.0-rc.1 {pkg}"
                 ),
             ),
             (

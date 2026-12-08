@@ -108,7 +108,7 @@ glibc_version() {
 
 # the Linux binaries link glibc 2.28 or newer, as the npm package's shim checks
 check_glibc() {
-    from_source="build from source instead: cargo install --locked --git https://github.com/$DEFAULT_GIT warpspec"
+    from_source="build from source instead: cargo install --locked warpspec"
     glibc=$(glibc_version) \
         || err "no glibc found (musl, as on Alpine, is not supported); $from_source"
     major=${glibc%%.*}
@@ -229,7 +229,7 @@ if [ -z "${HOME:-}" ]; then
 fi
 
 target=$(target_triple) \
-    || err "no release binary for $(uname -s)/$(uname -m); the release covers Linux x86_64 and arm64, and macOS (Apple silicon and Intel). Elsewhere, build with: cargo install --locked --git https://github.com/$DEFAULT_GIT warpspec"
+    || err "no release binary for $(uname -s)/$(uname -m); the release covers Linux x86_64 and arm64, and macOS (Apple silicon and Intel). Elsewhere, build with: cargo install --locked warpspec"
 case "$target" in
     *-linux-gnu)
         check_glibc

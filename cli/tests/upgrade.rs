@@ -681,7 +681,6 @@ fn package_manager_installs_get_their_own_command() {
 
     // the commands name canonical paths, which hold no character a shell needs quoted here
     let root = std::fs::canonicalize(t.path()).unwrap();
-    let git = "--git https://github.com/praveenperera/warpspec warpspec";
     std::fs::create_dir_all(t.path().join("app")).unwrap();
     std::fs::write(t.path().join("app/package.json"), "{}").unwrap();
     // `npm install -g` links prefix/bin/warpspec into the package it installed
@@ -702,7 +701,7 @@ fn package_manager_installs_get_their_own_command() {
         (
             t.path().join(".cargo/bin"),
             format!(
-                "cargo install --locked --force --root {} {git}",
+                "cargo install --locked --force --root {} warpspec",
                 root.join(".cargo").display()
             ),
         ),
@@ -938,7 +937,7 @@ fn custom_cargo_roots_are_cargos() {
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     // the printed command names this root, which a bare `cargo install` would not reach
     let want = format!(
-        "upgrade it with: cargo install --locked --force --root {} --git https://github.com/praveenperera/warpspec warpspec",
+        "upgrade it with: cargo install --locked --force --root {} warpspec",
         std::fs::canonicalize(&root).unwrap().display()
     );
     assert!(
@@ -981,7 +980,7 @@ fn custom_cargo_roots_are_cargos() {
     )
     .unwrap();
     let before = std::fs::read(&exe).unwrap();
-    let want = format!("--root {} --git", linked.display());
+    let want = format!("--root {} warpspec", linked.display());
     let out = upgrade_cmd(&server, &exe, t.path(), &["--yes"])
         .env("CARGO_INSTALL_ROOT", &linked)
         .output()

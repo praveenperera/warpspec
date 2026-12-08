@@ -29,7 +29,7 @@ node npm/scripts/npm.mjs smoke                       # pack, install, run Lock.t
 
 ## Releasing
 
-`.github/workflows/release.yml` publishes npm after the GitHub release is published: `prepare vX.Y.Z` downloads each archive, checks its SHA-256 and the host binary's version, and stages it; `publish` sends the platform packages and then `warpspec`, skipping versions npm already has, with a prerelease such as `0.2.0-rc.1` on the `rc` dist-tag (`next` for a numeric one such as `0.2.0-1`). Publishing a stable version older than npm's `latest` needs `npm publish --tag <name>` by hand. Running the workflow by hand with an existing published tag publishes only npm.
+`.github/workflows/release.yml` publishes npm after the GitHub release is published: `prepare vX.Y.Z` downloads each archive, checks its SHA-256 and the host binary's version, and stages it; `publish` sends the platform packages and then `warpspec`, skipping versions npm already has, with a prerelease such as `0.2.0-rc.1` on the `rc` dist-tag (`next` for a numeric one such as `0.2.0-1`). Publishing a stable version older than npm's `latest` needs `npm publish --tag <name>` by hand. Running the workflow by hand with an existing published tag publishes only npm and crates.io.
 
 npm trusts the workflow through OIDC, so no token is stored. Before the first release:
 

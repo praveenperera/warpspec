@@ -27,9 +27,14 @@ curl -LSfs https://github.com/praveenperera/warpspec/releases/latest/download/in
 npm i -g warpspec
 npx warpspec check Spec.tla        # or run it without installing
 
-# from source (stable Rust; the Cranelift dependency needs 1.97 or newer)
-cargo install --locked --git https://github.com/praveenperera/warpspec warpspec
+# the release binary, through cargo-binstall
+cargo binstall warpspec
+
+# from source on crates.io
+cargo install --locked warpspec
 ```
+
+A source build needs stable Rust 1.97 or newer (for Cranelift) and no C compiler. It is the same binary as a release, except that `WARPSPEC_CUDA_BACKEND=oxide` is unavailable: the cuda-oxide kernel crate isn't published, so only a build from a checkout of this repository has it. The default NVIDIA path, which writes PTX, works either way.
 
 `install.sh` takes `--to DIR` to pick the install directory and `--skill-dir DIR` (such as `~/.claude/skills`) to install the [agent skill](skills/warpspec/SKILL.md) too; `install.ps1` takes `-To` and `-SkillDir`.
 
@@ -114,7 +119,7 @@ Of the 191 exhaustive-search models in [tlaplus/Examples](https://github.com/tla
 - The GPU runs breadth-first search and `--simulate`. `--continue`, `--dfid`, `--checkpoint`, `--coverage`, liveness under a `VIEW` and TLC's runtime operators run on the CPU, and some liveness models fall back to it.
 - TLC's state counters while states are explored, such as `TLCGet("distinct")`, are refused.
 
-More in [docs/](docs): [cli.md](docs/cli.md), [architecture.md](docs/architecture.md), [benchmarks.md](docs/benchmarks.md), [syntax.md](docs/syntax.md), [pcal.md](docs/pcal.md), [conform.md](docs/conform.md) and [github-action.md](docs/github-action.md).
+More in [docs/](docs): [cli.md](docs/cli.md), [architecture.md](docs/architecture.md), [benchmarks.md](docs/benchmarks.md), [syntax.md](docs/syntax.md), [pcal.md](docs/pcal.md), [conform.md](docs/conform.md), [github-action.md](docs/github-action.md) and [releasing.md](docs/releasing.md).
 
 ## License
 
