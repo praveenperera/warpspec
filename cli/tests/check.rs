@@ -4623,17 +4623,24 @@ State 6: <Send>
         assert_eq!(v["backend"], "metal", "{v}");
         assert_eq!(v["error"]["kind"], "generation", "{v}");
 
-        // with a single invariant, Metal's verdict is settled on the GPU even though no trace
-        // can be decoded
-        let one_inv = dir.path().join("LongSeqOneInv.cfg");
+        // with a single invariant that keeps the 65,537-element bound, Metal's verdict is
+        // settled on the GPU even though no trace can be decoded
+        let one_tla = dir.path().join("LongSeqOne.tla");
+        std::fs::write(
+            &one_tla,
+            "---- MODULE LongSeqOne ----\nEXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = <<>>\nNext == Len(x) < 65537 /\\ x' = Append(x, 0)\nInv == x \\in Seq({0}) /\\ Len(x) <= 65537 /\\ x /= <<0, 0>>\n====\n",
+        )
+        .expect("write spec");
+        let one_inv = dir.path().join("LongSeqOne.cfg");
         std::fs::write(
             &one_inv,
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         )
         .expect("write cfg");
+        let one_tla = one_tla.to_str().expect("utf-8 temp dir");
         let one_inv = one_inv.to_str().expect("utf-8 temp dir");
 
-        let traced = run(&["check", spec, one_inv, "--gpu", "--json"]);
+        let traced = run(&["check", one_tla, one_inv, "--gpu", "--json"]);
         assert_eq!(traced.status.code(), Some(12), "{}", stdout(&traced));
         let v = json(&traced);
         assert_eq!(v["backend"], "metal", "{v}");
@@ -4653,7 +4660,7 @@ State 6: <Send>
             "{v}"
         );
 
-        let untraced = run(&["check", spec, one_inv, "--gpu", "--json", "--no-trace"]);
+        let untraced = run(&["check", one_tla, one_inv, "--gpu", "--json", "--no-trace"]);
         assert_eq!(untraced.status.code(), Some(12), "{}", stdout(&untraced));
         let v = json(&untraced);
         assert_eq!(v["backend"], "metal", "{v}");

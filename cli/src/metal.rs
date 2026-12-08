@@ -1520,6 +1520,9 @@ fn simulate(
         match sim_trace(&sim, model, layout, &o, ended, cause, rs) {
             Ok(r) => {
                 gpu_trace::name_overflow(&mut verdict, &r);
+                if matches!(ended, Ended::Failed { .. }) {
+                    gpu_sim::adjust_next_overflow_generated(report, &verdict);
+                }
                 report.trace = r.json.get("trace").cloned();
                 report.trace_text = Some(r.text.trim_end().to_string());
             }

@@ -1121,6 +1121,7 @@ fn run_ready(opts: &CheckOptions, report: &mut Draft, mut ready: Ready) -> Resul
     }
     // a CUDA check reran the CPU runner for the trace, and keeps the GPU search's log
     let found_overflow = cuda_found.as_ref().is_some_and(|f| f.level_overflow);
+    let sim_replay = cuda_found.as_ref().is_some_and(|f| f.replay.is_some());
     let settled = cuda_found.map(|f| f.settle(&parsed)).transpose()?;
     // a rerun that kept another state for a view traced another failure, if any
     if settled.as_ref().is_none_or(|s| s.traced) {
@@ -1130,6 +1131,9 @@ fn run_ready(opts: &CheckOptions, report: &mut Draft, mut ready: Ready) -> Resul
         report.rebuild = parsed.trace_rebuild.map(crate::report::Rebuild::of);
     }
     if let Some(s) = settled {
+        if sim_replay {
+            crate::gpu_sim::adjust_next_overflow_generated(report, &s.verdict);
+        }
         // a rerun that traced none of the GPU's failure says nothing of the GPU's level, so
         // the layout widens by the GPU search's own overflow
         report.level_overflow = if s.traced {
