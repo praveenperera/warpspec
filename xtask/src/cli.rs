@@ -15,7 +15,9 @@ use crate::fuzz::{self, FuzzCommand};
 use crate::generate::{self, ModelsOpts};
 use crate::gpu_run::{self, CudaSanitizers, LmOpts, Phases, SuiteOpts};
 use crate::package_check;
+use crate::package_smoke;
 use crate::ptx_sweep::{self, PtxSweepOpts};
+use crate::publish;
 use crate::scan::{self, ScanArgs};
 use crate::submit::{self, SubmitCommand};
 use crate::tlc::{self, TlcCommand};
@@ -69,12 +71,35 @@ pub enum Cmd {
     /// Differential testing against TLC and Apalache with FuzzTLA
     #[command(subcommand)]
     Fuzz(FuzzCommand),
-    /// Check that each workspace crate's `cargo package` tarball builds on its own: versioned
-    /// path dependencies, no includes outside the crate, and under crates.io's size limit
+    /// Check that each published crate's `cargo package` tarball builds on its own: publishable
+    /// with crates.io's metadata, exact version pins on path dependencies, no includes outside
+    /// the crate, and under crates.io's size limit
     PackageCheck {
         /// List each test or example include that reaches outside its package
         #[arg(long)]
         verbose: bool,
+    },
+    /// Package every published crate, install warpspec from the tarballs alone outside the
+    /// checkout, and check a spec with it on the rustc runner
+    PackageSmoke {
+        /// Work here instead of a fresh temporary directory, which must be outside the checkout
+        #[arg(long)]
+        work_dir: Option<PathBuf>,
+        /// Keep the temporary directory
+        #[arg(long)]
+        keep: bool,
+    },
+    /// Print the published crates in the order they go up to crates.io, one
+    /// `<name> <version> <manifest>` line each
+    PublishOrder,
+    /// Publish to crates.io, in publish order, every crate version it does not have yet
+    Publish {
+        /// Only say what would be published
+        #[arg(long)]
+        dry_run: bool,
+        /// Publish crates crates.io does not have at all, which needs an account's token
+        #[arg(long)]
+        allow_new: bool,
     },
 }
 
@@ -582,6 +607,9 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
     match cli.cmd {
         Cmd::ScanFeatures(_) | Cmd::Fuzz(_) => unreachable!("handled before the root is needed"),
         Cmd::PackageCheck { verbose } => return Ok(code(package_check::run(&root, verbose)?)),
+        Cmd::PackageSmoke { work_dir, keep } => package_smoke::run(&root, work_dir, keep)?,
+        Cmd::PublishOrder => publish::print_order(&root)?,
+        Cmd::Publish { dry_run, allow_new } => publish::publish(&root, dry_run, allow_new)?,
         Cmd::Tlc(command) => {
             let repo = RepoRoot::resolve(Some(root))?;
             tlc::run(&repo, command)?;

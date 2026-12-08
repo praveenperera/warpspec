@@ -1,13 +1,15 @@
-//! `cargo xtask package-check`: whether each workspace crate's `cargo package` tarball has
-//! obvious blockers to building on its own, with nothing from the rest of the repository
-//! around it.
+//! `cargo xtask package-check`: whether each crate a release publishes to crates.io
+//! ([`crate::publish::crates`]: the workspace's members and warpspec-host, the path dependency
+//! outside it) has blockers to publishing, or to building from its `cargo package` tarball with
+//! nothing from the rest of the repository around it.
 //!
-//! A crate passes when every internal path dependency also names a concrete (non-wildcard)
-//! version, every source file the tarball compiles includes only files inside the tarball,
-//! build scripts and `CARGO_MANIFEST_DIR` paths stay inside the crate, and the `.crate`
-//! archive stays under crates.io's upload limit. Blockers the final rename and fold will
-//! remove are listed in [`KNOWN_BLOCKERS`]; the check fails on a blocker that is not listed
-//! and on a listed one that no longer occurs, so the list only shrinks
+//! A crate passes when it is publishable (no `publish = false`) with the description, license
+//! and repository crates.io shows, every internal path dependency pins the sibling's exact
+//! version (`=X.Y.Z`, as the crates move together), every source file the tarball compiles
+//! includes only files inside the tarball, build scripts and `CARGO_MANIFEST_DIR` paths stay
+//! inside the crate, and the `.crate` archive stays under crates.io's upload limit. Every
+//! blocker fails the check; test and example includes that reach outside the package are only
+//! counted, since the crate still builds and publishes without them
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -19,37 +21,11 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde::Deserialize;
 
+use crate::publish::{self, Crate};
 use crate::util;
 
 /// crates.io refuses a `.crate` file, the gzipped tarball, larger than this
 pub const CRATES_IO_LIMIT: u64 = 10 << 20;
-
-/// Out-of-crate includes and unversioned path dependencies left for the final rename and
-/// fold, as (crate, source file relative to the crate, included path or dependency name).
-/// Folding the backends into the single `warpspec` crate puts model/ and host/'s shared
-/// files inside one crate root
-pub const KNOWN_BLOCKERS: &[(&str, &str, &str)] = &[
-    ("warpspec-cuda", "src/lib.rs", "../../host/src/memory.rs"),
-    ("warpspec-cuda", "src/lib.rs", "../../model/cset.rs"),
-    ("warpspec-cuda", "src/spill.rs", "../../model/spill.rs"),
-    ("warpspec-metal", "src/lib.rs", "../../model/cset.rs"),
-    ("warpspec-metal", "src/lib.rs", "../../host/src/memory.rs"),
-    // build script that climbs to the repository root before packaged layouts land
-    ("warpspec-ptx", "build.rs", ".."),
-    // the CLI depends on the unpackaged warpspec-host, so it keeps plain path dependencies
-    // until the fold makes it the one published crate
-    ("warpspec", "Cargo.toml", "warpspec-host"),
-    ("warpspec", "Cargo.toml", "warpspec-cranelift"),
-    ("warpspec", "Cargo.toml", "warpspec-cuda"),
-    ("warpspec", "Cargo.toml", "warpspec-intern"),
-    ("warpspec", "Cargo.toml", "warpspec-interp"),
-    ("warpspec", "Cargo.toml", "warpspec-lir"),
-    ("warpspec", "Cargo.toml", "warpspec-metal"),
-    ("warpspec", "Cargo.toml", "warpspec-modules"),
-    ("warpspec", "Cargo.toml", "warpspec-pcal"),
-    ("warpspec", "Cargo.toml", "warpspec-syntax"),
-    ("warpspec", "Cargo.toml", "warpspec-trace"),
-];
 
 /// Why a crate's tarball would not build or publish on its own
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,6 +49,17 @@ pub enum Blocker {
         /// The included path as written
         target: String,
     },
+    /// The build script reads a sibling of a warpspec tree the manifest declares
+    /// (`[package.metadata.warpspec] siblings`), which it uses only when it is there: the
+    /// crate builds alone too, so this is no blocker
+    Sibling {
+        /// The build script, relative to the crate root
+        file: PathBuf,
+        /// The line it is on, from 1
+        line: usize,
+        /// The path as written
+        target: String,
+    },
     /// A source file includes a path inside the crate that the tarball leaves out
     NotPackaged {
         /// The including file, relative to the crate root
@@ -81,6 +68,22 @@ pub enum Blocker {
         line: usize,
         /// The included path as written
         target: String,
+    },
+    /// The manifest says `publish = false`
+    NotPublishable,
+    /// The manifest leaves out a field crates.io shows and the release fills in
+    MissingField {
+        /// `description`, `license` or `repository`
+        field: &'static str,
+    },
+    /// A path dependency on a sibling crate pinned to anything but its exact version
+    InexactPin {
+        /// The dependency's package name
+        dependency: String,
+        /// The requirement as cargo reads it
+        req: String,
+        /// The sibling's version, which the pin must name as `=version`
+        version: String,
     },
     /// A path dependency with no version, which `cargo package` refuses
     Unversioned {
@@ -101,28 +104,17 @@ pub enum Blocker {
     },
 }
 
-impl Blocker {
-    /// The key [`KNOWN_BLOCKERS`] lists this blocker under, if it is one that list can hold
-    fn known_key(&self) -> Option<(String, String)> {
-        match self {
-            Self::OutsideCrate { file, target, .. } => {
-                Some((file.display().to_string(), target.clone()))
-            }
-            Self::Unversioned { dependency } => Some(("Cargo.toml".to_owned(), dependency.clone())),
-            Self::TestOnly { .. }
-            | Self::NotPackaged { .. }
-            | Self::WildcardVersion { .. }
-            | Self::TooLarge { .. } => None,
-        }
-    }
-}
-
 impl fmt::Display for Blocker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::OutsideCrate { file, line, target } => write!(
                 f,
                 "{}:{line} includes {target}, outside the crate",
+                file.display()
+            ),
+            Self::Sibling { file, line, target } => write!(
+                f,
+                "{}:{line} reads {target}, a declared sibling",
                 file.display()
             ),
             Self::NotPackaged { file, line, target } => write!(
@@ -134,6 +126,16 @@ impl fmt::Display for Blocker {
                 f,
                 "{}:{line} (test code) includes {target}, outside the package",
                 file.display()
+            ),
+            Self::NotPublishable => write!(f, "the manifest says publish = false"),
+            Self::MissingField { field } => write!(f, "the manifest has no {field}"),
+            Self::InexactPin {
+                dependency,
+                req,
+                version,
+            } => write!(
+                f,
+                "path dependency {dependency} is pinned \"{req}\", not its exact version \"={version}\""
             ),
             Self::Unversioned { dependency } => {
                 write!(f, "path dependency {dependency} has no version")
@@ -166,19 +168,21 @@ pub struct CrateReport {
 #[derive(Deserialize)]
 struct Metadata {
     packages: Vec<Package>,
-    workspace_members: Vec<String>,
     workspace_root: PathBuf,
 }
 
 #[derive(Deserialize)]
 struct Package {
-    id: String,
     name: String,
     version: String,
     manifest_path: PathBuf,
     dependencies: Vec<Dependency>,
     #[serde(default)]
     targets: Vec<Target>,
+    description: Option<String>,
+    license: Option<String>,
+    license_file: Option<PathBuf>,
+    repository: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -303,13 +307,106 @@ fn dependency_blockers(
         .collect()
 }
 
-/// Checks every workspace member, prints a line per crate and per blocker, and returns
-/// whether the blockers match [`KNOWN_BLOCKERS`] exactly. `verbose` also lists each test
-/// include that reaches outside its package
+/// Pins on the path dependencies that name a sibling crate published beside this one, as
+/// anything but its exact version: the crates move together, so a caret pin would let
+/// crates.io pair this version with a later sibling it was never built against
+fn pin_blockers(dependencies: &[Dependency], siblings: &BTreeMap<String, Crate>) -> Vec<Blocker> {
+    dependencies
+        .iter()
+        .filter(|d| d.path.is_some() && d.req != "*")
+        .filter_map(|d| {
+            let version = &siblings.get(&d.name)?.version;
+            (d.req != format!("={version}")).then(|| Blocker::InexactPin {
+                dependency: d.name.clone(),
+                req: d.req.clone(),
+                version: version.clone(),
+            })
+        })
+        .collect()
+}
+
+/// The siblings `[package.metadata.warpspec] siblings` declares in `manifest`, relative to the
+/// crate root
+fn declared_siblings(manifest: Option<&toml::Value>) -> Vec<PathBuf> {
+    manifest
+        .and_then(|m| {
+            m.get("package")?
+                .get("metadata")?
+                .get("warpspec")?
+                .get("siblings")
+        })
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// `blocker` as a [`Blocker::Sibling`] when it is the build script reading under a declared
+/// sibling of its crate, else unchanged; only the build script may probe the tree
+/// around the crate, so the code it builds reaches a sibling only through what it reports
+fn as_sibling(
+    blocker: Blocker,
+    build_scripts: &BTreeSet<PathBuf>,
+    siblings: &[PathBuf],
+) -> Blocker {
+    let Blocker::OutsideCrate { file, line, target } = blocker else {
+        return blocker;
+    };
+    let read = lexical(&file.parent().unwrap_or(Path::new("")).join(&target));
+    let declared = build_scripts.contains(&file)
+        && siblings
+            .iter()
+            .any(|s| read.starts_with(lexical(s).as_slice()));
+    if declared {
+        Blocker::Sibling { file, line, target }
+    } else {
+        Blocker::OutsideCrate { file, line, target }
+    }
+}
+
+/// The components of the relative `path` with `.` and `..` resolved lexically, keeping the
+/// leading `..`s that climb out of its start
+fn lexical(path: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if out.last().is_some_and(|c| c != "..") => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+    out
+}
+
+/// The fields crates.io shows that `package` leaves out
+fn missing_fields(package: &Package) -> Vec<Blocker> {
+    let mut out = Vec::new();
+    if package.description.as_deref().is_none_or(str::is_empty) {
+        out.push(Blocker::MissingField {
+            field: "description",
+        });
+    }
+    if package.license.is_none() && package.license_file.is_none() {
+        out.push(Blocker::MissingField { field: "license" });
+    }
+    if package.repository.as_deref().is_none_or(str::is_empty) {
+        out.push(Blocker::MissingField {
+            field: "repository",
+        });
+    }
+    out
+}
+
+/// Checks every published crate, prints a line per crate and per blocker, and returns
+/// whether none has a blocker. `verbose` also lists each test include that reaches outside its
+/// package
 pub fn run(root: &Path, verbose: bool) -> Result<bool> {
     let reports = check_workspace(root)?;
     let mut ok = true;
-    let mut seen = BTreeSet::new();
     for report in &reports {
         println!(
             "{}: {} files, {} KiB packed",
@@ -317,9 +414,15 @@ pub fn run(root: &Path, verbose: bool) -> Result<bool> {
             report.files,
             report.bytes.div_ceil(1024)
         );
-        let (tests, blockers): (Vec<&Blocker>, Vec<&Blocker>) = report
+        let (siblings, blockers): (Vec<&Blocker>, Vec<&Blocker>) = report
             .blockers
             .iter()
+            .partition(|b| matches!(b, Blocker::Sibling { .. }));
+        for sibling in siblings {
+            println!("  {sibling}");
+        }
+        let (tests, blockers): (Vec<&Blocker>, Vec<&Blocker>) = blockers
+            .into_iter()
             .partition(|b| matches!(b, Blocker::TestOnly { .. }));
         if !tests.is_empty() {
             // the crate still builds; only `cargo test` from the tarball needs the repository
@@ -334,38 +437,63 @@ pub fn run(root: &Path, verbose: bool) -> Result<bool> {
             }
         }
         for blocker in blockers {
-            let known = blocker.known_key().filter(|(file, target)| {
-                KNOWN_BLOCKERS
-                    .iter()
-                    .any(|&(c, f, t)| c == report.name && f == file && t == target)
-            });
-            match known {
-                Some((file, target)) => {
-                    println!("  known: {blocker}");
-                    seen.insert((report.name.clone(), file, target));
-                }
-                None => {
-                    println!("  BLOCKER: {blocker}");
-                    ok = false;
-                }
-            }
-        }
-    }
-    for &(name, file, target) in KNOWN_BLOCKERS {
-        let key = (name.to_owned(), file.to_owned(), target.to_owned());
-        if !seen.contains(&key) {
-            println!("stale known blocker, remove it from KNOWN_BLOCKERS: {name} {file} {target}");
+            println!("  BLOCKER: {blocker}");
             ok = false;
         }
     }
     Ok(ok)
 }
 
-/// Each workspace member's report, in name order
+/// Each published crate's report, in name order: the members of the workspace at `root` and
+/// the path dependencies outside it ([`crate::publish::crates`])
 pub fn check_workspace(root: &Path) -> Result<Vec<CrateReport>> {
+    let crates = publish::crates(root)?;
+    let all: Vec<Crate> = crates.values().cloned().collect();
+    let mut metadata: BTreeMap<PathBuf, Metadata> = BTreeMap::new();
+    let mut reports = Vec::with_capacity(crates.len());
+    for krate in crates.values() {
+        // one `cargo metadata` per workspace: the root's, and host's own
+        let workspace_manifest = if krate.member {
+            root.join("Cargo.toml")
+        } else {
+            krate.manifest.clone()
+        };
+        if !metadata.contains_key(&workspace_manifest) {
+            metadata.insert(
+                workspace_manifest.clone(),
+                cargo_metadata(&workspace_manifest)?,
+            );
+        }
+        let meta = &metadata[&workspace_manifest];
+        let package = meta
+            .packages
+            .iter()
+            .find(|p| p.manifest_path == krate.manifest)
+            .ok_or_else(|| eyre!("cargo metadata lists no {}", krate.manifest.display()))?;
+        let workspace_toml = read_toml(&meta.workspace_root.join("Cargo.toml"));
+        reports.push(check_crate(
+            krate,
+            package,
+            &crates,
+            &all,
+            workspace_toml.as_ref(),
+            &meta.workspace_root.join("Cargo.lock"),
+        )?);
+    }
+    reports.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(reports)
+}
+
+fn cargo_metadata(manifest: &Path) -> Result<Metadata> {
     let output = util::cargo()
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .current_dir(root)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(manifest)
         .output()
         .wrap_err("running cargo metadata")?;
     if !output.status.success() {
@@ -374,22 +502,7 @@ pub fn check_workspace(root: &Path) -> Result<Vec<CrateReport>> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let metadata: Metadata =
-        serde_json::from_slice(&output.stdout).wrap_err("parsing cargo metadata")?;
-    let workspace_manifest = read_toml(&metadata.workspace_root.join("Cargo.toml"));
-    let members: BTreeSet<&str> = metadata
-        .workspace_members
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let mut reports = metadata
-        .packages
-        .iter()
-        .filter(|p| members.contains(p.id.as_str()))
-        .map(|p| check_crate(root, p, workspace_manifest.as_ref()))
-        .collect::<Result<Vec<_>>>()?;
-    reports.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(reports)
+    serde_json::from_slice(&output.stdout).wrap_err("parsing cargo metadata")
 }
 
 fn read_toml(path: &Path) -> Option<toml::Value> {
@@ -397,16 +510,17 @@ fn read_toml(path: &Path) -> Option<toml::Value> {
     toml::from_str(&text).ok()
 }
 
+/// `krate`'s report; `lock` is its workspace's lock file, which its tarball packs
 fn check_crate(
-    root: &Path,
+    krate: &Crate,
     package: &Package,
+    siblings: &BTreeMap<String, Crate>,
+    all: &[Crate],
     workspace_manifest: Option<&toml::Value>,
+    lock: &Path,
 ) -> Result<CrateReport> {
-    let dir = package
-        .manifest_path
-        .parent()
-        .ok_or_else(|| eyre!("{} has no directory", package.manifest_path.display()))?;
-    let listed = list_files(root, &package.name)?;
+    let dir = krate.dir();
+    let listed = list_files(&krate.manifest)?;
     let crate_manifest = read_toml(&package.manifest_path);
 
     let mut blockers = dependency_blockers(
@@ -414,13 +528,29 @@ fn check_crate(
         crate_manifest.as_ref(),
         workspace_manifest,
     );
+    blockers.extend(pin_blockers(&package.dependencies, siblings));
+    blockers.extend(missing_fields(package));
+    if !krate.publishable {
+        blockers.push(Blocker::NotPublishable);
+    }
 
-    let bytes = packed_size(root, package, dir, &root.join("Cargo.lock"), &listed)?;
+    let bytes = packed_size(krate, all, package, dir, lock, &listed)?;
     if bytes > CRATES_IO_LIMIT {
         blockers.push(Blocker::TooLarge { bytes });
     }
 
-    blockers.extend(scan_crate_sources(dir, &package.targets, &listed));
+    let siblings = declared_siblings(crate_manifest.as_ref());
+    let build_scripts: BTreeSet<PathBuf> = package
+        .targets
+        .iter()
+        .filter(|t| t.kind.iter().any(|k| k == "custom-build"))
+        .filter_map(|t| t.src_path.strip_prefix(dir).ok().map(Path::to_path_buf))
+        .collect();
+    blockers.extend(
+        scan_crate_sources(dir, &package.targets, &listed)
+            .into_iter()
+            .map(|b| as_sibling(b, &build_scripts, &siblings)),
+    );
     blockers.sort();
     blockers.dedup();
 
@@ -433,17 +563,18 @@ fn check_crate(
 }
 
 /// Measures the `.crate` archive size. Prefers Cargo's actual `cargo package --no-verify`
-/// output so threshold checks match crates.io's limit to the byte; falls back to a local
-/// tar+gzip estimate when Cargo cannot package the crate yet (for example because of an
-/// unpublished sibling dependency or an unversioned path dependency)
+/// output, with every published sibling patched in from the checkout, so threshold checks
+/// match crates.io's limit to the byte; falls back to a local tar+gzip estimate when Cargo
+/// cannot package the crate (offline with an index it has not cached, say)
 fn packed_size(
-    root: &Path,
+    krate: &Crate,
+    all: &[Crate],
     package: &Package,
     dir: &Path,
     lock: &Path,
     listed: &BTreeSet<PathBuf>,
 ) -> Result<u64> {
-    if let Some(exact) = cargo_crate_size(root, package) {
+    if let Some(exact) = cargo_crate_size(krate, all) {
         return Ok(exact);
     }
     estimated_packed_size(dir, lock, listed, &package.name, &package.version)
@@ -452,7 +583,7 @@ fn packed_size(
 /// Runs `cargo package --no-verify --allow-dirty --offline` into a temporary target
 /// directory and returns the exact byte length of the generated `.crate` archive when
 /// packaging succeeds
-fn cargo_crate_size(root: &Path, package: &Package) -> Option<u64> {
+fn cargo_crate_size(krate: &Crate, all: &[Crate]) -> Option<u64> {
     // keep scratch output under CARGO_TARGET_DIR when it exists so build artifacts stay off tmpfs
     let tmp = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
@@ -464,26 +595,7 @@ fn cargo_crate_size(root: &Path, package: &Package) -> Option<u64> {
                 .ok()
         })
         .or_else(|| tempfile::tempdir().ok())?;
-    let output = util::cargo()
-        .args([
-            "package",
-            "--no-verify",
-            "--allow-dirty",
-            "--offline",
-            "--target-dir",
-        ])
-        .arg(tmp.path())
-        .args(["-p", &package.name])
-        .current_dir(root)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let archive = tmp
-        .path()
-        .join("package")
-        .join(format!("{}-{}.crate", package.name, package.version));
+    let archive = publish::package(krate, all, tmp.path(), true).ok()?;
     std::fs::metadata(archive).ok().map(|m| m.len())
 }
 
@@ -551,16 +663,18 @@ fn is_rust(file: &Path) -> bool {
     file.extension().is_some_and(|e| e == "rs")
 }
 
-/// The files `cargo package` would put in `name`'s tarball, relative to its root
-fn list_files(root: &Path, name: &str) -> Result<BTreeSet<PathBuf>> {
+/// The files `cargo package` would put in the tarball of the crate at `manifest`, relative to
+/// its root
+fn list_files(manifest: &Path) -> Result<BTreeSet<PathBuf>> {
     let output = util::cargo()
-        .args(["package", "--list", "--allow-dirty", "-p", name])
-        .current_dir(root)
+        .args(["package", "--list", "--allow-dirty", "--manifest-path"])
+        .arg(manifest)
         .output()
-        .wrap_err_with(|| format!("running cargo package --list -p {name}"))?;
+        .wrap_err_with(|| format!("running cargo package --list for {}", manifest.display()))?;
     if !output.status.success() {
         bail!(
-            "cargo package --list -p {name} failed: {}",
+            "cargo package --list for {} failed: {}",
+            manifest.display(),
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -1446,8 +1560,12 @@ fn set_blocker_target(blocker: &mut Blocker, new_target: String) {
     match blocker {
         Blocker::OutsideCrate { target, .. }
         | Blocker::NotPackaged { target, .. }
+        | Blocker::Sibling { target, .. }
         | Blocker::TestOnly { target, .. } => *target = new_target,
-        Blocker::Unversioned { .. }
+        Blocker::NotPublishable
+        | Blocker::MissingField { .. }
+        | Blocker::InexactPin { .. }
+        | Blocker::Unversioned { .. }
         | Blocker::WildcardVersion { .. }
         | Blocker::TooLarge { .. } => {}
     }

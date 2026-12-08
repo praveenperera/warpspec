@@ -27,8 +27,14 @@
 # warpspec package lists them as optionalDependencies and runs the right one from a Node
 # shim (npm/README.md). npm trusts this workflow and its npm environment through OIDC, so
 # no token is stored; each publish skips versions npm already has, so "Re-run failed jobs"
-# finishes a partial release. Running the workflow by hand with
-# an existing published tag publishes only npm, from that release's archives.
+# finishes a partial release.
+#
+# crates.io gets every crate once npm is out, in the order `cargo xtask publish-order`
+# derives from the manifests, so `cargo install warpspec` and `cargo binstall warpspec` find
+# the release. crates.io trusts this workflow and its crates-io environment through OIDC the
+# same way, once each crate exists there (docs/releasing.md). Running the workflow by hand
+# with an existing published tag publishes only npm and crates.io, from that release's
+# archives and its tagged sources.
 #
 # Each archive holds the single warpspec binary (with the generator built in). warpspec checks on the
 # CPU with its built-in Cranelift JIT, so a check needs no cargo or C compiler; the NVIDIA GPU
@@ -38,8 +44,8 @@
 # Visual C++ redistributable.
 #
 # Pull requests that touch the release files, the npm packages or the CLI build and check the
-# archives, then pack and install the npm packages and run warpspec through them, without
-# uploading or publishing anything.
+# archives, then pack and install the npm packages and run warpspec through them, and install
+# warpspec from the packaged crates, without uploading or publishing anything.
 
 name: Release
 
@@ -78,14 +84,21 @@ on:
       - metal/**
       - ptx/**
       - trace/**
-      - model/*.rs
+      - store/**
       - kernels/**
+      # the rest of the published crates and the xtasks that package and publish them
+      - cachefile/**
+      - interp/**
+      - pcal/**
+      - tableau/**
+      - xtask/src/package_smoke.rs
+      - xtask/src/publish.rs
       - Cargo.toml
       - Cargo.lock
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing published release tag to publish to npm, such as v0.2.0
+        description: Existing published release tag to publish to npm and crates.io, such as v0.2.0
         required: true
         type: string
 
@@ -489,3 +502,70 @@ jobs:
 
       - name: Publish
         run: node npm/scripts/npm.mjs publish
+
+  # pull requests package every crate, install warpspec from the packages outside the
+  # checkout as `cargo install warpspec` would, and check a spec with the rustc runner it
+  # builds, so a crate that leaves out a file the install needs fails here, not on the tag
+  crates-smoke:
+    name: Install from the packaged crates
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Smoke-test the packaged install
+        run: cargo xtask package-smoke --work-dir "$RUNNER_TEMP/package-smoke"
+
+  # publishes every crate version crates.io doesn't have yet, in the order `cargo xtask
+  # publish-order` derives from the manifests, after the release and npm are out. crates.io
+  # trusts this workflow through OIDC, so no token is stored, and a crate already at this
+  # version is skipped, so "Re-run failed jobs" finishes a partial publish. Trusted
+  # publishing only adds versions to crates that exist: the first version of each crate goes
+  # up by hand and each crate then names this workflow as its trusted publisher
+  # (docs/releasing.md); until then the first step fails and names the missing crates
+  crates-publish:
+    name: Publish to crates.io
+    needs: [check-versions, publish-release, npm-publish]
+    # a manual run has no publish-release, while a failed build on a tag push must stop it
+    if: >-
+      !cancelled() && needs.check-versions.result == 'success'
+      && needs.npm-publish.result == 'success'
+      && (github.event_name == 'workflow_dispatch' || needs.publish-release.result == 'success')
+    runs-on: ubuntu-24.04
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/warpspec
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Publish order
+        run: cargo xtask publish-order
+
+      # before any token is requested: fails naming each crate crates.io doesn't have yet
+      - name: Check every crate exists on crates.io
+        run: cargo xtask publish --dry-run
+
+      - name: Authenticate with crates.io
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo xtask publish

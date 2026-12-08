@@ -16,17 +16,24 @@ fn make_crate(root: &Path, name: &str, extra_manifest: &str, lib_rs: &str) -> Pa
     let manifest = format!(
         "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
          description = \"package-check test fixture\"\nlicense = \"MIT\"\n\
-         {extra_manifest}\n[workspace]\n"
+         repository = \"https://example.com/p\"\n{extra_manifest}\n[workspace]\n"
     );
     write_file(&crate_dir.join("Cargo.toml"), manifest.as_bytes());
     write_file(&crate_dir.join("src/lib.rs"), lib_rs.as_bytes());
     crate_dir
 }
 
+/// The report on the crate at `dir`, which the reports on its path dependencies come beside
 fn check_single(dir: &Path) -> CrateReport {
-    let mut reports = check_workspace(dir).expect("check_workspace");
-    assert_eq!(reports.len(), 1);
-    reports.remove(0)
+    let name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("a crate dir");
+    let reports = check_workspace(dir).expect("check_workspace");
+    reports
+        .into_iter()
+        .find(|r| r.name == name)
+        .expect("a report on the crate")
 }
 
 #[test]
@@ -394,5 +401,102 @@ fn uses_exact_cargo_archive_size_at_ten_mib_threshold() {
         vec![Blocker::TooLarge {
             bytes: report.bytes,
         }]
+    );
+}
+
+/// A crate published beside its siblings must be publishable, carry the fields crates.io
+/// shows, and pin each sibling it depends on by path to that sibling's exact version
+#[test]
+fn reports_unpublishable_crates_missing_fields_and_inexact_pins() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let _dep = make_crate(tmp.path(), "p-sibling", "", "pub const D: i32 = 1;\n");
+    let caret = make_crate(
+        tmp.path(),
+        "p-caret",
+        "[dependencies]\np-sibling = { path = \"../p-sibling\", version = \"0.1.0\" }\n",
+        "pub const X: i32 = p_sibling::D;\n",
+    );
+    assert_eq!(
+        check_single(&caret).blockers,
+        vec![Blocker::InexactPin {
+            dependency: "p-sibling".to_owned(),
+            req: "^0.1.0".to_owned(),
+            version: "0.1.0".to_owned(),
+        }]
+    );
+    let exact = make_crate(
+        tmp.path(),
+        "p-exact",
+        "[dependencies]\np-sibling = { path = \"../p-sibling\", version = \"=0.1.0\" }\n",
+        "pub const X: i32 = p_sibling::D;\n",
+    );
+    assert_eq!(check_single(&exact).blockers, vec![]);
+
+    let bare = tmp.path().join("p-bare");
+    write_file(
+        &bare.join("Cargo.toml"),
+        b"[package]\nname = \"p-bare\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\npublish = false\n[workspace]\n",
+    );
+    write_file(&bare.join("src/lib.rs"), b"pub const V: i32 = 1;\n");
+    assert_eq!(
+        check_single(&bare).blockers,
+        vec![
+            Blocker::NotPublishable,
+            Blocker::MissingField {
+                field: "description"
+            },
+            Blocker::MissingField {
+                field: "repository"
+            },
+        ]
+    );
+}
+
+/// The build script may read a sibling the manifest declares, which it uses only when it is
+/// there; any other read outside the crate, or a declared sibling read from library code,
+/// stays a blocker
+#[test]
+fn a_declared_sibling_is_no_blocker_for_the_build_script_only() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let probe = |rel: &str| {
+        format!(
+            "fn main() {{\n    let root = std::path::PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"));\n    let _ = root.join({rel:?}).is_dir();\n}}\n"
+        )
+    };
+    let dir = make_crate(
+        tmp.path(),
+        "p-tree",
+        "build = \"build.rs\"\n[package.metadata.warpspec]\nsiblings = [\"../models\"]\n",
+        "pub const V: &str = include_str!(\"../../models/shared.txt\");\n",
+    );
+    write_file(&tmp.path().join("models/shared.txt"), b"shared\n");
+    write_file(&dir.join("build.rs"), probe("../models/gen").as_bytes());
+    let blockers = check_single(&dir).blockers;
+    assert!(
+        blockers.contains(&Blocker::Sibling {
+            file: "build.rs".into(),
+            line: 3,
+            target: "../models/gen".to_owned(),
+        }),
+        "{blockers:?}"
+    );
+    assert!(
+        blockers.contains(&Blocker::OutsideCrate {
+            file: "src/lib.rs".into(),
+            line: 1,
+            target: "../../models/shared.txt".to_owned(),
+        }),
+        "{blockers:?}"
+    );
+
+    write_file(&dir.join("build.rs"), probe("../elsewhere").as_bytes());
+    let blockers = check_single(&dir).blockers;
+    assert!(
+        blockers.contains(&Blocker::OutsideCrate {
+            file: "build.rs".into(),
+            line: 3,
+            target: "../elsewhere".to_owned(),
+        }),
+        "{blockers:?}"
     );
 }
