@@ -6690,9 +6690,9 @@ fn compile_staged(
         // each error with whether it is raised inside an action composition and its check index
         type Errs = Vec<(String, stage::Kind, bool, usize)>;
         let mut at: BTreeMap<(usize, usize, usize, usize), Errs> = BTreeMap::new();
-        for (i, (ok, np, nq, nf, ne, k, check_ix)) in b.err_at.iter().enumerate() {
+        for (ok, np, nq, nf, ne, k, check_ix) in &b.err_at {
             if b.dead || (*np, *nq, *nf, *ne) != full {
-                let composed = b.composed_err_from.is_some_and(|c| c <= i);
+                let composed = b.composed_from.is_some_and(|c| c <= *check_ix);
                 at.entry((*np, *nq, *nf, *ne)).or_default().push((
                     ok.clone(),
                     k.stopping(),
@@ -6726,9 +6726,8 @@ fn compile_staged(
             p.pre.truncate(np);
             p.post.truncate(nq);
             p.family.truncate(nf);
-            // err_at only grows, so the errors raised inside the composition come last
+            // errors raised inside the composition are ordered after pre-composition checks
             p.composed_from = oks.iter().position(|(_, _, composed, _)| *composed);
-            p.composed_err_from = None;
             p.checks = oks.into_iter().map(|(c, k, _, _)| (c, k)).collect();
             p.mult.clear();
             p.probe = true;

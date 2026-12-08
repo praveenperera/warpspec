@@ -1130,9 +1130,6 @@ pub struct Cx {
     /// The index in `checks` from which they are raised inside an action composition
     /// `A \\cdot B`, whose errors TLC raises as its general error (`COMPOSED_SITE`)
     pub composed_from: Option<usize>,
-    /// The index in `err_at` from which its errors are raised inside an action composition,
-    /// as `composed_from` is in `checks`
-    pub composed_err_from: Option<usize>,
     /// walking the conjuncts after an action of `A \\cdot B`, where TLC hands a composition's
     /// first successors to a vector that counts none as generated, so a composition there
     /// builds no ghost
@@ -5025,7 +5022,22 @@ impl<'a> Gen<'a> {
     /// Records a check whose code already carries its guards, past the memo's log
     fn push_check(&self, cx: &mut Cx, c: String, kind: Kind) {
         cx.unlogged += 1;
-        self.add_check(cx, None, c, kind, kind.overflows());
+        self.add_check(cx, None, c, kind, false);
+    }
+
+    /// As [`Self::push_check`], returning the check's index in `cx.checks`
+    fn push_check_ix(&self, cx: &mut Cx, c: String, kind: Kind) -> usize {
+        let key = (c.clone(), kind.class());
+        let before = cx.checks.len();
+        self.push_check(cx, c, kind);
+        if cx.checks.len() > before {
+            before
+        } else {
+            cx.check_ix
+                .get(&key)
+                .map(|(i, _, _)| *i)
+                .unwrap_or(before.saturating_sub(1))
+        }
     }
 
     // ---- booleans and integers ---------------------------------------------
@@ -9280,6 +9292,7 @@ impl<'a> Gen<'a> {
             _ => {
                 let n = cx.checks.len();
                 let ne = cx.err_at.len();
+                let nc = cx.cut.len();
                 let raised = cx.raised;
                 let logged: Vec<(usize, usize)> =
                     cx.logs.iter().map(|l| (l.entries.len(), l.count)).collect();
@@ -9291,7 +9304,13 @@ impl<'a> Gen<'a> {
                 WIDEN.with(|w| w.borrow_mut().truncate(widen));
                 cx.checks.truncate(n);
                 cx.err_at.truncate(ne);
+                cx.cut.truncate(nc);
                 cx.check_ix.retain(|_, (i, _, _)| *i < n);
+                for (_, _, err_ix) in cx.check_ix.values_mut() {
+                    if err_ix.is_some_and(|e| e >= ne) {
+                        *err_ix = None;
+                    }
+                }
                 cx.raised = raised;
                 for (l, (k, count)) in cx.logs.iter_mut().zip(logged) {
                     l.entries.truncate(k);
@@ -14748,6 +14767,7 @@ impl<'a> Gen<'a> {
     ) -> R<(T, V, V)> {
         let n = cx.checks.len();
         let ne = cx.err_at.len();
+        let nc = cx.cut.len();
         let raised = cx.raised;
         let logged: Vec<(usize, usize)> =
             cx.logs.iter().map(|l| (l.entries.len(), l.count)).collect();
@@ -14755,8 +14775,14 @@ impl<'a> Gen<'a> {
         let r = f(cx);
         cx.no_merge = was;
         let added: Vec<(String, Kind)> = cx.checks.drain(n..).collect();
-        cx.err_at.truncate(ne);
+        let added_err_at: Vec<_> = cx.err_at.drain(ne..).collect();
+        let added_cuts: Vec<_> = cx.cut.drain(nc..).collect();
         cx.check_ix.retain(|_, (i, _, _)| *i < n);
+        for (_, _, err_ix) in cx.check_ix.values_mut() {
+            if err_ix.is_some_and(|e| e >= ne) {
+                *err_ix = None;
+            }
+        }
         cx.raised = raised;
         for (l, (k, count)) in cx.logs.iter_mut().zip(logged) {
             l.entries.truncate(k);
@@ -14766,13 +14792,26 @@ impl<'a> Gen<'a> {
         let v = r?;
         let mut errs = Vec::new();
         let mut ambigs = Vec::new();
-        for (code, kind) in added {
+        for (code, _, _, _, _, kind, ix) in added_err_at {
+            if ix < n && (kind.is_cut() || kind.overflows()) {
+                ambigs.push(V::B(self.t(cx, "bool", format!("!({code})"))));
+            }
+        }
+        let mut remap = BTreeMap::new();
+        for (offset, (code, kind)) in added.into_iter().enumerate() {
             if kind.raises() {
                 errs.push(V::B(self.t(cx, "bool", format!("!({code})"))));
             } else if matches!(kind, Kind::Overflow(_)) {
                 ambigs.push(V::B(self.t(cx, "bool", format!("!({code})"))));
             } else {
-                self.push_check(cx, code, kind);
+                let new_ix = self.push_check_ix(cx, code, kind);
+                remap.insert(n + offset, new_ix);
+            }
+        }
+        for mut cut in added_cuts {
+            if let Some(&new_ix) = remap.get(&cut.ix) {
+                cut.ix = new_ix;
+                cx.cut.push(cut);
             }
         }
         Ok((v, self.any(cx, errs)?, self.any(cx, ambigs)?))
@@ -14862,6 +14901,7 @@ impl<'a> Gen<'a> {
     fn errors_apart<T>(&self, cx: &mut Cx, f: impl FnOnce(&mut Cx) -> R<T>) -> R<(T, V)> {
         let n = cx.checks.len();
         let ne = cx.err_at.len();
+        let nc = cx.cut.len();
         let raised = cx.raised;
         let logged: Vec<(usize, usize)> =
             cx.logs.iter().map(|l| (l.entries.len(), l.count)).collect();
@@ -14869,8 +14909,14 @@ impl<'a> Gen<'a> {
         let r = f(cx);
         cx.no_merge = was;
         let added: Vec<(String, Kind)> = cx.checks.drain(n..).collect();
-        cx.err_at.truncate(ne);
+        let added_err_at: Vec<_> = cx.err_at.drain(ne..).collect();
+        let added_cuts: Vec<_> = cx.cut.drain(nc..).collect();
         cx.check_ix.retain(|_, (i, _, _)| *i < n);
+        for (_, _, err_ix) in cx.check_ix.values_mut() {
+            if err_ix.is_some_and(|e| e >= ne) {
+                *err_ix = None;
+            }
+        }
         cx.raised = raised;
         for (l, (k, count)) in cx.logs.iter_mut().zip(logged) {
             l.entries.truncate(k);
@@ -14878,12 +14924,29 @@ impl<'a> Gen<'a> {
             l.count = count;
         }
         let v = r?;
+        for e in added_err_at {
+            if e.6 < n && !e.5.raises() {
+                let new_ei = cx.err_at.len();
+                if let Some((_, _, err_ix)) = cx.check_ix.values_mut().find(|(i, _, _)| *i == e.6) {
+                    *err_ix = Some(new_ei);
+                }
+                cx.err_at.push(e);
+            }
+        }
         let mut fails = Vec::new();
-        for (code, kind) in added {
+        let mut remap = BTreeMap::new();
+        for (offset, (code, kind)) in added.into_iter().enumerate() {
             if kind.raises() {
                 fails.push(V::B(self.t(cx, "bool", format!("!({code})"))));
             } else {
-                self.push_check(cx, code, kind);
+                let new_ix = self.push_check_ix(cx, code, kind);
+                remap.insert(n + offset, new_ix);
+            }
+        }
+        for mut cut in added_cuts {
+            if let Some(&new_ix) = remap.get(&cut.ix) {
+                cut.ix = new_ix;
+                cx.cut.push(cut);
             }
         }
         Ok((v, self.any(cx, fails)?))

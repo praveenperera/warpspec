@@ -196,11 +196,14 @@ impl<'a> Gen<'a> {
         let mut br = br;
         Ok(match v {
             V::C(CV::Bool(true)) => Some(br),
-            // errors, encoding overflows and effects run before a guard that never holds are
-            // still reached along the prefix before it
+            // errors, early/cut encoding overflows and effects run before a guard that never
+            // holds are still reached along the prefix before it
             V::C(CV::Bool(false))
                 if br.err_at.is_empty()
-                    && !br.checks.iter().any(|(_, k)| k.overflows())
+                    && !br
+                        .checks
+                        .iter()
+                        .any(|(_, k)| k.early_overflow() || k.is_cut())
                     && br.effects.run().is_empty()
                     && br.effects.start().is_empty() =>
             {
@@ -213,8 +216,8 @@ impl<'a> Gen<'a> {
                 None
             }
             V::C(CV::Bool(false)) => {
-                // promote any overflow checks not yet in err_at so the dead branch still stops
-                // the run wherever the prefix guards before this false guard hold
+                // promote any early/cut overflow checks not yet in err_at so the dead branch
+                // still stops the run wherever the prefix guards before this false guard hold
                 let pos = (
                     br.pre.len(),
                     br.post.len(),
@@ -222,7 +225,7 @@ impl<'a> Gen<'a> {
                     br.effects.run().len(),
                 );
                 for (i, (code, kind)) in br.checks.iter().enumerate() {
-                    if kind.overflows()
+                    if (kind.early_overflow() || kind.is_cut())
                         && code != "true"
                         && !br
                             .err_at
@@ -349,12 +352,11 @@ impl<'a> Gen<'a> {
         let in_init = br.when == crate::rt::When::Init;
         // a primed variable read before Next assigns it is the spec's error wherever the read
         // is reached, as TLC finds it on the first state it expands; an error reached after an
-        // earlier sequence cut in the same expression may only be reached because the cut-short
-        // sequence folded differently, so keep the cut check ahead of the error
-        let has_prior_cut = br.checks[mark.0..].iter().any(|(_, k)| k.is_cut())
-            || br.err_at[mark.1..]
-                .iter()
-                .any(|(_, _, _, _, _, k, _)| k.is_cut());
+        // earlier raised sequence cut in the same expression may only be reached because the
+        // cut-short sequence folded differently, so keep the cut check ahead of the error
+        let has_prior_cut = br.err_at[mark.1..]
+            .iter()
+            .any(|(_, _, _, _, _, k, _)| k.is_cut());
         let guarded = br.witness
             || overflow
             || in_init
@@ -1510,7 +1512,6 @@ impl<'a> Gen<'a> {
         let inner = br.cdot_inner;
         let mut br = br;
         br.composed_from.get_or_insert(br.checks.len());
-        br.composed_err_from.get_or_insert(br.err_at.len());
         br.no_family = true;
         br.act.fixed = true;
         let before = std::mem::take(&mut br.assigns);
