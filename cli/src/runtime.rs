@@ -624,11 +624,38 @@ pub(crate) fn is_owned_tree(
     }
 }
 
-/// Runtime sources a 0.2 `gpu-src/` tree holds at paths this layout moved: the files host,
-/// cuda and metal share now live in the warpspec-store crate, and host's own models in
-/// `host/src/shared/`
-const MOVED_02_FILES: &[&str] = &[
+/// Every file 0.2.0 and 0.2.1 wrote into a `models/<key>/gpu-src/` tree besides its PTX: the
+/// runtime sources their `cli/build.rs` embedded. Frozen here, as this release embeds other
+/// sources at other paths (and a crates.io build embeds no `kernels/`)
+const GPU_SRC_02_FILES: &[&str] = &[
+    "gen/modules/Bags.tla",
+    "host/Cargo.lock",
+    "host/Cargo.toml",
+    "host/src/checkpoint.rs",
+    "host/src/continue_check.rs",
+    "host/src/coverage.rs",
+    "host/src/dfid.rs",
+    "host/src/dump.rs",
+    "host/src/explore.rs",
+    "host/src/fair.rs",
+    "host/src/generated.rs",
+    "host/src/lamport.rs",
+    "host/src/lib.rs",
+    "host/src/liveness.rs",
+    "host/src/main.rs",
     "host/src/memory.rs",
+    "host/src/model_abi.rs",
+    "host/src/rt.rs",
+    "host/src/simulate.rs",
+    "host/src/spill.rs",
+    "host/src/spill/cpu.rs",
+    "host/src/spill/gpu.rs",
+    "host/src/trace.rs",
+    "kernels/Cargo.lock",
+    "kernels/Cargo.toml",
+    "kernels/rust-toolchain.toml",
+    "kernels/src/lib.rs",
+    "kernels/src/models.rs",
     "model/cset.rs",
     "model/ewd998.rs",
     "model/fair.rs",
@@ -648,16 +675,9 @@ pub(crate) fn is_owned_gpu_src_tree(dir: &Path, stamped: bool) -> bool {
     if stamped {
         return false;
     }
-    // pre-`v1/` legacy `gpu-src/` had no manifest: accept only paths matching embedded `FILES`
-    // plus `kernels/ptx/*.ptx`, rejecting any extra `.rs` files such as `experiment.rs`
-    if !EMBEDDED {
-        return false;
-    }
-    let allowed_files: BTreeSet<&str> = FILES
-        .iter()
-        .map(|(rel, _)| *rel)
-        .chain(MOVED_02_FILES.iter().copied())
-        .collect();
+    // pre-`v1/` legacy `gpu-src/` had no manifest: accept only the paths 0.2 wrote plus
+    // `kernels/ptx/*.ptx`, rejecting any extra `.rs` files such as `experiment.rs`
+    let allowed_files: BTreeSet<&str> = GPU_SRC_02_FILES.iter().copied().collect();
     let mut allowed_dirs: BTreeSet<String> = BTreeSet::new();
     for rel in &allowed_files {
         let mut cur = *rel;
@@ -1222,7 +1242,7 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::{
-        BUNDLED_FILES, FILES, MOVED_02_FILES, Step, TreeKind, bundled, bundled_file,
+        BUNDLED_FILES, FILES, GPU_SRC_02_FILES, Step, TreeKind, bundled, bundled_file,
         embedded_tree_manifest, hash, install, is_complete, is_owned_gpu_src_tree, is_owned_tree,
         render_tree_manifest, shared, shared_file, write_files, write_gpu_src_manifest, write_into,
     };
@@ -1614,11 +1634,13 @@ mod tests {
             Provenance::Layout
         ));
 
-        // a 0.2 gpu-src, with no manifest, holds the shared sources at their old paths
+        // a 0.2 gpu-src, with no manifest, holds 0.2's sources, kernels/ included, and its PTX
         let legacy = dir.path().join("legacy-gpu-src");
-        write_into(&legacy).unwrap();
-        for moved in MOVED_02_FILES {
-            let path = legacy.join(moved);
+        for rel in GPU_SRC_02_FILES
+            .iter()
+            .chain(&["kernels/ptx/tla_gpu.sm_120.ptx"])
+        {
+            let path = legacy.join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "// 0.2\n").unwrap();
         }
