@@ -739,3 +739,89 @@ fn sparse_member_enumeration_follows_tlcs_string_order() {
         "{v}"
     );
 }
+
+/// A runtime `SUBSET` family loop whose body forks into multiple disjuncts folds them into an
+/// inner arm odometer level, visiting `(member_0, arm_0), (member_0, arm_1), (member_1, arm_0),
+/// ...` in TLC's per-member order. Here `{1}` precedes `{2}` in TLC's `elementsNormalized`
+/// order, so `arm 1` (`a = {1} /\ x' = 2`) runs before `arm 0` (`a = {2} /\ x' = 1`): under
+/// `VIEW <<phase, x # 0>>`, TLC keeps `x = 2` and fails `Inv == x # 2` (exit 12); without the
+/// VIEW, `BothFail == x = 0` first fails on `x = 2`
+#[test]
+fn folded_family_arms_preserve_tlc_per_member_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "\
+---- MODULE FoldedFamilyOrder ----
+EXTENDS Naturals
+VARIABLES s, x, phase
+vars == <<s, x, phase>>
+Init == s = 1..6 /\\ x = 0 /\\ phase = 0
+Step == /\\ phase = 0
+        /\\ phase' = 1
+        /\\ UNCHANGED s
+        /\\ \\E a \\in SUBSET s :
+             \\/ (a = {2} /\\ x' = 1)
+             \\/ (a = {1} /\\ x' = 2)
+Hold == phase = 1 /\\ UNCHANGED vars
+Next == Step \\/ Hold
+TypeOK == s \\subseteq 1..6 /\\ x \\in 0..2 /\\ phase \\in 0..1
+V == <<phase, x # 0>>
+Inv == x # 2
+BothFail == x = 0
+====
+";
+    let view_cfg =
+        "INIT Init\nNEXT Next\nVIEW V\nINVARIANT TypeOK\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let trace_cfg =
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT BothFail\nCHECK_DEADLOCK FALSE\n";
+    let spec = dir.path().join("FoldedFamilyOrder.tla");
+    let vcfg = dir.path().join("View.cfg");
+    let tcfg = dir.path().join("Trace.cfg");
+    std::fs::write(&spec, tla).unwrap();
+    std::fs::write(&vcfg, view_cfg).unwrap();
+    std::fs::write(&tcfg, trace_cfg).unwrap();
+
+    for backend in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&vcfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "view {backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "view {backend}: {v}");
+        assert_eq!(
+            trace_of(&v, "x"),
+            [json!(0), json!(2)],
+            "view {backend}: {v}"
+        );
+
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&tcfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "trace {backend}: {v}");
+        assert_eq!(
+            v["violation"]["property"], "BothFail",
+            "trace {backend}: {v}"
+        );
+        assert_eq!(
+            trace_of(&v, "x"),
+            [json!(0), json!(2)],
+            "trace {backend}: {v}"
+        );
+    }
+}

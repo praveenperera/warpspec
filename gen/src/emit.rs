@@ -2102,9 +2102,10 @@ pub mod live {{
             order.push(k);
         }
     }
-    // the atoms evaluated on every step share one block; one evaluated only on a real
-    // transition reads what is already in it, in a block of its own
+    // the atoms evaluated on every step share one block; consecutive atoms evaluated only on
+    // a real transition share one `if real` block that reads what is already in `shared`
     let mut shared = Block::default();
+    let mut real_block: Option<Block> = None;
     for &k in &order {
         let (stmts, h, oks) = &l.step[k];
         let oks: Vec<String> = oks.iter().map(|(c, _)| c.clone()).collect();
@@ -2112,11 +2113,16 @@ pub mod live {{
         roots.extend(oks.iter().map(|c| c.as_str()));
         // TLC checks a PROPERTY's [][A]_v only on the transitions it generates
         let real_only = l.real_only.get(k).copied().unwrap_or(false);
-        let mut own = shared.clone();
         let (block, ind) = if real_only {
-            writeln!(o, "        if real {{").unwrap();
-            (&mut own, "            ")
+            if real_block.is_none() {
+                writeln!(o, "        if real {{").unwrap();
+                real_block = Some(shared.clone());
+            }
+            (real_block.as_mut().unwrap(), "            ")
         } else {
+            if real_block.take().is_some() {
+                writeln!(o, "        }}").unwrap();
+            }
             (&mut shared, "        ")
         };
         for st in needed(stmts, &roots) {
@@ -2142,11 +2148,31 @@ pub mod live {{
             k % 64
         )
         .unwrap();
-        if real_only {
-            writeln!(o, "        }}").unwrap();
-        }
+    }
+    if real_block.take().is_some() {
+        writeln!(o, "        }}").unwrap();
     }
     writeln!(o, "        0\n    }}\n").unwrap();
+
+    // Emit consecutive fault checks sharing the same `FAULT_*` code as one branch so cold
+    // fault paths stay compact and match the first failing check's code exactly
+    let emit_fault_runs = |o: &mut String, ind: &str, block: &Block, oks: &[(String, Kind)]| {
+        let mut i = 0;
+        while i < oks.len() {
+            let code = fault_code(oks[i].1);
+            let mut run = Vec::new();
+            while i < oks.len() && fault_code(oks[i].1) == code {
+                run.push(block.rename(&oks[i].0));
+                i += 1;
+            }
+            writeln!(
+                o,
+                "{ind}if !({}) {{\n{ind}    return {code};\n{ind}}}",
+                conj(&run),
+            )
+            .unwrap();
+        }
+    };
 
     // step_fault: the [][A]_v conjuncts' checks again, told apart, on the cold path a run
     // takes once `step` reported one of them raised an error
@@ -2157,22 +2183,19 @@ pub mod live {{
     pub fn step_fault(s: &State, t: &State) -> u32 {{"
     )
     .unwrap();
+    let mut fault_block = Block::default();
     for &k in &order[..actions] {
         let (stmts, _, oks) = &l.step[k];
+        if oks.is_empty() {
+            continue;
+        }
         let roots: Vec<&str> = oks.iter().map(|(c, _)| c.as_str()).collect();
-        writeln!(o, "        {{").unwrap();
         for st in needed(stmts, &roots) {
-            writeln!(o, "            {st}").unwrap();
+            if let Some(st) = fault_block.push(&st) {
+                writeln!(o, "        {st}").unwrap();
+            }
         }
-        for (c, kind) in oks {
-            writeln!(
-                o,
-                "            if !{c} {{\n                return {};\n            }}",
-                fault_code(*kind)
-            )
-            .unwrap();
-        }
-        writeln!(o, "        }}").unwrap();
+        emit_fault_runs(o, "        ", &fault_block, oks);
     }
     writeln!(o, "        0\n    }}\n").unwrap();
 
@@ -2193,18 +2216,14 @@ pub mod live {{
                 return;
             }
             let roots: Vec<&str> = oks.iter().map(|(c, _)| c.as_str()).collect();
+            let mut block = Block::default();
             writeln!(o, "        if k == {k} {{").unwrap();
             for st in needed(stmts, &roots) {
-                writeln!(o, "            {st}").unwrap();
+                if let Some(st) = block.push(&st) {
+                    writeln!(o, "            {st}").unwrap();
+                }
             }
-            for (c, kind) in oks {
-                writeln!(
-                    o,
-                    "            if !{c} {{\n                return {};\n            }}",
-                    fault_code(*kind)
-                )
-                .unwrap();
-            }
+            emit_fault_runs(o, "            ", &block, oks);
             writeln!(o, "        }}").unwrap();
         };
     for (k, (_, oks)) in l.state.iter().enumerate() {

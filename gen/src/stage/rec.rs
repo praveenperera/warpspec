@@ -271,7 +271,7 @@ struct Outer {
     conds: Vec<String>,
     cse: HashMap<String, String>,
     cache: HashMap<String, V>,
-    memo: HashMap<String, Memo>,
+    memo: Option<std::rc::Rc<HashMap<String, Memo>>>,
     guard_tmps: HashMap<String, String>,
     check_floor: usize,
     no_merge: bool,
