@@ -70,7 +70,6 @@ const JAVA_DIFFERS: &[(&str, &str)] = &[
     ("Bitwise", "|"),
     ("Bitwise", "shiftR"),
     ("Bitwise", "Not"),
-    ("SequencesExt", "LongestCommonPrefix"),
 ];
 
 /// A spec and its cfg, ready to check
@@ -112,6 +111,9 @@ pub struct Program {
     pub(crate) conjuncts: Vec<crate::early::Conjunct>,
     pub(crate) action_constraints: Vec<Expr>,
     pub(crate) view: Option<Expr>,
+    /// Whether Init, Next, the VIEW, the fairness or a temporal PROPERTY reaches one of TLC's
+    /// runtime operators, whose effects or values depend on when TLC evaluates them
+    pub(crate) live_runtime: bool,
     pub(crate) symmetry: Option<Expr>,
     /// How the temporal PROPERTIES are checked under `symmetry`
     pub(crate) symmetry_liveness: SymmetryLiveness,
@@ -1007,11 +1009,7 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
                 .map_or(key.1, |n| (*n).to_string());
             let new_set: BTreeSet<String> = set
                 .into_iter()
-                .map(|v| {
-                    renamed_here
-                        .get(v.as_str())
-                        .map_or(v, |n| (*n).to_string())
-                })
+                .map(|v| renamed_here.get(v.as_str()).map_or(v, |n| (*n).to_string()))
                 .collect();
             scope.apart.insert((key.0, new_key_name), new_set);
         }
@@ -2581,6 +2579,26 @@ impl<'a> Loader<'a> {
                 .iter()
                 .chain(&action_constraints)
                 .any(calls_runtime);
+        let live_runtime = {
+            let leaf = |bi: &Bi| {
+                matches!(
+                    bi,
+                    Bi::TlcGet
+                        | Bi::TlcSet
+                        | Bi::RandomElement
+                        | Bi::Print
+                        | Bi::PrintT
+                        | Bi::JavaTime
+                ) || matches!(bi, Bi::Java(j) if j.reach() != Reach::Pure)
+            };
+            let hit = ops_reaching(&ops, leaf);
+            init.iter()
+                .chain([&next])
+                .chain(&view)
+                .chain(&fairness)
+                .chain(temporal.iter().map(|t| &t.expr))
+                .any(|e| expr_reaches(e, &hit, leaf))
+        };
         let on_full = match runtime || view.is_some() || symmetry.is_some() {
             true => OnFull::Stop,
             false => OnFull::EndOfLevel,
@@ -2615,6 +2633,7 @@ impl<'a> Loader<'a> {
             conjuncts,
             action_constraints,
             view,
+            live_runtime,
             symmetry,
             symmetry_liveness: opts.symmetry_liveness,
             assumes,

@@ -8,6 +8,13 @@
 //! successors are all generated, so no atom TLC evaluates before the search stops goes
 //! unevaluated here; an error in one is TLC's, which it words its own way, so the
 //! interpreter declines the spec rather than word it
+//!
+//! Under a VIEW a node stands for every state of its view, the first the search kept, and a
+//! step to a state of a view already kept is an edge to that view's node. TLC keeps an edge
+//! per successor there, so the graph does too: each step's atoms are read on the successor
+//! Next generated, as are the state atoms a tableau reads, which TLC tests on each successor
+//! rather than on the state its view stands for, and only an edge repeating an earlier one's
+//! atoms to the same node (and, where a tableau reads them, its successor) is dropped
 
 use std::rc::Rc;
 
@@ -36,14 +43,29 @@ pub(crate) struct Recorder<'p> {
     pub ebits: Vec<u64>,
     pub ew: usize,
     pub labels: Vec<Option<Label>>,
-    /// The successors of the state being expanded so far, with their actions
-    pending: Vec<(u32, Option<Label>)>,
+    /// Whether the graph is one of views
+    pub view: bool,
+    /// Under a VIEW with a tableau reading a state atom, `dw` words per edge of the atoms of
+    /// [`Plan::tableau_atoms`] on the successor the step reached; else 0 and empty
+    pub dbits: Vec<u64>,
+    pub dw: usize,
+    /// Under a VIEW, whether each edge's step reached the state its target stands for rather
+    /// than another of its view; else empty
+    pub own: Vec<bool>,
+    /// The successors of the state being expanded so far, with their actions and, under a
+    /// VIEW, the state each reached
+    pending: Vec<(u32, Option<Label>, Option<List<Value>>)>,
 }
 
 impl<'p> Recorder<'p> {
-    pub fn new(plan: Plan<'p>) -> Self {
+    pub fn new(plan: Plan<'p>, view: bool) -> Self {
         let sw = plan.state.len().div_ceil(64).max(1);
         let ew = plan.step.len().div_ceil(64).max(1);
+        let dw = if view && !plan.tableau_atoms.is_empty() {
+            sw
+        } else {
+            0
+        };
         Recorder {
             plan,
             states: Vec::new(),
@@ -55,6 +77,10 @@ impl<'p> Recorder<'p> {
             ebits: Vec::new(),
             ew,
             labels: Vec::new(),
+            view,
+            dbits: Vec::new(),
+            dw,
+            own: Vec::new(),
             pending: Vec::new(),
         }
     }
@@ -73,7 +99,13 @@ impl<'p> Recorder<'p> {
             + grows(&self.off, states)
             + grows(&self.dst, edges)
             + grows(&self.ebits, edges * self.ew)
-            + grows(&self.labels, edges);
+            + grows(&self.labels, edges)
+            + grows(&self.dbits, edges * self.dw)
+            + if self.view {
+                grows(&self.own, edges)
+            } else {
+                0
+            };
         if growth == 0 {
             return Ok(());
         }
@@ -101,25 +133,36 @@ impl<'p> Recorder<'p> {
     }
 
     /// Records the step Next generated from state `from` to kept state `to`, through the
-    /// action `label`
-    pub fn edge(&mut self, from: u32, to: u32, label: Label) {
+    /// action `label`; under a VIEW `reached` builds the state the step reached, which may be
+    /// another of `to`'s view
+    pub fn edge(
+        &mut self,
+        from: u32,
+        to: u32,
+        label: Label,
+        reached: impl FnOnce() -> List<Value>,
+    ) {
         debug_assert_eq!(from as usize + 1, self.off.len());
-        self.pending.push((to, Some(label)));
+        let reached = self.view.then(reached);
+        self.pending.push((to, Some(label), reached));
     }
 
     /// Ends the expansion of state `from`, whose successors are all generated: its edges, the
     /// stuttering step among them, with their step atoms evaluated
     pub fn expanded(&mut self, m: &Machine<'p>, from: u32) -> R<()> {
         debug_assert_eq!(from as usize + 1, self.off.len());
+        if self.view {
+            return self.expanded_views(m, from);
+        }
         let mut out = std::mem::take(&mut self.pending);
         // a step reached through several actions is one edge, named by the first; the
         // stuttering step is named by none, unless an action leaves the state as it was
-        out.push((from, None));
-        out.sort_by_key(|&(t, _)| t);
-        out.dedup_by_key(|&mut (t, _)| t);
+        out.push((from, None, None));
+        out.sort_by_key(|&(t, ..)| t);
+        out.dedup_by_key(|&mut (t, ..)| t);
         self.room(m, 1, out.len())?;
         let s = self.states[from as usize].clone();
-        for (t, label) in out {
+        for (t, label, _) in out {
             let at = self.ebits.len();
             self.ebits.resize(at + self.ew, 0);
             let tv = self.states[t as usize].clone();
@@ -135,6 +178,67 @@ impl<'p> Recorder<'p> {
         Ok(())
     }
 
+    /// [`Self::expanded`] under a VIEW: an edge per successor, in the order Next generated
+    /// them and the stutter after them, each with its step atoms read on the successor it
+    /// reached, as is each tableau atom. Edges to one node keep that order, and one with an
+    /// earlier one's atoms, and successor where a tableau reads it, adds nothing
+    fn expanded_views(&mut self, m: &Machine<'p>, from: u32) -> R<()> {
+        let mut out = std::mem::take(&mut self.pending);
+        let s = self.states[from as usize].clone();
+        out.push((from, None, Some(s.clone())));
+        out.sort_by_key(|&(t, ..)| t);
+        let (ew, dw) = (self.ew, self.dw);
+        // each successor's step and tableau atoms, every one evaluated as TLC evaluates them
+        let mut bits = vec![0u64; out.len() * (ew + dw)];
+        for (i, (_, _, reached)) in out.iter().enumerate() {
+            let t = reached
+                .as_ref()
+                .expect("under a VIEW each edge keeps its successor");
+            let row = &mut bits[i * (ew + dw)..(i + 1) * (ew + dw)];
+            for &k in &self.plan.used_step {
+                if eval_step(m, &self.plan.step[k], &s, t)? {
+                    row[k / 64] |= 1 << (k % 64);
+                }
+            }
+            if dw > 0 {
+                for &k in &self.plan.tableau_atoms {
+                    if eval_state(m, &self.plan.state[k], t)? {
+                        row[ew + k / 64] |= 1 << (k % 64);
+                    }
+                }
+            }
+        }
+        let row = |i: usize| &bits[i * (ew + dw)..(i + 1) * (ew + dw)];
+        let mut kept: Vec<usize> = Vec::with_capacity(out.len());
+        let mut group = 0;
+        for i in 0..out.len() {
+            if kept.last().is_some_and(|&j| out[j].0 != out[i].0) {
+                group = kept.len();
+            }
+            let repeats = kept[group..]
+                .iter()
+                .any(|&j| row(j) == row(i) && (dw == 0 || out[j].2 == out[i].2));
+            if !repeats {
+                kept.push(i);
+            }
+        }
+        self.room(m, 1, kept.len())?;
+        for i in kept {
+            let (t, label, reached) = &out[i];
+            let reached = reached
+                .as_ref()
+                .expect("under a VIEW each edge keeps its successor");
+            let r = row(i);
+            self.ebits.extend_from_slice(&r[..ew]);
+            self.dbits.extend_from_slice(&r[ew..]);
+            self.own.push(*reached == self.states[*t as usize]);
+            self.dst.push(*t);
+            self.labels.push(label.clone());
+        }
+        self.off.push(self.dst.len());
+        Ok(())
+    }
+
     pub fn state_bit(&self, s: u32, atom: usize) -> bool {
         self.sbits[s as usize * self.sw + atom / 64] >> (atom % 64) & 1 != 0
     }
@@ -143,13 +247,26 @@ impl<'p> Recorder<'p> {
         self.ebits[e * self.ew + atom / 64] >> (atom % 64) & 1 != 0
     }
 
+    /// Under a VIEW whose tableau reads state atoms, tableau atom `atom` on the successor
+    /// edge `e`'s step reached
+    pub fn reached_bit(&self, e: usize, atom: usize) -> bool {
+        self.dbits[e * self.dw + atom / 64] >> (atom % 64) & 1 != 0
+    }
+
+    /// Whether edge `e`'s step reached the state its target stands for, rather than another
+    /// of its view
+    pub fn reaches_own(&self, e: usize) -> bool {
+        self.own.get(e).is_none_or(|&o| o)
+    }
+
     /// State `s`'s edges, as indices into `dst`
     pub fn edges(&self, s: u32) -> std::ops::Range<usize> {
         self.off[s as usize]..self.off[s as usize + 1]
     }
 
-    /// The edge from `s` to `t`
+    /// The edge from `s` to `t`, of a graph that is not one of views
     pub fn edge_between(&self, s: u32, t: u32) -> Option<usize> {
+        debug_assert!(!self.view);
         let r = self.edges(s);
         self.dst[r.clone()]
             .binary_search(&t)
