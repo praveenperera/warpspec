@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-An explicit-state model checker for TLA+. `warpspec` compiles a spec and its TLC config into a native model and searches every reachable state on all CPU cores, on an Apple silicon GPU through Metal, or on an NVIDIA GPU. It reports TLC's distinct states, generated states and search depth, and exits with TLC's exit codes. It is in early alpha (v0.3.1), so the CLI, the generated code and the supported TLA+ subset are still changing.
+An explicit-state model checker for TLA+. `warpspec` compiles a spec and its TLC config into a native model and searches every reachable state on all CPU cores, an Apple silicon GPU through Metal, or an NVIDIA GPU. It reports TLC's distinct states, generated states and search depth, and exits with TLC's exit codes. It's in early alpha (v0.3.1), so the CLI, generated code and supported TLA+ subset are still changing.
 
 ## Install
 
@@ -34,9 +34,9 @@ cargo binstall warpspec
 cargo install --locked warpspec
 ```
 
-A source build needs stable Rust 1.97 or newer (for Cranelift) and no C compiler. It is the same binary as a release, except that `WARPSPEC_CUDA_BACKEND=oxide` is unavailable: the cuda-oxide kernel crate isn't published, so only a build from a checkout of this repository has it. The default NVIDIA path, which writes PTX, works either way.
+A source build needs stable Rust 1.97 or newer (for Cranelift) and no C compiler. It's the same binary as a release except that `WARPSPEC_CUDA_BACKEND=oxide` isn't available. The cuda-oxide kernel crate isn't published, so only a build from a checkout of this repository has it. The default NVIDIA path, which writes PTX, works either way.
 
-`install.sh` takes `--to DIR` to pick the install directory and `--skill-dir DIR` (such as `~/.claude/skills`) to install the [agent skill](skills/warpspec/SKILL.md) too; `install.ps1` takes `-To` and `-SkillDir`.
+`install.sh` takes `--to DIR` to pick the install directory and `--skill-dir DIR` (such as `~/.claude/skills`) to install the [agent skill](skills/warpspec/SKILL.md). `install.ps1` takes `-To` and `-SkillDir`.
 
 The repository is also a GitHub Action that installs the release binaries, checks their SHA-256 and puts `warpspec` on `PATH` ([docs/github-action.md](docs/github-action.md)):
 
@@ -50,7 +50,7 @@ The repository is also a GitHub Action that installs the release binaries, check
 
 | Check | Needs |
 |---|---|
-| CPU | Nothing else. A small model runs on the in-process tier-0 interpreter and a larger one on the Cranelift JIT, liveness included |
+| CPU | Nothing else. Small models run on the in-process tier-0 interpreter and larger ones on the Cranelift JIT, liveness included |
 | Apple silicon GPU | macOS 15 or later. No Rust toolchain or Xcode |
 | NVIDIA GPU | The NVIDIA driver. Older GPUs and models the PTX emitter refuses use NVRTC, which `warpspec install-nvrtc` downloads |
 | `--cpu-backend rustc` | A stable Rust toolchain from [rustup.rs](https://rustup.rs), plus the Visual Studio C++ build tools on Windows |
@@ -72,7 +72,7 @@ Model checking completed. No error has been found.
 The depth of the complete state graph search is 5.
 ```
 
-The cfg defaults to the `.cfg` beside the spec. `CommunityModules`, `TLCExt` and `Randomization` are built in, and `--lib DIR` adds more. `--json` prints one object that follows [a JSON Schema](docs/schema/check-v1.json), and coding agents can use [skills/warpspec/SKILL.md](skills/warpspec/SKILL.md). Without `--cpu` or `--gpu`, a check uses the GPU when the model can run there and says why when it can't. Violations print a shortest counterexample, liveness included, and `VIEW` and `SYMMETRY` work. [docs/cli.md](docs/cli.md) has every option and exit code.
+The cfg defaults to the `.cfg` beside the spec. `CommunityModules`, `TLCExt` and `Randomization` are built in, and `--lib DIR` adds more. `--json` prints one object matching [the JSON Schema](docs/schema/check-v1.json). Coding agents can use [skills/warpspec/SKILL.md](skills/warpspec/SKILL.md). Without `--cpu` or `--gpu`, a check uses the GPU when the model can run there and says why when it can't. Violations print a shortest counterexample, liveness included, and `VIEW` and `SYMMETRY` work. [docs/cli.md](docs/cli.md) has every option and exit code.
 
 ## Commands
 
@@ -96,11 +96,11 @@ warpspec pcal -wf -termination Spec.tla
 warpspec conform Spec.tla Spec.cfg run.jsonl
 ```
 
-`warpspec cache status`, `clean` and `prune` report and trim the cache of generated models, compiled code and GPU kernels (kept to 128 MiB by default via `WARPSPEC_CACHE_MAX`, trimmed when a check that wrote to it finishes; the cargo build directory a rustc check just compiled in, downloaded `nvrtc/` and what releases before 0.3 wrote are never evicted by that check). See [docs/cli.md](docs/cli.md) for all of these.
+`warpspec cache status`, `clean` and `prune` report and trim the cache of generated models, compiled code and GPU kernels. The cache is kept to 128 MiB by default via `WARPSPEC_CACHE_MAX` and trimmed when a check that wrote to it finishes. That check never evicts the cargo build directory a rustc check just compiled in, downloaded `nvrtc/` or what releases before 0.3 wrote. See [docs/cli.md](docs/cli.md) for all of these.
 
 ## Benchmarks
 
-Search time on an NVIDIA RTX 5090 and a 24-core Intel Core Ultra 7 270K Plus, without compile time. These were measured with the earlier rustc-compiled CPU runner and Rust-compiled GPU kernels, and the state counts match TLC's wherever TLC has them.
+Search time on an NVIDIA RTX 5090 and a 24-core Intel Core Ultra 7 270K Plus, without compile time. These numbers come from the earlier rustc-compiled CPU runner and Rust-compiled GPU kernels, and state counts match TLC's wherever TLC has them.
 
 | Model | Distinct states | TLC (24 workers) | CPU (24 threads) | GPU (RTX 5090) |
 |---|---:|---:|---:|---:|
@@ -110,13 +110,13 @@ Search time on an NVIDIA RTX 5090 and a 24-core Intel Core Ultra 7 270K Plus, wi
 | KeyValueStore `MCKVSSafetyLarge` (SYMMETRY) | 594,616,815 | not run | not run | 3.93 s |
 | EWD998, N = 4, pending ≤ 5, compact visited set | 2,127,805,446 | not run | not run | 3.91 s |
 
-Of the 191 exhaustive-search models in [tlaplus/Examples](https://github.com/tlaplus/Examples), 174 check with TLC's verdict and counts on 4 CPU threads within 120 s (122/122 of the ≤ 5 s models and 161/161 of the ≤ 60 s models, including `EWD998ChanTrace` via `warpspec tlc -fp 0` and `MCDieHardest` under `--threads 1`), and none gives a count or verdict that differs from TLC's. [docs/benchmarks.md](docs/benchmarks.md) has the methodology, the Metal and liveness numbers, and the per-model breakdown.
+Of the 191 exhaustive-search models in [tlaplus/Examples](https://github.com/tlaplus/Examples), 174 check with TLC's verdict and counts on 4 CPU threads within 120 s, and none gives a different count or verdict from TLC. That covers 122/122 of the ≤ 5 s models and 161/161 of the ≤ 60 s models, including `EWD998ChanTrace` via `warpspec tlc -fp 0` and `MCDieHardest` under `--threads 1`. [docs/benchmarks.md](docs/benchmarks.md) has the methodology, Metal and liveness numbers, and the per-model breakdown.
 
 ## Limitations
 
-- Each variable needs a finite type, from a `TypeOK`-style invariant or inferred from `Init` and `Next`. A value outside it stops the run instead of being checked wrongly.
-- Unsupported constructs stop at generation with the construct named.
-- The GPU runs breadth-first search and `--simulate`. `--continue`, `--dfid`, `--checkpoint`, `--coverage`, liveness under a `VIEW` and TLC's runtime operators run on the CPU, and some liveness models fall back to it.
+- Each variable needs a finite type, from a `TypeOK`-style invariant or inferred from `Init` and `Next`. A value outside that type stops the run instead of being checked wrongly.
+- Unsupported constructs stop at generation and name the construct.
+- The GPU runs breadth-first search and `--simulate`. `--continue`, `--dfid`, `--checkpoint`, `--coverage`, liveness under a `VIEW` and TLC's runtime operators run on the CPU, and some liveness models fall back to the CPU.
 - TLC's state counters while states are explored, such as `TLCGet("distinct")`, are refused.
 
 More in [docs/](docs): [cli.md](docs/cli.md), [architecture.md](docs/architecture.md), [benchmarks.md](docs/benchmarks.md), [syntax.md](docs/syntax.md), [pcal.md](docs/pcal.md), [conform.md](docs/conform.md), [github-action.md](docs/github-action.md) and [releasing.md](docs/releasing.md).
