@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use xtask::fuzz::diff::{self, Case, Check, CheckResult, Deviation, Oracles, Session};
+use xtask::fuzz::diff::{self, Case, Check, CheckResult, Oracles, Session};
 use xtask::fuzz::minimize;
 use xtask::fuzz::oracle::{CpuBackend, Outcome, Stats, TlcMode, WsMode};
 use xtask::fuzz::spec::{Action, Cmp, Expr, Init, Kind, Spec, Update, Var};
@@ -104,9 +104,10 @@ fn every_mode_agrees_with_tlc_on_the_feature_spec() {
 }
 
 #[test]
-fn deadlock_first_stands_only_on_tlcs_own_deadlock() {
+fn deadlock_beside_a_deeper_violation_agrees_with_tlc() {
     // x = 10 deadlocks at depth 1, and x = 0 steps to x = 1, which fails Inv at depth 2. TLC
-    // expands x = 0 first and reports Inv; warpspec reports the deadlock
+    // expands x = 0 first and reports Inv, and warpspec replays the failing level in TLC's
+    // order, so it reports Inv too
     let scratch = tempfile::tempdir().unwrap();
     let tla = "---- MODULE Dl ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in {0, 10}\nNext == x = 0 /\\ x' = 1\nInv == x # 1\n====\n";
     std::fs::write(scratch.path().join("Dl.tla"), tla).unwrap();
@@ -121,11 +122,14 @@ fn deadlock_first_stands_only_on_tlcs_own_deadlock() {
     assert_eq!(tlc.outcome, Outcome::Invariant("Inv".into()), "{tlc:?}");
     assert_eq!(tlc.trace, Some(2));
     let ws = session.ws(WsMode::Bfs).unwrap();
-    assert_eq!(ws.outcome, Outcome::Deadlock, "{ws:?}");
-    assert_eq!(ws.trace, Some(1));
-    match session.check(Check::Bfs).unwrap() {
-        CheckResult::Deviation { kind, .. } => assert_eq!(kind, Deviation::DeadlockFirst),
-        other => panic!("{other:?}"),
+    assert_eq!(ws.outcome, Outcome::Invariant("Inv".into()), "{ws:?}");
+    assert_eq!(ws.trace, Some(2));
+    for check in [Check::Bfs, Check::Jit, Check::Threads] {
+        assert_eq!(
+            session.check(check).unwrap(),
+            CheckResult::Agree,
+            "{check:?}"
+        );
     }
 }
 

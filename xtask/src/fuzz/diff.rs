@@ -155,11 +155,6 @@ pub enum CheckResult {
     Mismatch {
         mismatches: Vec<Mismatch>,
     },
-    /// A disagreement docs/architecture.md documents, shown to be that one
-    Deviation {
-        kind: Deviation,
-        mismatches: Vec<Mismatch>,
-    },
     /// One side had no answer: its label
     Unanswered {
         why: &'static str,
@@ -170,24 +165,6 @@ pub enum CheckResult {
         why: &'static str,
         detail: String,
     },
-}
-
-/// A documented difference from TLC that explains a disagreement
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Deviation {
-    /// Of a deadlock at depth d and a failed invariant at depth d + 1 found in the same
-    /// level, warpspec reports the deadlock, where TLC reports whichever its queue reaches
-    /// first
-    DeadlockFirst,
-}
-
-impl Deviation {
-    pub fn label(self) -> &'static str {
-        match self {
-            Deviation::DeadlockFirst => "deadlock_first",
-        }
-    }
 }
 
 /// The checkers a campaign runs
@@ -214,8 +191,6 @@ pub struct Session<'a> {
     module: String,
     dfid: u32,
     tlc: BTreeMap<TlcModeKey, Run>,
-    /// TLC without the INVARIANTs, which confirms a deadlock warpspec reports first
-    tlc_alone: Option<Run>,
     ws: BTreeMap<WsModeKey, Run>,
 }
 
@@ -251,7 +226,6 @@ impl<'a> Session<'a> {
             module: module.to_string(),
             dfid,
             tlc: BTreeMap::new(),
-            tlc_alone: None,
             ws: BTreeMap::new(),
         }
     }
@@ -331,44 +305,7 @@ impl<'a> Session<'a> {
                 result = CheckResult::Agree;
             }
         }
-        // of a deadlock at depth d and a failed invariant at d + 1, warpspec reports the
-        // deadlock; that stands only where TLC, without the invariants, finds the same
-        // deadlock, which also shows the cfg checks for one
-        if let CheckResult::Mismatch { mismatches } = &result
-            && check == Check::Bfs
-            && matches!(reference.outcome, Outcome::Invariant(_))
-            && ws.outcome == Outcome::Deadlock
-            && let (Some(r), Some(w)) = (reference.trace, ws.trace)
-            && w + 1 == r
-        {
-            let alone = self.tlc_without_invariants()?;
-            if alone.outcome == Outcome::Deadlock && alone.trace == Some(w) {
-                result = CheckResult::Deviation {
-                    kind: Deviation::DeadlockFirst,
-                    mismatches: mismatches.clone(),
-                };
-            }
-        }
         Ok(result)
-    }
-
-    /// TLC's breadth-first run of the case with its INVARIANTs dropped, made once: the
-    /// deadlock it finds, if any, is independent of warpspec's
-    fn tlc_without_invariants(&mut self) -> Result<Run> {
-        if let Some(r) = &self.tlc_alone {
-            return Ok(r.clone());
-        }
-        let cfg = fs::read_to_string(self.dir.join(format!("{}.cfg", self.module)))
-            .wrap_err("read the case's cfg")?;
-        let tla = fs::read_to_string(self.dir.join(format!("{}.tla", self.module)))
-            .wrap_err("read the case's module")?;
-        let cfg = without_invariants(&cfg);
-        let dir = self.dir.join("no-invariants");
-        write_case(&dir, &self.module, &tla, &cfg)?;
-        write_siblings(&dir, &sibling_modules(&self.dir, &self.module)?)?;
-        let r = self.oracles.tlc.check(&dir, &self.module, TlcMode::Bfs)?;
-        self.tlc_alone = Some(r.clone());
-        Ok(r)
     }
 }
 
@@ -400,42 +337,6 @@ fn mode_name(kind: u8, n: u32, tlc: bool) -> String {
             _ => "backend-c".into(),
         },
     }
-}
-
-/// The keywords that open a cfg section
-const CFG_KEYWORDS: &str = "CONSTANTS?|INIT|NEXT|SPECIFICATION|INVARIANTS?|PROPERTY|PROPERTIES|\
-     CONSTRAINTS?|ACTION_CONSTRAINTS?|SYMMETRY|VIEW|CHECK_DEADLOCK|ALIAS|POSTCONDITION";
-
-/// `cfg` without its INVARIANT sections: each keyword and every name after it up to the next
-/// section, across lines
-pub fn without_invariants(cfg: &str) -> String {
-    static KEYWORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(&format!(r"\b(?:{CFG_KEYWORDS})\b")).expect("static regex")
-    });
-    // a keyword inside a line comment opens nothing
-    let text: String = cfg
-        .lines()
-        .map(|l| l.split_once("\\*").map_or(l, |(code, _)| code))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut out = String::new();
-    let mut kept_from = 0;
-    let mut skipping = false;
-    for m in KEYWORD.find_iter(&text) {
-        let invariant = m.as_str().starts_with("INVARIANT");
-        if skipping && !invariant {
-            kept_from = m.start();
-            skipping = false;
-        } else if !skipping && invariant {
-            out.push_str(&text[kept_from..m.start()]);
-            skipping = true;
-        }
-    }
-    if !skipping {
-        out.push_str(&text[kept_from..]);
-    }
-    out.push('\n');
-    out
 }
 
 /// What a check compares
@@ -776,12 +677,6 @@ impl SpecResult {
             .any(|c| matches!(c, CheckResult::Mismatch { .. }))
         {
             return "mismatch".into();
-        }
-        if let Some(kind) = self.checks.values().find_map(|c| match c {
-            CheckResult::Deviation { kind, .. } => Some(kind),
-            _ => None,
-        }) {
-            return format!("deviation/{}", kind.label());
         }
         match self.checks.get(&Check::Bfs) {
             Some(CheckResult::Agree) => "agree".into(),
@@ -1275,7 +1170,6 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
                 let s = match res {
                     CheckResult::Agree => "agree".to_string(),
                     CheckResult::Mismatch { .. } => "mismatch".to_string(),
-                    CheckResult::Deviation { kind, .. } => kind.label().to_string(),
                     CheckResult::Unanswered { why, .. } => (*why).to_string(),
                     CheckResult::Skipped { why, .. } => format!("skipped/{why}"),
                 };
@@ -1334,7 +1228,6 @@ fn summarize(
                     }
                     "mismatch".to_string()
                 }
-                CheckResult::Deviation { kind, .. } => format!("deviation/{}", kind.label()),
                 CheckResult::Unanswered { why, detail } => {
                     if *c == Check::Bfs {
                         let short: String = detail.chars().take(90).collect();
@@ -1645,23 +1538,6 @@ mod tests {
             Field::Violations,
         ] {
             assert!(fields.contains(&f), "{f:?} missing from {fields:?}");
-        }
-    }
-
-    #[test]
-    fn without_invariants_drops_every_name_of_the_section() {
-        let cfg = "SPECIFICATION Spec\nINVARIANTS\n  TypeOK\n  Inv1 \\* the first\n    Inv2\nCONSTRAINT Bounds\nINVARIANT Inv3 CHECK_DEADLOCK TRUE\n\\* INVARIANT Gone\nPROPERTY P\n";
-        let out = without_invariants(cfg);
-        for name in ["TypeOK", "Inv1", "Inv2", "Inv3", "INVARIANT"] {
-            assert!(!out.contains(name), "{name} left in {out:?}");
-        }
-        for kept in [
-            "SPECIFICATION Spec",
-            "CONSTRAINT Bounds",
-            "CHECK_DEADLOCK TRUE",
-            "PROPERTY P",
-        ] {
-            assert!(out.contains(kept), "{kept} missing from {out:?}");
         }
     }
 

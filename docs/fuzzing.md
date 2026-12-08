@@ -186,13 +186,12 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 
 Every run except `jit`'s passes `--cpu-backend rustc`. A report that names another backend than the one asked for is a fault, so no backend is ever checked against itself. Every mode of one spec reuses the model its first check built. A model directory that did not exist before a run is deleted once the spec is done; one the `--cache-dir` already held, built by an earlier campaign or for another backend, is left alone. Ctrl-C (SIGINT, SIGTERM or SIGHUP) stops the TLC and warpspec processes running at the time along with the campaign. Each process group gets SIGTERM first, so warpspec can stop the compilers it started, and SIGKILL 500 ms later. A run past its time limit is stopped the same way.
 
-Each check comes out in one of four ways:
+Each check comes out in one of three ways:
 
 | Result | Meaning |
 |---|---|
 | `agree` | Everything compared matched |
 | `mismatch` | A candidate bug. Every warpspec fault (a crash, a build failure, a report its exit status contradicts) is a mismatch. That includes a fault of the rustc run that `jit`, `threads` and `compact` compare against, so a campaign of only those checks still reports it. So is a stop on an initial value outside the encoding warpspec inferred where TLC gave a verdict, because Init produced that value and the inference is wrong |
-| `deviation` | A difference [architecture.md](architecture.md#errors-and-refusals) documents, shown to be that one. `deadlock_first`: warpspec reports a deadlock at depth d over a failed invariant at depth d + 1 found in the same level. It stands only when TLC, run without the INVARIANTs, finds a deadlock at depth d too, which also shows that the cfg checks for deadlock |
 | unanswered | A side had no answer: a refusal, an encoding stop on a successor, a timeout, a spec TLC rejects, a TLC exit 255 the JVM itself raised (a `java.lang.` failure; a standard module's error, also 255, compares as an evaluation error), or a model the zero-rustc backend cannot lower. Not compared |
 
 When TLC and warpspec name different invariants violated at the same depth, the name stands if TLC's `-continue` run finds warpspec's invariant violated at that depth too, as [architecture.md](architecture.md#errors-and-refusals) allows. TLC prints depth 1 for a search with no distinct state where warpspec prints 0, so the depth is not compared there.
