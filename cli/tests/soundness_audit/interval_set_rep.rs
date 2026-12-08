@@ -382,3 +382,102 @@ fn runtime_witness_loop_unknown_guard_never_drops_branch() {
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{backend}: {v}");
     }
 }
+
+const CUT_SHORT_ORDERING: &str = r#"---- MODULE CutShortOrdering ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLES s, y, ok
+TypeOK == s \in Seq(0..15) /\ y \in {0, 1} /\ ok \in BOOLEAN
+Inv == ok
+Init == s = <<1,1,1,1,1,1,1,1,1,1,1,1,1,1,1>> /\ y = 0 /\ ok = TRUE
+Flip == s' = s /\ y' = y /\ ok' = FALSE
+Stay == s' = s /\ y' = y /\ ok' = ok
+LenBound == Len(s) <= 15
+NextDisjGuard == IF (y = 1 \/ Len(Append(s, 1)) > 15) THEN Flip ELSE y = 1 /\ Stay
+NextDisjGuardConcat == IF (y = 1 \/ Len(s \o <<1>>) > 15) THEN Flip ELSE y = 1 /\ Stay
+NextRuntimeGuardConj == (y = 1 \/ Len(Append(s, 1)) > 15) /\ y = 0 /\ Flip
+NextCutThenAssert == IF (Len(Append(s, 1)) > 15 \/ Assert(FALSE, "unreachable")) THEN y = 1 /\ Stay ELSE Flip
+NextCutThenEval == IF (Len(Append(s, 1)) > 15 \/ Head(<<>>) = 1) THEN Flip ELSE Stay
+NextRhs == y = 0 /\ s' = s /\ y' = y /\ ok' = (IF Len(Append(s, 1)) > 15 THEN FALSE ELSE Head(<<>>))
+NextIncomplete == IF Len(Append(s, 1)) > 15 THEN Flip ELSE s' = s /\ y' = y
+NextAt16 == IF Append(s, 1)[16] = 1 THEN Flip ELSE Stay
+NextImply == IF (Len(Append(s, 1)) > 15 => FALSE) THEN y = 1 /\ Stay ELSE Flip
+====
+"#;
+
+// Cut-short Append / \o checks must stop the run before any later runtime guard, Assert,
+// evaluation error, out-of-range index, or incomplete-successor error can mask them — both
+// without a CONSTRAINT cap (`seq_len`) and under `CONSTRAINT Len(s) <= 15` (`cut`). Confirmed
+// against TLC 2.19: `NextCutThenAssert` passes (exit 0, 1 state); all others violate `Inv`
+// (exit 12, depth 2).
+#[test]
+fn cut_short_sequence_beats_disjunction_guards_errors_and_incomplete() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        ("NextDisjGuard", "", "seq_len", 12),
+        ("NextDisjGuardConcat", "", "seq_len", 12),
+        ("NextRuntimeGuardConj", "", "seq_len", 12),
+        ("NextCutThenAssert", "", "seq_len", 0),
+        ("NextCutThenEval", "", "seq_len", 12),
+        ("NextRhs", "", "seq_len", 12),
+        ("NextIncomplete", "", "seq_len", 12),
+        ("NextAt16", "", "seq_len", 12),
+        ("NextImply", "", "seq_len", 12),
+        ("NextDisjGuard", "CONSTRAINT LenBound\n", "cut", 12),
+        ("NextCutThenAssert", "CONSTRAINT LenBound\n", "cut", 0),
+        ("NextRhs", "CONSTRAINT LenBound\n", "cut", 12),
+        ("NextIncomplete", "CONSTRAINT LenBound\n", "cut", 12),
+        ("NextAt16", "CONSTRAINT LenBound\n", "cut", 12),
+        ("NextImply", "CONSTRAINT LenBound\n", "cut", 12),
+    ];
+    for (next, extra, expected_cause, tlc_code) in cases {
+        let cfg =
+            format!("INIT Init\nNEXT {next}\n{extra}CHECK_DEADLOCK FALSE\nINVARIANT TypeOK Inv\n");
+        let name = format!(
+            "CutOrd_{next}_{}",
+            if extra.is_empty() { "NoCon" } else { "Con" }
+        );
+        let src = CUT_SHORT_ORDERING.replace("CutShortOrdering", &name);
+        let (p, c) = write_spec(dir.path(), &name, &src, &cfg);
+        for backend in ["jit", "rustc"] {
+            let (code, v) = check(
+                &p,
+                &c,
+                backend,
+                &[
+                    "--no-cache".into(),
+                    "--seq-words".into(),
+                    "1".into(),
+                    "--no-auto-widen".into(),
+                ],
+            );
+            assert_eq!(code, Some(1), "{name} no-widen on {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{name} on {backend}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "encoding_overflow",
+                "{name} on {backend}: {v}"
+            );
+            assert_eq!(
+                v["error"]["cause"]["kind"], expected_cause,
+                "{name} on {backend}: {v}"
+            );
+
+            let (code, v) = check(
+                &p,
+                &c,
+                backend,
+                &["--no-cache".into(), "--seq-words".into(), "1".into()],
+            );
+            assert_eq!(code, Some(tlc_code), "{name} widen on {backend}: {v}");
+            if tlc_code == 12 {
+                assert_eq!(v["result"], "violation", "{name} on {backend}: {v}");
+                assert_eq!(
+                    v["violation"]["property"], "Inv",
+                    "{name} on {backend}: {v}"
+                );
+            } else {
+                assert_eq!(v["result"], "ok", "{name} on {backend}: {v}");
+                assert_eq!(v["stats"]["distinct"], 1, "{name} on {backend}: {v}");
+            }
+        }
+    }
+}

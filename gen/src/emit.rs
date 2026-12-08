@@ -156,14 +156,6 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     let ac_from = sl.ac_from.min(n_checks);
     let fp_from = sl.fp_from.clamp(ac_from, n_checks);
     let fp_to = sl.fp_to.clamp(fp_from, n_checks);
-    let (next, action) = sl.cx.checks[..fp_from].split_at(ac_from);
-    let pick = |checks: &[(String, Kind)], want: &dyn Fn(Kind) -> bool| -> Vec<String> {
-        checks
-            .iter()
-            .filter(|(_, k)| want(*k))
-            .map(|(c, _)| format!("({c})"))
-            .collect()
-    };
     // a value an Append cut short is one warpspec cannot hold, so an error that reading it
     // raises is the cut's, not one TLC would meet
     let cut_at: BTreeSet<usize> = sl
@@ -179,17 +171,22 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         .err_at
         .iter()
         .map(|e| e.6)
-        .filter(|&i| sl.cx.checks.get(i).is_some_and(|(_, k)| k.overflows()))
+        .filter(|&i| {
+            sl.cx
+                .checks
+                .get(i)
+                .is_some_and(|(_, k)| k.overflows() || *k == Kind::Truncated)
+        })
         .collect();
     // each error check, each successor left incomplete, each check of a value cut short, and
-    // each early-stop semantic/form overflow, in the order the conjunction evaluates them, so
-    // the first that fails names both the fault and the site, and a later error or pruning
-    // cannot precede a value warpspec could not represent
+    // each early-stop overflow, in the order the conjunction evaluates them, so the first that
+    // fails names both the fault and the site, and a later error or pruning cannot precede a
+    // value warpspec could not represent
     let stops_at = |i: usize| {
         let k = sl.cx.checks[i].1;
         k.raises()
             || k == Kind::Incomplete
-            || k.class() == crate::stage::CheckClass::Overflow(crate::stage::Why::Form)
+            || k.early_overflow()
             || cut_at.contains(&i)
             || err_at_ix.contains(&i)
     };
@@ -213,9 +210,15 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             (format!("({c})"), *k, check_site(sl, i, *k))
         })
         .collect();
-    let cons = pick(next, &|k| k.prunes());
-    let action_cons = pick(action, &|k| k.prunes());
-    let fp_cons = pick(&sl.cx.checks[fp_from..fp_to], &|k| k.prunes());
+    let pick_prunes = |range: std::ops::Range<usize>| -> Vec<String> {
+        range
+            .filter(|&i| sl.cx.checks[i].1.prunes() && !err_at_ix.contains(&i))
+            .map(|i| format!("({})", sl.cx.checks[i].0))
+            .collect()
+    };
+    let cons = pick_prunes(0..ac_from);
+    let action_cons = pick_prunes(ac_from..fp_from);
+    let fp_cons = pick_prunes(fp_from..fp_to);
     // any other encoding check only fails to pack a successor, which a pruned one never needs
     let ovf: Vec<(String, Kind, u64)> = sl
         .cx

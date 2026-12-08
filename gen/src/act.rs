@@ -348,17 +348,45 @@ impl<'a> Gen<'a> {
         // an Init branch that raises ends there, as TLC finds the states before it first
         let in_init = br.when == crate::rt::When::Init;
         // a primed variable read before Next assigns it is the spec's error wherever the read
-        // is reached, as TLC finds it on the first state it expands
+        // is reached, as TLC finds it on the first state it expands; an error reached after an
+        // earlier overflow or check in the same expression is guarded by those checks passing
+        let has_prior_stop = br.checks[mark.0..]
+            .iter()
+            .any(|(_, k)| k.overflows() || k.raises())
+            || br.err_at.len() > mark.1;
         let guarded = br.witness
             || overflow
             || in_init
+            || has_prior_stop
             || crate::stage::is_unassigned_prime(&m)
             || !(br.pre.is_empty() && br.post.is_empty());
         if !(m.starts_with(EVAL_ERROR) && guarded) {
             return Err(m);
         }
-        br.checks.truncate(mark.0);
-        br.err_at.truncate(mark.1);
+        // Keep earlier stopping checks (errors, assertions, and encoding overflows) ahead of
+        // this evaluation error so an unreachable error arm reached via a cut-short or
+        // overflowing value cannot shadow the overflow; neutralize non-stopping checks without
+        // shifting check indices.
+        let pos = (
+            br.pre.len(),
+            br.post.len(),
+            br.family.len(),
+            br.effects.run().len(),
+        );
+        for i in mark.0..br.checks.len() {
+            let (code, kind) = br.checks[i].clone();
+            if kind.overflows() && code != "true" {
+                if !br
+                    .err_at
+                    .iter()
+                    .any(|(eo, _, _, _, _, ek, _)| eo == &code && ek == &kind)
+                {
+                    br.err_at.push((code, pos.0, pos.1, pos.2, pos.3, kind, i));
+                }
+            } else if !kind.raises() && !br.err_at.iter().any(|e| e.6 == i) {
+                br.checks[i].0 = "true".into();
+            }
+        }
         br.checks
             .push(("false".into(), Kind::Error(crate::cv::raise_of(&m))));
         br.failed = crate::cv::eval_message(&m).map(str::to_string);

@@ -1690,11 +1690,16 @@ impl<'a> Gen<'a> {
         for (c, x) in arms {
             let Some(mut b0) = rest.take() else { break };
             let outer = std::mem::replace(&mut b0.used_prime, false);
-            let Some(cv) = self.ev_branch(&mut b0, env, c)? else {
+            let cut_from = b0.cut.len();
+            let (cv, seen) = self.ev_watching(&mut b0, env, c)?;
+            let Some(cv) = cv else {
                 b0.used_prime |= outer;
                 out.push((b0, None));
                 return Ok(out);
             };
+            if let V::C(CV::Bool(_)) = cv {
+                self.raise_folded_cuts_from(&mut b0, &seen, cut_from);
+            }
             let used = b0.used_prime;
             if let Some(mut b) = self.guard(b0.clone(), cv.clone())?
                 && !b.dead

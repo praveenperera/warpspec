@@ -6687,20 +6687,27 @@ fn compile_staged(
             b.family.len(),
             b.effects.run().len(),
         );
-        // each error with whether it is raised inside an action composition
-        type Errs = Vec<(String, stage::Kind, bool)>;
+        // each error with whether it is raised inside an action composition and its check index
+        type Errs = Vec<(String, stage::Kind, bool, usize)>;
         let mut at: BTreeMap<(usize, usize, usize, usize), Errs> = BTreeMap::new();
-        for (i, (ok, np, nq, nf, ne, k, _)) in b.err_at.iter().enumerate() {
+        for (i, (ok, np, nq, nf, ne, k, check_ix)) in b.err_at.iter().enumerate() {
             if b.dead || (*np, *nq, *nf, *ne) != full {
                 let composed = b.composed_err_from.is_some_and(|c| c <= i);
                 at.entry((*np, *nq, *nf, *ne)).or_default().push((
                     ok.clone(),
                     k.stopping(),
                     composed,
+                    *check_ix,
                 ));
+            } else if *k == stage::Kind::Truncated
+                && let Some((_, ck)) = b.checks.get_mut(*check_ix)
+                && *ck == stage::Kind::Truncated
+            {
+                *ck = k.stopping();
             }
         }
-        for ((np, nq, nf, ne), oks) in at {
+        for ((np, nq, nf, ne), mut oks) in at {
+            oks.sort_by_key(|(_, _, composed, check_ix)| (*composed, *check_ix));
             let fkey: Vec<(String, String, String)> = b.family[..nf]
                 .iter()
                 .map(|l| (l.cur.clone(), l.has.clone(), l.next.clone()))
@@ -6710,7 +6717,7 @@ fn compile_staged(
                 b.post[..nq].to_vec(),
                 fkey,
                 b.effects.run()[..ne].to_vec(),
-                oks.iter().map(|(c, _, _)| c.clone()).collect::<Vec<_>>(),
+                oks.iter().map(|(c, _, _, _)| c.clone()).collect::<Vec<_>>(),
             );
             if !probes.insert(key) {
                 continue;
@@ -6720,9 +6727,9 @@ fn compile_staged(
             p.post.truncate(nq);
             p.family.truncate(nf);
             // err_at only grows, so the errors raised inside the composition come last
-            p.composed_from = oks.iter().position(|(_, _, composed)| *composed);
+            p.composed_from = oks.iter().position(|(_, _, composed, _)| *composed);
             p.composed_err_from = None;
-            p.checks = oks.into_iter().map(|(c, k, _)| (c, k)).collect();
+            p.checks = oks.into_iter().map(|(c, k, _, _)| (c, k)).collect();
             p.mult.clear();
             p.probe = true;
             // keep only the effects evaluated before this error, so later ones do not run
@@ -6826,6 +6833,7 @@ fn compile_staged(
         // a variable holding a lazy \cap or \ is packed only once the constraints keep the
         // successor; the others are packed here, so a CONSTRAINT bound on one prunes the
         // successor before fingerprinting evaluates the lazy sets, as TLC prunes first
+        let action_checks = b.checks.len();
         let lazy = !b.ghost && b.failed.is_none() && g.holds_lazy_sets(&b);
         if !b.ghost && b.failed.is_none() {
             write_vars(&mut b, &mut writes, &mut missing, &|_, v| {
@@ -6844,9 +6852,27 @@ fn compile_staged(
             writes.clear();
         } else if !missing.is_empty() {
             // TLC reports a successor that leaves a variable unspecified as an error, so the
-            // slot stops the run once its guards hold, before any CONSTRAINT could prune it
+            // slot stops the run once its guards hold, before any CONSTRAINT could prune it;
+            // keep any earlier action errors, form overflows, sequence cuts and err_at checks
+            // ahead of Incomplete so an unreachable incomplete branch cannot shadow them
             incomplete.push(format!("{label} ({})", missing.join(", ")));
-            b.checks.clear();
+            b.checks.truncate(action_checks);
+            let keep: BTreeSet<usize> = b
+                .cut
+                .iter()
+                .filter(|c| c.kind.overflows())
+                .map(|c| c.ix)
+                .chain(b.err_at.iter().map(|e| e.6))
+                .collect();
+            for (i, (c, k)) in b.checks.iter_mut().enumerate() {
+                let stops = k.raises()
+                    || *k == stage::Kind::Incomplete
+                    || k.early_overflow()
+                    || keep.contains(&i);
+                if !stops {
+                    *c = "true".into();
+                }
+            }
             b.checks.push(("false".into(), stage::Kind::Incomplete));
             writes.clear();
         } else {

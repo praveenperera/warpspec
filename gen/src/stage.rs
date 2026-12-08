@@ -750,6 +750,15 @@ impl Kind {
         matches!(self, Kind::Overflow(_) | Kind::Incomplete)
     }
 
+    /// Whether this overflow must stop the run in evaluation order (before later guards,
+    /// errors, assertions or constraints) rather than only when packing a surviving successor
+    pub fn early_overflow(self) -> bool {
+        matches!(
+            self.class(),
+            CheckClass::Overflow(Why::Form | Why::SeqCut | Why::Limit)
+        )
+    }
+
     pub fn class(self) -> CheckClass {
         match self {
             Kind::Constrained => CheckClass::Constrained,
@@ -3139,6 +3148,10 @@ pub enum Why {
     /// staging substitutes a placeholder or cannot tell whether TLC raises an error: stops the
     /// run right there before any later guard, Assert or CONSTRAINT
     Form,
+    /// A sequence cut short by `Append` or `\o` past its non-CONSTRAINT capacity: stops the
+    /// run right there before any later guard, Assert, evaluation error or CONSTRAINT can read
+    /// or fold away the truncated value
+    SeqCut,
     /// A sequence past the widest one the generator packs (`MAX_SEQ_BITS`), whatever the flags
     Limit,
     /// A sequence an Append cut short at the capacity a CONSTRAINT's cap gives it, read where
@@ -3155,7 +3168,7 @@ impl Why {
         use warpspec_trace::gen_meta::SiteKind;
         match self {
             Why::Int => SiteKind::Int,
-            Why::SeqLen => SiteKind::SeqLen,
+            Why::SeqLen | Why::SeqCut => SiteKind::SeqLen,
             Why::Value | Why::Form => SiteKind::Value,
             Why::Limit => SiteKind::Limit,
             Why::Cut => SiteKind::Cut,
@@ -4955,7 +4968,7 @@ impl<'a> Gen<'a> {
         );
         let needs_err_at = early_stop
             || kind.raises()
-            || kind.class() == CheckClass::Overflow(Why::Form)
+            || kind.early_overflow()
             || (kind == Kind::Truncated && cx.builds_nothing());
         let key = (ok.clone(), kind.class());
         if !cx.no_merge
@@ -10700,8 +10713,13 @@ impl<'a> Gen<'a> {
         };
         let cap = Self::seq_parts(t).2 as i64;
         let raw = match i {
-            // past the capacity is past the length, which TLC reports as an error
+            // past the capacity is past the length, which TLC reports as an error — unless the
+            // sequence itself was cut short at `cap`, in which case the cut must stop the run
+            // before an unreachable out-of-range error fires
             V::C(CV::Int(k)) if *k < 1 || *k > cap => {
+                if *k > cap {
+                    self.raise_cuts_read_by(cx, c);
+                }
                 self.check(cx, "false".into(), Kind::Error(Raise::Core));
                 "0u64".to_string()
             }
@@ -10877,7 +10895,7 @@ impl<'a> Gen<'a> {
         } else if *cap_c {
             truncation()
         } else {
-            overflow(Why::SeqLen, "Append", format!("at most {cap} elements"))
+            overflow(Why::SeqCut, "Append", format!("at most {cap} elements"))
         };
         self.check(cx, ok.clone(), kind);
         let ix = cx.check_ix.get(&(ok.clone(), kind.class())).map(|e| e.0);
@@ -10951,6 +10969,31 @@ impl<'a> Gen<'a> {
             self.raise_folded_cuts_from(cx, &seen, cut_from);
         }
         Ok(cv)
+    }
+
+    /// Evaluates `x` only where `c` is `want` (as `ev_reached` does) and, if `x` folds to a
+    /// constant Boolean, raises any sequence cut created while evaluating it or read through
+    /// primed variables before short-circuiting or simplification can drop the cut
+    pub(crate) fn ev_reached_raising_cuts(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        c: &V,
+        want: bool,
+        x: &'a Ast,
+    ) -> R<Option<V>> {
+        let cut_from = cx.cut.len();
+        let outer = cx.primed_seen.replace(BTreeSet::new());
+        let v = self.ev_reached(cx, env, c, want, x);
+        let seen = std::mem::replace(&mut cx.primed_seen, outer).unwrap_or_default();
+        if let Some(o) = &mut cx.primed_seen {
+            o.extend(seen.iter().cloned());
+        }
+        let v = v?;
+        if matches!(v, Some(V::C(CV::Bool(_)))) {
+            self.raise_folded_cuts_from(cx, &seen, cut_from);
+        }
+        Ok(v)
     }
 
     fn raise_cuts_matching(&self, cx: &mut Cx, matches: impl Fn(usize, &[Stmt], &str) -> bool) {
@@ -14515,22 +14558,12 @@ impl<'a> Gen<'a> {
             if matches!(none_before, C(CV::Bool(false))) {
                 break;
             }
-            let cut_from = cx.cut.len();
-            let outer = cx.primed_seen.replace(BTreeSet::new());
-            let cv = self.ev_reached(cx, env, &none_before, true, c);
-            let seen = std::mem::replace(&mut cx.primed_seen, outer).unwrap_or_default();
-            if let Some(o) = &mut cx.primed_seen {
-                o.extend(seen.iter().cloned());
-            }
-            let Some(cv) = cv? else {
+            let Some(cv) = self.ev_reached_raising_cuts(cx, env, &none_before, true, c)? else {
                 // a condition that fails wherever it is reached ends the search there
                 failed = true;
                 none_before = C(CV::Bool(false));
                 break;
             };
-            if let C(CV::Bool(_)) = cv {
-                self.raise_folded_cuts_from(cx, &seen, cut_from);
-            }
             let here = self.and(cx, none_before.clone(), cv.clone())?;
             taken.push((cv.clone(), here));
             let ncv = self.not(cx, cv)?;
@@ -15551,7 +15584,7 @@ impl<'a> Gen<'a> {
             }
             // TLC walks Q as an action when P holds (Tool.java getNextStates, OPCODE_implies)
             Ast::Bin("=>", p, q) => {
-                let pv = self.ev(cx, env, p)?;
+                let pv = self.ev_cond_raising_cuts(cx, env, p)?;
                 match pv {
                     C(CV::Bool(false)) => one(),
                     C(CV::Bool(true)) => self.mult(cx, env, q)?,
@@ -18547,6 +18580,8 @@ impl<'a> Gen<'a> {
                 "\\o",
                 format!("at most {} bits", crate::ty::MAX_SEQ_BITS),
             )
+        } else if cap < capa + capb {
+            overflow(Why::SeqCut, "\\o", format!("at most {cap} elements"))
         } else {
             overflow(Why::SeqLen, "\\o", format!("at most {cap} elements"))
         };
@@ -20425,7 +20460,7 @@ impl<'a> Gen<'a> {
             // TLC stops at the first false conjunct, so a later one's checks need the
             // earlier ones to hold; one that fails wherever it is reached leaves the
             // conjunction FALSE wherever it does not fail
-            let v = self.ev_reached(cx, env, &acc, true, x)?;
+            let v = self.ev_reached_raising_cuts(cx, env, &acc, true, x)?;
             acc = self.and(cx, acc, v.unwrap_or(C(CV::Bool(false))))?;
             if matches!(acc, C(CV::Bool(false))) {
                 break;
@@ -20441,7 +20476,7 @@ impl<'a> Gen<'a> {
         let Ast::Or(xs) = e else { unreachable!() };
         let mut acc = C(CV::Bool(false));
         for x in xs {
-            let v = self.ev_reached(cx, env, &acc, false, x)?;
+            let v = self.ev_reached_raising_cuts(cx, env, &acc, false, x)?;
             acc = self.or(cx, acc, v.unwrap_or(C(CV::Bool(true))))?;
             if matches!(acc, C(CV::Bool(true))) {
                 break;
@@ -25546,12 +25581,12 @@ impl<'a> Gen<'a> {
         }
         // short-circuit forms first: TLC evaluates `=>` lazily
         if op == "=>" {
-            let x = self.ev(cx, env, a)?;
+            let x = self.ev_cond_raising_cuts(cx, env, a)?;
             if matches!(x, C(CV::Bool(false))) {
                 return Ok(C(CV::Bool(true)));
             }
             let nx = self.not(cx, x.clone())?;
-            let y = self.ev_reached(cx, env, &x, true, b)?;
+            let y = self.ev_reached_raising_cuts(cx, env, &x, true, b)?;
             return self.or(cx, nx, y.unwrap_or(C(CV::Bool(true))));
         }
         let x = self.ev(cx, env, a)?;
