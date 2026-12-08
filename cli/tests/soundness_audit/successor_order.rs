@@ -174,49 +174,43 @@ fn a_runtime_forall_forks_in_tlcs_member_order() {
             );
         }
     }
-    // only rustc checks a VIEW, and liveness spills its graph rather than the search
+    // VIEW liveness runs on every CPU backend, and liveness spills its graph rather than the search
     let modes: &[&[&str]] = &[&[], &["--spill", spill, "--spill-ram", "256"]];
-    for &mode in modes {
-        let at = format!("ViewForallOrder rustc {mode:?}");
-        let (code, v) = check_with("ViewForallOrder", "ViewForallOrder", "rustc", mode);
-        assert_eq!(code, Some(13), "{at}: {v}");
-        assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
-        assert_eq!(counts(&v), (4, 8, 2), "{at}: {v}");
-        let lasso = &v["lasso_trace"];
-        let states: Vec<(Value, Value, Value)> = ["stem", "cycle"]
-            .iter()
-            .flat_map(|k| {
-                lasso[k]
-                    .as_array()
-                    .unwrap_or_else(|| panic!("a lasso trace: {v}"))
-                    .clone()
-            })
-            .map(|s| {
-                (
-                    s["action"].clone(),
-                    s["vars"]["x"].clone(),
-                    s["vars"]["y"].clone(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            states,
-            [
-                (json!("Initial predicate"), json!(0), json!(0)),
-                (json!("Step"), json!(1), json!(0)),
-            ],
-            "{at}: {v}"
-        );
-        assert_eq!(lasso["back_to"]["action"], "Stuttering", "{at}: {v}");
+    for backend in BACKENDS {
+        for &mode in modes {
+            let at = format!("ViewForallOrder {backend} {mode:?}");
+            let (code, v) = check_with("ViewForallOrder", "ViewForallOrder", backend, mode);
+            assert_eq!(code, Some(13), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
+            assert_eq!(counts(&v), (4, 8, 2), "{at}: {v}");
+            let lasso = &v["lasso_trace"];
+            let states: Vec<(Value, Value, Value)> = ["stem", "cycle"]
+                .iter()
+                .flat_map(|k| {
+                    lasso[k]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("a lasso trace: {v}"))
+                        .clone()
+                })
+                .map(|s| {
+                    (
+                        s["action"].clone(),
+                        s["vars"]["x"].clone(),
+                        s["vars"]["y"].clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                states,
+                [
+                    (json!("Initial predicate"), json!(0), json!(0)),
+                    (json!("Step"), json!(1), json!(0)),
+                ],
+                "{at}: {v}"
+            );
+            assert_eq!(lasso["back_to"]["action"], "Stuttering", "{at}: {v}");
+        }
     }
-    let (code, v) = check("ViewForallOrder", "ViewForallOrder", "jit");
-    assert_eq!(code, Some(1), "{v}");
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("VIEW")),
-        "{v}"
-    );
 }
 
 /// TLC varies the first bound fastest in a multi-bound action `\E i \in 0..1, j \in 0..1`,
@@ -263,47 +257,41 @@ fn multi_bound_action_exists_preserves_tlc_order() {
         &["--spill", spill, "--spill-ram", "0"],
         &["--coverage", "--dump-dot", dot],
     ];
-    for &mode in view_modes {
-        let at = format!("ViewBoundsOrder rustc {mode:?}");
-        let (code, v) = check_with("ViewBoundsOrder", "ViewBoundsOrder", "rustc", mode);
-        assert_eq!(code, Some(13), "{at}: {v}");
-        assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
-        assert_eq!(counts(&v), (4, 8, 2), "{at}: {v}");
-        let lasso = &v["lasso_trace"];
-        let states: Vec<(Value, Value, Value)> = ["stem", "cycle"]
-            .iter()
-            .flat_map(|k| {
-                lasso[k]
-                    .as_array()
-                    .unwrap_or_else(|| panic!("a lasso trace: {at}: {v}"))
-                    .clone()
-            })
-            .map(|s| {
-                (
-                    s["action"].clone(),
-                    s["vars"]["x"].clone(),
-                    s["vars"]["y"].clone(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            states,
-            [
-                (json!("Initial predicate"), json!(0), json!(0)),
-                (json!("Step"), json!(1), json!(0)),
-            ],
-            "{at}: {v}"
-        );
-        assert_eq!(lasso["back_to"]["action"], "Stuttering", "{at}: {v}");
+    for backend in BACKENDS {
+        for &mode in view_modes {
+            let at = format!("ViewBoundsOrder {backend} {mode:?}");
+            let (code, v) = check_with("ViewBoundsOrder", "ViewBoundsOrder", backend, mode);
+            assert_eq!(code, Some(13), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
+            assert_eq!(counts(&v), (4, 8, 2), "{at}: {v}");
+            let lasso = &v["lasso_trace"];
+            let states: Vec<(Value, Value, Value)> = ["stem", "cycle"]
+                .iter()
+                .flat_map(|k| {
+                    lasso[k]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("a lasso trace: {at}: {v}"))
+                        .clone()
+                })
+                .map(|s| {
+                    (
+                        s["action"].clone(),
+                        s["vars"]["x"].clone(),
+                        s["vars"]["y"].clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                states,
+                [
+                    (json!("Initial predicate"), json!(0), json!(0)),
+                    (json!("Step"), json!(1), json!(0)),
+                ],
+                "{at}: {v}"
+            );
+            assert_eq!(lasso["back_to"]["action"], "Stuttering", "{at}: {v}");
+        }
     }
-    let (code, v) = check("ViewBoundsOrder", "ViewBoundsOrder", "jit");
-    assert_eq!(code, Some(1), "{v}");
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("VIEW")),
-        "{v}"
-    );
 }
 
 /// TLC walks `\A i \in 1..n` over a runtime `n` as member 1, then the rest last first (3, 2),
@@ -707,22 +695,24 @@ fn sparse_member_enumeration_follows_tlcs_string_order() {
         );
     }
     // VIEW liveness: exact, spill, labeled, --no-trace, and automatic CPU selection
-    for mode in view_modes(dir.path()) {
-        let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
-        let at = format!("SparseViewHold rustc {mode:?}");
-        let (code, v) = check_with("SparseViewHold", "SparseViewHold", "rustc", &mode);
-        assert_eq!(code, Some(13), "{at}: {v}");
-        assert_eq!(v["violation"]["property"], "Good", "{at}: {v}");
-        assert_eq!(counts(&v), (2, 4, 2), "{at}: {v}");
-        if !mode.contains(&"--no-trace") {
-            assert_eq!(
-                lasso_of(&v, "x"),
-                (
-                    vec![json!(["zz", 0]), json!(["zz", 0])],
-                    json!("Stuttering")
-                ),
-                "{at}: {v}"
-            );
+    for backend in BACKENDS {
+        for mode in view_modes(dir.path()) {
+            let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+            let at = format!("SparseViewHold {backend} {mode:?}");
+            let (code, v) = check_with("SparseViewHold", "SparseViewHold", backend, &mode);
+            assert_eq!(code, Some(13), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Good", "{at}: {v}");
+            assert_eq!(counts(&v), (2, 4, 2), "{at}: {v}");
+            if !mode.contains(&"--no-trace") {
+                assert_eq!(
+                    lasso_of(&v, "x"),
+                    (
+                        vec![json!(["zz", 0]), json!(["zz", 0])],
+                        json!("Stuttering")
+                    ),
+                    "{at}: {v}"
+                );
+            }
         }
     }
     let tla = repo().join("specs/regress/SparseViewHold.tla");
@@ -736,23 +726,16 @@ fn sparse_member_enumeration_follows_tlcs_string_order() {
         "1",
         "--json",
     ]);
-    // tier 0 refuses the PROPERTY and the JIT the VIEW, and the default backend never
-    // compiles a rustc runner, so the check stops and names the backend that checks it
     let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "SparseViewHold auto: {v}");
-    assert_eq!(v["error"]["kind"], "generation", "{v}");
-    assert!(
-        v["error"]["hint"]
-            .as_str()
-            .is_some_and(|h| h.contains("--cpu-backend rustc")),
-        "{v}"
-    );
-    let (code, v) = check("SparseViewHold", "SparseViewHold", "jit");
-    assert_eq!(code, Some(1), "SparseViewHold jit: {v}");
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("VIEW")),
+    assert_eq!(out.status.code(), Some(13), "SparseViewHold auto: {v}");
+    assert_eq!(v["violation"]["property"], "Good", "{v}");
+    assert_eq!(counts(&v), (2, 4, 2), "{v}");
+    assert_eq!(
+        lasso_of(&v, "x"),
+        (
+            vec![json!(["zz", 0]), json!(["zz", 0])],
+            json!("Stuttering")
+        ),
         "{v}"
     );
 }
