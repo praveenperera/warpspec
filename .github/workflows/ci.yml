@@ -13,10 +13,11 @@
 #   host     the host's unit tests and its chaos-sizing suite on Linux: every thread count and
 #            capacity must give the same counts and verdicts
 #   macos    on Apple silicon: the generator's tests, the cache-file crate's tests, warpspec's
-#            unit tests and the CLI suites that need no corpus (CLI_TESTS below, the cache
-#            suites included), and the Metal crate's unit tests, then, when the runner's GPU is
-#            one the Metal backend accepts, the Metal crate's smoke tests and check.rs's Metal
-#            module; without one, the tests named for Metal skip
+#            unit tests and the CLI suites that need no corpus (CLI_TESTS_CORE + tlc below,
+#            the cache suites included), and the Metal crate's unit tests, then, when the
+#            runner's GPU is one the Metal backend accepts, the Metal crate's smoke tests and
+#            check.rs's Metal module; without one, the tests named for Metal skip. Split into
+#            two parallel jobs (core and tlc) so each finishes well inside the job timeout
 #   windows  the generator's tests, the cache-file crate's tests (junctions included),
 #            warpspec's unit tests and the same CLI suites on Windows, split into two
 #            parallel jobs (core and tlc) so each finishes well inside the job timeout
@@ -53,7 +54,7 @@ env:
   RUST_BACKTRACE: "1"
   # warpspec's integration suites that read only cli/tests/specs and specs/, not the corpus,
   # the cache suites among them; tlc.rs skips its TLC comparisons without tla2tools.jar and
-  # runs in its own parallel Windows job
+  # runs in its own parallel macOS and Windows job
   CLI_TESTS_CORE: --test alias --test cache_doctor --test cache_eviction --test code_cache --test conform --test dfid --test metamorphic --test progress --test schema --test seq_errors --test single_binary --test upgrade
   # the tests named real_rustc compile a runner with cargo from a cold cache, which takes
   # minutes on the macOS and Windows runners; Linux runs them in its workspace pass
@@ -228,8 +229,17 @@ jobs:
         run: cargo test --locked --release --manifest-path host/Cargo.toml --lib --bins --test chaos
 
   macos:
+    name: macos (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: core
+            save: true
+          - part: tlc
+            save: false
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -243,6 +253,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: macos
+          save-if: ${{ matrix.save }}
 
       # the conditions Gpu::new (metal/src/runtime.rs) checks: macOS 15 or later and a GPU in
       # the Apple7 family. A hosted runner's virtual GPU may fall short, and then the tests
@@ -269,24 +280,30 @@ jobs:
             echo "supported=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Generator, unit and CLI tests
+      - name: Generator, unit and CLI tests (${{ matrix.part }})
         env:
           # without a usable GPU, the Metal crate's unit tests and the CLI suites' tests that
           # need a Metal device, each named for it, are skipped; the rest need no device
           SKIP: ${{ steps.metal.outputs.supported != 'true' && '--skip metal' || '' }}
           WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
+          PART: ${{ matrix.part }}
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
-          cargo test --locked -p warpspec-gen
-          cargo test --locked -p warpspec-cachefile
-          cargo test --locked -p warpspec --bins
-          # shellcheck disable=SC2086 # the list is words
-          cargo test --locked -p warpspec-metal --lib -- $SKIP
-          # shellcheck disable=SC2086 # the lists are words
-          cargo test --locked -p warpspec $CLI_TESTS_CORE --test tlc -- $SKIP $SKIP_SLOW
+          if [ "$PART" = "core" ]; then
+            cargo test --locked -p warpspec-gen
+            cargo test --locked -p warpspec-cachefile
+            cargo test --locked -p warpspec --bins
+            # shellcheck disable=SC2086 # the list is words
+            cargo test --locked -p warpspec-metal --lib -- $SKIP
+            # shellcheck disable=SC2086 # the lists are words
+            cargo test --locked -p warpspec $CLI_TESTS_CORE -- $SKIP $SKIP_SLOW
+          else
+            # shellcheck disable=SC2086 # the lists are words
+            cargo test --locked -p warpspec --test tlc -- $SKIP $SKIP_SLOW
+          fi
 
       - name: Metal tests
-        if: steps.metal.outputs.supported == 'true'
+        if: matrix.part == 'core' && steps.metal.outputs.supported == 'true'
         env:
           WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
         run: |
