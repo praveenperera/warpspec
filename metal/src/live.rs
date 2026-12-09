@@ -259,12 +259,12 @@ impl MetalLive {
         Ok(unsafe { buf.slice::<u32>(idx + 1)[idx] })
     }
 
-    fn read_vec_checked<T: Copy>(
-        buf: &Buffer,
+    fn read_slice_checked<'a, T: Copy>(
+        buf: &'a Buffer,
         start: usize,
         len: usize,
         what: &str,
-    ) -> Result<Vec<T>, LiveError> {
+    ) -> Result<&'a [T], LiveError> {
         let end = start
             .checked_add(len)
             .ok_or_else(|| LiveError::Failed(format!("checker error: {what} range overflows")))?;
@@ -278,7 +278,16 @@ impl MetalLive {
             )));
         }
         // SAFETY: nothing is queued and `end * size_of::<T>() <= buf.bytes`
-        Ok(unsafe { buf.slice::<T>(end)[start..end].to_vec() })
+        Ok(unsafe { &buf.slice::<T>(end)[start..end] })
+    }
+
+    fn read_vec_checked<T: Copy>(
+        buf: &Buffer,
+        start: usize,
+        len: usize,
+        what: &str,
+    ) -> Result<Vec<T>, LiveError> {
+        Self::read_slice_checked(buf, start, len, what).map(<[T]>::to_vec)
     }
 }
 
@@ -523,21 +532,21 @@ impl LiveDevice for MetalLive {
         Self::read_vec_checked(&self.states, at, w, "liveness state")
     }
 
-    fn read_state_bits(&self, s: u32, sw: usize) -> Result<Vec<u64>, LiveError> {
+    fn read_state_bits(&self, s: u32, sw: usize) -> Result<Cow<'_, [u64]>, LiveError> {
         let at = (s as usize).checked_mul(sw).ok_or_else(|| {
             LiveError::Failed("checker error: liveness state-bits offset overflows".into())
         })?;
-        Self::read_vec_checked(&self.sbits, at, sw, "liveness state bits")
+        Self::read_slice_checked(&self.sbits, at, sw, "liveness state bits").map(Cow::Borrowed)
     }
 
-    fn read_step_bits(&self, e: u64, ew: usize) -> Result<Vec<u64>, LiveError> {
+    fn read_step_bits(&self, e: u64, ew: usize) -> Result<Cow<'_, [u64]>, LiveError> {
         let at = usize::try_from(e)
             .ok()
             .and_then(|e| e.checked_mul(ew))
             .ok_or_else(|| {
                 LiveError::Failed("checker error: liveness step-bits offset overflows".into())
             })?;
-        Self::read_vec_checked(&self.ebits, at, ew, "liveness step bits")
+        Self::read_slice_checked(&self.ebits, at, ew, "liveness step bits").map(Cow::Borrowed)
     }
 
     fn scan_edges(

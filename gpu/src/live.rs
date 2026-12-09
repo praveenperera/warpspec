@@ -300,10 +300,10 @@ pub trait LiveDevice {
     fn read_flags(&self, root: u32, fw: u32) -> Result<Vec<u32>, LiveError>;
     /// Reads `w` state words for recorded state `s`.
     fn read_state_words(&self, s: u32, w: usize) -> Result<Vec<u64>, LiveError>;
-    /// Reads `sw` state-atom words for recorded state `s`.
-    fn read_state_bits(&self, s: u32, sw: usize) -> Result<Vec<u64>, LiveError>;
-    /// Reads `ew` step-atom words for recorded edge `e`.
-    fn read_step_bits(&self, e: u64, ew: usize) -> Result<Vec<u64>, LiveError>;
+    /// Reads `sw` state-atom words for recorded state `s`, borrowing unified memory in place when possible.
+    fn read_state_bits(&self, s: u32, sw: usize) -> Result<Cow<'_, [u64]>, LiveError>;
+    /// Reads `ew` step-atom words for recorded edge `e`, borrowing unified memory in place when possible.
+    fn read_step_bits(&self, e: u64, ew: usize) -> Result<Cow<'_, [u64]>, LiveError>;
     /// Visits every recorded edge `(edge_index, src, dst)` in `lo..hi` without forcing
     /// unified-memory backends to clone the entire level's edge arrays.
     fn scan_edges(
@@ -1072,7 +1072,7 @@ fn seek<D: LiveDevice>(
     Ok(path)
 }
 
-fn state_ok(chk: &Check, sbits: &HashMap<u32, Vec<u64>>, q: usize, s: u32) -> bool {
+fn state_ok(chk: &Check, sbits: &HashMap<u32, Cow<'_, [u64]>>, q: usize, s: u32) -> bool {
     let Some(bits) = sbits.get(&s) else {
         return false;
     };
@@ -1112,7 +1112,7 @@ fn validate_lasso<D: LiveDevice>(
     let sw = run.live.state_words();
     let ew = run.live.step_words();
     let states: HashSet<u32> = stem.iter().chain(cycle).map(|&v| v / k).collect();
-    let mut sbits: HashMap<u32, Vec<u64>> = HashMap::with_capacity(states.len());
+    let mut sbits: HashMap<u32, Cow<'_, [u64]>> = HashMap::with_capacity(states.len());
     for &s in &states {
         sbits.insert(s, run.dev.read_state_bits(s, sw)?);
     }

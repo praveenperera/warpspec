@@ -422,7 +422,6 @@ impl<D: SpillDevice> HostCompact<'_, D> {
     }
 
     fn level(&mut self, mut cur: MemFrontier, seed: bool) -> Result<(Counts, MemFrontier), Halt> {
-        use warpspec_store::spill::Engine as _;
         self.adapter.begin_level(self.depth);
         let t = Instant::now();
         let width = cur.states;
@@ -471,7 +470,6 @@ impl<D: SpillDevice> HostCompact<'_, D> {
         acc: &mut Counts,
         next: &mut MemFrontier,
     ) -> Result<(), Halt> {
-        use warpspec_store::spill::Engine as _;
         const GROW_AFTER: u32 = 16;
         let w = self.w;
         let n = words.len() / w;
@@ -532,7 +530,6 @@ impl<D: SpillDevice> HostCompact<'_, D> {
         acc: &mut Counts,
         kind: DrainKind,
     ) -> Result<()> {
-        use warpspec_store::spill::Engine as _;
         let n = m.fps.len();
         if n == 0 {
             return Ok(());
@@ -591,16 +588,15 @@ impl<D: SpillDevice> HostCompact<'_, D> {
     }
 
     fn insert(&mut self, words: &[u64], fps: &[u64]) -> Result<()> {
-        use warpspec_store::spill::Engine as _;
         if fps.is_empty() {
             return Ok(());
         }
         self.held += fps.len() as u64;
-        let lost = self.adapter.insert(words, fps)?;
+        let lost = self.adapter.insert_all(words, fps)?;
         if lost > 0 {
             self.held -= lost;
             if !matches!(self.full, Some(Limit::SetFull { .. })) {
-                let g = self.adapter.geo();
+                let g = self.adapter.dev().geo();
                 self.full = Some(Limit::SetFull {
                     depth: self.depth,
                     lost,

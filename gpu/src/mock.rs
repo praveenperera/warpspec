@@ -1936,12 +1936,12 @@ impl LiveDevice for MockLiveModel {
         Ok(vec![self.states[s as usize]])
     }
 
-    fn read_state_bits(&self, s: u32, _sw: usize) -> Result<Vec<u64>, LiveError> {
-        Ok(vec![self.sbits[s as usize]])
+    fn read_state_bits(&self, s: u32, _sw: usize) -> Result<Cow<'_, [u64]>, LiveError> {
+        Ok(Cow::Borrowed(std::slice::from_ref(&self.sbits[s as usize])))
     }
 
-    fn read_step_bits(&self, e: u64, _ew: usize) -> Result<Vec<u64>, LiveError> {
-        Ok(vec![self.ebits[e as usize]])
+    fn read_step_bits(&self, e: u64, _ew: usize) -> Result<Cow<'_, [u64]>, LiveError> {
+        Ok(Cow::Borrowed(std::slice::from_ref(&self.ebits[e as usize])))
     }
 
     fn scan_edges(

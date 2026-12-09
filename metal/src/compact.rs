@@ -698,32 +698,31 @@ mod tests {
                 .collect();
             let lost: u64 = keys
                 .chunks(1000)
-                .map(|c| {
-                    warpspec_store::spill::Engine::insert(&mut adapter, &[], c).expect("insert")
-                })
+                .map(|c| adapter.insert_all(&[], c).expect("insert"))
                 .sum();
             assert_eq!(lost, 0, "nb {nb}");
             let mut back = Vec::new();
-            warpspec_store::spill::Engine::flush_hot(&mut adapter, cap / 3 + 1, &mut |k| {
-                back.extend(k);
-                Ok(())
-            })
-            .expect("flush");
+            adapter
+                .flush_all(cap / 3 + 1, &mut |k| {
+                    back.extend(k);
+                    Ok(())
+                })
+                .expect("flush");
             back.sort_unstable();
             let want: BTreeSet<u64> = keys.iter().copied().collect();
             assert_eq!(back.len(), want.len(), "nb {nb}: a key decoded twice");
             assert!(back.iter().copied().eq(want.iter().copied()), "nb {nb}");
 
             let more: Vec<u64> = (0..cap + 50).map(|_| next()).collect();
-            let lost =
-                warpspec_store::spill::Engine::insert(&mut adapter, &[], &more).expect("insert");
+            let lost = adapter.insert_all(&[], &more).expect("insert");
             assert!(lost >= 50, "nb {nb}: lost {lost}");
             let mut held = 0;
-            warpspec_store::spill::Engine::flush_hot(&mut adapter, cap, &mut |k| {
-                held += k.len() as u64;
-                Ok(())
-            })
-            .expect("flush");
+            adapter
+                .flush_all(cap, &mut |k| {
+                    held += k.len() as u64;
+                    Ok(())
+                })
+                .expect("flush");
             assert_eq!(held + lost, cap + 50, "nb {nb}");
         }
     }

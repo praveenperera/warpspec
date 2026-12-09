@@ -648,14 +648,16 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
         self.dev.download(&self.states, u64::from(s) * w, w)
     }
 
-    fn read_state_bits(&self, s: u32, sw: usize) -> R<Vec<u64>> {
+    fn read_state_bits(&self, s: u32, sw: usize) -> R<Cow<'_, [u64]>> {
         let sw = sw as u64;
-        self.dev.download(&self.sbits, u64::from(s) * sw, sw)
+        self.dev
+            .download(&self.sbits, u64::from(s) * sw, sw)
+            .map(Cow::Owned)
     }
 
-    fn read_step_bits(&self, e: u64, ew: usize) -> R<Vec<u64>> {
+    fn read_step_bits(&self, e: u64, ew: usize) -> R<Cow<'_, [u64]>> {
         let ew = ew as u64;
-        self.dev.download(&self.ebits, e * ew, ew)
+        self.dev.download(&self.ebits, e * ew, ew).map(Cow::Owned)
     }
 
     fn scan_edges(&self, lo: u64, hi: u64, visit: &mut dyn FnMut(u64, u32, u32) -> R<()>) -> R<()> {

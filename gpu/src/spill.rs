@@ -135,42 +135,23 @@ impl<D: SpillDevice> SpillAdapter<D> {
         self.last_overflow
     }
 
-    fn clear_level(&mut self) -> Result<()> {
-        self.dev.clear_level_table().map_err(Into::into)?;
-        self.fill = 0;
-        Ok(())
-    }
-}
-
-impl<D: SpillDevice> Engine for SpillAdapter<D> {
-    fn chunk(&self) -> usize {
-        self.dev.chunk()
-    }
-
-    fn geo(&self) -> cset::Geo {
-        self.dev.geo()
-    }
-
-    fn progress(&self, depth: u64, generated: u64, distinct: u64, queue: u64) {
-        self.dev.progress(depth, generated, distinct, queue);
-    }
-
-    fn begin_level(&mut self, depth: u64) {
+    pub(crate) fn begin_level(&mut self, depth: u64) {
         self.depth = depth;
     }
 
-    fn end_level(&mut self) -> Result<()> {
+    pub(crate) fn end_level(&mut self) -> Result<()> {
         if self.fill > 0 {
             self.clear_level()?;
         }
         Ok(())
     }
 
-    fn checks_new(&self) -> bool {
-        true
-    }
-
-    fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded> {
+    pub(crate) fn expand(
+        &mut self,
+        words: &[u64],
+        seed: bool,
+        out: &mut Misses,
+    ) -> Result<Expanded> {
         let w = self.dev.words();
         let n = (words.len() / w) as u64;
         if n > self.dev.chunk() as u64 {
@@ -237,7 +218,7 @@ impl<D: SpillDevice> Engine for SpillAdapter<D> {
         Ok(Expanded::Done(c))
     }
 
-    fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
+    pub(crate) fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
         let w = self.dev.words();
         let chunk_words = self.dev.chunk().max(1) * w;
         let mut faults = Faults::default();
@@ -250,7 +231,9 @@ impl<D: SpillDevice> Engine for SpillAdapter<D> {
         Ok(faults)
     }
 
-    fn insert(&mut self, words: &[u64], fps: &[u64]) -> Result<u64> {
+    /// Inserts `fps` (and optional `words`) into the hot tier in chunks bounded by
+    /// `insert_batch_limit()`; returns the number of keys that found no entry.
+    pub fn insert_all(&mut self, words: &[u64], fps: &[u64]) -> Result<u64> {
         let w = self.dev.words();
         let limit = self.dev.insert_batch_limit().max(1);
         let mut lost = 0u64;
@@ -271,8 +254,66 @@ impl<D: SpillDevice> Engine for SpillAdapter<D> {
         Ok(lost)
     }
 
-    fn flush_hot(&mut self, piece: u64, f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()> {
+    /// Decodes every key in the hot tier in pieces of at most `piece` keys, passes each to
+    /// `f`, and empties the hot tier.
+    pub fn flush_all(
+        &mut self,
+        piece: u64,
+        f: &mut dyn FnMut(Vec<u64>) -> Result<()>,
+    ) -> Result<()> {
         self.dev.flush_hot_buckets(piece, f)
+    }
+
+    fn clear_level(&mut self) -> Result<()> {
+        self.dev.clear_level_table().map_err(Into::into)?;
+        self.fill = 0;
+        Ok(())
+    }
+}
+
+/// Private `warpspec_store::spill::Engine` wrapper so external callers cannot bypass
+/// `SpillAdapter::claim_run` by passing an adapter directly to `warpspec_store::spill::search`.
+struct TierEngine<'a, D>(&'a mut SpillAdapter<D>);
+
+impl<D: SpillDevice> Engine for TierEngine<'_, D> {
+    fn chunk(&self) -> usize {
+        self.0.dev.chunk()
+    }
+
+    fn geo(&self) -> cset::Geo {
+        self.0.dev.geo()
+    }
+
+    fn progress(&self, depth: u64, generated: u64, distinct: u64, queue: u64) {
+        self.0.dev.progress(depth, generated, distinct, queue);
+    }
+
+    fn begin_level(&mut self, depth: u64) {
+        self.0.begin_level(depth);
+    }
+
+    fn end_level(&mut self) -> Result<()> {
+        self.0.end_level()
+    }
+
+    fn checks_new(&self) -> bool {
+        true
+    }
+
+    fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded> {
+        self.0.expand(words, seed, out)
+    }
+
+    fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
+        self.0.check_new(words)
+    }
+
+    fn insert(&mut self, words: &[u64], fps: &[u64]) -> Result<u64> {
+        self.0.insert_all(words, fps)
+    }
+
+    fn flush_hot(&mut self, piece: u64, f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()> {
+        self.0.flush_all(piece, f)
     }
 }
 
@@ -339,7 +380,8 @@ pub fn run_spill<D: SpillDevice>(
             inv: init_pruned.inv,
         },
     };
-    match tier::search(adapter, &shape, cfg, threads, levels, None) {
+    let mut eng = TierEngine(adapter);
+    match tier::search(&mut eng, &shape, cfg, threads, levels, None) {
         Ok((t, spill, _)) => {
             let totals = Totals {
                 init: t.init,
