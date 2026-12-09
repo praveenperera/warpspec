@@ -2365,7 +2365,14 @@ impl<'m> FnCx<'m> {
             has_default |= default;
             let mut body = Block::default();
             self.scopes.push(Vec::new());
-            self.frames.push(Frame::Switch);
+            // Because `unit_switch` wraps its `Switch` in a synthetic `Stmt::Labeled`, control
+            // flow inside an arm may not cross that boundary via `return`, `break`, `continue`,
+            // or an outer labeled `break 'done` (which `Interp` and C-family lambdas reject).
+            self.frames.push(Frame::Value {
+                label,
+                name: None,
+                ret: T::Unit,
+            });
             let r = match &*arm.body {
                 SynExpr::Block(b) if b.label.is_none() => {
                     self.block_unit(&b.block, fn_ret).map(|inner| body = inner)

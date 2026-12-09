@@ -2565,9 +2565,21 @@ impl<'m> FnState<'m> {
                 }
                 Ok(())
             }
+            ExprKind::Const(name) => {
+                let Some(expected_ty) = self.const_tys.get(name) else {
+                    return Err(BuildError::UnknownConst(name.clone()));
+                };
+                if expected_ty != &expr.ty {
+                    return Err(BuildError::TypeMismatch {
+                        context: "constant reference",
+                        expected: format!("{expected_ty:?}"),
+                        found: expr.ty.clone(),
+                    });
+                }
+                Ok(())
+            }
             ExprKind::Int(_)
             | ExprKind::Bool(_)
-            | ExprKind::Const(_)
             | ExprKind::Sink(SinkCall::Generated | SinkCall::Overflow) => Ok(()),
             ExprKind::Unary(_, x)
             | ExprKind::Cast(x)

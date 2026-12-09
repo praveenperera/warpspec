@@ -2600,6 +2600,19 @@ pub fn fingerprint(s: &State) -> u64 { s[0] }
         lower(break_match_src).is_err(),
         "break across a statement match into an enclosing loop must be rejected"
     );
+    let ret_match_src = break_match_src.replace(
+        "let mut n = 0u32;\n    while n < 2 {\n        n = n.wrapping_add(1);\n        match 0u32 {\n            0 => break,\n            _ => {}\n        }\n    }\n    n",
+        "match _s[0] { 0 => return 7u32, _ => {} }\n    9u32",
+    );
+    assert!(
+        lower(&ret_match_src).is_err(),
+        "return inside a statement match must be rejected"
+    );
+    let cont_match_src = break_match_src.replace("0 => break,", "0 => continue,");
+    assert!(
+        lower(&cont_match_src).is_err(),
+        "continue across a statement match into an enclosing loop must be rejected"
+    );
 
     // 2) `sink_pruned(1u32 / divisor)` evaluates the division unconditionally before `if S::PRUNED`
     //    so `PRUNED = false` still faults on `divisor == 0` just like `Interp`.
@@ -2683,6 +2696,59 @@ fn main() {{
         "true",
         "division by zero in sink_pruned must still fault when PRUNED = false"
     );
+
+    // 4) Nested sink call inside `sink_emit(make_state())` compiles cleanly without E0499, and
+    //    omitting explicit `add_bool_const("CHECK_DEADLOCK", ...)` still emits valid CUDA C++.
+    let mut mb_nested_sink = ModuleBuilder::new();
+    mb_nested_sink
+        .set_init(1, vec![0], 1)
+        .set_check_deadlock(false);
+    mb_nested_sink.add_u64_const("W", 1).unwrap();
+    mb_nested_sink
+        .func("make_state", state_ty.clone(), true, |fb| {
+            let mut b = fb.body();
+            b.sink_generated()?;
+            b.ret(StagedVal::array(
+                Ty::Int(Int::U64),
+                vec![StagedVal::u64(7)],
+            )?)
+        })
+        .unwrap();
+    mb_nested_sink
+        .func("successors", Ty::Int(Int::U32), true, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let mut b = fb.body();
+            let next = b.call("make_state", vec![])?;
+            b.sink_emit(next)?;
+            b.ret(TypedVal::lit(1u32))
+        })
+        .unwrap();
+    mb_nested_sink
+        .func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    mb_nested_sink
+        .func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let w = s.get().index(StagedVal::u64(0))?;
+            fb.body().ret(w)
+        })
+        .unwrap();
+    let ns_mod = mb_nested_sink.finish().unwrap();
+    let ns_cuda = warpspec_lir::emit(&ns_mod, warpspec_lir::Dialect::Cuda)
+        .expect("emit CUDA without explicit CHECK_DEADLOCK const");
+    assert!(
+        !ns_cuda.contains("m_CHECK_DEADLOCK") && ns_cuda.contains("bool CHECK_DEADLOCK = false;"),
+        "CUDA must emit CHECK_DEADLOCK from meta without referencing undeclared m_CHECK_DEADLOCK"
+    );
+    let ns_emitted = emit_rust_with(&ns_mod, &RustOptions::default()).unwrap();
+    let ns_rs = dir.join("nested_sink.rs");
+    let ns_rlib = dir.join("libnested_sink.rlib");
+    std::fs::write(&ns_rs, &ns_emitted.code).unwrap();
+    compile_lib(&ns_rs, &ns_rlib, &["-C", "overflow-checks=on"])
+        .expect("nested sink_emit(make_state()) compiles cleanly without E0499");
 
     // Neither `lir::c::emit` nor `Interp::new` may bind a live-only `invariants_hold` as the safety check.
     let mut mb_live_only_inv = ModuleBuilder::new();

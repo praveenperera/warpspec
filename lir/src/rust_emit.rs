@@ -1852,7 +1852,13 @@ impl<'a> FnEmitter<'a> {
                     SinkCall::Overflow => format!("{SINK_PARAM}.overflow()"),
                     SinkCall::Emit(x) => {
                         let c = self.expr(x)?;
-                        format!("{SINK_PARAM}.emit(&{{ {c} }})")
+                        if expr_may_have_effects(x) {
+                            let t = self.fresh_temp("emit")?;
+                            let ty = fmt_ty(&x.ty);
+                            format!("{{ let {t}: {ty} = {c}; {SINK_PARAM}.emit(&{t}); }}")
+                        } else {
+                            format!("{SINK_PARAM}.emit(&{{ {c} }})")
+                        }
                     }
                     SinkCall::Pruned(x) => {
                         let c = self.expr(x)?;

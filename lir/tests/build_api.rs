@@ -1461,6 +1461,28 @@ fn builder_rejects_all_malformed_constructs() {
         mb_bad_hpc.finish(),
         Err(BuildError::InvalidConstVal { ref name, .. }) if name == "HAS_PRUNED_CHECKS"
     ));
+    // Foreign `ConstRef` from another `ModuleBuilder` with a different type is rejected.
+    let mut mb_const_a = ModuleBuilder::new();
+    let foreign_k = mb_const_a.add_u32_const("K", 0).unwrap();
+    let mut mb_const_b = ModuleBuilder::new();
+    mb_const_b.add_u64_const("K", 0).unwrap();
+    assert!(matches!(
+        mb_const_b.func("bad_foreign_const", Ty::Int(Int::U64), false, |fb| {
+            let v = foreign_k.val().bit_not()?.cast(Int::U64)?;
+            fb.body().ret(v)
+        }),
+        Err(BuildError::TypeMismatch {
+            context: "constant reference",
+            ..
+        })
+    ));
+    let mut mb_const_c = ModuleBuilder::new();
+    assert!(matches!(
+        mb_const_c.func("bad_missing_const", Ty::Int(Int::U32), false, |fb| {
+            fb.body().ret(foreign_k.val())
+        }),
+        Err(BuildError::UnknownConst(ref n)) if n == "K"
+    ));
 
     let mut mb_mismatch = ModuleBuilder::new();
     mb_mismatch.set_check_deadlock(true);

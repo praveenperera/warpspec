@@ -245,7 +245,7 @@ fn emit_text(m: &Module, d: Cxx) -> R<String> {
     out.push_str(&fns);
     let (t, k, f) = (d.thread(), d.constant(), d.func());
     let (u32_, u64_) = (d.int(Int::U32)?, d.int(Int::U64)?);
-    writeln!(out, "{k} bool CHECK_DEADLOCK = m_CHECK_DEADLOCK;").unwrap();
+    writeln!(out, "{k} bool CHECK_DEADLOCK = {};", m.meta.check_deadlock).unwrap();
     // how the kernels' sinks read a code `sink.pruned` takes, 0 for a model with no such code
     writeln!(
         out,
@@ -347,12 +347,10 @@ pub(crate) fn entry_points(m: &Module) -> R<()> {
             }
         }
     }
-    if !m
-        .consts
-        .iter()
-        .any(|c| c.name == "CHECK_DEADLOCK" && c.ty == Ty::Bool)
+    if let Some(c) = m.consts.iter().find(|c| c.name == "CHECK_DEADLOCK")
+        && c.value != ConstVal::Bool(m.meta.check_deadlock)
     {
-        return Err("the model has no CHECK_DEADLOCK".into());
+        return Err("CHECK_DEADLOCK constant disagrees with meta.check_deadlock".into());
     }
     Ok(())
 }
