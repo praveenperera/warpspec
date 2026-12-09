@@ -1,0 +1,27 @@
+//! Shared TLA+ semantic core for `warpspec`:
+//!
+//! - [`order`]: TLC `UniqueString` interning order (`NameRanks`, `NameOrder`, `TlcNameOrder`,
+//!   `Atom`, `Interner`, `model_type`).
+//! - [`shadow`]: module ownership and built-in identity checks (`same_module_text`, `STANDARD`,
+//!   `PROOF`, `Loaded`).
+//! - [`cfg`]: TLC `.cfg` parsing, tables, and normalized override entries.
+//! - [`scopes`]: SANY `(ModuleId, DeclId)` lexical scope resolution across `EXTENDS`, `LOCAL`,
+//!   and bare `INSTANCE` copies.
+//! - [`spec_processor`]: TLC `.cfg` override and Java-method precedence (`SpecProcessor`).
+
+pub mod cfg;
+pub mod order;
+pub mod scopes;
+pub mod shadow;
+pub mod spec_processor;
+
+pub use cfg::{Cfg, CfgBase, CfgError, ParsedCfg, ScopedValue, Table, cfg_models, cfg_names};
+pub use order::{
+    Atom, Interner, MadeAt, NameOrder, NameRanks, TlcNameOrder, model_type, name_cmp, sort_fields,
+};
+pub use scopes::{DeclId, ModuleId, Node, Scopes, Sym, SymKind};
+pub use shadow::{
+    JAVA_DIFFERS, JAVA_STANDARD, Loaded, PROOF, PROOF_OR_REALS, STANDARD, STANDARD_OPS,
+    same_module_text,
+};
+pub use spec_processor::{OverrideEntry, OverrideKind, ResolvedOverride, SpecProcessor};

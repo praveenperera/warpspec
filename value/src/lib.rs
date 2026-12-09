@@ -1,0 +1,40 @@
+//! Canonical TLC TLA+ value core shared across `warpspec-interp` and `warpspec-gen`.
+//!
+//! - [`val`]: canonical `Value` representation (compact 2-word enum with thin-pointer shared
+//!   [`list::List`] backing, TLC `UniqueString` [`Atom`]s, lazy sets, intervals, records,
+//!   tuples, functions, and budgeted evaluation limits), TLC ordering (`cmp`), equality (`eq`),
+//!   membership (`member`), subset (`subseteq`), cardinality (`tlc_size`), finiteness, and
+//!   formatting (`write_tla`, `to_json`).
+//! - [`kind`]: TLC value-kind clash table (`Top`, `Clash`, `clash`), set representation lattice
+//!   (`SetRep`), and canonical enumeration limits.
+//! - [`error`]: evaluation fault taxonomy (`Fault`, `EvalErrorKind`) and TLC error markers.
+//! - [`list`]: thin-pointer reference-counted immutable slice with cached structural hash and
+//!   model-value flag.
+//! - [`memory`]: memory admission gate (`Gate`, `MemoryLimit`) and budgeted heap containers
+//!   (`BudgetedVec`, `BudgetedString`).
+
+pub mod error;
+pub mod kind;
+pub mod list;
+pub mod memory;
+pub mod val;
+
+pub use error::{
+    EVAL_ERROR, EvalErrorKind, Fault, MODULE_MARK, R, eval_error, eval_message, module_error,
+    unmarked,
+};
+pub use kind::{
+    Clash, DEFAULT_MAX_SET_SIZE, HasSetRep, LIST_LIMIT, LISTED_SUBSET_BASE, MAX_LISTED,
+    MAX_SUBSET_BASE, SetRep, Top, clash,
+};
+pub use list::{List, Part, Prehashed, hash_part_hashes, hash_parts, mix};
+pub use memory::{ADMIT_FROM, BudgetedString, BudgetedVec, Gate, Held, MemoryLimit, held};
+pub use val::{
+    Budget, Cancel, Cutoff, Dom, Items, Kind, Lazy, Listed, Origin, TICKS_PER_CLOCK,
+    TICKS_PER_MEMORY, Value, Walk, cmp, eq, fingerprinted, finite, finite_val, fun_sorted,
+    holds_multi_field_record, holds_unsorted, is_empty_reducible, is_reducible, is_unlisted,
+    lazy_len, materialize, member, model_type, same, set_len, sort_dedup_with, strictly_sorted,
+    subset_at, subseteq, tlc_is_empty, tlc_size, try_sort_by, union_walk_refused, unsorted_enum,
+    write_str_lit,
+};
+pub use warpspec_sema::{Atom, Interner};

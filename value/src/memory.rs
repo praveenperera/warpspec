@@ -1,0 +1,612 @@
+//! Memory admission gate and budgeted heap containers (`BudgetedVec`, `BudgetedString`).
+//!
+//! [`Gate`] bounds process memory (address space and resident-set growth on Linux, plus an
+//! optional explicit byte cap for deterministic budgeted-container accounting) so that a search
+//! or value construction that would exceed its memory budget stops cleanly with a memory fault
+//! (`Fault::Unsupported`, reported as `Stop::Memory`) before an allocation fails and aborts.
+
+use std::cell::{Cell, RefCell};
+use std::fmt;
+use std::ops::{Deref, DerefMut, Index, IndexMut};
+
+use crate::error::{Fault, R};
+
+/// Growth below which value-construction admissions trust the eighth of each limit kept free
+/// rather than re-reading `/proc/self/status`.
+pub const ADMIT_FROM: u64 = 1 << 20;
+
+/// The memory a search may hold, checked against what the process holds as the search keeps
+/// states and as evaluation builds large values (on Linux; elsewhere the search has no OS memory
+/// bound), so that a search too large for it stops before an allocation fails and aborts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryLimit {
+    /// The most address space the process may hold, as `RLIMIT_AS` (`ulimit -v`) caps it.
+    pub address_space: Option<u64>,
+    /// The most resident memory the search may add to what the process held as it started.
+    pub resident_growth: Option<u64>,
+}
+
+/// The one owner of a check's memory admission: what the check may hold, and why it stopped
+/// short of it, which every later admission repeats so evaluation that swallows the fault still
+/// unwinds and the check reports `Stop::Memory`.
+#[derive(Debug)]
+pub struct Gate {
+    limit: MemoryLimit,
+    /// What the process held in its resident set as the check started.
+    resident_base: u64,
+    /// Optional explicit byte budget for budgeted containers (used for deterministic OOM-stop
+    /// testing and explicit container accounting).
+    byte_cap: Option<u64>,
+    tracked_bytes: Cell<u64>,
+    stopped: RefCell<Option<String>>,
+}
+
+impl Gate {
+    pub fn new(limit: MemoryLimit) -> Self {
+        let resident_base = match limit == MemoryLimit::default() {
+            true => 0,
+            false => held().map_or(0, |h| h.resident),
+        };
+        Gate {
+            limit,
+            resident_base,
+            byte_cap: None,
+            tracked_bytes: Cell::new(0),
+            stopped: RefCell::new(None),
+        }
+    }
+
+    /// Creates a gate enforcing an explicit byte budget on budgeted container allocations
+    /// (in addition to any OS limits in `limit`).
+    pub fn with_byte_cap(limit: MemoryLimit, cap: u64) -> Self {
+        let mut g = Self::new(limit);
+        g.byte_cap = Some(cap);
+        g
+    }
+
+    /// Whether this gate enforces any memory limit or byte cap.
+    #[inline]
+    pub fn is_bounded(&self) -> bool {
+        self.limit != MemoryLimit::default() || self.byte_cap.is_some()
+    }
+
+    /// Why the check stopped short of the memory it may hold, if it did.
+    pub fn stopped(&self) -> Option<String> {
+        self.stopped.borrow().clone()
+    }
+
+    /// Bytes currently accounted for via [`Gate::record_alloc`].
+    #[inline]
+    pub fn tracked_bytes(&self) -> u64 {
+        self.tracked_bytes.get()
+    }
+
+    /// Admits `growth` more bytes, or stops where the process, holding them too, would come
+    /// within an eighth of the memory the check may hold (or exceed an explicit `byte_cap`).
+    /// `held_by` describes what holds the memory for the stop message.
+    pub fn admit(&self, growth: u64, held_by: impl FnOnce() -> String) -> R<()> {
+        if let Some(why) = &*self.stopped.borrow() {
+            return Err(Fault::Unsupported(why.clone()));
+        }
+        if let Some(cap) = self.byte_cap
+            && self.tracked_bytes.get().saturating_add(growth) > cap
+        {
+            return Err(self.refuse(format!(
+                "budgeted container allocation of {} bytes would exceed the {} byte budget, with {}",
+                self.tracked_bytes.get().saturating_add(growth),
+                cap,
+                held_by()
+            )));
+        }
+        if self.limit == MemoryLimit::default() {
+            return Ok(());
+        }
+        let Some(held) = held() else {
+            return Ok(());
+        };
+        let near = |used: u64, max: u64| used.saturating_add(growth) > max - max / 8;
+        let mib = |b: u64| b >> 20;
+        if let Some(max) = self.limit.address_space
+            && near(held.address_space, max)
+        {
+            return Err(self.refuse(format!(
+                "the process held {} MiB of address space, near its limit of {} MiB, with {}",
+                mib(held.address_space),
+                mib(max),
+                held_by()
+            )));
+        }
+        let grown = held.resident.saturating_sub(self.resident_base);
+        if let Some(max) = self.limit.resident_growth
+            && near(grown, max)
+        {
+            return Err(self.refuse(format!(
+                "the search held {} MiB more resident memory than it started with, near the \
+                 {} MiB it may add, with {}",
+                mib(grown),
+                mib(max),
+                held_by()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Admits `growth` bytes only when either `growth >= ADMIT_FROM` or an explicit `byte_cap`
+    /// is configured, avoiding `/proc/self/status` reads on tiny transient value allocations.
+    #[inline]
+    pub fn admit_value_growth(&self, growth: u64, held_by: impl FnOnce() -> String) -> R<()> {
+        if growth >= ADMIT_FROM || self.byte_cap.is_some() || self.stopped.borrow().is_some() {
+            self.admit(growth, held_by)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Records `delta` newly reserved bytes against `tracked_bytes` (only relevant when
+    /// `byte_cap` is active).
+    #[inline]
+    pub fn record_growth(&self, delta: u64) {
+        if self.byte_cap.is_some() {
+            self.tracked_bytes
+                .set(self.tracked_bytes.get().saturating_add(delta));
+        }
+    }
+
+    /// Stops the check for `why`, such as an allocation that failed, keeping the first reason.
+    pub fn refuse(&self, why: String) -> Fault {
+        let mut stopped = self.stopped.borrow_mut();
+        Fault::Unsupported(stopped.get_or_insert(why).clone())
+    }
+}
+
+/// Bytes the process holds now.
+#[derive(Clone, Copy, Debug)]
+pub struct Held {
+    /// Its address space, which an address-space limit (`RLIMIT_AS`, `ulimit -v`) caps.
+    pub address_space: u64,
+    /// Its resident set.
+    pub resident: u64,
+}
+
+/// What the process holds now, from `/proc/self/status`.
+#[cfg(target_os = "linux")]
+pub fn held() -> Option<Held> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let bytes = |key: &str| -> Option<u64> {
+        let line = status.lines().find(|l| l.starts_with(key))?;
+        let kb: u64 = line[key.len()..].split_whitespace().next()?.parse().ok()?;
+        kb.checked_mul(1024)
+    };
+    Some(Held {
+        address_space: bytes("VmSize:")?,
+        resident: bytes("VmRSS:")?,
+    })
+}
+
+/// Unknown on other systems, where a search runs with no OS memory bound.
+#[cfg(not(target_os = "linux"))]
+pub fn held() -> Option<Held> {
+    None
+}
+
+/// Returned when a fallible `try_reserve` fails after memory admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReserveFailed;
+
+/// A `Vec<T>` wrapper whose every capacity growth goes through a memory [`Gate`] and fallible
+/// `try_reserve`, so out-of-budget or OOM allocations stop cleanly with `Fault::Unsupported`
+/// instead of aborting the process.
+pub struct BudgetedVec<T> {
+    inner: Vec<T>,
+}
+
+impl<T> Default for BudgetedVec<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Clone> Clone for BudgetedVec<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for BudgetedVec<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+impl<T: PartialEq> PartialEq for BudgetedVec<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+impl<T: Eq> Eq for BudgetedVec<T> {}
+
+impl<T> BudgetedVec<T> {
+    /// An empty budgeted vector with zero initial allocation.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { inner: Vec::new() }
+    }
+
+    /// Wraps an existing `Vec<T>` (for small fixed-size initial seeds such as `vec![0]`).
+    #[inline]
+    pub fn from_vec(inner: Vec<T>) -> Self {
+        Self { inner }
+    }
+
+    /// Creates an empty vector with exact capacity `n`, admitting the allocation through `gate`.
+    pub fn with_capacity(n: usize, gate: Option<&Gate>, label: impl FnOnce() -> String) -> R<Self> {
+        if n == 0 {
+            return Ok(Self::new());
+        }
+        let bytes = (n as u64).saturating_mul(size_of::<T>() as u64);
+        if let Some(g) = gate {
+            g.admit(bytes, label)?;
+        }
+        let mut inner = Vec::new();
+        inner.try_reserve_exact(n).map_err(|_| {
+            let why = format!("allocating {} MiB for a container failed", bytes >> 20);
+            match gate {
+                Some(g) => g.refuse(why),
+                None => Fault::Unsupported(why),
+            }
+        })?;
+        if let Some(g) = gate {
+            g.record_growth(bytes);
+        }
+        Ok(Self { inner })
+    }
+
+    /// Returns the projected byte growth if `additional` elements were reserved now, or `0` if
+    /// existing spare capacity already suffices.
+    #[inline]
+    pub fn projected_growth(&self, additional: usize) -> u64 {
+        let needed = self.inner.len().saturating_add(additional);
+        if needed <= self.inner.capacity() {
+            return 0;
+        }
+        let want = self.inner.capacity().max(needed).max(4).saturating_mul(2);
+        (want as u64).saturating_mul(size_of::<T>() as u64)
+    }
+
+    /// Ensures room for `additional` more elements, admitting any growth through `gate` and
+    /// using fallible `try_reserve`.
+    #[inline]
+    pub fn reserve(
+        &mut self,
+        additional: usize,
+        gate: Option<&Gate>,
+        label: impl FnOnce() -> String,
+    ) -> R<()> {
+        if self.inner.capacity() - self.inner.len() >= additional {
+            return Ok(());
+        }
+        self.reserve_slow(additional, gate, label)
+    }
+
+    #[cold]
+    fn reserve_slow(
+        &mut self,
+        additional: usize,
+        gate: Option<&Gate>,
+        label: impl FnOnce() -> String,
+    ) -> R<()> {
+        let old_cap = self.inner.capacity();
+        let needed = self.inner.len().saturating_add(additional);
+        let want = old_cap.saturating_mul(2).max(needed).max(8);
+        let growth = (want as u64).saturating_mul(size_of::<T>() as u64);
+        if let Some(g) = gate {
+            g.admit(growth, label)?;
+        }
+        self.inner.try_reserve(additional).map_err(|_| {
+            let why = format!("allocating {} MiB for a container failed", growth >> 20);
+            match gate {
+                Some(g) => g.refuse(why),
+                None => Fault::Unsupported(why),
+            }
+        })?;
+        if let Some(g) = gate {
+            let new_cap = self.inner.capacity();
+            let delta =
+                (new_cap.saturating_sub(old_cap) as u64).saturating_mul(size_of::<T>() as u64);
+            g.record_growth(delta);
+        }
+        Ok(())
+    }
+
+    /// Pushes `value`, admitting any capacity growth through `gate`.
+    #[inline]
+    pub fn push(&mut self, value: T, gate: Option<&Gate>, label: impl FnOnce() -> String) -> R<()> {
+        if self.inner.len() == self.inner.capacity() {
+            self.reserve_slow(1, gate, label)?;
+        }
+        self.inner.push(value);
+        Ok(())
+    }
+
+    /// Pushes `value` without re-checking the gate (for callers that already reserved capacity
+    /// via [`BudgetedVec::reserve`]).
+    #[inline]
+    pub fn push_within_capacity(&mut self, value: T) {
+        debug_assert!(self.inner.len() < self.inner.capacity());
+        self.inner.push(value);
+    }
+
+    /// Resizes the vector to `new_len`, filling new slots with `value`, admitting any growth.
+    pub fn resize(
+        &mut self,
+        new_len: usize,
+        value: T,
+        gate: Option<&Gate>,
+        label: impl FnOnce() -> String,
+    ) -> R<()>
+    where
+        T: Clone,
+    {
+        if new_len > self.inner.len() {
+            self.reserve(new_len - self.inner.len(), gate, label)?;
+        }
+        self.inner.resize(new_len, value);
+        Ok(())
+    }
+
+    /// Extends from `slice`, admitting any growth.
+    pub fn extend_from_slice(
+        &mut self,
+        slice: &[T],
+        gate: Option<&Gate>,
+        label: impl FnOnce() -> String,
+    ) -> R<()>
+    where
+        T: Clone,
+    {
+        self.reserve(slice.len(), gate, label)?;
+        self.inner.extend_from_slice(slice);
+        Ok(())
+    }
+
+    /// Reserves `additional` elements directly with fallible `try_reserve` without re-calling
+    /// `gate.admit` (for batch-admitted callers that already admitted combined table growth).
+    #[inline]
+    pub fn try_reserve_admitted(
+        &mut self,
+        additional: usize,
+        gate: &Gate,
+    ) -> Result<(), ReserveFailed> {
+        let old_cap = self.inner.capacity();
+        self.inner.try_reserve(additional).map_err(|_| ReserveFailed)?;
+        let new_cap = self.inner.capacity();
+        if new_cap > old_cap {
+            let delta = (new_cap - old_cap) as u64 * size_of::<T>() as u64;
+            gate.record_growth(delta);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.inner.clear();
+    }
+
+    #[inline]
+    pub fn pop(&mut self) -> Option<T> {
+        self.inner.pop()
+    }
+
+    #[inline]
+    pub fn drain<R2: std::ops::RangeBounds<usize>>(&mut self, range: R2) -> std::vec::Drain<'_, T> {
+        self.inner.drain(range)
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        &self.inner
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.inner
+    }
+
+    #[inline]
+    pub fn into_inner(self) -> Vec<T> {
+        self.inner
+    }
+}
+
+impl<T> Deref for BudgetedVec<T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        &self.inner
+    }
+}
+
+impl<T> DerefMut for BudgetedVec<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.inner
+    }
+}
+
+impl<T, I: std::slice::SliceIndex<[T]>> Index<I> for BudgetedVec<T> {
+    type Output = I::Output;
+
+    #[inline]
+    fn index(&self, index: I) -> &Self::Output {
+        &self.inner[index]
+    }
+}
+
+impl<T, I: std::slice::SliceIndex<[T]>> IndexMut<I> for BudgetedVec<T> {
+    #[inline]
+    fn index_mut(&mut self, index: I) -> &mut Self::Output {
+        &mut self.inner[index]
+    }
+}
+
+impl<'a, T> IntoIterator for &'a BudgetedVec<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut BudgetedVec<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.iter_mut()
+    }
+}
+
+impl<T> IntoIterator for BudgetedVec<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.into_iter()
+    }
+}
+
+/// A `String` wrapper whose capacity growths go through a memory [`Gate`] and fallible
+/// `try_reserve_exact`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BudgetedString {
+    inner: String,
+}
+
+impl BudgetedString {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            inner: String::new(),
+        }
+    }
+
+    /// Reserves room for `n` more bytes, admitting any capacity growth through `gate`.
+    pub fn reserve(
+        &mut self,
+        n: usize,
+        gate: Option<&Gate>,
+        label: impl FnOnce() -> String,
+    ) -> R<()> {
+        if self.inner.capacity() - self.inner.len() >= n {
+            return Ok(());
+        }
+        let old_cap = self.inner.capacity();
+        let want = old_cap
+            .saturating_mul(2)
+            .max(self.inner.len().saturating_add(n));
+        if let Some(g) = gate {
+            g.admit_value_growth(want as u64, label)?;
+        }
+        self.inner
+            .try_reserve_exact(want - self.inner.len())
+            .map_err(|_| {
+                let why = format!("allocating {} MiB for a string failed", (want as u64) >> 20);
+                match gate {
+                    Some(g) => g.refuse(why),
+                    None => Fault::Unsupported(why),
+                }
+            })?;
+        if let Some(g) = gate {
+            let new_cap = self.inner.capacity();
+            g.record_growth(new_cap.saturating_sub(old_cap) as u64);
+        }
+        Ok(())
+    }
+
+    pub fn push_str(
+        &mut self,
+        s: &str,
+        gate: Option<&Gate>,
+        label: impl FnOnce() -> String,
+    ) -> R<()> {
+        self.reserve(s.len(), gate, label)?;
+        self.inner.push_str(s);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn into_inner(self) -> String {
+        self.inner
+    }
+}
+
+impl Deref for BudgetedString {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budgeted_vec_stops_cleanly_at_byte_cap() {
+        let gate = Gate::with_byte_cap(MemoryLimit::default(), 256);
+        let mut v: BudgetedVec<u64> = BudgetedVec::new();
+        let mut stopped = false;
+        for i in 0..1000u64 {
+            if v.push(i, Some(&gate), || format!("{i} items")).is_err() {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped, "BudgetedVec must stop once growth passes byte_cap");
+        assert!(gate.stopped().is_some());
+    }
+
+    #[test]
+    fn budgeted_string_stops_cleanly_at_byte_cap() {
+        let gate = Gate::with_byte_cap(MemoryLimit::default(), 64);
+        let mut s = BudgetedString::new();
+        assert!(s.push_str("hello", Some(&gate), || "str".into()).is_ok());
+        assert!(
+            s.push_str(&"x".repeat(128), Some(&gate), || "str".into())
+                .is_err()
+        );
+        assert!(gate.stopped().is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_process_reads_what_it_holds() {
+        let before = held().expect("/proc/self/status names VmSize and VmRSS");
+        assert!(before.resident > 0 && before.address_space >= before.resident);
+    }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "warpspec-value"
+description = "Canonical TLC TLA+ value representation, ordering, equality, membership, lazy sets, and budgeted value construction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+warpspec-sema = { workspace = true }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+warpspec-intern = { workspace = true }

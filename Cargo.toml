@@ -11,7 +11,7 @@
 # is published to crates.io; `cargo xtask publish-order` prints the order
 [workspace]
 resolver = "3"
-members = ["cachefile", "cli", "cranelift", "cuda", "gen", "gen/modules", "gpu", "intern", "interp", "lir", "metal", "pcal", "ptx", "store", "syntax", "tableau", "trace"]
+members = ["cachefile", "cli", "cranelift", "cuda", "gen", "gen/modules", "gpu", "intern", "interp", "lir", "metal", "pcal", "ptx", "sema", "store", "syntax", "tableau", "trace", "value"]
 exclude = ["host", "kernels"]
 
 [workspace.package]
@@ -38,7 +38,9 @@ warpspec-metal = { path = "metal", version = "=0.3.1" }
 warpspec-modules = { path = "gen/modules", version = "=0.3.1" }
 warpspec-pcal = { path = "pcal", version = "=0.3.1" }
 warpspec-ptx = { path = "ptx", version = "=0.3.1" }
+warpspec-sema = { path = "sema", version = "=0.3.1" }
 warpspec-store = { path = "store", version = "=0.3.1" }
 warpspec-syntax = { path = "syntax", version = "=0.3.1" }
 warpspec-tableau = { path = "tableau", version = "=0.3.1" }
 warpspec-trace = { path = "trace", version = "=0.3.1" }
+warpspec-value = { path = "value", version = "=0.3.1" }

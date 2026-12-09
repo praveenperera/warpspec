@@ -1503,8 +1503,10 @@ dependencies = [
  "warpspec-intern",
  "warpspec-lir",
  "warpspec-modules",
+ "warpspec-sema",
  "warpspec-syntax",
  "warpspec-trace",
+ "warpspec-value",
 ]
 
 [[package]]
@@ -1545,8 +1547,10 @@ dependencies = [
  "hashbrown 0.16.1",
  "serde_json",
  "warpspec-modules",
+ "warpspec-sema",
  "warpspec-syntax",
  "warpspec-tableau",
+ "warpspec-value",
 ]
 
 [[package]]
@@ -1601,6 +1605,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "warpspec-sema"
+version = "0.3.1"
+dependencies = [
+ "warpspec-modules",
+ "warpspec-syntax",
+]
+
+[[package]]
 name = "warpspec-store"
 version = "0.3.1"
 dependencies = [
@@ -1622,6 +1634,15 @@ version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "warpspec-value"
+version = "0.3.1"
+dependencies = [
+ "serde_json",
+ "warpspec-intern",
+ "warpspec-sema",
 ]
 
 [[package]]

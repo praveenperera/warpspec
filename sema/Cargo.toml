@@ -1,0 +1,11 @@
+[package]
+name = "warpspec-sema"
+description = "Shared TLA+ semantic resolution, TLC config override precedence, UniqueString interning, and module shadowing checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+warpspec-syntax = { workspace = true }
+warpspec-modules = { workspace = true }
