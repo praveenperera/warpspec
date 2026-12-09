@@ -100,6 +100,11 @@ pub struct SpillAdapter<D> {
     fill: u64,
     depth: u64,
     last_overflow: Option<Full>,
+    /// Spec faults observed across all committed spans and `check_new` batches of the current
+    /// level. Because GPU frontier order is not TLC's order, every span's faults (including
+    /// deadlocks/overflows found after a single-state capacity overflow) must be merged into
+    /// the level's final stop so ambiguous levels still route to the CPU for TLC ordering.
+    level_faults: Faults,
     used: bool,
 }
 
@@ -110,6 +115,7 @@ impl<D: SpillDevice> SpillAdapter<D> {
             fill: 0,
             depth: 0,
             last_overflow: None,
+            level_faults: Faults::default(),
             used: false,
         }
     }
@@ -137,6 +143,7 @@ impl<D: SpillDevice> SpillAdapter<D> {
 
     pub(crate) fn begin_level(&mut self, depth: u64) {
         self.depth = depth;
+        self.level_faults = Faults::default();
     }
 
     pub(crate) fn end_level(&mut self) -> Result<()> {
@@ -186,6 +193,10 @@ impl<D: SpillDevice> SpillAdapter<D> {
                     Full::LevelTable
                 };
                 self.last_overflow.get_or_insert(which);
+                self.level_faults.add(Faults {
+                    err: res.err & SPEC_ERRS,
+                    inv: res.inv,
+                });
             }
             return Ok(Expanded::Overflow(Overflowed {
                 before: Faults {
@@ -197,13 +208,18 @@ impl<D: SpillDevice> SpillAdapter<D> {
         }
 
         self.fill += res.added;
+        let expand_faults = Faults {
+            err: res.err,
+            inv: res.inv,
+        };
+        self.level_faults.add(Faults {
+            err: res.err & SPEC_ERRS,
+            inv: res.inv,
+        });
         let c = Counts {
             gen_all: res.gen_all,
             gen_in: res.gen_in,
-            expand: Faults {
-                err: res.err,
-                inv: res.inv,
-            },
+            expand: expand_faults,
             reached: Faults::default(),
             late: Faults::default(),
         };
@@ -228,12 +244,16 @@ impl<D: SpillDevice> SpillAdapter<D> {
             }
             faults.add(self.dev.check_chunk(piece).map_err(Into::into)?);
         }
+        self.level_faults.add(Faults {
+            err: faults.err & SPEC_ERRS,
+            inv: faults.inv,
+        });
         Ok(faults)
     }
 
     /// Inserts `fps` (and optional `words`) into the hot tier in chunks bounded by
     /// `insert_batch_limit()`; returns the number of keys that found no entry.
-    pub fn insert_all(&mut self, words: &[u64], fps: &[u64]) -> Result<u64> {
+    pub(crate) fn insert_all(&mut self, words: &[u64], fps: &[u64]) -> Result<u64> {
         let w = self.dev.words();
         let limit = self.dev.insert_batch_limit().max(1);
         let mut lost = 0u64;
@@ -256,7 +276,7 @@ impl<D: SpillDevice> SpillAdapter<D> {
 
     /// Decodes every key in the hot tier in pieces of at most `piece` keys, passes each to
     /// `f`, and empties the hot tier.
-    pub fn flush_all(
+    pub(crate) fn flush_all(
         &mut self,
         piece: u64,
         f: &mut dyn FnMut(Vec<u64>) -> Result<()>,
@@ -394,19 +414,30 @@ pub fn run_spill<D: SpillDevice>(
             Ok(SpillOutcome::Done { totals, spill })
         }
         Err(e) => match e.downcast_ref::<SpillStop>() {
-            Some(SpillStop { stop: s, .. }) if s.err == ERR_TABLE_FULL => {
+            Some(SpillStop { stop: s, .. })
+                if s.err == ERR_TABLE_FULL && adapter.level_faults.err == 0 =>
+            {
                 let which = adapter.last_overflow().unwrap_or(Full::LevelTable);
                 Ok(SpillOutcome::SpanLimit(Limit::Span(which)))
             }
             Some(SpillStop { stop: s, .. }) => {
-                let s = if adapter.depth() == 0 {
-                    resolve_init_stop(meta, *s, |init| {
+                // Merge every spec fault observed across all spans of the unordered GPU level
+                // (including deadlocks/overflows found after a single-state capacity overflow)
+                // so ambiguous multi-failure levels route to the CPU for TLC ordering.
+                let mut merged = Faults {
+                    err: s.err,
+                    inv: s.inv,
+                };
+                merged.add(adapter.level_faults);
+                let stop = Stop::new(merged.err, merged.inv);
+                let stop = if adapter.depth() == 0 {
+                    resolve_init_stop(meta, stop, |init| {
                         adapter.dev().eval_init(init).map_err(Into::into)
                     })?
                 } else {
-                    *s
+                    stop
                 };
-                Ok(SpillOutcome::Stopped(s))
+                Ok(SpillOutcome::Stopped(stop))
             }
             None => Err(e),
         },

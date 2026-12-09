@@ -1305,6 +1305,33 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
             .expect("reusing SpillAdapter must fail");
         assert!(reuse.to_string().contains("cannot be reused"), "{reuse:#}");
     }
+
+    // 7. A deadlock found after a single-state overflow is preserved beside an earlier invariant
+    //    violation so ambiguous GPU levels always route to the CPU for TLC ordering
+    {
+        fn inv_then_overflow_then_deadlock(s: u64) -> Range<u64> {
+            match s >> 8 {
+                1 => 0..1,  // emits 1 successor failing invariant 1
+                2 => 0..10, // overflows cap=2
+                _ => 0..0,  // deadlocks
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let meta = base_meta(vec![1 << 8 | 1, 2 << 8, 3 << 8], vec!["Inv"]);
+        let mut mock = MockSpill::new(inv_then_overflow_then_deadlock, 2);
+        mock.chunk_size = 1;
+        let mut adapter = SpillAdapter::new(mock);
+        let cfg = SpillConfig {
+            dir: dir.path().to_path_buf(),
+            ram: 0,
+        };
+        let out = run_spill(&mut adapter, &meta, &cfg, 1, false).unwrap();
+        let SpillOutcome::Stopped(stop) = out else {
+            panic!("expected Stopped with both ERR_INVARIANT and ERR_DEADLOCK");
+        };
+        assert_ne!(stop.err & ERR_INVARIANT, 0, "{stop:?}");
+        assert_ne!(stop.err & ERR_DEADLOCK, 0, "{stop:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------

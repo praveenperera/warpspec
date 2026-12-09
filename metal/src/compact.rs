@@ -688,9 +688,8 @@ mod tests {
                 levels: false,
                 spill: None,
             };
-            let eng = Metal::new(&gpu, &lib, &m, &opts, 4).expect("engine");
+            let mut eng = Metal::new(&gpu, &lib, &m, &opts, 4).expect("engine");
             let g = eng.g;
-            let mut adapter = SpillAdapter::new(eng);
             let cap = g.nb * g.per as u64;
             let keys: Vec<u64> = (0..cap * 4 / 5)
                 .map(|_| next())
@@ -698,31 +697,32 @@ mod tests {
                 .collect();
             let lost: u64 = keys
                 .chunks(1000)
-                .map(|c| adapter.insert_all(&[], c).expect("insert"))
+                .map(|c| eng.insert_batch(&[], c).expect("insert"))
                 .sum();
             assert_eq!(lost, 0, "nb {nb}");
             let mut back = Vec::new();
-            adapter
-                .flush_all(cap / 3 + 1, &mut |k| {
-                    back.extend(k);
-                    Ok(())
-                })
-                .expect("flush");
+            eng.flush_hot_buckets(cap / 3 + 1, &mut |k| {
+                back.extend(k);
+                Ok(())
+            })
+            .expect("flush");
             back.sort_unstable();
             let want: BTreeSet<u64> = keys.iter().copied().collect();
             assert_eq!(back.len(), want.len(), "nb {nb}: a key decoded twice");
             assert!(back.iter().copied().eq(want.iter().copied()), "nb {nb}");
 
             let more: Vec<u64> = (0..cap + 50).map(|_| next()).collect();
-            let lost = adapter.insert_all(&[], &more).expect("insert");
+            let lost: u64 = more
+                .chunks(opts.cands as usize)
+                .map(|c| eng.insert_batch(&[], c).expect("insert"))
+                .sum();
             assert!(lost >= 50, "nb {nb}: lost {lost}");
             let mut held = 0;
-            adapter
-                .flush_all(cap, &mut |k| {
-                    held += k.len() as u64;
-                    Ok(())
-                })
-                .expect("flush");
+            eng.flush_hot_buckets(cap, &mut |k| {
+                held += k.len() as u64;
+                Ok(())
+            })
+            .expect("flush");
             assert_eq!(held + lost, cap + 50, "nb {nb}");
         }
     }
