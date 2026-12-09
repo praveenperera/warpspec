@@ -586,7 +586,6 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         let asked = self.ask();
         let r = self.proceed(k, act);
         self.next[i as usize] = None;
-        self.m.clear_primed_state_cache();
         self.unask(asked);
         r
     }
@@ -1019,7 +1018,6 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         self.next[i] = Some(now);
                         let r = self.unchanged(more, k, act);
                         self.next[i] = None;
-                        self.m.clear_primed_state_cache();
                         r
                     }
                     Some(v) => {
@@ -1037,7 +1035,6 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     let asked = self.ask();
                     let r = self.unchanged(more, k, act);
                     self.next[i as usize] = None;
-                    self.m.clear_primed_state_cache();
                     self.unask(asked);
                     r
                 }

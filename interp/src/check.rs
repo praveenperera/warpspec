@@ -1349,6 +1349,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 .admit(bytes, || "PickSuccessor seen-state set".into())?;
             let vals: Vec<Value> = self.nodes[id as usize].state.iter().cloned().collect();
             self.m.seen_states.borrow_mut().insert(vals);
+            self.m.memory.record_growth(bytes);
         }
         Ok(Admitted::New(id))
     }

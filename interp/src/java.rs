@@ -2241,13 +2241,13 @@ impl<'p> Machine<'p> {
     /// `TLCExt!TLCCache(expr, delay)`: dispatches on the SANY lexical level of `expr` as TLC does:
     /// - action/temporal level: evaluates `expr` directly without evaluating `delay` or caching;
     /// - constant level: evaluates `delay` in the caller's full context `cx` and caches across
-    ///   states, admitting each entry against the memory gate;
-    /// - state level: evaluates `delay` against the current state only (rejecting `x'`) and
-    ///   caches strictly per state in a small bounded LRU (preventing nested primed calls from
-    ///   overwriting the enclosing state's cache and admitting every allocation against `Gate`).
+    ///   states, admitting and charging map growth against the memory gate;
+    /// - state level: evaluates `delay` against the current state only (rejecting `x'`) and then
+    ///   evaluates `expr` without caching, matching default BFS TLC (`TLCStateMut` inherits
+    ///   no-op `getCached`/`setCached` methods from `TLCState`).
     fn tlc_cache(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        let levels = sany_op_levels(&self.prog.ops);
-        let expr_lvl = expr_semantic_level(&args[0], env, &[], &levels, 0);
+        let (levels, weights) = sany_op_levels_and_weights(&self.prog.ops);
+        let expr_lvl = expr_semantic_level(&args[0], env, &[], &levels, &weights, None, 0);
         if expr_lvl >= 2 {
             return self.eval(&args[0], env, cx);
         }
@@ -2266,103 +2266,19 @@ impl<'p> Machine<'p> {
             })?;
             return Ok(val);
         }
-        // State-level: TLC evaluates the closure against the current state only (no next state).
+        // State-level: TLC evaluates the closure against the current state only (no next state),
+        // and default BFS `TLCStateMut` inherits no-op `getCached`/`setCached`, so `expr` is
+        // evaluated without caching across calls.
         let state_cx = Ctx {
             cur: cx.cur,
             next: crate::eval::St::None,
             primed: false,
             enabled: cx.enabled,
         };
-        let closure = self
+        let _closure = self
             .eval(&args[1], env, &state_cx)?
             .normalized(self.budget())?;
-        let cache_key = (key_expr, closure);
-        let cur_ptr = match cx.cur {
-            crate::eval::St::None => 0,
-            crate::eval::St::Full(s) => s.as_ptr() as usize,
-            crate::eval::St::Partial(p) => p.as_ptr() as usize,
-        };
-        let same_state = |id: &crate::eval::StateCacheId| -> bool {
-            if id.ptr != cur_ptr || id.primed != cx.primed || id.enabled != cx.enabled {
-                return false;
-            }
-            match (&id.vals, cx.cur) {
-                (None, crate::eval::St::None) => true,
-                (Some(v), crate::eval::St::Full(s)) => {
-                    v.len() == s.len() && v.iter().zip(s.iter()).all(|(a, b)| a.as_ref() == Some(b))
-                }
-                (Some(v), crate::eval::St::Partial(p)) => v.as_slice() == p,
-                _ => false,
-            }
-        };
-        {
-            let mut sc = self.state_cache.borrow_mut();
-            if let Some(idx) = sc.slots.iter().position(|(id, _)| same_state(id)) {
-                let last = sc.slots.len() - 1;
-                if idx != last {
-                    let slot = sc.slots.remove(idx);
-                    sc.slots.push(slot);
-                }
-                if let Some(hit) = sc.slots[last].1.get(&cache_key) {
-                    return Ok(hit.clone());
-                }
-            }
-        }
-        let val = self.eval(&args[0], env, cx)?;
-        let existing_idx = self
-            .state_cache
-            .borrow()
-            .slots
-            .iter()
-            .position(|(id, _)| same_state(id));
-        if let Some(idx) = existing_idx {
-            let mut sc = self.state_cache.borrow_mut();
-            admit_hashmap_insert(
-                &mut sc.slots[idx].1,
-                cache_key,
-                val.clone(),
-                &self.memory,
-                || "TLCCache per-state cache entry".into(),
-            )?;
-            let last = sc.slots.len() - 1;
-            if idx != last {
-                let slot = sc.slots.remove(idx);
-                sc.slots.push(slot);
-            }
-        } else {
-            let state_slots = match cx.cur {
-                crate::eval::St::None => 0,
-                crate::eval::St::Full(s) => s.len(),
-                crate::eval::St::Partial(p) => p.len(),
-            };
-            let snap_bytes = state_slots
-                .saturating_mul(std::mem::size_of::<Option<Value>>())
-                .saturating_add(std::mem::size_of::<crate::eval::StateCacheId>())
-                .saturating_add(64) as u64;
-            self.memory
-                .admit(snap_bytes, || "TLCCache per-state snapshot".into())?;
-            let state_id = crate::eval::StateCacheId {
-                ptr: cur_ptr,
-                primed: cx.primed,
-                enabled: cx.enabled,
-                vals: match cx.cur {
-                    crate::eval::St::None => None,
-                    crate::eval::St::Full(s) => Some(s.iter().cloned().map(Some).collect()),
-                    crate::eval::St::Partial(p) => Some(p.to_vec()),
-                },
-            };
-            #[allow(clippy::mutable_key_type)]
-            let mut map = HashMap::new();
-            admit_hashmap_insert(&mut map, cache_key, val.clone(), &self.memory, || {
-                "TLCCache per-state cache entry".into()
-            })?;
-            let mut sc = self.state_cache.borrow_mut();
-            if sc.slots.len() >= crate::eval::STATE_CACHE_MAX_STATES {
-                sc.slots.remove(0);
-            }
-            sc.slots.push((state_id, map));
-        }
-        Ok(val)
+        self.eval(&args[0], env, cx)
     }
 
     /// `TLCExt!PickSuccessor(exp)`: mirrors `TLCExt.pickSuccessor`:
@@ -2614,7 +2530,7 @@ impl<'p> Machine<'p> {
     }
 }
 
-/// Inserts `(key, val)` into `map`, charging worst-case bucket-table resize growth through
+/// Inserts `(key, val)` into `map`, admitting and charging bucket-table resize growth through
 /// `memory` before calling fallible `try_reserve(1)`.
 fn admit_hashmap_insert<K, V>(
     map: &mut HashMap<K, V>,
@@ -2627,70 +2543,129 @@ where
     K: Eq + std::hash::Hash,
 {
     let old_cap = map.capacity();
+    let entry_bytes = std::mem::size_of::<(K, V)>() + 8;
     if map.len() >= old_cap {
         let next_cap = old_cap.saturating_mul(2).max(4);
-        let delta = next_cap
-            .saturating_sub(old_cap)
-            .saturating_mul(std::mem::size_of::<(K, V)>() + 8) as u64;
+        let delta = next_cap.saturating_sub(old_cap).saturating_mul(entry_bytes) as u64;
         memory.admit(delta, what)?;
     }
     map.try_reserve(1)
         .map_err(|_| Fault::unsupported("TLCCache allocation failed"))?;
+    let new_cap = map.capacity();
+    if new_cap > old_cap {
+        let actual_delta = (new_cap - old_cap).saturating_mul(entry_bytes) as u64;
+        memory.record_growth(actual_delta);
+    }
     map.insert(key, val);
     Ok(())
 }
 
-/// Computes SANY lexical operator levels (where unused `LET` definitions do not raise an
-/// operator's level and formal parameters are constant-level 0), matching TLC's `expr.getLevel()`.
-fn sany_op_levels(ops: &[crate::ir::OpDef]) -> Vec<u8> {
+/// Computes SANY lexical operator levels and per-parameter level weights (ignoring unused `LET`
+/// definitions and zero-weight formal parameters such as `Ignore(a) == 0`), matching TLC's
+/// `expr.getLevel()`.
+fn sany_op_levels_and_weights(ops: &[crate::ir::OpDef]) -> (Vec<u8>, Vec<Vec<bool>>) {
     let mut levels: Vec<u8> = ops.iter().map(|op| op.least_level).collect();
+    let mut weights: Vec<Vec<bool>> = ops.iter().map(|op| vec![false; op.params.len()]).collect();
     loop {
         let mut changed = false;
         for (i, op) in ops.iter().enumerate() {
             let locals: &[Option<&[crate::ir::LetDef]>] =
                 if op.params.is_empty() { &[] } else { &[None] };
-            let l = expr_semantic_level(&op.body, &None, locals, &levels, 0);
+            let mut used = vec![false; op.params.len()];
+            let track = (!op.params.is_empty()).then_some((0usize, used.as_mut_slice()));
+            let l = expr_semantic_level(&op.body, &None, locals, &levels, &weights, track, 0);
             if l > levels[i] {
                 levels[i] = l;
                 changed = true;
             }
+            for (w, u) in weights[i].iter_mut().zip(used) {
+                if u && !*w {
+                    *w = true;
+                    changed = true;
+                }
+            }
         }
         if !changed {
-            return levels;
+            return (levels, weights);
         }
     }
 }
 
 /// SANY lexical level of an IR expression (0 = constant, 1 = state, 2 = action, 3 = temporal).
 /// Formal operator/value parameters and bound variables have lexical level 0; local `LET`
-/// definitions inherit the lexical level of their bodies (and unused `LET` definitions do not
-/// raise the enclosing `LET`'s level).
+/// definitions inherit the lexical level of their bodies (and unused `LET` definitions and
+/// zero-weight operator arguments do not raise the level).
 fn expr_semantic_level<'p>(
     e: &'p Expr,
     env: &Env<'p>,
     local_frames: &[Option<&'p [crate::ir::LetDef]>],
     op_levels: &[u8],
+    op_weights: &[Vec<bool>],
+    mut track: Option<(usize, &mut [bool])>,
     fuel: u32,
 ) -> u8 {
     if fuel > 64 {
         return 2;
     }
     let f = fuel + 1;
-    let binding_level = |s: crate::ir::Slot| -> u8 {
+    let resolve_let_def = |s: crate::ir::Slot,
+                           tr: &mut Option<(usize, &mut [bool])>|
+     -> (u8, Option<Vec<bool>>) {
         let depth = s.depth as usize;
         if depth < local_frames.len() {
             let frame_idx = local_frames.len() - 1 - depth;
             return match local_frames[frame_idx] {
-                None => 0,
+                None => {
+                    if let Some((ti, bits)) = tr.as_mut()
+                        && frame_idx == *ti
+                        && let Some(slot) = bits.get_mut(s.idx as usize)
+                    {
+                        *slot = true;
+                    }
+                    (0, None)
+                }
                 Some(defs) => {
                     let Some(d) = defs.get(s.idx as usize) else {
-                        return 0;
+                        return (0, None);
                     };
                     let mut prefix = local_frames[..=frame_idx].to_vec();
-                    if !d.params.is_empty() {
+                    let l = if d.params.is_empty() {
+                        expr_semantic_level(
+                            &d.body,
+                            env,
+                            &prefix,
+                            op_levels,
+                            op_weights,
+                            tr.as_mut().map(|(ti, b)| (*ti, &mut **b)),
+                            f,
+                        )
+                    } else {
+                        let param_frame = prefix.len();
                         prefix.push(None);
-                    }
-                    expr_semantic_level(&d.body, env, &prefix, op_levels, f)
+                        let mut d_used = vec![false; d.params.len()];
+                        let l = expr_semantic_level(
+                            &d.body,
+                            env,
+                            &prefix,
+                            op_levels,
+                            op_weights,
+                            Some((param_frame, &mut d_used)),
+                            f,
+                        );
+                        if let Some((ti, b)) = tr.as_mut() {
+                            let _ = expr_semantic_level(
+                                &d.body,
+                                env,
+                                &prefix,
+                                op_levels,
+                                op_weights,
+                                Some((*ti, &mut **b)),
+                                f,
+                            );
+                        }
+                        return (l, Some(d_used));
+                    };
+                    (l, None)
                 }
             };
         }
@@ -2702,11 +2677,32 @@ fn expr_semantic_level<'p>(
         match b {
             // SANY assigns formal value and higher-order operator parameters lexical level 0
             // (constant), regardless of the caller's actual argument.
-            Binding::Val(_) | Binding::Thunk(..) | Binding::Arg(..) | Binding::Op(..) => 0,
+            Binding::Val(_) | Binding::Thunk(..) | Binding::Arg(..) | Binding::Op(..) => (0, None),
             Binding::Let(d, ..) => {
-                let locals: &[Option<&'p [crate::ir::LetDef]>] =
-                    if d.params.is_empty() { &[] } else { &[None] };
-                expr_semantic_level(&d.body, &Some(frame.clone()), locals, op_levels, f)
+                if d.params.is_empty() {
+                    let l = expr_semantic_level(
+                        &d.body,
+                        &Some(frame.clone()),
+                        &[],
+                        op_levels,
+                        op_weights,
+                        None,
+                        f,
+                    );
+                    (l, None)
+                } else {
+                    let mut d_used = vec![false; d.params.len()];
+                    let l = expr_semantic_level(
+                        &d.body,
+                        &Some(frame.clone()),
+                        &[None],
+                        op_levels,
+                        op_weights,
+                        Some((0, &mut d_used)),
+                        f,
+                    );
+                    (l, Some(d_used))
+                }
             }
         }
     };
@@ -2727,18 +2723,42 @@ fn expr_semantic_level<'p>(
         | Expr::SquareAct(..)
         | Expr::AngleAct(..) => 2,
         Expr::Temporal(..) => 3,
-        Expr::Local(s) => binding_level(*s),
+        Expr::Local(s) => resolve_let_def(*s, &mut track).0,
         Expr::CallLocal(s, args) => {
-            let mut l = binding_level(*s);
-            for a in args {
-                l = l.max(expr_semantic_level(a, env, local_frames, op_levels, f));
+            let (mut l, param_weights) = resolve_let_def(*s, &mut track);
+            for (idx, a) in args.iter().enumerate() {
+                if param_weights
+                    .as_ref()
+                    .is_none_or(|w| w.get(idx).copied().unwrap_or(true))
+                {
+                    l = l.max(expr_semantic_level(
+                        a,
+                        env,
+                        local_frames,
+                        op_levels,
+                        op_weights,
+                        track.as_mut().map(|(ti, b)| (*ti, &mut **b)),
+                        f,
+                    ));
+                }
             }
             l
         }
         Expr::Call(id, args) => {
             let mut l = op_levels[*id as usize];
-            for a in args {
-                l = l.max(expr_semantic_level(a, env, local_frames, op_levels, f));
+            let w = &op_weights[*id as usize];
+            for (idx, a) in args.iter().enumerate() {
+                if w.get(idx).copied().unwrap_or(true) {
+                    l = l.max(expr_semantic_level(
+                        a,
+                        env,
+                        local_frames,
+                        op_levels,
+                        op_weights,
+                        track.as_mut().map(|(ti, b)| (*ti, &mut **b)),
+                        f,
+                    ));
+                }
             }
             l
         }
@@ -2746,44 +2766,101 @@ fn expr_semantic_level<'p>(
         // SANY defines a LET's level solely by its body while resolving referenced LET defs.
         Expr::Let(g, body) => {
             let next = with_local(Some(&g.defs), 1);
-            expr_semantic_level(body, env, &next, op_levels, f)
+            expr_semantic_level(body, env, &next, op_levels, op_weights, track, f)
         }
         Expr::Lambda(lam) => {
             let next = with_local(None, 1);
-            expr_semantic_level(&lam.body, env, &next, op_levels, f)
+            expr_semantic_level(&lam.body, env, &next, op_levels, op_weights, track, f)
         }
         Expr::Quant(_, bs, body) | Expr::FuncCons(bs, body) | Expr::SetMap(body, bs) => {
             let next = with_local(None, bs.len());
-            let mut l = expr_semantic_level(body, env, &next, op_levels, f);
+            let mut l = expr_semantic_level(
+                body,
+                env,
+                &next,
+                op_levels,
+                op_weights,
+                track.as_mut().map(|(ti, b)| (*ti, &mut **b)),
+                f,
+            );
             for b in bs {
-                l = l.max(expr_semantic_level(&b.set, env, local_frames, op_levels, f));
+                l = l.max(expr_semantic_level(
+                    &b.set,
+                    env,
+                    local_frames,
+                    op_levels,
+                    op_weights,
+                    track.as_mut().map(|(ti, b)| (*ti, &mut **b)),
+                    f,
+                ));
             }
             l
         }
         Expr::Choose(b, body) | Expr::SetFilter(b, body) => {
             let next = with_local(None, 1);
-            expr_semantic_level(&b.set, env, local_frames, op_levels, f)
-                .max(expr_semantic_level(body, env, &next, op_levels, f))
+            let l1 = expr_semantic_level(
+                &b.set,
+                env,
+                local_frames,
+                op_levels,
+                op_weights,
+                track.as_mut().map(|(ti, b)| (*ti, &mut **b)),
+                f,
+            );
+            let l2 = expr_semantic_level(body, env, &next, op_levels, op_weights, track, f);
+            l1.max(l2)
         }
         Expr::Except(g, ups) => {
-            let mut l = expr_semantic_level(g, env, local_frames, op_levels, f);
+            let mut l = expr_semantic_level(
+                g,
+                env,
+                local_frames,
+                op_levels,
+                op_weights,
+                track.as_mut().map(|(ti, b)| (*ti, &mut **b)),
+                f,
+            );
             let next = with_local(None, 1);
             for (path, x) in ups {
                 for el in path {
                     if let PathEl::Idx(ix) = el {
                         for i in ix {
-                            l = l.max(expr_semantic_level(i, env, local_frames, op_levels, f));
+                            l = l.max(expr_semantic_level(
+                                i,
+                                env,
+                                local_frames,
+                                op_levels,
+                                op_weights,
+                                track.as_mut().map(|(ti, b)| (*ti, &mut **b)),
+                                f,
+                            ));
                         }
                     }
                 }
-                l = l.max(expr_semantic_level(x, env, &next, op_levels, f));
+                l = l.max(expr_semantic_level(
+                    x,
+                    env,
+                    &next,
+                    op_levels,
+                    op_weights,
+                    track.as_mut().map(|(ti, b)| (*ti, &mut **b)),
+                    f,
+                ));
             }
             l
         }
         _ => {
             let mut l = 0;
             e.each_child(&mut |c| {
-                l = l.max(expr_semantic_level(c, env, local_frames, op_levels, f));
+                l = l.max(expr_semantic_level(
+                    c,
+                    env,
+                    local_frames,
+                    op_levels,
+                    op_weights,
+                    track.as_mut().map(|(ti, b)| (*ti, &mut **b)),
+                    f,
+                ));
             });
             l
         }

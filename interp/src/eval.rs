@@ -358,33 +358,8 @@ fn stack_here() -> usize {
     std::ptr::addr_of!(probe) as usize
 }
 
-/// Cache key for `TLCExt!TLCCache` constant-level or per-state entries: `(expr_site, closure_val)`.
+/// Cache key for `TLCExt!TLCCache` constant-level entries: `(expr_site, closure_val)`.
 pub(crate) type TlcCacheKey = (usize, Value);
-
-/// Bounded per-state LRU cache for state-level `TLCExt!TLCCache`: retains entries for at most
-/// a handful of active states (e.g. parent + successor + ENABLED witness) so nested primed
-/// `TLCCache` evaluations never overwrite the enclosing state's cache, while preventing
-/// unbounded retention across the entire BFS search.
-pub(crate) const STATE_CACHE_MAX_STATES: usize = 8;
-
-/// Identity key for a state-level `TLCExt!TLCCache` slot. Including `(ptr, primed, enabled)`
-/// alongside the state values prevents an equal-valued successor `t` or `ENABLED` witness from
-/// colliding with the parent state `s` (matching TLC's per-`TLCState` object cache).
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct StateCacheId {
-    pub(crate) ptr: usize,
-    pub(crate) primed: bool,
-    pub(crate) enabled: bool,
-    pub(crate) vals: Option<Vec<Option<Value>>>,
-}
-
-#[allow(clippy::mutable_key_type)]
-pub(crate) type TlcStateSlot = (StateCacheId, HashMap<TlcCacheKey, Value>);
-
-#[derive(Default)]
-pub(crate) struct TlcStateCache {
-    pub(crate) slots: Vec<TlcStateSlot>,
-}
 
 /// Evaluates a program's expressions
 pub(crate) struct Machine<'p> {
@@ -428,8 +403,6 @@ pub(crate) struct Machine<'p> {
     /// `TLCExt!TLCCache` constant-level memo table keyed by `(expr_site, closure_val)`
     #[allow(clippy::mutable_key_type)]
     pub cache: RefCell<HashMap<TlcCacheKey, Value>>,
-    /// `TLCExt!TLCCache` state-level memo table scoped to the current state
-    pub state_cache: RefCell<TlcStateCache>,
     /// Admitted states tracked for `TLCExt!PickSuccessor` (populated only when
     /// `prog.uses_pick_successor` is true so TLC's fingerprint-set shortcut runs lazily
     /// only when `PickSuccessor` itself is evaluated, in both `Next` and `ACTION_CONSTRAINT`).
@@ -561,7 +534,6 @@ impl<'p> Machine<'p> {
             made_models: RefCell::new(std::collections::HashSet::new()),
             made_models_order: RefCell::new(Vec::new()),
             cache: RefCell::new(HashMap::new()),
-            state_cache: RefCell::new(TlcStateCache::default()),
             seen_states: RefCell::new(std::collections::HashSet::new()),
             trace_prefix: RefCell::new(None),
             read_stateless: Cell::new(false),
@@ -573,16 +545,6 @@ impl<'p> Machine<'p> {
                     .finish()
             })),
             drew: Cell::new(false),
-        }
-    }
-
-    /// Drops primed state-level `TLCCache` slots when backtracking a candidate successor in `Next`.
-    pub(crate) fn clear_primed_state_cache(&self) {
-        if !self.state_cache.borrow().slots.is_empty() {
-            self.state_cache
-                .borrow_mut()
-                .slots
-                .retain(|(id, _)| !id.primed);
         }
     }
 

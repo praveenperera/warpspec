@@ -1535,4 +1535,49 @@ Next == x' \in ([z : {}, a : 1] \X {0})
         "{:?}",
         r.verdict
     );
+
+    // Default BFS TLC (`TLCStateMut`) inherits no-op state caching, so state-level TLCCache
+    // does not reuse values across distinct calls even within the same state
+    let r = check_temp(
+        "CacheDefaultNoStateCache",
+        r#"---- MODULE CacheDefaultNoStateCache ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+C(p) == TLCCache(x + p, 0)
+Init == x = 0
+Next == C(0) = 0 /\ C(1) = 0 /\ x' = x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheDefaultNoStateCache checks");
+    assert_eq!(r.verdict, Verdict::Deadlock);
+
+    // SANY zero-weight parameter (`Ignore(a) == 0`) does not raise F's lexical level
+    let r = check_temp(
+        "CacheZeroWeightArg",
+        r#"---- MODULE CacheZeroWeightArg ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Ignore(a) == 0
+F(p) == Ignore(x) + p
+C(p) == TLCCache(F(p), 0)
+Init == x = 0
+Next == x < 1 /\ x' = x + 1
+Inv == C(x) = x
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheZeroWeightArg checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
 }
