@@ -69,16 +69,50 @@ impl Phase {
     }
 }
 
-/// Whether TLC evaluates `POSTCONDITION` after a run finishes: only when the search completed
-/// without stopping on a failure (or under `-continue` without a fatal stop) and without a
-/// trace-rebuild error aborting the closing phase.
+/// Search mode for determining postcondition reachability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostconditionMode {
+    Exhaustive,
+    Simulate,
+    Dfid,
+}
+
+/// High-level run outcome for determining whether TLC evaluates `POSTCONDITION` finalizers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomeKind {
+    Passed,
+    InvariantViolated,
+    PropertyViolated,
+    Deadlock,
+    LivenessViolated,
+    EvalError,
+    EncodingLimit,
+}
+
+/// Whether TLC runs `POSTCONDITION` finalizers once a check in `mode` finishes with `outcome`,
+/// matching TLC's finalizer policy (`cli/src/postcondition.rs`): runs after passing searches,
+/// ordinary invariant/property violations, deadlocks, and liveness violations in exhaustive or
+/// simulation modes; skipped on evaluation errors, encoding limits, DFID liveness violations, or
+/// when counterexample trace reconstruction aborted.
 #[inline(always)]
 pub const fn postcondition_runs(
-    stopped: bool,
-    fatal_continue: bool,
+    mode: PostconditionMode,
+    outcome: OutcomeKind,
     rebuild_aborted: bool,
 ) -> bool {
-    !stopped && !fatal_continue && !rebuild_aborted
+    if rebuild_aborted {
+        return false;
+    }
+    match outcome {
+        OutcomeKind::Passed
+        | OutcomeKind::InvariantViolated
+        | OutcomeKind::PropertyViolated
+        | OutcomeKind::Deadlock => true,
+        OutcomeKind::LivenessViolated => {
+            matches!(mode, PostconditionMode::Exhaustive | PostconditionMode::Simulate)
+        }
+        OutcomeKind::EvalError | OutcomeKind::EncodingLimit => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1991,7 +2025,7 @@ impl StepConfig {
             deadlock,
             pruned_checks,
             action_props: true,
-            replay_on_inv_eval_error: false,
+            replay_on_inv_eval_error: true,
             stop_on_false_invariant: true,
             track_uncounted_fork: false,
             resolve_overflow: true,
@@ -2607,10 +2641,52 @@ mod tests {
         assert_eq!(Phase::ORDER[8], Phase::ActionProperty);
         assert_eq!(Phase::ORDER[9], Phase::Deadlock);
         assert_eq!(Phase::ORDER[10], Phase::Postcondition);
-        assert!(postcondition_runs(false, false, false));
-        assert!(!postcondition_runs(true, false, false));
-        assert!(!postcondition_runs(false, true, false));
-        assert!(!postcondition_runs(false, false, true));
+        assert!(postcondition_runs(PostconditionMode::Exhaustive, OutcomeKind::Passed, false));
+        assert!(postcondition_runs(
+            PostconditionMode::Exhaustive,
+            OutcomeKind::InvariantViolated,
+            false
+        ));
+        assert!(postcondition_runs(
+            PostconditionMode::Exhaustive,
+            OutcomeKind::PropertyViolated,
+            false
+        ));
+        assert!(postcondition_runs(
+            PostconditionMode::Exhaustive,
+            OutcomeKind::Deadlock,
+            false
+        ));
+        assert!(postcondition_runs(
+            PostconditionMode::Exhaustive,
+            OutcomeKind::LivenessViolated,
+            false
+        ));
+        assert!(postcondition_runs(
+            PostconditionMode::Simulate,
+            OutcomeKind::LivenessViolated,
+            false
+        ));
+        assert!(!postcondition_runs(
+            PostconditionMode::Dfid,
+            OutcomeKind::LivenessViolated,
+            false
+        ));
+        assert!(!postcondition_runs(
+            PostconditionMode::Exhaustive,
+            OutcomeKind::EvalError,
+            false
+        ));
+        assert!(!postcondition_runs(
+            PostconditionMode::Exhaustive,
+            OutcomeKind::EncodingLimit,
+            false
+        ));
+        assert!(!postcondition_runs(
+            PostconditionMode::Exhaustive,
+            OutcomeKind::InvariantViolated,
+            true
+        ));
     }
 
     #[test]
@@ -2884,6 +2960,29 @@ mod tests {
                 queue: 3, // remaining(2) + added(2) - unqueued(1)
             }
         );
+
+        // Coloring liveness replay must agree with Tarjan on keepCallStack replay totals.
+        let mut seen = FpSet::default();
+        let mut coloring = OrderedStep::<MockModel, _, _, _>::new(
+            StepConfig::coloring_replay(true, PrunedChecks::Checked),
+            [106],
+            |fp| seen.insert(fp),
+            MockModel::fingerprint,
+            |_, fp| fp,
+        );
+        coloring.begin_state([106], 0);
+        let from = ExpandFrom::now::<MockModel>();
+        let n = MockModel::successors(&[106], false, &mut coloring);
+        coloring.finish_state(&[106], n, &from);
+        assert!(matches!(
+            coloring.stop,
+            Some(OrderedStop::Safety(SafetyStop::Invariant(c))) if c == (2 | INV_EVAL)
+        ));
+        assert_eq!(
+            (coloring.gen_all, coloring.added, coloring.unqueued),
+            (step.gen_all, step.added, step.unqueued)
+        );
+        assert_eq!(coloring.totals_at_stop(1, 4, 3, 2), totals);
     }
 
     #[test]

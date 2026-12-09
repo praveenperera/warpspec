@@ -142,6 +142,11 @@ fn check_init<M: Model + ?Sized>(m: &M, seen: &mut Seen, cur: &mut Vec<u64>) -> 
 /// - Event-stream path (`!events().is_empty()`): walks kept states, pruned checks, and
 ///   overflows in emission order, stopping at the very first failure.
 /// - Deadlock only triggers if `n == 0`, no overflow occurred, and `check_deadlock()` is true.
+///
+/// On a stop, returns `(gen_in_step, stop_depth, stop)` where `gen_in_step` counts only the
+/// successors generated up to the stop (not later successors of the same expansion), and
+/// `stop_depth` is `depth + 1` whenever a new state at `depth + 1` has already been discovered
+/// in this level (either before or at the stop).
 #[inline]
 fn check_step<M: Model + ?Sized>(
     m: &M,
@@ -150,19 +155,24 @@ fn check_step<M: Model + ?Sized>(
     out: &StateBuf,
     seen: &mut Seen,
     next: &mut Vec<u64>,
-) -> Option<(u64, Stop)> {
+) -> Option<(u64, u64, Stop)> {
     let events = out.events();
+    let max_gen = out.generated_count();
+    let mut found_deeper = !next.is_empty();
+    let mut gen_in_step = 0u64;
+
     if events.is_empty() {
         if n == 0 && m.check_deadlock() {
-            return Some((depth, Stop::Deadlock));
+            return Some((0, depth + u64::from(found_deeper), Stop::Deadlock));
         }
         for t in out.states() {
+            gen_in_step += 1;
             if !seen.insert(m.fingerprint(t)) {
                 continue;
             }
             let c = m.invariants_hold(t);
             if c != 0 {
-                return Some((depth + 1, Stop::Invariant(c)));
+                return Some((gen_in_step.min(max_gen), depth + 1, Stop::Invariant(c)));
             }
             next.extend_from_slice(t);
         }
@@ -173,30 +183,46 @@ fn check_step<M: Model + ?Sized>(
     for &ev in events {
         match ev {
             SinkEvent::Kept => {
+                gen_in_step += 1;
                 if let Some(t) = states.next() {
                     if !seen.insert(m.fingerprint(t)) {
                         continue;
                     }
+                    found_deeper = true;
                     let c = m.invariants_hold(t);
                     if c != 0 {
-                        return Some((depth + 1, Stop::Invariant(c)));
+                        return Some((gen_in_step.min(max_gen), depth + 1, Stop::Invariant(c)));
                     }
                     next.extend_from_slice(t);
                 }
             }
+            SinkEvent::Constrained => {
+                gen_in_step += 1;
+            }
             SinkEvent::Pruned(code) => {
                 if code != 0 {
-                    return Some((depth, Stop::Pruned(code)));
+                    return Some((
+                        gen_in_step.min(max_gen),
+                        depth + u64::from(found_deeper),
+                        Stop::Pruned(code),
+                    ));
                 }
             }
             SinkEvent::Overflow => {
-                return Some((depth, Stop::Encoding));
+                return Some((
+                    gen_in_step.min(max_gen),
+                    depth + u64::from(found_deeper),
+                    Stop::Encoding,
+                ));
             }
-            SinkEvent::Constrained => {}
         }
     }
     if n == 0 && !out.overflowed() && m.check_deadlock() {
-        return Some((depth, Stop::Deadlock));
+        return Some((
+            gen_in_step.min(max_gen),
+            depth + u64::from(found_deeper),
+            Stop::Deadlock,
+        ));
     }
     None
 }
@@ -224,10 +250,12 @@ pub fn search<M: Model + ?Sized>(m: &M) -> Counts {
         for s in cur.chunks_exact(w) {
             out.clear();
             let n = m.successors(s, &mut out);
-            generated += out.generated_count();
-            if let Some((stop_depth, stop)) = check_step(m, n, depth, &out, &mut seen, &mut next) {
-                return counts(&seen, generated, stop_depth, Some(stop));
+            if let Some((gen_in_step, stop_depth, stop)) =
+                check_step(m, n, depth, &out, &mut seen, &mut next)
+            {
+                return counts(&seen, generated + gen_in_step, stop_depth, Some(stop));
             }
+            generated += out.generated_count();
         }
         if !next.is_empty() {
             depth += 1;
@@ -417,6 +445,62 @@ mod tests {
             run: |_| 0,
             inv: |_| 0,
         };
-        assert_eq!(search(&m).stop, Some(Stop::Deadlock));
+        assert_eq!(
+            search(&m),
+            Counts {
+                distinct: 1,
+                generated: 1,
+                depth: 1,
+                stop: Some(Stop::Deadlock),
+            }
+        );
+
+        // 8. Stop counts: 1 initial state + 2 kept successors, first fails invariant ->
+        //    only 2 generated (init + failing successor), depth 2, distinct 2.
+        let m = StepCase {
+            deadlock: true,
+            run: |out| {
+                out.generated();
+                out.push(&[1]);
+                out.generated();
+                out.push(&[2]);
+                2
+            },
+            inv: |x| if x == 1 { 1 } else { 0 },
+        };
+        assert_eq!(
+            search(&m),
+            Counts {
+                distinct: 2,
+                generated: 2,
+                depth: 2,
+                stop: Some(Stop::Invariant(1)),
+            }
+        );
+
+        // 9. Pruned failure after a newly admitted successor reports depth 2 (the depth of
+        //    the new state already discovered in this level) and counts both successors.
+        let m = StepCase {
+            deadlock: true,
+            run: |out| {
+                out.generated();
+                out.push(&[1]);
+                out.generated();
+                out.push_pruned(2);
+                out.generated();
+                out.push(&[3]);
+                3
+            },
+            inv: |_| 0,
+        };
+        assert_eq!(
+            search(&m),
+            Counts {
+                distinct: 2,
+                generated: 3,
+                depth: 2,
+                stop: Some(Stop::Pruned(2)),
+            }
+        );
     }
 }
