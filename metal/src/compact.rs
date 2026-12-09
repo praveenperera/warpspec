@@ -433,6 +433,13 @@ impl SpillDevice for Metal<'_> {
     }
 
     fn insert_batch(&mut self, _words: &[u64], fps: &[u64]) -> Result<u64> {
+        if fps.len() > self.cands as usize {
+            bail!(
+                "insert batch of {} fingerprints exceeds buffer capacity {}",
+                fps.len(),
+                self.cands
+            );
+        }
         let n = fps.len() as u32;
         if n == 0 {
             return Ok(0);
@@ -678,8 +685,9 @@ mod tests {
                 levels: false,
                 spill: None,
             };
-            let mut eng = Metal::new(&gpu, &lib, &m, &opts, 4).expect("engine");
+            let eng = Metal::new(&gpu, &lib, &m, &opts, 4).expect("engine");
             let g = eng.g;
+            let mut adapter = SpillAdapter::new(eng);
             let cap = g.nb * g.per as u64;
             let keys: Vec<u64> = (0..cap * 4 / 5)
                 .map(|_| next())
@@ -687,11 +695,13 @@ mod tests {
                 .collect();
             let lost: u64 = keys
                 .chunks(1000)
-                .map(|c| eng.insert_batch(&[], c).expect("insert"))
+                .map(|c| {
+                    warpspec_store::spill::Engine::insert(&mut adapter, &[], c).expect("insert")
+                })
                 .sum();
             assert_eq!(lost, 0, "nb {nb}");
             let mut back = Vec::new();
-            eng.flush_hot_buckets(cap / 3 + 1, &mut |k| {
+            warpspec_store::spill::Engine::flush_hot(&mut adapter, cap / 3 + 1, &mut |k| {
                 back.extend(k);
                 Ok(())
             })
@@ -702,10 +712,11 @@ mod tests {
             assert!(back.iter().copied().eq(want.iter().copied()), "nb {nb}");
 
             let more: Vec<u64> = (0..cap + 50).map(|_| next()).collect();
-            let lost = eng.insert_batch(&[], &more).expect("insert");
+            let lost =
+                warpspec_store::spill::Engine::insert(&mut adapter, &[], &more).expect("insert");
             assert!(lost >= 50, "nb {nb}: lost {lost}");
             let mut held = 0;
-            eng.flush_hot_buckets(cap, &mut |k| {
+            warpspec_store::spill::Engine::flush_hot(&mut adapter, cap, &mut |k| {
                 held += k.len() as u64;
                 Ok(())
             })

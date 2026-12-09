@@ -651,6 +651,9 @@ impl warpspec_gpu::GpuDevice for Gpu {
     }
 
     fn synchronize(&self) -> Result<()> {
+        // The command queue is FIFO, so committing and waiting on an empty command buffer
+        // waits for every previously committed command buffer on this device to complete.
+        self.batch()?.finish()?;
         Ok(())
     }
 }

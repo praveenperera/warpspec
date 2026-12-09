@@ -79,6 +79,7 @@ on:
       - syntax/**
       - cranelift/**
       - cuda/**
+      - gpu/**
       - intern/**
       - lir/**
       - metal/**

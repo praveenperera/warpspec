@@ -133,13 +133,67 @@ pub trait SimDevice {
         count: u32,
     ) -> Result<StepResult, Self::Error>;
 
-    /// Reads back the `n` walk records and the lowest failing walk index in `0..n` (or `None`
-    /// if no walk in this chunk failed).
+    /// Reduces the chunk's walk results into `totals` and returns the lowest failing walk (if
+    /// any) via [`reduce_chunk_rows`], avoiding intermediate copies of the chunk's walk records.
     fn finish_chunk(
         &self,
         state: &Self::RunState,
+        base: u64,
         n: u64,
-    ) -> Result<(Vec<Walk>, Option<u64>), Self::Error>;
+        totals: &mut Totals,
+    ) -> Result<Option<Failed>, Self::Error>;
+}
+
+/// Shared zero-allocation chunk reducer: verifies and accumulates every walk below `low` (or
+/// all `n` walks when `low` is `None`), plus the failing walk at `low`, calling `walk_at(i)`
+/// only for indices `0..=low` (or `0..n`).
+pub fn reduce_chunk_rows<E>(
+    base: u64,
+    n: u64,
+    low: Option<u64>,
+    walk_at: impl Fn(usize) -> Walk,
+    totals: &mut Totals,
+    stopped_error: impl Fn(String) -> E,
+) -> Result<Option<Failed>, E> {
+    if let Some(low_idx) = low
+        && low_idx >= n
+    {
+        return Err(stopped_error(format!(
+            "the lowest failing walk index {low_idx} is out of range for a chunk of {n} walks"
+        )));
+    }
+    let counted = low.unwrap_or(n);
+    for i in 0..counted as usize {
+        let r = walk_at(i);
+        if r.status != WALK_DONE {
+            return Err(stopped_error(format!(
+                "behavior {} below the lowest failing one ended as {}, not done",
+                base + i as u64,
+                r.status
+            )));
+        }
+        totals.completed += 1;
+        totals.steps += r.steps;
+        totals.generated += r.generated;
+        totals.max_depth = totals.max_depth.max(r.steps);
+    }
+    if let Some(low_idx) = low {
+        let r = walk_at(low_idx as usize);
+        if r.status != WALK_FAILED {
+            return Err(stopped_error(format!(
+                "the lowest failing walk ended as {}",
+                r.status
+            )));
+        }
+        totals.generated += r.generated;
+        return Ok(Some(Failed {
+            id: base + low_idx,
+            steps: r.steps,
+            err: u64::from(r.err),
+            code: r.code,
+        }));
+    }
+    Ok(None)
 }
 
 /// Refuses a walk from no initial state, which the kernels cannot start.
@@ -214,37 +268,7 @@ pub fn run<D: SimDevice>(
             per_sync = next_per_sync(step.timing_s, count);
         }
         out.chunks += 1;
-        let (rows, low) = dev.finish_chunk(&state, n)?;
-        let counted = low.unwrap_or(n);
-        for (i, r) in rows.iter().take(counted as usize).enumerate() {
-            if r.status != WALK_DONE {
-                return Err(D::stopped_error(format!(
-                    "behavior {} below the lowest failing one ended as {}, not done",
-                    base + i as u64,
-                    r.status
-                )));
-            }
-            out.totals.completed += 1;
-            out.totals.steps += r.steps;
-            out.totals.generated += r.generated;
-            out.totals.max_depth = out.totals.max_depth.max(r.steps);
-        }
-        if let Some(low_idx) = low {
-            let r = rows[low_idx as usize];
-            if r.status != WALK_FAILED {
-                return Err(D::stopped_error(format!(
-                    "the lowest failing walk ended as {}",
-                    r.status
-                )));
-            }
-            out.totals.generated += r.generated;
-            out.failed = Some(Failed {
-                id: base + low_idx,
-                steps: r.steps,
-                err: u64::from(r.err),
-                code: r.code,
-            });
-        }
+        out.failed = dev.finish_chunk(&state, base, n, &mut out.totals)?;
         base += n;
     }
 

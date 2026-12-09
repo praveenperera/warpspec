@@ -254,18 +254,26 @@ impl SimDevice for MetalSim<'_> {
     fn finish_chunk(
         &self,
         state: &MetalSimState,
+        base: u64,
         n: u64,
-    ) -> Result<(Vec<SharedWalk>, Option<u64>)> {
-        // SAFETY: nothing is queued
+        totals: &mut Totals,
+    ) -> Result<Option<Failed>> {
+        // SAFETY: nothing is queued; reduce directly over unified memory without copying.
         let (rows, low) = unsafe {
             (
                 state.walks.slice::<Walk>(n as usize),
                 state.stop.slice::<u32>(1)[0],
             )
         };
-        let walks = rows.iter().copied().map(SharedWalk::from).collect();
         let low_opt = (low != u32::MAX).then_some(u64::from(low));
-        Ok((walks, low_opt))
+        warpspec_gpu::sim::reduce_chunk_rows(
+            base,
+            n,
+            low_opt,
+            |i| SharedWalk::from(rows[i]),
+            totals,
+            |m| eyre!("{m}"),
+        )
     }
 }
 

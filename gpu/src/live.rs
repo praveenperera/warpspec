@@ -1069,9 +1069,12 @@ impl Sub {
         let mut levels: Vec<usize> = states
             .iter()
             .filter_map(|&s| {
+                // `run.levels` partitions recorded state ids into contiguous sorted ranges.
+                let idx = run.levels.partition_point(|l| l.states.1 <= s);
                 run.levels
-                    .iter()
-                    .position(|l| (l.states.0..l.states.1).contains(&s))
+                    .get(idx)
+                    .is_some_and(|l| (l.states.0..l.states.1).contains(&s))
+                    .then_some(idx)
             })
             .collect();
         levels.sort_unstable();

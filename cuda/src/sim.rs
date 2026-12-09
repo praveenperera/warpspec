@@ -207,16 +207,32 @@ impl SimDevice for CudaSim<'_> {
         })
     }
 
-    fn finish_chunk(&self, state: &RunBufs, n: u64) -> R<(Vec<Walk>, Option<u64>)> {
-        let rows = state
-            .walks
-            .download_prefix(n as usize * WALK_WORDS)
-            .map_err(drv_err)?;
+    fn finish_chunk(
+        &self,
+        state: &RunBufs,
+        base: u64,
+        n: u64,
+        totals: &mut Totals,
+    ) -> R<Option<Failed>> {
         let mut low = [0u64];
         state.stop.download(&mut low).map_err(drv_err)?;
-        let walks = rows.chunks(WALK_WORDS).map(walk_of).collect();
         let low_opt = (low[0] != u64::MAX).then_some(low[0]);
-        Ok((walks, low_opt))
+        let needed = match low_opt {
+            Some(idx) if idx < n => idx + 1,
+            _ => n,
+        };
+        let rows = state
+            .walks
+            .download_prefix(needed as usize * WALK_WORDS)
+            .map_err(drv_err)?;
+        warpspec_gpu::sim::reduce_chunk_rows(
+            base,
+            n,
+            low_opt,
+            |i| walk_of(&rows[i * WALK_WORDS..(i + 1) * WALK_WORDS]),
+            totals,
+            SearchError::Stopped,
+        )
     }
 }
 

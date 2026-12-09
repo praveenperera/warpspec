@@ -2078,6 +2078,75 @@ fn liveness_initial_property_violation_respects_init_order() {
     );
 }
 
+#[test]
+fn liveness_long_multi_level_stem_validates_in_log_time() {
+    // 200-level linear stem 0 -> 1 -> ... -> 199 -> 200 <-> 201, with WF(Advance) forcing
+    // the stem all the way to state 200 so `Sub::of` binary-searches across 200 levels.
+    let live = LiveMeta {
+        state_atoms: 2,
+        step_atoms: 1,
+        atom_names: vec!["never".into(), "en_adv".into(), "step_adv".into()],
+        init: vec![],
+        action: vec![],
+        fair: vec![Fair {
+            strong: false,
+            enabled: 1,
+            step: 0,
+        }],
+        checks: vec![Check {
+            property: "EventuallyNever".into(),
+            nodes: vec![Node {
+                init: true,
+                lits: vec![0],
+                succ: vec![0],
+            }],
+            accept: vec![vec![0]],
+        }],
+        solutions: vec![],
+        tableau_atoms: vec![],
+    };
+    let meta = base_meta(vec![0], vec![]);
+    let (init_d, kept_id) = distinct_init(&meta);
+    let mut dev = MockLiveModel::new(
+        live.clone(),
+        &init_d,
+        |s| {
+            if s < 200 {
+                vec![(s + 1, 1)]
+            } else if s == 200 {
+                vec![(201, 0)]
+            } else {
+                vec![(200, 0)]
+            }
+        },
+        |s| if s < 200 { 0b10 } else { 0 },
+    );
+    let out = run_live(
+        &mut dev,
+        &meta,
+        &live,
+        RunParams {
+            cap_states: 202,
+            cap_edges: 202,
+            n_init: 1,
+            kept_id,
+            deadlock: true,
+            setup_s: 0.0,
+        },
+    )
+    .unwrap();
+    match out.verdict {
+        Verdict::Temporal {
+            property, lasso, ..
+        } => {
+            assert_eq!(property, "EventuallyNever");
+            assert_eq!(lasso.stem_steps(), 200);
+            assert!(lasso.cycle_steps() >= 1);
+        }
+        other => panic!("expected Temporal violation, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5. Simulation mock + tests
 // ---------------------------------------------------------------------------
@@ -2176,9 +2245,18 @@ impl SimDevice for MockSim {
     fn finish_chunk(
         &self,
         state: &MockSimState,
-        _n: u64,
-    ) -> Result<(Vec<Walk>, Option<u64>), SearchError> {
-        Ok((state.walks.clone(), state.low))
+        base: u64,
+        n: u64,
+        totals: &mut crate::sim::Totals,
+    ) -> Result<Option<crate::sim::Failed>, SearchError> {
+        crate::sim::reduce_chunk_rows(
+            base,
+            n,
+            state.low,
+            |i| state.walks[i],
+            totals,
+            SearchError::Stopped,
+        )
     }
 }
 
