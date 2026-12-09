@@ -2571,6 +2571,119 @@ fn main() {{
         "PRUNED=false must still run bump(&mut x) -> 1 and invariants_hold -> 1"
     );
 
+    // 1) `break` across a statement `match` into an enclosing loop must be rejected by `lower`.
+    let break_match_src = r#"
+pub const W: usize = 1;
+pub type State = [u64; W];
+pub trait Sink { fn generated(&mut self); fn emit(&mut self, s: &State); fn overflow(&mut self); fn pruned(&mut self, c: u32); }
+pub const INIT: [State; 1] = [[0]];
+pub const INIT_GENERATED: u64 = 1;
+pub const CHECK_DEADLOCK: bool = false;
+pub const INVARIANT_NAMES: &[&str] = &[];
+pub const INV_EVAL_ERROR: u32 = 1 << 30;
+pub const INV_OVERFLOW: u32 = 1 << 29;
+pub fn successors<S: Sink>(_s: &State, _sink: &mut S) -> u32 { 0 }
+pub fn invariants_hold(_s: &State) -> u32 {
+    let mut n = 0u32;
+    while n < 2 {
+        n = n.wrapping_add(1);
+        match 0u32 {
+            0 => break,
+            _ => {}
+        }
+    }
+    n
+}
+pub fn fingerprint(s: &State) -> u64 { s[0] }
+"#;
+    assert!(
+        lower(break_match_src).is_err(),
+        "break across a statement match into an enclosing loop must be rejected"
+    );
+
+    // 2) `sink_pruned(1u32 / divisor)` evaluates the division unconditionally before `if S::PRUNED`
+    //    so `PRUNED = false` still faults on `divisor == 0` just like `Interp`.
+    // 3) C++ keyword parameter name `static_cast` is sanitized to `v_static_cast` in CUDA C++.
+    let mut mb_div_pruned = ModuleBuilder::new();
+    mb_div_pruned
+        .set_init(1, vec![0], 1)
+        .set_check_deadlock(false);
+    mb_div_pruned.meta_mut().pruned_checks = true;
+    mb_div_pruned.meta_mut().pruned_lowered = true;
+    mb_div_pruned.add_u64_const("W", 1).unwrap();
+    mb_div_pruned
+        .add_bool_const("CHECK_DEADLOCK", false)
+        .unwrap();
+    mb_div_pruned
+        .func("id_kw", Ty::Int(Int::U32), false, |fb| {
+            let p = fb.param_typed::<u32>("static_cast", Pass::Value)?;
+            fb.body().ret(p.get())
+        })
+        .unwrap();
+    mb_div_pruned
+        .func("successors", Ty::Int(Int::U32), true, |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let mut b = fb.body();
+            let d = TypedVal::<u32>::from_val(s.get().index(StagedVal::u64(0))?.cast(Int::U32)?)?;
+            let q = TypedVal::lit(1u32) / d;
+            b.sink_pruned(q)?;
+            b.ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    mb_div_pruned
+        .func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    mb_div_pruned
+        .func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let w = s.get().index(StagedVal::u64(0))?;
+            fb.body().ret(w)
+        })
+        .unwrap();
+    let dp_mod = mb_div_pruned.finish().unwrap();
+    let dp_cuda = warpspec_lir::emit(&dp_mod, warpspec_lir::Dialect::Cuda)
+        .expect("emit CUDA for static_cast");
+    assert!(
+        dp_cuda.contains("v_static_cast"),
+        "C++ keyword `static_cast` must be sanitized in emitted CUDA"
+    );
+    let dp_emitted = emit_rust_with(&dp_mod, &RustOptions::default()).unwrap();
+    let dp_harness = format!(
+        r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
+mod m {{
+{code}
+}}
+struct NoPrune;
+impl m::Sink for NoPrune {{
+    const PRUNED: bool = false;
+    fn generated(&mut self) {{}}
+    fn emit(&mut self, _s: &m::State) {{}}
+    fn overflow(&mut self) {{}}
+    fn pruned(&mut self, _code: u32) {{}}
+}}
+fn main() {{
+    let panicked = std::panic::catch_unwind(|| {{
+        let mut s = NoPrune;
+        m::successors(&[0u64], &mut s)
+    }}).is_err();
+    println!("{{panicked}}");
+}}
+"#,
+        code = dp_emitted.code
+    );
+    let dp_rs = dir.join("div_pruned.rs");
+    let dp_exe = dir.join("div_pruned");
+    std::fs::write(&dp_rs, &dp_harness).unwrap();
+    let dp_out = compile_and_run_bin(&dp_rs, &dp_exe, &["-C", "overflow-checks=on"]);
+    assert_eq!(
+        dp_out.trim(),
+        "true",
+        "division by zero in sink_pruned must still fault when PRUNED = false"
+    );
+
     // Neither `lir::c::emit` nor `Interp::new` may bind a live-only `invariants_hold` as the safety check.
     let mut mb_live_only_inv = ModuleBuilder::new();
     mb_live_only_inv

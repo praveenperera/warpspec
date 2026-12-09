@@ -1856,13 +1856,19 @@ impl<'a> FnEmitter<'a> {
                     }
                     SinkCall::Pruned(x) => {
                         let c = self.expr(x)?;
-                        if expr_may_have_effects(x) {
+                        // Evaluate non-trivial operands unconditionally before the `S::PRUNED`
+                        // guard so side effects and faults (e.g. division by zero, out-of-bounds
+                        // indexing, calls) run identically whether `S::PRUNED` is true or false.
+                        if matches!(
+                            x.kind,
+                            ExprKind::Int(_) | ExprKind::Const(_) | ExprKind::Local(_)
+                        ) {
+                            format!("if S::PRUNED {{ {SINK_PARAM}.pruned({c}); }}")
+                        } else {
                             let t = self.fresh_temp("pruned")?;
                             format!(
                                 "{{ let {t}: u32 = {c}; if S::PRUNED {{ {SINK_PARAM}.pruned({t}); }} }}"
                             )
-                        } else {
-                            format!("if S::PRUNED {{ {SINK_PARAM}.pruned({c}); }}")
                         }
                     }
                 };

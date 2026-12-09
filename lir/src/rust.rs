@@ -1919,6 +1919,36 @@ const RESERVED: &[&str] = &[
     "throw",
     "try",
     "typename",
+    "static_cast",
+    "const_cast",
+    "dynamic_cast",
+    "reinterpret_cast",
+    "typeid",
+    "wchar_t",
+    "char8_t",
+    "char16_t",
+    "char32_t",
+    "co_await",
+    "co_return",
+    "co_yield",
+    "concept",
+    "consteval",
+    "constinit",
+    "requires",
+    "final",
+    "override",
+    "import",
+    "module",
+    "NULL",
+    "_Alignas",
+    "_Alignof",
+    "_Atomic",
+    "_Complex",
+    "_Generic",
+    "_Imaginary",
+    "_Noreturn",
+    "_Static_assert",
+    "_Thread_local",
     "size_t",
     "ptrdiff_t",
     "and",
@@ -1994,6 +2024,9 @@ enum Frame {
     /// `break` to its label leaves that
     Tail(String),
     Loop,
+    /// Inside a `match` / `switch` arm: bare `break` may not cross into an enclosing loop
+    /// because C-family `break` would exit the `switch` instead.
+    Switch,
 }
 
 /// One binding of a Rust name
@@ -2220,7 +2253,7 @@ impl<'m> FnCx<'m> {
                         value: v,
                     };
                 }
-                Frame::Tail(_) | Frame::Loop => {}
+                Frame::Tail(_) | Frame::Loop | Frame::Switch => {}
             }
         }
         Stmt::Return(v)
@@ -2332,12 +2365,14 @@ impl<'m> FnCx<'m> {
             has_default |= default;
             let mut body = Block::default();
             self.scopes.push(Vec::new());
+            self.frames.push(Frame::Switch);
             let r = match &*arm.body {
                 SynExpr::Block(b) if b.label.is_none() => {
                     self.block_unit(&b.block, fn_ret).map(|inner| body = inner)
                 }
                 e => self.stmt_expr(e, fn_ret, &mut body),
             };
+            self.frames.pop();
             self.scopes.pop();
             r?;
             body.stmts.push(Stmt::Exit { label, value: None });
@@ -2385,7 +2420,9 @@ impl<'m> FnCx<'m> {
             has_default |= default;
             let mut body = Block::default();
             self.scopes.push(Vec::new());
+            self.frames.push(Frame::Switch);
             let r = self.tail(&arm.body, ret, &mut body);
+            self.frames.pop();
             self.scopes.pop();
             r?;
             if reachable {
@@ -2762,8 +2799,11 @@ impl<'m> FnCx<'m> {
         for f in self.frames.iter().rev() {
             match f {
                 Frame::Loop => return Ok(()),
+                Frame::Switch if what == "break" => {
+                    return Err("break across a match into an enclosing loop is unsupported".into());
+                }
                 Frame::Value { .. } | Frame::Fn => break,
-                Frame::Tail(_) => {}
+                Frame::Tail(_) | Frame::Switch => {}
             }
         }
         Err(format!("{what} outside a loop of its own block"))
@@ -2777,7 +2817,7 @@ impl<'m> FnCx<'m> {
                 Frame::Tail(l) if l == label => return Ok(()),
                 Frame::Value { name: Some(l), .. } if l == label => return Ok(()),
                 Frame::Value { .. } | Frame::Fn => break,
-                Frame::Tail(_) | Frame::Loop => {}
+                Frame::Tail(_) | Frame::Loop | Frame::Switch => {}
             }
         }
         Err(format!(
