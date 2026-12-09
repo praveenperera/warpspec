@@ -938,32 +938,37 @@ impl<'p> Machine<'p> {
                 };
                 // TLC's FoldBag walks the bag's domain in construction order (e.g. `(2 :> 1) @@ (1 :> 1)`
                 // visits 2 before 1), which the interpreter's sorted function form does not preserve.
-                // Multi-key non-interval bags are therefore only folded when `op` is provably
-                // order-independent on these exact values (including verifying that all counts are
-                // positive and no permutation can hit an intermediate 32-bit overflow).
-                let interval_order =
-                    entries.len() <= 1 || matches!(bag, Value::Seq(_, Dom::Interval));
-                if !interval_order {
-                    for (_, mult) in &entries {
-                        if !matches!(mult, Value::Int(n) if *n > 0) {
-                            return Err(arg_error("third", name, "bag", bag));
-                        }
-                    }
-                    if !is_order_independent_fold(op, base, &entries, &self.prog.ops) {
-                        return Err(Fault::unsupported(
-                            "BagsExt!FoldBag with an order-sensitive or overflow-prone operator over a multi-key bag, whose TLC domain construction order is not tracked",
-                        ));
-                    }
+                // Multi-key non-interval bags are therefore only folded when all counts are valid
+                // positive integers and `op` is provably order-independent on these exact values
+                // (including verifying no permutation can hit an intermediate 32-bit overflow).
+                let interval_order = entries.len() <= 1
+                    || matches!(
+                        bag,
+                        Value::Seq(_, Dom::Interval) | Value::Fun(_, Dom::Interval)
+                    );
+                if !interval_order
+                    && (!entries
+                        .iter()
+                        .all(|(_, mult)| matches!(mult, Value::Int(n) if *n > 0))
+                        || !is_order_independent_fold(op, base, &entries, &self.prog.ops))
+                {
+                    return Err(Fault::unsupported(
+                        "BagsExt!FoldBag with an order-sensitive, invalid, or overflow-prone multi-key bag, whose TLC domain construction order is not tracked",
+                    ));
                 }
                 // Validate each key's multiplicity lazily as TLC visits it so assertions or
                 // effects on earlier keys run before a later invalid multiplicity is rejected.
                 let mut acc = base.clone();
                 for (k, mult) in entries {
                     let Value::Int(count) = mult else {
-                        return Err(arg_error("third", name, "bag", bag));
+                        return Err(Fault::module(format!(
+                            "Applying {name} to the following value,\nwhich is not an element of Nat:\n{mult} (in: {k}:>{mult})"
+                        )));
                     };
                     if count <= 0 {
-                        return Err(arg_error("third", name, "bag", bag));
+                        return Err(Fault::module(format!(
+                            "Applying {name} to the following value,\nwhich is not an element of Nat:\n{mult} (in: {k}:>{mult})"
+                        )));
                     }
                     for _ in 0..count {
                         budget.tick()?;

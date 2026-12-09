@@ -358,8 +358,17 @@ fn stack_here() -> usize {
     std::ptr::addr_of!(probe) as usize
 }
 
-/// Cache key for `TLCExt!TLCCache`: expression site, closure value, and current state snapshot.
-pub(crate) type TlcCacheKey = (usize, Value, Option<Vec<Option<Value>>>);
+/// Cache key for `TLCExt!TLCCache` constant-level or per-state entries: `(expr_site, closure_val)`.
+pub(crate) type TlcCacheKey = (usize, Value);
+
+/// Per-state cache for state-level `TLCExt!TLCCache`: retains entries only for the current state
+/// snapshot so state-level entries never accumulate across BFS states.
+#[derive(Default)]
+pub(crate) struct TlcStateCache {
+    pub(crate) state: Option<Vec<Option<Value>>>,
+    #[allow(clippy::mutable_key_type)]
+    pub(crate) entries: HashMap<TlcCacheKey, Value>,
+}
 
 /// Evaluates a program's expressions
 pub(crate) struct Machine<'p> {
@@ -400,9 +409,14 @@ pub(crate) struct Machine<'p> {
     pub made_models: RefCell<std::collections::HashSet<String>>,
     /// The model values `TLCModelValue` made, in creation order (for TLCFP / IOSerialize)
     pub made_models_order: RefCell<Vec<String>>,
-    /// `TLCExt!TLCCache` memo table keyed by expression site, closure value, and current state
+    /// `TLCExt!TLCCache` constant-level memo table keyed by `(expr_site, closure_val)`
     #[allow(clippy::mutable_key_type)]
     pub cache: RefCell<HashMap<TlcCacheKey, Value>>,
+    /// `TLCExt!TLCCache` state-level memo table scoped to the current state
+    pub state_cache: RefCell<TlcStateCache>,
+    /// Whether the successor currently being judged by ACTION_CONSTRAINT is already in `seen`
+    /// (TLC's `PickSuccessor` returns `TRUE` immediately for seen successors without evaluating its guard)
+    pub next_seen: Cell<bool>,
     /// The current behavior prefix of state records for `TLCExt!Trace` (`None` outside a state)
     pub trace_prefix: RefCell<Option<Vec<Value>>>,
     /// Whether evaluation read a variable where it has no state since this was last cleared,
@@ -529,6 +543,8 @@ impl<'p> Machine<'p> {
             made_models: RefCell::new(std::collections::HashSet::new()),
             made_models_order: RefCell::new(Vec::new()),
             cache: RefCell::new(HashMap::new()),
+            state_cache: RefCell::new(TlcStateCache::default()),
+            next_seen: Cell::new(false),
             trace_prefix: RefCell::new(None),
             read_stateless: Cell::new(false),
             changed_world: Cell::new(false),
@@ -2291,19 +2307,19 @@ impl Members {
                     return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
                 }
                 // `SetOfTuplesValue`'s enumerator walks each factor's `elements()`, preserving
-                // raw repeats and order lazily without building all tuples up front.
+                // raw repeats and order lazily without building all tuples up front. Short-circuit
+                // immediately on any empty factor so `{} \X Nat` never enumerates `Nat`.
                 Lazy::Product(ss) => {
+                    if ss.iter().any(value::is_empty_reducible) {
+                        return Ok(Self::Listed(Items::small(Vec::new())));
+                    }
                     let mut factors = Vec::with_capacity(ss.len());
-                    let mut empty = false;
                     for s in ss {
                         let m = Self::of(s, budget)?;
                         if m.len() == 0 {
-                            empty = true;
+                            return Ok(Self::Listed(Items::small(Vec::new())));
                         }
                         factors.push(m);
-                    }
-                    if empty {
-                        return Ok(Self::Listed(Items::small(Vec::new())));
                     }
                     if let Some(len) = factors
                         .iter()

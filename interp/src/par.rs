@@ -47,7 +47,11 @@ const WORKER_STACK: usize = 32 << 20;
 
 /// Whether `prog` and `limits` are eligible for multi-threaded parallel BFS.
 pub(crate) fn can_parallelize(prog: &Program, limits: &Limits, has_live: bool) -> bool {
-    if prog.workers <= 1 || prog.worker_snapshot.is_none() || prog.uses_trace {
+    if prog.workers <= 1
+        || prog.worker_snapshot.is_none()
+        || prog.uses_trace
+        || prog.uses_pick_successor
+    {
         return false;
     }
     if has_live && prog.view.is_some() {
@@ -1767,7 +1771,16 @@ fn value_holds_filter(v: &Value) -> bool {
             .iter()
             .any(|(k, x)| value_holds_filter(k) || value_holds_filter(x)),
         Value::Lazy(l) => match &**l {
-            Lazy::Unreduced(_, _, Origin::Filter(..)) => true,
+            Lazy::Unreduced(xs, _, origin) => match origin {
+                Origin::Filter(..) => true,
+                Origin::Cap(a, b) | Origin::Diff(a, b) => {
+                    value_holds_filter(a)
+                        || value_holds_filter(b)
+                        || xs.iter().any(value_holds_filter)
+                }
+                Origin::Union(s) => value_holds_filter(s) || xs.iter().any(value_holds_filter),
+                Origin::Enum => xs.iter().any(value_holds_filter),
+            },
             Lazy::Held(xs, held) => value_holds_filter(held) || xs.iter().any(value_holds_filter),
             Lazy::Subset(s) | Lazy::Seq(s) => value_holds_filter(s),
             Lazy::FunSet(a, b) | Lazy::Cup(a, b) | Lazy::Diff(a, b) => {
@@ -1775,7 +1788,6 @@ fn value_holds_filter(v: &Value) -> bool {
             }
             Lazy::RecSet(fs) => fs.iter().any(|(_, s)| value_holds_filter(s)),
             Lazy::Product(ss) => ss.iter().any(value_holds_filter),
-            Lazy::Unreduced(xs, _, _) => xs.iter().any(value_holds_filter),
             Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
         },
     }
@@ -2209,6 +2221,7 @@ fn expand_one_parent(
                 let state = encode_succ_state(&mut wbuf, &s, t, base_ranked, &mut fresh);
                 if prog.view.is_some() && t.iter().any(value_holds_filter) {
                     fresh = true;
+                    return Ok(false);
                 }
                 let derived_key = derived
                     .as_ref()

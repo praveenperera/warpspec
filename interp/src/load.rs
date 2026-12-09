@@ -112,6 +112,8 @@ pub struct Program {
     pub(crate) model_order: Vec<String>,
     /// Whether any search-phase expression reaches `TLCExt!Trace`
     pub(crate) uses_trace: bool,
+    /// Whether any `ACTION_CONSTRAINT` reaches `TLCExt!PickSuccessor`
+    pub(crate) uses_pick_successor: bool,
     /// Immutable snapshot used to construct worker-local `Program` clones for parallel BFS
     pub(crate) worker_snapshot: Option<WorkerSnapshot>,
     /// How many strings and names were interned when the spec loaded, before evaluation
@@ -2555,6 +2557,13 @@ impl<'a> Loader<'a> {
                 .chain(temporal.iter().map(|t| &t.expr))
                 .any(|e| expr_reaches(e, &hit, leaf))
         };
+        let uses_pick_successor = {
+            let leaf = |bi: &Bi| matches!(bi, Bi::Java(Java::PickSuccessor));
+            let hit = ops_reaching(&ops, leaf);
+            action_constraints
+                .iter()
+                .any(|e| expr_reaches(e, &hit, leaf))
+        };
         let on_full = match runtime || view.is_some() || symmetry.is_some() {
             true => OnFull::Stop,
             false => OnFull::EndOfLevel,
@@ -2573,6 +2582,7 @@ impl<'a> Loader<'a> {
             model_values,
             model_order,
             uses_trace,
+            uses_pick_successor,
             worker_snapshot: None,
             interned_at_load,
             interner,

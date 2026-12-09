@@ -152,10 +152,11 @@ fn encode_val(
         }
         // A function on `1..n` built with listed keys (e.g. `1 :> 0`) is held by TLC as a
         // FcnRcdValue, not a TupleValue, so its `DOMAIN` stays `{1}` rather than `1..1`.
+        // Flag 1 = normalized (sorted) listed keys in TLC's ValueOutputStream.
         Value::Seq(xs, Dom::Listed | Dom::Unbuilt) => {
             out.push(FCN_RCD_VALUE);
             write_nat(out, xs.len())?;
-            out.push(2);
+            out.push(1);
             for (idx, x) in xs.iter().enumerate() {
                 let k = Value::Int(idx as i64 + 1);
                 encode_val(&k, model_index, budget, depth + 1, out)?;
@@ -187,8 +188,8 @@ fn encode_val(
                     encode_val(val, model_index, budget, depth + 1, out)?;
                 }
             } else {
-                // Flag 2 = normalized (key, value) pairs.
-                out.push(2);
+                // Flag 1 = normalized (sorted) (key, value) pairs in TLC's ValueOutputStream.
+                out.push(1);
                 for (k, val) in kv.iter() {
                     encode_val(k, model_index, budget, depth + 1, out)?;
                     encode_val(val, model_index, budget, depth + 1, out)?;
@@ -208,6 +209,8 @@ fn encode_val(
             }
             _ => {
                 let xs = v.members(budget)?;
+                // Writing a SetPredValue in TLC caches its listing.
+                crate::value::fingerprinted(v);
                 let len = i32::try_from(xs.len())
                     .map_err(|_| Fault::eval("IOSerialize: set size exceeds 32 bits"))?;
                 out.push(SET_ENUM_VALUE);
@@ -912,6 +915,7 @@ mod tests {
         assert!(matches!(listed_fn, Value::Seq(_, Dom::Listed)));
         let fn_bytes = encode(&listed_fn, &|_| 0, false, b).unwrap();
         assert_eq!(fn_bytes[0], FCN_RCD_VALUE);
+        assert_eq!(fn_bytes[3], 1, "normalized listed FcnRcdValue uses flag 1");
         let fn_got = decode(&fn_bytes, false, &interner, &[], b).unwrap();
         assert!(matches!(fn_got, Value::Seq(_, Dom::Listed)));
     }

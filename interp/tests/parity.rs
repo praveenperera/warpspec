@@ -1078,4 +1078,134 @@ Prop == <>[][ToString(DOMAIN f') = "2..2"]_b
         (r1.stats.distinct, r1.stats.generated),
         (r4.stats.distinct, r4.stats.generated)
     );
+
+    // Empty product `{} \X Nat` enumerates 0 successors without listing `Nat`
+    let r = check_temp(
+        "EmptyProductInf",
+        r#"---- MODULE EmptyProductInf ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' \in ({} \X Nat)
+====
+"#,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("EmptyProductInf checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 1));
+
+    // PickSuccessor skips guard on already-seen successor in ACTION_CONSTRAINT (matching TLC)
+    let r = check_temp(
+        "PickSuccSeenSkip",
+        r#"---- MODULE PickSuccSeenSkip ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x' = x
+AC == PickSuccessor(1 \div 0 = 0)
+====
+"#,
+        "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("PickSuccSeenSkip checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+
+    // State-level TLCCache evaluates closure against current state only (rejecting `x'`)
+    let r = check_temp(
+        "CacheClosureNoPrime",
+        r#"---- MODULE CacheClosureNoPrime ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = x + 1 /\ TLCCache(x, x') = x
+====
+"#,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheClosureNoPrime checks");
+    assert!(
+        matches!(r.verdict, Verdict::NextError { .. }),
+        "{:?}",
+        r.verdict
+    );
+
+    // TLCCache on a formal parameter uses SANY lexical level 0 (constant), matching TLC
+    let r = check_temp(
+        "CacheParamLexical",
+        r#"---- MODULE CacheParamLexical ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Cached(p) == TLCCache(p, 0)
+Init == x = 0
+Next == x < 1 /\ x' = x + 1
+Inv == Cached(x) = x
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheParamLexical checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+
+    // TLCFP caches filter enumeration (marking filter listed) so subsequent membership succeeds
+    let fp_opts = Options {
+        fp: Some(0),
+        ..Default::default()
+    };
+    let r = check_temp(
+        "TlcFpMarksFilter",
+        r#"---- MODULE TlcFpMarksFilter ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+F == {s \in SUBSET {1} : FALSE}
+Init == x = F
+Next == UNCHANGED x
+Inv == TLCFP(x) = TLCFP({}) /\ 0 \notin x
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &fp_opts,
+        Limits::default(),
+    )
+    .expect("TlcFpMarksFilter checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+
+    // FoldBag on interval-backed Value::Fun (2..3) folds key 2 before rejecting count 0 at key 3,
+    // and emits TLC's exact EC.TLC_MODULE_APPLYING_TO_WRONG_VALUE diagnostic
+    let r = check_temp(
+        "FoldBagIntervalDiag",
+        r#"---- MODULE FoldBagIntervalDiag ----
+EXTENDS Integers, TLC, BagsExt, TLCExt
+ASSUME AssertError(
+    "Applying FoldBag to the following value,\nwhich is not an element of Nat:\n-1 (in: \"b\":>-1)",
+    ProductBag(("b" :> -1)) = 42
+)
+ASSUME AssertError(
+    "Applying FoldBag to the following value,\nwhich is not an element of Nat:\n0 (in: 3:>0)",
+    FoldBag(LAMBDA a, b: a + b, 0, [i \in 2..3 |-> IF i = 2 THEN 1 ELSE 0]) = 1
+)
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("FoldBagIntervalDiag checks");
+    assert_eq!(r.verdict, Verdict::Passed);
 }

@@ -144,6 +144,8 @@ impl ValueFp64 {
                 }
                 _ => {
                     let xs = v.members(budget)?;
+                    // Fingerprinting a SetPredValue in TLC caches its listing.
+                    crate::value::fingerprinted(v);
                     let mut fp = self.ext_byte(fp, SET_ENUM_VALUE);
                     fp = self.ext_i32(fp, xs.len() as i32);
                     for x in xs.iter() {

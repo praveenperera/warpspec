@@ -2238,51 +2238,86 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// `TLCExt!TLCCache(expr, delay)`: dispatches on the semantic level of `expr` (following
-    /// LET bindings and local arguments) as TLC does:
-    /// - action/temporal level or primed context: evaluates `expr` directly without evaluating
-    ///   `delay` or caching (matching `TLCCache(x' > x, 1 \div 0)` in TLC);
-    /// - constant level: evaluates `delay` and caches by `(site, delay)` across all states;
-    /// - state level: evaluates `delay` and caches by `(site, delay, current_state)` so values
-    ///   never bleed across states.
+    /// `TLCExt!TLCCache(expr, delay)`: dispatches on the SANY lexical level of `expr` as TLC does:
+    /// - action/temporal level: evaluates `expr` directly without evaluating `delay` or caching;
+    /// - constant level: evaluates `delay` in constant context and caches across states (admitted
+    ///   against the memory gate);
+    /// - state level: evaluates `delay` against the current state only (rejecting `x'`) and
+    ///   caches strictly for the current state (evicting previous state's entries on state change
+    ///   and admitting growth against the memory gate).
     fn tlc_cache(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let levels = crate::load::op_levels(&self.prog.ops);
         let expr_lvl = expr_semantic_level(&args[0], env, 0, &levels, 0);
-        if expr_lvl >= 2 || cx.primed {
+        if expr_lvl >= 2 {
             return self.eval(&args[0], env, cx);
         }
-        let closure = self.eval(&args[1], env, cx)?.normalized(self.budget())?;
-        let state_key: Option<Vec<Option<Value>>> = if expr_lvl == 0 {
-            None
-        } else {
-            match cx.cur {
-                crate::eval::St::None => None,
-                crate::eval::St::Full(s) => Some(s.iter().cloned().map(Some).collect()),
-                crate::eval::St::Partial(p) => Some(p.to_vec()),
-            }
-        };
         let key_expr = std::ptr::from_ref(&args[0]) as usize;
-        let cache_key = (key_expr, closure, state_key);
-        if let Some(hit) = self.cache.borrow().get(&cache_key) {
-            return Ok(hit.clone());
+        if expr_lvl == 0 {
+            let closure = self
+                .eval(&args[1], env, &Ctx::CONSTANT)?
+                .normalized(self.budget())?;
+            let cache_key = (key_expr, closure);
+            if let Some(hit) = self.cache.borrow().get(&cache_key) {
+                return Ok(hit.clone());
+            }
+            let val = self.eval(&args[0], env, cx)?;
+            let len = self.cache.borrow().len();
+            if len >= 256 && len.is_power_of_two() {
+                self.memory.admit((len.saturating_mul(64)) as u64, || {
+                    format!("TLCCache holding {len} constant entries")
+                })?;
+            }
+            self.cache.borrow_mut().insert(cache_key, val.clone());
+            return Ok(val);
+        }
+        // State-level: TLC evaluates the closure against the current state only (no next state).
+        let state_cx = Ctx {
+            cur: cx.cur,
+            next: crate::eval::St::None,
+            primed: false,
+            enabled: cx.enabled,
+        };
+        let closure = self
+            .eval(&args[1], env, &state_cx)?
+            .normalized(self.budget())?;
+        let state_key: Option<Vec<Option<Value>>> = match cx.cur {
+            crate::eval::St::None => None,
+            crate::eval::St::Full(s) => Some(s.iter().cloned().map(Some).collect()),
+            crate::eval::St::Partial(p) => Some(p.to_vec()),
+        };
+        let cache_key = (key_expr, closure);
+        {
+            let mut sc = self.state_cache.borrow_mut();
+            if sc.state != state_key {
+                sc.entries.clear();
+                sc.state = state_key;
+            } else if let Some(hit) = sc.entries.get(&cache_key) {
+                return Ok(hit.clone());
+            }
         }
         let val = self.eval(&args[0], env, cx)?;
-        self.cache.borrow_mut().insert(cache_key, val.clone());
+        let len = self.state_cache.borrow().entries.len();
+        if len >= 256 && len.is_power_of_two() {
+            self.memory.admit((len.saturating_mul(64)) as u64, || {
+                format!("TLCCache holding {len} state entries")
+            })?;
+        }
+        self.state_cache
+            .borrow_mut()
+            .entries
+            .insert(cache_key, val.clone());
         Ok(val)
     }
 
-    /// `TLCExt!PickSuccessor(exp)`: evaluates and type-checks `exp` first (matching TLC), then
-    /// returns `TRUE` when `exp` holds or when no complete successor state is present; on a
-    /// complete successor with `FALSE`, refuses because interactive selection is unavailable.
+    /// `TLCExt!PickSuccessor(exp)`: returns `TRUE` immediately when evaluating an already-seen
+    /// complete successor (matching TLC's fingerprint-set shortcut before evaluating `exp`),
+    /// otherwise evaluates and type-checks `exp` and returns `TRUE` when `exp` holds or when no
+    /// complete successor state is present; refuses `FALSE` on an unseen complete successor.
     fn pick_successor(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         if matches!(cx.cur, crate::eval::St::None) {
             return Err(Fault::eval(
                 "PickSuccessor cannot be evaluated outside a state",
             ));
-        }
-        let guard = self.bool(&args[0], env, cx)?;
-        if guard {
-            return Ok(Value::TRUE);
         }
         let next_complete = match cx.next {
             crate::eval::St::None => false,
@@ -2292,7 +2327,11 @@ impl<'p> Machine<'p> {
                     && p[..self.prog.vars.len()].iter().all(Option::is_some)
             }
         };
-        if !next_complete {
+        if next_complete && self.next_seen.get() {
+            return Ok(Value::TRUE);
+        }
+        let guard = self.bool(&args[0], env, cx)?;
+        if guard || !next_complete {
             return Ok(Value::TRUE);
         }
         Err(Fault::unsupported(
@@ -2511,10 +2550,9 @@ fn expr_semantic_level<'p>(
         };
         let (b, frame) = lookup(env, outer);
         match b {
-            Binding::Val(_) => 0,
-            Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => {
-                expr_semantic_level(x, tenv, 0, op_levels, f)
-            }
+            // SANY assigns formal operator parameters lexical level 0 (constant), so
+            // `Cached(p) == TLCCache(p, 0)` is constant-level in TLC regardless of caller arg.
+            Binding::Val(_) | Binding::Thunk(..) | Binding::Arg(..) => 0,
             Binding::Let(d, ..) => {
                 let ps = u32::from(!d.params.is_empty());
                 expr_semantic_level(&d.body, &Some(frame.clone()), ps, op_levels, f)
@@ -2549,20 +2587,8 @@ fn expr_semantic_level<'p>(
             l
         }
         Expr::OpRef(id) => op_levels[*id as usize],
-        Expr::Let(g, body) => {
-            let mut l = expr_semantic_level(body, env, inner + 1, op_levels, f);
-            for d in &g.defs {
-                let ps = u32::from(!d.params.is_empty());
-                l = l.max(expr_semantic_level(
-                    &d.body,
-                    env,
-                    inner + 1 + ps,
-                    op_levels,
-                    f,
-                ));
-            }
-            l
-        }
+        // SANY defines a LET's level solely by its body (unused definitions do not raise it).
+        Expr::Let(_, body) => expr_semantic_level(body, env, inner + 1, op_levels, f),
         Expr::Lambda(lam) => expr_semantic_level(&lam.body, env, inner + 1, op_levels, f),
         Expr::Quant(_, bs, body) | Expr::FuncCons(bs, body) | Expr::SetMap(body, bs) => {
             let mut l = expr_semantic_level(body, env, inner + bs.len() as u32, op_levels, f);
