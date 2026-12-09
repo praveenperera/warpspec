@@ -2350,7 +2350,9 @@ impl<'m> FnCx<'m> {
                 out.stmts.push(s);
                 Ok(())
             }
-            SynExpr::Return(_) | SynExpr::Continue(_) => self.stmt_expr(e, ret, out),
+            SynExpr::Return(_) | SynExpr::Continue(_) | SynExpr::Loop(_) => {
+                self.stmt_expr(e, ret, out)
+            }
             SynExpr::Break(br) if br.label.is_some() => self.stmt_expr(e, ret, out),
             // a trace decoder's arm, which yields nothing: its call is a statement
             e if self.m.in_trace && *ret == T::Unit => self.stmt_expr(e, ret, out),
@@ -4072,6 +4074,7 @@ fn expr_always_diverges(e: &SynExpr, enclosing_label: Option<&str>) -> bool {
     match strip_parens(e) {
         SynExpr::Return(_) => true,
         SynExpr::Continue(c) if c.label.is_none() => true,
+        SynExpr::Loop(lp) => !syn_block_has_bare_break(&lp.body),
         SynExpr::Break(br) => {
             matches!(
                 (&br.label, enclosing_label),
@@ -4092,6 +4095,30 @@ fn expr_always_diverges(e: &SynExpr, enclosing_label: Option<&str>) -> bool {
                 })
         }
         SynExpr::Match(m) => match_arms_all_diverge(m, enclosing_label),
+        _ => false,
+    }
+}
+
+fn syn_block_has_bare_break(b: &SynBlock) -> bool {
+    b.stmts.iter().any(|s| match s {
+        SynStmt::Expr(e, _) => syn_expr_has_bare_break(e),
+        _ => false,
+    })
+}
+
+fn syn_expr_has_bare_break(e: &SynExpr) -> bool {
+    match strip_parens(e) {
+        SynExpr::Break(br) => br.label.is_none(),
+        SynExpr::Block(b) => syn_block_has_bare_break(&b.block),
+        SynExpr::If(i) => {
+            syn_block_has_bare_break(&i.then_branch)
+                || i.else_branch
+                    .as_ref()
+                    .is_some_and(|(_, els)| syn_expr_has_bare_break(els))
+        }
+        SynExpr::Match(m) => m.arms.iter().any(|a| syn_expr_has_bare_break(&a.body)),
+        // Nested loops consume their own bare `break`.
+        SynExpr::Loop(_) | SynExpr::While(_) | SynExpr::ForLoop(_) => false,
         _ => false,
     }
 }

@@ -2832,11 +2832,16 @@ fn main() {{
         .func("continue_switch", Ty::Int(Int::U32), false, |fb| {
             let mut b = fb.body();
             let n = b.let_typed("n", TypedVal::lit(0u32))?;
+            let w_val = b.const_typed::<u64>("W")?;
+            let _w_check = b.let_typed("w_check", (!w_val) + TypedVal::lit(1u64))?;
             b.while_loop(n.get().lt(TypedVal::lit(2u32)), |lb| {
                 lb.assign_typed(&n, n.get() + TypedVal::lit(1u32))?;
-                lb.switch(StagedVal::u32(0), |sw| {
+                lb.switch(StagedVal::u32(1), |sw| {
+                    sw.arm(&[0], |arm| arm.infinite_loop(|_| Ok(())))?;
                     sw.default(|arm| arm.continue_loop())
-                })
+                })?;
+                // Skipped by `continue` — would yield 202 if `continue` fell through.
+                lb.assign_typed(&n, n.get() + TypedVal::lit(100u32))
             })?;
             b.ret(n.get())
         })

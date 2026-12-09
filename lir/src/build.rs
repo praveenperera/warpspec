@@ -407,10 +407,14 @@ pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), 
     };
     for c in consts {
         let mismatch = match (c.name.as_str(), &c.value) {
-            ("W", ConstVal::Int(v)) if meta.words > 0 => *v != i128::from(meta.words),
+            ("W", ConstVal::Int(v)) if meta.words > 0 => {
+                c.ty != Ty::Int(Int::U64) || *v != i128::from(meta.words)
+            }
             ("W", _) if meta.words > 0 => true,
             ("INIT", v) if meta.words > 0 => !words_match_init(v),
-            ("INIT_GENERATED", ConstVal::Int(v)) => *v != i128::from(meta.init_generated),
+            ("INIT_GENERATED", ConstVal::Int(v)) => {
+                c.ty != Ty::Int(Int::U64) || *v != i128::from(meta.init_generated)
+            }
             ("INIT_GENERATED", _) => true,
             // `INIT_PRUNED`, `INIT_AT`, `INVARIANT_NAMES`, `INIT_EVAL_ERROR`, and
             // `INIT_CONSTRAINT_ERROR` are slice/string constants owned by `Meta`, not
@@ -425,9 +429,13 @@ pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), 
             ) => true,
             ("CHECK_DEADLOCK", ConstVal::Bool(b)) => *b != meta.check_deadlock,
             ("CHECK_DEADLOCK", _) => true,
-            ("INV_EVAL_ERROR", ConstVal::Int(v)) => *v != i128::from(meta.inv_eval_error),
+            ("INV_EVAL_ERROR", ConstVal::Int(v)) => {
+                c.ty != Ty::Int(Int::U32) || *v != i128::from(meta.inv_eval_error)
+            }
             ("INV_EVAL_ERROR", _) => true,
-            ("INV_OVERFLOW", ConstVal::Int(v)) => *v != i128::from(meta.inv_overflow),
+            ("INV_OVERFLOW", ConstVal::Int(v)) => {
+                c.ty != Ty::Int(Int::U32) || *v != i128::from(meta.inv_overflow)
+            }
             ("INV_OVERFLOW", _) => true,
             ("VIEW", ConstVal::Bool(b)) => *b != meta.view,
             ("VIEW", _) => true,
@@ -438,11 +446,11 @@ pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), 
             ("HAS_PRUNED_CHECKS", ConstVal::Bool(b)) => *b != meta.pruned_checks,
             ("HAS_PRUNED_CHECKS", _) => true,
             ("PRUNED_PROPERTY", ConstVal::Int(v)) if meta.pruned_lowered => {
-                *v != i128::from(meta.pruned_property)
+                c.ty != Ty::Int(Int::U32) || *v != i128::from(meta.pruned_property)
             }
             ("PRUNED_PROPERTY", _) if meta.pruned_lowered => true,
             ("PRUNED_TRUNCATED", ConstVal::Int(v)) if meta.pruned_lowered => {
-                *v != i128::from(meta.pruned_truncated)
+                c.ty != Ty::Int(Int::U32) || *v != i128::from(meta.pruned_truncated)
             }
             ("PRUNED_TRUNCATED", _) if meta.pruned_lowered => true,
             ("RT_ONE_WORKER", ConstVal::Bool(b)) => *b != meta.one_worker,

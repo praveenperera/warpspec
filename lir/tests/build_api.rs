@@ -1550,6 +1550,15 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidConstVal { ref name, .. }) if name == "CHECK_DEADLOCK"
     ));
 
+    // Non-canonical `W` type (e.g. `u32` instead of `u64`/`usize`) is rejected by `finish`.
+    let mut mb_bad_w_ty = ModuleBuilder::new();
+    mb_bad_w_ty.set_init(1, vec![0], 1);
+    mb_bad_w_ty.add_u32_const("W", 1).unwrap();
+    assert!(matches!(
+        mb_bad_w_ty.finish(),
+        Err(BuildError::InvalidConstVal { ref name, .. }) if name == "W"
+    ));
+
     let mut mb_init_gen = ModuleBuilder::new();
     mb_init_gen.set_init(1, vec![0], 5);
     mb_init_gen.add_u64_const("INIT_GENERATED", 1).unwrap();
