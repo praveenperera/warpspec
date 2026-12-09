@@ -186,6 +186,9 @@ static TLC_INV_VIOLATED: LazyLock<Regex> =
 static TLC_TEMP_VIOLATED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^Error: Temporal property (\S+) was violated").expect("valid regex")
 });
+static TLC_ACTION_PROP_VIOLATED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^Error: Action property (\S+) is violated").expect("valid regex")
+});
 
 /// Parse TLC's exit status and combined output into a [`RunSummary`].
 pub fn parse_tlc_run(exit: i32, output: &str) -> RunSummary {
@@ -200,7 +203,13 @@ pub fn parse_tlc_run(exit: i32, output: &str) -> RunSummary {
             let violation = TLC_INV_VIOLATED
                 .captures(output)
                 .map(|c| c[1].to_string())
-                .or_else(|| TLC_TEMP_VIOLATED.captures(output).map(|c| c[1].to_string()));
+                .or_else(|| TLC_TEMP_VIOLATED.captures(output).map(|c| c[1].to_string()))
+                .or_else(|| {
+                    TLC_ACTION_PROP_VIOLATED
+                        .captures(output)
+                        .map(|c| c[1].to_string())
+                        .filter(|name| name != "line")
+                });
             RunSummary::Done {
                 exit,
                 distinct,
@@ -364,13 +373,36 @@ pub fn classify(tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
             }
             return (Status::Pass, String::new());
         }
-        if *te == 12
-            && let (Some(tinv), Some(winv)) = (tviol.as_deref(), wviol.as_deref())
-            && tinv != winv
+        if *te == 12 {
+            match (tviol.as_deref(), wviol.as_deref()) {
+                (Some(tinv), Some(winv)) if tinv != winv => {
+                    return (
+                        Status::Mismatch,
+                        format!("both exit 12, TLC violates invariant {tinv}, warpspec {winv}"),
+                    );
+                }
+                (Some(tinv), None) => {
+                    return (
+                        Status::Mismatch,
+                        format!("both exit 12, TLC violates invariant {tinv}, warpspec named none"),
+                    );
+                }
+                (None, Some(winv)) => {
+                    return (
+                        Status::Mismatch,
+                        format!("both exit 12, TLC named no invariant, warpspec violates {winv}"),
+                    );
+                }
+                _ => {}
+            }
+        }
+        if *te == 13
+            && let (Some(tprop), Some(wprop)) = (tviol.as_deref(), wviol.as_deref())
+            && tprop != wprop
         {
             return (
                 Status::Mismatch,
-                format!("both exit 12, TLC violates invariant {tinv}, warpspec {winv}"),
+                format!("both exit 13, TLC violates property {tprop}, warpspec {wprop}"),
             );
         }
         return (Status::Pass, String::new());
@@ -826,6 +858,22 @@ fn toolchain_digest(
     }
     hash.update(b"classes:");
     hash_tree_with_ext(&mut hash, suite_root, "class")?;
+    // Java's classpath includes `suite_root`, so editing a shared `.tla` module directly under
+    // `suite_root` can change verdicts of nested models that extend or instantiate it.
+    hash.update(b"root_tla:");
+    let mut root_tlas: Vec<PathBuf> = fs::read_dir(suite_root)
+        .wrap_err_with(|| format!("read {}", suite_root.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "tla"))
+        .collect();
+    root_tlas.sort();
+    for f in root_tlas {
+        hash.update(f.file_name().unwrap_or_default().as_encoded_bytes());
+        hash.update([0]);
+        hash.update(Sha256::digest(
+            fs::read(&f).wrap_err_with(|| format!("read {}", f.display()))?,
+        ));
+    }
     Ok(hex(&hash.finalize()))
 }
 
@@ -1112,11 +1160,28 @@ mod tests {
             .0,
             Status::Mismatch
         );
-        // Both exit 12 but name different invariants -> Mismatch
+        // Both exit 12 but name different invariants or one lacks an invariant name -> Mismatch
         assert_eq!(
             classify(
                 &done(12, None, None, "", Some("InvA"), ""),
                 &done(12, None, None, "violation", Some("InvB"), "")
+            )
+            .0,
+            Status::Mismatch
+        );
+        assert_eq!(
+            classify(
+                &done(12, None, None, "", Some("InvA"), ""),
+                &done(12, None, None, "violation", None, "")
+            )
+            .0,
+            Status::Mismatch
+        );
+        // Both exit 13 but name different temporal properties -> Mismatch
+        assert_eq!(
+            classify(
+                &done(13, None, None, "", Some("LiveA"), ""),
+                &done(13, None, None, "violation", Some("LiveB"), "")
             )
             .0,
             Status::Mismatch
@@ -1235,6 +1300,21 @@ mod tests {
         fs::write(cm.join("Foo.tla"), "---- MODULE Foo ----\nA == 2\n====\n").unwrap();
         let d2 = toolchain_digest(&jar, None, Some(&cm), &suite).unwrap();
         assert_ne!(d1, d2);
+        // Editing a shared `.tla` module directly under `suite_root` also invalidates the digest
+        fs::write(
+            suite.join("Shared.tla"),
+            "---- MODULE Shared ----\nX == 1\n====\n",
+        )
+        .unwrap();
+        let d3 = toolchain_digest(&jar, None, Some(&cm), &suite).unwrap();
+        assert_ne!(d2, d3);
+        fs::write(
+            suite.join("Shared.tla"),
+            "---- MODULE Shared ----\nX == 2\n====\n",
+        )
+        .unwrap();
+        let d4 = toolchain_digest(&jar, None, Some(&cm), &suite).unwrap();
+        assert_ne!(d3, d4);
     }
 
     #[test]

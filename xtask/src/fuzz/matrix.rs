@@ -62,6 +62,9 @@ pub struct MatrixPlan {
     pub include: Vec<ShardSpec>,
 }
 
+/// GitHub Actions enforces a maximum of 256 jobs per matrix strategy.
+const MAX_GHA_MATRIX_SHARDS: u32 = 256;
+
 /// Partition `total_entries` deterministically across up to `shards` non-empty shards.
 pub fn plan(
     total_entries: u64,
@@ -75,21 +78,36 @@ pub fn plan(
     if shards == 0 {
         bail!("shards must be greater than 0");
     }
+    if shards > MAX_GHA_MATRIX_SHARDS {
+        bail!("shards ({shards}) exceeds GitHub Actions matrix limit ({MAX_GHA_MATRIX_SHARDS})");
+    }
     let effective = u32::try_from(u64::from(shards).min(total_entries))
         .expect("clamped by u32::MAX via shards");
-    let eff64 = u64::from(effective);
+    let max_seed = base_seed
+        .checked_add(u64::from(effective - 1))
+        .ok_or_else(|| {
+            eyre!("seed overflow for base_seed={base_seed} across {effective} shards")
+        })?;
+    if max_seed > i64::MAX as u64 {
+        bail!(
+            "shard seed {max_seed} exceeds signed 64-bit limit ({}) required by FuzzTLA/TLC",
+            i64::MAX
+        );
+    }
+    let total128 = u128::from(total_entries);
+    let eff128 = u128::from(effective);
     let mut include = Vec::with_capacity(effective as usize);
     for i in 0..effective {
-        let idx = u64::from(i);
-        let start_entry = (total_entries * idx) / eff64;
-        let end_entry = (total_entries * (idx + 1)) / eff64;
+        let idx = u128::from(i);
+        let start_entry = ((total128 * idx) / eff128) as u64;
+        let end_entry = ((total128 * (idx + 1)) / eff128) as u64;
         include.push(ShardSpec {
             shard_index: i,
             shard_count: effective,
             start_entry,
             end_entry,
             entries: end_entry - start_entry,
-            seed: base_seed.wrapping_add(idx),
+            seed: base_seed + u64::from(i),
             fuzztla_ref: fuzztla_ref.to_string(),
         });
     }
@@ -306,6 +324,14 @@ pub fn run_shard(a: &ShardArgs) -> Result<ShardSummary> {
         Some(d) => util::absolute(d)?,
         None => out.join("work"),
     };
+    let bugs_dir = out.join("bugs");
+    if work_base.starts_with(&bugs_dir) {
+        bail!(
+            "--work-dir {} must not lie inside {}",
+            work_base.display(),
+            bugs_dir.display()
+        );
+    }
     fs::create_dir_all(&work_base)?;
     // Isolate this shard's scratch files in a fresh private subdirectory so we never
     // delete a caller-supplied `--work-dir` (e.g. `.` or a shared temp directory).
@@ -408,9 +434,7 @@ pub fn run_shard(a: &ShardArgs) -> Result<ShardSummary> {
     util::write_lines(&out.join("entries.tsv"), &rows)?;
 
     let bugs_dir = out.join("bugs");
-    if bugs_dir.exists() {
-        fs::remove_dir_all(&bugs_dir)?;
-    }
+    fs::create_dir_all(&bugs_dir)?;
     let entry_by_hash: BTreeMap<&str, &Entry> =
         entries.iter().map(|e| (e.hash.as_str(), e)).collect();
     for bug in &mut summary.bugs {
@@ -419,6 +443,9 @@ pub fn run_shard(a: &ShardArgs) -> Result<ShardSummary> {
         };
         let short = &bug.hash[..bug.hash.len().min(12)];
         let dir = bugs_dir.join(short);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
         match extract_with_bin(&fuzztla_bin, a.java_home.as_deref(), &corpus, entry, &dir) {
             Ok(()) => {
                 bug.dir = Some(dir.strip_prefix(&out).unwrap_or(&dir).display().to_string());
@@ -426,13 +453,17 @@ pub fn run_shard(a: &ShardArgs) -> Result<ShardSummary> {
                     "hash": bug.hash,
                     "shard_index": bug.shard_index,
                     "seed": bug.seed,
+                    "tlc_seed": tlc_seed,
+                    "tlc_fp": tlc_fp,
                     "tlc_valid": bug.tlc_valid,
                     "class": bug.class,
                     "triage": bug.triage,
                     "tlc_verdict": bug.tlc_verdict,
                     "warpspec_verdict": bug.warpspec_verdict,
                     "detail": bug.detail,
-                    "repro_command": "warpspec tlc -workers 1 -deadlock -config FuzzInput.cfg FuzzInput.tla",
+                    "repro_command": format!(
+                        "warpspec tlc -workers 1 -deadlock -seed {tlc_seed} -fp {tlc_fp} -config FuzzInput.cfg FuzzInput.tla"
+                    ),
                 });
                 fs::write(
                     dir.join("repro.json"),
@@ -885,8 +916,8 @@ pub fn render_markdown(agg: &AggregateSummary) -> String {
     let _ = writeln!(md, "- **TLC-valid entries:** {}", agg.tlc_valid_entries);
     let _ = writeln!(
         md,
-        "- **TLC-valid exact agreements:** {}",
-        agg.tlc_valid_agree
+        "- **TLC-valid agreements:** {} (basis breakdown: `{:?}`; note: stock FuzzTLA omits exit codes on counterexamples and generated counts on passes)",
+        agg.tlc_valid_agree, agg.agree_by_basis
     );
     let _ = writeln!(md, "- **TLC-valid refusals:** {}", agg.tlc_valid_refused);
     let _ = writeln!(
@@ -1075,6 +1106,13 @@ mod tests {
 
         assert!(plan(0, 8, 1, "fba7108").is_err());
         assert!(plan(10, 0, 1, "fba7108").is_err());
+        assert!(plan(1000, 257, 1, "fba7108").is_err());
+        assert!(plan(10, 2, i64::MAX as u64, "fba7108").is_err());
+        // Huge entry counts must not overflow u64 multiplication
+        let huge = plan(u64::MAX, 8, 1, "fba7108").unwrap();
+        assert_eq!(huge.include.len(), 8);
+        assert_eq!(huge.include[0].start_entry, 0);
+        assert_eq!(huge.include[7].end_entry, u64::MAX);
     }
 
     #[test]

@@ -338,13 +338,22 @@ impl Outcome {
                 // the diagnostic names TLC's integer-overflow string; other CLI 255 evaluation
                 // errors (e.g. \div by zero, SubSeq out of range) map to SPEC_EVAL (75) so
                 // FuzzTLA compares them as evaluation failures rather than filing a crash.
+                // Never mask an inconclusive encoding stop as an evaluation failure.
                 let message = first_error();
-                let exit = if combined.contains("TLC can't handle a number this big.") {
-                    255
+                let lower = combined.to_ascii_lowercase();
+                if init_outside_encoding(&combined)
+                    || lower.contains("encoding overflow")
+                    || lower.contains("encoding limit")
+                {
+                    Self::EncodingStop { message }
                 } else {
-                    75
-                };
-                Self::EvalError { exit, message }
+                    let exit = if combined.contains("TLC can't handle a number this big.") {
+                        255
+                    } else {
+                        75
+                    };
+                    Self::EvalError { exit, message }
+                }
             }
             Some(code @ (150 | 151)) => Self::Rejected {
                 exit: code as u8,
@@ -543,10 +552,16 @@ fn is_explicit_tlc_refusal(lower: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// A generation stop's message that is a Rust panic, or none, as after a signal: warpspec
-/// writes "no error message" for a generator that died with nothing on stderr
+/// A generation stop's message that is a Rust panic, signal termination, or silent exit:
+/// warpspec writes `"no error message"`, `"the generator was killed by a signal: ..."`, or
+/// `"the generator stopped with exit code ..."` when the generator dies without a typed refusal
 pub(crate) fn generator_crashed(message: &str) -> bool {
-    message.is_empty() || message == "no error message" || message.contains("panicked at")
+    message.is_empty()
+        || message == "no error message"
+        || message.contains("no error message")
+        || message.contains("panicked at")
+        || message.contains("the generator was killed by a signal")
+        || message.contains("the generator stopped with exit code")
 }
 
 /// A generation stop on an initial value outside the range or shape warpspec inferred for its
@@ -1138,6 +1153,20 @@ mod tests {
                 message: "TLC can't handle a number this big.".into()
             }
         );
+        assert!(matches!(
+            Outcome::from_tlc_output(
+                "Error: liveness evaluation failed or hit encoding overflow\n",
+                "",
+                Some(255)
+            ),
+            Outcome::EncodingStop { .. }
+        ));
+        assert!(generator_crashed(
+            "the generator was killed by a signal: SIGSEGV"
+        ));
+        assert!(generator_crashed(
+            "the generator stopped with exit code 101: no error message"
+        ));
         assert_eq!(
             Outcome::from_tlc_output("Error: Parse error.\n", "", Some(150)),
             Outcome::Rejected {
