@@ -1609,6 +1609,14 @@ fn builder_rejects_all_malformed_constructs() {
             ..
         })
     ));
+    // Partial initial-state rows (`meta.init.len()` not a multiple of `meta.words`) are rejected
+    // even when no explicit `INIT` constant is declared.
+    let mut mb_partial_init = ModuleBuilder::new();
+    mb_partial_init.set_init(2, vec![7], 1);
+    assert!(matches!(
+        mb_partial_init.finish(),
+        Err(BuildError::InvalidMeta(_))
+    ));
 
     let mut mb_init_gen = ModuleBuilder::new();
     mb_init_gen.set_init(1, vec![0], 5);

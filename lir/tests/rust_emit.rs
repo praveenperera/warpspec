@@ -2865,13 +2865,15 @@ fn main() {{
         Value::Int(Int::U32, 2)
     );
 
-    // `let _: () = match 0u32 { _ => loop { break; } }; 1u32` lowers with an explicit unit exit
-    // after the breaking loop so `Interp` returns `1` instead of `a switch arm falls through`.
+    // `let _: () = match 0u32 { _ => loop { break; } }; 1u32` and nested unit matches
+    // `let _: () = match 0u32 { _ => match 0u32 { _ => noop() } }; 1u32` both lower cleanly
+    // and return `1` in `Interp`.
     let loop_break_match_src = raw_local_src.replace(
         "pub fn invariants_hold(_s: &State) -> u32 { helper() }",
-        "pub fn invariants_hold(_s: &State) -> u32 { let _: () = match 0u32 { _ => loop { break; } }; 1u32 }",
+        "fn noop() {}\npub fn invariants_hold(_s: &State) -> u32 { let _: () = match 0u32 { _ => loop { break; } }; let _: () = match 0u32 { _ => match 0u32 { _ => noop() } }; 1u32 }",
     );
-    let lbm_mod = lower(&loop_break_match_src).expect("loop { break; } match arm lowers");
+    let lbm_mod =
+        lower(&loop_break_match_src).expect("loop { break; } and nested unit match lower");
     let lbm_it = Interp::new(&lbm_mod).unwrap();
     assert_eq!(
         lbm_it
@@ -2884,13 +2886,43 @@ fn main() {{
         Value::Int(Int::U32, 1)
     );
 
-    // Raw module with mismatched `SinkCall::Emit` word count is refused by `emit_rust`.
+    // Raw module with consistent `W == meta.words == 1` but mismatched `SinkCall::Emit` operand
+    // (`[u64; 2]`) — including inside `pruned_trace` — is refused by `emit_rust`.
     let mut bad_emit_raw = ns_mod.clone();
-    bad_emit_raw.meta.words = 2;
-    bad_emit_raw.meta.init = vec![0, 0];
+    bad_emit_raw.funcs.push(warpspec_lir::ir::Func {
+        name: "bad_emit_fn".into(),
+        params: vec![],
+        sink: true,
+        ret: Ty::Unit,
+        locals: vec![],
+        labels: 0,
+        body: warpspec_lir::ir::Block {
+            stmts: vec![warpspec_lir::ir::Stmt::Expr(warpspec_lir::ir::Expr {
+                kind: warpspec_lir::ir::ExprKind::Sink(warpspec_lir::ir::SinkCall::Emit(Box::new(
+                    warpspec_lir::ir::Expr {
+                        kind: warpspec_lir::ir::ExprKind::Array(vec![
+                            warpspec_lir::ir::Expr {
+                                kind: warpspec_lir::ir::ExprKind::Int(0),
+                                ty: Ty::Int(Int::U64),
+                            },
+                            warpspec_lir::ir::Expr {
+                                kind: warpspec_lir::ir::ExprKind::Int(0),
+                                ty: Ty::Int(Int::U64),
+                            },
+                        ]),
+                        ty: Ty::Array(Box::new(Ty::Int(Int::U64)), 2),
+                    },
+                ))),
+                ty: Ty::Unit,
+            })],
+        },
+    });
+    let err_msg = emit_rust(&bad_emit_raw)
+        .expect_err("emit_rust must refuse sink.emit([u64; 2]) when W == 1")
+        .reason;
     assert!(
-        emit_rust(&bad_emit_raw).is_err(),
-        "emit_rust must refuse sink.emit([u64; 1]) when meta.words == 2"
+        err_msg.contains("sink.emit expects [u64; 1]"),
+        "expected sink.emit width error, got: {err_msg}"
     );
     assert_eq!(
         ns_it.call("discarded_unit_block", &mut [], None).unwrap(),

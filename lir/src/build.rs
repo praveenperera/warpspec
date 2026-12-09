@@ -2485,9 +2485,32 @@ impl ModuleBuilder {
             ));
         }
         if self.meta.words > 0 {
+            let w = usize::try_from(self.meta.words)
+                .map_err(|_| BuildError::InvalidMeta("meta.words exceeds usize".into()))?;
+            if !self.meta.init.len().is_multiple_of(w) {
+                return Err(BuildError::InvalidMeta(format!(
+                    "meta.init length {} is not a multiple of meta.words {}",
+                    self.meta.init.len(),
+                    self.meta.words
+                )));
+            }
             for f in &self.funcs {
                 validate_sink_emit_width(&f.body, self.meta.words)?;
             }
+            if let Liveness::Lowered(live) = &self.live {
+                for f in &live.funcs {
+                    validate_sink_emit_width(&f.body, self.meta.words)?;
+                }
+            }
+            if let Some(Ok(pt)) = &self.pruned_trace {
+                for f in &pt.funcs {
+                    validate_sink_emit_width(&f.body, self.meta.words)?;
+                }
+            }
+        } else if !self.meta.init.is_empty() {
+            return Err(BuildError::InvalidMeta(
+                "meta.init is non-empty while meta.words is 0".into(),
+            ));
         }
         Ok(Module {
             consts: self.consts,

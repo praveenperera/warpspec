@@ -2336,7 +2336,7 @@ impl<'m> FnCx<'m> {
                 });
                 Ok(())
             }
-            SynExpr::Match(mt) if *ret == T::Unit => {
+            SynExpr::Match(mt) if *ret == T::Unit && (self.m.in_trace || self.yield_is_stmt()) => {
                 let s = if match_arms_all_diverge(mt, self.enclosing_value_label()) {
                     self.switch(mt, ret)?
                 } else {

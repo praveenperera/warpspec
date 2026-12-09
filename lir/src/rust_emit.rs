@@ -405,9 +405,15 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         sink_state_words
     };
     if let Some(expected_words) = state_words {
-        for f in &m.funcs {
+        for f in m.all_funcs() {
             check_sink_emit_words(&f.body, expected_words)
                 .map_err(|e| format!("{}: {e}", f.name))?;
+        }
+        if let Some(Ok(pt)) = &m.pruned_trace {
+            for f in &pt.funcs {
+                check_sink_emit_words(&f.body, expected_words)
+                    .map_err(|e| format!("trace::{}: {e}", f.name))?;
+            }
         }
     }
 
