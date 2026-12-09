@@ -2512,6 +2512,19 @@ impl<'m> FnCx<'m> {
                 }
                 Err(format!("unknown name {n}"))
             }
+            [s, n] if s == "super" => {
+                if let Some(c) = self.m.consts.get(n) {
+                    let ty = self.ir_ty(&c.ty)?;
+                    return Ok((
+                        Expr {
+                            kind: ExprKind::Const(n.clone()),
+                            ty,
+                        },
+                        c.ty.clone(),
+                    ));
+                }
+                Err(format!("unknown constant super::{n}"))
+            }
             // a sink that asks for the checks on pruned successors, as every lowered one that
             // keeps them does
             [s, which] if s == "S" && which == "PRUNED" && self.m.keep_pruned => Ok((
@@ -2877,7 +2890,20 @@ impl<'m> FnCx<'m> {
         if let Some(f) = arena_fn(&p.path) {
             return self.arena_call(f?, c);
         }
-        let name = ident_of(&p.path).ok_or("call of a qualified path")?;
+        let name = ident_of(&p.path)
+            .or_else(|| {
+                let segs: Vec<String> = p
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
+                match segs.as_slice() {
+                    [s, n] if s == "super" => Some(n.clone()),
+                    _ => None,
+                }
+            })
+            .ok_or("call of a qualified path")?;
         let sig = self
             .m
             .fns

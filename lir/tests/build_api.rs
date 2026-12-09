@@ -688,6 +688,31 @@ fn direct_built_typed_ops_control_flow_and_abi_match_across_backends() {
     })
     .unwrap();
 
+    // Shared-ref snapshot vs &mut alias on the same local: mutating `dst` before reading
+    // `snap` must still observe the pre-mutation value across interp, rust_emit, and C++!
+    mb.func("mut_before_read", Ty::Int(Int::U32), false, |fb| {
+        let snap = fb.param_typed::<u32>("snap", Pass::Ref)?;
+        let dst = fb.param_typed::<u32>("dst", Pass::RefMut)?;
+        let mut b = fb.body();
+        b.assign_typed(&dst, dst.get() + TypedVal::lit(100u32))?;
+        b.ret(snap.get() * TypedVal::lit(1000u32) + dst.get())
+    })
+    .unwrap();
+    mb.func("ref_snapshot_alias", Ty::Int(Int::U32), false, |fb| {
+        let seed = fb.param_typed::<u32>("seed", Pass::Value)?;
+        let mut b = fb.body();
+        let x = b.let_typed("x", seed.get())?;
+        let r = b.call(
+            "mut_before_read",
+            vec![
+                StagedArg::value(x.get()),
+                StagedArg::place(x.place().into_staged()),
+            ],
+        )?;
+        b.ret(r)
+    })
+    .unwrap();
+
     // Dummy entry points so `c::emit` accepts the module too.
     let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
     mb.func("successors", Ty::Int(Int::U32), true, |fb| {
@@ -821,6 +846,13 @@ fn direct_built_typed_ops_control_flow_and_abi_match_across_backends() {
         );
         want_lines.push(format!("abi {v1:016x}"));
     }
+    let snap_val = it_raw
+        .call("ref_snapshot_alias", &mut [Value::Int(Int::U32, 7)], None)
+        .unwrap()
+        .bits()
+        .unwrap() as u32;
+    assert_eq!(snap_val, 7 * 1000 + 107);
+    want_lines.push(format!("snap {snap_val:08x}"));
 
     // Verify `lir::rust_emit` matches every single line under `-D warnings -C overflow-checks=on`.
     let dir = scratch("ops-abi");
@@ -847,6 +879,7 @@ fn main() {{
     for &(o, c, a, b) in &{abi:?} {{
         println!("abi {{:016x}}", m::abi_check(o, c, a, b));
     }}
+    println!("snap {{:08x}}", m::ref_snapshot_alias(7u32));
 }}
 "#,
         code = emitted.code,
@@ -895,6 +928,7 @@ fn main() {{
                 "    printf(\"abi %016llx\\n\", (unsigned long long)m_abi_check({o}u, {c}u, {a}u, {b}u));\n"
             ));
         }
+        cpp.push_str("    printf(\"snap %08x\\n\", (unsigned)m_ref_snapshot_alias(7u));\n");
         cpp.push_str("    return 0;\n}\n");
         let cpp_path = dir.join("ops.cpp");
         let cpp_exe = dir.join("ops-cpp");
@@ -1076,6 +1110,32 @@ fn builder_rejects_all_malformed_constructs() {
                 lp.switch(StagedVal::u32(1), |sw| sw.default(|a| a.break_loop()))
             }),
             Err(BuildError::ControlFlowCrossing(_))
+        ));
+        // Switch without a default arm is rejected so C/MSL cannot fall through.
+        assert!(matches!(
+            b.switch(StagedVal::u32(1), |sw| sw.arm(&[0], |a| a.ret_unit())),
+            Err(BuildError::InvalidSwitch(_))
+        ));
+        // Value block that can fall through without exiting is rejected.
+        assert!(matches!(
+            b.expr_block(Ty::Unit, |_, _| Ok(())),
+            Err(BuildError::ControlFlowCrossing(_))
+        ));
+        // Local handles cannot escape their lexical block scope.
+        let mut escaped = None;
+        b.block(|inner| {
+            let tmp = inner.let_typed::<u32>("scoped", TypedVal::lit(9u32))?;
+            escaped = Some(tmp);
+            Ok(())
+        })?;
+        let escaped = escaped.unwrap();
+        assert!(matches!(
+            b.let_val("use_escaped", escaped.get()),
+            Err(BuildError::OutOfScopeLocal(_))
+        ));
+        assert!(matches!(
+            b.assign_typed(&escaped, TypedVal::lit(10u32)),
+            Err(BuildError::OutOfScopeLocal(_))
         ));
 
         // Exit type mismatch and non-innermost label exit are rejected.

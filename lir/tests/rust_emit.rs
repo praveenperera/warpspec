@@ -100,20 +100,40 @@ fn every_checked_in_model_emits_warning_free_rust_and_round_trips() {
                 let dir = &dir;
                 s.spawn(move || -> Option<String> {
                     let src = model_src(name);
-                    let m = match lower(&src) {
+                    let mut m = match lower(&src) {
                         Ok(m) => m,
                         Err(e) => return Some(format!("{name}: initial lower failed: {e}")),
                     };
-                    let emitted = match emit_rust_with(&m, &RustOptions::default()) {
+                    if m.meta.pruned_checks {
+                        // Default emission must refuse skipped pruned-state checks so a pruned
+                        // invariant failure can never silently become a pass.
+                        if emit_rust(&m).is_ok() {
+                            return Some(format!(
+                                "{name}: emit_rust must refuse pruned_checks=true, pruned_lowered=false"
+                            ));
+                        }
+                        m = match lower_checking_pruned(&src) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                return Some(format!("{name}: lower_checking_pruned failed: {e}"));
+                            }
+                        };
+                    }
+                    let opts = RustOptions {
+                        // Some checked-in pruned models have trace decoders outside the subset.
+                        emit_pruned_trace: matches!(m.pruned_trace, Some(Ok(_))),
+                        ..RustOptions::default()
+                    };
+                    let emitted = match emit_rust_with(&m, &opts) {
                         Ok(e) => e,
                         Err(e) => return Some(format!("{name}: emit_rust failed: {e}")),
                     };
                     if !emitted.features.uses_sink {
                         return Some(format!("{name}: expected uses_sink=true"));
                     }
-                    if emitted.features.widest_int != m.widest_int() {
+                    if emitted.features.widest_int < m.widest_int() {
                         return Some(format!(
-                            "{name}: widest_int mismatch: {} vs {}",
+                            "{name}: widest_int underreported: {} vs {}",
                             emitted.features.widest_int,
                             m.widest_int()
                         ));
@@ -137,8 +157,14 @@ fn every_checked_in_model_emits_warning_free_rust_and_round_trips() {
                         return Some(format!("{name}: rustc -D warnings failed:\n{err}"));
                     }
 
-                    // Round-trip back through `warpspec_lir::lower` and confirm metadata parity.
-                    let rt = match lower(&emitted.code) {
+                    // Round-trip back through `warpspec_lir::lower` / `lower_checking_pruned`
+                    // and confirm metadata parity.
+                    let rt = if m.meta.pruned_lowered {
+                        lower_checking_pruned(&emitted.code)
+                    } else {
+                        lower(&emitted.code)
+                    };
+                    let rt = match rt {
                         Ok(rt) => rt,
                         Err(e) => {
                             return Some(format!("{name}: round-trip lower failed: {e}"));
@@ -250,11 +276,16 @@ fn main() {
             &["-C", "opt-level=2", "-C", "overflow-checks=off"][..],
         ),
     ] {
-        let m = lower(&model_src(name)).expect("lower");
+        let src = model_src(name);
+        let mut m = lower(&src).expect("lower");
+        if m.meta.pruned_checks {
+            m = lower_checking_pruned(&src).expect("lower_checking_pruned");
+        }
         let emitted = emit_rust_with(
             &m,
             &RustOptions {
                 crate_attrs: false,
+                emit_pruned_trace: false,
                 ..RustOptions::default()
             },
         )
@@ -764,8 +795,41 @@ fn emitted_rust_hygiene_wide_nested_arrays_ref_snapshots_live_shadowing_and_prun
 
     // 2. Top-level helper named `state` alongside `live_state` (emitted as `live::state`):
     //    `live_step` calls top-level `state`, which must resolve to `super::state`, NOT `live::state`!
+    //    Also add a constant named `ws_empty` + empty array literal to verify hygienic empty-array binding,
+    //    and entry points so the emitted source can round-trip back through `warpspec_lir::lower`.
     let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
     let bits_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+    mb.set_init(1, vec![0], 1).set_check_deadlock(false);
+    mb.add_u64_const("W", 1).unwrap();
+    mb.add_bool_const("CHECK_DEADLOCK", false).unwrap();
+    mb.add_u32_const("ws_empty", 7).unwrap();
+    mb.func(
+        "empty_with_const",
+        Ty::Array(Box::new(Ty::Int(Int::U32)), 0),
+        false,
+        |fb| {
+            let mut b = fb.body();
+            let _ = b.let_val("c", b.const_val("ws_empty")?)?;
+            b.ret(StagedVal::array(Ty::Int(Int::U32), vec![])?)
+        },
+    )
+    .unwrap();
+    mb.func("successors", Ty::Int(Int::U32), true, |fb| {
+        let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        fb.body().ret(TypedVal::lit(0u32))
+    })
+    .unwrap();
+    mb.func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+        let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        fb.body().ret(TypedVal::lit(0u32))
+    })
+    .unwrap();
+    mb.func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        let w = s.get().index(StagedVal::u64(0))?;
+        fb.body().ret(w)
+    })
+    .unwrap();
     mb.func("state", Ty::Int(Int::U64), false, |fb| {
         let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
         let w = s.get().index(StagedVal::u64(0))?;
@@ -861,6 +925,90 @@ fn main() {{
     want.push(format!("live {}", eb_ws[0].bits().unwrap()));
     assert_eq!(got, want);
 
+    // Confirm a `super::state` shadowing model ALSO round-trips back through `lower` with
+    // `Liveness::Lowered` intact (not downgraded to `Liveness::Unsupported`) and runs
+    // identically in `Interp` after round-tripping.
+    let mut rt_mb = ModuleBuilder::new();
+    rt_mb.set_init(1, vec![0], 1).set_check_deadlock(false);
+    rt_mb.add_u64_const("W", 1).unwrap();
+    rt_mb.add_bool_const("CHECK_DEADLOCK", false).unwrap();
+    rt_mb
+        .func("state", Ty::Int(Int::U64), false, |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let w = s.get().index(StagedVal::u64(0))?;
+            fb.body().ret(w.wrapping_add(StagedVal::u64(77))?)
+        })
+        .unwrap();
+    rt_mb
+        .func("successors", Ty::Int(Int::U32), true, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    rt_mb
+        .func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    rt_mb
+        .func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let w = s.get().index(StagedVal::u64(0))?;
+            fb.body().ret(w)
+        })
+        .unwrap();
+    let mut rt_tables = BTreeMap::new();
+    rt_tables.insert(
+        "atom_names".into(),
+        Table::List(vec![Table::Str("a".into()), Table::Str("b".into())]),
+    );
+    rt_tables.insert("fair".into(), Table::List(vec![]));
+    rt_tables.insert("init".into(), Table::List(vec![]));
+    rt_tables.insert("action".into(), Table::List(vec![]));
+    rt_tables.insert("checks".into(), Table::List(vec![]));
+    rt_tables.insert("solutions".into(), Table::List(vec![]));
+    rt_mb
+        .build_live(1, 1, rt_tables, |lb| {
+            lb.func("live_state", Ty::Int(Int::U32), |fb| {
+                let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+                let _init = fb.param_typed::<bool>("init", Pass::Value)?;
+                let _out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
+                fb.body().ret(TypedVal::lit(0u32))
+            })?;
+            lb.func("live_step", Ty::Int(Int::U32), |fb| {
+                let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+                let _t = fb.param("t", state_ty.clone(), Pass::Ref)?;
+                let _real = fb.param_typed::<bool>("real", Pass::Value)?;
+                let out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
+                let mut b = fb.body();
+                let v = b.call("state", vec![StagedArg::local_ref(&s)])?;
+                b.assign(out.place().index(StagedVal::u64(0))?, v)?;
+                b.ret(TypedVal::lit(0u32))
+            })
+        })
+        .unwrap();
+    let rt_src_mod = rt_mb.finish().unwrap();
+    let standalone = emit_rust(&rt_src_mod).expect("standalone emit");
+    let rt_live = lower(&standalone).expect("round-trip lower with super::state");
+    assert!(
+        matches!(rt_live.live, Liveness::Lowered(_)),
+        "round-trip dropped liveness: {:?}",
+        rt_live.live
+    );
+    let rt_it = Interp::new(&rt_live).expect("interp round-tripped live");
+    let mut rt_eb = [
+        Value::Array(vec![Value::Int(Int::U64, 3)]),
+        Value::Array(vec![Value::Int(Int::U64, 4)]),
+        Value::Bool(true),
+        Value::Array(vec![Value::Int(Int::U64, 0)]),
+    ];
+    assert_eq!(
+        rt_it.call("live_step", &mut rt_eb, None).unwrap().bits(),
+        Some(0)
+    );
+    assert_eq!(rt_eb[3], Value::Array(vec![Value::Int(Int::U64, 80)]));
+
     // 3. `Liveness::Unsupported` is refused by default emission, and allowed when
     //    `emit_live_module: false`.
     let mut unsup = m.clone();
@@ -875,6 +1023,60 @@ fn main() {{
     )
     .expect("safety-only emission succeeds");
     assert!(!safety_only.features.uses_live);
+
+    // 3b. `PrunedTrace` with `VisitHandle` requires `fn handle(&mut self, h: u32);` (no default
+    //     no-op) and updates `features.widest_int` from `PrunedTrace::funcs`.
+    let mut handle_mb = ModuleBuilder::new();
+    handle_mb
+        .func("pruned_var", Ty::Unit, false, |fb| {
+            let wide = fb.param_typed::<u128>("wide", Pass::Value)?;
+            let mut b = fb.body();
+            b.host_stmt(
+                HostFn::VisitHandle,
+                vec![wide.get().cast::<u32>().into_val()],
+            )?;
+            b.ret_unit()
+        })
+        .unwrap();
+    let handle_fn = handle_mb.finish().unwrap().funcs.pop().unwrap();
+    let mut with_handle = m.clone();
+    with_handle.pruned_trace = Some(Ok(warpspec_lir::ir::PrunedTrace {
+        funcs: vec![handle_fn],
+        strings: vec![],
+        init: vec![],
+    }));
+    let emitted_handle =
+        emit_rust_with(&with_handle, &RustOptions::default()).expect("emit handle");
+    assert!(emitted_handle.features.uses_pruned_trace);
+    assert_eq!(emitted_handle.features.widest_int, 128);
+    assert!(
+        emitted_handle
+            .code
+            .contains("fn handle(&mut self, h: u32);"),
+        "expected required Visit::handle signature without default body"
+    );
+    assert!(
+        !emitted_handle
+            .code
+            .contains("fn handle(&mut self, _h: u32) {}"),
+        "Visit::handle must not have a silent no-op default"
+    );
+
+    // 3c. `pruned_checks=true, pruned_lowered=false` is refused by default, allowed with
+    //     `allow_skipped_pruned_checks: true`.
+    let pruned_skipped = lower(&model_src("trace_pruned")).expect("lower trace_pruned");
+    assert!(pruned_skipped.meta.pruned_checks && !pruned_skipped.meta.pruned_lowered);
+    assert!(emit_rust(&pruned_skipped).is_err());
+    assert!(
+        emit_rust_with(
+            &pruned_skipped,
+            &RustOptions {
+                allow_skipped_pruned_checks: true,
+                ..RustOptions::default()
+            }
+        )
+        .is_ok()
+    );
 
     // 4. `lower_checking_pruned -> emit_rust -> lower_checking_pruned` round-trip preserves
     //    `PrunedTrace` decoders and decodes identical `VisitOp`s!

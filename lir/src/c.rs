@@ -834,9 +834,23 @@ impl<'a> FnEmitter<'a> {
                         .collect::<Vec<_>>();
                     self.ordered(&ts)?;
                 }
+                let params = self
+                    .m
+                    .func(func)
+                    .map(|f| f.params.as_slice())
+                    .unwrap_or(&[]);
                 let mut cs = Vec::new();
-                for a in args {
+                for (k, a) in args.iter().enumerate() {
+                    let pass = params.get(k).map(|p| p.pass).unwrap_or(Pass::Value);
                     cs.push(match a {
+                        // `Arg::Value` passed to `Pass::Ref` (`const T&`) must bind to a snapshot
+                        // temporary rather than aliasing the original local if another argument
+                        // mutates it.
+                        Arg::Value(x) if pass == Pass::Ref && is_lvalue_expr(x) => {
+                            let ty = self.e.ty(&x.ty)?;
+                            let val = self.expr(x)?;
+                            format!("{ty}({val})")
+                        }
                         Arg::Value(x) => self.expr(x)?,
                         Arg::Place(p) => self.place(p)?,
                     });
@@ -1145,6 +1159,16 @@ impl<'a> FnEmitter<'a> {
 /// Whether `t` is a 128-bit integer, a struct in MSL
 fn wide(t: &Ty) -> bool {
     t.int().is_some_and(|i| i.bits() == 128)
+}
+
+/// Whether `e` names an lvalue place whose C++ expression would bind `const T&` directly to
+/// its storage rather than a temporary snapshot.
+fn is_lvalue_expr(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Local(_) => true,
+        ExprKind::Index(a, _) | ExprKind::Field(a, _) => is_lvalue_expr(a),
+        _ => false,
+    }
 }
 
 /// Whether `e` reads a module constant through indices only, which the emitter keeps as a

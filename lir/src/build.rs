@@ -77,6 +77,7 @@ pub enum BuildError {
     InvalidSwitch(String),
     InvalidLabel(Label),
     ForeignLocal(String),
+    OutOfScopeLocal(String),
     ControlFlowCrossing(&'static str),
     CapacityOverflow(&'static str),
     InvalidLiveness(String),
@@ -133,6 +134,9 @@ impl fmt::Display for BuildError {
             Self::InvalidLabel(l) => write!(f, "invalid label {}", l.0),
             Self::ForeignLocal(name) => {
                 write!(f, "local handle `{name}` belongs to a different function")
+            }
+            Self::OutOfScopeLocal(name) => {
+                write!(f, "local handle `{name}` is out of lexical scope")
             }
             Self::ControlFlowCrossing(msg) => write!(f, "invalid control flow: {msg}"),
             Self::CapacityOverflow(what) => write!(f, "IR builder capacity overflow: {what}"),
@@ -2203,7 +2207,8 @@ impl LiveBuilder<'_> {
     }
 }
 
-/// Shared function state (locals, labels, signatures) borrowed by nested [`BlockBuilder`]s.
+/// Shared function state (locals, labels, lexical scopes, signatures) borrowed by nested
+/// [`BlockBuilder`]s.
 struct FnState<'m> {
     fn_id: u64,
     name: String,
@@ -2211,7 +2216,13 @@ struct FnState<'m> {
     sink: bool,
     ret: Ty,
     locals: Vec<LocalDecl>,
+    /// Lexical scope ID in which each local slot was declared.
+    local_scopes: Vec<u64>,
     used_names: HashSet<String>,
+    /// Next unique lexical scope ID within this function (`0` is the function top-level scope).
+    next_scope_id: u64,
+    /// Stack of currently active lexical scope IDs, innermost last.
+    active_scopes: Vec<u64>,
     labels: u32,
     /// Expected exit value type for each label (`None` for statement blocks, `Some(ty)` for
     /// expression blocks).
@@ -2227,19 +2238,174 @@ struct FnState<'m> {
 }
 
 impl<'m> FnState<'m> {
-    fn check_owner(&self, owner: ValOwner) -> BuildResult<()> {
-        match owner {
-            ValOwner::None => Ok(()),
-            ValOwner::Fn(id) if id == self.fn_id => Ok(()),
-            ValOwner::Fn(_) | ValOwner::Conflict => Err(BuildError::ForeignLocal("<expr>".into())),
+    fn push_scope(&mut self) -> BuildResult<u64> {
+        let id = self.next_scope_id;
+        self.next_scope_id = self
+            .next_scope_id
+            .checked_add(1)
+            .ok_or(BuildError::CapacityOverflow("lexical scope IDs exhausted"))?;
+        self.active_scopes.push(id);
+        Ok(id)
+    }
+
+    fn pop_scope(&mut self) {
+        self.active_scopes.pop();
+    }
+
+    fn check_local_in_scope(&self, local: Local) -> BuildResult<()> {
+        let idx = local.0 as usize;
+        let Some(&scope_id) = self.local_scopes.get(idx) else {
+            return Err(BuildError::ForeignLocal(format!("local {}", local.0)));
+        };
+        if !self.active_scopes.contains(&scope_id) {
+            let name = self
+                .locals
+                .get(idx)
+                .map_or_else(|| format!("local {}", local.0), |d| d.name.clone());
+            return Err(BuildError::OutOfScopeLocal(name));
         }
+        Ok(())
+    }
+
+    fn check_expr(&self, expr: &Expr, owner: ValOwner) -> BuildResult<()> {
+        match owner {
+            ValOwner::None => {}
+            ValOwner::Fn(id) if id == self.fn_id => {}
+            ValOwner::Fn(_) | ValOwner::Conflict => {
+                return Err(BuildError::ForeignLocal("<expr>".into()));
+            }
+        }
+        let mut bound = HashSet::new();
+        self.check_expr_scopes(expr, &mut bound)
+    }
+
+    fn check_expr_scopes(&self, expr: &Expr, bound: &mut HashSet<u32>) -> BuildResult<()> {
+        match &expr.kind {
+            ExprKind::Local(l) => {
+                if !bound.contains(&l.0) {
+                    self.check_local_in_scope(*l)?;
+                }
+                Ok(())
+            }
+            ExprKind::Int(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Const(_)
+            | ExprKind::Sink(SinkCall::Generated | SinkCall::Overflow) => Ok(()),
+            ExprKind::Unary(_, x)
+            | ExprKind::Cast(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Fill(x)
+            | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => {
+                self.check_expr_scopes(x, bound)
+            }
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                self.check_expr_scopes(a, bound)?;
+                self.check_expr_scopes(b, bound)
+            }
+            ExprKind::Select(c, a, b) => {
+                self.check_expr_scopes(c, bound)?;
+                self.check_expr_scopes(a, bound)?;
+                self.check_expr_scopes(b, bound)
+            }
+            ExprKind::Intrinsic(_, xs)
+            | ExprKind::Array(xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Host(_, xs)
+            | ExprKind::Arena(_, xs) => {
+                xs.iter().try_for_each(|x| self.check_expr_scopes(x, bound))
+            }
+            ExprKind::Call { args, .. } => args.iter().try_for_each(|a| match a {
+                Arg::Value(x) => self.check_expr_scopes(x, bound),
+                Arg::Place(p) => self.check_place_scopes(p, bound),
+            }),
+            ExprKind::Block { body, .. } => self.check_block_scopes(body, bound),
+        }
+    }
+
+    fn check_place_scopes(&self, place: &Place, bound: &mut HashSet<u32>) -> BuildResult<()> {
+        match place {
+            Place::Local(l) => {
+                if !bound.contains(&l.0) {
+                    self.check_local_in_scope(*l)?;
+                }
+                Ok(())
+            }
+            Place::Index(b, i) => {
+                self.check_place_scopes(b, bound)?;
+                self.check_expr_scopes(i, bound)
+            }
+            Place::Field(b, _) => self.check_place_scopes(b, bound),
+        }
+    }
+
+    fn check_block_scopes(&self, block: &Block, bound: &mut HashSet<u32>) -> BuildResult<()> {
+        let mut added = Vec::new();
+        for s in &block.stmts {
+            match s {
+                Stmt::Let { local, init } => {
+                    self.check_expr_scopes(init, bound)?;
+                    if bound.insert(local.0) {
+                        added.push(local.0);
+                    }
+                }
+                Stmt::LetRef { local, place, .. } => {
+                    self.check_place_scopes(place, bound)?;
+                    if bound.insert(local.0) {
+                        added.push(local.0);
+                    }
+                }
+                Stmt::Assign { place, value } => {
+                    self.check_place_scopes(place, bound)?;
+                    self.check_expr_scopes(value, bound)?;
+                }
+                Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::Exit { value: Some(e), .. } => {
+                    self.check_expr_scopes(e, bound)?;
+                }
+                Stmt::If { cond, then, els } => {
+                    self.check_expr_scopes(cond, bound)?;
+                    self.check_block_scopes(then, bound)?;
+                    if let Some(e) = els {
+                        self.check_block_scopes(e, bound)?;
+                    }
+                }
+                Stmt::While { cond, body } => {
+                    self.check_expr_scopes(cond, bound)?;
+                    self.check_block_scopes(body, bound)?;
+                }
+                Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
+                    self.check_block_scopes(body, bound)?;
+                }
+                Stmt::Switch { scrutinee, arms } => {
+                    self.check_expr_scopes(scrutinee, bound)?;
+                    for a in arms {
+                        self.check_block_scopes(&a.body, bound)?;
+                    }
+                }
+                Stmt::Break
+                | Stmt::Continue
+                | Stmt::Return(None)
+                | Stmt::Exit { value: None, .. } => {}
+            }
+        }
+        for id in added {
+            bound.remove(&id);
+        }
+        Ok(())
     }
 
     fn check_place(&self, place: &StagedPlace) -> BuildResult<()> {
         if place.fn_id != self.fn_id {
             return Err(BuildError::ForeignLocal(place.root_name.clone()));
         }
-        self.check_owner(place.index_owner)
+        match place.index_owner {
+            ValOwner::None => {}
+            ValOwner::Fn(id) if id == self.fn_id => {}
+            ValOwner::Fn(_) | ValOwner::Conflict => {
+                return Err(BuildError::ForeignLocal("<index>".into()));
+            }
+        }
+        let mut bound = HashSet::new();
+        self.check_place_scopes(&place.place, &mut bound)
     }
 
     fn alloc_local(&mut self, hint: &str, ty: Ty) -> BuildResult<(Local, String)> {
@@ -2261,10 +2427,12 @@ impl<'m> FnState<'m> {
                     .ok_or(BuildError::CapacityOverflow("local name disambiguation"))?;
             }
         };
+        let scope = *self.active_scopes.last().unwrap_or(&0);
         self.locals.push(LocalDecl {
             name: name.clone(),
             ty,
         });
+        self.local_scopes.push(scope);
         Ok((Local(id), name))
     }
 
@@ -2331,7 +2499,7 @@ impl<'m> FnState<'m> {
             }
             match (arg, *pass) {
                 (StagedArg::Value(v), Pass::Value | Pass::Ref) => {
-                    self.check_owner(v.owner)?;
+                    self.check_expr(&v.expr, v.owner)?;
                     ir_args.push(Arg::Value(v.expr));
                 }
                 (StagedArg::Place(p), Pass::RefMut) => {
@@ -2415,7 +2583,10 @@ impl<'m> FnBuilder<'m> {
                 sink,
                 ret,
                 locals: Vec::new(),
+                local_scopes: Vec::new(),
                 used_names: HashSet::new(),
+                next_scope_id: 1,
+                active_scopes: vec![0],
                 labels: 0,
                 label_tys: Vec::new(),
                 active_labels: Vec::new(),
@@ -2507,7 +2678,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     /// Declares a new local initialized to `init`.
     pub fn let_val(&mut self, name: &str, init: impl Into<StagedVal>) -> BuildResult<StagedLocal> {
         let init = init.into();
-        self.state.check_owner(init.owner)?;
+        self.state.check_expr(&init.expr, init.owner)?;
         let ty = init.expr.ty.clone();
         let (local, actual_name) = self.state.alloc_local(name, ty.clone())?;
         self.stmts.push(Stmt::Let {
@@ -2529,7 +2700,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         name: &str,
         init: TypedVal<T>,
     ) -> BuildResult<TypedLocal<T>> {
-        self.state.check_owner(init.owner)?;
+        self.state.check_expr(&init.expr, init.owner)?;
         let (local, actual_name) = self.state.alloc_local(name, T::ir_ty())?;
         self.stmts.push(Stmt::Let {
             local,
@@ -2582,7 +2753,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
             });
         }
         let value = value.into();
-        self.state.check_owner(value.owner)?;
+        self.state.check_expr(&value.expr, value.owner)?;
         if value.expr.ty != place.ty {
             return Err(BuildError::TypeMismatch {
                 context: "assignment",
@@ -2615,7 +2786,8 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         if local.fn_id != self.state.fn_id {
             return Err(BuildError::ForeignLocal(local.name.clone()));
         }
-        self.state.check_owner(value.owner)?;
+        self.state.check_local_in_scope(local.local)?;
+        self.state.check_expr(&value.expr, value.owner)?;
         if local.shared {
             return Err(BuildError::WriteThroughSharedRef {
                 local: local.name.clone(),
@@ -2631,7 +2803,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     /// Emits an expression evaluated for its effect.
     pub fn expr_stmt(&mut self, expr: impl Into<StagedVal>) -> BuildResult<()> {
         let expr = expr.into();
-        self.state.check_owner(expr.owner)?;
+        self.state.check_expr(&expr.expr, expr.owner)?;
         self.stmts.push(Stmt::Expr(expr.expr));
         Ok(())
     }
@@ -2671,7 +2843,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 context: "sink.emit()".into(),
             });
         }
-        self.state.check_owner(state.owner)?;
+        self.state.check_expr(&state.expr, state.owner)?;
         let is_word_array = matches!(state.expr.ty.array(), Some((Ty::Int(Int::U64), _)));
         if !is_word_array {
             return Err(BuildError::TypeMismatch {
@@ -2695,7 +2867,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
             });
         }
         let code = code.into();
-        self.state.check_owner(code.owner)?;
+        self.state.check_expr(&code.expr, code.owner)?;
         if code.expr.ty != Ty::Int(Int::U32) {
             return Err(BuildError::TypeMismatch {
                 context: "sink.pruned",
@@ -2713,7 +2885,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     /// Emits a checked runtime/visitor host call statement.
     pub fn host_stmt(&mut self, f: HostFn, args: Vec<StagedVal>) -> BuildResult<()> {
         let e = StagedVal::host(f, args)?;
-        self.state.check_owner(e.owner)?;
+        self.state.check_expr(&e.expr, e.owner)?;
         self.stmts.push(Stmt::Expr(e.expr));
         Ok(())
     }
@@ -2721,7 +2893,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     /// Emits a checked arena call statement.
     pub fn arena_stmt(&mut self, f: ArenaFn, args: Vec<StagedVal>) -> BuildResult<()> {
         let e = StagedVal::arena(f, args)?;
-        self.state.check_owner(e.owner)?;
+        self.state.check_expr(&e.expr, e.owner)?;
         self.stmts.push(Stmt::Expr(e.expr));
         Ok(())
     }
@@ -2732,7 +2904,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
     {
         let cond = cond.into();
-        self.state.check_owner(cond.owner)?;
+        self.state.check_expr(&cond.expr, cond.owner)?;
         if cond.expr.ty != Ty::Bool {
             return Err(BuildError::TypeMismatch {
                 context: "if condition",
@@ -2741,13 +2913,16 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
             });
         }
         let mut then_stmts = Vec::new();
-        {
+        self.state.push_scope()?;
+        let res = {
             let mut tb = BlockBuilder {
                 state: self.state,
                 stmts: &mut then_stmts,
             };
-            then_fn(&mut tb)?;
-        }
+            then_fn(&mut tb)
+        };
+        self.state.pop_scope();
+        res?;
         self.stmts.push(Stmt::If {
             cond: cond.expr,
             then: Block { stmts: then_stmts },
@@ -2768,7 +2943,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         FE: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
     {
         let cond = cond.into();
-        self.state.check_owner(cond.owner)?;
+        self.state.check_expr(&cond.expr, cond.owner)?;
         if cond.expr.ty != Ty::Bool {
             return Err(BuildError::TypeMismatch {
                 context: "if condition",
@@ -2777,21 +2952,27 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
             });
         }
         let mut then_stmts = Vec::new();
-        {
+        self.state.push_scope()?;
+        let res = {
             let mut tb = BlockBuilder {
                 state: self.state,
                 stmts: &mut then_stmts,
             };
-            then_fn(&mut tb)?;
-        }
+            then_fn(&mut tb)
+        };
+        self.state.pop_scope();
+        res?;
         let mut else_stmts = Vec::new();
-        {
+        self.state.push_scope()?;
+        let res = {
             let mut eb = BlockBuilder {
                 state: self.state,
                 stmts: &mut else_stmts,
             };
-            else_fn(&mut eb)?;
-        }
+            else_fn(&mut eb)
+        };
+        self.state.pop_scope();
+        res?;
         self.stmts.push(Stmt::If {
             cond: cond.expr,
             then: Block { stmts: then_stmts },
@@ -2806,7 +2987,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
     {
         let cond = cond.into();
-        self.state.check_owner(cond.owner)?;
+        self.state.check_expr(&cond.expr, cond.owner)?;
         if cond.expr.ty != Ty::Bool {
             return Err(BuildError::TypeMismatch {
                 context: "while condition",
@@ -2816,6 +2997,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         }
         let mut body_stmts = Vec::new();
         self.state.loop_depth += 1;
+        self.state.push_scope()?;
         let res = {
             let mut bb = BlockBuilder {
                 state: self.state,
@@ -2823,6 +3005,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
             };
             body_fn(&mut bb)
         };
+        self.state.pop_scope();
         self.state.loop_depth -= 1;
         res?;
         self.stmts.push(Stmt::While {
@@ -2839,6 +3022,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     {
         let mut body_stmts = Vec::new();
         self.state.loop_depth += 1;
+        self.state.push_scope()?;
         let res = {
             let mut bb = BlockBuilder {
                 state: self.state,
@@ -2846,6 +3030,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
             };
             body_fn(&mut bb)
         };
+        self.state.pop_scope();
         self.state.loop_depth -= 1;
         res?;
         self.stmts.push(Stmt::Loop {
@@ -2932,7 +3117,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
             ));
         }
         let val = val.into();
-        self.state.check_owner(val.owner)?;
+        self.state.check_expr(&val.expr, val.owner)?;
         if val.expr.ty != self.state.ret {
             return Err(BuildError::TypeMismatch {
                 context: "return",
@@ -2950,13 +3135,16 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
     {
         let mut stmts = Vec::new();
-        {
+        self.state.push_scope()?;
+        let res = {
             let mut bb = BlockBuilder {
                 state: self.state,
                 stmts: &mut stmts,
             };
-            body_fn(&mut bb)?;
-        }
+            body_fn(&mut bb)
+        };
+        self.state.pop_scope();
+        res?;
         self.stmts.push(Stmt::Block(Block { stmts }));
         Ok(())
     }
@@ -2970,6 +3158,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         let mut stmts = Vec::new();
         let depth = self.state.loop_depth;
         self.state.active_labels.push((label, depth));
+        self.state.push_scope()?;
         let res = {
             let mut bb = BlockBuilder {
                 state: self.state,
@@ -2977,6 +3166,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
             };
             body_fn(&mut bb, label)
         };
+        self.state.pop_scope();
         self.state.active_labels.pop();
         res?;
         self.stmts.push(Stmt::Labeled {
@@ -3008,7 +3198,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
             return Err(BuildError::InvalidLabel(label));
         }
         let value = value.into();
-        self.state.check_owner(value.owner)?;
+        self.state.check_expr(&value.expr, value.owner)?;
         match self.state.label_tys.get(label.0 as usize) {
             Some(Some(expected)) => {
                 if &value.expr.ty != expected {
@@ -3036,6 +3226,8 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     }
 
     /// Builds a value-producing expression block (`ExprKind::Block`) of type `ty`.
+    ///
+    /// Every reachable path must exit the block via [`Self::exit_val`].
     pub fn expr_block<F>(&mut self, ty: Ty, body_fn: F) -> BuildResult<StagedVal>
     where
         F: FnOnce(&mut BlockBuilder<'_, 'm>, Label) -> BuildResult<()>,
@@ -3044,6 +3236,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         let mut stmts = Vec::new();
         let depth = self.state.loop_depth;
         self.state.active_labels.push((label, depth));
+        self.state.push_scope()?;
         let res = {
             let mut bb = BlockBuilder {
                 state: self.state,
@@ -3051,27 +3244,32 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
             };
             body_fn(&mut bb, label)
         };
+        self.state.pop_scope();
         self.state.active_labels.pop();
         res?;
+        let body = Block { stmts };
+        if !block_diverges(&body) {
+            return Err(BuildError::ControlFlowCrossing(
+                "value block can reach its end without exiting via exit_val",
+            ));
+        }
         Ok(StagedVal {
             expr: Expr {
-                kind: ExprKind::Block {
-                    label,
-                    body: Block { stmts },
-                },
+                kind: ExprKind::Block { label, body },
                 ty,
             },
             owner: ValOwner::Fn(self.state.fn_id),
         })
     }
 
-    /// Emits a structured integer `switch` (`match`) whose arms each diverge (`return`/`exit`).
+    /// Emits a structured integer `switch` (`match`) whose arms each diverge (`return`/`exit`)
+    /// and which includes a `default` arm so every backend agrees on unmatched values.
     pub fn switch<F>(&mut self, scrutinee: impl Into<StagedVal>, build: F) -> BuildResult<()>
     where
         F: FnOnce(&mut SwitchBuilder<'_, 'm>) -> BuildResult<()>,
     {
         let scrutinee = scrutinee.into();
-        self.state.check_owner(scrutinee.owner)?;
+        self.state.check_expr(&scrutinee.expr, scrutinee.owner)?;
         let Some(int_ty) = scrutinee.expr.ty.int() else {
             return Err(BuildError::TypeMismatch {
                 context: "switch scrutinee",
@@ -3089,6 +3287,11 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         build(&mut sw)?;
         if sw.arms.is_empty() {
             return Err(BuildError::InvalidSwitch("switch has no arms".into()));
+        }
+        if !sw.has_default {
+            return Err(BuildError::InvalidSwitch(
+                "switch must have a default arm so all backends agree on unmatched values".into(),
+            ));
         }
         self.stmts.push(Stmt::Switch {
             scrutinee: scrutinee.expr,
@@ -3134,6 +3337,7 @@ impl<'a, 'm> SwitchBuilder<'a, 'm> {
         let mut stmts = Vec::new();
         let depth = self.state.loop_depth;
         self.state.switch_loop_depths.push(depth);
+        self.state.push_scope()?;
         let res = {
             let mut bb = BlockBuilder {
                 state: self.state,
@@ -3141,6 +3345,7 @@ impl<'a, 'm> SwitchBuilder<'a, 'm> {
             };
             body_fn(&mut bb)
         };
+        self.state.pop_scope();
         self.state.switch_loop_depths.pop();
         res?;
         let body = Block { stmts };
@@ -3171,6 +3376,7 @@ impl<'a, 'm> SwitchBuilder<'a, 'm> {
         let mut stmts = Vec::new();
         let depth = self.state.loop_depth;
         self.state.switch_loop_depths.push(depth);
+        self.state.push_scope()?;
         let res = {
             let mut bb = BlockBuilder {
                 state: self.state,
@@ -3178,6 +3384,7 @@ impl<'a, 'm> SwitchBuilder<'a, 'm> {
             };
             body_fn(&mut bb)
         };
+        self.state.pop_scope();
         self.state.switch_loop_depths.pop();
         res?;
         let body = Block { stmts };

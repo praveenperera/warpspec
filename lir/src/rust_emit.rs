@@ -44,6 +44,10 @@ pub struct RustOptions {
     /// Emit `pub mod trace { ... }` when `Module::pruned_trace` is `Some(Ok(..))`, and refuse
     /// `Some(Err(..))` unless disabled.
     pub emit_pruned_trace: bool,
+    /// Allow emitting a model whose `meta.pruned_checks` is true while `meta.pruned_lowered`
+    /// is false (i.e. pruned-state checks were skipped during lowering). Defaults to `false` so
+    /// a pruned-state invariant failure can never silently become a pass.
+    pub allow_skipped_pruned_checks: bool,
     /// Emit raw-pointer `load` / `store` and `slot_of` runner helpers when `meta.words > 0`.
     pub emit_abi_helpers: bool,
     /// Module path prefix for runtime [`HostFn`] calls (default `"rt"`).
@@ -63,6 +67,7 @@ impl Default for RustOptions {
             emit_sink_trait: true,
             emit_live_module: true,
             emit_pruned_trace: true,
+            allow_skipped_pruned_checks: false,
             emit_abi_helpers: false,
             host_module: "rt".into(),
             arena_module: "gm".into(),
@@ -129,6 +134,13 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         && !is_valid_module_path(vm)
     {
         return Err(format!("invalid visit_module path `{vm}`"));
+    }
+
+    if m.meta.pruned_checks && !m.meta.pruned_lowered && !opts.allow_skipped_pruned_checks {
+        return Err(
+            "model has pruned-state checks that were not lowered (lower with lower_checking_pruned or set allow_skipped_pruned_checks=true for non-verdict emission)"
+                .into(),
+        );
     }
 
     let mut features = EmittedFeatures {
@@ -200,6 +212,9 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         }
         let ty = fmt_ty(&c.ty);
         let val = fmt_const_val(&c.value, &c.ty)?;
+        if c.name.bytes().any(|b| b.is_ascii_lowercase()) {
+            writeln!(consts_out, "#[allow(non_upper_case_globals)]").unwrap();
+        }
         writeln!(consts_out, "pub const {}: {ty} = {val};", c.name).unwrap();
     }
 
@@ -261,6 +276,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         match pt_res {
             Ok(pt) => {
                 features.uses_pruned_trace = true;
+                features.widest_int = features.widest_int.max(widest_int_in_funcs(&pt.funcs));
                 emit_pruned_trace_module(
                     pt,
                     &fn_passes,
@@ -773,20 +789,10 @@ fn emit_pruned_trace_module(
         trace_reserved.insert(f.name.clone());
     }
 
-    writeln!(out, "pub mod trace {{").unwrap();
-    writeln!(out, "    #[allow(unused_imports)]").unwrap();
-    writeln!(out, "    use super::*;").unwrap();
-    writeln!(
-        out,
-        "\n    #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n    pub enum Kind {{\n        Set,\n        Seq,\n        Rec,\n        Fun,\n    }}\n"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "    pub trait Visit {{\n        fn int(&mut self, v: i64);\n        fn boolean(&mut self, v: bool);\n        fn string(&mut self, s: &'static str);\n        fn model_value(&mut self, name: &'static str);\n        fn open(&mut self, k: Kind);\n        fn field(&mut self, name: &'static str);\n        fn close(&mut self);\n        fn handle(&mut self, _h: u32) {{}}\n    }}\n"
-    )
-    .unwrap();
-
+    // Emit the body of each trace decoder first so we know whether `VisitHandle` is required
+    // on `Visit` (without defaulting `handle` to a silent no-op).
+    let mut decoders_out = String::new();
+    let mut trace_uses_handle = false;
     for f in &pt.funcs {
         let mut fe = FnEmitter::new(
             f,
@@ -804,15 +810,36 @@ fn emit_pruned_trace_module(
         let mut buf = String::new();
         fe.emit(&mut buf)
             .map_err(|e| format!("trace::{}: {e}", f.name))?;
+        trace_uses_handle |= func_uses_visit_handle(f);
         for line in buf.lines() {
             if line.is_empty() {
-                out.push('\n');
+                decoders_out.push('\n');
             } else {
-                writeln!(out, "    {line}").unwrap();
+                writeln!(decoders_out, "    {line}").unwrap();
             }
         }
-        out.push('\n');
+        decoders_out.push('\n');
     }
+
+    writeln!(out, "pub mod trace {{").unwrap();
+    writeln!(out, "    #[allow(unused_imports)]").unwrap();
+    writeln!(out, "    use super::*;").unwrap();
+    writeln!(
+        out,
+        "\n    #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n    pub enum Kind {{\n        Set,\n        Seq,\n        Rec,\n        Fun,\n    }}\n"
+    )
+    .unwrap();
+    let handle_method = if trace_uses_handle {
+        "        fn handle(&mut self, h: u32);\n"
+    } else {
+        ""
+    };
+    writeln!(
+        out,
+        "    pub trait Visit {{\n        fn int(&mut self, v: i64);\n        fn boolean(&mut self, v: bool);\n        fn string(&mut self, s: &'static str);\n        fn model_value(&mut self, name: &'static str);\n        fn open(&mut self, k: Kind);\n        fn field(&mut self, name: &'static str);\n        fn close(&mut self);\n{handle_method}    }}\n"
+    )
+    .unwrap();
+    out.push_str(&decoders_out);
 
     writeln!(
         out,
@@ -1643,8 +1670,9 @@ impl<'a> FnEmitter<'a> {
             ExprKind::Array(parts) => {
                 if parts.is_empty() {
                     let ty = fmt_ty(&e.ty);
+                    let tmp = self.fresh_temp("ws_empty")?;
                     // Bind with explicit type so empty array literals never fail type inference.
-                    (format!("{{ let ws_empty: {ty} = []; ws_empty }}"), true)
+                    (format!("{{ let {tmp}: {ty} = []; {tmp} }}"), true)
                 } else {
                     let cs = parts.iter().map(|x| self.expr(x)).collect::<R<Vec<_>>>()?;
                     (format!("[{}]", cs.join(", ")), true)
@@ -2251,4 +2279,138 @@ fn label_used_in_expr(label: Label, e: &Expr) -> bool {
         ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => label_used_in_expr(label, x),
         _ => false,
     }
+}
+
+fn widest_int_in_funcs(funcs: &[Func]) -> u32 {
+    fn ty_bits(t: &Ty) -> u32 {
+        match t {
+            Ty::Int(i) => i.bits(),
+            Ty::Array(e, _) => ty_bits(e),
+            Ty::Tuple(ts) => ts.iter().map(ty_bits).max().unwrap_or(0),
+            Ty::Bool | Ty::Unit => 0,
+        }
+    }
+    fn block_bits(b: &Block) -> u32 {
+        b.stmts.iter().map(stmt_bits).max().unwrap_or(0)
+    }
+    fn stmt_bits(s: &Stmt) -> u32 {
+        match s {
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Return(Some(e))
+            | Stmt::Exit { value: Some(e), .. } => expr_bits(e),
+            Stmt::Assign { place, value } => place_bits(place).max(expr_bits(value)),
+            Stmt::LetRef { place, .. } => place_bits(place),
+            Stmt::If { cond, then, els } => expr_bits(cond)
+                .max(block_bits(then))
+                .max(els.as_ref().map_or(0, block_bits)),
+            Stmt::While { cond, body } => expr_bits(cond).max(block_bits(body)),
+            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
+                block_bits(body)
+            }
+            Stmt::Switch { scrutinee, arms } => expr_bits(scrutinee)
+                .max(arms.iter().map(|a| block_bits(&a.body)).max().unwrap_or(0)),
+            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => 0,
+        }
+    }
+    fn place_bits(p: &Place) -> u32 {
+        match p {
+            Place::Local(_) => 0,
+            Place::Index(b, i) => place_bits(b).max(expr_bits(i)),
+            Place::Field(b, _) => place_bits(b),
+        }
+    }
+    fn expr_bits(e: &Expr) -> u32 {
+        let inner = match &e.kind {
+            ExprKind::Block { body, .. } => block_bits(body),
+            ExprKind::Unary(_, x)
+            | ExprKind::Cast(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Fill(x)
+            | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => expr_bits(x),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => expr_bits(a).max(expr_bits(b)),
+            ExprKind::Select(c, a, b) => expr_bits(c).max(expr_bits(a)).max(expr_bits(b)),
+            ExprKind::Intrinsic(_, xs)
+            | ExprKind::Array(xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Host(_, xs)
+            | ExprKind::Arena(_, xs) => xs.iter().map(expr_bits).max().unwrap_or(0),
+            ExprKind::Call { args, .. } => args
+                .iter()
+                .map(|a| match a {
+                    Arg::Value(x) => expr_bits(x),
+                    Arg::Place(p) => place_bits(p),
+                })
+                .max()
+                .unwrap_or(0),
+            _ => 0,
+        };
+        ty_bits(&e.ty).max(inner)
+    }
+    funcs
+        .iter()
+        .map(|f| {
+            let locals = f.locals.iter().map(|l| ty_bits(&l.ty)).max().unwrap_or(0);
+            ty_bits(&f.ret).max(locals).max(block_bits(&f.body))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn func_uses_visit_handle(f: &Func) -> bool {
+    fn in_block(b: &Block) -> bool {
+        b.stmts.iter().any(in_stmt)
+    }
+    fn in_stmt(s: &Stmt) -> bool {
+        match s {
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Return(Some(e))
+            | Stmt::Exit { value: Some(e), .. } => in_expr(e),
+            Stmt::Assign { place, value } => in_place(place) || in_expr(value),
+            Stmt::LetRef { place, .. } => in_place(place),
+            Stmt::If { cond, then, els } => {
+                in_expr(cond) || in_block(then) || els.as_ref().is_some_and(in_block)
+            }
+            Stmt::While { cond, body } => in_expr(cond) || in_block(body),
+            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => in_block(body),
+            Stmt::Switch { scrutinee, arms } => {
+                in_expr(scrutinee) || arms.iter().any(|a| in_block(&a.body))
+            }
+            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {
+                false
+            }
+        }
+    }
+    fn in_place(p: &Place) -> bool {
+        match p {
+            Place::Local(_) => false,
+            Place::Index(b, i) => in_place(b) || in_expr(i),
+            Place::Field(b, _) => in_place(b),
+        }
+    }
+    fn in_expr(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Host(HostFn::VisitHandle, _) => true,
+            ExprKind::Block { body, .. } => in_block(body),
+            ExprKind::Unary(_, x)
+            | ExprKind::Cast(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Fill(x)
+            | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => in_expr(x),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => in_expr(a) || in_expr(b),
+            ExprKind::Select(c, a, b) => in_expr(c) || in_expr(a) || in_expr(b),
+            ExprKind::Intrinsic(_, xs)
+            | ExprKind::Array(xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Host(_, xs)
+            | ExprKind::Arena(_, xs) => xs.iter().any(in_expr),
+            ExprKind::Call { args, .. } => args.iter().any(|a| match a {
+                Arg::Value(x) => in_expr(x),
+                Arg::Place(p) => in_place(p),
+            }),
+            _ => false,
+        }
+    }
+    in_block(&f.body)
 }
