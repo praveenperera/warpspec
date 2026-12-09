@@ -2,7 +2,7 @@
 
 `warpspec conform Spec.tla Spec.cfg log.jsonl` checks that a log of a real system's execution is a behavior of the spec. Each line of the log is a state the system was observed in, in full or in part, optionally with the action that took it there. The command answers with an exit code and, when the log does not conform, the first line no behavior of the spec explains, the spec states matched just before it and the spec states nearest to what the log says.
 
-The model is generated and compiled as `warpspec check --cpu` compiles it: in-process with Cranelift by default, or with rustc under `--cpu-backend rustc`, both cached the same way. The log is walked on one CPU thread with the model's own `Init` and `Next`, so every construct `warpspec check` supports works here too.
+The model is generated and compiled as `warpspec check --cpu` compiles it: in-process with Cranelift by default, or with rustc under `--cpu-backend rustc`, both cached the same way. The log is walked on one CPU thread with the model's own `Init` and `Next`. Unlike `warpspec check`, `conform` never falls back to the interpreter and never widens the model's encoding: a spec the generator refuses, such as one with a variable over `Nat` or `Seq(S)`, stops with the generator's error even where `warpspec check` would answer it on the interpreter.
 
 ```sh
 warpspec conform specs/ewd998/EWD998.tla specs/ewd998/EWD998_N3_safety.cfg run.jsonl

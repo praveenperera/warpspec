@@ -47,13 +47,13 @@ warpspec check skills/warpspec/examples/Lock.tla
 ```
 
 ```
-warpspec 0.3.1: checking Lock.tla with Lock.cfg on the CPU (1 thread) with the tier-0 interpreter
+warpspec 0.3.1: checking Lock.tla with Lock.cfg on the CPU (1 thread) with the interpreter
 Model checking completed. No error has been found.
 49 states generated, 20 distinct states found, 0 states left on queue.
 The depth of the complete state graph search is 5.
 ```
 
-`warpspec check` picks up a matching `.cfg` beside the spec, runs on the GPU when the model fits, and falls back to the CPU otherwise. `CommunityModules`, `TLCExt`, and `Randomization` are built in.
+`warpspec check` picks up a matching `.cfg` beside the spec. A small spec finishes on the interpreter; a larger one runs on the GPU when the model fits there, and on the Cranelift JIT otherwise. `CommunityModules`, `TLCExt`, and `Randomization` are built in.
 
 ## Commands
 
