@@ -519,7 +519,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// The value `val` that `v = rhs` stages, as the state variable stores it, with what the
     /// branch keeps unchanged and which cached function bindings it stores noted on `b`
     fn store_assigned(&self, b: &mut Cx, v: &str, env: &Env<'a>, rhs: &'a Ast, val: V) -> R<V> {
-        if !b.init && b.read_of.as_deref() == Some(v) {
+        if !b.init && self.is_unmodified_var_read(b, env, rhs, v) {
             b.keeps.insert(v.to_string());
         }
         let rhs_orig = std::mem::take(&mut b.fn_origins);

@@ -1034,22 +1034,13 @@ pub struct Cx {
     pub keeps: BTreeSet<String>,
     /// In the second action of `A \\cdot B`, the variables `A` kept unchanged from `s`
     pub over_keeps: BTreeSet<String>,
-    /// The state variable whose unmodified value `ev` just read from `src` (or from an
-    /// `over_keeps` entry in `\\cdot`), so an assignment derives `keeps` from staging itself
-    pub read_of: Option<String>,
     /// Evaluated lazy-constructor domain metadata attached to the value `ev` just returned
     pub lazy_dom: Option<LazyDom>,
-    /// Lazy-constructor domain metadata for `@` while evaluating an EXCEPT replacement
-    pub at_lazy: Option<LazyDom>,
-    /// Result of evaluating an EXCEPT leaf replacement: `Some(ld)` when the leaf ran
-    pub except_rhs_lazy: Option<Option<LazyDom>>,
-    /// Result of evaluating an EXCEPT leaf replacement's origins: `Some(orig)` when the leaf ran
-    pub(crate) except_rhs_orig: Option<OriginTree>,
+    /// Scoped metadata active only while staging an `EXCEPT` update (`@` and leaf replacement)
+    pub(crate) except_meta: Option<Box<ExceptMeta>>,
     /// Cached function bindings reachable in the value `ev` just returned, structured by key
     /// and element position so projections and short-circuit ops drop untouched bindings
     pub(crate) fn_origins: OriginTree,
-    /// Cached function bindings for `@` while evaluating an EXCEPT replacement
-    pub(crate) at_origins: OriginTree,
     /// Cached function bindings the values staged by the `ev`s directly inside the one in
     /// progress reached, so a node whose value the origin tracking does not follow still
     /// reports what may be inside it (`Gen::untracked_origins`)
@@ -1632,12 +1623,19 @@ pub struct Memo {
     /// whether staging it emitted code that runs only where `conds` hold, such as a
     /// recursion loop, whose value elsewhere is no evaluation's
     reach: bool,
-    /// the state variable whose unmodified value staging it read, if any
-    read_of: Option<String>,
     /// evaluated lazy-constructor domain metadata attached to `v`, if any
     lazy_dom: Option<LazyDom>,
     /// cached function bindings reachable in `v`
     fn_origins: OriginTree,
+}
+
+/// Scoped metadata for evaluating an `EXCEPT` update (`@` and its leaf replacement)
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExceptMeta {
+    pub(crate) at_lazy: Option<LazyDom>,
+    pub(crate) at_origins: OriginTree,
+    pub(crate) rhs_lazy: Option<Option<LazyDom>>,
+    pub(crate) rhs_orig: Option<OriginTree>,
 }
 
 /// Cached function bindings reachable in a staged value, paired with whether reaching each
@@ -12655,7 +12653,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     // ---- state variables ------------------------------------------------------
 
     pub fn read_var(&self, cx: &mut Cx, v: &str) -> R<V> {
-        cx.read_of = None;
         cx.lazy_dom = None;
         self.state_reads.set(self.state_reads.get() + 1);
         if cx.primed {
@@ -12681,9 +12678,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     "{v} read in the second action of \\cdot, which the first leaves unassigned"
                 )
             })?;
-            if cx.over_keeps.contains(v) {
-                cx.read_of = Some(v.to_string());
-            }
             return Ok(x);
         }
         // TLC evaluates a POSTCONDITION with no state, so a variable there is its error
@@ -12698,7 +12692,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         cx.vars_read.insert(v.to_string());
         let key = format!("{src}.{v}");
         if let Some(x) = cx.cache.get(&key) {
-            cx.read_of = Some(v.to_string());
             return Ok(x.clone());
         }
         let lay = self
@@ -12716,8 +12709,89 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let x = self.tag_state_set(v, x);
         let x = self.tag_nested_sets(v, x)?;
         cx.cache.insert(key, x.clone());
-        cx.read_of = Some(v.to_string());
         Ok(x)
+    }
+
+    /// Whether `ast` in `env` reads state variable `var` directly without modifying it
+    /// (respecting `.cfg` overrides, `LET` aliases, and `A \cdot B` kept variables).
+    pub(crate) fn is_unmodified_var_read(
+        &self,
+        cx: &Cx,
+        env: &Env<'a>,
+        ast: &'a Ast,
+        var: &str,
+    ) -> bool {
+        if cx.init || cx.primed {
+            return false;
+        }
+        if cx.over.is_some() {
+            if !cx.over_keeps.contains(var) {
+                return false;
+            }
+        } else if cx.src.is_none() {
+            return false;
+        }
+        self.ast_reads_var(env, ast, var, 0)
+    }
+
+    fn ast_reads_var(&self, env: &Env<'a>, ast: &'a Ast, var: &str, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match ast {
+            Ast::Ident(n) => {
+                if let Some(f) = lookup_frame(env, n) {
+                    return match &f.b {
+                        Bind::Lazy(a, e, _) => self.ast_reads_var(e, a, var, depth + 1),
+                        Bind::Op([], _, body, e) => self.ast_reads_var(e, body, var, depth + 1),
+                        _ => false,
+                    };
+                }
+                if self.vars.iter().any(|v| v == n) {
+                    return n == var;
+                }
+                if let Some(r) = self.subst.get(n) {
+                    if r == n || self.consts.contains_key(r) {
+                        return false;
+                    }
+                    if self.vars.iter().any(|v| v == r) {
+                        return r == var;
+                    }
+                    return self
+                        .defs
+                        .get(r)
+                        .copied()
+                        .filter(|d| d.params.is_empty())
+                        .is_some_and(|d| self.ast_reads_var(&None, &d.body, var, depth + 1));
+                }
+                if self.consts.contains_key(n) {
+                    return false;
+                }
+                self.defs
+                    .get(n)
+                    .copied()
+                    .filter(|d| d.params.is_empty())
+                    .is_some_and(|d| self.ast_reads_var(&None, &d.body, var, depth + 1))
+            }
+            Ast::Let(defs, body) => {
+                self.ast_reads_var(&self.bind_let(env, defs), body, var, depth + 1)
+            }
+            Ast::Apply(n, args) => match self.user_call(env, n, args) {
+                Ok(Some((body, e))) => self.ast_reads_var(&e, body, var, depth + 1),
+                _ => false,
+            },
+            Ast::If(c, a, _) if matches!(&**c, Ast::Bool(true)) => {
+                self.ast_reads_var(env, a, var, depth + 1)
+            }
+            Ast::If(c, _, b) if matches!(&**c, Ast::Bool(false)) => {
+                self.ast_reads_var(env, b, var, depth + 1)
+            }
+            Ast::If(_, a, b) => {
+                self.ast_reads_var(env, a, var, depth + 1)
+                    && self.ast_reads_var(env, b, var, depth + 1)
+            }
+            _ => false,
+        }
     }
 
     /// SANY's source location string for expression `a`, when available
@@ -14860,7 +14934,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         return Err(crate::cv::eval_error("both arms of an IF fail".into()));
                     }
                 };
-                cx.read_of = None;
                 cx.lazy_dom = None;
                 cx.fn_origins = origs;
                 out
@@ -14904,7 +14977,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         struct CaseAcc {
             v: V,
-            read_of: Option<String>,
             lazy_dom: Option<LazyDom>,
             origins: OriginTree,
             sure: bool,
@@ -14917,7 +14989,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 failed |= v.is_none();
                 v.map(|v| CaseAcc {
                     v,
-                    read_of: cx.read_of.take(),
                     lazy_dom: cx.lazy_dom.take(),
                     origins: std::mem::take(&mut cx.fn_origins),
                     sure,
@@ -14938,22 +15009,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 failed = true;
                 continue;
             };
-            let (read_of, lazy_dom, origins) = (
-                cx.read_of.take(),
-                cx.lazy_dom.take(),
-                std::mem::take(&mut cx.fn_origins),
-            );
+            let (lazy_dom, origins) = (cx.lazy_dom.take(), std::mem::take(&mut cx.fn_origins));
             acc = Some(match acc {
                 None => CaseAcc {
                     v,
-                    read_of,
                     lazy_dom,
                     origins,
                     sure,
                 },
                 Some(rest) => CaseAcc {
                     v: self.select(cx, &c, v, rest.v)?,
-                    read_of: None,
                     lazy_dom: None,
                     origins: OriginTree::branch(origins, rest.origins),
                     sure: false,
@@ -14963,11 +15028,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(match acc {
             Some(a) => {
                 if a.sure {
-                    cx.read_of = a.read_of;
                     cx.lazy_dom = a.lazy_dom;
                     cx.fn_origins = a.origins;
                 } else {
-                    cx.read_of = None;
                     cx.lazy_dom = None;
                     cx.fn_origins = a.origins.make_conditional();
                 }
@@ -14989,7 +15052,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         )
                     },
                 )?;
-                cx.read_of = None;
                 cx.lazy_dom = None;
                 v
             }
@@ -15312,7 +15374,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 cx.conds.truncate(n);
             }
-            cx.read_of = m.read_of;
             cx.lazy_dom = m.lazy_dom;
             cx.fn_origins = m.fn_origins;
             return Ok(m.v);
@@ -15379,7 +15440,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     read_state,
                     used_prime,
                     reach: self.guarded_code.get() != guarded || rt_volatile,
-                    read_of: cx.read_of.clone(),
                     lazy_dom: cx.lazy_dom.clone(),
                     fn_origins: cx.fn_origins.clone(),
                 },
@@ -15453,7 +15513,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let key = format!("{n} <- {r}");
                 let cid = CacheId::SubstDef(key.clone());
                 if let Some(c) = self.memo.borrow().get(&key) {
-                    cx.read_of = None;
                     cx.lazy_dom = self.memo_lazy.borrow().get(&key).cloned();
                     self.apply_norm_to_lazy_dom(cx, &cid);
                     cx.fn_origins = self
@@ -15493,7 +15552,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             .insert(key.clone(), cx.fn_origins.clone());
                     }
                     self.memo.borrow_mut().insert(key, c.clone());
-                    if may_be_fn(&V::C(c.clone()))
+                    if self.ast_may_be_lazy_fn(&None, &d.body, 0)
+                        && may_be_fn(&V::C(c.clone()))
                         && !matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. }))
                     {
                         self.record_fn_norm(cx, &[(cid, false)])?;
@@ -15506,6 +15566,155 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(v)
     }
 
+    /// Whether `ast` in `env` can evaluate to an unnormalized TLC `FcnLambdaValue` whose
+    /// behavior differs before and after `toFcnRcd` normalization. Tuples (`<<0>>`), records,
+    /// scalars, sets, `CHOOSE` over non-singleton sets, and state-variable projections never
+    /// produce a lazy `FcnLambdaValue`, so tracking normalization state on them is unnecessary
+    /// and must not trigger cross-branch ambiguity refusals.
+    fn ast_may_be_lazy_fn(&self, env: &Env<'a>, ast: &'a Ast, depth: usize) -> bool {
+        if depth > 64 {
+            return true;
+        }
+        match ast {
+            Ast::FuncCons(..) | Ast::At => true,
+            Ast::If(_, a, b) => {
+                self.ast_may_be_lazy_fn(env, a, depth + 1)
+                    || self.ast_may_be_lazy_fn(env, b, depth + 1)
+            }
+            Ast::Case(arms, other) => {
+                arms.iter()
+                    .any(|(_, b)| self.ast_may_be_lazy_fn(env, b, depth + 1))
+                    || other
+                        .as_deref()
+                        .is_some_and(|o| self.ast_may_be_lazy_fn(env, o, depth + 1))
+            }
+            Ast::Let(defs, body) => {
+                self.ast_may_be_lazy_fn(&self.bind_let(env, defs), body, depth + 1)
+            }
+            Ast::Except(base, _) => self.ast_may_be_lazy_fn(env, base, depth + 1),
+            Ast::Choose(b, _) => {
+                matches!(&b.set, Ast::SetEnum(xs) if xs.len() == 1 && self.ast_may_be_lazy_fn(env, &xs[0], depth + 1))
+            }
+            Ast::App(g, _) | Ast::Field(g, _) => self.ast_may_hold_lazy_fn(env, g, depth + 1),
+            Ast::Ident(n) => {
+                if let Some(f) = lookup_frame(env, n) {
+                    return match &f.b {
+                        Bind::Lazy(a, e, _) => self.ast_may_be_lazy_fn(e, a, depth + 1),
+                        Bind::Op([], _, body, e) => self.ast_may_be_lazy_fn(e, body, depth + 1),
+                        Bind::Val(_) => !f.origins.is_empty(),
+                        Bind::At(_) => true,
+                        Bind::Op(..) => false,
+                    };
+                }
+                let Some(r) = self.resolve_subst(n) else {
+                    return false;
+                };
+                if self.vars.iter().any(|v| v == r) || self.consts.contains_key(r) {
+                    return false;
+                }
+                self.defs
+                    .get(r)
+                    .copied()
+                    .filter(|d| d.params.is_empty())
+                    .is_some_and(|d| self.ast_may_be_lazy_fn(&None, &d.body, depth + 1))
+            }
+            Ast::Apply(n, args) => {
+                if n == "Print" && args.len() == 2 {
+                    return self.ast_may_be_lazy_fn(env, &args[1], depth + 1);
+                }
+                if n == "Head" && args.len() == 1 {
+                    return self.ast_may_hold_lazy_fn(env, &args[0], depth + 1);
+                }
+                if let Some(Bind::Op(_, _, body, _)) = self.op_named(env, n)
+                    && self.is_recursive(n, body)
+                {
+                    return true;
+                }
+                match self.user_call(env, n, args) {
+                    Ok(Some((body, e))) => self.ast_may_be_lazy_fn(&e, body, depth + 1),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether container expression `ast` in `env` can hold an unnormalized TLC
+    /// `FcnLambdaValue` inside a tuple slot, record field, or function image.
+    fn ast_may_hold_lazy_fn(&self, env: &Env<'a>, ast: &'a Ast, depth: usize) -> bool {
+        if depth > 64 {
+            return true;
+        }
+        match ast {
+            Ast::FuncCons(_, body) => self.ast_may_be_lazy_fn(env, body, depth + 1),
+            Ast::Tuple(xs) => xs
+                .iter()
+                .any(|x| self.ast_may_be_lazy_fn(env, x, depth + 1)),
+            Ast::Record(fs) => fs
+                .iter()
+                .any(|(_, x)| self.ast_may_be_lazy_fn(env, x, depth + 1)),
+            Ast::Except(base, ups) => {
+                self.ast_may_hold_lazy_fn(env, base, depth + 1)
+                    || ups
+                        .iter()
+                        .any(|(_, rhs)| self.ast_may_be_lazy_fn(env, rhs, depth + 1))
+            }
+            Ast::If(_, a, b) => {
+                self.ast_may_hold_lazy_fn(env, a, depth + 1)
+                    || self.ast_may_hold_lazy_fn(env, b, depth + 1)
+            }
+            Ast::Case(arms, other) => {
+                arms.iter()
+                    .any(|(_, b)| self.ast_may_hold_lazy_fn(env, b, depth + 1))
+                    || other
+                        .as_deref()
+                        .is_some_and(|o| self.ast_may_hold_lazy_fn(env, o, depth + 1))
+            }
+            Ast::Let(defs, body) => {
+                self.ast_may_hold_lazy_fn(&self.bind_let(env, defs), body, depth + 1)
+            }
+            Ast::App(g, _) | Ast::Field(g, _) => self.ast_may_hold_lazy_fn(env, g, depth + 1),
+            Ast::Ident(n) => {
+                if let Some(f) = lookup_frame(env, n) {
+                    return match &f.b {
+                        Bind::Lazy(a, e, _) => self.ast_may_hold_lazy_fn(e, a, depth + 1),
+                        Bind::Op([], _, body, e) => self.ast_may_hold_lazy_fn(e, body, depth + 1),
+                        Bind::Val(_) => !f.origins.is_empty(),
+                        Bind::At(_) => true,
+                        Bind::Op(..) => false,
+                    };
+                }
+                let Some(r) = self.resolve_subst(n) else {
+                    return false;
+                };
+                if self.vars.iter().any(|v| v == r) || self.consts.contains_key(r) {
+                    return false;
+                }
+                self.defs
+                    .get(r)
+                    .copied()
+                    .filter(|d| d.params.is_empty())
+                    .is_some_and(|d| self.ast_may_hold_lazy_fn(&None, &d.body, depth + 1))
+            }
+            Ast::Apply(n, args) => {
+                if n == "Print" && args.len() == 2 {
+                    return self.ast_may_hold_lazy_fn(env, &args[1], depth + 1);
+                }
+                if let Some(Bind::Op(_, _, body, _)) = self.op_named(env, n)
+                    && self.is_recursive(n, body)
+                {
+                    return true;
+                }
+                match self.user_call(env, n, args) {
+                    Ok(Some((body, e))) => self.ast_may_hold_lazy_fn(&e, body, depth + 1),
+                    _ => false,
+                }
+            }
+            Ast::At => true,
+            _ => false,
+        }
+    }
+
     fn ident(&self, cx: &mut Cx, env: &Env<'a>, n: &str) -> R<V> {
         if let Some(n) = n.strip_prefix(STANDARD) {
             return self.standard_ident(n);
@@ -15513,7 +15722,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if let Some(f) = lookup_frame(env, n) {
             return match f.b.clone() {
                 Bind::Val(v) => {
-                    cx.read_of = None;
                     cx.lazy_dom = None;
                     cx.fn_origins = f.origins.clone();
                     Ok(v)
@@ -15527,12 +15735,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         self.memo_ev_with(cx, key, from == LazyFrom::Expr, |cx| self.ev(cx, &e, a));
                     cx.fresh = was;
                     let v = v?;
-                    self.apply_norm_to_lazy_dom(cx, &cid);
-                    if may_be_fn(&v) && !matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. })) {
-                        self.record_fn_norm(cx, &[(cid.clone(), false)])?;
-                    }
-                    if matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. })) {
-                        merge_origins(&mut cx.fn_origins.direct, vec![(cid, false)]);
+                    if self.ast_may_be_lazy_fn(&e, a, 0) {
+                        self.apply_norm_to_lazy_dom(cx, &cid);
+                        if may_be_fn(&v) && !matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. })) {
+                            self.record_fn_norm(cx, &[(cid.clone(), false)])?;
+                        }
+                        if matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. })) {
+                            merge_origins(&mut cx.fn_origins.direct, vec![(cid, false)]);
+                        }
                     }
                     Ok(v)
                 }
@@ -15542,12 +15752,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let v = self.scoped(cx, a, |cx| {
                         self.memo_ev_with(cx, key, from == LazyFrom::Expr, |cx| self.ev(cx, &e, a))
                     })?;
-                    self.apply_norm_to_lazy_dom(cx, &cid);
-                    if may_be_fn(&v) && !matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. })) {
-                        self.record_fn_norm(cx, &[(cid.clone(), false)])?;
-                    }
-                    if matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. })) {
-                        merge_origins(&mut cx.fn_origins.direct, vec![(cid, false)]);
+                    if self.ast_may_be_lazy_fn(&e, a, 0) {
+                        self.apply_norm_to_lazy_dom(cx, &cid);
+                        if may_be_fn(&v) && !matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. })) {
+                            self.record_fn_norm(cx, &[(cid.clone(), false)])?;
+                        }
+                        if matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. })) {
+                            merge_origins(&mut cx.fn_origins.direct, vec![(cid, false)]);
+                        }
                     }
                     Ok(v)
                 }
@@ -15561,7 +15773,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         if cx.primed && is_fresh(&cx.fresh, n) {
             // a read of the state the ENABLED is trying, which no memo may outlive
-            cx.read_of = None;
             cx.lazy_dom = None;
             self.state_reads.set(self.state_reads.get() + 1);
             cx.used_prime = true;
@@ -15585,7 +15796,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return v;
         }
         if let Some(c) = self.consts.get(n) {
-            cx.read_of = None;
             cx.lazy_dom = None;
             return Ok(V::C(c.clone()));
         }
@@ -15612,7 +15822,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let cid = CacheId::ConstDef(n.to_string());
             if let Some(c) = self.memo.borrow().get(n) {
                 self.with_effects(|b| b.read_def(n));
-                cx.read_of = None;
                 cx.lazy_dom = self.memo_lazy.borrow().get(n).cloned();
                 self.apply_norm_to_lazy_dom(cx, &cid);
                 cx.fn_origins = self
@@ -15678,7 +15887,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         .insert(n.to_string(), cx.fn_origins.clone());
                 }
                 self.memo.borrow_mut().insert(n.to_string(), c.clone());
-                if may_be_fn(&v) && !matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. })) {
+                if self.ast_may_be_lazy_fn(&None, &d.body, 0)
+                    && may_be_fn(&v)
+                    && !matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. }))
+                {
                     // TLC's processConstantDefns materializes reducible-domain constants at startup
                     if !self.rt.probing() {
                         self.global_fn_norms
@@ -15692,7 +15904,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             return Ok(v);
         }
-        cx.read_of = None;
         cx.lazy_dom = None;
         if self.unbound.contains(n) {
             return Err(crate::cv::eval_error(format!(
@@ -16990,7 +17201,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     fn apply_op(&self, cx: &mut Cx, env: &Env<'a>, n: &str, args: &'a [Ast]) -> R<V> {
         if let Some(n) = n.strip_prefix(STANDARD) {
             let v = self.apply_standard(cx, env, n, args)?;
-            cx.read_of = None;
             if n != "Print" {
                 cx.lazy_dom = None;
             }
@@ -17015,7 +17225,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     vs.push(self.ev(cx, env, a)?);
                 }
                 let v = self.call_rec(cx, &op, n, vs)?;
-                cx.read_of = None;
                 cx.lazy_dom = None;
                 return Ok(v);
             }
@@ -17034,7 +17243,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return r;
         }
         let v = self.apply_standard(cx, env, n, args)?;
-        cx.read_of = None;
         if n != "Print" {
             cx.lazy_dom = None;
         }
@@ -20316,16 +20524,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let doms = self.except_doms(env, base, prev_ups, &keys, lazy.as_ref());
         let leaf_lazy = lazy.as_ref().and_then(|l| l.at_path(&keys)).cloned();
         let leaf_orig = orig.at_path(&keys);
-        let prev_at = std::mem::replace(&mut cx.at_lazy, leaf_lazy);
-        let prev_at_orig = std::mem::replace(&mut cx.at_origins, leaf_orig);
-        let prev_rhs = cx.except_rhs_lazy.take();
-        let prev_rhs_orig = cx.except_rhs_orig.take();
+        let prev_except = cx.except_meta.replace(Box::new(ExceptMeta {
+            at_lazy: leaf_lazy,
+            at_origins: leaf_orig,
+            rhs_lazy: None,
+            rhs_orig: None,
+        }));
         let raised_before = cx.raised;
         let res = self.except_at(cx, env, v, &keys, e, &doms);
-        cx.at_lazy = prev_at;
-        cx.at_origins = prev_at_orig;
-        let rhs_lazy = std::mem::replace(&mut cx.except_rhs_lazy, prev_rhs);
-        let rhs_orig = std::mem::replace(&mut cx.except_rhs_orig, prev_rhs_orig);
+        let meta = std::mem::replace(&mut cx.except_meta, prev_except)
+            .expect("except_meta pushed before except_at");
+        let (rhs_lazy, rhs_orig) = (meta.rhs_lazy, meta.rhs_orig);
         let v = res?;
         if cx.raised != raised_before && doms.iter().any(|d| matches!(d, ExceptDom::Lazy(_))) {
             let globals: Vec<CacheId> = orig
@@ -20389,8 +20598,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let Some((key, rest)) = keys.split_first() else {
             let env2 = bind(env, "@", Bind::Val(v));
             let out = self.ev(cx, &env2, e)?;
-            cx.except_rhs_lazy = Some(cx.lazy_dom.take());
-            cx.except_rhs_orig = Some(std::mem::take(&mut cx.fn_origins));
+            if let Some(meta) = cx.except_meta.as_deref_mut() {
+                meta.rhs_lazy = Some(cx.lazy_dom.take());
+                meta.rhs_orig = Some(std::mem::take(&mut cx.fn_origins));
+            }
             return Ok(out);
         };
         let rest_doms = doms.get(1..).unwrap_or(&[]);
@@ -20733,21 +20944,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             ));
         }
         if !memo_node(e) || !self.closed(env, e) {
-            cx.read_of = None;
             cx.lazy_dom = None;
             cx.fn_origins.clear();
             let v = self.ev_node(cx, env, e)?;
-            if !matches!(
-                e,
-                Ast::Ident(_)
-                    | Ast::Let(..)
-                    | Ast::Apply(..)
-                    | Ast::If(..)
-                    | Ast::Case(..)
-                    | Ast::At
-            ) {
-                cx.read_of = None;
-            }
             if !matches!(
                 e,
                 Ast::Ident(_)
@@ -20780,7 +20979,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             None => self.memo_filters.borrow().get(&key).cloned(),
         };
         if let Some(v) = hit {
-            cx.read_of = None;
             cx.lazy_dom = self.memo_lazy.borrow().get(&key).cloned();
             cx.fn_origins = self
                 .memo_origins
@@ -20790,7 +20988,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .unwrap_or_default();
             return Ok(v);
         }
-        cx.read_of = None;
         cx.lazy_dom = None;
         cx.fn_origins.clear();
         let before = self.state_reads.get();
@@ -20802,7 +20999,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let fx_run = cx.effects.run().len();
         let fx_start = cx.effects.start().len();
         let v = self.ev_node(cx, env, e)?;
-        cx.read_of = None;
         if !matches!(e, Ast::FuncCons(..)) {
             cx.lazy_dom = None;
         }
@@ -21058,20 +21254,25 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     fn ev_at_sign(&self, cx: &mut Cx, env: &Env<'a>) -> R<V> {
         match lookup(env, "@") {
             Some(Bind::Val(v)) => {
-                cx.read_of = None;
-                cx.lazy_dom = cx.at_lazy.clone();
-                cx.fn_origins = cx.at_origins.clone();
+                if let Some(meta) = cx.except_meta.as_deref() {
+                    cx.lazy_dom = meta.at_lazy.clone();
+                    cx.fn_origins = meta.at_origins.clone();
+                } else {
+                    cx.lazy_dom = None;
+                    cx.fn_origins.clear();
+                }
                 Ok(v.clone())
             }
             Some(Bind::Lazy(ast, lenv, _)) => self.ev(cx, lenv, ast),
             Some(Bind::At(ev_val)) => {
                 let v = self.apply_except_val(cx, ev_val.clone(), &[])?;
-                cx.read_of = None;
-                if cx.at_lazy.is_some() {
-                    cx.lazy_dom = cx.at_lazy.clone();
-                }
-                if !cx.at_origins.is_empty() {
-                    cx.fn_origins = cx.at_origins.clone();
+                if let Some(meta) = cx.except_meta.as_deref() {
+                    if meta.at_lazy.is_some() {
+                        cx.lazy_dom = meta.at_lazy.clone();
+                    }
+                    if !meta.at_origins.is_empty() {
+                        cx.fn_origins = meta.at_origins.clone();
+                    }
                 }
                 Ok(v)
             }
@@ -22098,7 +22299,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             && let Bind::Val(rv @ V::C(_)) = &fr.b
             && fr.origins.is_empty()
         {
-            cx.read_of = None;
             cx.lazy_dom = None;
             cx.fn_origins = OriginTree::default();
             let out = self.field(cx, rv, f)?;
@@ -22421,7 +22621,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if bs.is_empty() {
                     return Err(crate::cv::eval_error("both arms of an IF fail".into()));
                 }
-                cx.read_of = None;
                 cx.lazy_dom = None;
                 cx.fn_origins = OriginTree::default();
                 Ok(PickedVal::Branches(bs))
@@ -22490,7 +22689,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if bs.is_empty() {
             return Err(crate::cv::eval_error("no arm of a CASE holds".into()));
         }
-        cx.read_of = None;
         cx.lazy_dom = None;
         cx.fn_origins = OriginTree::default();
         Ok(PickedVal::Branches(bs))
@@ -22649,7 +22847,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let out = self.pick(cx, picked, None)?.ok_or_else(|| {
                     crate::cv::eval_error("applying a function outside its domain".into())
                 })?;
-                cx.read_of = None;
                 cx.lazy_dom = None;
                 cx.fn_origins = match origs {
                     Some(o) if survived < total => o.make_conditional(),
@@ -23621,6 +23818,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if let Some(fr) = lookup_frame(env, n) {
                     return match &fr.b {
                         Bind::Lazy(a, e, _) => {
+                            if !self.ast_may_be_lazy_fn(e, a, 0) {
+                                return Ok(None);
+                            }
                             let cid = CacheId::Local(*a as *const Ast as usize, frame_id(e));
                             match self.fn_norm_status(cx, &cid) {
                                 NormStatus::Normalized => Ok(None),
@@ -23644,7 +23844,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let Some(d) = self.defs.get(r).copied() else {
                     return Ok(None);
                 };
-                if !d.params.is_empty() {
+                if !d.params.is_empty() || !self.ast_may_be_lazy_fn(&None, &d.body, 0) {
                     return Ok(None);
                 }
                 let cid = if r != n && self.read_builtins(|b| !b.drew(r) && b.draws_via(r)) {
