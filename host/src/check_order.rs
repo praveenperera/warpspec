@@ -69,52 +69,6 @@ impl Phase {
     }
 }
 
-/// Search mode for determining postcondition reachability.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PostconditionMode {
-    Exhaustive,
-    Simulate,
-    Dfid,
-}
-
-/// High-level run outcome for determining whether TLC evaluates `POSTCONDITION` finalizers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutcomeKind {
-    Passed,
-    InvariantViolated,
-    PropertyViolated,
-    Deadlock,
-    LivenessViolated,
-    EvalError,
-    EncodingLimit,
-}
-
-/// Whether TLC runs `POSTCONDITION` finalizers once a check in `mode` finishes with `outcome`,
-/// matching TLC's finalizer policy (`cli/src/postcondition.rs`): runs after passing searches,
-/// ordinary invariant/property violations, deadlocks, and liveness violations in exhaustive or
-/// simulation modes; skipped on evaluation errors, encoding limits, DFID liveness violations, or
-/// when counterexample trace reconstruction aborted.
-#[inline(always)]
-pub const fn postcondition_runs(
-    mode: PostconditionMode,
-    outcome: OutcomeKind,
-    rebuild_aborted: bool,
-) -> bool {
-    if rebuild_aborted {
-        return false;
-    }
-    match outcome {
-        OutcomeKind::Passed
-        | OutcomeKind::InvariantViolated
-        | OutcomeKind::PropertyViolated
-        | OutcomeKind::Deadlock => true,
-        OutcomeKind::LivenessViolated => {
-            matches!(mode, PostconditionMode::Exhaustive | PostconditionMode::Simulate)
-        }
-        OutcomeKind::EvalError | OutcomeKind::EncodingLimit => false,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Invariant scanning hook and pruned-check classification
 // ---------------------------------------------------------------------------
@@ -2641,52 +2595,6 @@ mod tests {
         assert_eq!(Phase::ORDER[8], Phase::ActionProperty);
         assert_eq!(Phase::ORDER[9], Phase::Deadlock);
         assert_eq!(Phase::ORDER[10], Phase::Postcondition);
-        assert!(postcondition_runs(PostconditionMode::Exhaustive, OutcomeKind::Passed, false));
-        assert!(postcondition_runs(
-            PostconditionMode::Exhaustive,
-            OutcomeKind::InvariantViolated,
-            false
-        ));
-        assert!(postcondition_runs(
-            PostconditionMode::Exhaustive,
-            OutcomeKind::PropertyViolated,
-            false
-        ));
-        assert!(postcondition_runs(
-            PostconditionMode::Exhaustive,
-            OutcomeKind::Deadlock,
-            false
-        ));
-        assert!(postcondition_runs(
-            PostconditionMode::Exhaustive,
-            OutcomeKind::LivenessViolated,
-            false
-        ));
-        assert!(postcondition_runs(
-            PostconditionMode::Simulate,
-            OutcomeKind::LivenessViolated,
-            false
-        ));
-        assert!(!postcondition_runs(
-            PostconditionMode::Dfid,
-            OutcomeKind::LivenessViolated,
-            false
-        ));
-        assert!(!postcondition_runs(
-            PostconditionMode::Exhaustive,
-            OutcomeKind::EvalError,
-            false
-        ));
-        assert!(!postcondition_runs(
-            PostconditionMode::Exhaustive,
-            OutcomeKind::EncodingLimit,
-            false
-        ));
-        assert!(!postcondition_runs(
-            PostconditionMode::Exhaustive,
-            OutcomeKind::InvariantViolated,
-            true
-        ));
     }
 
     #[test]

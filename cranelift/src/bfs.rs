@@ -180,7 +180,7 @@ fn check_step<M: Model + ?Sized>(
     }
 
     let mut states = out.states();
-    for &ev in events {
+    for (i, &ev) in events.iter().enumerate() {
         match ev {
             SinkEvent::Kept => {
                 gen_in_step += 1;
@@ -201,14 +201,25 @@ fn check_step<M: Model + ?Sized>(
             }
             SinkEvent::Pruned(code) => {
                 if code != 0 {
+                    // A multi-copy constrained branch emits all `m` Constrained events before its
+                    // `m` Pruned events; TLC stops on the first failing copy (`gen_in_step - m + 1`).
+                    let burst = events[i..]
+                        .iter()
+                        .take_while(|e| matches!(e, SinkEvent::Pruned(_)))
+                        .count();
+                    let first_gen = gen_in_step.saturating_sub((burst as u64).saturating_sub(1));
                     return Some((
-                        gen_in_step.min(max_gen),
+                        first_gen.min(max_gen),
                         depth + u64::from(found_deeper),
                         Stop::Pruned(code),
                     ));
                 }
             }
             SinkEvent::Overflow => {
+                // Note: standalone `bfs::Model` has no `TracedModel` stage metadata to distinguish
+                // `Next`-stage overflows (uncounted by TLC) from `CONSTRAINT`/`ACTION_CONSTRAINT`
+                // overflows (counted by TLC); full `warpspec check` runs `warpspec_host`, which
+                // resolves fault stages through `check_order::SafetyStop::of_overflow`.
                 return Some((
                     gen_in_step.min(max_gen),
                     depth + u64::from(found_deeper),
@@ -499,6 +510,31 @@ mod tests {
                 distinct: 2,
                 generated: 3,
                 depth: 2,
+                stop: Some(Stop::Pruned(2)),
+            }
+        );
+
+        // 10. Multi-copy pruned burst: 3 Constrained events emitted before 3 Pruned(2) events
+        //     stops on the first copy (init 1 + 1 = 2 generated, not 4).
+        let m = StepCase {
+            deadlock: true,
+            run: |out| {
+                out.generated();
+                out.generated();
+                out.generated();
+                out.push_pruned(2);
+                out.push_pruned(2);
+                out.push_pruned(2);
+                3
+            },
+            inv: |_| 0,
+        };
+        assert_eq!(
+            search(&m),
+            Counts {
+                distinct: 1,
+                generated: 2,
+                depth: 1,
                 stop: Some(Stop::Pruned(2)),
             }
         );
