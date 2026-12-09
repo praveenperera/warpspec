@@ -174,24 +174,27 @@ impl<'a> SpecProcessor<'a> {
     /// Resolves which override or Java binding governs symbol `name` in module `module_name`.
     ///
     /// Supports both direct names (following every intermediate substituting bare `INSTANCE`
-    /// body layer down to the inner written body) and named instance paths (`I!Op` or nested
-    /// `I!J!Op`, which do not inherit root's unscoped overrides on `Op`).
+    /// body layer down to the inner written body) and qualified named-instance operators
+    /// (`I!Op`, `I!J!Op`, `I!\leq`, `I!!!`), resolved strictly from SANY's top-level `EXTENDS`
+    /// and `md.decls` `INSTANCE` scope table without inheriting unscoped root overrides.
     pub fn resolve_in_name(&self, module_name: &str, name: &str) -> ResolvedOverride {
-        // Handle named instance paths such as `I!Op` or `I!J!Op`: a named instance creates its
-        // own copy that sees module-scoped body overrides and Java standard bindings, never an
-        // unscoped root override on `Op`.
-        if let Some((inst_name, rest)) = name.split_once('!') {
-            let targets = self
-                .scopes
-                .named_instance_modules(module_name, inst_name, true);
-            if !targets.is_empty() {
-                for target_mod in targets {
-                    if let Some(resolved) = self.resolve_named_instance_member(target_mod, rest) {
-                        return resolved;
-                    }
+        if let Some((op_name, sym)) = self.scopes.resolve_qualified(module_name, name) {
+            for at in &sym.body_layers {
+                let layer = DeclId {
+                    name: op_name.clone(),
+                    at: at.clone(),
+                };
+                if let Some(entry) = self.scoped_by_body.get(&layer) {
+                    return ResolvedOverride::Cfg(entry.clone());
                 }
-                return ResolvedOverride::SpecBody;
             }
+            if sym.standard {
+                return ResolvedOverride::JavaStandard {
+                    module: sym.node.origin_module().to_string(),
+                    name: op_name,
+                };
+            }
+            return ResolvedOverride::SpecBody;
         }
 
         // 1. Check unscoped override on this exact declaration (takes precedence over body
@@ -213,9 +216,7 @@ impl<'a> SpecProcessor<'a> {
 
         // 3. Check unscoped override for a declared CONSTANT in scope (no DeclId of kind
         //    Definition).
-        if let Some(scope) = self.scopes.scope(module_name)
-            && let Some(sym) = scope.get(name)
-        {
+        if let Some(sym) = self.scopes.resolve_symbol(module_name, name) {
             if sym.kind == crate::scopes::SymKind::Constant
                 && let Some(entry) = self.unscoped_by_name.get(name)
             {
@@ -231,47 +232,6 @@ impl<'a> SpecProcessor<'a> {
         }
 
         ResolvedOverride::SpecBody
-    }
-
-    /// Resolves a member accessed through a named `INSTANCE` (`I!Op` or `I!J!Op`) inside
-    /// `target_mod`: returns `None` if `target_mod` does not declare `member` (allowing sibling
-    /// bare imports with the same prefix to be searched); otherwise checks module-scoped body
-    /// overrides along the full body-layer chain and standard-module Java bindings, without
-    /// applying unscoped root overrides on `Op`.
-    fn resolve_named_instance_member(
-        &self,
-        target_mod: &str,
-        member: &str,
-    ) -> Option<ResolvedOverride> {
-        if let Some((inst_name, rest)) = member.split_once('!') {
-            // Inside an instantiated target module, only exported (non-local) nested instances
-            // are reachable from the caller.
-            for next_mod in self
-                .scopes
-                .named_instance_modules(target_mod, inst_name, false)
-            {
-                if let Some(resolved) = self.resolve_named_instance_member(next_mod, rest) {
-                    return Some(resolved);
-                }
-            }
-            return None;
-        }
-        let sym = self.scopes.resolve_symbol(target_mod, member)?;
-        if sym.local {
-            return None;
-        }
-        for layer in self.scopes.body_layers(target_mod, member) {
-            if let Some(entry) = self.scoped_by_body.get(&layer) {
-                return Some(ResolvedOverride::Cfg(entry.clone()));
-            }
-        }
-        if sym.standard {
-            return Some(ResolvedOverride::JavaStandard {
-                module: sym.node.origin_module().to_string(),
-                name: member.to_string(),
-            });
-        }
-        Some(ResolvedOverride::SpecBody)
     }
 
     /// Returns the winning module-scoped overrides indexed by body [`DeclId`].
@@ -717,6 +677,75 @@ mod tests {
                 name: "G".into(),
                 kind: OverrideKind::Value(Value::Int(22)),
                 order: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn let_local_and_constant_declarations_do_not_mask_caller_named_instance() {
+        let a = "---- MODULE A ----\nF == 1\n====\n";
+        let b = "---- MODULE B ----\nF == 2\n====\n";
+        let has_const = "---- MODULE HasConst ----\nCONSTANT F\nG == F\n====\n";
+        let mid = "---- MODULE Mid ----\nCONSTANT C\nHelper == LET I == INSTANCE A IN I!F\nI == INSTANCE HasConst WITH F <- C\n====\n";
+        let root =
+            "---- MODULE Root ----\nEXTENDS Mid\nI == INSTANCE B\nH == {Helper, I!F}\n====\n";
+        let user = load(
+            "Root",
+            root,
+            &[("A", a), ("B", b), ("HasConst", has_const), ("Mid", mid)],
+        );
+        let std = HashMap::new();
+        let scopes = Scopes::new(&user, &std, "Root");
+
+        let parsed = syntax_cfg::parse(
+            "Root.cfg",
+            "CONSTANTS\n  C = 0\n  F = [A] 10\n  F = [B] 20\nINIT H\n",
+        )
+        .unwrap();
+        let cfg = from_config(parsed).unwrap();
+        let proc = SpecProcessor::new(&scopes, &cfg.base, &cfg.scoped_values).unwrap();
+
+        // Neither Mid's LET-local `I == INSTANCE A` nor Mid's `I == INSTANCE HasConst`
+        // (which only declares CONSTANT F) masks Root's `I == INSTANCE B`.
+        assert_eq!(
+            proc.resolve_in_name("Root", "I!F"),
+            ResolvedOverride::Cfg(OverrideEntry {
+                module: Some("B".into()),
+                name: "F".into(),
+                kind: OverrideKind::Value(Value::Int(20)),
+                order: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn local_collision_in_extended_module_blocks_later_duplicate_export() {
+        let a = "---- MODULE A ----\nF == 1\n====\n";
+        let b = "---- MODULE B ----\nF == 2\n====\n";
+        let c = "---- MODULE C ----\nF == 3\n====\n";
+        let mid = "---- MODULE Mid ----\nLOCAL I == INSTANCE A\nI == INSTANCE B\n====\n";
+        let root = "---- MODULE Root ----\nEXTENDS Mid\nI == INSTANCE C\nH == I!F\n====\n";
+        let user = load("Root", root, &[("A", a), ("B", b), ("C", c), ("Mid", mid)]);
+        let std = HashMap::new();
+        let scopes = Scopes::new(&user, &std, "Root");
+
+        let parsed = syntax_cfg::parse(
+            "Root.cfg",
+            "CONSTANTS\n  F = [A] 10\n  F = [B] 20\n  F = [C] 30\nINIT H\n",
+        )
+        .unwrap();
+        let cfg = from_config(parsed).unwrap();
+        let proc = SpecProcessor::new(&scopes, &cfg.base, &cfg.scoped_values).unwrap();
+
+        // In Mid, `LOCAL I == INSTANCE A` binds `I!F` first (locally), discarding B's `I!F`,
+        // so neither leaks into Root; Root's own `I == INSTANCE C` governs `I!F`.
+        assert_eq!(
+            proc.resolve_in_name("Root", "I!F"),
+            ResolvedOverride::Cfg(OverrideEntry {
+                module: Some("C".into()),
+                name: "F".into(),
+                kind: OverrideKind::Value(Value::Int(30)),
+                order: 2,
             })
         );
     }

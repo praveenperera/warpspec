@@ -93,6 +93,10 @@ pub struct Sym {
 /// The names a module sees, by name.
 pub type Scope = Rc<HashMap<String, Sym>>;
 
+/// Qualified named-instance operators in a module's scope: maps `"I!op"` / `"I!J!op"` to
+/// `(canonical_unqualified_op_name, Sym)`.
+type QualifiedScope = Rc<HashMap<String, (String, Sym)>>;
+
 /// The modules the spec loads, as each was written, and the SANY lexical scopes they make.
 pub struct Scopes<'a> {
     user: &'a HashMap<String, Result<Module, String>>,
@@ -105,6 +109,9 @@ pub struct Scopes<'a> {
     module_ids: HashMap<String, ModuleId>,
     /// Each module's scope once built, so a module many EXTENDS paths reach is scoped once.
     scopes: RefCell<HashMap<String, Option<Scope>>>,
+    /// Each module's qualified (`I!Op`, `I!J!Op`) definitions from top-level named `INSTANCE`s,
+    /// built in SANY declaration order (`EXTENDS` then `md.decls`, never hoisted `LET` instances).
+    qualified: RefCell<HashMap<String, Option<QualifiedScope>>>,
 }
 
 impl<'a> Scopes<'a> {
@@ -136,6 +143,7 @@ impl<'a> Scopes<'a> {
             module_names: names,
             module_ids,
             scopes: RefCell::default(),
+            qualified: RefCell::default(),
         };
         s.root = s.scope(root).unwrap_or_default();
         s
@@ -183,71 +191,124 @@ impl<'a> Scopes<'a> {
         }
     }
 
-    /// Returns every candidate target module for a named `INSTANCE` `instance_name` visible in
-    /// module `module`, in SANY's declaration order: `EXTENDS` (depth-first, in declared order)
-    /// before the module's own `INSTANCE` units (in declared order, with bare `INSTANCE`s
-    /// traversed depth-first). Uses an explicit stack so deep acyclic import graphs cannot
-    /// overflow the call stack. When `include_local` is `true`, `module`'s own `LOCAL`
-    /// instances are included; inherited `LOCAL` instances are always skipped, and when
-    /// `include_local` is `false` (nested lookup inside an instantiated module), even
-    /// `module`'s own `LOCAL` instances are skipped.
-    pub fn named_instance_modules(
-        &self,
-        module: &str,
-        instance_name: &str,
-        include_local: bool,
-    ) -> Vec<&str> {
-        enum Work<'a> {
-            Visit(&'a str),
-            Emit(&'a str),
+    /// Resolves a qualified operator name (`I!Op` or nested `I!J!Op`, including operator symbols
+    /// like `I!\leq` or `I!!!`) in module `m`'s scope, built in exact SANY declaration order
+    /// from `EXTENDS` and top-level `Decl::Instance` units (never hoisted `LET` instances, never
+    /// exporting `CONSTANT`/`VARIABLE` declarations, and honoring `LOCAL` shadowing/hiding).
+    /// Returns `(canonical_unqualified_op_name, Sym)`.
+    pub fn resolve_qualified(&self, m: &str, name: &str) -> Option<(String, Sym)> {
+        let scope = self.qualified_scope(m)?;
+        if let Some(found) = scope.get(name) {
+            return Some(found.clone());
         }
-        let mut out: Vec<&str> = Vec::new();
-        let mut seen: HashSet<&str> = HashSet::new();
-        let Some((root_md, _)) = self.module(module) else {
-            return out;
-        };
-        let root_name = root_md.name.as_str();
-        let mut stack: Vec<Work<'_>> = vec![Work::Visit(root_name)];
-        while let Some(item) = stack.pop() {
-            match item {
-                Work::Emit(target) => {
-                    if !out.contains(&target) {
-                        out.push(target);
-                    }
-                }
-                Work::Visit(m) => {
-                    if !seen.insert(m) {
-                        continue;
-                    }
-                    let Some((md, _)) = self.module(m) else {
-                        continue;
-                    };
-                    let allow_local = include_local && m == root_name;
-                    // Push in reverse order so the LIFO stack pops `EXTENDS` first (in order),
-                    // followed by `md.instances` in declared order.
-                    for inst in md.instances.iter().rev() {
-                        if inst.local && !allow_local {
-                            continue;
-                        }
-                        if inst.name.is_empty() {
-                            stack.push(Work::Visit(inst.module.as_str()));
-                        } else if inst.name == instance_name {
-                            stack.push(Work::Emit(inst.module.as_str()));
-                        }
-                    }
-                    for e in md.extends.iter().rev() {
-                        stack.push(Work::Visit(e.as_str()));
-                    }
+        // Normalize the terminal operator symbol spelling (e.g. `I!\leq` -> `I!<=`) without
+        // mis-splitting `!!` by checking every `!` boundary whose suffix is a canonical symbol.
+        for (idx, _) in name.match_indices('!') {
+            let prefix = &name[..idx];
+            let suffix = &name[idx + 1..];
+            if prefix.is_empty() || suffix.is_empty() {
+                continue;
+            }
+            if let Some(spelled) = canonical_name(suffix).and_then(spelling) {
+                let normalized = format!("{prefix}!{spelled}");
+                if let Some(found) = scope.get(&normalized) {
+                    return Some(found.clone());
                 }
             }
         }
-        out
+        None
     }
 
     /// Resolves `name` in module `m`'s scope with operator-spelling normalization (`\leq` -> `<=`).
     pub fn resolve_symbol(&self, m: &str, name: &str) -> Option<Sym> {
         let scope = self.scope(m)?;
         lookup(&scope, name).cloned()
+    }
+
+    fn qualified_scope(&self, m: &str) -> Option<QualifiedScope> {
+        if let Some(s) = self.qualified.borrow().get(m) {
+            return s.clone();
+        }
+        let s = self.build_qualified_scope(m).map(Rc::new);
+        self.qualified.borrow_mut().insert(m.to_string(), s.clone());
+        s
+    }
+
+    fn build_qualified_scope(&self, m: &str) -> Option<HashMap<String, (String, Sym)>> {
+        let (md, _) = self.module(m)?;
+        let mut out: HashMap<String, (String, Sym)> = HashMap::new();
+        // 1. Inherit exported qualified operators from EXTENDS in declared order.
+        for e in &md.extends {
+            let Some(q) = self.qualified_scope(e) else {
+                continue;
+            };
+            for (k, (op, sym)) in q.iter() {
+                if !sym.local {
+                    out.entry(k.clone())
+                        .or_insert_with(|| (op.clone(), sym.clone()));
+                }
+            }
+        }
+        // 2. Process top-level `Decl::Instance` units in source order (excludes `LET` instances).
+        for d in &md.decls {
+            let Decl::Instance {
+                name,
+                module,
+                local,
+            } = d
+            else {
+                continue;
+            };
+            if name.is_empty() {
+                // Bare INSTANCE imports exported qualified operators from `module`.
+                let Some(q) = self.qualified_scope(module) else {
+                    continue;
+                };
+                for (k, (op, sym)) in q.iter() {
+                    if !sym.local {
+                        let mut sym = sym.clone();
+                        sym.local = *local;
+                        out.entry(k.clone()).or_insert((op.clone(), sym));
+                    }
+                }
+            } else {
+                // Named INSTANCE `I == INSTANCE M` exports `I!op` for every non-local
+                // `SymKind::Definition` in `M` and `I!J!op` for every non-local qualified
+                // definition in `M`. `or_insert` keeps the first binding in SANY order (even if
+                // `LOCAL`, preventing a later non-local duplicate from leaking out).
+                if let Some(target_scope) = self.scope(module) {
+                    for (op, sym) in target_scope.iter() {
+                        if sym.local || sym.kind != SymKind::Definition {
+                            continue;
+                        }
+                        let mut copy = sym.clone();
+                        copy.local = *local;
+                        copy.node = Node::Copied {
+                            by: m.to_string(),
+                            from: sym.node.origin_module().to_string(),
+                        };
+                        out.entry(format!("{name}!{op}"))
+                            .or_insert((op.clone(), copy));
+                    }
+                }
+                if let Some(target_q) = self.qualified_scope(module) {
+                    for (qop, (orig_op, sym)) in target_q.iter() {
+                        if sym.local || sym.kind != SymKind::Definition {
+                            continue;
+                        }
+                        let mut copy = sym.clone();
+                        copy.local = *local;
+                        copy.node = Node::Copied {
+                            by: m.to_string(),
+                            from: sym.node.origin_module().to_string(),
+                        };
+                        out.entry(format!("{name}!{qop}"))
+                            .or_insert((orig_op.clone(), copy));
+                    }
+                }
+            }
+        }
+        Some(out)
     }
 
     /// The names module `m` sees: its own, then those its EXTENDS and bare INSTANCEs bring in,
