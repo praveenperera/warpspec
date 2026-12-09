@@ -92,7 +92,7 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         symmetry: file
             .items
             .iter()
-            .any(|i| matches!(i, Item::Fn(f) if f.sig.ident == "canon")),
+            .any(|i| matches!(i, Item::Fn(f) if ident_str(&f.sig.ident) == "canon")),
         // a generator that predates VIEW support writes neither flag, and lowers no VIEW model
         view: m.consts.contains_key("VIEW") && m.int_const("VIEW")? != 0,
         view_init_error: m.consts.contains_key("INIT_ERROR") && m.int_const("INIT_ERROR")? != 0,
@@ -174,7 +174,7 @@ fn pruned_trace(m: &mut ModuleCx, items: &[Item]) -> R<PrunedTrace> {
         })
         .collect();
     let decoder = |f: &ItemFn| {
-        let n = f.sig.ident.to_string();
+        let n = ident_str(&f.sig.ident);
         n == "pruned_var"
             || n.strip_prefix('u')
                 .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
@@ -182,7 +182,7 @@ fn pruned_trace(m: &mut ModuleCx, items: &[Item]) -> R<PrunedTrace> {
     m.in_trace = true;
     let mut sigs = Vec::new();
     for f in fns.iter().filter(|f| decoder(f)) {
-        let name = f.sig.ident.to_string();
+        let name = ident_str(&f.sig.ident);
         if m.fns.contains_key(&name) {
             return Err(format!("trace::{name} shares the name of a model function"));
         }
@@ -203,7 +203,7 @@ fn pruned_trace(m: &mut ModuleCx, items: &[Item]) -> R<PrunedTrace> {
     }
     // the decoders' names leave the model's functions as they were
     for (f, _) in &sigs {
-        m.fns.remove(&f.sig.ident.to_string());
+        m.fns.remove(&ident_str(&f.sig.ident));
     }
     m.in_trace = false;
     if let Some(e) = failed {
@@ -212,7 +212,10 @@ fn pruned_trace(m: &mut ModuleCx, items: &[Item]) -> R<PrunedTrace> {
     if !funcs.iter().any(|f| f.name == "pruned_var") {
         return Err("the trace module has no pruned_var".into());
     }
-    let init = match fns.iter().find(|f| f.sig.ident == "init_pruned_var") {
+    let init = match fns
+        .iter()
+        .find(|f| ident_str(&f.sig.ident) == "init_pruned_var")
+    {
         Some(f) => init_pruned_ops(f)?,
         None => Vec::new(),
     };
@@ -318,7 +321,7 @@ fn visit_ops(e: &SynExpr, ops: &mut Vec<VisitOp>) -> R<()> {
 
 /// `Kind::Set`, `Kind::Seq`, `Kind::Rec` or `Kind::Fun` as the visitor's kind code
 fn kind_code(p: &syn::Path) -> R<u32> {
-    let segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
+    let segs: Vec<String> = p.segments.iter().map(|s| ident_str(&s.ident)).collect();
     match segs
         .iter()
         .map(String::as_str)
@@ -672,6 +675,9 @@ fn install_live_consts_map(
 
 /// A constant table of the `live` module
 fn table(e: &SynExpr) -> R<Table> {
+    if has_any_cfg(expr_attrs(e)) {
+        return Err("conditional cfg attribute in liveness table is unsupported".into());
+    }
     let list = |es: &mut dyn Iterator<Item = &SynExpr>| es.map(table).collect::<R<_>>();
     Ok(match e {
         SynExpr::Reference(r) => table(&r.expr)?,
@@ -839,7 +845,7 @@ struct ModuleCx {
 
 /// The arena operation a path `gm::name` names, or why it names none
 fn arena_fn(p: &syn::Path) -> Option<R<ArenaFn>> {
-    let segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
+    let segs: Vec<String> = p.segments.iter().map(|s| ident_str(&s.ident)).collect();
     match segs.as_slice() {
         [m, n] if m == "gm" => {
             Some(ArenaFn::from_name(n).ok_or_else(|| format!("unsupported arena call gm::{n}")))
@@ -863,7 +869,7 @@ fn t_of(t: &Ty) -> T {
 /// marks the trace and liveness modules, and the device code has no other cfg
 /// The runtime function a path `rt::name` names
 fn host_fn(p: &syn::Path) -> Option<HostFn> {
-    let segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
+    let segs: Vec<String> = p.segments.iter().map(|s| ident_str(&s.ident)).collect();
     match segs.as_slice() {
         [m, n] if m == "rt" => HostFn::from_name(n),
         _ => None,
@@ -944,11 +950,18 @@ fn is_use_super_glob(u: &syn::ItemUse) -> bool {
     )
 }
 
-/// Whether `attrs` contains any conditional compilation attribute (`#[cfg(...)]` or `#[cfg_attr(...)]`).
+/// Returns the normalized final path segment name of an attribute path (e.g. `#[r#cfg(...)]`,
+/// `#[core::cfg(...)]`, `#[cfg_attr(...)]`).
+fn attr_name(attr: &syn::Attribute) -> Option<String> {
+    attr.path().segments.last().map(|s| ident_str(&s.ident))
+}
+
+/// Whether `attrs` contains any conditional compilation attribute (`#[cfg(...)]`,
+/// `#[r#cfg(...)]`, `#[core::cfg(...)]`, `#[cfg_attr(...)]`, etc.).
 fn has_any_cfg(attrs: &[syn::Attribute]) -> bool {
     attrs
         .iter()
-        .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+        .any(|a| matches!(attr_name(a).as_deref(), Some("cfg" | "cfg_attr")))
 }
 
 /// Whether `attr` is the exact host-only `#[cfg(not(target_arch = "nvptx64"))]`.
@@ -956,19 +969,29 @@ fn is_not_nvptx64_cfg(attr: &syn::Attribute) -> bool {
     let syn::Meta::List(list) = &attr.meta else {
         return false;
     };
-    if !list.path.is_ident("cfg") {
+    if list
+        .path
+        .get_ident()
+        .is_none_or(|id| ident_str(id) != "cfg")
+    {
         return false;
     }
     let Ok(inner) = list.parse_args::<syn::MetaList>() else {
         return false;
     };
-    if !inner.path.is_ident("not") {
+    if inner
+        .path
+        .get_ident()
+        .is_none_or(|id| ident_str(id) != "not")
+    {
         return false;
     }
     let Ok(nv) = inner.parse_args::<syn::MetaNameValue>() else {
         return false;
     };
-    nv.path.is_ident("target_arch")
+    nv.path
+        .get_ident()
+        .is_some_and(|id| ident_str(id) == "target_arch")
         && matches!(
             &nv.value,
             SynExpr::Lit(syn::ExprLit {
@@ -981,19 +1004,54 @@ fn is_not_nvptx64_cfg(attr: &syn::Attribute) -> bool {
 /// Whether `attrs` on `mod live` contains only unconditionally-active attributes or the standard
 /// host-only `#[cfg(not(target_arch = "nvptx64"))]`.
 fn allowed_live_mod_attrs(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().all(|a| {
-        if a.path().is_ident("cfg_attr") {
-            return false;
-        }
-        if a.path().is_ident("cfg") {
-            return is_not_nvptx64_cfg(a);
-        }
-        true
+    attrs.iter().all(|a| match attr_name(a).as_deref() {
+        Some("cfg_attr") => false,
+        Some("cfg") => is_not_nvptx64_cfg(a),
+        _ => true,
     })
 }
 
 fn host_only(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| a.path().is_ident("cfg"))
+    attrs
+        .iter()
+        .any(|a| matches!(attr_name(a).as_deref(), Some("cfg")))
+}
+
+/// Checks whether a `use` tree binds any primitive integer type name (e.g. `i32`, `u64`).
+fn use_tree_shadows_int(tree: &syn::UseTree) -> Option<String> {
+    match tree {
+        syn::UseTree::Path(p) => use_tree_shadows_int(&p.tree),
+        syn::UseTree::Name(n) => {
+            let s = ident_str(&n.ident);
+            Int::from_rust(&s).map(|_| s)
+        }
+        syn::UseTree::Rename(r) => {
+            let s = ident_str(&r.rename);
+            Int::from_rust(&s).map(|_| s)
+        }
+        syn::UseTree::Group(g) => g.items.iter().find_map(use_tree_shadows_int),
+        syn::UseTree::Glob(_) => None,
+    }
+}
+
+/// Checks whether a top-level item shadows a Rust primitive integer type name (`i32`, `u64`, ...),
+/// which would alter resolution of associated constants like `i32::MIN`.
+fn item_shadows_int(item: &Item) -> Option<String> {
+    let check = |id: &syn::Ident| {
+        let s = ident_str(id);
+        Int::from_rust(&s).map(|_| s)
+    };
+    match item {
+        Item::Mod(m) => check(&m.ident),
+        Item::Struct(s) => check(&s.ident),
+        Item::Enum(e) => check(&e.ident),
+        Item::Type(t) => check(&t.ident),
+        Item::Trait(t) => check(&t.ident),
+        Item::Const(c) => check(&c.ident),
+        Item::Static(s) => check(&s.ident),
+        Item::Use(u) => use_tree_shadows_int(&u.tree),
+        _ => None,
+    }
 }
 
 fn ident_of(p: &syn::Path) -> Option<String> {
@@ -1062,6 +1120,9 @@ impl ModuleCx {
     /// two's complement wrapped to `t`, so unsigned division and shifts and a bool's `!` keep
     /// their Rust meaning
     fn eval(&self, e: &SynExpr, t: &T) -> R<i128> {
+        if has_any_cfg(expr_attrs(e)) {
+            return Err("conditional cfg attribute in constant expression is unsupported".into());
+        }
         let int = match t {
             T::Bool => None,
             T::Int(i) => Some(*i),
@@ -1246,6 +1307,16 @@ impl ModuleCx {
         let mut live_items = None;
         let mut init_pruned = None;
         for item in &file.items {
+            if let Some(prim) = item_shadows_int(item) {
+                return Err(format!(
+                    "shadowing primitive integer type `{prim}` is unsupported"
+                ));
+            }
+            if let Item::Const(c) = item
+                && has_any_cfg(&c.attrs)
+            {
+                return Err("conditional cfg attribute on constant is unsupported".into());
+            }
             match item {
                 Item::Mod(md) if ident_str(&md.ident) == "live" => {
                     if !allowed_live_mod_attrs(&md.attrs) {
@@ -1344,9 +1415,15 @@ impl ModuleCx {
         if self.keep_pruned
             && let Some(e) = init_pruned
         {
+            if has_any_cfg(expr_attrs(e)) {
+                return Err("conditional cfg attribute in INIT_PRUNED is unsupported".into());
+            }
             let SynExpr::Reference(r) = e else {
                 return Err("INIT_PRUNED is not a slice".into());
             };
+            if has_any_cfg(expr_attrs(&r.expr)) {
+                return Err("conditional cfg attribute in INIT_PRUNED is unsupported".into());
+            }
             let SynExpr::Array(a) = &*r.expr else {
                 return Err("INIT_PRUNED is not a slice".into());
             };
@@ -1363,10 +1440,18 @@ impl ModuleCx {
 
     fn collect_const(&mut self, c: &ItemConst) -> R<()> {
         let name = ident_str(&c.ident);
+        if has_any_cfg(expr_attrs(&c.expr)) {
+            return Err(format!(
+                "conditional cfg attribute in {name} is unsupported"
+            ));
+        }
         match name.as_str() {
             // Init's states and the names live in the metadata, not the code
             "INIT" => {
                 let words = |e: &SynExpr| -> R<Vec<u64>> {
+                    if has_any_cfg(expr_attrs(e)) {
+                        return Err("conditional cfg attribute in INIT is unsupported".into());
+                    }
                     let SynExpr::Array(words) = e else {
                         return Err("an INIT state is not an array".into());
                     };
@@ -1389,10 +1474,18 @@ impl ModuleCx {
                     // too many states to list, as runs `(first, step, n)`: the n states
                     // `first + i * step`, word by word with wrapping
                     SynExpr::Reference(r) => {
+                        if has_any_cfg(expr_attrs(&r.expr)) {
+                            return Err("conditional cfg attribute in INIT is unsupported".into());
+                        }
                         let SynExpr::Array(runs) = &*r.expr else {
                             return Err("INIT is not an array of runs".into());
                         };
                         for run in &runs.elems {
+                            if has_any_cfg(expr_attrs(run)) {
+                                return Err(
+                                    "conditional cfg attribute in INIT is unsupported".into()
+                                );
+                            }
                             let SynExpr::Tuple(t) = run else {
                                 return Err("an INIT run is not a tuple".into());
                             };
@@ -1421,6 +1514,9 @@ impl ModuleCx {
                 let SynExpr::Reference(r) = &*c.expr else {
                     return Err("INIT_AT is not a slice".into());
                 };
+                if has_any_cfg(expr_attrs(&r.expr)) {
+                    return Err("conditional cfg attribute in INIT_AT is unsupported".into());
+                }
                 let SynExpr::Array(a) = &*r.expr else {
                     return Err("INIT_AT is not a slice".into());
                 };
@@ -1456,10 +1552,21 @@ impl ModuleCx {
                     let SynExpr::Reference(r) = &*c.expr else {
                         return Err("INVARIANT_NAMES is not a slice".into());
                     };
+                    if has_any_cfg(expr_attrs(&r.expr)) {
+                        return Err(
+                            "conditional cfg attribute in INVARIANT_NAMES is unsupported".into(),
+                        );
+                    }
                     let SynExpr::Array(a) = &*r.expr else {
                         return Err("INVARIANT_NAMES is not a slice".into());
                     };
                     for e in &a.elems {
+                        if has_any_cfg(expr_attrs(e)) {
+                            return Err(
+                                "conditional cfg attribute in INVARIANT_NAMES is unsupported"
+                                    .into(),
+                            );
+                        }
                         let SynExpr::Lit(syn::ExprLit {
                             lit: Lit::Str(s), ..
                         }) = e
@@ -1489,6 +1596,9 @@ impl ModuleCx {
 
     /// A constant's value of type `t`
     fn const_val(&self, e: &SynExpr, t: &Ty) -> R<ConstVal> {
+        if has_any_cfg(expr_attrs(e)) {
+            return Err("conditional cfg attribute in constant value is unsupported".into());
+        }
         match (e, t) {
             (SynExpr::Array(a), Ty::Array(et, n)) => {
                 if a.elems.len() as u64 != *n {
@@ -1603,7 +1713,7 @@ fn quote_ty(t: &Type) -> String {
 
 fn pat_name(p: &Pat) -> R<String> {
     match p {
-        Pat::Ident(i) => Ok(i.ident.to_string()),
+        Pat::Ident(i) => Ok(ident_str(&i.ident)),
         Pat::Type(t) => pat_name(&t.pat),
         _ => Err("unsupported pattern".into()),
     }
@@ -1791,7 +1901,7 @@ struct FnCx<'m> {
 
 impl<'m> FnCx<'m> {
     fn lower(m: &'m ModuleCx, f: &ItemFn, sig: &Sig) -> R<Func> {
-        let name = f.sig.ident.to_string();
+        let name = ident_str(&f.sig.ident);
         let ctx = |e: String| format!("{name}: {e}");
         let mut vars = Vec::new();
         for infer in [true, false] {
@@ -1842,7 +1952,7 @@ impl<'m> FnCx<'m> {
                 .collect::<R<Vec<_>>>()
                 .map_err(ctx)?;
             return Ok(Func {
-                name: f.sig.ident.to_string(),
+                name: ident_str(&f.sig.ident),
                 params,
                 sink: sig.sink(),
                 ret: m.lower_ty(&sig.ret).map_err(ctx)?,
@@ -2177,7 +2287,7 @@ impl<'m> FnCx<'m> {
         };
         match pat {
             Pat::Ident(pi) => {
-                let name = pi.ident.to_string();
+                let name = ident_str(&pi.ident);
                 // `let t = &mut place;` binds a reference; `&` of a temporary binds its value,
                 // as does `&` of a path that names a constant rather than a place.
                 if let SynExpr::Reference(r) = strip_parens(&init.expr) {
@@ -2248,7 +2358,7 @@ impl<'m> FnCx<'m> {
                 // every binding gets a fresh name, so no value reads a name bound here
                 for (p, (c, ty)) in pt.elems.iter().zip(vals) {
                     let n = match p {
-                        Pat::Ident(pi) => pi.ident.to_string(),
+                        Pat::Ident(pi) => ident_str(&pi.ident),
                         Pat::Wild(_) => continue,
                         _ => return Err("nested tuple patterns are unsupported".into()),
                     };
@@ -2273,7 +2383,7 @@ impl<'m> FnCx<'m> {
                 });
                 for (j, (p, et)) in pt.elems.iter().zip(&ts).enumerate() {
                     let n = match p {
-                        Pat::Ident(pi) => pi.ident.to_string(),
+                        Pat::Ident(pi) => ident_str(&pi.ident),
                         Pat::Wild(_) => continue,
                         _ => return Err("nested tuple patterns are unsupported".into()),
                     };

@@ -167,6 +167,15 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         ..EmittedFeatures::default()
     };
 
+    let has_canon = m.funcs.iter().any(|f| f.name == "canon");
+    if m.meta.symmetry != has_canon {
+        return Err(if m.meta.symmetry {
+            "meta.symmetry is true, but the module defines no `canon` function; emitted Rust would lose symmetry metadata on re-lowering".into()
+        } else {
+            "meta.symmetry is false, but the module defines a `canon` function; emitted Rust would enable symmetry metadata on re-lowering".into()
+        });
+    }
+
     // Index function signatures (params' Pass modes) so call sites know & / &mut / value.
     let mut fn_passes: HashMap<&str, Vec<Pass>> = HashMap::new();
     let mut reserved_globals: HashSet<String> = HashSet::new();

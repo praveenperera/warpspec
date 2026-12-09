@@ -1835,6 +1835,78 @@ pub fn write_via_ref() -> u32 {
         Value::Int(Int::U32, 2)
     );
 
+    // Raw local & function identifiers (`let x = 1; let r#x = 2; r#x`, `fn r#helper`) normalize
+    // consistently at both definition and reference sites.
+    let raw_local_src = r#"
+pub const W: usize = 1;
+pub type State = [u64; W];
+pub trait Sink { fn generated(&mut self); fn emit(&mut self, s: &State); fn overflow(&mut self); fn pruned(&mut self, c: u32); }
+pub const INIT: [State; 1] = [[0]];
+pub const INIT_GENERATED: u64 = 1;
+pub const CHECK_DEADLOCK: bool = false;
+pub const INVARIANT_NAMES: &[&str] = &[];
+pub const INV_EVAL_ERROR: u32 = 1 << 30;
+pub const INV_OVERFLOW: u32 = 1 << 29;
+pub fn successors<S: Sink>(_s: &State, _sink: &mut S) -> u32 { 0 }
+fn r#helper() -> u32 { let x = 1u32; let r#x = 2u32; r#x }
+pub fn invariants_hold(_s: &State) -> u32 { helper() }
+pub fn fingerprint(s: &State) -> u64 { s[0] }
+"#;
+    let rl_mod = lower(raw_local_src).expect("lower raw local/fn identifiers");
+    let rl_it = Interp::new(&rl_mod).unwrap();
+    assert_eq!(
+        rl_it
+            .call(
+                "invariants_hold",
+                &mut [Value::Array(vec![Value::Int(Int::U64, 0)])],
+                None
+            )
+            .unwrap(),
+        Value::Int(Int::U32, 2)
+    );
+
+    // Raw attribute `#[r#cfg(any())]` on a statement and `#[cfg(any())]` inside `INIT` must
+    // both be rejected.
+    let raw_cfg_src = raw_local_src.replace(
+        "let x = 1u32; let r#x = 2u32; r#x",
+        "let x = 0u32; #[r#cfg(any())] let x = 1u32; x",
+    );
+    assert!(
+        lower(&raw_cfg_src).is_err(),
+        "#[r#cfg(any())] on let statement must be rejected"
+    );
+    let init_cfg_src = raw_local_src.replace(
+        "pub const INIT: [State; 1] = [[0]];",
+        "pub const INIT: [State; 1] = [#[cfg(any())] [1], [0]];",
+    );
+    assert!(
+        lower(&init_cfg_src).is_err(),
+        "#[cfg(any())] inside INIT array must be rejected"
+    );
+
+    // Shadowing a primitive integer type (`mod i32 { pub const MIN: ... }`) must be rejected so
+    // `i32::MIN` patterns can never disagree with Rust name resolution.
+    let mod_i32_src = format!(
+        "mod i32 {{ pub const MIN: core::primitive::i32 = 0; }}\n{}",
+        raw_local_src.replace(
+            "pub fn invariants_hold(_s: &State) -> u32 { helper() }",
+            "pub fn invariants_hold(_s: &State) -> u32 { match 0i32 { i32::MIN => 1, _ => 0 } }",
+        )
+    );
+    assert!(
+        lower(&mod_i32_src).is_err(),
+        "mod i32 shadowing primitive i32 must be rejected"
+    );
+
+    // `meta.symmetry = true` without a `canon` function must be refused by `emit_rust` instead
+    // of silently dropping `meta.symmetry` on re-lowering.
+    let mut sym_no_canon = min_mod.clone();
+    sym_no_canon.meta.symmetry = true;
+    assert!(
+        emit_rust(&sym_no_canon).is_err(),
+        "emit_rust must refuse meta.symmetry=true when no canon function is defined"
+    );
+
     // Neither `lir::c::emit` nor `Interp::new` may bind a live-only `invariants_hold` as the safety check.
     let mut mb_live_only_inv = ModuleBuilder::new();
     mb_live_only_inv

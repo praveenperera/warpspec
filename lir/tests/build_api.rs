@@ -1380,6 +1380,12 @@ fn builder_rejects_all_malformed_constructs() {
         }),
         Err(BuildError::MissingReturn { ref func, .. }) if func == "break_ret"
     ));
+    // Empty-tuple `Ty::Tuple(vec![])` fallthrough is rejected too (matching `Interp::eval`,
+    // which only permits implicit fallthrough for `Ty::Unit`).
+    assert!(matches!(
+        mb_fallthrough.func("empty_tuple_ret", Ty::Tuple(vec![]), false, |_fb| Ok(())),
+        Err(BuildError::MissingReturn { ref func, .. }) if func == "empty_tuple_ret"
+    ));
     // Unit function with an empty body is still accepted.
     assert!(
         mb_fallthrough

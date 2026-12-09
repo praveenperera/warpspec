@@ -2876,7 +2876,7 @@ impl<'m> FnBuilder<'m> {
 
     fn finish(self) -> BuildResult<Func> {
         let body = Block { stmts: self.stmts };
-        if !self.state.ret.is_unit() && !block_diverges(&body) {
+        if !matches!(self.state.ret, Ty::Unit) && !block_diverges(&body) {
             return Err(BuildError::MissingReturn {
                 func: self.state.name,
                 ret: self.state.ret,
