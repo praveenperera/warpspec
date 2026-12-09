@@ -195,7 +195,13 @@ impl<'p> Machine<'p> {
         }
         if matches!(
             bi,
-            Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime
+            Bi::TlcGet
+                | Bi::TlcSet
+                | Bi::TlcGetAndSet
+                | Bi::RandomElement
+                | Bi::Print
+                | Bi::PrintT
+                | Bi::JavaTime
         ) {
             match self.effects.get() {
                 Effects::Run => {}
@@ -327,16 +333,18 @@ impl<'p> Machine<'p> {
                     let ma = Members::of(&a, budget)?;
                     let mb = Members::of(&b, budget)?;
                     // union's distinct count is at least max(|a|, |b|), so reject huge sides early
-                    budget.check_set_size(ma.len() as u64)?;
-                    budget.check_set_size(mb.len() as u64)?;
-                    let mut xs = Vec::with_capacity(ma.len().saturating_add(mb.len()).min(16_384));
+                    budget.check_set_size(ma.len().min(u64::MAX as u128) as u64)?;
+                    budget.check_set_size(mb.len().min(u64::MAX as u128) as u64)?;
+                    let mut xs = Vec::with_capacity(
+                        (ma.len().saturating_add(mb.len())).min(16_384) as usize,
+                    );
                     for i in 0..ma.len() {
                         budget.tick()?;
-                        budget.push(&mut xs, ma.get(i))?;
+                        budget.push(&mut xs, ma.get(i, budget)?)?;
                     }
                     for i in 0..mb.len() {
                         budget.tick()?;
-                        let x = mb.get(i);
+                        let x = mb.get(i, budget)?;
                         // TLC's Reducible.cup checks `!this.member(elem)` before adding,
                         // raising cross-kind comparison errors when both sides are nonempty
                         if !value::member(&x, &a, budget).map_err(Fault::demote_module)? {
@@ -355,87 +363,11 @@ impl<'p> Machine<'p> {
             }
             Bi::Intersect => {
                 let (a, b) = (ev(0)?, ev(1)?);
-                // TLC dispatches \cap on the first Reducible operand, then on the first
-                // enumerable set, so `0 \cap {}` iterates `{}` and returns `{}` without
-                // rejecting `0`
-                // an unsorted set enumeration is a SetEnumValue, Reducible like any other
-                let red = |v: &Value| is_reducible(v) || value::unsorted_enum(v).is_some();
-                // a Reducible operand lists the intersection into a ValueVec, which
-                // -maxSetSize bounds; without one TLC keeps a lazy SetCapValue
-                let reducible = red(&a) || red(&b);
-                let origin = (!reducible).then(|| Origin::Cap(a.clone(), b.clone()));
-                // SetCapValue's enumerator lists the left operand where TLC's class for it is
-                // Enumerable and the right one otherwise, even where listing it fails
-                let (small, other) = if red(&a) {
-                    (a, b)
-                } else if red(&b) {
-                    (b, a)
-                } else if tlc_enumerable(&a) || !tlc_enumerable(&b) {
-                    (a, b)
-                } else {
-                    (b, a)
-                };
-                let budget = self.budget();
-                // SetEnumValue.cap walks an unsorted enumeration in the order written and
-                // keeps what it picks unsorted
-                let written = value::unsorted_enum(&small).cloned();
-                let ms = match &written {
-                    Some(xs) => Members::Walk(xs.clone()),
-                    None => listing(Members::of(&small, budget), reducible, "S \\cap T")?,
-                };
-                let mut out = Vec::new();
-                for i in 0..ms.len() {
-                    budget.tick()?;
-                    let x = ms.get(i);
-                    let r = value::member(&x, &other, budget).map_err(Fault::demote_module);
-                    if listing(r, reducible, "S \\cap T")? {
-                        budget.push(&mut out, x)?;
-                        if reducible {
-                            budget.check_set_size(out.len() as u64)?;
-                        }
-                    }
-                }
-                match origin {
-                    Some(origin) => ms.unreduced(out, origin, budget),
-                    None if written.is_some() => Value::enumeration(out, budget),
-                    None => ms.subset(out, budget),
-                }
+                self.builtin_intersect_vals(a, b)
             }
             Bi::SetMinus => {
                 let (a, b) = (ev(0)?, ev(1)?);
-                if matches!(&a, Value::Lazy(l) if is_unlisted(l)) {
-                    return Ok(Value::Lazy(Rc::new(Lazy::Diff(a, b))));
-                }
-                // a Reducible `a` lists the difference into a ValueVec, which -maxSetSize
-                // bounds; any other `a` TLC keeps as a lazy SetDiffValue
-                let written = value::unsorted_enum(&a).cloned();
-                let reducible = is_reducible(&a) || written.is_some();
-                let budget = self.budget();
-                // SetEnumValue.diff walks an unsorted enumeration in the order written and
-                // keeps what it picks unsorted
-                let ma = match &written {
-                    Some(xs) => Members::Walk(xs.clone()),
-                    None => listing(Members::of(&a, budget), reducible, "S \\ T")?,
-                };
-                let mut out = Vec::new();
-                for i in 0..ma.len() {
-                    budget.tick()?;
-                    let x = ma.get(i);
-                    let r = value::member(&x, &b, budget).map_err(Fault::demote_module);
-                    if !listing(r, reducible, "S \\ T")? {
-                        budget.push(&mut out, x)?;
-                        if reducible {
-                            budget.check_set_size(out.len() as u64)?;
-                        }
-                    }
-                }
-                if written.is_some() {
-                    return Value::enumeration(out, budget);
-                }
-                if reducible {
-                    return ma.subset(out, budget);
-                }
-                ma.unreduced(out, Origin::Diff(a, b), budget)
+                self.builtin_set_minus_vals(a, b)
             }
             Bi::Subseteq => {
                 let (a, b) = (ev(0)?, ev(1)?);
@@ -444,43 +376,7 @@ impl<'p> Machine<'p> {
             Bi::Subset => subset_of(ev(0)?),
             Bi::BigUnion => {
                 let s = ev(0)?;
-                let budget = self.budget();
-                // TLC's UnionValue.union merges a set enumeration of set enumerations at
-                // once, adding each member it does not hold yet to a ValueVec, so
-                // -maxSetSize bounds the union without repeats; any other UNION it keeps as
-                // a lazy UnionValue
-                let combine =
-                    matches!(&s, Value::Set(xs) if xs.iter().all(|m| matches!(m, Value::Set(_))));
-                let ms = Members::of(&s, budget)?;
-                let mut xs = Vec::new();
-                let mut nonempty_sets = 0usize;
-                for i in 0..ms.len() {
-                    budget.tick()?;
-                    let m = ms.get(i);
-                    let mm = Members::of(&m, budget)?;
-                    if mm.len() > 0 {
-                        nonempty_sets += 1;
-                    }
-                    for j in 0..mm.len() {
-                        budget.tick()?;
-                        budget.push(&mut xs, mm.get(j))?;
-                    }
-                }
-                if !combine {
-                    // a lazy UnionValue walks each member's members in turn, repeats and all,
-                    // and lists that walk to normalize it
-                    let sorted = value::strictly_sorted(&xs, budget)?;
-                    return Ok(Value::unreduced_walk(
-                        budget.items(xs)?,
-                        sorted,
-                        Origin::Union(s),
-                    ));
-                }
-                let union = Value::set_unsized(xs, budget, nonempty_sets >= 2)?;
-                if let Value::Set(u) = &union {
-                    budget.check_set_size(u.len() as u64)?;
-                }
-                Ok(union)
+                self.builtin_big_union_val(s)
             }
             Bi::Domain => ev(0)?.domain(self.budget()),
             Bi::Seq => {
@@ -798,8 +694,75 @@ impl<'p> Machine<'p> {
             | Bi::SelectInSubSeq
             | Bi::SelectLastInSeq
             | Bi::SelectLastInSubSeq
-            | Bi::RemoveFirstMatch => self.java_method(bi, args, env, cx),
+            | Bi::RemoveFirstMatch
+            | Bi::FoldBag
+            | Bi::TlcGetAndSet => self.java_method(bi, args, env, cx),
+            Bi::DotDiGraph => self.dot_di_graph(args, env, cx),
         }
+    }
+
+    /// `GraphViz!DotDiGraph(G, VL(_), EL(_))` as TLC's Java override computes it:
+    /// `"digraph MyGraph {"`, then each node `n \in G.node` as `{fp64(n)}[label={VL(n)}];`,
+    /// then each edge `<<u, v>> \in G.edge` as `{fp64(u)}->{fp64(v)}[label={EL(e)}];`, then `"}"`.
+    fn dot_di_graph(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let g = self.eval(&args[0], env, cx)?;
+        let vl = self.closure_of(&args[1], env)?;
+        let el = self.closure_of(&args[2], env)?;
+        let budget = self.budget();
+        let i = &self.prog.interner;
+        let Value::Rec(fs) = &g else {
+            return Err(Fault::eval(format!(
+                "DotDiGraph: first argument {g} is not a graph record"
+            )));
+        };
+        let field = |n: &str| {
+            let a = i.get(n)?;
+            fs.iter().find(|(k, _)| *k == a).map(|(_, v)| v)
+        };
+        let (Some(nodes_val), Some(edges_val)) = (field("node"), field("edge")) else {
+            return Err(Fault::eval(format!(
+                "DotDiGraph: graph record {g} must have 'node' and 'edge' fields"
+            )));
+        };
+        if self.prog.fp.is_none() {
+            self.drew.set(true);
+        }
+        let fp64 = crate::fp64::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)));
+        let mv_idx = |name: &str| self.model_index(name);
+        let nodes = nodes_val.members(budget)?;
+        let edges = edges_val.members(budget)?;
+        let mut out = String::from("digraph MyGraph {");
+        for n in nodes.iter() {
+            budget.tick()?;
+            let id = fp64.fingerprint(n, &mv_idx, budget)?;
+            let label = self.apply_closure(&vl, vec![n.clone()], cx)?;
+            let piece = format!("{id}[label={label}];");
+            budget.reserve_str(&mut out, piece.len())?;
+            out.push_str(&piece);
+        }
+        for e in edges.iter() {
+            budget.tick()?;
+            let Value::Seq(pair, _) = e else {
+                return Err(Fault::eval(format!(
+                    "DotDiGraph: edge {e} is not a pair <<from, to>>"
+                )));
+            };
+            if pair.len() != 2 {
+                return Err(Fault::eval(format!(
+                    "DotDiGraph: edge {e} is not a pair <<from, to>>"
+                )));
+            }
+            let u = fp64.fingerprint(&pair[0], &mv_idx, budget)?;
+            let v = fp64.fingerprint(&pair[1], &mv_idx, budget)?;
+            let label = self.apply_closure(&el, vec![e.clone()], cx)?;
+            let piece = format!("{u}->{v}[label={label}];");
+            budget.reserve_str(&mut out, piece.len())?;
+            out.push_str(&piece);
+        }
+        budget.reserve_str(&mut out, 1)?;
+        out.push('}');
+        budget.admit(out.len() as u64)?;
+        Ok(Value::Str(i.atom(&out)))
     }
 
     /// A CommunityModules operator TLC overrides with a Java method taking an operator: TLC
@@ -834,7 +797,13 @@ impl<'p> Machine<'p> {
         match (bi, vals.as_slice()) {
             (Bi::FoldSet, [base, set]) => {
                 let xs = java_enumerable(set, name, budget)?;
-                self.fold_right_to_left(op, base.clone(), (0..xs.len()).map(|i| xs.get(i)), cx)
+                let mut acc = base.clone();
+                for i in 0..xs.len() {
+                    budget.tick()?;
+                    let x = xs.get(i, budget)?;
+                    acc = self.apply_closure(op, vec![x, acc], cx)?;
+                }
+                Ok(acc)
             }
             (Bi::FoldFunction | Bi::FoldSeq, [base, fun]) => {
                 // FoldSeq's method is FoldFunction's, whose message it raises
@@ -941,6 +910,46 @@ impl<'p> Machine<'p> {
                 }
                 self.select_first(op, &xs, at, name, cx)
             }
+            (Bi::FoldBag, [base, bag]) => {
+                let Some(entries) = bag.graph(budget)? else {
+                    return Err(arg_error("third", name, "bag", bag));
+                };
+                for (_, mult) in &entries {
+                    if !matches!(mult, Value::Int(n) if *n > 0) {
+                        return Err(arg_error("third", name, "bag", bag));
+                    }
+                }
+                let mut acc = base.clone();
+                for (k, mult) in entries {
+                    let Value::Int(count) = mult else {
+                        unreachable!();
+                    };
+                    for _ in 0..count {
+                        budget.tick()?;
+                        acc = self.apply_closure(op, vec![acc, k.clone()], cx)?;
+                    }
+                }
+                Ok(acc)
+            }
+            (Bi::TlcGetAndSet, [key, val, default_val]) => match key {
+                Value::Int(k) if *k >= 0 => {
+                    let old = self
+                        .regs
+                        .borrow()
+                        .get(k)
+                        .cloned()
+                        .unwrap_or_else(|| default_val.clone());
+                    let new = self.apply_closure(op, vec![old.clone(), val.clone()], cx)?;
+                    self.regs.borrow_mut().insert(*k, new);
+                    Ok(old)
+                }
+                Value::Int(k) => Err(Fault::eval(format!(
+                    "The first argument of TLCGetAndSet should be a nonnegative integer, but instead it is:\n{k}"
+                ))),
+                v => Err(Fault::eval(format!(
+                    "The first argument of TLCGetAndSet should be a nonnegative integer, but instead it is:\n{v}"
+                ))),
+            },
             (Bi::RemoveFirstMatch, [seq]) => {
                 let xs = java_tuple(seq, "first", name)?;
                 let mut out = budget.vec(xs.len())?;
@@ -962,21 +971,110 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// `op(x, acc)` for each `x` of `xs` in turn, from `base`, as TLC's Java folds over a set
-    /// or a function's domain: the first element innermost
-    fn fold_right_to_left(
-        &self,
-        op: &Closure<'p>,
-        base: Value,
-        xs: impl Iterator<Item = Value>,
-        cx: &Ctx,
-    ) -> R<Value> {
-        let mut acc = base;
-        for x in xs {
-            self.budget().tick()?;
-            acc = self.apply_closure(op, vec![x, acc], cx)?;
+    /// `S \cap T` on evaluated operands `a` and `b`
+    pub(crate) fn builtin_intersect_vals(&self, a: Value, b: Value) -> R<Value> {
+        let red = |v: &Value| is_reducible(v) || value::unsorted_enum(v).is_some();
+        let reducible = red(&a) || red(&b);
+        let origin = (!reducible).then(|| Origin::Cap(a.clone(), b.clone()));
+        let (small, other) = if red(&a) {
+            (a, b)
+        } else if red(&b) {
+            (b, a)
+        } else if tlc_enumerable(&a) || !tlc_enumerable(&b) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let budget = self.budget();
+        let written = value::unsorted_enum(&small).cloned();
+        let ms = match &written {
+            Some(xs) => Members::Walk(xs.clone()),
+            None => listing(Members::of(&small, budget), reducible, "S \\cap T")?,
+        };
+        let mut out = Vec::new();
+        for i in 0..ms.len() {
+            budget.tick()?;
+            let x = ms.get(i, budget)?;
+            let r = value::member(&x, &other, budget).map_err(Fault::demote_module);
+            if listing(r, reducible, "S \\cap T")? {
+                budget.push(&mut out, x)?;
+                if reducible {
+                    budget.check_set_size(out.len() as u64)?;
+                }
+            }
         }
-        Ok(acc)
+        match origin {
+            Some(origin) => ms.unreduced(out, origin, budget),
+            None if written.is_some() => Value::enumeration(out, budget),
+            None => ms.subset(out, budget),
+        }
+    }
+
+    /// `S \ T` on evaluated operands `a` and `b`
+    pub(crate) fn builtin_set_minus_vals(&self, a: Value, b: Value) -> R<Value> {
+        if matches!(&a, Value::Lazy(l) if is_unlisted(l)) {
+            return Ok(Value::Lazy(Rc::new(Lazy::Diff(a, b))));
+        }
+        let written = value::unsorted_enum(&a).cloned();
+        let reducible = is_reducible(&a) || written.is_some();
+        let budget = self.budget();
+        let ma = match &written {
+            Some(xs) => Members::Walk(xs.clone()),
+            None => listing(Members::of(&a, budget), reducible, "S \\ T")?,
+        };
+        let mut out = Vec::new();
+        for i in 0..ma.len() {
+            budget.tick()?;
+            let x = ma.get(i, budget)?;
+            let r = value::member(&x, &b, budget).map_err(Fault::demote_module);
+            if !listing(r, reducible, "S \\ T")? {
+                budget.push(&mut out, x)?;
+                if reducible {
+                    budget.check_set_size(out.len() as u64)?;
+                }
+            }
+        }
+        if written.is_some() {
+            return Value::enumeration(out, budget);
+        }
+        if reducible {
+            return ma.subset(out, budget);
+        }
+        ma.unreduced(out, Origin::Diff(a, b), budget)
+    }
+
+    /// `UNION s` on evaluated operand `s`
+    pub(crate) fn builtin_big_union_val(&self, s: Value) -> R<Value> {
+        let budget = self.budget();
+        let combine = matches!(&s, Value::Set(xs) if xs.iter().all(|m| matches!(m, Value::Set(_))));
+        let ms = Members::of(&s, budget)?;
+        let mut xs = Vec::new();
+        let mut nonempty_sets = 0usize;
+        for i in 0..ms.len() {
+            budget.tick()?;
+            let m = ms.get(i, budget)?;
+            let mm = Members::of(&m, budget)?;
+            if mm.len() > 0 {
+                nonempty_sets += 1;
+            }
+            for j in 0..mm.len() {
+                budget.tick()?;
+                budget.push(&mut xs, mm.get(j, budget)?)?;
+            }
+        }
+        if !combine {
+            let sorted = value::strictly_sorted(&xs, budget)?;
+            return Ok(Value::unreduced_walk(
+                budget.items(xs)?,
+                sorted,
+                Origin::Union(s),
+            ));
+        }
+        let union = Value::set_unsized(xs, budget, nonempty_sets >= 2)?;
+        if let Value::Set(u) = &union {
+            budget.check_set_size(u.len() as u64)?;
+        }
+        Ok(union)
     }
 
     /// TLC's `foldFunctionOnSet`: `op(fun[k], acc)` for each key `k` of `keys` in turn, each
@@ -989,10 +1087,12 @@ impl<'p> Machine<'p> {
         keys: &Members,
         cx: &Ctx,
     ) -> R<Value> {
+        let budget = self.budget();
         let mut acc = base;
         for i in 0..keys.len() {
-            self.budget().tick()?;
-            let item = crate::eval::apply(fun, &keys.get(i), self.budget())?;
+            budget.tick()?;
+            let key = keys.get(i, budget)?;
+            let item = crate::eval::apply(fun, &key, budget)?;
             acc = self.apply_closure(op, vec![item, acc], cx)?;
         }
         Ok(acc)
@@ -1064,7 +1164,11 @@ fn java_function(v: &Value, which: &str, name: &str) -> R<()> {
 /// The slot of the operator argument of the Java override `bi`
 fn java_op_slot(bi: Bi) -> usize {
     match bi {
-        Bi::Quantify | Bi::SelectInSeq | Bi::SelectLastInSeq | Bi::RemoveFirstMatch => 1,
+        Bi::Quantify
+        | Bi::SelectInSeq
+        | Bi::SelectLastInSeq
+        | Bi::RemoveFirstMatch
+        | Bi::TlcGetAndSet => 1,
         Bi::SelectInSubSeq | Bi::SelectLastInSubSeq => 3,
         _ => 0,
     }
@@ -1087,6 +1191,9 @@ fn java_name(bi: Bi) -> &'static str {
         Bi::SelectLastInSeq => "SelectLastInSeq",
         Bi::SelectLastInSubSeq => "SelectLastInSubSeq",
         Bi::RemoveFirstMatch => "RemoveFirstMatch",
+        Bi::FoldBag => "FoldBag",
+        Bi::TlcGetAndSet => "TLCGetAndSet",
+        Bi::DotDiGraph => "DotDiGraph",
         _ => "an operator",
     }
 }
@@ -1114,6 +1221,8 @@ fn java_signature(bi: Bi) -> String {
         Bi::SelectLastInSeq => ("SequencesExt", "selectLastInSeq", &[V, OP]),
         Bi::SelectLastInSubSeq => ("SequencesExt", "SelectLastInSubSeq", &[V, V, V, OP]),
         Bi::RemoveFirstMatch => ("SequencesExt", "removeFirstMatch", &[V, OP]),
+        Bi::FoldBag => ("BagsExt", "foldBag", &[OP, V, V]),
+        Bi::TlcGetAndSet => ("TLCExt", "tlcGetAndSet", &[V, OP, V, V]),
         _ => return format!("{bi:?}"),
     };
     format!(

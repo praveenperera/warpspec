@@ -89,6 +89,9 @@ pub enum Bi {
     SelectLastInSeq,
     SelectLastInSubSeq,
     RemoveFirstMatch,
+    FoldBag,
+    TlcGetAndSet,
+    DotDiGraph,
     /// An operator TLC computes in Java, as the Java does
     Java(crate::java::Java),
 }
@@ -154,6 +157,9 @@ pub struct OpDef {
     pub least_level: u8,
     /// What an INSTANCE substitution's pure, state-level definition keeps between uses
     pub(crate) subst: Option<crate::eval::SubstMemo>,
+    /// What a pure state-level 0-arg definition reading a subset of state variables keeps
+    /// between calls with identical values of those variables
+    pub(crate) state_memo: Option<crate::eval::StateMemo>,
     /// For each parameter, whether evaluating the body reads it at most once
     pub read_once: Vec<bool>,
 }

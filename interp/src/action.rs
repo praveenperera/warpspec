@@ -374,9 +374,11 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     fn assign_each(&mut self, i: u32, set: &Value, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
         // each member is made as it is assigned, so a limit stops the walk
         self.m.walk_shared(set)?;
-        let ms = Members::of(set, self.m.budget())?;
+        let budget = self.m.budget();
+        let ms = Members::of(set, budget)?;
         for j in 0..ms.len() {
-            if !self.assign(i, ms.get(j), k, act)? {
+            let x = ms.get(j, budget)?;
+            if !self.assign(i, x, k, act)? {
                 return Ok(false);
             }
         }

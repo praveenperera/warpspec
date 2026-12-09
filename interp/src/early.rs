@@ -138,6 +138,8 @@ pub(crate) fn pure(bi: Bi) -> bool {
         | Bi::PrintT
         | Bi::TlcGet
         | Bi::TlcSet
+        | Bi::TlcGetAndSet
+        | Bi::DotDiGraph
         | Bi::JavaTime
         | Bi::RandomElement
         | Bi::Any => false,
@@ -196,7 +198,8 @@ pub(crate) fn pure(bi: Bi) -> bool {
         | Bi::SelectInSubSeq
         | Bi::SelectLastInSeq
         | Bi::SelectLastInSubSeq
-        | Bi::RemoveFirstMatch => true,
+        | Bi::RemoveFirstMatch
+        | Bi::FoldBag => true,
     }
 }
 

@@ -136,6 +136,89 @@ impl<'p> Recorder<'p> {
         Ok(())
     }
 
+    /// Evaluates the liveness state atoms for `t` under `plan`, returning `sw` bit-words.
+    pub fn eval_state_bits(m: &Machine<'p>, plan: &Plan<'p>, t: &List<Value>) -> R<Vec<u64>> {
+        let sw = plan.state.len().div_ceil(64).max(1);
+        let mut bits = vec![0u64; sw];
+        for &k in &plan.used_state {
+            if eval_state(m, &plan.state[k], t)? {
+                bits[k / 64] |= 1 << (k % 64);
+            }
+        }
+        Ok(bits)
+    }
+
+    /// Evaluates the liveness step atoms for `(s, tv)` under `plan`, returning `ew` bit-words.
+    pub fn eval_step_bits(
+        m: &Machine<'p>,
+        plan: &Plan<'p>,
+        s: &List<Value>,
+        tv: &List<Value>,
+    ) -> R<Vec<u64>> {
+        let ew = plan.step.len().div_ceil(64).max(1);
+        let mut bits = vec![0u64; ew];
+        for &k in &plan.used_step {
+            if eval_step(m, &plan.step[k], s, tv)? {
+                bits[k / 64] |= 1 << (k % 64);
+            }
+        }
+        Ok(bits)
+    }
+
+    /// Records state `id` using precomputed state-atom bit words (parallel BFS commit).
+    pub fn push_state_bits(
+        &mut self,
+        m: &Machine<'p>,
+        id: u32,
+        t: &List<Value>,
+        initial: bool,
+        bits: &[u64],
+    ) -> R<()> {
+        debug_assert_eq!(id as usize, self.states.len());
+        debug_assert_eq!(bits.len(), self.sw);
+        self.room(m, 1, 0)?;
+        self.states.push_within_capacity(t.clone());
+        if initial {
+            self.init.push_within_capacity(id);
+        }
+        let at = self.sbits.len();
+        self.sbits.resize(at + self.sw, 0, Some(&m.memory), || {
+            format!("the liveness graph of {} states", self.states.len())
+        })?;
+        for (i, &w) in bits.iter().enumerate() {
+            self.sbits[at + i] = w;
+        }
+        Ok(())
+    }
+
+    /// Records state `from`'s deduplicated outgoing edges using precomputed step-atom bits
+    /// (parallel BFS commit; non-VIEW graphs only).
+    pub fn push_expanded_bits(
+        &mut self,
+        m: &Machine<'p>,
+        from: u32,
+        edges: Vec<(u32, Option<Label>, Vec<u64>)>,
+    ) -> R<()> {
+        debug_assert!(!self.view);
+        debug_assert_eq!(from as usize + 1, self.off.len());
+        let edge_count = edges.len();
+        self.room(m, 1, edge_count)?;
+        for (t, label, bits) in edges {
+            debug_assert_eq!(bits.len(), self.ew);
+            let at = self.ebits.len();
+            self.ebits.resize(at + self.ew, 0, Some(&m.memory), || {
+                format!("the liveness graph of {} states", self.states.len())
+            })?;
+            for (i, &w) in bits.iter().enumerate() {
+                self.ebits[at + i] = w;
+            }
+            self.dst.push_within_capacity(t);
+            self.labels.push_within_capacity(label);
+        }
+        self.off.push_within_capacity(self.dst.len());
+        Ok(())
+    }
+
     /// Records state `id`, the search's newest, and evaluates its atoms
     pub fn state(&mut self, m: &Machine<'p>, id: u32, t: &List<Value>, initial: bool) -> R<()> {
         debug_assert_eq!(id as usize, self.states.len());

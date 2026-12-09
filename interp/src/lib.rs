@@ -30,12 +30,15 @@ mod early;
 mod error;
 mod eval;
 mod formats;
+mod fp64;
 mod ir;
 mod java;
 mod list;
 mod live;
 mod load;
 mod memory;
+mod par;
+mod tlc_bin;
 mod value;
 
 use std::path::{Path, PathBuf};

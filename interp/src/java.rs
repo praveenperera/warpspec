@@ -104,6 +104,22 @@ pub enum Java {
     /// SequencesExt's LongestCommonPrefix, which TLC's Java computes over the set as it
     /// normalizes it, where its definition CHOOSEs among every common prefix
     LongestCommonPrefix,
+    IsABag,
+    AssertError,
+    TlcDefer,
+    TlcCache,
+    TlcFp,
+    PickSuccessor,
+    TlcTrace,
+    CounterExample,
+    ToTrace,
+    IoSerialize,
+    IoDeserialize,
+    RandomSubset,
+    RandomSetOfSubsets,
+    TestRandomSetOfSubsets,
+    RandomSubsetSet,
+    RandomSetOfSubsetsSet,
 }
 
 /// What evaluating an operator does beyond computing its value
@@ -170,6 +186,37 @@ const TABLE: &[(&str, &str, Java, usize)] = &[
         1,
     ),
     ("VectorClocks", "CausalOrder", Java::CausalOrder, 4),
+    ("Bags", "IsABag", Java::IsABag, 1),
+    ("TLCExt", "AssertError", Java::AssertError, 2),
+    ("TLCExt", "TLCDefer", Java::TlcDefer, 1),
+    ("TLCExt", "TLCCache", Java::TlcCache, 2),
+    ("TLCExt", "TLCFP", Java::TlcFp, 1),
+    ("TLCExt", "PickSuccessor", Java::PickSuccessor, 1),
+    ("TLCExt", "Trace", Java::TlcTrace, 0),
+    ("TLCExt", "CounterExample", Java::CounterExample, 0),
+    ("TLCExt", "ToTrace", Java::ToTrace, 1),
+    ("IOUtils", "IOSerialize", Java::IoSerialize, 3),
+    ("IOUtils", "IODeserialize", Java::IoDeserialize, 2),
+    ("Randomization", "RandomSubset", Java::RandomSubset, 2),
+    (
+        "Randomization",
+        "RandomSetOfSubsets",
+        Java::RandomSetOfSubsets,
+        3,
+    ),
+    (
+        "Randomization",
+        "TestRandomSetOfSubsets",
+        Java::TestRandomSetOfSubsets,
+        3,
+    ),
+    ("Randomization", "RandomSubsetSet", Java::RandomSubsetSet, 3),
+    (
+        "Randomization",
+        "RandomSetOfSubsetsSet",
+        Java::RandomSetOfSubsetsSet,
+        4,
+    ),
 ];
 
 impl Java {
@@ -210,15 +257,41 @@ impl Java {
         use Java::*;
         match self {
             Atoi | ToCbor | ChiSquare | SetToSeq | SetToSeqs | NodeOfRingNetwork | PointOnLine
-            | DyadicReduce | ConnectedComponents | LongestCommonPrefix => true,
+            | DyadicReduce | ConnectedComponents | LongestCommonPrefix | IsABag | TlcDefer => true,
             // these build strings the check may not have interned yet, or apply operators
-            // that may
+            // that may, or depend on `-fp` / search state
             ToJson | ToJsonArray | ToJsonObject | FromCbor | SvgElemToString | TlcModelValue
-            | CausalOrder => false,
-            IoEnv | IoEnvField | IoEnvHas | IoExec | IoEnvExec | IoExecTemplate
-            | IoEnvExecTemplate | Serialize | Deserialize | CsvWrite | CsvWriteRecord | CsvRead
-            | CsvRecords | JsonSerialize | JsonDeserialize | NdJsonSerialize
-            | NdJsonDeserialize | CborSerialize | CborDeserialize | TlcGetOrDefault => false,
+            | CausalOrder | AssertError | TlcFp | CounterExample | ToTrace => false,
+            IoEnv
+            | IoEnvField
+            | IoEnvHas
+            | IoExec
+            | IoEnvExec
+            | IoExecTemplate
+            | IoEnvExecTemplate
+            | Serialize
+            | Deserialize
+            | CsvWrite
+            | CsvWriteRecord
+            | CsvRead
+            | CsvRecords
+            | JsonSerialize
+            | JsonDeserialize
+            | NdJsonSerialize
+            | NdJsonDeserialize
+            | CborSerialize
+            | CborDeserialize
+            | TlcGetOrDefault
+            | TlcCache
+            | PickSuccessor
+            | TlcTrace
+            | IoSerialize
+            | IoDeserialize
+            | RandomSubset
+            | RandomSetOfSubsets
+            | TestRandomSetOfSubsets
+            | RandomSubsetSet
+            | RandomSetOfSubsetsSet => false,
         }
     }
 
@@ -227,15 +300,24 @@ impl Java {
         use Java::*;
         match self {
             IoEnv | IoEnvField | IoEnvHas | Deserialize | CsvRead | CsvRecords
-            | JsonDeserialize | NdJsonDeserialize | CborDeserialize => Reach::Reads,
+            | JsonDeserialize | NdJsonDeserialize | CborDeserialize | IoDeserialize => Reach::Reads,
             Serialize | CsvWrite | CsvWriteRecord | JsonSerialize | NdJsonSerialize
-            | CborSerialize => Reach::Writes,
+            | CborSerialize | IoSerialize => Reach::Writes,
             IoExec | IoEnvExec | IoExecTemplate | IoEnvExecTemplate => Reach::Runs,
             TlcModelValue => Reach::Names,
-            TlcGetOrDefault => Reach::Registers,
+            TlcGetOrDefault
+            | TlcCache
+            | PickSuccessor
+            | TlcTrace
+            | RandomSubset
+            | RandomSetOfSubsets
+            | TestRandomSetOfSubsets
+            | RandomSubsetSet
+            | RandomSetOfSubsetsSet => Reach::Registers,
             Atoi | ToJson | ToJsonArray | ToJsonObject | ToCbor | FromCbor | SvgElemToString
             | NodeOfRingNetwork | PointOnLine | ChiSquare | SetToSeq | SetToSeqs | DyadicReduce
-            | ConnectedComponents | CausalOrder | LongestCommonPrefix => Reach::Pure,
+            | ConnectedComponents | CausalOrder | LongestCommonPrefix | IsABag | AssertError
+            | TlcDefer | TlcFp | CounterExample | ToTrace => Reach::Pure,
         }
     }
 }
@@ -429,13 +511,17 @@ impl<'p> Machine<'p> {
         if taken == Taken::Whole && op.gives_result_record() {
             self.result_order(op)?;
         }
-        // the Java of these turns its arguments' errors into its result record, and reads
-        // its options first
+        // the Java of these turns its arguments' errors into its result record, reads
+        // its options first, or controls argument evaluation directly
         match op {
             Java::Serialize => return self.serialize(args, env, cx),
             Java::Deserialize => return self.deserialize(args, env, cx),
             // its last three arguments are operators, which it applies
             Java::CausalOrder => return self.causal_order(args, env, cx),
+            Java::AssertError => return self.assert_error(args, env, cx),
+            Java::TlcDefer => return Ok(Value::TRUE),
+            Java::TlcCache => return self.tlc_cache(args, env, cx),
+            Java::PickSuccessor => return self.pick_successor(args, env, cx),
             _ => {}
         }
         let vals = args
@@ -607,7 +693,11 @@ impl<'p> Machine<'p> {
                 formats::chi_square(e, a, alpha.as_str(), budget)
             }
             (Java::TlcModelValue, [Value::Str(m)]) => {
-                self.made_models.borrow_mut().insert(m.as_str().to_string());
+                if self.made_models.borrow_mut().insert(m.as_str().to_string()) {
+                    self.made_models_order
+                        .borrow_mut()
+                        .push(m.as_str().to_string());
+                }
                 Ok(Value::Model(m.clone()))
             }
             (Java::TlcModelValue, [v]) => {
@@ -635,6 +725,60 @@ impl<'p> Machine<'p> {
             }
             (Java::SetToSeqs, [s]) => self.set_to_seqs(s),
             (Java::LongestCommonPrefix, [s]) => self.longest_common_prefix(s),
+            (Java::IsABag, [v]) => Ok(Value::Bool(is_a_bag(v))),
+            (Java::TlcFp, [v]) => {
+                if self.prog.fp.is_none() {
+                    self.drew.set(true);
+                }
+                let fp64 = crate::fp64::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)));
+                let mv_idx = |name: &str| self.model_index(name);
+                let fp = fp64.fingerprint(v, &mv_idx, budget)?;
+                Ok(Value::Int(i64::from(fp as i32)))
+            }
+            (Java::TlcTrace, []) => {
+                let prefix = self.trace_prefix.borrow().clone().ok_or_else(|| {
+                    Fault::eval("Trace cannot be evaluated without a current state")
+                })?;
+                Ok(Value::tuple(budget.items(prefix)?))
+            }
+            (Java::CounterExample, []) => Value::rec(
+                vec![
+                    (i.atom("state"), Value::empty_set()),
+                    (i.atom("action"), Value::empty_set()),
+                ],
+                budget,
+            ),
+            (Java::ToTrace, [ce]) => self.to_trace(ce),
+            (Java::IoSerialize, [val, Value::Str(path), Value::Bool(compress)]) => {
+                let mv_idx = |name: &str| self.model_index(name);
+                let bytes = crate::tlc_bin::encode(val, &mv_idx, *compress, budget)?;
+                self.write_file(Java::IoSerialize, path.as_str(), &bytes, false, true)?;
+                Ok(Value::TRUE)
+            }
+            (Java::IoDeserialize, [Value::Str(path), Value::Bool(compressed)]) => {
+                let p = self.path(path.as_str(), "IODeserialize")?;
+                let bytes =
+                    self.bytes_of(&p, self.read_was(&p, "IODeserialize")?, "IODeserialize")?;
+                let models = self.all_models();
+                crate::tlc_bin::decode(&bytes, *compressed, i, &models, budget)
+            }
+            (Java::RandomSubset, [k, s]) => self.random_subset(k, s),
+            (Java::RandomSetOfSubsets, [k, n, s]) => {
+                self.random_set_of_subsets("RandomSetOfSubsets", k, n, s)
+            }
+            (Java::TestRandomSetOfSubsets, [k, n, s]) => {
+                let mut counts = Vec::with_capacity(5);
+                for _ in 0..5 {
+                    let drawn = self.random_set_of_subsets("TestRandomSetOfSubsets", k, n, s)?;
+                    let c = drawn.members(budget)?.len() as i64;
+                    counts.push(Value::Int(c));
+                }
+                Ok(Value::tuple(budget.items(counts)?))
+            }
+            (Java::RandomSubsetSet, [k, p, s]) => self.random_subset_set(k, p, s),
+            (Java::RandomSetOfSubsetsSet, [k, n, s, _t]) => {
+                self.random_set_of_subsets("RandomSetOfSubsetsSet", k, n, s)
+            }
             (
                 Java::JsonSerialize
                 | Java::NdJsonSerialize
@@ -646,7 +790,9 @@ impl<'p> Machine<'p> {
                 | Java::CsvRecords
                 | Java::CborSerialize
                 | Java::CborDeserialize
-                | Java::ChiSquare,
+                | Java::ChiSquare
+                | Java::IoSerialize
+                | Java::IoDeserialize,
                 _,
             ) => Err(typed()),
             _ => Err(Fault::unsupported(format!(
@@ -2044,6 +2190,214 @@ impl<'p> Machine<'p> {
     /// [`Self::java`], where an operator that reads or acts outside the spec may run: not in
     /// a trace label's arguments, which TLC never evaluates, nor among the entries of a
     /// function built in full, which TLC evaluates only at the entries it applies
+    /// `TLCExt!AssertError(err, exp)`: returns `TRUE` iff evaluating `exp` raises a TLC
+    /// evaluation/module/assert error whose message equals `err`, and `FALSE` otherwise.
+    fn assert_error(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let want = match self.eval(&args[0], env, cx)? {
+            Value::Str(s) => s,
+            v => {
+                return Err(Fault::eval(format!(
+                    "The first argument of AssertError must be a string, got {v}"
+                )));
+            }
+        };
+        match self.eval(&args[1], env, cx) {
+            Ok(_) => Ok(Value::FALSE),
+            Err(
+                Fault::Eval(m)
+                | Fault::Sourced(m)
+                | Fault::Module(m)
+                | Fault::Overflow(m)
+                | Fault::Assert(m),
+            ) => Ok(Value::Bool(m == want.as_str())),
+            Err(u) => Err(u),
+        }
+    }
+
+    /// `TLCExt!TLCCache(expr, closure)`: evaluates `expr` once per distinct `(expr_site, closure)`
+    /// pair and reuses the cached value thereafter.
+    fn tlc_cache(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let key_expr = std::ptr::from_ref(&args[0]) as usize;
+        let closure = self.eval(&args[1], env, cx)?.normalized(self.budget())?;
+        if let Some(hit) = self.cache.borrow().get(&(key_expr, closure.clone())) {
+            return Ok(hit.clone());
+        }
+        let val = self.eval(&args[0], env, cx)?;
+        self.cache
+            .borrow_mut()
+            .insert((key_expr, closure), val.clone());
+        Ok(val)
+    }
+
+    /// `TLCExt!PickSuccessor(exp)`: evaluates `exp` in a state/action context and returns `TRUE`;
+    /// raises an error outside any state (matching TLC's non-interactive BFS behavior).
+    fn pick_successor(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        if matches!(cx.cur, crate::eval::St::None) {
+            return Err(Fault::eval(
+                "PickSuccessor cannot be evaluated outside a state",
+            ));
+        }
+        let _ = self.bool(&args[0], env, cx)?;
+        Ok(Value::TRUE)
+    }
+
+    /// `TLCExt!ToTrace(CE)`: converts a counterexample graph record `[state |-> {<<i, s>>, ...},
+    /// action |-> ...]` into the sequence of states `<<s_1, ..., s_n>>`.
+    fn to_trace(&self, ce: &Value) -> R<Value> {
+        let budget = self.budget();
+        let i = &self.prog.interner;
+        let Value::Rec(fs) = ce else {
+            return Err(Fault::eval(format!(
+                "ToTrace of {ce}, which is no counterexample record"
+            )));
+        };
+        let state_atom = i.get("state");
+        let states = state_atom
+            .and_then(|sa| fs.iter().find(|(k, _)| *k == sa).map(|(_, v)| v))
+            .ok_or_else(|| {
+                Fault::eval(format!(
+                    "ToTrace of {ce}, which is no counterexample record"
+                ))
+            })?;
+        let members = states.members(budget)?;
+        let mut numbered: Vec<(i64, Value)> = Vec::with_capacity(members.len());
+        for p in members.iter() {
+            match p {
+                Value::Seq(xs, _) if xs.len() == 2 => match &xs[0] {
+                    Value::Int(idx) if *idx >= 1 => numbered.push((*idx, xs[1].clone())),
+                    other => {
+                        return Err(Fault::eval(format!("ToTrace: a state numbered {other}")));
+                    }
+                },
+                other => {
+                    return Err(Fault::eval(format!(
+                        "ToTrace: {other} is no <<i, state>> pair"
+                    )));
+                }
+            }
+        }
+        numbered.sort_by_key(|(idx, _)| *idx);
+        for (pos, (idx, _)) in numbered.iter().enumerate() {
+            if *idx != (pos as i64) + 1 {
+                return Err(Fault::eval(format!(
+                    "ToTrace: expected state index {}, found {idx}",
+                    pos + 1
+                )));
+            }
+        }
+        let seq: Vec<Value> = numbered.into_iter().map(|(_, s)| s).collect();
+        Ok(Value::tuple(budget.items(seq)?))
+    }
+
+    /// `Randomization!RandomSubset(k, S)`: draws `k` elements of finite set `S` without
+    /// replacement (or all of `S` if `k >= Cardinality(S)`).
+    fn random_subset(&self, k: &Value, s: &Value) -> R<Value> {
+        let Value::Int(k) = k else {
+            return Err(Fault::eval(format!(
+                "RandomSubset of {k}, which is no integer"
+            )));
+        };
+        if *k < 0 {
+            return Err(Fault::eval(format!("RandomSubset of {k} elements")));
+        }
+        let budget = self.budget();
+        let mut xs: Vec<Value> = s.members(budget)?.iter().cloned().collect();
+        let take = (*k as usize).min(xs.len());
+        for i in 0..take {
+            budget.tick()?;
+            let j = i + self.draw_below((xs.len() - i) as u64) as usize;
+            xs.swap(i, j);
+        }
+        xs.truncate(take);
+        Value::set(xs, budget, false)
+    }
+
+    /// `Randomization!RandomSetOfSubsets(k, n, S)`: draws `k` subsets of `S`, each including
+    /// every element independently with probability `n / Cardinality(S)`.
+    fn random_set_of_subsets(&self, op: &str, k: &Value, n: &Value, s: &Value) -> R<Value> {
+        let (Value::Int(k), Value::Int(n)) = (k, n) else {
+            return Err(Fault::eval(format!(
+                "{op} of {k} and {n}, which are not integers"
+            )));
+        };
+        if *k < 0 || *n < 0 {
+            return Err(Fault::eval(format!(
+                "{op} of {k} and {n}, which are not natural"
+            )));
+        }
+        let budget = self.budget();
+        let xs = s.members(budget)?;
+        if xs.len() < 63 && (*k as u128) > (1u128 << xs.len()) {
+            return Err(Fault::eval(format!(
+                "{op} of {k} picks from the {} subsets of {s}",
+                1u128 << xs.len()
+            )));
+        }
+        if (*n as usize) > xs.len() {
+            return Err(Fault::eval(format!(
+                "{op} of {n} out of {} elements",
+                xs.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(*k as usize);
+        let len = xs.len() as u64;
+        for _ in 0..*k {
+            budget.tick()?;
+            let mut sub = Vec::new();
+            for x in xs.iter() {
+                if len > 0 && self.draw_below(len) < (*n as u64) {
+                    sub.push(x.clone());
+                }
+            }
+            budget.push(&mut out, Value::set(sub, budget, false)?)?;
+        }
+        Value::set(out, budget, false)
+    }
+
+    /// `Randomization!RandomSubsetSet(k, p, S)`: draws `k` subsets of `S`, each including
+    /// every element independently with probability `p` (a string double in `[0, 1]`).
+    fn random_subset_set(&self, k: &Value, p: &Value, s: &Value) -> R<Value> {
+        let Value::Int(k) = k else {
+            return Err(Fault::eval(format!(
+                "RandomSubsetSet of {k}, which is no integer"
+            )));
+        };
+        if *k < 0 {
+            return Err(Fault::eval(format!("RandomSubsetSet of {k} subsets")));
+        }
+        let Value::Str(ps) = p else {
+            return Err(Fault::eval(format!(
+                "RandomSubsetSet probability {p} is not a string"
+            )));
+        };
+        let prob: f64 = ps.as_str().trim().parse().map_err(|_| {
+            Fault::eval(format!(
+                "RandomSubsetSet probability \"{}\" is not a number",
+                ps.as_str()
+            ))
+        })?;
+        if !(0.0..=1.0).contains(&prob) {
+            return Err(Fault::eval(format!(
+                "RandomSubsetSet probability {prob} is outside [0, 1]"
+            )));
+        }
+        let budget = self.budget();
+        let xs = s.members(budget)?;
+        let mut out = Vec::with_capacity(*k as usize);
+        for _ in 0..*k {
+            budget.tick()?;
+            let mut sub = Vec::new();
+            for x in xs.iter() {
+                if self.draw_f64() < prob {
+                    sub.push(x.clone());
+                }
+            }
+            budget.push(&mut out, Value::set(sub, budget, false)?)?;
+        }
+        Value::set(out, budget, false)
+    }
+
+    /// The greatest common divisor helper is below; keep `Machine::java_gated` clean.
     pub(crate) fn java_gated(
         &self,
         op: Java,
@@ -2068,6 +2422,18 @@ impl<'p> Machine<'p> {
             }
         }
         self.java(op, args, env, cx, taken)
+    }
+}
+
+/// `Bags!IsABag(v)`: `TRUE` iff `v` is a function (sequence, record, or general function)
+/// whose every image value is a positive integer (`n > 0`), and `FALSE` for any other value.
+fn is_a_bag(v: &Value) -> bool {
+    let pos_int = |x: &Value| matches!(x, Value::Int(n) if *n > 0);
+    match v {
+        Value::Seq(xs, _) => xs.iter().all(pos_int),
+        Value::Rec(fs) => fs.iter().all(|(_, x)| pos_int(x)),
+        Value::Fun(kv, _) => kv.iter().all(|(_, x)| pos_int(x)),
+        _ => false,
     }
 }
 

@@ -873,7 +873,7 @@ impl<'m, 'p> Build<'m, 'p> {
         }
     }
 
-    /// Adds the SPECIFICATION's fairness conjunct `e`
+    /// Adds the SPECIFICATION's fairness or extra temporal conjunct `e`
     fn fairness(&mut self, e: &'p Expr, env: &Env<'p>, out: &mut Vec<Fair>, depth: u32) -> R<()> {
         if depth > MAX_DEPTH {
             return Err(refuse(format!(
@@ -889,6 +889,20 @@ impl<'m, 'p> Build<'m, 'p> {
                     self.fairness(body, &en, out, depth + 1)?;
                 }
                 Ok(())
+            }
+            Expr::Implies(p, q) if self.m.prog.is_constant(p, env) => {
+                if self.constant_part("SPECIFICATION", p, env)? {
+                    self.fairness(q, env, out, depth + 1)?;
+                }
+                Ok(())
+            }
+            Expr::If(c, x, y) if self.m.prog.is_constant(c, env) => {
+                let branch = if self.constant_part("SPECIFICATION", c, env)? {
+                    x
+                } else {
+                    y
+                };
+                self.fairness(branch, env, out, depth + 1)
             }
             Expr::Temporal(kind @ (Temporal::Wf | Temporal::Sf), xs) if xs.len() == 2 => {
                 let strong = *kind == Temporal::Sf;

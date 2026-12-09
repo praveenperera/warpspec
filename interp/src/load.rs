@@ -95,6 +95,12 @@ pub struct Program {
     pub(crate) workers: u32,
     /// The model values the cfg defines, which CBOR's decoder reads back
     pub(crate) model_values: HashSet<String>,
+    /// The model values the cfg defines, in cfg order (0-based TLC model indices)
+    pub(crate) model_order: Vec<String>,
+    /// Whether any search-phase expression reaches `TLCExt!Trace`
+    pub(crate) uses_trace: bool,
+    /// Original inputs used to construct worker-local `Program` clones for parallel BFS
+    pub(crate) worker_seed: Option<(PathBuf, PathBuf, Options)>,
     /// How many strings and names were interned when the spec loaded, before evaluation
     /// made any
     pub(crate) interned_at_load: usize,
@@ -137,10 +143,17 @@ fn calls_runtime(e: &Expr) -> bool {
     if matches!(
         e,
         Expr::Builtin(
-            Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime,
+            Bi::TlcGet
+                | Bi::TlcSet
+                | Bi::TlcGetAndSet
+                | Bi::RandomElement
+                | Bi::Print
+                | Bi::PrintT
+                | Bi::JavaTime,
             _
         )
-    ) {
+    ) || matches!(e, Expr::Builtin(Bi::Java(j), _) if j.reach() != Reach::Pure)
+    {
         return true;
     }
     let mut any = false;
@@ -459,6 +472,26 @@ fn value_err(f: Fault) -> Stop {
 
 /// Loads the spec `spec` under the cfg `cfg`
 pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
+    load_inner(spec, cfg_path, opts, None)
+}
+
+/// Loads `spec` under `cfg` for a parallel worker thread, preserving the coordinator's exact
+/// post-startup interner rank order (`interner_names`) so atom ranks match 1-for-1 across threads.
+pub(crate) fn load_for_worker(
+    spec: &Path,
+    cfg_path: &Path,
+    opts: &Options,
+    interner_names: &[String],
+) -> L<Program> {
+    load_inner(spec, cfg_path, opts, Some(interner_names))
+}
+
+fn load_inner(
+    spec: &Path,
+    cfg_path: &Path,
+    opts: &Options,
+    interner_names: Option<&[String]>,
+) -> L<Program> {
     let cfg =
         cfg::parse_file(cfg_path).map_err(|d| match cfg::out_of_range_numeral(&d.diagnostic) {
             Some(n) => too_big(n),
@@ -566,11 +599,14 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
     let visible = visible_names(&sources, checked.root());
     let hidden: HashSet<String> = locals.difference(&visible).cloned().collect();
 
-    let interner = Interner::with_order(
-        cfg_names(&cfg)
-            .into_iter()
-            .chain(warpspec_syntax::tlc_interned_names(spec, &library)),
-    );
+    let interner = match interner_names {
+        Some(names) => Interner::with_order(names.iter().cloned()),
+        None => Interner::with_order(
+            cfg_names(&cfg)
+                .into_iter()
+                .chain(warpspec_syntax::tlc_interned_names(spec, &library)),
+        ),
+    };
     // TLC puts a standard module's Java methods into its cfg table over the root's own
     // definitions of the same names when an INSTANCE loads the module, which the one
     // namespace does not model
@@ -620,7 +656,11 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.sany_levels = sany_levels(&checked);
     loader.substitutions = substitutions;
-    loader.finish(&cfg, opts, &fresh)
+    let mut prog = loader.finish(&cfg, opts, &fresh)?;
+    if interner_names.is_none() {
+        prog.worker_seed = Some((spec.to_path_buf(), cfg_path.to_path_buf(), opts.clone()));
+    }
+    Ok(prog)
 }
 
 /// A numeral outside TLC's 32-bit integers, which TLC rejects as it reads the spec or cfg and
@@ -1868,6 +1908,7 @@ impl<'a> Loader<'a> {
                     memo: RefCell::new(None),
                     least_level: 0,
                     subst: None,
+                    state_memo: None,
                 }
             })
             .collect();
@@ -1883,6 +1924,9 @@ impl<'a> Loader<'a> {
         let levels = op_levels(&ops);
         let volatile = op_volatile(&ops);
         let effectful = op_effectful(&ops);
+        let makes_strings = op_makes_strings(&ops);
+        let read_vars = op_read_vars(&ops);
+        let total_vars = self.var_names.len();
         for (i, ((op, &l), &v)) in ops.iter_mut().zip(&levels).zip(&volatile).enumerate() {
             op.constant = l == 0;
             // a copy reading variables apart is never computed at startup, as TLC computes
@@ -1903,6 +1947,27 @@ impl<'a> Loader<'a> {
                 )
                 && self.substitutions.contains(&op.name))
             .then(SubstMemo::default);
+            // A pure state-level 0-arg set-building operator that depends only on a proper
+            // subset of state variables (e.g. `totalOpOrder` depending only on `opQ`) can
+            // safely memoize its last value by those variables' identities.
+            if op.subst.is_none()
+                && !op.constant
+                && op.params.is_empty()
+                && i < self.defs.len()
+                && !effectful[i]
+                && !makes_strings[i]
+                && l == 1
+                && !read_vars[i].is_empty()
+                && read_vars[i].len() < total_vars
+                && matches!(
+                    op.body,
+                    Expr::SetFilter(..) | Expr::SetMap(..) | Expr::FuncCons(..) | Expr::Quant(..)
+                )
+            {
+                op.state_memo = Some(crate::eval::StateMemo::new(
+                    read_vars[i].iter().copied().collect(),
+                ));
+            }
         }
         let top = |a: &Ast| Compiler::new(&g).top(a);
         let level = |e: &Expr| level_of(e, &levels);
@@ -2349,12 +2414,16 @@ impl<'a> Loader<'a> {
             )));
         }
         let mut model_values = HashSet::new();
+        let mut model_order = Vec::new();
         for c in &cfg.constants {
             match c {
-                Constant::Value { value, .. } => model_names(value, &mut model_values),
+                Constant::Value { value, .. } => {
+                    model_names(value, &mut model_values, &mut model_order);
+                }
                 Constant::Point { args, value, .. } => {
-                    args.iter().for_each(|a| model_names(a, &mut model_values));
-                    model_names(value, &mut model_values);
+                    args.iter()
+                        .for_each(|a| model_names(a, &mut model_values, &mut model_order));
+                    model_names(value, &mut model_values, &mut model_order);
                 }
                 Constant::Replace { .. } => {}
             }
@@ -2397,6 +2466,7 @@ impl<'a> Loader<'a> {
                     bi,
                     Bi::TlcGet
                         | Bi::TlcSet
+                        | Bi::TlcGetAndSet
                         | Bi::RandomElement
                         | Bi::Print
                         | Bi::PrintT
@@ -2406,6 +2476,21 @@ impl<'a> Loader<'a> {
             let hit = ops_reaching(&ops, leaf);
             init.iter()
                 .chain([&next])
+                .chain(&view)
+                .chain(&fairness)
+                .chain(temporal.iter().map(|t| &t.expr))
+                .any(|e| expr_reaches(e, &hit, leaf))
+        };
+        let uses_trace = {
+            let leaf = |bi: &Bi| matches!(bi, Bi::Java(Java::TlcTrace));
+            let hit = ops_reaching(&ops, leaf);
+            init.iter()
+                .chain([&next])
+                .chain(invariants.iter().map(|(_, e)| e))
+                .chain(init_props.iter().map(|(_, e)| e))
+                .chain(action_props.iter().map(|(_, e)| e))
+                .chain(&constraints)
+                .chain(&action_constraints)
                 .chain(&view)
                 .chain(&fairness)
                 .chain(temporal.iter().map(|t| &t.expr))
@@ -2427,6 +2512,9 @@ impl<'a> Loader<'a> {
             seed: opts.seed,
             workers: opts.workers,
             model_values,
+            model_order,
+            uses_trace,
+            worker_seed: None,
             interned_at_load,
             interner,
             vars: var_names,
@@ -2477,11 +2565,7 @@ impl<'a> Loader<'a> {
         if depth > UNFOLD_DEPTH {
             return Err(cyclic("SPECIFICATION"));
         }
-        if self.fairness(a, 0) {
-            parts.2.push(a);
-            return Ok(());
-        }
-        let (inits, next, _) = parts;
+        let (inits, next, fair) = parts;
         match a {
             Ast::And(xs) => xs
                 .iter()
@@ -2494,10 +2578,21 @@ impl<'a> Loader<'a> {
                     *next = Some(&**n);
                     Ok(())
                 }
+                [inner] if self.has_temporal(inner, 0) => {
+                    // `[]<>P`, `[](P => <>Q)`, `[](WF_v(A))`, etc.: TLC accepts temporal
+                    // formulas under `[]` as SPECIFICATION assumptions while rejecting `[]P`
+                    // for a state predicate `P`.
+                    fair.push(a);
+                    Ok(())
+                }
                 _ => Err(unsupported(
                     "[] of something other than [Next]_vars in SPECIFICATION",
                 )),
             },
+            Ast::Temporal("WF" | "SF" | "<>" | "~>", _) => {
+                fair.push(a);
+                Ok(())
+            }
             Ast::Temporal(op, _) => Err(unsupported(format!(
                 "the temporal operator {op} in SPECIFICATION"
             ))),
@@ -2508,6 +2603,10 @@ impl<'a> Loader<'a> {
             {
                 let d = self.spec_def(n).expect("checked just above");
                 self.walk_spec(&d.body, parts, depth + 1)
+            }
+            _ if self.has_temporal(a, 0) => {
+                fair.push(a);
+                Ok(())
             }
             _ => {
                 inits.push(a);
@@ -2761,36 +2860,24 @@ impl<'a> Loader<'a> {
             .filter(|d| d.params.is_empty())
     }
 
-    fn fairness(&self, a: &Ast, depth: u32) -> bool {
-        if depth > UNFOLD_DEPTH {
-            return false;
-        }
-        match a {
-            Ast::Temporal("WF" | "SF", _) => true,
-            Ast::Temporal("<>", xs) => matches!(
-                xs.as_slice(),
-                [Ast::Temporal("[]", ys)] if matches!(ys.as_slice(), [Ast::BoxAction(..)])
-            ),
-            Ast::And(xs) => xs.iter().all(|x| self.fairness(x, depth + 1)),
-            Ast::Quant(_, _, body) => self.fairness(body, depth + 1),
-            Ast::Ident(n) => self
-                .spec_def(n)
-                .is_some_and(|d| self.fairness(&d.body, depth + 1)),
-            _ => false,
-        }
-    }
-
     fn has_temporal(&self, a: &Ast, depth: u32) -> bool {
         if depth > 64 {
             return false;
         }
         match a {
             Ast::Temporal(..) => true,
-            Ast::And(xs) => xs.iter().any(|x| self.has_temporal(x, depth + 1)),
             Ast::Ident(n) => self
                 .spec_def(n)
                 .is_some_and(|d| self.has_temporal(&d.body, depth + 1)),
-            _ => false,
+            Ast::Apply(n, args) => {
+                args.iter().any(|x| self.has_temporal(x, depth + 1))
+                    || self
+                        .def_named(n)
+                        .is_some_and(|(_, d)| self.has_temporal(&d.body, depth + 1))
+            }
+            _ => lower::children(a)
+                .into_iter()
+                .any(|x| self.has_temporal(x, depth + 1)),
         }
     }
 
@@ -3070,7 +3157,7 @@ fn has_effects(e: &Expr) -> bool {
 /// prints directly
 fn op_effects(ops: &[OpDef]) -> Vec<bool> {
     ops_reaching(ops, |bi| match bi {
-        Bi::Print | Bi::PrintT | Bi::TlcSet => true,
+        Bi::Print | Bi::PrintT | Bi::TlcSet | Bi::TlcGetAndSet => true,
         Bi::Java(j) => j.reach() != Reach::Pure,
         _ => false,
     })
@@ -3100,7 +3187,7 @@ fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> V
             })
         });
     let mut shows = ops_reaching(ops, |bi| match bi {
-        Bi::Print | Bi::PrintT | Bi::TlcSet => true,
+        Bi::Print | Bi::PrintT | Bi::TlcSet | Bi::TlcGetAndSet => true,
         // without -seed, TLC seeds RandomElement at random per run, so discarding an extra
         // draw for an extending module is unobservable unless it also makes strings whose
         // interning order would shift; under -seed an extra draw would shift later draws
@@ -3125,19 +3212,23 @@ fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> V
 /// Whether `e` is an operator with an effect [`has_effects`] looks for
 fn is_effect(e: &Expr) -> bool {
     match e {
-        Expr::Builtin(Bi::Print | Bi::PrintT | Bi::TlcSet, _) => true,
+        Expr::Builtin(Bi::Print | Bi::PrintT | Bi::TlcSet | Bi::TlcGetAndSet, _) => true,
         Expr::Builtin(Bi::Java(op), _) => op.reach() != Reach::Pure,
         _ => false,
     }
 }
 
-/// The model values a cfg value names
-fn model_names(v: &cfg::Value, out: &mut HashSet<String>) {
+/// The model values a cfg value names, recording first-seen order for TLC's model indices
+fn model_names(v: &cfg::Value, out: &mut HashSet<String>, order: &mut Vec<String>) {
     match v {
         cfg::Value::Model(m) => {
-            out.insert(m.clone());
+            if out.insert(m.clone()) {
+                order.push(m.clone());
+            }
         }
-        cfg::Value::Set(xs) | cfg::Value::Tuple(xs) => xs.iter().for_each(|x| model_names(x, out)),
+        cfg::Value::Set(xs) | cfg::Value::Tuple(xs) => {
+            xs.iter().for_each(|x| model_names(x, out, order));
+        }
         cfg::Value::Int(_) | cfg::Value::Bool(_) | cfg::Value::Str(_) => {}
     }
 }
@@ -3300,7 +3391,24 @@ fn op_unevaluated(ops: &[OpDef]) -> Vec<Option<Rc<str>>> {
 /// constant level, as it does not keep it at startup. `TLCGetOrDefault` is not one: TLC
 /// computes it at startup, where it gives the default, and keeps that
 fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
-    ops_reaching(ops, |bi| matches!(bi, Bi::TlcGet | Bi::TlcSet))
+    ops_reaching(ops, |bi| {
+        matches!(
+            bi,
+            Bi::TlcGet
+                | Bi::TlcSet
+                | Bi::TlcGetAndSet
+                | Bi::Java(
+                    Java::TlcTrace
+                        | Java::TlcCache
+                        | Java::PickSuccessor
+                        | Java::RandomSubset
+                        | Java::RandomSetOfSubsets
+                        | Java::TestRandomSetOfSubsets
+                        | Java::RandomSubsetSet
+                        | Java::RandomSetOfSubsetsSet
+                )
+        )
+    })
 }
 
 /// Which operators may do or read something beyond the states they are evaluated in, or
@@ -3312,14 +3420,63 @@ fn op_effectful(ops: &[OpDef]) -> Vec<bool> {
     ops_reaching_expr(ops, |e| match e {
         Expr::Enabled(_) | Expr::Temporal(..) | Expr::Unsupported(_) => true,
         Expr::Builtin(bi, _) => match bi {
-            Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime => {
-                true
-            }
+            Bi::TlcGet
+            | Bi::TlcSet
+            | Bi::TlcGetAndSet
+            | Bi::DotDiGraph
+            | Bi::RandomElement
+            | Bi::Print
+            | Bi::PrintT
+            | Bi::JavaTime => true,
             Bi::Java(op) => op.reach() != Reach::Pure,
             _ => false,
         },
         _ => false,
     })
+}
+
+/// Which state variables each operator reads (transitively through calls).
+fn op_read_vars(ops: &[OpDef]) -> Vec<BTreeSet<u32>> {
+    fn direct(e: &Expr, vars: &mut BTreeSet<u32>, calls: &mut Vec<OpId>) {
+        match e {
+            Expr::Var(v) | Expr::Primed(v) => {
+                vars.insert(*v);
+            }
+            Expr::Call(id, args) => {
+                calls.push(*id);
+                for a in args {
+                    direct(a, vars, calls);
+                }
+            }
+            Expr::OpRef(id) => calls.push(*id),
+            _ => e.each_child(&mut |c| direct(c, vars, calls)),
+        }
+    }
+    let mut vars: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); ops.len()];
+    let mut calls: Vec<Vec<OpId>> = vec![Vec::new(); ops.len()];
+    for (i, op) in ops.iter().enumerate() {
+        direct(&op.body, &mut vars[i], &mut calls[i]);
+    }
+    loop {
+        let mut changed = false;
+        for i in 0..ops.len() {
+            let mut add = Vec::new();
+            for &callee in &calls[i] {
+                for &v in &vars[callee as usize] {
+                    if !vars[i].contains(&v) {
+                        add.push(v);
+                    }
+                }
+            }
+            if !add.is_empty() {
+                changed = true;
+                vars[i].extend(add);
+            }
+        }
+        if !changed {
+            return vars;
+        }
+    }
 }
 
 /// Which operators may make a string when evaluated (`\o`, `Tail`, `SubSeq`, `ToString`),

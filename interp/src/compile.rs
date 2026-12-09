@@ -206,6 +206,9 @@ pub(crate) fn java_override(module: &str, name: &str) -> Option<(Bi, &'static [u
         ("SequencesExt", "SelectLastInSeq") => (Bi::SelectLastInSeq, &[0, 1]),
         ("SequencesExt", "SelectLastInSubSeq") => (Bi::SelectLastInSubSeq, &[0, 0, 0, 1]),
         ("SequencesExt", "RemoveFirstMatch") => (Bi::RemoveFirstMatch, &[0, 1]),
+        ("BagsExt", "FoldBag") => (Bi::FoldBag, &[2, 0, 0]),
+        ("TLCExt", "TLCGetAndSet") => (Bi::TlcGetAndSet, &[0, 2, 0, 0]),
+        ("GraphViz", "DotDiGraph") => (Bi::DotDiGraph, &[0, 1, 1]),
         _ => return None,
     })
 }
@@ -910,7 +913,13 @@ fn reads_beyond_values(e: &Expr, depth: u32) -> bool {
         | Expr::AngleAct(..)
         | Expr::Temporal(..)
         | Expr::Builtin(
-            Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime,
+            Bi::TlcGet
+            | Bi::TlcSet
+            | Bi::TlcGetAndSet
+            | Bi::RandomElement
+            | Bi::Print
+            | Bi::PrintT
+            | Bi::JavaTime,
             _,
         ) => true,
         Expr::Builtin(Bi::Java(op), _) if op.reach() != Reach::Pure => true,

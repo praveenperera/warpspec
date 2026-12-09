@@ -19,6 +19,7 @@ use crate::list::List;
 use crate::live::{self, Plan, Recorder};
 use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant, StartupKind};
 use crate::memory::{BudgetedTable, BudgetedVec};
+use crate::par::{self, InvResult, ParPool, SendBreach, SendFault, SendRaised, SuccEntry};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
 
 pub use crate::memory::MemoryLimit;
@@ -557,6 +558,26 @@ impl Pool {
         v.clone()
     }
 
+    /// Budget-admitted interning for sub-values decoded on the coordinator from parallel workers
+    /// so nested compound values (such as blockchain ledgers) share `Rc` allocations just as in
+    /// single-worker execution.
+    fn intern_budgeted(&mut self, v: Value, gate: &crate::memory::Gate) -> R<Value> {
+        if matches!(
+            v,
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
+        ) {
+            return Ok(v);
+        }
+        let h = v.hash64();
+        if let Some(x) = self.table.find(h, |x| x.identical(&v)) {
+            return Ok(x.clone());
+        }
+        self.table
+            .reserve(1, Value::hash64, Some(gate), || "value pool".into())?;
+        self.table.insert_unique(h, v.clone(), Value::hash64);
+        Ok(v)
+    }
+
     /// State `t` with each value the one held
     fn state(&mut self, t: State<'_>) -> List<Value> {
         t.values().map(|v| self.intern(v)).collect()
@@ -973,6 +994,15 @@ fn unreduced_liveness<'p>(
 /// The SYMMETRY's permutations, each a map of model values; none for a set of fewer than two,
 /// which TLC warns "contains less than two elements" and checks without symmetry, though its
 /// one member may be a permutation other than the identity
+pub(crate) fn permutations_of(m: &Machine<'_>, e: &Expr) -> R<Vec<HashMap<Atom, Value>>> {
+    permutations(m, e)
+}
+
+/// `v` with each model value replaced as `p` maps it (exported for parallel BFS workers)
+pub(crate) fn permute_value(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> {
+    permute(v, p, budget)
+}
+
 fn permutations(m: &Machine<'_>, e: &Expr) -> R<Vec<HashMap<Atom, Value>>> {
     let set = m.eval(e, &None, &Ctx::CONSTANT)?;
     let members = set.members(m.budget())?;
@@ -1134,6 +1164,28 @@ fn permute(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> 
             permute(&Value::set_sorted(xs.clone()), p, budget)?
         }
     })
+}
+
+/// Outcome of committing one parallel BFS window
+enum ParStep {
+    Continue,
+    Done(Box<(Verdict, Option<Trace>)>),
+    FallbackSeq,
+}
+
+fn send_breach_to_breach(sb: SendBreach) -> Breach {
+    match sb {
+        SendBreach::False => Breach::False,
+        SendBreach::Error { message, raised } => Breach::Error {
+            message,
+            raised: match raised {
+                SendRaised::Tlc => Raised::Tlc,
+                SendRaised::Sourced => Raised::Sourced,
+                SendRaised::Module => Raised::Module,
+                SendRaised::NotBoolean => Raised::NotBoolean,
+            },
+        },
+    }
 }
 
 /// The failure that stops the search, met in TLC's order: a single worker's, which expands
@@ -1406,13 +1458,35 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         if let Some(s) = s {
             // TLC evaluates a step's ACTION_CONSTRAINT at the level of the state it leaves,
-            // as it evaluates Next
+            // as it evaluates Next, and with `Trace` ending at the source state `s`
+            let popped = if self.prog.uses_trace {
+                self.m.trace_prefix.borrow_mut().as_mut().and_then(Vec::pop)
+            } else {
+                None
+            };
             self.m.level.set(level.saturating_sub(1));
             let cx = Ctx::succ(Some(s), t);
+            let mut out = None;
             for c in &self.prog.action_constraints {
-                if let Some(out) = holds(c, &cx, Pruner::ActionConstraint)? {
-                    return Ok(out);
+                match holds(c, &cx, Pruner::ActionConstraint) {
+                    Ok(Some(res)) => {
+                        out = Some(Ok(res));
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        out = Some(Err(e));
+                        break;
+                    }
                 }
+            }
+            if let Some(rec) = popped
+                && let Some(p) = self.m.trace_prefix.borrow_mut().as_mut()
+            {
+                p.push(rec);
+            }
+            if let Some(res) = out {
+                return res;
             }
         }
         Ok(InModel::Kept)
@@ -1683,87 +1757,96 @@ impl<'m, 'p> Search<'m, 'p> {
         let start: Rc<str> = Rc::from("Next");
         let mut buf = vec![None; self.prog.vars.len()];
         let mut depth = 0;
+        let mut par_eligible = self.checks == Checks::All
+            && par::can_parallelize(self.prog, &self.limits, self.live.is_some());
+        let check_invs_on_kept =
+            self.prog.view.is_none() && self.perms.is_empty() && !par::inv_uses_level(self.prog);
+        let mut pool: Option<ParPool> = None;
+
         while !level.is_empty() {
             depth += 1;
             self.stats.widest_level = self.stats.widest_level.max(level.len() as u64);
             let mut next_level: BudgetedVec<u32> = BudgetedVec::new();
-            for (at, &i) in level.iter().enumerate() {
-                let s = self.nodes[i as usize].state.clone();
-                let mut count = 0u64;
-                let (m, prog) = (self.m, self.prog);
-                // TLCGet("level") expanding a state is its level, the depth it was found at
-                m.level.set(depth);
-                let res = {
-                    let this = &mut *self;
-                    let (found, next_level) = (&mut found, &mut next_level);
-                    let mut emit =
-                        |t: Succ<'_>, act: &crate::action::Act, known: &Known| -> R<bool> {
-                            count += 1;
-                            *found = this.successor(i, &s, t, act, known, depth + 1, next_level)?;
-                            m.level.set(depth);
-                            // and within one state's successors, however many it has
-                            if found.is_none() {
-                                this.within_limits()?;
+
+            let use_par = par_eligible && level.len() >= par::PAR_THRESHOLD;
+            if use_par && pool.is_none() {
+                pool = ParPool::new(
+                    self.m,
+                    self.prog,
+                    &self.limits,
+                    self.m.deadline(),
+                    self.live.is_some(),
+                );
+                if pool.is_none() {
+                    par_eligible = false;
+                }
+            }
+
+            if use_par && let Some(ref p) = pool {
+                let mut win_start = 0usize;
+                while win_start < level.len() {
+                    let win_end = (win_start + par::WINDOW).min(level.len());
+                    match self.expand_window_par(
+                        p,
+                        &level,
+                        win_start,
+                        win_end,
+                        depth,
+                        check_invs_on_kept,
+                        &mut next_level,
+                        &mut buf,
+                    )? {
+                        ParStep::Continue => {}
+                        ParStep::Done(verdict) => return Ok(*verdict),
+                        ParStep::FallbackSeq => {
+                            // Dynamic string interning occurred on a worker: re-run this
+                            // window sequentially in exact 1-worker order and stay sequential.
+                            par_eligible = false;
+                            for (off, &i) in level[win_start..win_end].iter().enumerate() {
+                                if let Some(done) = self.expand_parent_seq(
+                                    win_start + off,
+                                    level.len(),
+                                    i,
+                                    depth,
+                                    &start,
+                                    &mut buf,
+                                    &mut next_level,
+                                )? {
+                                    return Ok(done);
+                                }
                             }
-                            Ok(found.is_none())
-                        };
-                    let mut sink = Sink::new(&mut emit);
-                    enumerate_named(m, &prog.next, &None, &s, &mut buf, &start, &mut sink)
-                };
-                // TLC's Worker.addElement increments statesGenerated before checking whether
-                // every variable is assigned, so an incomplete successor counts once in
-                // generated without entering the distinct set or the queue
-                if matches!(&res, Err(f) if f.partial.is_some()) {
-                    count += 1;
-                }
-                self.stats.generated += count;
-                // TLC's queue holds the rest of this level and the successors kept so far,
-                // never a successor that failed, which it queues only once it passes
-                // (the scan for that successor runs only on a failure, which ends the search)
-                let failed = found
-                    .as_ref()
-                    .and_then(Failure::kept)
-                    .is_some_and(|id| next_level.contains(&id));
-                let queued = next_level.len() - usize::from(failed);
-                self.stats.queue = (level.len() - at - 1 + queued) as u64;
-                buf.iter_mut().for_each(|x| *x = None);
-                if let Err(f) = res {
-                    let (message, cause) = match (f.fault, &f.partial) {
-                        (Fault::Unsupported(w), _) => return Err(Fault::Unsupported(w)),
-                        (Fault::MaybeEval(w), _) => return Err(Fault::MaybeEval(w)),
-                        (Fault::Eval(why) | Fault::Sourced(why), Some(_)) => {
-                            (why, NextCause::Incomplete)
+                            for (off, &i) in level[win_end..].iter().enumerate() {
+                                if let Some(done) = self.expand_parent_seq(
+                                    win_end + off,
+                                    level.len(),
+                                    i,
+                                    depth,
+                                    &start,
+                                    &mut buf,
+                                    &mut next_level,
+                                )? {
+                                    return Ok(done);
+                                }
+                            }
+                            break;
                         }
-                        (Fault::Eval(why) | Fault::Sourced(why), None) => (why, NextCause::Eval),
-                        (Fault::Module(why), _) => (why, NextCause::Module),
-                        (Fault::Overflow(why), _) => (why, NextCause::Overflow),
-                        (Fault::Assert(why), _) => (why, NextCause::Assert),
-                    };
-                    let successor = f.partial.map(|p| (Rc::from(p.vars), p.label));
-                    return self.failed(Failure::Next(Broken {
-                        from: i,
-                        action: f.action,
-                        message,
-                        cause,
-                        successor,
-                    }));
+                    }
+                    win_start = win_end;
                 }
-                if let Some(f) = found {
-                    let replay = match &f {
-                        Failure::Invariant(_, _, Breach::Error { .. }) => {
-                            self.replay(i, &s, depth, &mut buf)?
-                        }
-                        _ => Replay::Quiet,
-                    };
-                    return self.failed_after(f, replay);
+            } else {
+                for (at, &i) in level.iter().enumerate() {
+                    if let Some(done) = self.expand_parent_seq(
+                        at,
+                        level.len(),
+                        i,
+                        depth,
+                        &start,
+                        &mut buf,
+                        &mut next_level,
+                    )? {
+                        return Ok(done);
+                    }
                 }
-                if count == 0 && self.prog.check_deadlock && self.checks == Checks::All {
-                    return self.failed(Failure::Deadlock(i));
-                }
-                if let Some(g) = &mut self.live {
-                    g.expanded(self.m, i)?;
-                }
-                self.within_limits()?;
             }
             self.end_of_level()?;
             level = next_level;
@@ -1772,9 +1855,899 @@ impl<'m, 'p> Search<'m, 'p> {
         Ok((Verdict::Passed, None))
     }
 
+    /// Expands one parent state sequentially in exact 1-worker TLC order.
+    #[allow(clippy::too_many_arguments)]
+    fn expand_parent_seq(
+        &mut self,
+        at: usize,
+        level_len: usize,
+        i: u32,
+        depth: u64,
+        start: &Rc<str>,
+        buf: &mut Vec<Option<Value>>,
+        next_level: &mut BudgetedVec<u32>,
+    ) -> R<Option<(Verdict, Option<Trace>)>> {
+        let mut found: Option<Failure> = None;
+        let s = self.nodes[i as usize].state.clone();
+        if self.prog.uses_trace {
+            let prefix = self.trace_records(i)?;
+            *self.m.trace_prefix.borrow_mut() = Some(prefix);
+        }
+        let mut count = 0u64;
+        let (m, prog) = (self.m, self.prog);
+        // TLCGet("level") expanding a state is its level, the depth it was found at
+        m.level.set(depth);
+        let res = {
+            let this = &mut *self;
+            let (found, next_level) = (&mut found, &mut *next_level);
+            let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| -> R<bool> {
+                count += 1;
+                *found = this.successor(i, &s, t, act, known, depth + 1, next_level)?;
+                m.level.set(depth);
+                // and within one state's successors, however many it has
+                if found.is_none() {
+                    this.within_limits()?;
+                }
+                Ok(found.is_none())
+            };
+            let mut sink = Sink::new(&mut emit);
+            enumerate_named(m, &prog.next, &None, &s, buf, start, &mut sink)
+        };
+        // TLC's Worker.addElement increments statesGenerated before checking whether
+        // every variable is assigned, so an incomplete successor counts once in
+        // generated without entering the distinct set or the queue
+        if matches!(&res, Err(f) if f.partial.is_some()) {
+            count += 1;
+        }
+        self.stats.generated += count;
+        // TLC's queue holds the rest of this level and the successors kept so far,
+        // never a successor that failed, which it queues only once it passes
+        // (the scan for that successor runs only on a failure, which ends the search)
+        let failed = found
+            .as_ref()
+            .and_then(Failure::kept)
+            .is_some_and(|id| next_level.contains(&id));
+        let queued = next_level.len() - usize::from(failed);
+        self.stats.queue = (level_len - at - 1 + queued) as u64;
+        buf.iter_mut().for_each(|x| *x = None);
+        if let Err(f) = res {
+            let (message, cause) = match (f.fault, &f.partial) {
+                (Fault::Unsupported(w), _) => return Err(Fault::Unsupported(w)),
+                (Fault::MaybeEval(w), _) => return Err(Fault::MaybeEval(w)),
+                (Fault::Eval(why) | Fault::Sourced(why), Some(_)) => (why, NextCause::Incomplete),
+                (Fault::Eval(why) | Fault::Sourced(why), None) => (why, NextCause::Eval),
+                (Fault::Module(why), _) => (why, NextCause::Module),
+                (Fault::Overflow(why), _) => (why, NextCause::Overflow),
+                (Fault::Assert(why), _) => (why, NextCause::Assert),
+            };
+            let successor = f.partial.map(|p| (Rc::from(p.vars), p.label));
+            return self
+                .failed(Failure::Next(Broken {
+                    from: i,
+                    action: f.action,
+                    message,
+                    cause,
+                    successor,
+                }))
+                .map(Some);
+        }
+        if let Some(f) = found {
+            let replay = match &f {
+                Failure::Invariant(_, _, Breach::Error { .. }) => self.replay(i, &s, depth, buf)?,
+                _ => Replay::Quiet,
+            };
+            return self.failed_after(f, replay).map(Some);
+        }
+        if count == 0 && self.prog.check_deadlock && self.checks == Checks::All {
+            return self.failed(Failure::Deadlock(i)).map(Some);
+        }
+        if let Some(g) = &mut self.live {
+            g.expanded(self.m, i)?;
+        }
+        self.within_limits()?;
+        Ok(None)
+    }
+
+    /// Expands `level[win_start..win_end]` in parallel on `pool` and commits results in exact
+    /// 1-worker parent/successor order using zero-allocation wire deduplication so already-seen
+    /// duplicates are never deserialized.
+    #[allow(clippy::too_many_arguments)]
+    fn expand_window_par(
+        &mut self,
+        pool: &ParPool,
+        level: &BudgetedVec<u32>,
+        win_start: usize,
+        win_end: usize,
+        depth: u64,
+        check_invs_on_kept: bool,
+        next_level: &mut BudgetedVec<u32>,
+        buf: &mut Vec<Option<Value>>,
+    ) -> R<ParStep> {
+        let base_ranked = pool.base_ranked;
+        let atoms = &pool.base_atoms;
+        let vars = self.prog.vars.len();
+        let has_live = self.live.is_some();
+        let mut fresh_parent = false;
+        let mut parents_buf = Vec::with_capacity((win_end - win_start) * 64);
+        let mut parent_ranges = Vec::with_capacity(win_end - win_start);
+        for &id in &level[win_start..win_end] {
+            let r = par::encode_state(
+                &mut parents_buf,
+                &self.nodes[id as usize].state,
+                base_ranked,
+                &mut fresh_parent,
+            );
+            parent_ranges.push(r);
+        }
+        if fresh_parent {
+            return Ok(ParStep::FallbackSeq);
+        }
+
+        let mut results = pool.expand_window(
+            parents_buf,
+            parent_ranges,
+            depth,
+            check_invs_on_kept,
+            has_live,
+        )?;
+
+        for r in results.iter().flatten() {
+            if r.interned_fresh {
+                return Ok(ParStep::FallbackSeq);
+            }
+            let stops = r.next_error.is_some()
+                || r.fault.is_some()
+                || (r.count == 0 && self.prog.check_deadlock)
+                || r.entries.iter().any(|e| match e {
+                    SuccEntry::Kept {
+                        inv_breach,
+                        act_prop,
+                        ..
+                    }
+                    | SuccEntry::Pruned {
+                        inv_breach,
+                        act_prop,
+                        ..
+                    } => inv_breach.is_some() || act_prop.is_some(),
+                    SuccEntry::ConstraintBroken { .. } => true,
+                });
+            if stops {
+                break;
+            }
+        }
+
+        // Phase A2 (VIEW / SYMMETRY / level-dependent invariants): probe dedup in exact order
+        // with zero deserialization to identify newly discovered states, then evaluate
+        // invariants on them in parallel.
+        let mut deferred_invs: HashMap<(usize, usize), InvResult> = HashMap::new();
+        if !check_invs_on_kept && !self.prog.invariants.is_empty() {
+            type KeyEntry = (usize, std::ops::Range<usize>, std::ops::Range<usize>);
+            let mut seen_key_slices: HashMap<u64, Vec<KeyEntry>> = HashMap::new();
+            let mut seen_state_slices: HashMap<u64, Vec<(usize, std::ops::Range<usize>)>> =
+                HashMap::new();
+            let mut to_check_meta: Vec<(usize, usize)> = Vec::new();
+            let mut inv_buf = Vec::new();
+            let mut inv_ranges = Vec::new();
+            let mut inv_fresh = false;
+            let budget = self.m.budget();
+
+            'probe: for (off, pr_opt) in results.iter().enumerate() {
+                let Some(pr) = pr_opt else { break };
+                let parent_id = level[win_start + off];
+                let parent_state = &self.nodes[parent_id as usize].state;
+                for (ei, entry) in pr.entries.iter().enumerate() {
+                    match entry {
+                        SuccEntry::Kept {
+                            state,
+                            derived_key,
+                            hash,
+                            act_prop,
+                            ..
+                        } => {
+                            let s_wire = &pr.buf[state.clone()];
+                            let is_new = match derived_key {
+                                Some(k_range) => {
+                                    let k_wire = &pr.buf[k_range.clone()];
+                                    let mut dup = false;
+                                    let mut err: Option<Fault> = None;
+                                    if self
+                                        .seen
+                                        .table
+                                        .find(*hash, |&j| {
+                                            match par::wire_eq_key(
+                                                k_wire,
+                                                s_wire,
+                                                parent_state,
+                                                &self.seen.keys[j as usize],
+                                                atoms,
+                                                &self.prog.interner,
+                                                budget,
+                                            ) {
+                                                Ok(b) => b,
+                                                Err(e) => {
+                                                    err = Some(e);
+                                                    false
+                                                }
+                                            }
+                                        })
+                                        .is_some()
+                                    {
+                                        dup = true;
+                                    }
+                                    if let Some(e) = err {
+                                        return Err(e);
+                                    }
+                                    if !dup {
+                                        let bucket = seen_key_slices.entry(*hash).or_default();
+                                        let mut same_in_win = false;
+                                        for (po, kr, sr) in bucket.iter() {
+                                            let prev = results[*po].as_ref().expect("probed");
+                                            let prev_parent =
+                                                &self.nodes[level[win_start + *po] as usize].state;
+                                            let prev_st = par::decode_state(
+                                                &prev.buf[sr.clone()],
+                                                Some(prev_parent),
+                                                vars,
+                                                atoms,
+                                                &self.prog.interner,
+                                                budget,
+                                            )?;
+                                            let mut id_fn = |v: Value| Ok(v);
+                                            let prev_k = par::decode_key_pooled(
+                                                &prev.buf[kr.clone()],
+                                                &prev_st,
+                                                atoms,
+                                                &self.prog.interner,
+                                                budget,
+                                                &mut id_fn,
+                                            )?;
+                                            if par::wire_eq_key(
+                                                k_wire,
+                                                s_wire,
+                                                parent_state,
+                                                &prev_k,
+                                                atoms,
+                                                &self.prog.interner,
+                                                budget,
+                                            )? {
+                                                same_in_win = true;
+                                                break;
+                                            }
+                                        }
+                                        if same_in_win {
+                                            dup = true;
+                                        } else {
+                                            bucket.push((off, k_range.clone(), state.clone()));
+                                        }
+                                    }
+                                    !dup
+                                }
+                                None => {
+                                    let s_wire = &pr.buf[state.clone()];
+                                    let mut dup = false;
+                                    let mut err: Option<Fault> = None;
+                                    if self
+                                        .seen
+                                        .table
+                                        .find(*hash, |&j| {
+                                            match par::wire_eq_state(
+                                                s_wire,
+                                                parent_state,
+                                                &self.nodes[j as usize].state,
+                                                atoms,
+                                                &self.prog.interner,
+                                                budget,
+                                            ) {
+                                                Ok(b) => b,
+                                                Err(e) => {
+                                                    err = Some(e);
+                                                    false
+                                                }
+                                            }
+                                        })
+                                        .is_some()
+                                    {
+                                        dup = true;
+                                    }
+                                    if let Some(e) = err {
+                                        return Err(e);
+                                    }
+                                    if !dup {
+                                        let bucket = seen_state_slices.entry(*hash).or_default();
+                                        let mut same_in_win = false;
+                                        for (po, sr) in bucket.iter() {
+                                            let prev = results[*po].as_ref().expect("probed");
+                                            let prev_parent =
+                                                &self.nodes[level[win_start + *po] as usize].state;
+                                            let prev_st = par::decode_state(
+                                                &prev.buf[sr.clone()],
+                                                Some(prev_parent),
+                                                vars,
+                                                atoms,
+                                                &self.prog.interner,
+                                                budget,
+                                            )?;
+                                            if par::wire_eq_state(
+                                                s_wire,
+                                                parent_state,
+                                                &prev_st,
+                                                atoms,
+                                                &self.prog.interner,
+                                                budget,
+                                            )? {
+                                                same_in_win = true;
+                                                break;
+                                            }
+                                        }
+                                        if same_in_win {
+                                            dup = true;
+                                        } else {
+                                            bucket.push((off, state.clone()));
+                                        }
+                                    }
+                                    !dup
+                                }
+                            };
+                            if is_new {
+                                let r = par::materialize_wire_state(
+                                    &pr.buf[state.clone()],
+                                    parent_state,
+                                    vars,
+                                    base_ranked,
+                                    &mut inv_fresh,
+                                    &mut inv_buf,
+                                );
+                                to_check_meta.push((off, ei));
+                                inv_ranges.push(r);
+                            }
+                            if act_prop.is_some() {
+                                break 'probe;
+                            }
+                        }
+                        SuccEntry::Pruned {
+                            inv_breach,
+                            act_prop,
+                            ..
+                        } => {
+                            if inv_breach.is_some() || act_prop.is_some() {
+                                break 'probe;
+                            }
+                        }
+                        SuccEntry::ConstraintBroken { .. } => break 'probe,
+                    }
+                }
+                if pr.next_error.is_some()
+                    || pr.fault.is_some()
+                    || (pr.count == 0 && self.prog.check_deadlock)
+                {
+                    break;
+                }
+            }
+            if inv_fresh {
+                return Ok(ParStep::FallbackSeq);
+            }
+            if !to_check_meta.is_empty() {
+                let inv_out = pool.check_invs(inv_buf, inv_ranges, depth + 1)?;
+                for ((off, ei), res_opt) in to_check_meta.into_iter().zip(inv_out) {
+                    let Some(res) = res_opt else { break };
+                    if matches!(res, InvResult::InternedFresh) {
+                        return Ok(ParStep::FallbackSeq);
+                    }
+                    let stop_here = !matches!(res, InvResult::Ok(None));
+                    deferred_invs.insert((off, ei), res);
+                    if stop_here {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Phase B: deterministic commit in exact 1-worker parent/successor order.
+        // Seen duplicates are matched directly against `self.seen` with zero deserialization!
+        let mut live_new_ids: Vec<u32> = Vec::new();
+        let mut live_states_buf: Vec<u8> = Vec::new();
+        let mut live_state_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut live_fresh = false;
+        type LiveEdge = (u32, Option<Label>, Vec<u64>);
+        let mut live_parents: Vec<(u32, Vec<LiveEdge>)> = Vec::new();
+        let mut early_failure: Option<(Failure, u32)> = None;
+        let budget = self.m.budget();
+
+        'commit: for (off, slot) in results.iter_mut().enumerate().take(win_end - win_start) {
+            let at = win_start + off;
+            let i = level[at];
+            let Some(pr) = slot.take() else {
+                break;
+            };
+            let pbuf = &pr.buf;
+            let parent_state = self.nodes[i as usize].state.clone();
+            let mut committed_count = 0u64;
+            let mut parent_pending: Vec<(u32, Option<Label>, Vec<u64>)> = Vec::new();
+
+            for (ei, entry) in pr.entries.into_iter().enumerate() {
+                committed_count += 1;
+                match entry {
+                    SuccEntry::ConstraintBroken {
+                        action,
+                        message,
+                        cause,
+                        vars: pvars_r,
+                        label,
+                    } => {
+                        let partial_vars: Rc<[Option<Value>]> = pvars_r
+                            .iter()
+                            .map(|opt| {
+                                opt.as_ref()
+                                    .map(|r| {
+                                        par::decode_value(
+                                            &pbuf[r.clone()],
+                                            atoms,
+                                            &self.prog.interner,
+                                            budget,
+                                        )
+                                    })
+                                    .transpose()
+                            })
+                            .collect::<R<Vec<_>>>()?
+                            .into();
+                        let lbl =
+                            par::decode_label(pbuf, &label, atoms, &self.prog.interner, budget)?;
+                        self.stats.generated += committed_count;
+                        self.stats.queue = (level.len() - at - 1 + next_level.len()) as u64;
+                        early_failure = Some((
+                            Failure::Next(Broken {
+                                from: i,
+                                action: Some(Rc::from(action.as_str())),
+                                message,
+                                cause,
+                                successor: Some((partial_vars, lbl)),
+                            }),
+                            i,
+                        ));
+                        break 'commit;
+                    }
+                    SuccEntry::Kept {
+                        state: state_r,
+                        derived_key,
+                        hash,
+                        action,
+                        inv_breach,
+                        act_prop,
+                        ebits,
+                    } => {
+                        let s_wire = &pbuf[state_r.clone()];
+                        // Zero-allocation probe against `self.seen` first!
+                        let mut probe_err: Option<Fault> = None;
+                        let found_seen = match &derived_key {
+                            Some(k_r) => {
+                                let k_wire = &pbuf[k_r.clone()];
+                                self.seen
+                                    .table
+                                    .find(hash, |&j| {
+                                        match par::wire_eq_key(
+                                            k_wire,
+                                            s_wire,
+                                            &parent_state,
+                                            &self.seen.keys[j as usize],
+                                            atoms,
+                                            &self.prog.interner,
+                                            budget,
+                                        ) {
+                                            Ok(b) => b,
+                                            Err(e) => {
+                                                probe_err = Some(e);
+                                                false
+                                            }
+                                        }
+                                    })
+                                    .copied()
+                            }
+                            None => self
+                                .seen
+                                .table
+                                .find(hash, |&j| {
+                                    match par::wire_eq_state(
+                                        s_wire,
+                                        &parent_state,
+                                        &self.nodes[j as usize].state,
+                                        atoms,
+                                        &self.prog.interner,
+                                        budget,
+                                    ) {
+                                        Ok(b) => b,
+                                        Err(e) => {
+                                            probe_err = Some(e);
+                                            false
+                                        }
+                                    }
+                                })
+                                .copied(),
+                        };
+                        if let Some(e) = probe_err {
+                            return Err(e);
+                        }
+
+                        let (went_id, is_new, to) = if let Some(j) = found_seen {
+                            (None, false, j)
+                        } else {
+                            // Only decode & recursively pool-intern newly discovered states!
+                            let gate = &self.m.memory;
+                            let interner = &self.prog.interner;
+                            let pooled = {
+                                let pool_ref = &mut self.pool;
+                                let mut intern = |v: Value| pool_ref.intern_budgeted(v, gate);
+                                par::decode_state_pooled(
+                                    s_wire,
+                                    Some(&parent_state),
+                                    vars,
+                                    atoms,
+                                    interner,
+                                    budget,
+                                    &mut intern,
+                                )?
+                            };
+                            let key_val = match &derived_key {
+                                Some(k_r) => {
+                                    let pool_ref = &mut self.pool;
+                                    let mut intern = |v: Value| pool_ref.intern_budgeted(v, gate);
+                                    Some(par::decode_key_pooled(
+                                        &pbuf[k_r.clone()],
+                                        &pooled,
+                                        atoms,
+                                        interner,
+                                        budget,
+                                        &mut intern,
+                                    )?)
+                                }
+                                None => None,
+                            };
+                            let lbl = par::decode_label(
+                                pbuf,
+                                &action,
+                                atoms,
+                                &self.prog.interner,
+                                budget,
+                            )?;
+                            self.room(Some(next_level))?;
+                            let id = self.keep(Node {
+                                state: pooled,
+                                parent: Some(i),
+                                action: Some(lbl),
+                                level: depth + 1,
+                            })?;
+                            if let Some(k) = key_val {
+                                self.seen.keys.push_within_capacity(k);
+                            }
+                            let Search { nodes, seen, .. } = self;
+                            let Seen { table, keys } = seen;
+                            table.insert_unique(hash, id, |&j| Seen::hash_of(keys, nodes, j));
+                            next_level.push_within_capacity(id);
+                            if has_live {
+                                let r = par::materialize_wire_state(
+                                    s_wire,
+                                    &parent_state,
+                                    vars,
+                                    base_ranked,
+                                    &mut live_fresh,
+                                    &mut live_states_buf,
+                                );
+                                live_new_ids.push(id);
+                                live_state_ranges.push(r);
+                            }
+                            (Some(id), true, id)
+                        };
+
+                        if has_live && let Some(bits) = ebits {
+                            let lbl = par::decode_label(
+                                pbuf,
+                                &action,
+                                atoms,
+                                &self.prog.interner,
+                                budget,
+                            )?;
+                            parent_pending.push((to, Some(lbl), bits));
+                        }
+
+                        let breach_opt = if !is_new {
+                            None
+                        } else if check_invs_on_kept {
+                            inv_breach
+                        } else {
+                            match deferred_invs.remove(&(off, ei)) {
+                                Some(InvResult::Ok(b)) => b,
+                                Some(InvResult::Fault(sf)) => {
+                                    return Err(self.apply_send_fault(sf));
+                                }
+                                Some(InvResult::InternedFresh) => {
+                                    return Err(Fault::unsupported(
+                                        "unexpected fresh string in deferred invariant check",
+                                    ));
+                                }
+                                None => None,
+                            }
+                        };
+                        if let Some((k, sb)) = breach_opt {
+                            let breach = send_breach_to_breach(sb);
+                            let at_fail = match went_id {
+                                Some(id) => At::Kept(id),
+                                None => At::Seen {
+                                    parent: i,
+                                    state: par::decode_state(
+                                        s_wire,
+                                        Some(&parent_state),
+                                        vars,
+                                        atoms,
+                                        &self.prog.interner,
+                                        budget,
+                                    )?,
+                                    action: par::decode_label(
+                                        pbuf,
+                                        &action,
+                                        atoms,
+                                        &self.prog.interner,
+                                        budget,
+                                    )?,
+                                },
+                            };
+                            self.stats.generated += committed_count;
+                            let queued = next_level.len() - usize::from(went_id.is_some());
+                            self.stats.queue = (level.len() - at - 1 + queued) as u64;
+                            early_failure = Some((Failure::Invariant(k, at_fail, breach), i));
+                            break 'commit;
+                        }
+                        if let Some(k) = act_prop {
+                            let at_fail = match went_id {
+                                Some(id) => At::Kept(id),
+                                None => At::Seen {
+                                    parent: i,
+                                    state: par::decode_state(
+                                        s_wire,
+                                        Some(&parent_state),
+                                        vars,
+                                        atoms,
+                                        &self.prog.interner,
+                                        budget,
+                                    )?,
+                                    action: par::decode_label(
+                                        pbuf,
+                                        &action,
+                                        atoms,
+                                        &self.prog.interner,
+                                        budget,
+                                    )?,
+                                },
+                            };
+                            self.stats.generated += committed_count;
+                            let queued = next_level.len() - usize::from(went_id.is_some());
+                            self.stats.queue = (level.len() - at - 1 + queued) as u64;
+                            early_failure =
+                                Some((Failure::Property(PropertyKind::Action, k, at_fail), i));
+                            break 'commit;
+                        }
+                        self.within_limits()?;
+                    }
+                    SuccEntry::Pruned {
+                        state: state_r,
+                        action,
+                        inv_breach,
+                        act_prop,
+                    } => {
+                        if let Some((k, sb)) = inv_breach {
+                            let state_list = par::decode_state(
+                                &pbuf[state_r],
+                                Some(&parent_state),
+                                vars,
+                                atoms,
+                                &self.prog.interner,
+                                budget,
+                            )?;
+                            let lbl = par::decode_label(
+                                pbuf,
+                                &action,
+                                atoms,
+                                &self.prog.interner,
+                                budget,
+                            )?;
+                            let breach = send_breach_to_breach(sb);
+                            self.stats.generated += committed_count;
+                            self.stats.queue = (level.len() - at - 1 + next_level.len()) as u64;
+                            early_failure = Some((
+                                Failure::Invariant(
+                                    k,
+                                    At::Pruned {
+                                        parent: Some(i),
+                                        state: state_list,
+                                        action: Some(lbl),
+                                    },
+                                    breach,
+                                ),
+                                i,
+                            ));
+                            break 'commit;
+                        }
+                        if let Some(k) = act_prop {
+                            let state_list = par::decode_state(
+                                &pbuf[state_r],
+                                Some(&parent_state),
+                                vars,
+                                atoms,
+                                &self.prog.interner,
+                                budget,
+                            )?;
+                            let lbl = par::decode_label(
+                                pbuf,
+                                &action,
+                                atoms,
+                                &self.prog.interner,
+                                budget,
+                            )?;
+                            self.stats.generated += committed_count;
+                            self.stats.queue = (level.len() - at - 1 + next_level.len()) as u64;
+                            early_failure = Some((
+                                Failure::Property(
+                                    PropertyKind::Action,
+                                    k,
+                                    At::Pruned {
+                                        parent: Some(i),
+                                        state: state_list,
+                                        action: Some(lbl),
+                                    },
+                                ),
+                                i,
+                            ));
+                            break 'commit;
+                        }
+                        self.within_limits()?;
+                    }
+                }
+            }
+
+            if let Some(sf) = pr.fault {
+                return Err(self.apply_send_fault(sf));
+            }
+            if let Some(b) = pr.next_error {
+                self.stats.generated += pr.count;
+                self.stats.queue = (level.len() - at - 1 + next_level.len()) as u64;
+                let successor = match (b.partial_vars, b.partial_label) {
+                    (Some(vs), Some(lbl)) => {
+                        let pvars: Rc<[Option<Value>]> = vs
+                            .iter()
+                            .map(|opt| {
+                                opt.as_ref()
+                                    .map(|r| {
+                                        par::decode_value(
+                                            &pbuf[r.clone()],
+                                            atoms,
+                                            &self.prog.interner,
+                                            budget,
+                                        )
+                                    })
+                                    .transpose()
+                            })
+                            .collect::<R<Vec<_>>>()?
+                            .into();
+                        let plbl =
+                            par::decode_label(pbuf, &lbl, atoms, &self.prog.interner, budget)?;
+                        Some((pvars, plbl))
+                    }
+                    _ => None,
+                };
+                early_failure = Some((
+                    Failure::Next(Broken {
+                        from: i,
+                        action: b.action.map(|a| Rc::from(a.as_str())),
+                        message: b.message,
+                        cause: b.cause,
+                        successor,
+                    }),
+                    i,
+                ));
+                break 'commit;
+            }
+
+            self.stats.generated += pr.count;
+            self.stats.queue = (level.len() - at - 1 + next_level.len()) as u64;
+            if pr.count == 0 && self.prog.check_deadlock && self.checks == Checks::All {
+                early_failure = Some((Failure::Deadlock(i), i));
+                break 'commit;
+            }
+            if has_live {
+                let stutter_bits = pr
+                    .stutter_ebits
+                    .expect("stutter ebits computed when live enabled");
+                parent_pending.push((i, None, stutter_bits));
+                parent_pending.sort_by_key(|&(t, ..)| t);
+                parent_pending.dedup_by_key(|&mut (t, ..)| t);
+                live_parents.push((i, parent_pending));
+            }
+            self.within_limits()?;
+        }
+
+        // Flush liveness state atoms (in parallel) and precomputed edge atoms before
+        // returning any failure.
+        if has_live && (!live_new_ids.is_empty() || !live_parents.is_empty()) {
+            if !live_new_ids.is_empty() {
+                let live_res = if live_fresh {
+                    None
+                } else {
+                    Some(pool.eval_live_states(live_states_buf, live_state_ranges)?)
+                };
+                match live_res {
+                    Some(res) if !res.interned_fresh => {
+                        for (id, bits_res) in live_new_ids.iter().zip(res.state_bits) {
+                            let bits = match bits_res {
+                                Ok(b) => b,
+                                Err(sf) => return Err(self.apply_send_fault(sf)),
+                            };
+                            if let Some(g) = &mut self.live {
+                                g.push_state_bits(
+                                    self.m,
+                                    *id,
+                                    &self.nodes[*id as usize].state,
+                                    false,
+                                    &bits,
+                                )?;
+                            }
+                        }
+                    }
+                    _ => {
+                        for id in &live_new_ids {
+                            if let Some(g) = &mut self.live {
+                                g.state(self.m, *id, &self.nodes[*id as usize].state, false)?;
+                            }
+                        }
+                    }
+                }
+            }
+            for (from, edges) in live_parents {
+                if let Some(g) = &mut self.live {
+                    g.push_expanded_bits(self.m, from, edges)?;
+                }
+            }
+        }
+
+        if let Some((f, parent_id)) = early_failure {
+            let replay = match &f {
+                Failure::Invariant(_, _, Breach::Error { .. }) => {
+                    let s = self.nodes[parent_id as usize].state.clone();
+                    self.replay(parent_id, &s, depth, buf)?
+                }
+                _ => Replay::Quiet,
+            };
+            return Ok(ParStep::Done(Box::new(self.failed_after(f, replay)?)));
+        }
+
+        Ok(ParStep::Continue)
+    }
+
+    fn apply_send_fault(&mut self, sf: SendFault) -> Fault {
+        match sf {
+            SendFault::Memory(why) => self.m.memory.refuse(why),
+            SendFault::Limit => {
+                let why = self.limits.passed();
+                self.limit = Some(why.clone());
+                Fault::Unsupported(why)
+            }
+            SendFault::Unsupported(w) => Fault::Unsupported(w),
+            SendFault::MaybeEval(w) => Fault::MaybeEval(w),
+        }
+    }
+
     /// Checks initial state `t` as TLC does when Init generates it, keeping it in `level`
     /// unless the CONSTRAINT prunes it or it was seen
     fn initial(&mut self, t: List<Value>, level: &mut BudgetedVec<u32>) -> R<Initial> {
+        if self.prog.uses_trace {
+            let rec = self.m.state_record(&t)?;
+            *self.m.trace_prefix.borrow_mut() = Some(vec![rec]);
+        }
+        let r = self.initial_inner(t, level);
+        if self.prog.uses_trace {
+            *self.m.trace_prefix.borrow_mut() = None;
+        }
+        r
+    }
+
+    fn initial_inner(&mut self, t: List<Value>, level: &mut BudgetedVec<u32>) -> R<Initial> {
         // an error evaluating the CONSTRAINT or VIEW of an initial state stops the run as
         // one computing Init does
         let kept = match self.in_model(None, St::Full(&t), 1, &Known::NONE)? {
@@ -1821,6 +2794,48 @@ impl<'m, 'p> Search<'m, 'p> {
     /// built only to keep it or show it in a trace
     #[allow(clippy::too_many_arguments)]
     fn successor(
+        &mut self,
+        i: u32,
+        s: &List<Value>,
+        t: Succ<'_>,
+        act: &crate::action::Act,
+        known: &Known,
+        depth: u64,
+        next_level: &mut BudgetedVec<u32>,
+    ) -> R<Option<Failure>> {
+        if self.prog.uses_trace {
+            let vals: Vec<Value> = t.iter().cloned().collect();
+            let rec = self.m.state_record(&vals)?;
+            if let Some(p) = self.m.trace_prefix.borrow_mut().as_mut() {
+                p.push(rec);
+            }
+        }
+        let res = self.successor_inner(i, s, t, act, known, depth, next_level);
+        if self.prog.uses_trace
+            && let Some(p) = self.m.trace_prefix.borrow_mut().as_mut()
+        {
+            p.pop();
+        }
+        res
+    }
+
+    /// Builds the behavior prefix of state records from an initial state to kept state `id`.
+    fn trace_records(&self, id: u32) -> R<Vec<Value>> {
+        let mut chain = Vec::new();
+        let mut cur = Some(id);
+        while let Some(n) = cur {
+            chain.push(n);
+            cur = self.nodes[n as usize].parent;
+        }
+        chain.reverse();
+        chain
+            .into_iter()
+            .map(|n| self.m.state_record(&self.nodes[n as usize].state))
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn successor_inner(
         &mut self,
         i: u32,
         s: &List<Value>,
@@ -1916,9 +2931,20 @@ impl<'m, 'p> Search<'m, 'p> {
         {
             return Ok(Some(Failure::Invariant(k, at(&went), breach)));
         }
-        Ok(self
-            .properties(PropertyKind::Action, Some(s), t.st(), depth - 1)?
-            .map(|k| Failure::Property(PropertyKind::Action, k, at(&went))))
+        let popped = if self.prog.uses_trace && !self.prog.action_props.is_empty() {
+            self.m.trace_prefix.borrow_mut().as_mut().and_then(Vec::pop)
+        } else {
+            None
+        };
+        let prop_res = self
+            .properties(PropertyKind::Action, Some(s), t.st(), depth - 1)
+            .map(|opt| opt.map(|k| Failure::Property(PropertyKind::Action, k, at(&went))));
+        if let Some(rec) = popped
+            && let Some(p) = self.m.trace_prefix.borrow_mut().as_mut()
+        {
+            p.push(rec);
+        }
+        prop_res
     }
 
     /// TLC's replay of the successors of kept state `i`, at depth `depth`, after an invariant
