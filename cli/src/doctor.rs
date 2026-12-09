@@ -583,8 +583,9 @@ fn nvrtc(root: &Path, arch: &str, hints: &mut Vec<String>) -> Nvrtc {
             );
             if let Some(c) = unfit {
                 hints.push(format!(
-                    "NVRTC {version} at {} does not compile for sm_{c}, which matters only for models the PTX emitter refuses or a GPU older than sm_70: pass --install-nvrtc to `warpspec check`, or install a CUDA toolkit whose NVRTC does",
-                    n.path
+                    "NVRTC {version} at {} does not compile for sm_{c}, which matters only for models the PTX emitter refuses or a GPU older than sm_70: {}",
+                    n.path,
+                    nvrtc_remedy(Some(c), nvrtc_overridden()),
                 ));
             }
             Nvrtc {
@@ -598,11 +599,13 @@ fn nvrtc(root: &Path, arch: &str, hints: &mut Vec<String>) -> Nvrtc {
         Err(b) => {
             // a WARPSPEC_NVRTC that does not load is never replaced by a download, so only
             // discovery's own hint, to fix or unset it, helps there
-            let overridden = std::env::var_os("WARPSPEC_NVRTC").is_some_and(|v| !v.is_empty());
-            hints.push(if overridden {
+            hints.push(if nvrtc_overridden() {
                 b.hint.clone()
             } else {
-                "no NVRTC for this GPU, which only models the PTX emitter refuses and GPUs older than sm_70 need: pass --install-nvrtc to `warpspec check`, or install the CUDA toolkit".to_string()
+                format!(
+                    "no NVRTC for this GPU, which only models the PTX emitter refuses and GPUs older than sm_70 need: {}",
+                    nvrtc_remedy(crate::nvrtc_install::capability(arch), false),
+                )
             });
             Nvrtc {
                 ok: false,
@@ -612,6 +615,30 @@ fn nvrtc(root: &Path, arch: &str, hints: &mut Vec<String>) -> Nvrtc {
                 error: Some(b.reason),
             }
         }
+    }
+}
+
+/// Whether `WARPSPEC_NVRTC` names the NVRTC to use, which a check never replaces with a
+/// download
+#[cfg(not(target_os = "macos"))]
+fn nvrtc_overridden() -> bool {
+    std::env::var_os("WARPSPEC_NVRTC").is_some_and(|v| !v.is_empty())
+}
+
+/// What gets an NVRTC that compiles for compute capability `capability`: the download a check
+/// makes with `--install-nvrtc`, offered only when no `WARPSPEC_NVRTC` (`overridden`) stands in
+/// its way and a pinned release compiles for the GPU, or else a CUDA toolkit
+#[cfg(not(target_os = "macos"))]
+fn nvrtc_remedy(capability: Option<u32>, overridden: bool) -> &'static str {
+    let download = capability.is_some_and(crate::nvrtc_install::offers);
+    match (overridden, download) {
+        (true, _) => {
+            "point WARPSPEC_NVRTC at a CUDA toolkit's NVRTC that does, or unset it so a check can find or download one"
+        }
+        (false, true) => {
+            "pass --install-nvrtc to `warpspec check`, or install a CUDA toolkit whose NVRTC compiles for it"
+        }
+        (false, false) => "install a CUDA toolkit whose NVRTC compiles for it",
     }
 }
 
@@ -865,6 +892,26 @@ mod tests {
     }
 
     /// An NVRTC that lists its targets without the GPU's does not fit; one that cannot list
+    /// The doctor offers the download only where a check would make it: no WARPSPEC_NVRTC in
+    /// its way and a pinned release that compiles for the GPU
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_nvrtc_remedy_offers_only_a_download_a_check_would_make() {
+        use super::nvrtc_remedy;
+        let download = nvrtc_remedy(Some(120), false);
+        if crate::nvrtc_install::offers(120) {
+            assert!(download.contains("--install-nvrtc"), "{download}");
+        }
+        // no pinned release compiles for a Kepler card
+        let kepler = nvrtc_remedy(Some(37), false);
+        assert!(!kepler.contains("--install-nvrtc"), "{kepler}");
+        assert!(kepler.contains("CUDA toolkit"), "{kepler}");
+        // a check keeps WARPSPEC_NVRTC rather than download in its place
+        let overridden = nvrtc_remedy(Some(120), true);
+        assert!(!overridden.contains("--install-nvrtc"), "{overridden}");
+        assert!(overridden.contains("WARPSPEC_NVRTC"), "{overridden}");
+    }
+
     /// them is left to the compile, as discovery leaves it
     #[cfg(not(target_os = "macos"))]
     #[test]

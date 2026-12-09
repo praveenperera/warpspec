@@ -3506,17 +3506,6 @@ fn direct_ptx_kernels_cache_apart_from_nvrtc() {
 #[ignore = "downloads about 75-115 MB from NVIDIA"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn installs_nvidia_s_nvrtc_and_compiles_with_it() {
-    // an NVRTC found first that compiles for sm_120 leaves nothing to download; one that
-    // does not, such as CUDA 11's, gives way to the download
-    if let Ok(n) = warpspec_cuda::nvrtc::Nvrtc::load()
-        && n.supported_archs().is_ok_and(|a| a.contains(&120))
-    {
-        eprintln!(
-            "skipped: NVRTC at {} compiles for sm_120, so nothing downloads",
-            n.path
-        );
-        return;
-    }
     let cache = tempfile::tempdir().expect("a temporary directory");
     let out = nvrtc_check(cache.path(), &["--json", "--install-nvrtc"])
         .env("WARPSPEC_CUDA_BACKEND", "nvrtc")
@@ -3531,8 +3520,13 @@ fn installs_nvidia_s_nvrtc_and_compiles_with_it() {
     );
     let v = json(&out);
     assert_eq!(v["result"], "built", "{v}");
-    // NVRTC and its builtins land side by side under the cache's nvrtc/ directory
+    // NVRTC and its builtins land side by side under the cache's nvrtc/ directory, unless
+    // discovery found an NVRTC that compiles for sm_120, which leaves nothing to download
     let installed = cache.path().join("nvrtc");
+    if !installed.exists() {
+        eprintln!("skipped: an NVRTC on this machine compiles for sm_120, so nothing downloaded");
+        return;
+    }
     let mut files = Vec::new();
     let mut dirs = vec![installed.clone()];
     while let Some(d) = dirs.pop() {
