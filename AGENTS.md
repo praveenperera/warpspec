@@ -42,6 +42,13 @@ place left open somewhere else.
   on (`AUTO_COLD`), since tier 0's verdict is final there: never turn tier 0 off for it. A new soundness bug gets a case there on both CPU
   backends, with TLC's verdict, confirmed with a TLC jar where one is available.
 - Assert exit codes, counts and traces, not just "no error".
+- When a fuzz finding or soundness bug exposes a TLC execution-phase, classification, or
+  evaluation-order divergence (such as `[][]P`, labeled `[]P`, or folded atoms in temporal
+  formulas), inspect TLC's actual Java implementation in `tools/tla2tools.jar` (`javap -c`
+  on `SpecProcessor`, `Liveness`, `LiveCheck`, etc.) and implement TLC's whole rule for the
+  bug class rather than special-casing a single AST shape.
+- Keep `xtask/src/fuzz/templates.rs` (`Template::ADVERSARIAL`, including `temporal`)
+  covering every soundness bug class so differential fuzzing exercises each class against TLC.
 
 ## Before a release
 
@@ -51,7 +58,9 @@ place left open somewhere else.
   values, under exact, `--compact` and `--spill`, with `SYMMETRY`, `VIEW`, `CONSTRAINT`,
   liveness and `--tlc-ints` (`cargo test --test cross_product`, whose TLC answers
   `CROSS_PRODUCT_BLESS=1` rewrites from a TLC jar).
-- Run differential fuzzing (`cargo xtask fuzz`, `crates/lir/tests/diff_fuzz`). Check that a GPU
+- Run differential fuzzing (`cargo xtask fuzz diff` on both the random generator and every
+  `Template::ADVERSARIAL` family including `temporal`, the sharded stock FuzzTLA matrix in
+  `.github/workflows/fuzztla-matrix.yml`, and `crates/lir/tests/diff_fuzz`). Check that a GPU
   run filling its fingerprint table stops with `ERR_TABLE_FULL` in under 15 s.
 - Check performance and peak RSS on fixed hardware against the previous release. Send
   GPU work through the homebased queue.

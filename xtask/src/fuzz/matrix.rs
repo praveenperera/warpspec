@@ -938,7 +938,7 @@ pub fn render_markdown(agg: &AggregateSummary) -> String {
     let _ = writeln!(md, "- **TLC-valid entries:** {}", agg.tlc_valid_entries);
     let _ = writeln!(
         md,
-        "- **TLC-valid agreements:** {} (basis breakdown: `{:?}`; note: stock FuzzTLA omits exit codes on counterexamples and generated counts on passes)",
+        "- **TLC-valid agreements:** {} (basis breakdown: `{:?}`; note: stock FuzzTLA omits exit codes on counterexamples, collapses evaluation codes 75/76/77 into 75, and omits generated counts on passes; exact exit-code parity is enforced by `fuzz diff` and `fuzz recheck`)",
         agg.tlc_valid_agree, agg.agree_by_basis
     );
     let _ = writeln!(md, "- **TLC-valid refusals:** {}", agg.tlc_valid_refused);

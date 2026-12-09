@@ -21,6 +21,10 @@
 //!   fails on, beside comparisons TLC decides before reaching the infinite set
 //! - `subseq`: `SubSeq` with bounds from the state, which TLC's Sequences module fails on
 //!   outside the sequence, in `Init`, actions and invariants
+//! - `temporal`: temporal properties (`SPECIFICATION`, `INVARIANT`, `PROPERTY`) covering
+//!   labeled vs unlabeled `[]P`, nested `[][](P)`, `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`,
+//!   `<>[]P`, `[]<>P`, `P ~> Q`, `IF` and boolean absorption with undefined atoms and
+//!   constant-folding temporal branches, beside `Next` and `Inv` evaluation errors
 //!
 //! Each case is one module named [`MODULE`] and its cfg; a seed names one case on every platform
 
@@ -48,6 +52,7 @@ pub enum Template {
     LazyFunction,
     InfiniteCompare,
     Subseq,
+    Temporal,
 }
 
 /// Why a template skips a check before running it
@@ -59,7 +64,7 @@ pub struct SkipReason {
 
 impl Template {
     /// The adversarial families, without the random generator
-    pub const ADVERSARIAL: [Template; 8] = [
+    pub const ADVERSARIAL: [Template; 9] = [
         Template::Override,
         Template::Symmetry,
         Template::HostileText,
@@ -68,6 +73,7 @@ impl Template {
         Template::LazyFunction,
         Template::InfiniteCompare,
         Template::Subseq,
+        Template::Temporal,
     ];
 
     pub fn label(self) -> &'static str {
@@ -81,6 +87,7 @@ impl Template {
             Template::LazyFunction => "lazy-function",
             Template::InfiniteCompare => "infinite-compare",
             Template::Subseq => "subseq",
+            Template::Temporal => "temporal",
         }
     }
 
@@ -99,7 +106,8 @@ impl Template {
             | Template::RuntimeSetTuple
             | Template::LazyFunction
             | Template::InfiniteCompare
-            | Template::Subseq => &[],
+            | Template::Subseq
+            | Template::Temporal => &[],
         }
     }
 
@@ -110,6 +118,22 @@ impl Template {
                 why: "random_tlc_order",
                 detail: "TLC's -dfid explores successors in a random order, so SYMMETRY orbit representatives vary between runs",
             })
+        } else if self == Template::Temporal {
+            match check {
+                Check::Dfid => Some(SkipReason {
+                    why: "unsupported_liveness_mode",
+                    detail: "TLC's -dfid does not support checking liveness properties (tlaplus#548), and warpspec --dfid requires --skip-liveness",
+                }),
+                Check::Continue => Some(SkipReason {
+                    why: "unsupported_liveness_mode",
+                    detail: "warpspec --continue requires --skip-liveness for temporal properties, and TLC's -continue throws on safety-temporal properties",
+                }),
+                Check::Compact | Check::Spill => Some(SkipReason {
+                    why: "unsupported_liveness_mode",
+                    detail: "warpspec's liveness pass requires its full state graph and refuses --compact/--spill without --skip-liveness",
+                }),
+                Check::Bfs | Check::Threads | Check::Jit => None,
+            }
         } else {
             None
         }
@@ -128,6 +152,7 @@ impl Template {
             Template::LazyFunction => lazy_function_spec(&mut rng),
             Template::InfiniteCompare => infinite_compare_spec(&mut rng),
             Template::Subseq => subseq_spec(&mut rng),
+            Template::Temporal => temporal_spec(&mut rng),
         })
     }
 }
@@ -1064,6 +1089,125 @@ fn subseq_spec(rng: &mut Rng) -> TextSpec {
     }
 }
 
+/// Temporal properties covering phase/classification parity (`L :: []P` vs `[]P`, `[][](P)`,
+/// `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`, `<>[]P`, `[]<>P`, `P ~> Q`), constant-folding
+/// `IF` branches and boolean absorption with undefined atoms, beside `Next` and `Inv`
+/// evaluation errors
+fn temporal_spec(rng: &mut Rng) -> TextSpec {
+    let mut features = BTreeSet::from(["temporal"]);
+    let m = rng.range(3, 4);
+    let mut body = String::new();
+    let _ = writeln!(body, "VARIABLES x");
+    let _ = writeln!(body, "vars == <<x>>");
+    let _ = writeln!(body, "Init == x = 0");
+
+    let (next, next_feat) = match rng.below(10) {
+        0..=4 => (format!("x' = (x + 1) % {m}"), "next_cycle"),
+        5..=6 => (format!("x' = (x + 1) % {m} \\/ x' = x"), "next_stutter"),
+        7 => ("CASE x = 0 -> x' = 1".to_string(), "next_case_err"),
+        8 => (
+            format!("IF x = 1 THEN x' = 1 % 0 ELSE x' = (x + 1) % {m}"),
+            "next_mod0_err",
+        ),
+        _ => (
+            format!("IF x = 2 THEN x' = 1 \\div 0 ELSE x' = (x + 1) % {m}"),
+            "next_div0_err",
+        ),
+    };
+    features.insert(next_feat);
+    let _ = writeln!(body, "Next == {next}");
+
+    if rng.chance(1, 3) {
+        features.insert("weak_fairness");
+        let _ = writeln!(body, "Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)");
+    } else {
+        let _ = writeln!(body, "Spec == Init /\\ [][Next]_vars");
+    }
+
+    let (inv, inv_feat) = match rng.below(10) {
+        0..=5 => (format!("x < {}", m + 1), "inv_ok"),
+        6..=7 => (
+            "IF x = 2 THEN <<1>>[2] = 1 ELSE TRUE".to_string(),
+            "inv_seq_oob",
+        ),
+        8 => ("IF x = 2 THEN 1 % 0 = 1 ELSE TRUE".to_string(), "inv_mod0"),
+        _ => ("x # 2".to_string(), "inv_fail_late"),
+    };
+    features.insert(inv_feat);
+    let _ = writeln!(body, "Inv == {inv}");
+
+    let hit = if rng.chance(2, 3) { 1 } else { m };
+    let (prop, prop_feat) = match rng.below(15) {
+        0 => (format!("[](x # {hit})"), "box"),
+        1 => (format!("L :: [](x # {hit})"), "labeled_box"),
+        2 => (format!("[][](x # {hit})"), "nested_box"),
+        3 => (format!("[](~<>(x = {hit}))"), "box_not_dia"),
+        4 => (format!("~<>(x = {hit})"), "not_dia"),
+        5 => (format!("[](~[]~(x = {hit}))"), "box_not_box_not"),
+        6 => (format!("<>[] (x = {hit})"), "dia_box"),
+        7 => (format!("[]<> (x = {hit})"), "box_dia"),
+        8 => (format!("(x = 0) ~> (x = {hit})"), "leads_to"),
+        9..=11 => {
+            let (cond, cond_feat) = match rng.below(4) {
+                0 => ("1 = x % x", "cond_mod_zero"),
+                1 => ("<<1>>[2] = 1", "cond_seq_oob"),
+                2 => ("<<x>>[2] = 1", "cond_state_seq_oob"),
+                _ => ("x = 0", "cond_defined"),
+            };
+            features.insert(cond_feat);
+            let (a, b, fold_feat) = if rng.chance(1, 2) {
+                let (a, b) = *rng.pick(&[
+                    ("<>FALSE", "FALSE"),
+                    ("<>FALSE", "[]FALSE"),
+                    ("[](TRUE ~> FALSE)", "<>FALSE"),
+                    ("[]FALSE", "FALSE"),
+                    ("[](TRUE ~> FALSE)", "[]FALSE"),
+                ]);
+                (a, b, "if_fold_false")
+            } else {
+                let (a, b) =
+                    *rng.pick(&[("[]TRUE", "TRUE"), ("<>TRUE", "TRUE"), ("<>TRUE", "[]TRUE")]);
+                (a, b, "if_fold_true")
+            };
+            let expr = format!("IF {cond} THEN {a} ELSE {b}");
+            if rng.chance(1, 3) {
+                features.insert("wrapped_if");
+                (format!("[]({expr})"), fold_feat)
+            } else {
+                (expr, fold_feat)
+            }
+        }
+        _ => {
+            let (atom, atom_feat) = match rng.below(4) {
+                0 => ("1 = x % x", "atom_mod_zero"),
+                1 => ("<<x>>[2] = 1", "atom_state_seq_oob"),
+                2 => ("<<1>>[2] = 1", "atom_seq_oob"),
+                _ => ("x = 0", "atom_defined"),
+            };
+            features.insert(atom_feat);
+            match rng.below(6) {
+                0 => (format!("({atom}) /\\ <>FALSE"), "and_absorb_false"),
+                1 => (format!("({atom}) \\/ <>TRUE"), "or_absorb_true"),
+                2 => (
+                    format!("({atom}) /\\ [](TRUE ~> FALSE)"),
+                    "and_absorb_leads_false",
+                ),
+                3 => (format!("({atom}) \\/ []TRUE"), "or_absorb_box_true"),
+                4 => (format!("[](({atom}) /\\ <>FALSE)"), "box_and_absorb_false"),
+                _ => (format!("[](({atom}) \\/ <>TRUE)"), "box_or_absorb_true"),
+            }
+        }
+    };
+    features.insert(prop_feat);
+    let _ = writeln!(body, "Prop == {prop}");
+
+    TextSpec {
+        module: wrap("", &body),
+        cfg: "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n".into(),
+        features,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1117,7 +1261,8 @@ mod tests {
                 for line in c.cfg.lines() {
                     let (key, rest) = line.split_once(' ').expect("a cfg line has a value");
                     let used: Vec<&str> = match key {
-                        "INVARIANT" | "CONSTRAINT" | "SYMMETRY" | "INIT" | "NEXT" => {
+                        "INVARIANT" | "CONSTRAINT" | "SYMMETRY" | "INIT" | "NEXT"
+                        | "SPECIFICATION" | "PROPERTY" => {
                             vec![rest]
                         }
                         // `name = name` pairs: each model value is a declared constant
@@ -1227,6 +1372,30 @@ mod tests {
                 Template::Subseq,
                 &["subseq_init", "subseq_next", "subseq_inv", "subseq_ne"][..],
             ),
+            (
+                Template::Temporal,
+                &[
+                    "box",
+                    "labeled_box",
+                    "nested_box",
+                    "box_not_dia",
+                    "not_dia",
+                    "box_not_box_not",
+                    "dia_box",
+                    "box_dia",
+                    "leads_to",
+                    "if_fold_false",
+                    "if_fold_true",
+                    "cond_mod_zero",
+                    "cond_seq_oob",
+                    "cond_state_seq_oob",
+                    "and_absorb_false",
+                    "or_absorb_true",
+                    "next_case_err",
+                    "next_mod0_err",
+                    "inv_seq_oob",
+                ][..],
+            ),
         ];
         for (t, want) in cases {
             let got = features(t);
@@ -1263,5 +1432,40 @@ mod tests {
         }
         let strings: BTreeSet<&str> = HOSTILE_STRINGS.iter().copied().collect();
         assert_eq!(strings.len(), HOSTILE_STRINGS.len(), "a duplicated string");
+    }
+
+    #[test]
+    fn temporal_skips_only_unsupported_liveness_modes() {
+        for check in [Check::Bfs, Check::Threads, Check::Jit] {
+            assert_eq!(
+                Template::Temporal.skip_reason(check),
+                None,
+                "{}",
+                check.label()
+            );
+        }
+        for check in [Check::Compact, Check::Spill, Check::Continue, Check::Dfid] {
+            let reason = Template::Temporal
+                .skip_reason(check)
+                .unwrap_or_else(|| panic!("expected skip for {}", check.label()));
+            assert_eq!(reason.why, "unsupported_liveness_mode");
+        }
+    }
+
+    #[test]
+    fn fuzztla_nightly_workflow_runs_every_adversarial_template() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask has a parent directory");
+        let workflow = std::fs::read_to_string(root.join(".github/workflows/fuzztla-nightly.yml"))
+            .expect("read fuzztla-nightly.yml");
+        for t in Template::ADVERSARIAL {
+            let entry = format!("- {}", t.label());
+            assert!(
+                workflow.lines().any(|line| line.trim() == entry),
+                "fuzztla-nightly.yml is missing adversarial template matrix entry `{}`",
+                t.label()
+            );
+        }
     }
 }

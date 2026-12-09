@@ -23,13 +23,15 @@ use crate::util::{self, Waited};
 pub enum Outcome {
     /// Every reachable state was searched, with no violation
     Pass,
-    /// The named invariant was violated
+    /// A safety violation (TLC exit 12): an invariant or safety-temporal property
     Invariant(String),
+    /// A liveness, temporal, action, or initial-state property violation (TLC exit 13)
+    Temporal(String),
     Deadlock,
-    /// An ASSUME was false
+    /// An ASSUME was false (TLC exit 10)
     Assumption,
-    /// An expression failed to evaluate
-    EvalError,
+    /// An expression failed to evaluate, with TLC's exit code when reported (14, 75..=77, 255)
+    EvalError(Option<u8>),
     /// warpspec itself failed: a crash, a build error, output it should not give. A bug
     Fault,
     /// No answer to compare: why
@@ -61,9 +63,10 @@ impl Outcome {
         match self {
             Outcome::Pass => "pass",
             Outcome::Invariant(_) => "invariant",
+            Outcome::Temporal(_) => "temporal",
             Outcome::Deadlock => "deadlock",
             Outcome::Assumption => "assumption",
-            Outcome::EvalError => "eval_error",
+            Outcome::EvalError(_) => "eval_error",
             Outcome::Fault => "fault",
             Outcome::Unanswered(u) => match u {
                 Unanswered::Encoding => "encoding",
@@ -79,12 +82,24 @@ impl Outcome {
     pub fn answered(&self) -> bool {
         !matches!(self, Outcome::Unanswered(_))
     }
+
+    /// The TLC evaluation exit code, when this outcome is a coded evaluation error
+    pub fn eval_code(&self) -> Option<u8> {
+        match self {
+            Outcome::EvalError(code) => *code,
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Outcome::Invariant(n) => write!(f, "invariant {n}"),
+            Outcome::Temporal(n) if !n.is_empty() => write!(f, "temporal {n}"),
+            Outcome::Temporal(_) => f.write_str("temporal"),
+            Outcome::EvalError(Some(code)) => write!(f, "eval_error (exit {code})"),
+            Outcome::EvalError(None) => f.write_str("eval_error"),
             o => f.write_str(o.label()),
         }
     }
@@ -107,6 +122,10 @@ pub struct Run {
     pub stats: Option<Stats>,
     /// The counterexample's length in states
     pub trace: Option<u64>,
+    /// Whether `trace` represents a finite prefix violation (invariant, deadlock, initial-state
+    /// property, or action property) rather than a temporal lasso whose cycle length may vary
+    #[serde(skip)]
+    pub finite_trace: bool,
     /// With `-continue`: each violated invariant, and `deadlock`, with its shortest trace
     pub violations: Option<BTreeMap<String, u64>>,
     /// The message behind the outcome, on one line
@@ -126,6 +145,7 @@ impl Run {
             outcome,
             stats: None,
             trace: None,
+            finite_trace: false,
             violations: None,
             detail: detail.into(),
             backend: None,
@@ -250,6 +270,15 @@ static DEPTH: LazyLock<Regex> = LazyLock::new(|| {
 });
 static VIOLATED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^Error: Invariant (\S+) is violated").expect("regex"));
+static PROP_VIOLATED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Error: (Temporal property|Action property|Property) (\S+) (?:was|is) violated")
+        .expect("regex")
+});
+static PROPS_VIOLATED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Error: Temporal properties .*were violated").expect("regex"));
+static ACTION_PROP_EVAL_ERR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Error: Evaluating action property (\S+) failed").expect("regex")
+});
 static STATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^State (\d+):").expect("regex"));
 static JVM_STACK_DIAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -264,19 +293,37 @@ static JVM_TLC_DIAG: LazyLock<Regex> = LazyLock::new(|| {
     .expect("regex")
 });
 
-/// Whether TLC or the JVM reported a `java.lang.*` exception outside model output (`Print`,
-/// `PrintT` and trace values write to stdout, never stderr, and never inside TLC's own
-/// unexpected-exception banner)
-fn has_jvm_exception(stdout: &str, stderr: &str) -> bool {
+/// Whether a trimmed TLC error line reports a JVM or host resource exhaustion rather than a
+/// model-level evaluation error
+fn is_tlc_resource_error(trimmed: &str) -> bool {
+    [
+        "Error: Java ran out of memory",
+        "Error: This was a Java StackOverflowError",
+        "Error: TLC ran out of memory",
+        "Error: Out of memory",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+}
+
+/// Whether TLC or the JVM reported a JVM crash, resource exhaustion, or `java.lang.*`
+/// exception outside model output (`Print`, `PrintT` and trace values write to stdout, never
+/// stderr, and never inside TLC's own unexpected-exception banner)
+pub(crate) fn has_jvm_or_resource_failure(stdout: &str, stderr: &str) -> bool {
     if stderr.lines().any(|line| {
         let trimmed = line.trim_start();
-        JVM_STACK_DIAG.is_match(trimmed) || JVM_TLC_DIAG.is_match(trimmed)
+        JVM_STACK_DIAG.is_match(trimmed)
+            || JVM_TLC_DIAG.is_match(trimmed)
+            || is_tlc_resource_error(trimmed)
     }) {
         return true;
     }
     let mut in_unexpected = false;
     for line in stdout.lines() {
         let trimmed = line.trim_start();
+        if is_tlc_resource_error(trimmed) {
+            return true;
+        }
         if line.starts_with("Error: TLC threw an unexpected exception.") {
             in_unexpected = true;
             continue;
@@ -285,7 +332,13 @@ fn has_jvm_exception(stdout: &str, stderr: &str) -> bool {
             return true;
         }
         if in_unexpected {
-            if JVM_TLC_DIAG.is_match(trimmed) {
+            // TLC's own `util.Assert.fail` throws plain `java.lang.RuntimeException` for
+            // spec evaluation errors (such as out-of-bounds tuple indexing during temporal
+            // formula processing), not a JVM crash.
+            if JVM_TLC_DIAG.is_match(trimmed)
+                && trimmed != "The exception was a java.lang.RuntimeException"
+                && !trimmed.starts_with("The exception was a java.lang.RuntimeException:")
+            {
                 return true;
             }
             if trimmed.is_empty()
@@ -323,15 +376,27 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
             .last()
             .and_then(|d| d[1].parse().ok()),
     });
-    // each error with the length of the trace printed after it
-    let mut errors: Vec<(String, u64)> = Vec::new();
+    // each error with (name, trace length, whether it is a finite prefix violation)
+    let mut errors: Vec<(String, u64, bool)> = Vec::new();
+    let mut plural_temporal = false;
+    let mut action_prop_eval_err = false;
     for line in out.lines() {
         if let Some(c) = VIOLATED.captures(line) {
             // an initial state's violation prints the state with no `State 1:` line
             let initial = u64::from(line.contains("violated by the initial state"));
-            errors.push((c[1].to_string(), initial));
+            errors.push((c[1].to_string(), initial, true));
+        } else if let Some(c) = PROP_VIOLATED.captures(line) {
+            let initial = u64::from(line.contains("violated by the initial state"));
+            // Action properties and initial-state properties produce finite prefix traces;
+            // Temporal property violations at exit 13 produce lassos whose cycle lengths vary
+            let finite = &c[1] != "Temporal property";
+            errors.push((c[2].to_string(), initial, finite));
+        } else if PROPS_VIOLATED.is_match(line) {
+            plural_temporal = true;
+        } else if ACTION_PROP_EVAL_ERR.is_match(line) {
+            action_prop_eval_err = true;
         } else if line.starts_with("Error: Deadlock reached") {
-            errors.push(("deadlock".into(), 0));
+            errors.push(("deadlock".into(), 0, true));
         } else if let Some(c) = STATE.captures(line)
             && let Some(last) = errors.last_mut()
         {
@@ -344,24 +409,43 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         .map(one_line)
         .unwrap_or_default();
     let outcome = match (mode, code) {
+        // `-dfid` does not support liveness checking in TLC (tlaplus#548)
+        (_, Some(255)) if out.contains("does not support checking liveness properties") => {
+            Outcome::Unanswered(Unanswered::Tlc)
+        }
         // `-dfid` prints an evaluation error and still exits 0
-        (_, Some(0)) if errors.is_empty() && !first_error.is_empty() => Outcome::EvalError,
+        (TlcMode::Dfid(_), Some(0)) if errors.is_empty() && !first_error.is_empty() => {
+            Outcome::EvalError(None)
+        }
         (TlcMode::Continue, Some(0 | 12)) => match errors.first() {
-            Some((name, _)) => Outcome::Invariant(name.clone()),
+            Some((name, _, _)) => Outcome::Invariant(name.clone()),
             None => Outcome::Pass,
         },
         (_, Some(0)) => Outcome::Pass,
         (_, Some(10)) => Outcome::Assumption,
         (_, Some(11)) => Outcome::Deadlock,
         (_, Some(12)) => match errors.first() {
-            Some((name, _)) if name != "deadlock" => Outcome::Invariant(name.clone()),
+            Some((name, _, _)) if name != "deadlock" => Outcome::Invariant(name.clone()),
             _ => Outcome::Unanswered(Unanswered::Tlc),
         },
-        (_, Some(75..=77)) => Outcome::EvalError,
+        (_, Some(13)) => {
+            if action_prop_eval_err && errors.is_empty() {
+                Outcome::EvalError(Some(13))
+            } else {
+                match errors.first() {
+                    Some((name, _, _)) if name != "deadlock" => Outcome::Temporal(name.clone()),
+                    _ if plural_temporal => Outcome::Temporal(String::new()),
+                    _ => Outcome::Unanswered(Unanswered::Tlc),
+                }
+            }
+        }
+        (_, Some(code @ (14 | 75..=77))) => Outcome::EvalError(Some(code as u8)),
         // a standard module's error (`SubSeq` out of range, `\div` by zero), unless the JVM
-        // itself failed, as on a stack overflow
-        (_, Some(255)) if !first_error.is_empty() && !has_jvm_exception(stdout, stderr) => {
-            Outcome::EvalError
+        // itself failed or exhausted memory/stack
+        (_, Some(255))
+            if !first_error.is_empty() && !has_jvm_or_resource_failure(stdout, stderr) =>
+        {
+            Outcome::EvalError(Some(255))
         }
         _ => Outcome::Unanswered(Unanswered::Tlc),
     };
@@ -371,10 +455,14 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         run.detail = "TLC printed no statistics".into();
     }
     run.stats = stats;
-    run.trace = errors.first().map(|(_, n)| *n);
+    if let Some((_, n, finite)) = errors.first() {
+        run.trace = Some(*n);
+        run.finite_trace =
+            *finite || matches!(run.outcome, Outcome::Invariant(_) | Outcome::Deadlock);
+    }
     if mode == TlcMode::Continue {
         let mut map = BTreeMap::new();
-        for (name, n) in errors {
+        for (name, n, _) in errors {
             let e = map.entry(name).or_insert(n);
             *e = (*e).min(n);
         }
@@ -481,10 +569,20 @@ struct Report {
     violation: Option<ReportViolation>,
     #[serde(default)]
     trace: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    lasso_trace: Option<ReportLassoTrace>,
     error: Option<ReportError>,
     violations: Option<Vec<Found>>,
     cache: Option<ReportCache>,
     cpu_backend: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReportLassoTrace {
+    #[serde(default)]
+    stem: Vec<serde_json::Value>,
+    #[serde(default)]
+    cycle: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -537,22 +635,23 @@ pub fn parse_warpspec(json: &str, code: Option<i32>, backend: CpuBackend) -> Run
     }
     let error = report.error.unwrap_or_default();
     let message = one_line(error.message.as_deref().unwrap_or(""));
+    let violation_kind = report.violation.as_ref().and_then(|v| v.kind.clone());
+    let temporal_violation = violation_kind.as_deref() == Some("temporal");
+    let finite_violation = matches!(
+        violation_kind.as_deref(),
+        None | Some("invariant" | "action" | "initial")
+    );
     let outcome = match report.result.as_str() {
         "ok" => Outcome::Pass,
-        "violation" => match report.violation {
-            Some(ReportViolation {
-                kind: Some(k),
-                property,
-            }) if k == "temporal" || k == "action" => {
-                Outcome::Invariant(format!("{k}:{}", property.unwrap_or_default()))
-            }
-            Some(v) => Outcome::Invariant(v.property.unwrap_or_default()),
-            None => Outcome::Fault,
+        "violation" => match (report.exit_code, report.violation) {
+            (12, Some(v)) => Outcome::Invariant(v.property.unwrap_or_default()),
+            (13, Some(v)) => Outcome::Temporal(v.property.unwrap_or_default()),
+            _ => Outcome::Fault,
         },
         "deadlock" => Outcome::Deadlock,
         "error" => match error.kind.as_str() {
             "assumption" => Outcome::Assumption,
-            _ => Outcome::EvalError,
+            _ => Outcome::EvalError(u8::try_from(report.exit_code).ok()),
         },
         "stopped" if error.kind == "encoding_overflow" => Outcome::Unanswered(Unanswered::Encoding),
         // the zero-rustc backend names itself in a refusal of a model it cannot lower
@@ -595,7 +694,16 @@ pub fn parse_warpspec(json: &str, code: Option<i32>, backend: CpuBackend) -> Run
     run.trace = report
         .trace
         .filter(|t| !t.is_empty())
-        .map(|t| t.len() as u64);
+        .map(|t| t.len() as u64)
+        .or_else(|| {
+            temporal_violation
+                .then_some(report.lasso_trace)
+                .flatten()
+                .map(|l| (l.stem.len() + l.cycle.len()) as u64)
+                .filter(|&n| n > 0)
+        });
+    run.finite_trace = matches!(run.outcome, Outcome::Invariant(_) | Outcome::Deadlock)
+        || (matches!(run.outcome, Outcome::Temporal(_)) && finite_violation);
     run.model_dir = report.cache.and_then(|c| c.dir);
     if let Some(found) = report.violations {
         let mut map = BTreeMap::new();
@@ -702,18 +810,86 @@ mod tests {
         // `-dfid` exits 0 after an evaluation error
         let dfid = "Error: Attempted to check equality of integer 1 with non-integer:\n\"a\"\n1 states generated, 1 distinct states found.\n";
         let run = parse_tlc(dfid, Some(0), TlcMode::Dfid(4));
-        assert_eq!(run.outcome, Outcome::EvalError);
+        assert_eq!(run.outcome, Outcome::EvalError(None));
         assert!(run.detail.contains("integer 1"), "{}", run.detail);
 
         // a standard module's error exits 255, which a JVM failure does too
         let module = "Error: The third argument of SubSeq must be in the domain of its first argument:\n<<1>>\n1 states generated, 1 distinct states found, 0 states left on queue.\n";
         assert_eq!(
             parse_tlc(module, Some(255), TlcMode::Bfs).outcome,
-            Outcome::EvalError
+            Outcome::EvalError(Some(255))
         );
         let jvm = "Error: TLC threw an unexpected exception.\njava.lang.StackOverflowError\n";
         assert_eq!(
             parse_tlc(jvm, Some(255), TlcMode::Bfs).outcome,
+            Outcome::Unanswered(Unanswered::Tlc)
+        );
+
+        // temporal and safety-temporal violations preserve TLC's 12 vs 13 exit code
+        let safety_temporal = "Error: Temporal property Prop was violated.\n\
+            Error: The following behavior constitutes a counter-example:\n\
+            State 1: <Initial predicate>\nx = 0\n\
+            State 2: <Next>\nx = 1\n";
+        let run = parse_tlc(safety_temporal, Some(12), TlcMode::Bfs);
+        assert_eq!(run.outcome, Outcome::Invariant("Prop".into()));
+        assert_eq!(run.trace, Some(2));
+        let liveness = "Error: Temporal property Prop was violated.\n\
+            Error: The following behavior constitutes a counter-example:\n\
+            State 1: <Initial predicate>\nx = 0\n";
+        assert_eq!(
+            parse_tlc(liveness, Some(13), TlcMode::Bfs).outcome,
+            Outcome::Temporal("Prop".into())
+        );
+        // TLC's own Assert.fail RuntimeException for tuple OOB in temporal setup is an eval error
+        let seq_oob = "Error: TLC threw an unexpected exception.\n\
+            This was probably caused by an error in the spec or model.\n\
+            The exception was a java.lang.RuntimeException\n\
+            : Attempted to access index 2 of tuple\n";
+        assert_eq!(
+            parse_tlc(seq_oob, Some(255), TlcMode::Bfs).outcome,
+            Outcome::EvalError(Some(255))
+        );
+        // TLC resource exhaustion messages without Java stack traces are unanswered, not eval errors
+        for resource in [
+            "Error: Java ran out of memory.  Running Java with a larger memory allocation\n",
+            "Error: This was a Java StackOverflowError. It was probably the result\n",
+            "Error: TLC ran out of memory.\n",
+        ] {
+            assert_eq!(
+                parse_tlc(resource, Some(255), TlcMode::Bfs).outcome,
+                Outcome::Unanswered(Unanswered::Tlc),
+                "{resource}"
+            );
+        }
+        // plural temporal properties and exit-13 action-property eval errors
+        let plural = "Error: Temporal properties P and Q were violated.\n";
+        assert_eq!(
+            parse_tlc(plural, Some(13), TlcMode::Bfs).outcome,
+            Outcome::Temporal(String::new())
+        );
+        let action_eval = "Error: Evaluating action property P failed.\n";
+        assert_eq!(
+            parse_tlc(action_eval, Some(13), TlcMode::Dfid(3)).outcome,
+            Outcome::EvalError(Some(13))
+        );
+        // finite exit-13 violations record `finite_trace = true` and their trace length
+        let action_viol = "Error: Action property P is violated.\n\
+            Error: The behavior up to this point is:\n\
+            State 1: <Initial predicate>\nx = 0\n\
+            State 2: <Next>\nx = 1\n";
+        let run = parse_tlc(action_viol, Some(13), TlcMode::Bfs);
+        assert_eq!(run.outcome, Outcome::Temporal("P".into()));
+        assert!(run.finite_trace);
+        assert_eq!(run.trace, Some(2));
+        let init_viol = "Error: Property P is violated by the initial state:\nx = 0\n";
+        let run = parse_tlc(init_viol, Some(13), TlcMode::Bfs);
+        assert_eq!(run.outcome, Outcome::Temporal("P".into()));
+        assert!(run.finite_trace);
+        assert_eq!(run.trace, Some(1));
+        // `-dfid` with liveness is unanswered, not an evaluation error
+        let dfid_live = "Error: Depth-First Iterative Deepening mode does not support checking liveness properties (https://github.com/tlaplus/tlaplus/issues/548).\n";
+        assert_eq!(
+            parse_tlc(dfid_live, Some(255), TlcMode::Dfid(3)).outcome,
             Outcome::Unanswered(Unanswered::Tlc)
         );
 
@@ -733,11 +909,11 @@ mod tests {
             1 states generated, 1 distinct states found, 0 states left on queue.\n";
         assert_eq!(
             parse_tlc(subseq_with_print, Some(255), TlcMode::Bfs).outcome,
-            Outcome::EvalError
+            Outcome::EvalError(Some(255))
         );
         assert_eq!(
             parse_tlc_streams(subseq_with_print, "", Some(255), TlcMode::Bfs).outcome,
-            Outcome::EvalError
+            Outcome::EvalError(Some(255))
         );
 
         // even a model value or multiline PrintT containing a JVM exception class name on stdout
@@ -749,7 +925,7 @@ mod tests {
             /\\ x = \"java.lang.StackOverflowError\"\n";
         assert_eq!(
             parse_tlc_streams(subseq_with_trace_value, "", Some(255), TlcMode::Bfs).outcome,
-            Outcome::EvalError
+            Outcome::EvalError(Some(255))
         );
 
         // TLC's own `EvalException` inside an unexpected-exception banner is still an eval error
@@ -759,7 +935,7 @@ mod tests {
             : The third argument of SubSeq must be in the domain of its first argument:\n";
         assert_eq!(
             parse_tlc_streams(tlc_eval_exc, "", Some(255), TlcMode::Bfs).outcome,
-            Outcome::EvalError
+            Outcome::EvalError(Some(255))
         );
 
         // genuine JVM crashes/exceptions on stderr or in TLC's banner stay `Unanswered(Tlc)`
@@ -860,7 +1036,12 @@ mod tests {
         let init = r#"{"result":"error","exit_code":75,"error":{"kind":"init_evaluation","message":"Error: Evaluating Init failed"}}"#;
         assert_eq!(
             parse_warpspec(init, Some(75), rustc).outcome,
-            Outcome::EvalError
+            Outcome::EvalError(Some(75))
+        );
+        let temporal = r#"{"result":"violation","exit_code":13,"cpu_backend":"rustc","violation":{"kind":"temporal","property":"Prop"}}"#;
+        assert_eq!(
+            parse_warpspec(temporal, Some(13), rustc).outcome,
+            Outcome::Temporal("Prop".into())
         );
         let other = init.replace(
             r#""exit_code":75,"#,

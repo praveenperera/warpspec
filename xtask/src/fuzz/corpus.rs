@@ -65,7 +65,7 @@ pub struct Metrics {
 pub enum Failure {
     /// The spec or cfg was rejected before any state was explored (150, 151)
     Rejected,
-    /// An expression failed to evaluate during the search (75 to 77)
+    /// An expression failed to evaluate or raised a runtime error (14, 75 to 77, 255)
     Evaluation,
     /// Any other code, or none
     Other,
@@ -75,7 +75,7 @@ impl Failure {
     pub fn of(code: Option<i64>) -> Self {
         match code {
             Some(150 | 151) => Self::Rejected,
-            Some(75..=77) => Self::Evaluation,
+            Some(14 | 75..=77 | 255) => Self::Evaluation,
             _ => Self::Other,
         }
     }
@@ -151,10 +151,12 @@ pub enum Class {
 pub enum Basis {
     /// Both searches completed with the same distinct-state count
     States,
-    /// Both exited with the same counterexample code
+    /// Both exited with the same counterexample or failure code (note: stock FuzzTLA's
+    /// `TlcOutcomeClassifier` normalizes evaluation codes 75/76/77 into 75, so exact
+    /// evaluation exit-code parity requires raw exit codes as in `fuzz recheck` or `fuzz diff`)
     Code,
-    /// Both failed in the same class, evaluation error or rejected spec, by their codes;
-    /// the codes themselves may differ, as TLC and warpspec number errors differently
+    /// Both rejected the spec or cfg before the search (150 or 151, which FuzzTLA's
+    /// in-process TLC and CLI TLC interchange for the same rejection)
     FailureClass,
     /// Only the verdict FuzzTLA records: it keeps no exit code for a counterexample, so a
     /// safety and a liveness violation are not told apart
@@ -196,6 +198,13 @@ pub enum Mismatch {
     Failure {
         tlc: Failure,
         warpspec: Failure,
+        tlc_says: String,
+    },
+    /// Both failed during evaluation or runtime, with different exit codes (such as 75 vs 76
+    /// or 75 vs 255)
+    FailureCode {
+        tlc: i64,
+        warpspec: i64,
         tlc_says: String,
     },
     /// warpspec stopped on `encoding_overflow` where TLC passed, found a counterexample or
@@ -248,6 +257,8 @@ pub enum Triage {
     TlcIntegerLimit,
     /// Both failed, one rejecting the spec where the other's evaluation failed
     FailureKind,
+    /// Both failed with different evaluation or runtime exit codes
+    FailureCode,
     /// warpspec stopped on `encoding_overflow` where TLC gave a verdict
     EncodingStop,
     /// Any other verdict mismatch
@@ -265,6 +276,7 @@ impl Triage {
             Self::TlcRejectsFalseProperty => "tlc_rejects_false_property",
             Self::TlcIntegerLimit => "tlc_integer_limit",
             Self::FailureKind => "failure_kind",
+            Self::FailureCode => "failure_code",
             Self::EncodingStop => "encoding_stop",
             Self::Verdict => "verdict",
             Self::StateCount => "state_count",
@@ -314,11 +326,13 @@ impl Mismatch {
                 ..
             }
             | Self::Failure { tlc_says, .. }
+            | Self::FailureCode { tlc_says, .. }
                 if tlc_integer_limit(tlc_says) =>
             {
                 Triage::TlcIntegerLimit
             }
             Self::Failure { .. } => Triage::FailureKind,
+            Self::FailureCode { .. } => Triage::FailureCode,
             Self::EncodingStop { .. } => Triage::EncodingStop,
             Self::Verdict { .. } => Triage::Verdict,
         }
@@ -418,6 +432,20 @@ impl fmt::Display for Mismatch {
                 f,
                 "TLC failed ({tlc:?}) but warpspec failed ({warpspec:?}) (TLC: {tlc_says})"
             ),
+            Self::FailureCode {
+                tlc,
+                warpspec,
+                tlc_says,
+            } => {
+                write!(
+                    f,
+                    "TLC failed with exit {tlc} but warpspec exited {warpspec}"
+                )?;
+                if !tlc_says.is_empty() {
+                    write!(f, " (TLC: {tlc_says})")?;
+                }
+                Ok(())
+            }
             Self::EncodingStop { tlc, tlc_says } => {
                 write!(
                     f,
@@ -493,10 +521,23 @@ pub fn classify(e: &Entry) -> Class {
                     warpspec,
                     tlc_says: t.says(),
                 })
-            } else if tlc == Failure::Other {
-                Class::Agree(Basis::Category)
-            } else {
+            } else if tlc == Failure::Rejected {
+                // FuzzTLA's in-process TLC returns 150 where CLI TLC returns 151 for the
+                // same pre-search rejection
                 Class::Agree(Basis::FailureClass)
+            } else {
+                match (t.code, w.code) {
+                    (Some(tlc_code), Some(ws_code)) if tlc_code == ws_code => {
+                        Class::Agree(Basis::Code)
+                    }
+                    (Some(tlc_code), Some(ws_code)) => Class::Disagree(Mismatch::FailureCode {
+                        tlc: tlc_code,
+                        warpspec: ws_code,
+                        tlc_says: t.says(),
+                    }),
+                    _ if tlc == Failure::Other => Class::Agree(Basis::Category),
+                    _ => Class::Agree(Basis::FailureClass),
+                }
             }
         }
         // a crashed TLC record was set aside above
@@ -981,8 +1022,8 @@ pub fn recheck(tools: &Tools, corpus: &Path, out: &Path) -> Result<String> {
     Ok(format!("rechecked {}: {counts:?}", rows.len() - 1))
 }
 
-/// TLC's command-line verdict on `dir`'s FuzzInput, read as FuzzTLA reads TLC's exit status,
-/// and the version line TLC printed
+/// TLC's command-line verdict on `dir`'s FuzzInput, read with the same raw exit-code
+/// classification as [`adapter::Outcome`], and the version line TLC printed
 fn run_tlc(tools: &Tools, classpath: &OsStr, dir: &Path) -> Result<(StageRecord, Option<String>)> {
     let mut cmd = Command::new(tools.jdk().join("bin/java"));
     cmd.arg("-cp")
@@ -1003,19 +1044,37 @@ fn run_tlc(tools: &Tools, classpath: &OsStr, dir: &Path) -> Result<(StageRecord,
             return Ok((record, None));
         }
     };
-    let version = c
-        .stdout
+    Ok(parse_tlc_recheck(&c.stdout, &c.stderr, c.status.code()))
+}
+
+/// Parses CLI TLC stdout/stderr and exit status into a [`StageRecord`] for `fuzz recheck`,
+/// matching [`adapter::Outcome`] on `14` (evaluation failure) and `255` (evaluation failure
+/// unless TLC or the JVM reported a crash or resource exhaustion)
+fn parse_tlc_recheck(
+    stdout: &str,
+    stderr: &str,
+    code: Option<i32>,
+) -> (StageRecord, Option<String>) {
+    let version = stdout
         .lines()
         .find(|l| l.starts_with("TLC2 Version"))
         .map(str::to_string);
-    let code = c.status.code();
+    let detail = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("Error: "))
+        .map(str::to_string);
     let verdict = match code {
         Some(0) => Verdict::Pass,
-        Some(10..=14) => Verdict::Counterexample,
-        Some(75..=77 | 150 | 151) => Verdict::Fail,
+        Some(10..=13) => Verdict::Counterexample,
+        Some(14 | 75..=77 | 150 | 151) => Verdict::Fail,
+        Some(255)
+            if detail.is_some() && !super::oracle::has_jvm_or_resource_failure(stdout, stderr) =>
+        {
+            Verdict::Fail
+        }
         _ => Verdict::Crashed,
     };
-    let distinct = c.stdout.lines().rev().find_map(|l| {
+    let distinct = stdout.lines().rev().find_map(|l| {
         let (_, rest) = l.split_once(" states generated, ")?;
         rest.split_once(" distinct states found")?
             .0
@@ -1023,11 +1082,6 @@ fn run_tlc(tools: &Tools, classpath: &OsStr, dir: &Path) -> Result<(StageRecord,
             .parse()
             .ok()
     });
-    let detail = c
-        .stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("Error: "))
-        .map(str::to_string);
     let record = StageRecord {
         verdict,
         code: code.map(i64::from),
@@ -1037,7 +1091,7 @@ fn run_tlc(tools: &Tools, classpath: &OsStr, dir: &Path) -> Result<(StageRecord,
             distinct_states: distinct,
         }),
     };
-    Ok((record, version))
+    (record, version)
 }
 
 /// The stage record FuzzTLA would keep for the adapter's outcome, and the diagnostic of one
@@ -1117,15 +1171,40 @@ mod tests {
                 tlc_says: String::new(),
             })
         );
-        // two failures agree only when they are the same kind
+        // pre-search rejections 150 and 151 are equivalent (in-process vs CLI TLC)
         let fail = |code| StageRecord {
             code: Some(code),
             ..record(Verdict::Fail, None)
         };
         assert_eq!(
-            classify(&entry(fail(75), fail(76), None)),
+            classify(&entry(fail(150), fail(151), None)),
             Class::Agree(Basis::FailureClass)
         );
+        assert_eq!(
+            classify(&entry(fail(151), fail(150), None)),
+            Class::Agree(Basis::FailureClass)
+        );
+        // evaluation/runtime errors require exact exit-code parity
+        assert_eq!(
+            classify(&entry(fail(75), fail(75), None)),
+            Class::Agree(Basis::Code)
+        );
+        assert_eq!(
+            classify(&entry(fail(255), fail(255), None)),
+            Class::Agree(Basis::Code)
+        );
+        for (tlc_code, ws_code) in [(75, 76), (75, 255), (76, 77), (14, 75), (255, 76)] {
+            let m = Mismatch::FailureCode {
+                tlc: tlc_code,
+                warpspec: ws_code,
+                tlc_says: tlc_code.to_string(),
+            };
+            assert_eq!(
+                classify(&entry(fail(tlc_code), fail(ws_code), None)),
+                Class::Disagree(m.clone())
+            );
+            assert_eq!(Class::Disagree(m).triage(), "failure_code");
+        }
         // TLC's overflow, of a literal or of arithmetic, next to a warpspec evaluation error
         // is no agreement
         for says in [
@@ -1353,5 +1432,38 @@ mod tests {
         };
         assert_eq!(int.triage(), Triage::TlcIntegerLimit);
         assert!(Class::Disagree(int).is_bug());
+    }
+
+    #[test]
+    fn parse_tlc_recheck_aligns_with_adapter_on_eval_14_and_255() {
+        let (r14, _) = parse_tlc_recheck("Error: Invariant Inv is not boolean.\n", "", Some(14));
+        assert_eq!(r14.verdict, Verdict::Fail);
+        assert_eq!(r14.code, Some(14));
+
+        let (r255_eval, _) = parse_tlc_recheck(
+            "Error: TLC threw an unexpected exception.\n\
+             The exception was a java.lang.RuntimeException\n\
+             : Attempted to access index 2 of tuple\n",
+            "",
+            Some(255),
+        );
+        assert_eq!(r255_eval.verdict, Verdict::Fail);
+        assert_eq!(r255_eval.code, Some(255));
+
+        let (r255_oom, _) = parse_tlc_recheck(
+            "Error: Java ran out of memory. Running Java with a larger memory allocation\n",
+            "",
+            Some(255),
+        );
+        assert_eq!(r255_oom.verdict, Verdict::Crashed);
+
+        let (r12, _) = parse_tlc_recheck("Error: Invariant Inv is violated.\n", "", Some(12));
+        assert_eq!(r12.verdict, Verdict::Counterexample);
+        assert_eq!(r12.code, Some(12));
+
+        let (r13, _) =
+            parse_tlc_recheck("Error: Temporal properties were violated.\n", "", Some(13));
+        assert_eq!(r13.verdict, Verdict::Counterexample);
+        assert_eq!(r13.code, Some(13));
     }
 }

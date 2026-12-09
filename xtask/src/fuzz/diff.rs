@@ -89,6 +89,7 @@ impl Check {
 #[serde(rename_all = "snake_case")]
 pub enum Field {
     Verdict,
+    ExitCode,
     Invariant,
     Distinct,
     Generated,
@@ -109,18 +110,24 @@ pub struct Mismatch {
     /// The two outcomes' kinds, which the minimizer keeps for a verdict mismatch
     pub reference_kind: &'static str,
     pub warpspec_kind: &'static str,
+    /// Ordered evaluation exit codes (when either side is an `EvalError`), kept in the
+    /// signature so minimization never morphs e.g. `75` vs `76` into `75` vs `255`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eval_codes: Option<(Option<u8>, Option<u8>)>,
     /// The values that differ, as text
     pub reference: String,
     pub warpspec: String,
 }
 
-/// What a minimized case must still show: the same check failing on the same field, and for
-/// a verdict, between the same kinds of outcome
+/// What a minimized case must still show: the same check failing on the same field, for a
+/// verdict between the same kinds of outcome, and preserving known evaluation exit codes
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct Signature {
     pub check: Check,
     pub field: Field,
     pub kinds: Option<(&'static str, &'static str)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eval_codes: Option<(Option<u8>, Option<u8>)>,
 }
 
 impl Mismatch {
@@ -130,6 +137,9 @@ impl Mismatch {
             field: self.field,
             kinds: matches!(self.field, Field::Verdict)
                 .then_some((self.reference_kind, self.warpspec_kind)),
+            eval_codes: matches!(self.field, Field::Verdict | Field::ExitCode)
+                .then_some(self.eval_codes)
+                .flatten(),
         }
     }
 }
@@ -369,7 +379,8 @@ impl Rules {
                 violations: true,
             },
             // depth-first iterations meet violations in successor order, and TLC prints no
-            // depth for them
+            // depth for them (when TLC `-dfid` exits 0 on an eval error it produces
+            // `EvalError(None)`, so known nonzero eval codes are still compared)
             Check::Dfid => Self {
                 pass_depth: false,
                 trace: false,
@@ -396,13 +407,19 @@ fn unanswered(run: &Run) -> CheckResult {
 
 /// Compares a reference run with a warpspec run under `rules`
 fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResult {
-    let mismatch = |field, r: String, w: String| Mismatch {
-        check,
-        field,
-        reference_kind: reference.outcome.label(),
-        warpspec_kind: ws.outcome.label(),
-        reference: r,
-        warpspec: w,
+    let mismatch = |field, r: String, w: String| {
+        let eval_codes = matches!(field, Field::Verdict | Field::ExitCode)
+            .then(|| (reference.outcome.eval_code(), ws.outcome.eval_code()))
+            .filter(|(a, b)| a.is_some() || b.is_some());
+        Mismatch {
+            check,
+            field,
+            reference_kind: reference.outcome.label(),
+            warpspec_kind: ws.outcome.label(),
+            eval_codes,
+            reference: r,
+            warpspec: w,
+        }
     };
     // a reference warpspec run that faults is as much a bug as the checked one, and a check
     // of the zero-rustc backend alone surfaces it nowhere else
@@ -455,7 +472,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
     // a -continue run searches every reachable state past its violations, so its counts compare
     // even when the verdicts differ, unless an error stopped it, as one evaluating Init does
     // before any state is counted
-    let stopped = |r: &Run| matches!(r.outcome, Outcome::EvalError | Outcome::Assumption);
+    let stopped = |r: &Run| matches!(r.outcome, Outcome::EvalError(_) | Outcome::Assumption);
     let full_search = (rules.violations && !stopped(reference) && !stopped(ws))
         || (same && reference.outcome == Outcome::Pass);
     if full_search {
@@ -484,17 +501,29 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
         }
     }
     if same {
-        if rules.invariant
-            && let (Outcome::Invariant(a), Outcome::Invariant(b)) =
-                (&reference.outcome, &ws.outcome)
+        if let (Outcome::EvalError(Some(a)), Outcome::EvalError(Some(b))) =
+            (&reference.outcome, &ws.outcome)
             && a != b
         {
-            out.push(mismatch(Field::Invariant, a.clone(), b.clone()));
+            out.push(mismatch(Field::ExitCode, a.to_string(), b.to_string()));
         }
-        if rules.trace
-            && matches!(reference.outcome, Outcome::Invariant(_) | Outcome::Deadlock)
-            && reference.trace != ws.trace
-        {
+        if rules.invariant {
+            match (&reference.outcome, &ws.outcome) {
+                (Outcome::Invariant(a), Outcome::Invariant(b)) if a != b => {
+                    out.push(mismatch(Field::Invariant, a.clone(), b.clone()));
+                }
+                (Outcome::Temporal(a), Outcome::Temporal(b))
+                    if !a.is_empty() && !b.is_empty() && a != b =>
+                {
+                    out.push(mismatch(Field::Invariant, a.clone(), b.clone()));
+                }
+                _ => {}
+            }
+        }
+        let compare_trace = matches!(reference.outcome, Outcome::Invariant(_) | Outcome::Deadlock)
+            || (matches!(reference.outcome, Outcome::Temporal(_))
+                && (reference.finite_trace || ws.finite_trace));
+        if rules.trace && compare_trace && reference.trace != ws.trace {
             out.push(mismatch(Field::Trace, opt(reference.trace), opt(ws.trace)));
         }
     }
@@ -1383,6 +1412,7 @@ mod tests {
     use crate::fuzz::oracle::Stats;
 
     fn run(outcome: Outcome, stats: Option<(u64, u64, u64)>, trace: Option<u64>) -> Run {
+        let finite_trace = matches!(outcome, Outcome::Invariant(_) | Outcome::Deadlock);
         Run {
             outcome,
             stats: stats.map(|(d, g, depth)| Stats {
@@ -1391,6 +1421,7 @@ mod tests {
                 depth: Some(depth),
             }),
             trace,
+            finite_trace,
             violations: None,
             detail: String::new(),
             backend: None,
@@ -1416,7 +1447,8 @@ mod tests {
             Signature {
                 check: Check::Bfs,
                 field: Field::Distinct,
-                kinds: None
+                kinds: None,
+                eval_codes: None,
             }
         );
 
@@ -1494,11 +1526,100 @@ mod tests {
         let cont = Rules::for_check(Check::Continue);
         let tlc = Run {
             violations: Some(BTreeMap::new()),
-            ..run(Outcome::EvalError, Some((0, 0, 0)), None)
+            ..run(Outcome::EvalError(Some(75)), Some((0, 0, 0)), None)
         };
-        let ws = run(Outcome::EvalError, None, None);
+        let ws = run(Outcome::EvalError(Some(75)), None, None);
         assert_eq!(
             compare(Check::Continue, &cont, &tlc, &ws),
+            CheckResult::Agree
+        );
+        // exact evaluation exit-code mismatch is caught under BFS, Continue, and DFID (when
+        // TLC supplies a nonzero code); DFID's exit-0 eval error (`None`) still agrees
+        let err75 = run(Outcome::EvalError(Some(75)), None, None);
+        let err76 = run(Outcome::EvalError(Some(76)), None, None);
+        let err255 = run(Outcome::EvalError(Some(255)), None, None);
+        let bfs = Rules::for_check(Check::Bfs);
+        let CheckResult::Mismatch { mismatches: m75_76 } =
+            compare(Check::Bfs, &bfs, &err75, &err76)
+        else {
+            panic!("expected 75 vs 76 exit-code mismatch");
+        };
+        assert_eq!(m75_76[0].field, Field::ExitCode);
+        let CheckResult::Mismatch {
+            mismatches: m75_255,
+        } = compare(Check::Bfs, &bfs, &err75, &err255)
+        else {
+            panic!("expected 75 vs 255 exit-code mismatch");
+        };
+        assert_eq!(m75_255[0].field, Field::ExitCode);
+        // minimization signatures preserve ordered evaluation exit codes so replay rejects a
+        // candidate that morphed 75 vs 76 into 75 vs 255 (or 12 vs 76 into 12 vs 255)
+        assert_ne!(m75_76[0].signature(), m75_255[0].signature());
+        assert_eq!(m75_76[0].signature().eval_codes, Some((Some(75), Some(76))));
+        assert_eq!(
+            m75_255[0].signature().eval_codes,
+            Some((Some(75), Some(255)))
+        );
+
+        let inv = run(Outcome::Invariant("Prop".into()), None, Some(2));
+        let CheckResult::Mismatch { mismatches: m12_76 } = compare(Check::Bfs, &bfs, &inv, &err76)
+        else {
+            panic!("expected 12 vs 76 verdict mismatch");
+        };
+        let CheckResult::Mismatch {
+            mismatches: m12_255,
+        } = compare(Check::Bfs, &bfs, &inv, &err255)
+        else {
+            panic!("expected 12 vs 255 verdict mismatch");
+        };
+        assert_ne!(m12_76[0].signature(), m12_255[0].signature());
+        assert_eq!(m12_76[0].signature().eval_codes, Some((None, Some(76))));
+        assert_eq!(m12_255[0].signature().eval_codes, Some((None, Some(255))));
+
+        // DFID compares known nonzero codes too, while exempting TLC's exit-0 eval error
+        let dfid = Rules::for_check(Check::Dfid);
+        assert!(matches!(
+            compare(Check::Dfid, &dfid, &err75, &err255),
+            CheckResult::Mismatch { .. }
+        ));
+        assert_eq!(
+            compare(
+                Check::Dfid,
+                &dfid,
+                &run(Outcome::EvalError(None), None, None),
+                &err255,
+            ),
+            CheckResult::Agree
+        );
+        // exit 12 (invariant) vs exit 13 (temporal) is a verdict mismatch
+        let temp = run(Outcome::Temporal("Prop".into()), None, Some(2));
+        let CheckResult::Mismatch { mismatches } = compare(Check::Bfs, &bfs, &inv, &temp) else {
+            panic!("expected 12 vs 13 verdict mismatch");
+        };
+        assert_eq!(
+            mismatches[0].signature().kinds,
+            Some(("invariant", "temporal"))
+        );
+        // finite exit-13 violations (initial/action property) compare trace lengths, while
+        // temporal lassos allow different valid cycle lengths
+        let finite_ref = Run {
+            finite_trace: true,
+            ..run(Outcome::Temporal("P".into()), None, Some(2))
+        };
+        let missing_trace_ws = Run {
+            finite_trace: true,
+            ..run(Outcome::Temporal("P".into()), None, None)
+        };
+        let CheckResult::Mismatch { mismatches } =
+            compare(Check::Bfs, &bfs, &finite_ref, &missing_trace_ws)
+        else {
+            panic!("expected trace mismatch for finite exit-13 violation");
+        };
+        assert_eq!(mismatches[0].field, Field::Trace);
+        let lasso_short = run(Outcome::Temporal("P".into()), None, Some(2));
+        let lasso_long = run(Outcome::Temporal("P".into()), None, Some(4));
+        assert_eq!(
+            compare(Check::Bfs, &bfs, &lasso_short, &lasso_long),
             CheckResult::Agree
         );
         // a violation one side lists is still a mismatch
