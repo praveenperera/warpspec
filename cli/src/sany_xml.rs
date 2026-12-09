@@ -205,9 +205,16 @@ pub fn main(args: &[OsString], module_path: &ModulePath) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let xml = export_xml(&checked, &library, inv.restrict, inv.terse);
-    print!("{xml}");
-    ExitCode::SUCCESS
+    match export_xml(&checked, &library, inv.restrict, inv.terse) {
+        Ok(xml) => {
+            print!("{xml}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 /// Finds the root spec as `tla2sany.xml.XMLExporter` does: where its path points, then `-I`
@@ -552,8 +559,14 @@ fn check_dependency(
     })
 }
 
-/// Renders an accepted [`Checked`] spec to `sany.xsd`-compliant SANY XML (`<modules>...</modules>`)
-pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: bool) -> String {
+/// Renders an accepted [`Checked`] spec to `sany.xsd`-compliant SANY XML (`<modules>...</modules>`),
+/// returning an error if any string value holds an XML 1.0-forbidden character (such as `\f`)
+pub fn export_xml(
+    checked: &Checked,
+    library: &Library,
+    restrict: bool,
+    terse: bool,
+) -> Result<String, String> {
     let root = checked.root();
 
     // Always collect full entries for the root module AND every dependency module so every
@@ -689,6 +702,41 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
     for r in all_refs {
         intern(r);
     }
+    drop(intern);
+
+    // Track each module name's `ModuleNode` UID so any fallback `UserDefinedOpKind` stub's
+    // `originallyDefinedInModule` ALWAYS targets a real `ModuleNode` entry, never the operator
+    let mut module_uid_by_name: HashMap<String, u32> = HashMap::new();
+    for (key, &uid) in &uid_of {
+        if key.tag == "ModuleNode" {
+            module_uid_by_name.entry(key.name.clone()).or_insert(uid);
+        }
+    }
+    let unresolved_stub_modules: Vec<String> = uid_of
+        .iter()
+        .filter(|(k, u)| k.tag == "UserDefinedOpKind" && !full_entries.contains_key(u))
+        .map(|(k, _)| {
+            k.loc
+                .as_ref()
+                .map_or_else(|| root.to_string(), |(m, _, _)| m.clone())
+        })
+        .collect();
+    for mod_name in unresolved_stub_modules {
+        module_uid_by_name
+            .entry(mod_name.clone())
+            .or_insert_with(|| {
+                let key = RefKey {
+                    tag: "ModuleNode".to_string(),
+                    name: mod_name.clone(),
+                    loc: Some((mod_name, 1, 1)),
+                };
+                *uid_of.entry(key).or_insert_with(|| {
+                    let id = next_uid;
+                    next_uid += 1;
+                    id
+                })
+            });
+    }
 
     // Under `-r` (restrict mode), keep only the root module's entries plus the transitive closure
     // of UIDs referenced by them so the XML stays self-contained and schema-valid
@@ -702,6 +750,8 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
                 work.push_back(uid);
             }
         }
+        let mut key_by_uid: HashMap<u32, RefKey> =
+            uid_of.iter().map(|(k, &u)| (u, k.clone())).collect();
         while let Some(uid) = work.pop_front() {
             if let Some((_, _, children)) = full_entries.get(&uid) {
                 let mut refs = Vec::new();
@@ -715,6 +765,15 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
                         work.push_back(target);
                     }
                 }
+            } else if let Some(key) = key_by_uid.remove(&uid)
+                && key.tag == "UserDefinedOpKind"
+            {
+                let mod_name = key.loc.as_ref().map_or(root, |(m, _, _)| m.as_str());
+                if let Some(&mod_uid) = module_uid_by_name.get(mod_name)
+                    && kept.insert(mod_uid)
+                {
+                    work.push_back(mod_uid);
+                }
             }
         }
         Some(kept)
@@ -727,7 +786,7 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
     w.raw("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>");
     w.nl();
     w.open("modules");
-    w.leaf("RootModule", root);
+    w.leaf("RootModule", root)?;
     w.open("context");
 
     let mut by_uid: Vec<(u32, RefKey)> = uid_of
@@ -739,16 +798,16 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
 
     for (uid, key) in by_uid {
         w.open("entry");
-        w.leaf("UID", &uid.to_string());
+        w.leaf("UID", &uid.to_string())?;
         if let Some((_, tag, children)) = full_entries.get(&uid) {
             w.open(tag);
-            write_location(&mut w, &key);
+            write_location(&mut w, &key)?;
             for child in children {
-                write_sexpr(&mut w, child, &uid_of);
+                write_sexpr(&mut w, child, &uid_of)?;
             }
             w.close(tag);
         } else {
-            write_stub_entry(&mut w, &key, uid);
+            write_stub_entry(&mut w, &key, uid, root, &module_uid_by_name)?;
         }
         w.close("entry");
     }
@@ -757,79 +816,92 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
     if restrict {
         if let Some(uid) = root_module_uid {
             w.open("ModuleNodeRef");
-            w.leaf("UID", &uid.to_string());
+            w.leaf("UID", &uid.to_string())?;
             w.close("ModuleNodeRef");
         }
     } else {
         for uid in all_module_uids {
             w.open("ModuleNodeRef");
-            w.leaf("UID", &uid.to_string());
+            w.leaf("UID", &uid.to_string())?;
             w.close("ModuleNodeRef");
         }
     }
     w.close("modules");
-    w.finish()
+    Ok(w.finish())
 }
 
 /// Emits a `sany.xsd`-valid entry for built-ins (`--TLA+ BUILTINS--`) and any unresolved external
 /// reference
-fn write_stub_entry(w: &mut XmlWriter, key: &RefKey, uid: u32) {
+fn write_stub_entry(
+    w: &mut XmlWriter,
+    key: &RefKey,
+    uid: u32,
+    root: &str,
+    module_uid_by_name: &HashMap<String, u32>,
+) -> Result<(), String> {
     w.open(&key.tag);
-    write_location(w, key);
+    write_location(w, key)?;
     match key.tag.as_str() {
         "BuiltInKind" => {
-            w.leaf("level", "0");
-            w.leaf("uniquename", &key.name);
-            w.leaf("arity", &builtin_arity(&key.name).to_string());
+            w.leaf("level", "0")?;
+            w.leaf("uniquename", &key.name)?;
+            w.leaf("arity", &builtin_arity(&key.name).to_string())?;
             w.empty("params");
         }
         "OpDeclNode" => {
-            w.leaf("level", "0");
-            w.leaf("uniquename", &key.name);
-            w.leaf("arity", "0");
-            w.leaf("kind", "2");
+            w.leaf("level", "0")?;
+            w.leaf("uniquename", &key.name)?;
+            w.leaf("arity", "0")?;
+            w.leaf("kind", "2")?;
         }
         "FormalParamNode" => {
-            w.leaf("level", "0");
-            w.leaf("uniquename", &key.name);
-            w.leaf("arity", "0");
+            w.leaf("level", "0")?;
+            w.leaf("uniquename", &key.name)?;
+            w.leaf("arity", "0")?;
         }
         "ModuleNode" => {
-            w.leaf("uniquename", &key.name);
+            w.leaf("uniquename", &key.name)?;
             w.empty("extends");
         }
         "UserDefinedOpKind" => {
-            w.leaf("level", "0");
-            w.leaf("uniquename", &key.name);
-            w.leaf("arity", "0");
+            let mod_name = key.loc.as_ref().map_or(root, |(m, _, _)| m.as_str());
+            let mod_uid = module_uid_by_name
+                .get(mod_name)
+                .copied()
+                .or_else(|| module_uid_by_name.get(root).copied())
+                .ok_or_else(|| format!("missing ModuleNode entry for module {mod_name}"))?;
+            w.leaf("level", "0")?;
+            w.leaf("uniquename", &key.name)?;
+            w.leaf("arity", "0")?;
             w.open("originalOperator");
             w.open("UserDefinedOpKindRef");
-            w.leaf("UID", &uid.to_string());
+            w.leaf("UID", &uid.to_string())?;
             w.close("UserDefinedOpKindRef");
             w.close("originalOperator");
             w.open("originallyDefinedInModule");
             w.open("ModuleNodeRef");
-            w.leaf("UID", &uid.to_string());
+            w.leaf("UID", &mod_uid.to_string())?;
             w.close("ModuleNodeRef");
             w.close("originallyDefinedInModule");
             w.open("body");
             w.open("StringNode");
-            w.leaf("level", "0");
-            w.leaf("StringValue", "");
+            w.leaf("level", "0")?;
+            w.leaf("StringValue", "")?;
             w.close("StringNode");
             w.close("body");
             w.empty("params");
         }
         _ => {
             if key.name != "_" {
-                w.leaf("uniquename", &key.name);
+                w.leaf("uniquename", &key.name)?;
             }
         }
     }
     w.close(&key.tag);
+    Ok(())
 }
 
-fn write_location(w: &mut XmlWriter, key: &RefKey) {
+fn write_location(w: &mut XmlWriter, key: &RefKey) -> Result<(), String> {
     let (file, line, col) = match &key.loc {
         Some((m, l, c)) => (m.as_str(), *l, *c),
         None => (BUILTINS_FILE, 0, 0),
@@ -838,20 +910,25 @@ fn write_location(w: &mut XmlWriter, key: &RefKey) {
     let col_s = col.to_string();
     w.open("location");
     w.open("column");
-    w.leaf("begin", &col_s);
-    w.leaf("end", &col_s);
+    w.leaf("begin", &col_s)?;
+    w.leaf("end", &col_s)?;
     w.close("column");
     w.open("line");
-    w.leaf("begin", &line_s);
-    w.leaf("end", &line_s);
+    w.leaf("begin", &line_s)?;
+    w.leaf("end", &line_s)?;
     w.close("line");
-    w.leaf("filename", file);
+    w.leaf("filename", file)?;
     w.close("location");
+    Ok(())
 }
 
-fn write_sexpr(w: &mut XmlWriter, expr: &SExpr, uid_of: &BTreeMap<RefKey, u32>) {
+fn write_sexpr(
+    w: &mut XmlWriter,
+    expr: &SExpr,
+    uid_of: &BTreeMap<RefKey, u32>,
+) -> Result<(), String> {
     match expr {
-        SExpr::Leaf { tag, text } => w.leaf(tag, text),
+        SExpr::Leaf { tag, text } => w.leaf(tag, text)?,
         SExpr::Ref(key) => {
             // `sany.xsd` names references to `TheoremDefNode` as `TheoremDefRef`
             let ref_tag = match key.tag.as_str() {
@@ -860,7 +937,7 @@ fn write_sexpr(w: &mut XmlWriter, expr: &SExpr, uid_of: &BTreeMap<RefKey, u32>) 
             };
             let uid = uid_of.get(key).copied().unwrap_or(0);
             w.open(&ref_tag);
-            w.leaf("UID", &uid.to_string());
+            w.leaf("UID", &uid.to_string())?;
             w.close(&ref_tag);
         }
         SExpr::Element { tag, children } => {
@@ -869,12 +946,13 @@ fn write_sexpr(w: &mut XmlWriter, expr: &SExpr, uid_of: &BTreeMap<RefKey, u32>) 
             } else {
                 w.open(tag);
                 for c in children {
-                    write_sexpr(w, c, uid_of);
+                    write_sexpr(w, c, uid_of)?;
                 }
                 w.close(tag);
             }
         }
     }
+    Ok(())
 }
 
 struct XmlWriter {
@@ -930,12 +1008,13 @@ impl XmlWriter {
         self.nl();
     }
 
-    fn leaf(&mut self, tag: &str, text: &str) {
+    fn leaf(&mut self, tag: &str, text: &str) -> Result<(), String> {
         self.indent();
         let _ = write!(self.out, "<{tag}>");
-        write_escaped(&mut self.out, text);
+        write_escaped(&mut self.out, text)?;
         let _ = write!(self.out, "</{tag}>");
         self.nl();
+        Ok(())
     }
 
     fn finish(mut self) -> String {
@@ -946,8 +1025,20 @@ impl XmlWriter {
     }
 }
 
-fn write_escaped(out: &mut String, text: &str) {
+/// Whether `ch` is permitted in XML 1.0 (`Char ::= #x9 | #xA | #xD | [#x20-#xD7FF] | ...`)
+fn is_valid_xml10_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(cp, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+}
+
+fn write_escaped(out: &mut String, text: &str) -> Result<(), String> {
     for ch in text.chars() {
+        if !is_valid_xml10_char(ch) {
+            return Err(format!(
+                "invalid XML 1.0 character U+{:04X} in SANY XML output",
+                ch as u32
+            ));
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -955,6 +1046,7 @@ fn write_escaped(out: &mut String, text: &str) {
             _ => out.push(ch),
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1032,13 +1124,13 @@ mod tests {
         let lib = build_library(&path, &[], &ModulePath::default());
         let checked = check_file(&path, &lib);
         assert!(checked.accepted(), "{:?}", checked.errors());
-        let xml = export_xml(&checked, &lib, true, false);
+        let xml = export_xml(&checked, &lib, true, false).expect("valid xml");
         assert!(xml.contains("<RootModule>Sample</RootModule>"), "{xml}");
         assert!(xml.contains("<uniquename>Inc</uniquename>"), "{xml}");
         assert!(xml.contains("<leibnizparam>"), "{xml}");
         assert!(xml.contains("<leibniz/>"), "{xml}");
         assert!(xml.contains("<ModuleNodeRef>"), "{xml}");
-        let terse = export_xml(&checked, &lib, true, true);
+        let terse = export_xml(&checked, &lib, true, true).expect("terse xml");
         assert_eq!(terse.lines().count(), 1, "terse output should be one line");
     }
 }

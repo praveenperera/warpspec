@@ -616,7 +616,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         }
     }
     if simulate {
-        if sim_file.is_some() && traces.is_none() {
+        if sim_file.is_some() && traces.is_none_or(|n| n == i64::MAX) {
             return Err(ArgError::Tlc(
                 "Error: You need to specify a 'num' argument when using the 'file' argument, for example: '\"num=5,file=test.txt\"'.".into(),
             ));
@@ -2281,6 +2281,10 @@ fn failure(
                 format!("Action property {property} is violated."),
             ));
             if !steps.is_empty() {
+                if error_state_only {
+                    emit_error_state(out, &steps);
+                    return;
+                }
                 out.push(behavior());
             }
         }

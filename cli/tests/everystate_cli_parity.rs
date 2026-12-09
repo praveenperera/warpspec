@@ -217,14 +217,22 @@ fn simulate_file_prefix_writes_valid_tla_modules() {
         );
     }
 
-    // `-simulate file=` without `num=` is rejected during CLI parsing, matching TLC
-    let no_num = tlc_on("jit", dir.path(), &["-simulate", "file=bad", "TwoVar"]);
-    assert_eq!(no_num.status.code(), Some(1), "{}", stdout(&no_num));
-    assert!(
-        stdout(&no_num).contains("need to specify a 'num' argument"),
-        "{}",
-        stdout(&no_num)
-    );
+    // `-simulate file=` without `num=` (or with TLC's Long.MAX_VALUE sentinel) is rejected during
+    // CLI parsing, matching TLC
+    for bad_opt in ["file=bad", "file=bad,num=9223372036854775807"] {
+        let no_num = tlc_on("jit", dir.path(), &["-simulate", bad_opt, "TwoVar"]);
+        assert_eq!(
+            no_num.status.code(),
+            Some(1),
+            "{bad_opt}: {}",
+            stdout(&no_num)
+        );
+        assert!(
+            stdout(&no_num).contains("need to specify a 'num' argument"),
+            "{bad_opt}: {}",
+            stdout(&no_num)
+        );
+    }
 
     // Multi-worker `-simulate num=1,file=stut` writes worker-local `_0_0` and `_1_0` and collapses
     // consecutive stuttering states, matching TLC
@@ -1262,6 +1270,48 @@ fn java_xmlexporter_exports_sany_xml_and_matches_tla2tools() {
         &[],
     );
     assert_eq!(bad_out.status.code(), Some(2));
+
+    // XML 1.0-forbidden control characters (such as `\f`) are rejected with exit 2
+    let ff = write_file(
+        dir.path(),
+        "FormFeed.tla",
+        "---- MODULE FormFeed ----\nS == \"\\f\"\n====\n",
+    );
+    let ff_out = run_raw(
+        dir.path(),
+        &[
+            "java",
+            "tla2sany.xml.XMLExporter",
+            ff.to_str().expect("utf-8"),
+        ],
+        &[],
+    );
+    assert_eq!(ff_out.status.code(), Some(2), "{}", stderr(&ff_out));
+
+    // Every `<ModuleNodeRef><UID>k</UID>` in `<context>` must resolve to a `<ModuleNode>` entry
+    let entry_tag_by_uid: HashMap<&str, &str> = xml
+        .split("<entry>")
+        .skip(1)
+        .filter_map(|chunk| {
+            let uid = chunk.split("<UID>").nth(1)?.split("</UID>").next()?.trim();
+            let after_uid = chunk.split("</UID>").nth(1)?;
+            let tag = after_uid.split('<').nth(1)?.split('>').next()?.trim();
+            Some((uid, tag))
+        })
+        .collect();
+    for part in xml.split("<ModuleNodeRef>").skip(1) {
+        let uid = part
+            .split("<UID>")
+            .nth(1)
+            .and_then(|s| s.split("</UID>").next())
+            .expect("ModuleNodeRef UID")
+            .trim();
+        assert_eq!(
+            entry_tag_by_uid.get(uid).copied(),
+            Some("ModuleNode"),
+            "ModuleNodeRef UID {uid} did not target a ModuleNode"
+        );
+    }
 
     // When `tla2tools.jar` + `java` are available, verify both produce the same core symbol set
     if let Some(jar) = tla2tools_jar()
