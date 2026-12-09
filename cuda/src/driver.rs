@@ -1047,10 +1047,22 @@ impl warpspec_gpu::GpuDevice for Device {
     }
 
     fn zero(&self, buf: &mut Buffer) -> Result<(), DriverError> {
+        if !Rc::ptr_eq(&buf.ctx, &self.ctx) {
+            return Err(DriverError::Invalid {
+                call: "GpuDevice::zero",
+                why: "the buffer belongs to another device handle".into(),
+            });
+        }
         buf.zero()
     }
 
     fn upload(&self, buf: &mut Buffer, offset_words: u64, data: &[u64]) -> Result<(), DriverError> {
+        if !Rc::ptr_eq(&buf.ctx, &self.ctx) {
+            return Err(DriverError::Invalid {
+                call: "GpuDevice::upload",
+                why: "the buffer belongs to another device handle".into(),
+            });
+        }
         let off = usize::try_from(offset_words).map_err(|_| DriverError::Invalid {
             call: "Buffer::upload_at",
             why: format!("offset {offset_words} overflows usize"),
@@ -1064,6 +1076,12 @@ impl warpspec_gpu::GpuDevice for Device {
         offset_words: u64,
         out: &mut [u64],
     ) -> Result<(), DriverError> {
+        if !Rc::ptr_eq(&buf.ctx, &self.ctx) {
+            return Err(DriverError::Invalid {
+                call: "GpuDevice::download",
+                why: "the buffer belongs to another device handle".into(),
+            });
+        }
         let off = usize::try_from(offset_words).map_err(|_| DriverError::Invalid {
             call: "Buffer::download_at",
             why: format!("offset {offset_words} overflows usize"),
@@ -1072,6 +1090,12 @@ impl warpspec_gpu::GpuDevice for Device {
     }
 
     fn copy(&self, dst: &mut Buffer, src: &Buffer, words: u64) -> Result<(), DriverError> {
+        if !Rc::ptr_eq(&dst.ctx, &self.ctx) || !Rc::ptr_eq(&src.ctx, &self.ctx) {
+            return Err(DriverError::Invalid {
+                call: "GpuDevice::copy",
+                why: "a buffer belongs to another device handle".into(),
+            });
+        }
         let len = usize::try_from(words).map_err(|_| DriverError::Invalid {
             call: "Buffer::copy_from",
             why: format!("{words} words overflow usize"),

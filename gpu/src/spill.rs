@@ -102,9 +102,13 @@ pub struct SpillAdapter<D> {
     last_overflow: Option<Full>,
     /// Spec faults observed across all committed spans and `check_new` batches of the current
     /// level. Because GPU frontier order is not TLC's order, every span's faults (including
-    /// deadlocks/overflows found after a single-state capacity overflow) must be merged into
-    /// the level's final stop so ambiguous levels still route to the CPU for TLC ordering.
+    /// deadlocks/overflows/invariants found after a single-state capacity overflow) must be
+    /// merged into the level's final stop so ambiguous levels still route to the CPU.
     level_faults: Faults,
+    /// True once a single-state capacity overflow happened in the current level.
+    single_overflow_seen: bool,
+    /// Whether `meta.symmetry` is enabled (set when a search claims this adapter).
+    orbits: bool,
     used: bool,
 }
 
@@ -116,16 +120,19 @@ impl<D: SpillDevice> SpillAdapter<D> {
             depth: 0,
             last_overflow: None,
             level_faults: Faults::default(),
+            single_overflow_seen: false,
+            orbits: false,
             used: false,
         }
     }
 
     /// Marks this adapter as consumed by one search run, refusing reuse against a dirty hot set.
-    pub(crate) fn claim_run(&mut self) -> Result<()> {
+    pub(crate) fn claim_run(&mut self, orbits: bool) -> Result<()> {
         if self.used {
             bail!("SpillAdapter cannot be reused across searches; construct a fresh adapter");
         }
         self.used = true;
+        self.orbits = orbits;
         Ok(())
     }
 
@@ -144,6 +151,7 @@ impl<D: SpillDevice> SpillAdapter<D> {
     pub(crate) fn begin_level(&mut self, depth: u64) {
         self.depth = depth;
         self.level_faults = Faults::default();
+        self.single_overflow_seen = false;
     }
 
     pub(crate) fn end_level(&mut self) -> Result<()> {
@@ -168,6 +176,7 @@ impl<D: SpillDevice> SpillAdapter<D> {
             );
         }
         let cands = self.dev.cands();
+        let before_words = out.words.len();
         let res = self.dev.expand_span(words, seed, out).map_err(Into::into)?;
 
         if res.n_cand > cands || res.err & (ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0 {
@@ -193,10 +202,21 @@ impl<D: SpillDevice> SpillAdapter<D> {
                     Full::LevelTable
                 };
                 self.last_overflow.get_or_insert(which);
+                let skip_sift =
+                    self.single_overflow_seen && !self.orbits && self.level_faults.err != 0;
+                self.single_overflow_seen = true;
                 self.level_faults.add(Faults {
                     err: res.err & SPEC_ERRS,
                     inv: res.inv,
                 });
+                // When a prior overflow and a spec fault have already been recorded without
+                // SYMMETRY, `tier::search::past_overflow` skips sifting; check this span's
+                // kept misses directly so no invariant violation is hidden behind an unordered
+                // GPU deadlock.
+                if skip_sift && out.words.len() > before_words {
+                    let span_words = out.words[before_words..].to_vec();
+                    self.check_new(&span_words)?;
+                }
             }
             return Ok(Expanded::Overflow(Overflowed {
                 before: Faults {
@@ -212,6 +232,7 @@ impl<D: SpillDevice> SpillAdapter<D> {
             err: res.err,
             inv: res.inv,
         };
+        let skip_sift = self.single_overflow_seen && !self.orbits && self.level_faults.err != 0;
         self.level_faults.add(Faults {
             err: res.err & SPEC_ERRS,
             inv: res.inv,
@@ -227,6 +248,10 @@ impl<D: SpillDevice> SpillAdapter<D> {
             self.dev
                 .filter_misses(res.n_cand, out)
                 .map_err(Into::into)?;
+        }
+        if skip_sift && out.words.len() > before_words {
+            let span_words = out.words[before_words..].to_vec();
+            self.check_new(&span_words)?;
         }
         if self.fill > self.dev.level_slots() / 2 {
             self.clear_level()?;
@@ -376,7 +401,7 @@ pub fn run_spill<D: SpillDevice>(
 ) -> Result<SpillOutcome> {
     meta.refuse_under_view(ViewMode::Compact)
         .map_err(|why| eyre::eyre!(why))?;
-    adapter.claim_run()?;
+    adapter.claim_run(meta.symmetry)?;
     let threads = threads.max(1);
     let check = |err: u64, inv: u32| -> Result<()> {
         if err == 0 {

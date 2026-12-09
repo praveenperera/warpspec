@@ -1332,6 +1332,35 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
         assert_ne!(stop.err & ERR_INVARIANT, 0, "{stop:?}");
         assert_ne!(stop.err & ERR_DEADLOCK, 0, "{stop:?}");
     }
+
+    // 8. Reverse GPU order: overflow -> deadlock -> invariant failure must still report BOTH
+    //    ERR_DEADLOCK and ERR_INVARIANT even though `tier::search::past_overflow` skips sifting
+    //    after recording the deadlock as a late fault
+    {
+        fn overflow_then_deadlock_then_inv(s: u64) -> Range<u64> {
+            match s >> 8 {
+                1 => 0..10, // overflows cap=2
+                2 => 0..0,  // deadlocks
+                _ => 0..1,  // emits 1 successor failing invariant 1
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let meta = base_meta(vec![1 << 8, 2 << 8, 3 << 8 | 1], vec!["Inv"]);
+        let mut mock = MockSpill::new(overflow_then_deadlock_then_inv, 2);
+        mock.chunk_size = 1;
+        let mut adapter = SpillAdapter::new(mock);
+        let cfg = SpillConfig {
+            dir: dir.path().to_path_buf(),
+            ram: 0,
+        };
+        let out = run_spill(&mut adapter, &meta, &cfg, 1, false).unwrap();
+        let SpillOutcome::Stopped(stop) = out else {
+            panic!("expected Stopped with both ERR_DEADLOCK and ERR_INVARIANT");
+        };
+        assert_ne!(stop.err & ERR_DEADLOCK, 0, "{stop:?}");
+        assert_ne!(stop.err & ERR_INVARIANT, 0, "{stop:?}");
+        assert_eq!(stop.inv, 1);
+    }
 }
 
 // ---------------------------------------------------------------------------
