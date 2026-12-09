@@ -11,10 +11,12 @@
 //! `{"state": {"x": 1}, "action": "Send", "timestamp": 123, "trace_id": "t1"}`. It is an
 //! envelope when `"state"` holds a JSON object and the spec has no variable named `state`: its
 //! variable assignments come from `"state"` (where unknown variable names are rejected), its
-//! optional action from `"action"`, and any extra top-level keys (timestamps, trace IDs, etc.)
-//! are ignored as metadata. In a flat observation, `"action"` names the action unless the spec
-//! has a variable of that name, and every other key must name a variable of the spec so typos
-//! are rejected instead of silently turning into wildcard observations
+//! optional action from `"action"`, and extra non-spec top-level metadata keys (timestamps,
+//! trace IDs, etc.) are ignored; top-level keys that name a spec variable (other than `action`)
+//! or mistype `action`'s casing are rejected so misplaced constraints never silently become
+//! wildcards. In a flat observation, `"action"` names the action unless the spec has a variable
+//! of that name, and every other key must name a variable of the spec so typos are rejected
+//! instead of silently turning into wildcard observations
 
 use std::fmt;
 
@@ -120,10 +122,10 @@ pub struct Log {
     pub steps: Vec<Observation>,
 }
 
-/// What one line of the log saw
+/// What one observation of the log saw
 #[derive(Debug, Clone)]
 pub struct Observation {
-    /// The 1-based line of the log file
+    /// The 1-based line of a JSON Lines log, or 1-based element number in a JSON array log
     pub line: usize,
     /// The variables it gives, ascending by variable index; the others match any value
     pub vars: Vec<VarObs>,
@@ -166,6 +168,17 @@ impl Observation {
         let has_var = |n: &str| vars.contains(&n);
         let envelope = !has_var("state") && matches!(raw.fields.get("state"), Some(Value::Object(_)));
         let (assigned, action) = if envelope {
+            for k in raw.fields.keys() {
+                if k == "state" || k == "action" {
+                    continue;
+                }
+                if k.eq_ignore_ascii_case("action") {
+                    return Err(at(line, format!("unknown envelope key {k}; use \"action\" to filter by action name")));
+                }
+                if has_var(k) {
+                    return Err(at(line, format!("spec variable {k} sits outside \"state\" in an envelope observation; move it inside \"state\"")));
+                }
+            }
             let Some(Value::Object(state)) = raw.fields.get("state") else { unreachable!("checked above") };
             (state.iter().collect::<Vec<_>>(), raw.fields.get("action"))
         } else {
@@ -566,7 +579,7 @@ mod tests {
         let raw = RawLog::parse(
             r#"[
                 {"state": {"x": 1}, "timestamp": "2026-01-01T00:00:00Z", "trace_id": "abc", "action": null},
-                {"state": {"x": 2, "msgs": []}, "action": "Send", "step": 1, "x": 999}
+                {"state": {"x": 2, "msgs": []}, "action": "Send", "step": 1}
             ]"#,
         )
         .expect("parses");
@@ -576,6 +589,18 @@ mod tests {
         assert!(log.steps[0].vars[0].value.matches(&Val::Int(1)));
         assert_eq!(log.steps[1].action.as_ref().map(|a| a.name.as_str()), Some("Send"));
         assert!(log.steps[1].vars[0].value.matches(&Val::Int(2)));
+
+        // top-level spec variable or mistyped `Action` on an envelope is rejected
+        let misplaced = RawLog::parse(r#"{"state": {"x": 1}, "x": 999}"#)
+            .expect("parses")
+            .resolve(vars, SLOTS)
+            .expect_err("spec variable outside state is rejected");
+        assert!(misplaced.message.contains("outside \"state\""), "{misplaced}");
+        let bad_action_case = RawLog::parse(r#"{"state": {"x": 1}, "Action": "Send"}"#)
+            .expect("parses")
+            .resolve(vars, SLOTS)
+            .expect_err("mistyped Action is rejected");
+        assert!(bad_action_case.message.contains("use \"action\""), "{bad_action_case}");
 
         // unknown variable inside envelope's `state` is still rejected
         let bad_env = RawLog::parse(r#"{"state": {"y": 1}, "timestamp": 123}"#)

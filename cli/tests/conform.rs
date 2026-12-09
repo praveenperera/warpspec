@@ -916,7 +916,6 @@ fn json_array_logs_and_envelope_metadata_work_end_to_end() {
     "timestamp": "2026-01-01T00:00:01Z",
     "trace_id": "trace-1",
     "step": 1,
-    "x": 999,
     "state": {"x": 2}
   }
 ]"#,
@@ -925,6 +924,34 @@ fn json_array_logs_and_envelope_metadata_work_end_to_end() {
     let (code, v) = conform_json(COUNTDOWN, &envelopes, &["--no-stutter"]);
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(v["observations"], 2);
+
+    // misplaced spec variable or mistyped `Action` on an envelope is rejected
+    let misplaced = log(
+        dir.path(),
+        "misplaced.jsonl",
+        &[r#"{"state": {"x": 3}, "x": 999}"#],
+    );
+    let (code, v) = conform_json(COUNTDOWN, &misplaced, &[]);
+    assert_eq!(code, Some(1), "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("outside \"state\"")),
+        "{v}"
+    );
+    let bad_action_case = log(
+        dir.path(),
+        "bad_action_case.jsonl",
+        &[r#"{"state": {"x": 3}, "Action": "Next"}"#],
+    );
+    let (code, v) = conform_json(COUNTDOWN, &bad_action_case, &[]);
+    assert_eq!(code, Some(1), "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("use \"action\"")),
+        "{v}"
+    );
 
     // JSON array mismatch names 1-based element index and previous element index
     let bad_step = dir.path().join("bad_step.json");

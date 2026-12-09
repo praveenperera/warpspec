@@ -695,5 +695,17 @@ mod tests {
             .resolve(vars, slots)
             .expect_err("flat rejects unknown keys");
         assert!(flat_err.message.contains("unknown variable timestamp"));
+
+        let misplaced = RawLog::parse(r#"{"state": {"x": 1}, "x": 2}"#)
+            .expect("parses")
+            .resolve(vars, slots)
+            .expect_err("misplaced spec var in envelope");
+        assert!(misplaced.message.contains("outside \"state\""));
+
+        let bad_action = RawLog::parse(r#"{"state": {"x": 1}, "Action": "Send"}"#)
+            .expect("parses")
+            .resolve(vars, slots)
+            .expect_err("mistyped Action in envelope");
+        assert!(bad_action.message.contains("use \"action\""));
     }
 }

@@ -9,15 +9,16 @@
 //! the frontier the next observation starts from; each keeps a clean (non-violating) path and,
 //! when one exists, a violating witness path, each with the fewest hidden steps
 //!
-//! Along the way the invariants are checked on matched states and useful hidden states (only
-//! states lying on a path to a match, evaluated after the walk finds the matches),
-//! initial-state PROPERTIES on the first observation's matches, and `[][A]_v` PROPERTIES on
-//! every useful step of Next. Under partial observations or hidden steps, a violation is
-//! reported only when every spec behavior consistent with the log up to that observation fails
-//! a check; if at least one consistent behavior satisfies all checks while another fails,
-//! exploration continues along both and a conforming run reports an undecidable-check note when
-//! the log ends. Temporal PROPERTIES go unchecked, as no finite log violates them, though an
-//! evaluation error in one counts as a failure too
+//! Along the way the invariants are checked on matched states and hidden states (pure models
+//! stream checks along the walk and discard dead-end failures; register-writing models with
+//! `--hidden > 0` walk first and check only the useful hidden subgraph), initial-state
+//! PROPERTIES on the first observation's matches, and `[][A]_v` PROPERTIES on steps of Next.
+//! Under partial observations or hidden steps, a violation is reported only when every spec
+//! behavior consistent with the log up to that observation fails a check; if at least one
+//! consistent behavior satisfies all checks while another fails, exploration continues along
+//! both and a conforming run reports an undecidable-check note when the log ends. Temporal
+//! PROPERTIES go unchecked, as no finite log violates them, though an evaluation error in one
+//! counts as a failure too
 //!
 //! A model that calls TLC's runtime operators runs as the search runs it: the ASSUMEs' and
 //! Init's register writes happen first (with their prints muted), and `TLCGet("level")` is the
@@ -143,49 +144,49 @@ enum WalkRef {
     Tmp(usize),
 }
 
-/// An incoming step `(from, slot)` into a hidden state in Phase 1
+/// An incoming step `(from, slot)` into a hidden state in the deferred walk
 #[derive(Clone, Copy, Debug)]
 struct WalkEdge {
     from: WalkRef,
     slot: u32,
 }
 
-/// A hidden state reached in Phase 1 (before any invariants or action properties run)
+/// A hidden state reached in the deferred walk (before any invariants or action properties run)
 struct WalkTmp<St> {
     state: St,
     level: u64,
     edges: Vec<WalkEdge>,
 }
 
-/// An incoming step `(from, via)` into a state matching observation `o` in Phase 1
+/// An incoming step `(from, via)` into a state matching observation `o` in the deferred walk
 #[derive(Clone, Copy, Debug)]
 struct MatchEdge {
     from: WalkRef,
     via: Via,
 }
 
-/// A state matching observation `o` collected in Phase 1
+/// A state matching observation `o` collected in the deferred walk
 struct WalkMatch<St> {
     state: St,
     level: u64,
     edges: Vec<MatchEdge>,
 }
 
-/// A clean reference during Phase 2: an existing clean frontier node, or the clean half of `tmp[i]`
+/// A clean reference during `advance`: an existing clean frontier node, or the clean half of `tmp[i]`
 #[derive(Clone, Copy, Debug)]
 enum CleanRef {
     Node(usize),
     Tmp(usize),
 }
 
-/// A violating reference during Phase 2: an existing violated frontier node, or the violated half of `tmp[i]`
+/// A violating reference during `advance`: an existing violated frontier node, or the violated half of `tmp[i]`
 #[derive(Clone, Debug)]
 enum ViolRef {
     Node { id: usize, fail: Failed },
     Tmp(usize),
 }
 
-/// How the violated half of useful hidden state `tmp[i]` was reached
+/// How the violated half of hidden state `tmp[i]` was reached
 #[derive(Clone, Debug)]
 enum TmpViol {
     /// Came from a clean parent and failed `fail` on this step
@@ -194,7 +195,7 @@ enum TmpViol {
     Inherited { parent: ViolRef, slot: u32 },
 }
 
-/// Checked reachability for a useful hidden state in Phase 2
+/// Checked reachability for a hidden state during `advance`
 struct Tmp<St> {
     state: St,
     level: u64,
@@ -212,7 +213,8 @@ enum FoundViol {
     Inherited { parent: ViolRef, via: Via },
 }
 
-/// A state matching observation `o` in the streaming `advance` path (O(frontier) memory)
+/// A state matching observation `o` in `advance`, holding at most one clean and one violating
+/// witness
 struct FoundMatch<St> {
     state: St,
     level: u64,
@@ -573,10 +575,11 @@ impl<P: Spec> Engine<'_, P> {
     /// consistent behavior fails a check.
     ///
     /// Pure models, `hidden == 0`, and `--no-invariants` runs stream checks directly in
-    /// `O(frontier)` memory without storing transition edge lists. Models that write TLC
-    /// registers (`TLCSet`) with `--hidden > 0` and checks enabled walk first and then check
-    /// only the useful hidden subgraph (caching each transition so none is checked twice), so
-    /// dead-end hidden states never execute speculative register-mutating checks.
+    /// `O(frontier + hidden * layer)` memory without storing transition edge lists. Models
+    /// that write TLC registers (`TLCSet`) with `--hidden > 0` and checks enabled walk first
+    /// and then check only the useful hidden subgraph (caching each transition so none is
+    /// checked twice), so dead-end hidden states never execute speculative register-mutating
+    /// checks.
     fn advance(&mut self, frontier: &[FrontierState], o: &Observation, step_bits: &mut [u64]) -> Result<Vec<FrontierState>> {
         let has_checks = self.checks.invariants || !self.checks.action.is_empty();
         if writes_registers::<P>() && self.c.hidden > 0 && has_checks {
@@ -617,8 +620,8 @@ impl<P: Spec> Engine<'_, P> {
     }
 
     /// Streaming two-color advance: retains at most one clean and one violating witness per
-    /// matched or hidden state (`O(frontier + hidden * layer)` memory) and checks each
-    /// transition at most once
+    /// matched or hidden state (`O(frontier + hidden * layer)` memory) and reuses each step's
+    /// check result when the target both matches the observation and enters a hidden layer
     fn advance_streaming(&mut self, frontier: &[FrontierState], o: &Observation, step_bits: &mut [u64]) -> Result<Vec<FrontierState>> {
         let hidden = self.c.hidden;
         let max = self.max();
@@ -782,7 +785,7 @@ impl<P: Spec> Engine<'_, P> {
         Ok(self.materialize_found(found, &tmp, o.line))
     }
 
-    /// Deferred two-phase advance for models that write TLC registers (`TLCSet`) with
+    /// Deferred two-stage advance for models that write TLC registers (`TLCSet`) with
     /// `--hidden > 0`: walks first, marks only hidden states leading to a match as useful, and
     /// checks each useful transition at most once via `edge_cache`
     fn advance_deferred(&mut self, frontier: &[FrontierState], o: &Observation, step_bits: &mut [u64]) -> Result<Vec<FrontierState>> {
@@ -805,7 +808,7 @@ impl<P: Spec> Engine<'_, P> {
             Ok(idx)
         };
 
-        // Phase 1: pure walk (stuttering, then 0..=hidden steps of Next)
+        // Pure walk stage (stuttering, then 0..=hidden steps of Next)
         if !self.c.no_stutter && allowed(o, Via::Stutter) {
             for (fi, fs) in frontier.iter().enumerate() {
                 let rep = fs.rep_node();
@@ -873,7 +876,7 @@ impl<P: Spec> Engine<'_, P> {
             return Ok(Vec::new());
         }
 
-        // Phase 2a: mark only hidden states that lie on at least one path to a match
+        // Backward reachability: mark only hidden states that lie on at least one path to a match
         let mut useful = vec![false; walk_tmp.len()];
         let mut stack: Vec<usize> = matches
             .iter()
@@ -898,7 +901,7 @@ impl<P: Spec> Engine<'_, P> {
         // `o` and leads to a later match is never evaluated twice
         let mut edge_cache: HashMap<(WalkRef, StateKey), Option<CheckFail>> = HashMap::new();
 
-        // Phase 2b: forward two-color check pass over useful hidden states (already in layer order)
+        // Forward two-color check pass over useful hidden states (already in layer order)
         let mut tmp: Vec<Option<Tmp<P::St>>> = (0..walk_tmp.len()).map(|_| None).collect();
         for (ti, wt) in walk_tmp.iter().enumerate() {
             if !useful[ti] {
@@ -966,7 +969,7 @@ impl<P: Spec> Engine<'_, P> {
             tmp[ti] = Some(Tmp { state: wt.state, level: wt.level, clean, violated, failures });
         }
 
-        // Phase 2c: check incoming edges into each matched state and materialize frontier nodes
+        // Matched-state check pass and frontier materialization
         let mut found = Vec::with_capacity(matches.len());
         for wm in matches {
             let dst_key = key::<P>(&wm.state, wm.level);
